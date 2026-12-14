@@ -1,0 +1,2755 @@
+//! Shared RPC core, fleet watcher, live subscriptions and sandbox ticket issuance.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
+
+use axum::http::Method;
+use pt_bridge::{
+    AckResponse, ArchiveRejectReason, ArchiveRiskSummary, ArchiveSessionResponse,
+    ArchiveStopOutcome, ArchivedSessionEntry, ArtifactEntry, ArtifactSandboxTicket,
+    ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
+    BridgeRequest, CompactContextResponse, ConfigureSshHostsResponse,
+    CreateOrResumeSessionResponse, ExportSessionHtmlResponse, GoalControlAction,
+    HistoricalSessionEntry, HostConnectionState, HostSummary, ListHistoricalSessionsResponse,
+    LoadOlderHistoryResponse, McpControlAction, PartialClientPreferences, PromptDisposition,
+    RpcEnvelopeResult, RpcError, SandboxContentKind, SavedAckResponse, SendPromptResponse,
+    SessionActivitySummary, SessionAttachedState, SessionCatalogState, SessionHeaderState,
+    SessionLifecycleState, SessionSummary, SessionViewSnapshot, SnapshotReplaceReason,
+    SshHostConfig, UndoArchiveSessionResponse, UnsubscribeSessionResponse, WarmCacheStatus,
+};
+use pt_client::{
+    now_ms, project_subagent_history, scan_scratch_artifacts, start_subscription, ClientError,
+    DaemonClient, PluginHttpResponse, SessionMetadata, SessionSubscriber, SessionSubscriberConfig,
+    ZeroizingToken,
+};
+use pt_fleet::{
+    get_jj_diff, DiscoveredSession, FleetError, LocalHostProvider, LocalTunnel, SessionRecord,
+    SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
+};
+use pt_wire::PromptImagePart;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::task::JoinHandle;
+
+use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
+use crate::store::ClientStore;
+use crate::themes;
+
+/// Options controlling how [`Core`] locates state, data and the Polytoken binary.
+#[derive(Debug, Clone)]
+pub struct CoreOptions {
+    pub app_mode: AppMode,
+    pub dev_ui_feedback_enabled: bool,
+    pub state_dir_override: Option<PathBuf>,
+    pub polytoken_data_dir_override: Option<PathBuf>,
+    pub polytoken_bin_override: Option<PathBuf>,
+}
+
+impl Default for CoreOptions {
+    fn default() -> Self {
+        Self {
+            app_mode: AppMode::Desktop,
+            dev_ui_feedback_enabled: cfg!(debug_assertions),
+            state_dir_override: None,
+            polytoken_data_dir_override: None,
+            polytoken_bin_override: None,
+        }
+    }
+}
+
+pub use pt_bridge::AppMode;
+
+pub struct Core {
+    inner: Arc<Inner>,
+    watcher: JoinHandle<()>,
+    sandbox_task: JoinHandle<()>,
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.watcher.abort();
+        self.sandbox_task.abort();
+        if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
+            for (_, entry) in subscriptions.drain() {
+                entry.task.abort();
+            }
+        }
+    }
+}
+
+impl Core {
+    pub async fn new() -> anyhow::Result<Self> {
+        Self::with_options(CoreOptions::default()).await
+    }
+
+    pub async fn with_options(options: CoreOptions) -> anyhow::Result<Self> {
+        Self::with_ssh_runner(options, Arc::new(SystemSshRunner)).await
+    }
+
+    /// Create a core using a custom SSH runner (used by tests with mock hosts).
+    pub async fn with_ssh_runner(
+        options: CoreOptions,
+        ssh_runner: Arc<dyn SshRunner>,
+    ) -> anyhow::Result<Self> {
+        let state_dir = options
+            .state_dir_override
+            .clone()
+            .unwrap_or_else(default_state_dir);
+        let data_dir = options
+            .polytoken_data_dir_override
+            .clone()
+            .unwrap_or_else(default_polytoken_data_dir);
+        let polytoken_bin = options
+            .polytoken_bin_override
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(pt_fleet::DEFAULT_POLYTOKEN_BIN));
+        let local = LocalHostProvider::new(&data_dir, &polytoken_bin);
+        let store = ClientStore::load(&state_dir)?;
+        let ssh_hosts = store.ssh_hosts();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let sandbox_port = listener.local_addr()?.port();
+        let (events, _) = broadcast::channel(4096);
+        let inner = Arc::new(Inner {
+            app_mode: options.app_mode,
+            dev_ui_feedback_enabled: options.dev_ui_feedback_enabled,
+            state_dir,
+            polytoken_data_dir: data_dir,
+            polytoken_bin,
+            local,
+            ssh_runner,
+            store: StdMutex::new(store),
+            events,
+            fleet: AsyncMutex::new(FleetState {
+                order: Vec::new(),
+                sessions: HashMap::new(),
+                archived_recent: Vec::new(),
+                archived_runtimes: HashMap::new(),
+                ssh_hosts,
+                hosts: vec![local_host_summary()],
+            }),
+            snapshots: StdMutex::new(HashMap::new()),
+            subscriptions: StdMutex::new(HashMap::new()),
+            sandbox: SandboxState::new(sandbox_port),
+        });
+        let sandbox_task = tokio::spawn(sandbox::serve(
+            listener,
+            sandbox::SandboxContext {
+                tickets: inner.sandbox.tickets(),
+                core: Arc::downgrade(&inner),
+            },
+        ));
+        let _ = refresh_fleet(&inner, false).await;
+        let watcher = tokio::spawn(watch_fleet(Arc::downgrade(&inner)));
+        Ok(Self {
+            inner,
+            watcher,
+            sandbox_task,
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn sandbox_port(&self) -> u16 {
+        self.inner.sandbox.port()
+    }
+
+    pub async fn rpc(&self, req: Value) -> Value {
+        let parsed: BridgeRequest = match serde_json::from_value(req) {
+            Ok(req) => req,
+            Err(error) => {
+                return error_envelope(rpc_error(
+                    "invalid_request",
+                    format!("invalid bridge request: {error}"),
+                ));
+            }
+        };
+        match dispatch(&self.inner, parsed).await {
+            Ok(data) => ok_envelope(data),
+            Err(error) => error_envelope(error),
+        }
+    }
+}
+
+pub(crate) struct Inner {
+    app_mode: AppMode,
+    dev_ui_feedback_enabled: bool,
+    state_dir: PathBuf,
+    polytoken_data_dir: PathBuf,
+    polytoken_bin: PathBuf,
+    local: LocalHostProvider,
+    ssh_runner: Arc<dyn SshRunner>,
+    store: StdMutex<ClientStore>,
+    events: broadcast::Sender<Value>,
+    fleet: AsyncMutex<FleetState>,
+    snapshots: StdMutex<HashMap<String, SessionViewSnapshot>>,
+    subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
+    sandbox: SandboxState,
+}
+
+impl Inner {
+    pub(crate) fn emit_event(&self, event: BridgeEvent) {
+        if let Ok(value) = serde_json::to_value(&event) {
+            let _ = self.events.send(value);
+        }
+    }
+
+    pub(crate) async fn emit_sessions_updated(&self) {
+        let (sessions, archived_recent) = {
+            let fleet = self.fleet.lock().await;
+            (fleet.sessions_vec(), fleet.archived_recent.clone())
+        };
+        self.emit_event(BridgeEvent::SessionsUpdated {
+            sessions,
+            archived_recent,
+        });
+    }
+
+    pub(crate) async fn emit_hosts_updated(&self) {
+        let hosts = self.fleet.lock().await.hosts.clone();
+        self.emit_event(BridgeEvent::HostsUpdated { hosts });
+    }
+}
+
+#[derive(Clone)]
+struct SessionRuntime {
+    summary: SessionSummary,
+    session_dir: Option<PathBuf>,
+    record: Option<SessionRecord>,
+    token: Option<ZeroizingToken>,
+    ssh_alias: Option<String>,
+    artifacts: Vec<ArtifactEntry>,
+}
+
+struct FleetState {
+    order: Vec<String>,
+    sessions: HashMap<String, SessionRuntime>,
+    archived_recent: Vec<ArchivedSessionEntry>,
+    archived_runtimes: HashMap<String, SessionRuntime>,
+    ssh_hosts: Vec<SshHostConfig>,
+    hosts: Vec<HostSummary>,
+}
+
+impl FleetState {
+    fn sessions_vec(&self) -> Vec<SessionSummary> {
+        self.order
+            .iter()
+            .filter_map(|key| {
+                self.sessions
+                    .get(key)
+                    .map(|runtime| runtime.summary.clone())
+            })
+            .collect()
+    }
+
+    fn remove_session(&mut self, key: &str) {
+        self.sessions.remove(key);
+        self.order.retain(|existing| existing != key);
+    }
+}
+
+struct SubscriptionEntry {
+    subscriber: SessionSubscriber,
+    task: JoinHandle<()>,
+}
+
+struct SessionConnection {
+    client: Arc<DaemonClient>,
+    tunnel: Option<LocalTunnel>,
+}
+
+struct ShutdownVerification {
+    outcome: ArchiveStopOutcome,
+    detail: Option<String>,
+}
+
+fn default_state_dir() -> PathBuf {
+    home_dir()
+        .join("Library")
+        .join("Application Support")
+        .join("dev.timo.polytoken-gui")
+}
+
+fn default_polytoken_data_dir() -> PathBuf {
+    home_dir().join(".local").join("share").join("polytoken")
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn rpc_error(code: impl Into<String>, message: impl Into<String>) -> RpcError {
+    RpcError {
+        code: code.into(),
+        message: message.into(),
+        http_status: None,
+        retryable: None,
+        raw: None,
+    }
+}
+
+fn artifact_error(code: &str, message: impl Into<String>) -> RpcError {
+    rpc_error(code, message)
+}
+
+fn client_error_to_rpc(error: ClientError) -> RpcError {
+    match error {
+        ClientError::Unauthorized(message) => RpcError {
+            code: "unauthorized".to_string(),
+            message,
+            http_status: Some(401),
+            retryable: Some(false),
+            raw: None,
+        },
+        ClientError::ResyncRequired { reason } => RpcError {
+            code: "resync_required".to_string(),
+            message: format!("daemon resync required: {reason}"),
+            http_status: Some(409),
+            retryable: Some(true),
+            raw: None,
+        },
+        ClientError::OperationConflict {
+            status,
+            code,
+            message,
+        } => RpcError {
+            code,
+            message,
+            http_status: Some(status),
+            retryable: Some(false),
+            raw: None,
+        },
+        ClientError::Http {
+            status,
+            code,
+            message,
+        } => RpcError {
+            code,
+            message,
+            http_status: Some(status),
+            retryable: None,
+            raw: None,
+        },
+        ClientError::Transport(message) => RpcError {
+            code: "transport_error".to_string(),
+            message,
+            http_status: None,
+            retryable: Some(true),
+            raw: None,
+        },
+        ClientError::Decode(message) => RpcError {
+            code: "decode_error".to_string(),
+            message,
+            http_status: None,
+            retryable: Some(false),
+            raw: None,
+        },
+    }
+}
+
+fn fleet_error_to_rpc(error: FleetError) -> RpcError {
+    match error {
+        FleetError::UnknownSession(key) => {
+            rpc_error("unknown_session", format!("unknown session: {key}"))
+        }
+        FleetError::UnknownArchiveToken(token) => rpc_error(
+            "unknown_archive_token",
+            format!("unknown archive token: {token}"),
+        ),
+        FleetError::InvalidArgument(message) => rpc_error("invalid_argument", message),
+        FleetError::Timeout(message) => rpc_error("timeout", message),
+        FleetError::Client(inner) => client_error_to_rpc(inner),
+        FleetError::CommandFailed {
+            command,
+            status,
+            stderr,
+        } => rpc_error(
+            "command_failed",
+            format!("{command} failed (status={status:?}): {stderr}"),
+        ),
+        FleetError::Credential { path, reason } => {
+            rpc_error("credential_error", format!("{path}: {reason}"))
+        }
+        FleetError::Spawn(message) => rpc_error("spawn_failed", message),
+        FleetError::Ssh(message) => rpc_error("ssh_error", message),
+        FleetError::Io(error) => rpc_error("io_error", error.to_string()),
+        FleetError::Json(error) => rpc_error("json_error", error.to_string()),
+    }
+}
+
+fn ok_envelope(data: Value) -> Value {
+    serde_json::to_value(RpcEnvelopeResult::<Value>::ok(data))
+        .unwrap_or_else(|_| json!({ "ok": true, "data": null }))
+}
+
+fn error_envelope(error: RpcError) -> Value {
+    serde_json::to_value(RpcEnvelopeResult::<Value>::err(error)).unwrap_or_else(|_| {
+        json!({
+            "ok": false,
+            "error": { "code": "internal_error", "message": "failed to encode error" }
+        })
+    })
+}
+
+fn encode<T: Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(|error| rpc_error("serialization_error", error.to_string()))
+}
+
+fn empty_activity() -> SessionActivitySummary {
+    SessionActivitySummary {
+        turn_in_flight: false,
+        active_job_count: 0,
+        active_service_count: 0,
+        waiting_interrogative: None,
+        unread_completion: false,
+        discreet_error: None,
+    }
+}
+
+fn empty_risk() -> ArchiveRiskSummary {
+    ArchiveRiskSummary {
+        requires_double_confirm: false,
+        at_risk_items: Vec::new(),
+    }
+}
+
+fn local_host_summary() -> HostSummary {
+    HostSummary {
+        host_id: "local".to_string(),
+        label: "Local".to_string(),
+        is_local: true,
+        ssh_target: None,
+        connection_state: HostConnectionState::Connected,
+        last_error: None,
+    }
+}
+
+fn host_summary_for(alias: &str, state: HostConnectionState, error: Option<String>) -> HostSummary {
+    HostSummary {
+        host_id: format!("ssh:{alias}"),
+        label: alias.to_string(),
+        is_local: false,
+        ssh_target: Some(alias.to_string()),
+        connection_state: state,
+        last_error: error,
+    }
+}
+
+fn runtime_from_local(discovered: DiscoveredSession) -> SessionRuntime {
+    SessionRuntime {
+        summary: discovered.summary,
+        session_dir: Some(discovered.session_dir),
+        record: discovered.record,
+        token: discovered.token,
+        ssh_alias: None,
+        artifacts: discovered.artifacts,
+    }
+}
+
+fn runtime_from_ssh(discovered: SshDiscoveredSession) -> SessionRuntime {
+    let alias = discovered.config.alias.clone();
+    let host_id = format!("ssh:{alias}");
+    let mut summary = discovered.summary;
+    summary.host_id = host_id.clone();
+    summary.session_key = format!("{host_id}:{}", summary.session_id);
+    summary.remote_host_label = Some(alias.clone());
+    SessionRuntime {
+        summary,
+        session_dir: None,
+        record: discovered.record,
+        token: discovered.credential,
+        ssh_alias: Some(alias),
+        artifacts: Vec::new(),
+    }
+}
+
+fn runtime_from_summary(summary: SessionSummary, session_dir: Option<PathBuf>) -> SessionRuntime {
+    SessionRuntime {
+        summary,
+        session_dir,
+        record: None,
+        token: None,
+        ssh_alias: None,
+        artifacts: Vec::new(),
+    }
+}
+
+fn runtime_from_archived(entry: &ArchivedSessionEntry) -> SessionRuntime {
+    SessionRuntime {
+        summary: SessionSummary {
+            session_key: entry.session_key.clone(),
+            host_id: entry.host_id.clone(),
+            remote_host_label: entry.host_id.strip_prefix("ssh:").map(str::to_string),
+            session_id: entry.session_id.clone(),
+            project_path: entry.project_path.clone(),
+            project_name: entry.project_name.clone(),
+            title: entry.title.clone(),
+            starred: false,
+            started_at: None,
+            lifecycle: SessionLifecycleState::Stopped,
+            activity: empty_activity(),
+            warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+            archive_risk: empty_risk(),
+        },
+        session_dir: None,
+        record: None,
+        token: None,
+        ssh_alias: None,
+        artifacts: Vec::new(),
+    }
+}
+
+fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
+    let was_live = existing.summary.lifecycle == SessionLifecycleState::Live;
+    let now_live = discovered.summary.lifecycle == SessionLifecycleState::Live;
+    match (was_live, now_live) {
+        (true, true) => {
+            existing.session_dir = discovered.session_dir;
+            existing.record = discovered.record;
+            existing.token = discovered.token;
+            existing.artifacts = discovered.artifacts;
+            if existing.summary.started_at.is_none() {
+                existing.summary.started_at = discovered.summary.started_at;
+            }
+            if existing.summary.project_path.is_empty() {
+                existing.summary.project_path = discovered.summary.project_path;
+                existing.summary.project_name = discovered.summary.project_name;
+            }
+            if existing.summary.title.is_empty() {
+                existing.summary.title = discovered.summary.title;
+            }
+        }
+        (false, false) => {
+            *existing = discovered;
+        }
+        (true, false) => {
+            let title = existing.summary.title.clone();
+            let starred = existing.summary.starred;
+            let started_at = existing.summary.started_at.clone();
+            *existing = discovered;
+            if !title.is_empty() {
+                existing.summary.title = title;
+            }
+            existing.summary.starred = starred;
+            existing.summary.started_at = existing.summary.started_at.clone().or(started_at);
+        }
+        (false, true) => {
+            *existing = discovered;
+        }
+    }
+}
+
+async fn watch_fleet(weak: Weak<Inner>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let _ = refresh_fleet(&inner, true).await;
+    }
+}
+
+async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
+    let ssh_configs = inner.fleet.lock().await.ssh_hosts.clone();
+    let local_result = inner.local.discover_sessions().await;
+    let mut discovered: Vec<SessionRuntime> = Vec::new();
+    let mut host_summaries = vec![local_host_summary()];
+    let local_ok = match local_result {
+        Ok(sessions) => {
+            discovered.extend(sessions.into_iter().map(runtime_from_local));
+            true
+        }
+        Err(_) => false,
+    };
+    let mut successful_ssh_aliases = Vec::new();
+    for config in &ssh_configs {
+        let provider = SshHostProvider::new(config.clone(), inner.ssh_runner.clone());
+        let result = match tokio::time::timeout(
+            Duration::from_secs(5),
+            provider.discover_sessions(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(FleetError::Timeout(format!(
+                "remote discovery on {} timed out",
+                config.alias
+            ))),
+        };
+        match result {
+            Ok(sessions) => {
+                successful_ssh_aliases.push(config.alias.clone());
+                discovered.extend(sessions.into_iter().map(runtime_from_ssh));
+                host_summaries.push(host_summary_for(
+                    &config.alias,
+                    HostConnectionState::Connected,
+                    None,
+                ));
+            }
+            Err(error) => {
+                host_summaries.push(host_summary_for(
+                    &config.alias,
+                    HostConnectionState::Error,
+                    Some(error.to_string()),
+                ));
+            }
+        }
+    }
+    let mut removed_keys: Vec<String> = Vec::new();
+    let (changed_sessions, changed_hosts) = {
+        let mut fleet = inner.fleet.lock().await;
+        let old_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
+        let old_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
+        let configured_aliases: HashSet<String> = ssh_configs
+            .iter()
+            .map(|config| config.alias.clone())
+            .collect();
+        let configured_removed: Vec<String> = fleet
+            .sessions
+            .iter()
+            .filter_map(|(key, runtime)| {
+                runtime
+                    .ssh_alias
+                    .as_ref()
+                    .filter(|alias| !configured_aliases.contains(alias.as_str()))
+                    .map(|_| key.clone())
+            })
+            .collect();
+        for key in configured_removed {
+            fleet.remove_session(&key);
+            removed_keys.push(key);
+        }
+        let discovered_keys: HashSet<String> = discovered
+            .iter()
+            .map(|runtime| runtime.summary.session_key.clone())
+            .collect();
+        let archived_keys: HashSet<String> = fleet
+            .archived_recent
+            .iter()
+            .map(|entry| entry.session_key.clone())
+            .collect();
+        if local_ok {
+            let remove: Vec<String> = fleet
+                .sessions
+                .iter()
+                .filter(|(key, runtime)| {
+                    runtime.ssh_alias.is_none()
+                        && !discovered_keys.contains(*key)
+                        && !archived_keys.contains(*key)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in remove {
+                fleet.remove_session(&key);
+                removed_keys.push(key);
+            }
+        }
+        for alias in &successful_ssh_aliases {
+            let remove: Vec<String> = fleet
+                .sessions
+                .iter()
+                .filter(|(key, runtime)| {
+                    runtime.ssh_alias.as_deref() == Some(alias.as_str())
+                        && !discovered_keys.contains(*key)
+                        && !archived_keys.contains(*key)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in remove {
+                fleet.remove_session(&key);
+                removed_keys.push(key);
+            }
+        }
+        for runtime in discovered {
+            let key = runtime.summary.session_key.clone();
+            if archived_keys.contains(&key) {
+                continue;
+            }
+            if let Some(existing) = fleet.sessions.get_mut(&key) {
+                merge_runtime(existing, runtime);
+            } else {
+                fleet.order.push(key.clone());
+                fleet.sessions.insert(key, runtime);
+            }
+        }
+        let existing_keys: HashSet<String> = fleet.sessions.keys().cloned().collect();
+        fleet.order.retain(|key| existing_keys.contains(key));
+        fleet.hosts = host_summaries;
+        let new_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
+        let new_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
+        (new_sessions != old_sessions, new_hosts != old_hosts)
+    };
+    for key in removed_keys {
+        stop_subscription(inner, &key);
+        if let Ok(mut snapshots) = inner.snapshots.lock() {
+            snapshots.remove(&key);
+        }
+    }
+    if emit_changes {
+        if changed_hosts {
+            inner.emit_hosts_updated().await;
+        }
+        if changed_sessions {
+            inner.emit_sessions_updated().await;
+        }
+    }
+    Ok(())
+}
+
+fn stop_subscription(inner: &Inner, session_key: &str) {
+    let entry = match inner.subscriptions.lock() {
+        Ok(mut subscriptions) => subscriptions.remove(session_key),
+        Err(_) => None,
+    };
+    if let Some(entry) = entry {
+        entry.task.abort();
+    }
+}
+
+fn store_snapshot(inner: &Inner, session_key: &str, snapshot: &SessionViewSnapshot) {
+    if let Ok(mut snapshots) = inner.snapshots.lock() {
+        snapshots.insert(session_key.to_string(), snapshot.clone());
+    }
+}
+
+async fn current_runtime(
+    inner: &Arc<Inner>,
+    session_key: &str,
+) -> Result<SessionRuntime, RpcError> {
+    let existing = inner.fleet.lock().await.sessions.get(session_key).cloned();
+    if let Some(runtime) = existing {
+        return Ok(runtime);
+    }
+    let _ = refresh_fleet(inner, false).await;
+    let refreshed = inner.fleet.lock().await.sessions.get(session_key).cloned();
+    refreshed.ok_or_else(|| rpc_error("unknown_session", format!("unknown session: {session_key}")))
+}
+
+async fn ssh_config(inner: &Arc<Inner>, alias: &str) -> Result<SshHostConfig, RpcError> {
+    let config = inner
+        .fleet
+        .lock()
+        .await
+        .ssh_hosts
+        .iter()
+        .find(|host| host.alias == alias)
+        .cloned();
+    config.ok_or_else(|| rpc_error("unknown_host", format!("unknown ssh host: {alias}")))
+}
+
+async fn connect_session(
+    inner: &Arc<Inner>,
+    session_key: &str,
+) -> Result<SessionConnection, RpcError> {
+    let runtime = current_runtime(inner, session_key).await?;
+    connect_runtime(inner, &runtime).await
+}
+
+async fn connect_runtime(
+    inner: &Arc<Inner>,
+    runtime: &SessionRuntime,
+) -> Result<SessionConnection, RpcError> {
+    let port = runtime
+        .record
+        .as_ref()
+        .and_then(|record| record.port)
+        .ok_or_else(|| rpc_error("session_not_live", "session is not running"))?;
+    let token = runtime
+        .token
+        .clone()
+        .ok_or_else(|| rpc_error("session_not_live", "session credential is unavailable"))?;
+    if let Some(alias) = &runtime.ssh_alias {
+        let config = {
+            let fleet = inner.fleet.lock().await;
+            fleet
+                .ssh_hosts
+                .iter()
+                .find(|host| &host.alias == alias)
+                .cloned()
+        }
+        .ok_or_else(|| rpc_error("unknown_host", format!("unknown ssh host: {alias}")))?;
+        let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+        let tunnel = provider
+            .open_tunnel(port)
+            .await
+            .map_err(fleet_error_to_rpc)?;
+        let base_url = tunnel.base_url();
+        let client = Arc::new(DaemonClient::new(base_url, token));
+        Ok(SessionConnection {
+            client,
+            tunnel: Some(tunnel),
+        })
+    } else {
+        let client = Arc::new(DaemonClient::new(format!("http://127.0.0.1:{port}"), token));
+        Ok(SessionConnection {
+            client,
+            tunnel: None,
+        })
+    }
+}
+
+pub(crate) struct PluginProxyParts {
+    pub method: Method,
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub content_type: Option<String>,
+}
+
+pub(crate) async fn proxy_plugin_http(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    plugin: &str,
+    parts: PluginProxyParts,
+) -> Result<PluginHttpResponse, RpcError> {
+    let connection = connect_session(inner, session_key).await?;
+    connection
+        .client
+        .plugin_http(
+            parts.method,
+            plugin,
+            &parts.path,
+            &parts.query,
+            parts.body,
+            parts.content_type.as_deref(),
+        )
+        .await
+        .map_err(client_error_to_rpc)
+}
+
+async fn update_runtime_summary(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    summary: SessionSummary,
+) -> bool {
+    let mut fleet = inner.fleet.lock().await;
+    let Some(runtime) = fleet.sessions.get_mut(session_key) else {
+        return false;
+    };
+    let old = serde_json::to_value(&runtime.summary).unwrap_or(Value::Null);
+    let new = serde_json::to_value(&summary).unwrap_or(Value::Null);
+    if old == new {
+        return false;
+    }
+    runtime.summary = summary;
+    true
+}
+
+async fn start_live_subscription(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    runtime: &SessionRuntime,
+    replace_reason: Option<SnapshotReplaceReason>,
+) -> Result<SessionViewSnapshot, RpcError> {
+    let connection = connect_runtime(inner, runtime).await?;
+    let metadata = SessionMetadata {
+        session_key: runtime.summary.session_key.clone(),
+        host_id: runtime.summary.host_id.clone(),
+        remote_host_label: runtime.summary.remote_host_label.clone(),
+        session_id: runtime.summary.session_id.clone(),
+        project_path: runtime.summary.project_path.clone(),
+        project_name: runtime.summary.project_name.clone(),
+        started_at: runtime.summary.started_at.clone(),
+        lifecycle: runtime.summary.lifecycle,
+    };
+    let client = connection.client.clone();
+    let tunnel = connection.tunnel;
+    let mut subscription = start_subscription(client, metadata, SessionSubscriberConfig::default())
+        .await
+        .map_err(client_error_to_rpc)?;
+    let subscriber = subscription.subscriber().clone();
+    let snapshot = subscription.snapshot();
+    let summary = subscription.summary();
+    let mut baseline_events = subscription.drain_events();
+    if let Some(reason) = replace_reason {
+        for event in &mut baseline_events {
+            if let BridgeEvent::SessionSnapshotReplaced {
+                reason: event_reason,
+                ..
+            } = event
+            {
+                *event_reason = reason;
+            }
+        }
+    }
+    store_snapshot(inner, session_key, &snapshot);
+    let changed = update_runtime_summary(inner, session_key, summary).await;
+    for event in baseline_events {
+        inner.emit_event(event);
+    }
+    let weak = Arc::downgrade(inner);
+    let key = session_key.to_string();
+    let task = tokio::spawn(async move {
+        let _tunnel = tunnel;
+        loop {
+            let Some(event) = subscription.next_event().await else {
+                break;
+            };
+            let Some(inner) = weak.upgrade() else {
+                break;
+            };
+            let snapshot = subscription.snapshot();
+            let summary = subscription.summary();
+            store_snapshot(&inner, &key, &snapshot);
+            let changed = update_runtime_summary(&inner, &key, summary).await;
+            inner.emit_event(event);
+            if changed {
+                inner.emit_sessions_updated().await;
+            }
+        }
+    });
+    if let Ok(mut subscriptions) = inner.subscriptions.lock() {
+        if let Some(previous) = subscriptions.insert(
+            session_key.to_string(),
+            SubscriptionEntry { subscriber, task },
+        ) {
+            previous.task.abort();
+        }
+    }
+    if changed {
+        inner.emit_sessions_updated().await;
+    }
+    Ok(snapshot)
+}
+
+fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
+    let summary = &runtime.summary;
+    let mut title = summary.title.clone();
+    let mut starred = summary.starred;
+    let mut active_model = String::new();
+    let mut active_facet = "execute".to_string();
+    let mut cwd = summary.project_path.clone();
+    let mut session_meta: Option<Value> = None;
+    if let Some(dir) = &runtime.session_dir {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("session.json")) {
+            session_meta = serde_json::from_str::<Value>(&raw).ok();
+        }
+    }
+    if let Some(meta) = &session_meta {
+        if let Some(value) = meta
+            .get("inferred_title")
+            .or_else(|| meta.get("session_title"))
+            .or_else(|| meta.get("title"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            title = value.to_string();
+        }
+        if let Some(value) = meta.get("starred").and_then(Value::as_bool) {
+            starred = value;
+        }
+        if let Some(value) = meta
+            .get("initial_model_name")
+            .or_else(|| meta.get("model"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            active_model = value.to_string();
+        }
+        if let Some(value) = meta
+            .get("initial_facet")
+            .and_then(|facet| facet.get("name"))
+            .or_else(|| meta.get("facet"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            active_facet = value.to_string();
+        }
+        if let Some(value) = meta
+            .get("cwd")
+            .or_else(|| meta.get("project_cwd"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            cwd = value.to_string();
+        }
+    }
+    if active_model.is_empty() {
+        active_model = runtime
+            .record
+            .as_ref()
+            .and_then(|record| record.model.clone())
+            .unwrap_or_default();
+    }
+    if title.is_empty() {
+        title = summary.title.clone();
+    }
+    if cwd.is_empty() {
+        cwd = summary.project_path.clone();
+    }
+    let artifacts = runtime
+        .session_dir
+        .as_ref()
+        .map(|dir| scan_scratch_artifacts(&dir.join("scratch")))
+        .unwrap_or_else(|| runtime.artifacts.clone());
+    SessionViewSnapshot {
+        session_key: summary.session_key.clone(),
+        daemon_epoch: "stopped".to_string(),
+        cursor: String::new(),
+        has_older_history: false,
+        oldest_history_token: None,
+        header: SessionHeaderState {
+            title,
+            title_is_manual: false,
+            starred,
+            cwd: cwd.clone(),
+            project_cwd: summary.project_path.clone(),
+            source_control: None,
+            active_facet,
+            active_model,
+            served_model: None,
+            reasoning_effort: None,
+            model_options: BTreeMap::new(),
+            permission_monitor: "standard".to_string(),
+            context_usage: None,
+            current_goal: None,
+            notification_autodrain: false,
+            systemic_failure: None,
+        },
+        catalog: SessionCatalogState {
+            catalog_revision: String::new(),
+            context_clear_disabled: false,
+            facets: Vec::new(),
+            models: Vec::new(),
+            model_groups: Vec::new(),
+            skills: Vec::new(),
+            subagents: Vec::new(),
+            mcp_servers: Vec::new(),
+            plugins: Vec::new(),
+        },
+        fyi_updates: Vec::new(),
+        queued_inputs: Vec::new(),
+        interrogatives: Vec::new(),
+        transcript: Vec::new(),
+        attached: SessionAttachedState {
+            jobs: Vec::new(),
+            flags: Vec::new(),
+            artifacts,
+            surfaces: Vec::new(),
+            todos: Vec::new(),
+            active_plan: None,
+        },
+    }
+}
+
+async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcError> {
+    match req {
+        BridgeRequest::GetBootstrap => {
+            let _ = refresh_fleet(inner, false).await;
+            let snapshot = build_bootstrap(inner).await?;
+            encode(snapshot)
+        }
+        BridgeRequest::ConfigureSshHosts { hosts } => {
+            let hosts = validate_ssh_hosts(hosts)?;
+            {
+                let mut store = inner
+                    .store
+                    .lock()
+                    .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?;
+                store
+                    .save_preferences(PartialClientPreferences {
+                        ssh_hosts: Some(hosts.clone()),
+                        ..PartialClientPreferences::default()
+                    })
+                    .map_err(|error| rpc_error("store_error", error.to_string()))?;
+            }
+            inner.fleet.lock().await.ssh_hosts = hosts;
+            let _ = refresh_fleet(inner, true).await;
+            let hosts = inner.fleet.lock().await.hosts.clone();
+            encode(ConfigureSshHostsResponse { hosts })
+        }
+        BridgeRequest::CreateSession {
+            host_id,
+            project_path,
+            model,
+            facet,
+            initial_prompt,
+        } => {
+            let runtime = if host_id == "local" {
+                let summary = inner
+                    .local
+                    .create_session(
+                        Path::new(&project_path),
+                        model.as_deref(),
+                        facet.as_deref(),
+                        initial_prompt.as_deref(),
+                    )
+                    .await
+                    .map_err(fleet_error_to_rpc)?;
+                match inner
+                    .local
+                    .discover_session_by_id(&summary.session_id)
+                    .await
+                    .map_err(fleet_error_to_rpc)?
+                {
+                    Some(discovered) => runtime_from_local(discovered),
+                    None => runtime_from_summary(summary, None),
+                }
+            } else if let Some(alias) = host_id.strip_prefix("ssh:") {
+                let config = ssh_config(inner, alias).await?;
+                let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+                let discovered = provider
+                    .create_session(
+                        &project_path,
+                        model.as_deref(),
+                        facet.as_deref(),
+                        initial_prompt.as_deref(),
+                    )
+                    .await
+                    .map_err(fleet_error_to_rpc)?;
+                runtime_from_ssh(discovered)
+            } else {
+                return Err(rpc_error(
+                    "invalid_argument",
+                    format!("unknown host_id: {host_id}"),
+                ));
+            };
+            let session = register_session(inner, runtime).await;
+            encode(CreateOrResumeSessionResponse { session })
+        }
+        BridgeRequest::ResumeSession {
+            host_id,
+            session_id,
+        } => {
+            let runtime = if host_id == "local" {
+                let summary = inner
+                    .local
+                    .resume_session(&session_id)
+                    .await
+                    .map_err(fleet_error_to_rpc)?;
+                match inner
+                    .local
+                    .discover_session_by_id(&summary.session_id)
+                    .await
+                    .map_err(fleet_error_to_rpc)?
+                {
+                    Some(discovered) => runtime_from_local(discovered),
+                    None => runtime_from_summary(summary, None),
+                }
+            } else if let Some(alias) = host_id.strip_prefix("ssh:") {
+                let config = ssh_config(inner, alias).await?;
+                let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+                let discovered = provider
+                    .resume_session(&session_id)
+                    .await
+                    .map_err(fleet_error_to_rpc)?;
+                runtime_from_ssh(discovered)
+            } else {
+                return Err(rpc_error(
+                    "invalid_argument",
+                    format!("unknown host_id: {host_id}"),
+                ));
+            };
+            let session = register_session(inner, runtime).await;
+            encode(CreateOrResumeSessionResponse { session })
+        }
+        BridgeRequest::ArchiveSession {
+            session_key,
+            confirmed_active_work,
+        } => {
+            let response = archive_session(inner, &session_key, confirmed_active_work).await?;
+            encode(response)
+        }
+        BridgeRequest::UndoArchiveSession { undo_token } => {
+            let response = undo_archive_session(inner, &undo_token).await?;
+            encode(response)
+        }
+        BridgeRequest::ListHistoricalSessions {
+            host_id,
+            query,
+            limit,
+        } => {
+            let entries = list_historical_sessions(inner, host_id, query, limit).await?;
+            encode(ListHistoricalSessionsResponse { entries })
+        }
+        BridgeRequest::SubscribeSession { session_key } => {
+            let runtime = current_runtime(inner, &session_key).await?;
+            if runtime.summary.lifecycle == SessionLifecycleState::Live {
+                let existing_snapshot = inner.subscriptions.lock().ok().and_then(|subscriptions| {
+                    subscriptions
+                        .get(&session_key)
+                        .map(|entry| entry.subscriber.snapshot())
+                });
+                if let Some(snapshot) = existing_snapshot {
+                    return encode(snapshot);
+                }
+                match start_live_subscription(inner, &session_key, &runtime, None).await {
+                    Ok(snapshot) => encode(snapshot),
+                    Err(error)
+                        if error.code == "transport_error" || error.code == "session_not_live" =>
+                    {
+                        let _ = refresh_fleet(inner, false).await;
+                        let refreshed = current_runtime(inner, &session_key)
+                            .await
+                            .unwrap_or(runtime);
+                        let snapshot = hydrate_stopped_snapshot(&refreshed);
+                        store_snapshot(inner, &session_key, &snapshot);
+                        encode(snapshot)
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                let snapshot = hydrate_stopped_snapshot(&runtime);
+                store_snapshot(inner, &session_key, &snapshot);
+                encode(snapshot)
+            }
+        }
+        BridgeRequest::UnsubscribeSession { session_key } => {
+            stop_subscription(inner, &session_key);
+            if let Ok(mut snapshots) = inner.snapshots.lock() {
+                snapshots.remove(&session_key);
+            }
+            encode(UnsubscribeSessionResponse { unsubscribed: true })
+        }
+        BridgeRequest::LoadOlderHistory {
+            session_key,
+            before_token,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let page = connection
+                .client
+                .get_history(Some(&before_token), None, Some(500))
+                .await
+                .map_err(client_error_to_rpc)?;
+            let raw_values = page
+                .value
+                .items
+                .iter()
+                .filter_map(|item| serde_json::to_value(item).ok())
+                .collect::<Vec<_>>();
+            let projected = project_subagent_history(&session_key, &raw_values);
+            let oldest_history_token = page.value.next_page.clone();
+            encode(LoadOlderHistoryResponse {
+                session_key,
+                prepended_items: projected.items,
+                has_older_history: oldest_history_token.is_some(),
+                oldest_history_token,
+            })
+        }
+        BridgeRequest::SendPrompt {
+            session_key,
+            client_draft_id,
+            text,
+            images,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let image_parts = images
+                .unwrap_or_default()
+                .into_iter()
+                .map(|image| PromptImagePart {
+                    media_type: image.media_type,
+                    data: image.data_base64,
+                })
+                .collect::<Vec<_>>();
+            let accepted = connection
+                .client
+                .prompt(text, image_parts)
+                .await
+                .map_err(client_error_to_rpc)?;
+            let disposition = if accepted.queued_item.is_some() {
+                PromptDisposition::Queued
+            } else {
+                PromptDisposition::Accepted
+            };
+            let queue_item_id = accepted.queued_item.as_ref().map(|item| item.id.clone());
+            let response = SendPromptResponse {
+                client_draft_id: client_draft_id.clone(),
+                disposition,
+                prompt_id: Some(accepted.prompt_id),
+                queue_item_id,
+            };
+            inner.emit_event(BridgeEvent::PromptAcknowledged {
+                session_key,
+                client_draft_id,
+                disposition,
+            });
+            encode(response)
+        }
+        BridgeRequest::DequeueNewestPrompt { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let preview = match connection.client.get_sync().await {
+                Ok(sync) => sync.value.queue.items.last().map(|item| {
+                    (
+                        item.content_preview.clone(),
+                        sync.value.queue.revision.parse::<u64>().ok(),
+                    )
+                }),
+                Err(_) => None,
+            };
+            let (content, revision) = match preview {
+                Some((content, revision)) => (content, revision),
+                None => (String::new(), None),
+            };
+            connection
+                .client
+                .dequeue_newest_prompt(&content, revision)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::CancelTurn { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let (generation, prompt_id) = match connection.client.get_sync().await {
+                Ok(sync) => {
+                    let generation = sync.value.turn.as_ref().map(|turn| turn.generation);
+                    let prompt_id = sync
+                        .value
+                        .turn
+                        .as_ref()
+                        .and_then(|turn| turn.prompt_id.clone());
+                    (generation, prompt_id)
+                }
+                Err(_) => (None, None),
+            };
+            connection
+                .client
+                .cancel_turn(generation, prompt_id.as_deref())
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::BackgroundCurrentTool { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let value = connection
+                .client
+                .background_current_tool()
+                .await
+                .map_err(client_error_to_rpc)?;
+            let promoted_job_handle = value
+                .get("promoted_job_handle")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            encode(BackgroundCurrentToolResponse {
+                promoted_job_handle,
+            })
+        }
+        BridgeRequest::RespondInterrogative {
+            session_key,
+            interrogative_id,
+            response,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .respond_interrogative_value(&interrogative_id, response)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::SetFacet { session_key, facet } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .set_facet(&facet)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::SetModel {
+            session_key,
+            model,
+            reasoning_effort,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .set_model(&model, reasoning_effort.as_deref())
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::SetModelOption {
+            session_key,
+            key,
+            value,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .set_model_option(&key, value)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::SetPermissionMonitor { session_key, mode } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .set_permission_monitor(&mode)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::SetTitle { session_key, title } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let new_title = title.clone();
+            connection
+                .client
+                .set_title(title.as_deref())
+                .await
+                .map_err(client_error_to_rpc)?;
+            if let Some(title) = new_title {
+                let mut fleet = inner.fleet.lock().await;
+                if let Some(runtime) = fleet.sessions.get_mut(&session_key) {
+                    runtime.summary.title = title;
+                }
+            }
+            inner.emit_sessions_updated().await;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::ToggleStar { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .toggle_star()
+                .await
+                .map_err(client_error_to_rpc)?;
+            {
+                let mut fleet = inner.fleet.lock().await;
+                if let Some(runtime) = fleet.sessions.get_mut(&session_key) {
+                    runtime.summary.starred = response.starred;
+                }
+            }
+            inner.emit_sessions_updated().await;
+            encode(response)
+        }
+        BridgeRequest::ClearContext { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .clear_context()
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::CompactContext {
+            session_key,
+            instructions,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .compact_context(instructions.as_deref())
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(CompactContextResponse {
+                compaction_id: response.compaction_id,
+            })
+        }
+        BridgeRequest::CancelCompact {
+            session_key,
+            compaction_id,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .cancel_compact(&compaction_id)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::RewindSession {
+            session_key,
+            target_id,
+            to_message_index,
+            domains,
+            reask_question_call_id,
+        } => {
+            let runtime = current_runtime(inner, &session_key).await?;
+            let connection = connect_runtime(inner, &runtime).await?;
+            connection
+                .client
+                .rewind(
+                    target_id.as_deref(),
+                    to_message_index,
+                    domains,
+                    reask_question_call_id.as_deref(),
+                )
+                .await
+                .map_err(client_error_to_rpc)?;
+            drop(connection);
+            stop_subscription(inner, &session_key);
+            let refreshed = current_runtime(inner, &session_key).await?;
+            if refreshed.summary.lifecycle == SessionLifecycleState::Live {
+                let snapshot = start_live_subscription(
+                    inner,
+                    &session_key,
+                    &refreshed,
+                    Some(SnapshotReplaceReason::Rewind),
+                )
+                .await?;
+                encode(snapshot)
+            } else {
+                let snapshot = hydrate_stopped_snapshot(&refreshed);
+                store_snapshot(inner, &session_key, &snapshot);
+                encode(snapshot)
+            }
+        }
+        BridgeRequest::LspStatus { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_lsp_status()
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::GetEffectiveTools { session_key, facet } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_tools_effective(facet.as_deref())
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::GoalControl {
+            session_key,
+            action,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let result = match action {
+                GoalControlAction::Set { text } => connection.client.set_goal(&text).await,
+                GoalControlAction::Pause => connection.client.pause_goal().await,
+                GoalControlAction::Resume => connection.client.resume_goal().await,
+                GoalControlAction::Clear => connection.client.clear_goal().await,
+            };
+            result.map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::SetAutodrain {
+            session_key,
+            enabled,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .set_notification_autodrain(enabled)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::ReloadDaemon { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .reload_daemon()
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::ResetShell { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .reset_shell()
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::RunLocalShell {
+            session_key,
+            command,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .local_shell(&command)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::McpControl {
+            session_key,
+            server_name,
+            action,
+            callback_url,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = client_mcp_control(
+                &connection.client,
+                &server_name,
+                action,
+                callback_url.as_deref(),
+            )
+            .await?;
+            encode(response)
+        }
+        BridgeRequest::DeleteTodo {
+            session_key,
+            todo_id,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .delete_todo(&todo_id)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::ExportSessionHtml { session_key } => {
+            let runtime = current_runtime(inner, &session_key).await?;
+            if runtime.ssh_alias.is_some() {
+                return Err(rpc_error(
+                    "unsupported_host",
+                    "HTML export is only available for local sessions",
+                ));
+            }
+            let out_dir = inner.state_dir.join("exports");
+            let path = inner
+                .local
+                .export_session_html(&runtime.summary.session_id, &out_dir)
+                .await
+                .map_err(fleet_error_to_rpc)?;
+            encode(ExportSessionHtmlResponse {
+                saved_path: path.to_string_lossy().into_owned(),
+            })
+        }
+        BridgeRequest::GetJobDetail {
+            session_key,
+            handle,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_job_detail(&handle)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::GetJobOutput {
+            session_key,
+            handle,
+            stream,
+            page_token,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_job_output(&handle, stream, page_token.as_deref())
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::GetJobResult {
+            session_key,
+            handle,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_job_result(&handle)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::CancelJob {
+            session_key,
+            handle,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            connection
+                .client
+                .cancel_job(&handle)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::GetSubagentHistory {
+            session_key,
+            handle,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_subagent_history(&handle, None, None)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::SearchSessionFiles {
+            session_key,
+            query,
+            include_ignored,
+            limit,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .search_files(&query, None, include_ignored, limit)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::ReadVfs { session_key, path } => {
+            let key = match session_key {
+                Some(key) => key,
+                None => first_live_session_key(inner).await.ok_or_else(|| {
+                    rpc_error("unknown_session", "no active session for VFS read")
+                })?,
+            };
+            let connection = connect_session(inner, &key).await?;
+            let response = connection
+                .client
+                .read_vfs(&path)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::ReadLocalImage { session_key, path } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_local_image(&path)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::ReadAttachment {
+            session_key,
+            artifact_id,
+            offset,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_attachment(&artifact_id, offset)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::OpenArtifactTicket {
+            session_key,
+            target,
+            enable_pointing_overlay,
+        } => {
+            let ticket =
+                open_artifact_ticket(inner, session_key, target, enable_pointing_overlay).await?;
+            encode(ticket)
+        }
+        BridgeRequest::GetJjDiff {
+            session_key,
+            spec,
+            paths,
+        } => {
+            let runtime = current_runtime(inner, &session_key).await?;
+            let document = if let Some(alias) = &runtime.ssh_alias {
+                let config = ssh_config(inner, alias).await?;
+                let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+                provider
+                    .jj_diff(&runtime.summary.project_path, &spec, paths.as_deref())
+                    .await
+                    .map_err(fleet_error_to_rpc)?
+            } else {
+                get_jj_diff(
+                    Path::new(&runtime.summary.project_path),
+                    &spec,
+                    paths.as_deref(),
+                )
+                .await
+                .map_err(fleet_error_to_rpc)?
+            };
+            encode(document)
+        }
+        BridgeRequest::ListFeedbackArtifacts { session_key } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let response = connection
+                .client
+                .get_feedback_artifacts()
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::SubmitFeedbackReport {
+            session_key,
+            message,
+            artifact_ids,
+            images,
+        } => {
+            let connection = connect_session(inner, &session_key).await?;
+            let images = images.unwrap_or_default();
+            let response = connection
+                .client
+                .submit_feedback_report(&message, &artifact_ids, &images)
+                .await
+                .map_err(client_error_to_rpc)?;
+            encode(response)
+        }
+        BridgeRequest::PutClientStoreEntry {
+            namespace,
+            key,
+            value,
+        } => {
+            let mut store = inner
+                .store
+                .lock()
+                .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?;
+            store
+                .put_entry(namespace, key, value)
+                .map_err(|error| rpc_error("store_error", error.to_string()))?;
+            encode(SavedAckResponse { saved: true })
+        }
+        BridgeRequest::SavePreferences { preferences } => {
+            let ssh_hosts_update = preferences.ssh_hosts.clone();
+            {
+                let mut store = inner
+                    .store
+                    .lock()
+                    .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?;
+                store
+                    .save_preferences(preferences)
+                    .map_err(|error| rpc_error("store_error", error.to_string()))?;
+            }
+            if let Some(hosts) = ssh_hosts_update {
+                let hosts = validate_ssh_hosts(hosts)?;
+                inner.fleet.lock().await.ssh_hosts = hosts;
+                let _ = refresh_fleet(inner, true).await;
+            }
+            encode(SavedAckResponse { saved: true })
+        }
+    }
+}
+
+async fn client_mcp_control(
+    client: &DaemonClient,
+    server_name: &str,
+    action: McpControlAction,
+    callback_url: Option<&str>,
+) -> Result<pt_bridge::McpControlResponse, RpcError> {
+    client
+        .mcp_control(server_name, action, callback_url)
+        .await
+        .map_err(client_error_to_rpc)
+}
+
+async fn first_live_session_key(inner: &Arc<Inner>) -> Option<String> {
+    let fleet = inner.fleet.lock().await;
+    fleet.order.iter().find_map(|key| {
+        fleet
+            .sessions
+            .get(key)
+            .filter(|runtime| runtime.summary.lifecycle == SessionLifecycleState::Live)
+            .map(|_| key.clone())
+    })
+}
+
+async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcError> {
+    let (hosts, sessions, archived_recent) = {
+        let fleet = inner.fleet.lock().await;
+        (
+            fleet.hosts.clone(),
+            fleet.sessions_vec(),
+            fleet.archived_recent.clone(),
+        )
+    };
+    let client_store = inner
+        .store
+        .lock()
+        .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?
+        .snapshot();
+    let polytoken_binary_version = polytoken_binary_version(&inner.polytoken_bin).await;
+    Ok(BootstrapSnapshot {
+        app_mode: inner.app_mode,
+        dev_ui_feedback_enabled: inner.dev_ui_feedback_enabled,
+        polytoken_binary_version,
+        hosts,
+        sessions,
+        archived_recent,
+        themes: themes::catalog_themes(),
+        slash_commands: pt_wire::builtin_slash_commands(),
+        tui_actions: pt_wire::builtin_tui_actions(),
+        tools: pt_wire::builtin_tools(),
+        client_store,
+    })
+}
+
+async fn polytoken_binary_version(bin: &Path) -> String {
+    let fallback = || pt_wire::TARGET_POLYTOKEN_VERSION.to_string();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new(bin).arg("--version").output(),
+    )
+    .await;
+    let Ok(Ok(output)) = result else {
+        return fallback();
+    };
+    if !output.status.success() {
+        return fallback();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = stdout.split_whitespace().last().unwrap_or("");
+    if version.is_empty() {
+        fallback()
+    } else {
+        version.to_string()
+    }
+}
+
+fn validate_ssh_hosts(hosts: Vec<SshHostConfig>) -> Result<Vec<SshHostConfig>, RpcError> {
+    let mut seen = HashSet::new();
+    let mut validated = Vec::new();
+    for host in hosts {
+        let alias = host.alias.trim().to_string();
+        if alias.is_empty() {
+            return Err(rpc_error("invalid_argument", "ssh alias must not be empty"));
+        }
+        if alias.contains('\0') || alias.contains('\n') || alias.contains('\r') {
+            return Err(rpc_error(
+                "invalid_argument",
+                "ssh alias contains control bytes",
+            ));
+        }
+        if alias.starts_with('-') {
+            return Err(rpc_error(
+                "invalid_argument",
+                "ssh alias must not start with '-'",
+            ));
+        }
+        if !seen.insert(alias.clone()) {
+            continue;
+        }
+        validated.push(SshHostConfig {
+            alias,
+            polytoken_bin: host.polytoken_bin,
+            data_path: host.data_path,
+        });
+    }
+    Ok(validated)
+}
+
+async fn register_session(inner: &Arc<Inner>, runtime: SessionRuntime) -> SessionSummary {
+    let key = runtime.summary.session_key.clone();
+    let summary = runtime.summary.clone();
+    {
+        let mut fleet = inner.fleet.lock().await;
+        let mut archived_tokens = Vec::new();
+        fleet.archived_recent.retain(|entry| {
+            if entry.session_key == key {
+                archived_tokens.push(entry.undo_token.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for token in archived_tokens {
+            fleet.archived_runtimes.remove(&token);
+        }
+        if fleet.sessions.contains_key(&key) {
+            fleet.sessions.insert(key, runtime);
+        } else {
+            fleet.order.push(key.clone());
+            fleet.sessions.insert(key, runtime);
+        }
+    }
+    inner.emit_sessions_updated().await;
+    summary
+}
+
+async fn live_risk_for(client: &DaemonClient) -> Result<Option<ArchiveRiskSummary>, RpcError> {
+    let alive = match tokio::time::timeout(Duration::from_secs(2), client.get_health()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(ClientError::Transport(_))) => false,
+        Ok(Err(_)) => true,
+        Err(_) => true,
+    };
+    if !alive {
+        return Ok(None);
+    }
+    let state = tokio::time::timeout(Duration::from_secs(3), client.get_state())
+        .await
+        .map_err(|_| rpc_error("timeout", "state query timed out"))?
+        .map_err(client_error_to_rpc)?;
+    let jobs = tokio::time::timeout(Duration::from_secs(3), client.get_jobs())
+        .await
+        .map_err(|_| rpc_error("timeout", "jobs query timed out"))?
+        .map_err(client_error_to_rpc)?;
+    let mut at_risk_items = Vec::new();
+    if state.value.turn_in_flight {
+        at_risk_items.push("active turn".to_string());
+    }
+    let pending = state.value.pending_interrogatives.len();
+    if pending > 0 {
+        at_risk_items.push(format!(
+            "{pending} pending interrogative{}",
+            plural(pending)
+        ));
+    }
+    let active_jobs = jobs
+        .iter()
+        .filter(|job| job_is_active(&job.status) && job.job_kind != "service")
+        .count();
+    if active_jobs > 0 {
+        at_risk_items.push(format!("{active_jobs} running job{}", plural(active_jobs)));
+    }
+    let active_services = jobs
+        .iter()
+        .filter(|job| job_is_active(&job.status) && job.job_kind == "service")
+        .count();
+    if active_services > 0 {
+        at_risk_items.push(format!(
+            "{active_services} active service{}",
+            plural(active_services)
+        ));
+    }
+    Ok(Some(ArchiveRiskSummary {
+        requires_double_confirm: !at_risk_items.is_empty(),
+        at_risk_items,
+    }))
+}
+
+async fn verify_shutdown(
+    client: &DaemonClient,
+    pid: Option<u32>,
+    timeout_duration: Duration,
+) -> ShutdownVerification {
+    let deadline = Instant::now() + timeout_duration;
+    let (last_health_alive, last_pid_alive) = loop {
+        let health_alive =
+            match tokio::time::timeout(Duration::from_millis(400), client.get_health()).await {
+                Ok(Ok(_)) => true,
+                Ok(Err(ClientError::Transport(_))) => false,
+                Ok(Err(_)) => true,
+                Err(_) => true,
+            };
+        let pid_alive = pid.map(process_alive).unwrap_or(false);
+        if !health_alive && !pid_alive {
+            return ShutdownVerification {
+                outcome: ArchiveStopOutcome::Stopped,
+                detail: None,
+            };
+        }
+        if Instant::now() >= deadline {
+            break (health_alive, pid_alive);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+    if last_health_alive {
+        let detail = match pid {
+            Some(pid) => format!("daemon still responds to /health after terminate (pid {pid})"),
+            None => "daemon still responds to /health after terminate".to_string(),
+        };
+        ShutdownVerification {
+            outcome: ArchiveStopOutcome::StopFailed,
+            detail: Some(detail),
+        }
+    } else {
+        let detail = match pid {
+            Some(pid) if last_pid_alive => {
+                format!("daemon /health stopped responding but process {pid} is still alive")
+            }
+            _ => "daemon shutdown could not be verified".to_string(),
+        };
+        ShutdownVerification {
+            outcome: ArchiveStopOutcome::StopUncertain,
+            detail: Some(detail),
+        }
+    }
+}
+
+async fn archive_session(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    confirmed_active_work: bool,
+) -> Result<ArchiveSessionResponse, RpcError> {
+    let runtime = current_runtime(inner, session_key).await?;
+    let connection = match connect_runtime(inner, &runtime).await {
+        Ok(connection) => Some(connection),
+        Err(error) if error.code == "session_not_live" => None,
+        Err(error) => return Err(error),
+    };
+    let (stop_outcome, stop_detail) = match &connection {
+        Some(connection) => match live_risk_for(&connection.client).await? {
+            None => (ArchiveStopOutcome::Stopped, None),
+            Some(risk) => {
+                if !confirmed_active_work && risk.requires_double_confirm {
+                    let session = {
+                        let mut fleet = inner.fleet.lock().await;
+                        if let Some(entry) = fleet.sessions.get_mut(session_key) {
+                            entry.summary.archive_risk = risk.clone();
+                            entry.summary.clone()
+                        } else {
+                            let mut summary = runtime.summary.clone();
+                            summary.archive_risk = risk.clone();
+                            summary
+                        }
+                    };
+                    inner.emit_sessions_updated().await;
+                    return Ok(ArchiveSessionResponse::ActiveWorkUnconfirmed {
+                        reason: ArchiveRejectReason::ActiveWorkUnconfirmed,
+                        archive_risk: risk,
+                        session,
+                    });
+                }
+                let terminate_error = match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    connection.client.terminate(),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(_) => Some("terminate request timed out".to_string()),
+                };
+                let pid = if runtime.ssh_alias.is_some() {
+                    None
+                } else {
+                    runtime.record.as_ref().and_then(|record| record.pid)
+                };
+                let verification =
+                    verify_shutdown(&connection.client, pid, Duration::from_secs(5)).await;
+                let detail = match verification.outcome {
+                    ArchiveStopOutcome::Stopped => None,
+                    _ => match (verification.detail, terminate_error) {
+                        (Some(detail), Some(error)) => {
+                            Some(format!("{detail}; terminate error: {error}"))
+                        }
+                        (Some(detail), None) => Some(detail),
+                        (None, Some(error)) => Some(error),
+                        (None, None) => None,
+                    },
+                };
+                (verification.outcome, detail)
+            }
+        },
+        None => (ArchiveStopOutcome::Stopped, None),
+    };
+    drop(connection);
+    let undo_token = uuid::Uuid::new_v4().to_string();
+    let summary = runtime.summary.clone();
+    let archived = ArchivedSessionEntry {
+        undo_token: undo_token.clone(),
+        session_key: summary.session_key.clone(),
+        host_id: summary.host_id.clone(),
+        session_id: summary.session_id.clone(),
+        project_path: summary.project_path.clone(),
+        project_name: summary.project_name.clone(),
+        title: summary.title.clone(),
+        archived_at_ms: now_ms(),
+        stop_outcome,
+        stop_detail,
+    };
+    let response = {
+        let mut fleet = inner.fleet.lock().await;
+        let removed = fleet.sessions.remove(session_key);
+        fleet.order.retain(|key| key != session_key);
+        fleet.archived_recent.insert(0, archived.clone());
+        fleet
+            .archived_runtimes
+            .insert(undo_token, removed.unwrap_or(runtime));
+        ArchiveSessionResponse::Accepted {
+            archived,
+            sessions: fleet.sessions_vec(),
+            archived_recent: fleet.archived_recent.clone(),
+        }
+    };
+    stop_subscription(inner, session_key);
+    if let Ok(mut snapshots) = inner.snapshots.lock() {
+        snapshots.remove(session_key);
+    }
+    inner.emit_sessions_updated().await;
+    Ok(response)
+}
+
+async fn undo_archive_session(
+    inner: &Arc<Inner>,
+    undo_token: &str,
+) -> Result<UndoArchiveSessionResponse, RpcError> {
+    let response = {
+        let mut fleet = inner.fleet.lock().await;
+        let Some(position) = fleet
+            .archived_recent
+            .iter()
+            .position(|entry| entry.undo_token == undo_token)
+        else {
+            return Err(rpc_error(
+                "unknown_archive_token",
+                format!("unknown archive token: {undo_token}"),
+            ));
+        };
+        let entry = fleet.archived_recent.remove(position);
+        let mut runtime = fleet
+            .archived_runtimes
+            .remove(undo_token)
+            .unwrap_or_else(|| runtime_from_archived(&entry));
+        runtime.summary.session_key = entry.session_key.clone();
+        runtime.summary.host_id = entry.host_id.clone();
+        runtime.summary.session_id = entry.session_id.clone();
+        runtime.summary.project_path = entry.project_path.clone();
+        runtime.summary.project_name = entry.project_name.clone();
+        runtime.summary.title = entry.title.clone();
+        runtime.summary.lifecycle = SessionLifecycleState::Stopped;
+        runtime.summary.activity = empty_activity();
+        runtime.summary.warm_cache = WarmCacheStatus::UnknownOrCold { pause_reason: None };
+        runtime.summary.archive_risk = empty_risk();
+        let restored = runtime.summary.clone();
+        let key = restored.session_key.clone();
+        if !fleet.order.contains(&key) {
+            fleet.order.push(key.clone());
+        }
+        fleet.sessions.insert(key, runtime);
+        UndoArchiveSessionResponse {
+            restored_session: restored,
+            sessions: fleet.sessions_vec(),
+            archived_recent: fleet.archived_recent.clone(),
+        }
+    };
+    stop_subscription(inner, &response.restored_session.session_key);
+    if let Ok(mut snapshots) = inner.snapshots.lock() {
+        snapshots.remove(&response.restored_session.session_key);
+    }
+    inner.emit_sessions_updated().await;
+    Ok(response)
+}
+
+async fn list_historical_sessions(
+    inner: &Arc<Inner>,
+    host_id: Option<String>,
+    query: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<HistoricalSessionEntry>, RpcError> {
+    let mut entries = Vec::new();
+    let include_local = host_id.as_deref().map(|id| id == "local").unwrap_or(true);
+    if include_local {
+        let local_entries = inner
+            .local
+            .list_historical_sessions(query.as_deref(), None)
+            .await
+            .map_err(fleet_error_to_rpc)?;
+        entries.extend(local_entries);
+    }
+    let ssh_configs = inner.fleet.lock().await.ssh_hosts.clone();
+    for config in ssh_configs {
+        let host_key = format!("ssh:{}", config.alias);
+        if let Some(filter) = &host_id {
+            if filter != &host_key {
+                continue;
+            }
+        }
+        let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+        let discovered = tokio::time::timeout(Duration::from_secs(5), provider.discover_sessions())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if let Some(sessions) = discovered {
+            for session in sessions {
+                let runtime = runtime_from_ssh(session);
+                let summary = &runtime.summary;
+                if let Some(query) = query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+                    if !matches_query(
+                        query,
+                        &[
+                            &summary.title,
+                            &summary.project_path,
+                            &summary.project_name,
+                            &summary.session_id,
+                        ],
+                    ) {
+                        continue;
+                    }
+                }
+                entries.push(HistoricalSessionEntry {
+                    host_id: summary.host_id.clone(),
+                    session_id: summary.session_id.clone(),
+                    project_path: summary.project_path.clone(),
+                    project_name: summary.project_name.clone(),
+                    title: summary.title.clone(),
+                    starred: summary.starred,
+                    last_active_at: summary.started_at.clone(),
+                    is_live: summary.lifecycle == SessionLifecycleState::Live,
+                });
+            }
+        }
+    }
+    entries.sort_by(|left, right| {
+        right
+            .last_active_at
+            .cmp(&left.last_active_at)
+            .then_with(|| left.title.cmp(&right.title))
+            .then_with(|| left.session_id.cmp(&right.session_id))
+    });
+    if let Some(limit) = limit {
+        entries.truncate(limit as usize);
+    }
+    Ok(entries)
+}
+
+async fn open_artifact_ticket(
+    inner: &Arc<Inner>,
+    session_key: String,
+    target: ArtifactTicketTarget,
+    enable_pointing_overlay: Option<bool>,
+) -> Result<ArtifactSandboxTicket, RpcError> {
+    let runtime = current_runtime(inner, &session_key).await?;
+    let overlay = enable_pointing_overlay.unwrap_or(false);
+    let frame_nonce = uuid::Uuid::new_v4().to_string();
+    let ticket = uuid::Uuid::new_v4().to_string();
+    let port = inner.sandbox.port();
+    match target {
+        ArtifactTicketTarget::File { path } => {
+            let (content_kind, layout, raw_text, payload) = if runtime.ssh_alias.is_some() {
+                let bytes = read_remote_artifact(inner, &runtime, &path).await?;
+                let (content_kind, layout, raw_text) =
+                    sandbox::classify_file(Path::new(&path), &bytes);
+                (
+                    content_kind,
+                    layout,
+                    raw_text,
+                    FilePayload::InMemory { bytes },
+                )
+            } else {
+                let resolved = resolve_local_artifact(
+                    &runtime,
+                    &inner.state_dir,
+                    &inner.polytoken_data_dir,
+                    &path,
+                )?;
+                let (content_kind, layout, raw_text) =
+                    sandbox::classify_file(&resolved.path, &resolved.bytes);
+                let payload = FilePayload::Local(LocalFilePolicy {
+                    path: resolved.path,
+                    main_roots: resolved.main_roots,
+                    subasset_roots: resolved.subasset_roots,
+                    deny_prefixes: resolved.deny_prefixes,
+                    scratch_root: resolved.scratch_root,
+                });
+                (content_kind, layout, raw_text, payload)
+            };
+            inner.sandbox.insert(
+                ticket.clone(),
+                TicketState {
+                    frame_nonce: frame_nonce.clone(),
+                    enable_pointing_overlay: overlay,
+                    target: TicketTarget::File { payload, layout },
+                },
+            );
+            let sandbox_url = format!("http://127.0.0.1:{port}/sandbox/{ticket}/index.html");
+            Ok(ArtifactSandboxTicket {
+                sandbox_url,
+                frame_nonce,
+                content_kind,
+                raw_text,
+            })
+        }
+        ArtifactTicketTarget::PluginSurface {
+            plugin,
+            surface_id: _,
+            http_path,
+        } => {
+            if plugin.trim().is_empty() {
+                return Err(rpc_error(
+                    "invalid_argument",
+                    "plugin name must not be empty",
+                ));
+            }
+            let url_path = normalize_surface_http_path(&http_path)?;
+            let content_kind = SandboxContentKind::PluginSurface;
+            inner.sandbox.insert(
+                ticket.clone(),
+                TicketState {
+                    frame_nonce: frame_nonce.clone(),
+                    enable_pointing_overlay: overlay,
+                    target: TicketTarget::PluginSurface {
+                        session_key,
+                        plugin,
+                    },
+                },
+            );
+            let sandbox_url = format!("http://127.0.0.1:{port}/sandbox/{ticket}/{url_path}");
+            Ok(ArtifactSandboxTicket {
+                sandbox_url,
+                frame_nonce,
+                content_kind,
+                raw_text: None,
+            })
+        }
+    }
+}
+
+fn runtime_declared_cwds(runtime: &SessionRuntime) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let Some(session_dir) = &runtime.session_dir else {
+        return paths;
+    };
+    let Ok(raw) = std::fs::read_to_string(session_dir.join("session.json")) else {
+        return paths;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return paths;
+    };
+    for key in ["cwd", "project_cwd"] {
+        if let Some(path) = value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            paths.push(PathBuf::from(path));
+        }
+    }
+    paths
+}
+
+struct ResolvedLocalArtifact {
+    path: PathBuf,
+    main_roots: Vec<PathBuf>,
+    subasset_roots: Vec<PathBuf>,
+    deny_prefixes: Vec<PathBuf>,
+    scratch_root: Option<PathBuf>,
+    bytes: Vec<u8>,
+}
+
+fn resolve_local_artifact(
+    runtime: &SessionRuntime,
+    state_dir: &Path,
+    data_dir: &Path,
+    raw: &str,
+) -> Result<ResolvedLocalArtifact, RpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(artifact_error(
+            "invalid_artifact_path",
+            "artifact path is empty or invalid",
+        ));
+    }
+    let raw_path = Path::new(trimmed);
+    for component in raw_path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(artifact_error(
+                "artifact_access_denied",
+                "path traversal is not allowed",
+            ));
+        }
+    }
+    let scratch_dir = runtime.session_dir.as_ref().map(|dir| dir.join("scratch"));
+    let scratch_root = scratch_dir
+        .as_deref()
+        .and_then(|dir| std::fs::canonicalize(dir).ok());
+    let mut root_paths: Vec<PathBuf> = Vec::new();
+    if let Some(scratch) = &scratch_dir {
+        root_paths.push(scratch.clone());
+    }
+    if !runtime.summary.project_path.trim().is_empty() {
+        root_paths.push(PathBuf::from(&runtime.summary.project_path));
+    }
+    for cwd in runtime_declared_cwds(runtime) {
+        if !root_paths.contains(&cwd) {
+            root_paths.push(cwd);
+        }
+    }
+    let mut main_roots = Vec::new();
+    for root_path in &root_paths {
+        let Ok(canonical) = std::fs::canonicalize(root_path) else {
+            continue;
+        };
+        if !main_roots.contains(&canonical) {
+            main_roots.push(canonical);
+        }
+    }
+    let sessions_v1 = data_dir.join("sessions-v1");
+    let deny_prefixes = vec![
+        std::fs::canonicalize(state_dir).unwrap_or_else(|_| absolute_path(state_dir)),
+        std::fs::canonicalize(&sessions_v1).unwrap_or_else(|_| absolute_path(&sessions_v1)),
+    ];
+    let candidates: Vec<PathBuf> = if raw_path.is_absolute() {
+        vec![raw_path.to_path_buf()]
+    } else {
+        root_paths.iter().map(|root| root.join(raw_path)).collect()
+    };
+    let mut last_error: Option<String> = None;
+    for candidate in candidates {
+        let canonical = match std::fs::canonicalize(&candidate) {
+            Ok(path) => path,
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
+        };
+        if !canonical.is_file() {
+            last_error = Some("artifact is not a regular file".to_string());
+            continue;
+        }
+        if sandbox::check_allowed(
+            &canonical,
+            &main_roots,
+            &deny_prefixes,
+            scratch_root.as_deref(),
+        )
+        .is_err()
+        {
+            return Err(artifact_error(
+                "artifact_access_denied",
+                "artifact path is outside allowed roots",
+            ));
+        }
+        let bytes = std::fs::read(&canonical)
+            .map_err(|error| artifact_error("artifact_read_failed", error.to_string()))?;
+        let subasset_root = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| canonical.clone());
+        return Ok(ResolvedLocalArtifact {
+            path: canonical,
+            main_roots,
+            subasset_roots: vec![subasset_root],
+            deny_prefixes,
+            scratch_root,
+            bytes,
+        });
+    }
+    Err(artifact_error(
+        "artifact_not_found",
+        last_error.unwrap_or_else(|| "artifact file not found".to_string()),
+    ))
+}
+
+async fn read_remote_artifact(
+    inner: &Arc<Inner>,
+    runtime: &SessionRuntime,
+    raw: &str,
+) -> Result<Vec<u8>, RpcError> {
+    let alias = runtime
+        .ssh_alias
+        .as_ref()
+        .ok_or_else(|| rpc_error("invalid_host", "session is not remote"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(artifact_error(
+            "invalid_artifact_path",
+            "artifact path is empty or invalid",
+        ));
+    }
+    let raw_path = Path::new(trimmed);
+    for component in raw_path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(artifact_error(
+                "artifact_access_denied",
+                "path traversal is not allowed",
+            ));
+        }
+    }
+    let config = ssh_config(inner, alias).await?;
+    let data_path = config
+        .data_path
+        .unwrap_or_else(|| "~/.local/share/polytoken".to_string());
+    let data_root = data_path.trim_end_matches('/').to_string();
+    let sessions_root = format!("{data_root}/sessions-v1");
+    let remote_scratch = format!("{sessions_root}/{}/scratch", runtime.summary.session_id);
+    let remote_project = runtime
+        .summary
+        .project_path
+        .trim_end_matches('/')
+        .to_string();
+    let allowed_prefixes: Vec<String> = [remote_scratch.clone(), remote_project.clone()]
+        .into_iter()
+        .filter(|prefix| !prefix.is_empty())
+        .collect();
+    let candidates: Vec<String> = if trimmed.starts_with('/') {
+        vec![trimmed.to_string()]
+    } else {
+        let mut candidates = Vec::new();
+        if !remote_scratch.is_empty() {
+            candidates.push(format!("{remote_scratch}/{trimmed}"));
+        }
+        if !remote_project.is_empty() {
+            candidates.push(format!("{remote_project}/{trimmed}"));
+        }
+        candidates
+    };
+    for candidate in candidates {
+        if candidate
+            .split('/')
+            .any(|segment| segment.eq_ignore_ascii_case("credential.json"))
+        {
+            return Err(artifact_error(
+                "artifact_access_denied",
+                "credential files are not accessible",
+            ));
+        }
+        let allowed = allowed_prefixes
+            .iter()
+            .any(|prefix| candidate == *prefix || candidate.starts_with(&format!("{prefix}/")));
+        if !allowed {
+            return Err(artifact_error(
+                "artifact_access_denied",
+                "artifact path is outside allowed roots",
+            ));
+        }
+        let in_scratch =
+            candidate == remote_scratch || candidate.starts_with(&format!("{remote_scratch}/"));
+        if !in_scratch
+            && (candidate == sessions_root || candidate.starts_with(&format!("{sessions_root}/")))
+        {
+            return Err(artifact_error(
+                "artifact_access_denied",
+                "session metadata is not accessible",
+            ));
+        }
+        let command = format!("cat -- {}", shell_quote(&candidate));
+        let output = inner
+            .ssh_runner
+            .run_command(alias, &command)
+            .await
+            .map_err(fleet_error_to_rpc)?;
+        if output.status == Some(0) {
+            return Ok(output.stdout.into_bytes());
+        }
+    }
+    Err(artifact_error(
+        "artifact_not_found",
+        "remote artifact file not found",
+    ))
+}
+
+fn normalize_surface_http_path(raw: &str) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    let base = if trimmed.is_empty() {
+        "index.html"
+    } else {
+        trimmed
+    };
+    let base = base.trim_start_matches('/');
+    let (path_part, query_part) = match base.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (base, None),
+    };
+    let path_part = if path_part.is_empty() {
+        "index.html"
+    } else {
+        path_part
+    };
+    if path_part.contains('\0') {
+        return Err(rpc_error("invalid_argument", "invalid plugin surface path"));
+    }
+    for component in Path::new(path_part).components() {
+        match component {
+            Component::Normal(name) => {
+                if name.to_string_lossy().is_empty() {
+                    return Err(rpc_error("invalid_argument", "invalid plugin surface path"));
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(rpc_error(
+                    "invalid_argument",
+                    "plugin surface path must not traverse directories",
+                ));
+            }
+        }
+    }
+    let encoded = encode_url_path(path_part);
+    let full = match query_part {
+        Some(query) => format!("{encoded}?{query}"),
+        None => encoded,
+    };
+    Ok(full)
+}
+
+fn encode_url_path(path: &str) -> String {
+    path.split('/')
+        .map(percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn shell_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+fn job_is_active(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "running"
+            | "queued"
+            | "reserved"
+            | "pending"
+            | "starting"
+            | "reconnecting"
+            | "in_progress"
+            | "stopping"
+    )
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if result == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_alive(pid: u32) -> bool {
+    let _ = pid;
+    true
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut haystack_chars = haystack.chars();
+    needle
+        .chars()
+        .all(|needle_char| haystack_chars.any(|hay_char| hay_char == needle_char))
+}
+
+fn matches_query(query: &str, fields: &[&str]) -> bool {
+    let needle = query.to_ascii_lowercase();
+    let haystack = fields
+        .iter()
+        .map(|field| field.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    haystack.contains(&needle) || is_subsequence(&needle, &haystack)
+}

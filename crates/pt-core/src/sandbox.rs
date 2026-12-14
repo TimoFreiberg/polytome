@@ -1,0 +1,907 @@
+//! Isolated loopback sandbox server for untrusted artifacts and plugin surfaces.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock as StdRwLock, Weak};
+
+use axum::{
+    body::Body,
+    extract::{Path as AxumPath, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
+    response::Response,
+    routing::any,
+    Router,
+};
+use pt_bridge::SandboxContentKind;
+
+use crate::core::Inner;
+
+const FILE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'";
+const PLUGIN_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'";
+
+const BASE_STYLE: &str = "html,body{margin:0;padding:18px;background:#fcfaf5;color:#302f2a;font-family:system-ui,-apple-system,sans-serif;line-height:1.5}pre{white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}h1,h2,h3{line-height:1.25}code{background:#eceae3;padding:1px 4px;border-radius:4px}.image-wrap{display:flex;justify-content:center}img{max-width:100%;height:auto}";
+
+const POINT_SCRIPT_TEMPLATE: &str = r##"(function(){
+  var nonce=__NONCE__;
+  var enabled=false;
+  var hovered=null;
+  var style=document.createElement("style");
+  style.textContent=".__pt_hover{outline:2px solid #e5c486 !important;outline-offset:2px !important;cursor:crosshair !important}";
+  if (document.head) document.head.appendChild(style);
+  function clearHover(){ if (hovered) { hovered.classList.remove("__pt_hover"); hovered=null; } }
+  function pick(el){
+    var parts=[];
+    var node=el;
+    while (node && node.nodeType===1 && parts.length<6) {
+      var tag=node.tagName.toLowerCase();
+      var id=node.id?("#"+node.id):"";
+      var cls=(node.classList && node.classList.length)?("."+Array.prototype.slice.call(node.classList).filter(function(c){return c!=="__pt_hover";}).join(".")):"";
+      parts.unshift(tag+id+cls);
+      node=node.parentElement;
+    }
+    return parts.join(" > ");
+  }
+  window.addEventListener("message", function(ev){
+    var d=ev.data;
+    if (!d || d.kind!=="pt_point_mode" || d.frame_nonce!==nonce) return;
+    enabled=!!d.enabled;
+    if (!enabled) clearHover();
+    document.documentElement.style.cursor=enabled?"crosshair":"";
+  });
+  document.addEventListener("pointerover", function(ev){
+    if (!enabled) return;
+    var el=ev.target && ev.target.nodeType===1 ? ev.target : null;
+    if (!el) return;
+    if (hovered!==el) { clearHover(); hovered=el; el.classList.add("__pt_hover"); }
+  }, true);
+  document.addEventListener("click", function(ev){
+    if (!enabled) return;
+    var el=ev.target && ev.target.nodeType===1 ? ev.target : document.body;
+    if (!el) return;
+    ev.preventDefault();
+    if (ev.stopPropagation) ev.stopPropagation();
+    if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+    var r=el.getBoundingClientRect();
+    var tag=el.tagName?el.tagName.toLowerCase():"element";
+    var text=(el.innerText||el.textContent||"").toString().slice(0,20000);
+    try {
+      window.parent.postMessage({
+        kind:"pt_sandbox_point",
+        frame_nonce:nonce,
+        selector:(pick(el)||tag).slice(0,500),
+        tag:tag,
+        text_quote:text,
+        rect:{x:r.x,y:r.y,width:r.width,height:r.height}
+      },"*");
+    } catch (e) {}
+  }, true);
+  document.addEventListener("auxclick", function(ev){ if (enabled) { ev.preventDefault(); ev.stopPropagation(); } }, true);
+  document.addEventListener("submit", function(ev){ if (enabled) { ev.preventDefault(); ev.stopPropagation(); } }, true);
+})();"##;
+
+#[derive(Debug, Clone)]
+pub(crate) struct TicketState {
+    pub frame_nonce: String,
+    pub enable_pointing_overlay: bool,
+    pub target: TicketTarget,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TicketTarget {
+    File {
+        payload: FilePayload,
+        layout: FileLayout,
+    },
+    PluginSurface {
+        session_key: String,
+        plugin: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum FilePayload {
+    Local(LocalFilePolicy),
+    InMemory { bytes: Vec<u8> },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LocalFilePolicy {
+    pub path: PathBuf,
+    pub main_roots: Vec<PathBuf>,
+    pub subasset_roots: Vec<PathBuf>,
+    pub deny_prefixes: Vec<PathBuf>,
+    pub scratch_root: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileLayout {
+    Html,
+    Markdown,
+    Text,
+    Image { mime: &'static str },
+}
+
+pub(crate) struct SandboxState {
+    port: u16,
+    tickets: Arc<StdRwLock<HashMap<String, TicketState>>>,
+}
+
+impl SandboxState {
+    pub(crate) fn new(port: u16) -> Self {
+        Self {
+            port,
+            tickets: Arc::new(StdRwLock::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn tickets(&self) -> Arc<StdRwLock<HashMap<String, TicketState>>> {
+        self.tickets.clone()
+    }
+
+    pub(crate) fn insert(&self, ticket: String, state: TicketState) {
+        if let Ok(mut map) = self.tickets.write() {
+            map.insert(ticket, state);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SandboxContext {
+    pub tickets: Arc<StdRwLock<HashMap<String, TicketState>>>,
+    pub core: Weak<Inner>,
+}
+
+pub(crate) async fn serve(listener: tokio::net::TcpListener, context: SandboxContext) {
+    let app = Router::new()
+        .route("/sandbox/{ticket}", any(handle_root))
+        .route("/sandbox/{ticket}/{*subpath}", any(handle_subpath))
+        .with_state(context);
+    let _ = axum::serve(listener, app).await;
+}
+
+async fn handle_root(
+    State(ctx): State<SandboxContext>,
+    AxumPath(ticket): AxumPath<String>,
+    req: Request,
+) -> Response {
+    serve_ticket(ctx, ticket, "index.html".to_string(), req).await
+}
+
+async fn handle_subpath(
+    State(ctx): State<SandboxContext>,
+    AxumPath((ticket, subpath)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    serve_ticket(ctx, ticket, subpath, req).await
+}
+
+async fn serve_ticket(
+    ctx: SandboxContext,
+    ticket: String,
+    subpath: String,
+    req: Request,
+) -> Response {
+    let ticket_state = ctx
+        .tickets
+        .read()
+        .ok()
+        .and_then(|map| map.get(&ticket).cloned());
+    let Some(ticket_state) = ticket_state else {
+        return text_response(StatusCode::NOT_FOUND, "Unknown sandbox ticket", FILE_CSP);
+    };
+    let normalized = subpath.trim_start_matches('/');
+    let normalized = if normalized.is_empty() {
+        "index.html"
+    } else {
+        normalized
+    };
+    match &ticket_state.target {
+        TicketTarget::File { payload, layout } => {
+            let method = req.method().clone();
+            if method != Method::GET && method != Method::HEAD {
+                return text_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "Method not allowed",
+                    FILE_CSP,
+                );
+            }
+            serve_file(
+                &ticket_state,
+                payload,
+                *layout,
+                normalized,
+                method == Method::HEAD,
+            )
+            .await
+        }
+        TicketTarget::PluginSurface {
+            session_key,
+            plugin,
+            ..
+        } => serve_plugin(&ctx, &ticket_state, session_key, plugin, normalized, req).await,
+    }
+}
+
+async fn serve_file(
+    state: &TicketState,
+    payload: &FilePayload,
+    layout: FileLayout,
+    subpath: &str,
+    head: bool,
+) -> Response {
+    if subpath.is_empty() || subpath == "index.html" {
+        let bytes = match read_payload(payload).await {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+        let body = match layout {
+            FileLayout::Html => {
+                let html = String::from_utf8_lossy(&bytes).into_owned();
+                if state.enable_pointing_overlay {
+                    inject_pointing_script(&html, &state.frame_nonce)
+                } else {
+                    html
+                }
+            }
+            FileLayout::Markdown | FileLayout::Text | FileLayout::Image { .. } => {
+                render_wrapper_html(
+                    layout,
+                    &bytes,
+                    state.enable_pointing_overlay,
+                    &state.frame_nonce,
+                )
+            }
+        };
+        return html_response(StatusCode::OK, body, head, FILE_CSP);
+    }
+    match layout {
+        FileLayout::Html => {
+            let FilePayload::Local(policy) = payload else {
+                return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP);
+            };
+            let resolved = match resolve_subasset(policy, subpath) {
+                Ok(path) => path,
+                Err(SubassetError::Denied) => {
+                    return text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP);
+                }
+                Err(SubassetError::Missing) => {
+                    return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP);
+                }
+            };
+            let bytes = match tokio::fs::read(&resolved).await {
+                Ok(bytes) => bytes,
+                Err(_) => return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP),
+            };
+            let mime = mime_for_path(&resolved);
+            let bytes = if mime.starts_with("text/html") {
+                let html = String::from_utf8_lossy(&bytes).into_owned();
+                let html = if state.enable_pointing_overlay {
+                    inject_pointing_script(&html, &state.frame_nonce)
+                } else {
+                    html
+                };
+                html.into_bytes()
+            } else {
+                bytes
+            };
+            let content_type = if mime.starts_with("text/")
+                || mime == "application/javascript"
+                || mime == "application/json"
+            {
+                format!("{mime}; charset=utf-8")
+            } else {
+                mime.to_string()
+            };
+            let body = if head { Vec::new() } else { bytes };
+            build_response(StatusCode::OK, &content_type, body, FILE_CSP)
+        }
+        _ => text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP),
+    }
+}
+
+async fn read_payload(payload: &FilePayload) -> Result<Vec<u8>, Response> {
+    match payload {
+        FilePayload::InMemory { bytes } => Ok(bytes.clone()),
+        FilePayload::Local(policy) => {
+            let canonical = match std::fs::canonicalize(&policy.path) {
+                Ok(path) => path,
+                Err(_) => return Err(text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP)),
+            };
+            if check_allowed(
+                &canonical,
+                &policy.main_roots,
+                &policy.deny_prefixes,
+                policy.scratch_root.as_deref(),
+            )
+            .is_err()
+            {
+                return Err(text_response(StatusCode::FORBIDDEN, "Forbidden", FILE_CSP));
+            }
+            match tokio::fs::read(&canonical).await {
+                Ok(bytes) => Ok(bytes),
+                Err(_) => Err(text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP)),
+            }
+        }
+    }
+}
+
+enum SubassetError {
+    Denied,
+    Missing,
+}
+
+fn resolve_subasset(policy: &LocalFilePolicy, subpath: &str) -> Result<PathBuf, SubassetError> {
+    if subpath.is_empty() || subpath.contains('\0') || subpath.contains('\\') {
+        return Err(SubassetError::Denied);
+    }
+    let relative = Path::new(subpath);
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                if name
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("credential.json")
+                {
+                    return Err(SubassetError::Denied);
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err(SubassetError::Denied),
+        }
+    }
+    let Some(root) = policy.subasset_roots.first() else {
+        return Err(SubassetError::Missing);
+    };
+    let candidate = root.join(relative);
+    let canonical = std::fs::canonicalize(&candidate).map_err(|_| SubassetError::Missing)?;
+    if !canonical.is_file() {
+        return Err(SubassetError::Missing);
+    }
+    check_allowed(
+        &canonical,
+        &policy.subasset_roots,
+        &policy.deny_prefixes,
+        policy.scratch_root.as_deref(),
+    )
+    .map_err(|_| SubassetError::Denied)?;
+    Ok(canonical)
+}
+
+pub(crate) fn check_allowed(
+    candidate: &Path,
+    roots: &[PathBuf],
+    deny_prefixes: &[PathBuf],
+    scratch_root: Option<&Path>,
+) -> Result<(), ()> {
+    if candidate.components().any(|component| match component {
+        Component::Normal(name) => name
+            .to_string_lossy()
+            .eq_ignore_ascii_case("credential.json"),
+        _ => false,
+    }) {
+        return Err(());
+    }
+    if !roots.iter().any(|root| candidate.starts_with(root)) {
+        return Err(());
+    }
+    let in_scratch = scratch_root.is_some_and(|scratch| candidate.starts_with(scratch));
+    if !in_scratch
+        && deny_prefixes
+            .iter()
+            .any(|prefix| candidate.starts_with(prefix))
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+async fn serve_plugin(
+    ctx: &SandboxContext,
+    state: &TicketState,
+    session_key: &str,
+    plugin: &str,
+    subpath: &str,
+    req: Request,
+) -> Response {
+    if !valid_plugin_subpath(subpath) {
+        return text_response(StatusCode::FORBIDDEN, "Forbidden", PLUGIN_CSP);
+    }
+    let method = req.method().clone();
+    let query = parse_query(req.uri().query());
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
+        Ok(bytes) => bytes.to_vec(),
+        Err(_) => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Request body too large",
+                PLUGIN_CSP,
+            )
+        }
+    };
+    let Some(inner) = ctx.core.upgrade() else {
+        return text_response(StatusCode::GONE, "Sandbox backend unavailable", PLUGIN_CSP);
+    };
+    let body_option = if body.is_empty() { None } else { Some(body) };
+    let parts = crate::core::PluginProxyParts {
+        method,
+        path: subpath.to_string(),
+        query,
+        body: body_option,
+        content_type,
+    };
+    match crate::core::proxy_plugin_http(&inner, session_key, plugin, parts).await {
+        Ok(response) => {
+            let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let content_type = response
+                .content_type
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            if content_type.to_ascii_lowercase().starts_with("text/html") {
+                let html = String::from_utf8_lossy(&response.body).into_owned();
+                let html = if state.enable_pointing_overlay {
+                    inject_pointing_script(&html, &state.frame_nonce)
+                } else {
+                    html
+                };
+                html_response(status, html, false, PLUGIN_CSP)
+            } else {
+                build_response(status, &content_type, response.body, PLUGIN_CSP)
+            }
+        }
+        Err(error) => text_response(
+            StatusCode::BAD_GATEWAY,
+            format!("Plugin surface unavailable: {}", error.message),
+            PLUGIN_CSP,
+        ),
+    }
+}
+
+fn valid_plugin_subpath(subpath: &str) -> bool {
+    if subpath.is_empty() || subpath.contains('\0') || subpath.contains('\\') {
+        return false;
+    }
+    for component in Path::new(subpath).components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn build_response(
+    status: StatusCode,
+    content_type: &str,
+    body: Vec<u8>,
+    csp: &'static str,
+) -> Response {
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(csp),
+    );
+    response
+}
+
+fn html_response(status: StatusCode, body: String, head: bool, csp: &'static str) -> Response {
+    let bytes = if head { Vec::new() } else { body.into_bytes() };
+    build_response(status, "text/html; charset=utf-8", bytes, csp)
+}
+
+fn text_response(status: StatusCode, message: impl AsRef<str>, csp: &'static str) -> Response {
+    build_response(
+        status,
+        "text/plain; charset=utf-8",
+        message.as_ref().as_bytes().to_vec(),
+        csp,
+    )
+}
+
+/// Classify an artifact file and produce the `raw_text` preview carried on its ticket.
+pub(crate) fn classify_file(
+    path: &Path,
+    bytes: &[u8],
+) -> (SandboxContentKind, FileLayout, Option<String>) {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "html" | "htm" | "xhtml" => (SandboxContentKind::Html, FileLayout::Html, None),
+        "md" | "markdown" => {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            (
+                SandboxContentKind::Markdown,
+                FileLayout::Markdown,
+                Some(text),
+            )
+        }
+        "mmd" | "mermaid" => {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            (SandboxContentKind::Markdown, FileLayout::Text, Some(text))
+        }
+        "svg" => {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            (
+                SandboxContentKind::Image,
+                FileLayout::Image {
+                    mime: "image/svg+xml",
+                },
+                Some(text),
+            )
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => {
+            let mime = mime_for_extension(&extension);
+            (
+                SandboxContentKind::Image,
+                FileLayout::Image { mime },
+                Some(data_url(mime, bytes)),
+            )
+        }
+        _ => {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                (
+                    SandboxContentKind::Markdown,
+                    FileLayout::Text,
+                    Some(text.to_string()),
+                )
+            } else {
+                let mime = "application/octet-stream";
+                (
+                    SandboxContentKind::Image,
+                    FileLayout::Image { mime },
+                    Some(data_url(mime, bytes)),
+                )
+            }
+        }
+    }
+}
+
+fn render_wrapper_html(layout: FileLayout, bytes: &[u8], overlay: bool, nonce: &str) -> String {
+    let body = match layout {
+        FileLayout::Markdown => {
+            let text = String::from_utf8_lossy(bytes);
+            markdown_to_html(&text)
+        }
+        FileLayout::Text => {
+            let text = String::from_utf8_lossy(bytes);
+            format!("<pre>{}</pre>", escape_html(&text))
+        }
+        FileLayout::Image { mime } => {
+            let data = base64_encode(bytes);
+            format!(
+                "<div class=\"image-wrap\"><img alt=\"artifact\" src=\"data:{mime};base64,{data}\"></div>"
+            )
+        }
+        FileLayout::Html => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{BASE_STYLE}</style></head><body>{body}</body></html>"
+    );
+    if overlay {
+        inject_pointing_script(&html, nonce)
+    } else {
+        html
+    }
+}
+
+fn inject_pointing_script(html: &str, nonce: &str) -> String {
+    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
+    let script = format!(
+        "<script>{}</script>",
+        POINT_SCRIPT_TEMPLATE.replace("__NONCE__", &nonce_json)
+    );
+    let lower = html.to_ascii_lowercase();
+    if let Some(index) = lower.rfind("</body>") {
+        let mut out = String::with_capacity(html.len() + script.len());
+        out.push_str(&html[..index]);
+        out.push_str(&script);
+        out.push_str(&html[index..]);
+        out
+    } else {
+        format!("{html}{script}")
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn inline_markdown(text: &str) -> String {
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '`' {
+            if let Some(offset) = chars[index + 1..].iter().position(|ch| *ch == '`') {
+                let inner = chars[index + 1..index + 1 + offset]
+                    .iter()
+                    .collect::<String>();
+                out.push_str("<code>");
+                out.push_str(&escape_html(&inner));
+                out.push_str("</code>");
+                index += offset + 2;
+                continue;
+            }
+        }
+        if index + 1 < chars.len() && chars[index] == '*' && chars[index + 1] == '*' {
+            if let Some(offset) = find_double_star(&chars[index + 2..]) {
+                let inner = chars[index + 2..index + 2 + offset]
+                    .iter()
+                    .collect::<String>();
+                out.push_str("<strong>");
+                out.push_str(&inline_markdown(&inner));
+                out.push_str("</strong>");
+                index += offset + 4;
+                continue;
+            }
+        }
+        push_escaped_char(&mut out, chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn find_double_star(chars: &[char]) -> Option<usize> {
+    let mut index = 0;
+    while index + 1 < chars.len() {
+        if chars[index] == '*' && chars[index + 1] == '*' {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn push_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&#39;"),
+        other => out.push(other),
+    }
+}
+
+fn heading_level(line: &str) -> Option<usize> {
+    let hashes = line.chars().take_while(|ch| *ch == '#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &line[hashes..];
+        if rest.starts_with(' ') {
+            return Some(hashes);
+        }
+    }
+    None
+}
+
+fn markdown_to_html(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_code = false;
+    let mut code = String::new();
+    let mut list_open = false;
+    let mut paragraph: Vec<String> = Vec::new();
+
+    let flush_paragraph = |out: &mut String, paragraph: &mut Vec<String>| {
+        if !paragraph.is_empty() {
+            out.push_str("<p>");
+            out.push_str(&inline_markdown(&paragraph.join(" ")));
+            out.push_str("</p>\n");
+            paragraph.clear();
+        }
+    };
+    let close_list = |out: &mut String, list_open: &mut bool| {
+        if *list_open {
+            out.push_str("</ul>\n");
+            *list_open = false;
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if in_code {
+                out.push_str("<pre><code>");
+                out.push_str(&escape_html(&code));
+                out.push_str("</code></pre>\n");
+                code.clear();
+                in_code = false;
+            } else {
+                flush_paragraph(&mut out, &mut paragraph);
+                close_list(&mut out, &mut list_open);
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code.push_str(line);
+            code.push('\n');
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_paragraph(&mut out, &mut paragraph);
+            close_list(&mut out, &mut list_open);
+            continue;
+        }
+        if let Some(level) = heading_level(trimmed) {
+            flush_paragraph(&mut out, &mut paragraph);
+            close_list(&mut out, &mut list_open);
+            let heading = trimmed[level..].trim();
+            out.push_str(&format!(
+                "<h{level}>{}</h{level}>\n",
+                inline_markdown(heading)
+            ));
+            continue;
+        }
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            flush_paragraph(&mut out, &mut paragraph);
+            if !list_open {
+                out.push_str("<ul>\n");
+                list_open = true;
+            }
+            out.push_str("<li>");
+            out.push_str(&inline_markdown(item));
+            out.push_str("</li>\n");
+            continue;
+        }
+        close_list(&mut out, &mut list_open);
+        paragraph.push(line.trim().to_string());
+    }
+    if in_code {
+        out.push_str("<pre><code>");
+        out.push_str(&escape_html(&code));
+        out.push_str("</code></pre>\n");
+    }
+    flush_paragraph(&mut out, &mut paragraph);
+    close_list(&mut out, &mut list_open);
+    out
+}
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", base64_encode(bytes))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = *chunk.get(1).unwrap_or(&0);
+        let third = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(first >> 2) as usize] as char);
+        out.push(TABLE[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(third & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    mime_for_extension(&extension)
+}
+
+fn mime_for_extension(extension: &str) -> &'static str {
+    match extension {
+        "html" | "htm" | "xhtml" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "application/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "txt" | "log" | "md" | "mmd" | "rs" | "ts" | "tsx" | "jsx" | "py" | "sh" => "text/plain",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn parse_query(raw: Option<&str>) -> Vec<(String, String)> {
+    raw.map(|query| {
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                (percent_decode(key), percent_decode(value))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                if let (Some(high), Some(low)) =
+                    (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+                {
+                    out.push((high << 4) | low);
+                    index += 3;
+                } else {
+                    out.push(bytes[index]);
+                    index += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
