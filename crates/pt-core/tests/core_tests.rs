@@ -1294,3 +1294,162 @@ fn default_core_options_enables_ui_feedback_by_default() {
         assert!(CoreOptions::default().dev_ui_feedback_enabled);
     }
 }
+
+#[tokio::test]
+async fn req001_concurrent_poll_archive_race_same_core_relaunch_undo_and_dirty_store_recovery() {
+    let temp = TempDir::new("req001-races");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let sim_a = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0racea")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Race A"),
+    )
+    .await
+    .expect("sim A");
+    let sim_b = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0raceb")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Race B"),
+    )
+    .await
+    .expect("sim B");
+    sim_a.write_session_files(&sessions_v1).expect("files A");
+    sim_b.write_session_files(&sessions_v1).expect("files B");
+
+    let core = std::sync::Arc::new(
+        Core::with_options(core_options(&state_dir, &data_dir))
+            .await
+            .expect("core"),
+    );
+
+    // 1. Pause/delay B's summary poll (650ms), trigger refresh, archive A while B's poll is in flight,
+    // wait for B's poll to complete, reopen Core, and verify A stays archived!
+    sim_b.controller().set_sync_summary_delay_ms(650);
+    let core_refresh = core.clone();
+    let refresh_task = tokio::spawn(async move {
+        core_refresh.rpc(json!({ "type": "get_bootstrap" })).await
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let archived_a = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0racea",
+                "confirmed_active_work": false
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(archived_a["accepted"], true);
+    let stale_undo_token = archived_a["archived"]["undo_token"]
+        .as_str()
+        .expect("undo token")
+        .to_string();
+    let _ = refresh_task.await.expect("refresh join");
+    sim_b.controller().set_sync_summary_delay_ms(0);
+    sim_a.shutdown().await;
+
+    // Verify reopening a separate Core observer right now sees ONLY B (A stayed archived!).
+    {
+        let verify_core = Core::with_options(core_options(&state_dir, &data_dir))
+            .await
+            .expect("verify core");
+        let boot = expect_ok(&verify_core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+        let keys: Vec<&str> = boot["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .filter_map(|s| s["session_key"].as_str())
+            .collect();
+        assert_eq!(keys, vec!["local:0raceb"]);
+    }
+
+    // 2. External relaunch of A inside the SAME original `core` -> two refreshes -> old Undo token is rejected!
+    let sim_a_relaunch = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0racea")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Race A Relaunched"),
+    )
+    .await
+    .expect("relaunched A");
+    sim_a_relaunch
+        .write_session_files(&sessions_v1)
+        .expect("write relaunched A");
+
+    let boot_r1 = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot_r1["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|s| s["session_key"] == "local:0racea" && s["lifecycle"] == "live"));
+    assert!(boot_r1["archived_recent"]
+        .as_array()
+        .expect("archived_recent")
+        .is_empty());
+
+    let boot_r2 = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot_r2["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|s| s["session_key"] == "local:0racea" && s["lifecycle"] == "live"));
+
+    let stale_undo = core
+        .rpc(json!({
+            "type": "undo_archive_session",
+            "undo_token": stale_undo_token
+        }))
+        .await;
+    let undo_err = expect_err(&stale_undo);
+    assert_eq!(undo_err["code"], "unknown_archive_token");
+
+    // 3. Failed durable write surfaces persistence error with stop_outcome="stopped" and recovers when writable!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500))
+            .expect("chmod read-only state_dir");
+        let write_fail = core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0raceb",
+                "confirmed_active_work": false
+            }))
+            .await;
+        let err = expect_err(&write_fail);
+        assert_eq!(err["code"], "membership_persistence_failed");
+        assert_eq!(err["raw"]["stop_outcome"], "stopped");
+
+        // Restore write permissions and trigger a refresh -> dirty store flushes automatically!
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore writable state_dir");
+        expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+    }
+    sim_b.shutdown().await;
+    drop(core);
+
+    let reboot = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("reboot core");
+    let boot_final = expect_ok(&reboot.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    let final_keys: Vec<&str> = boot_final["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .filter_map(|s| s["session_key"].as_str())
+        .collect();
+    assert_eq!(final_keys, vec!["local:0racea"]);
+
+    drop(reboot);
+    sim_a_relaunch.shutdown().await;
+}

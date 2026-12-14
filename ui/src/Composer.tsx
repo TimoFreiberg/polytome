@@ -9,10 +9,10 @@ import {
 import {
   ArrowUp,
   MousePointer2,
+  SendToBack,
   Square,
   X,
   ImagePlus,
-  CornerDownLeft,
 } from "lucide-solid";
 import type { Live } from "./live";
 import type { SessionViewSnapshot } from "./bridge-contract";
@@ -374,10 +374,50 @@ export function Composer(p: {
       case "/rewind":
         info("Use Rewind on the prompt to return to.");
         break;
+      case "/gui-feedback": {
+        if (!arg) {
+          info("Point at UI elements or add notes after /gui-feedback.");
+          return false;
+        }
+        const saved = await call({
+          type: "submit_gui_feedback",
+          text: arg,
+          context: id + " (" + (p.view.header.title || "session") + ")",
+        });
+        info("Sent to GUI builder inbox · " + saved.saved_path);
+        break;
+      }
       default:
         throw Error("Unsupported command " + raw);
     }
     return true;
+  }
+  async function sendGuiFeedback() {
+    if (sending() || !p.client.boot.dev_ui_feedback_enabled) return;
+    syncContent();
+    const text = content().trim();
+    if (!text) {
+      info("Point at UI elements (⌘⇧C) or type notes first, then press ⌘⇧↵.");
+      return;
+    }
+    const draft = crypto.randomUUID();
+    recordDraftSubmission(id, draft);
+    wait(true);
+    info("");
+    try {
+      await call({
+        type: "submit_gui_feedback",
+        text,
+        context: id + " (" + (p.view.header.title || "session") + ")",
+      });
+      reconcileAcceptedDraft(id, draft, writeDraftStore);
+      info("Sent to GUI builder inbox");
+    } catch (e) {
+      cancelDraftSubmission(id, draft);
+      info(String(e));
+    } finally {
+      wait(false);
+    }
   }
   async function send() {
     if (sending()) return;
@@ -519,6 +559,16 @@ export function Composer(p: {
             e.preventDefault();
             complete(suggestions()[0]);
           }
+          if (
+            e.key === "Enter" &&
+            (e.metaKey || e.ctrlKey) &&
+            e.shiftKey &&
+            p.client.boot.dev_ui_feedback_enabled
+          ) {
+            e.preventDefault();
+            if (!e.repeat) void sendGuiFeedback();
+            return;
+          }
           if (e.key === "Enter" && !e.shiftKey && e.target === el) {
             e.preventDefault();
             if (!e.repeat) void send();
@@ -533,6 +583,16 @@ export function Composer(p: {
         >
           <MousePointer2 />
         </button>
+        <Show when={p.client.boot.dev_ui_feedback_enabled}>
+          <button
+            title="Send UI feedback to builder (⌘⇧↵)"
+            data-gui-feedback
+            disabled={sending()}
+            onClick={() => void sendGuiFeedback()}
+          >
+            <SendToBack />
+          </button>
+        </Show>
         <input
           type="file"
           accept="image/*"

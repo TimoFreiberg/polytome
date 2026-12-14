@@ -704,6 +704,11 @@ export type BridgeRequest =
   | {
       type: "save_preferences";
       preferences: Partial<ClientStoreSnapshot["preferences"]>;
+    }
+  | {
+      type: "submit_gui_feedback";
+      text: string;
+      context?: string | null;
     };
 
 export type BridgeEvent =

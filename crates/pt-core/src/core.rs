@@ -18,8 +18,9 @@ use pt_bridge::{
     PartialClientPreferences, PromptDisposition, RpcEnvelopeResult, RpcError, SandboxContentKind,
     SavedAckResponse, SendPromptResponse, SessionActivitySummary, SessionAttachedState,
     SessionCatalogState, SessionHeaderState, SessionLifecycleState, SessionSummary,
-    SessionViewSnapshot, SnapshotReplaceReason, SshHostConfig, UndoArchiveSessionResponse,
-    UnsubscribeSessionResponse, WaitingInterrogativeSummary, WarmCacheStatus,
+    SessionViewSnapshot, SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse,
+    UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
+    WarmCacheStatus,
 };
 use pt_client::{
     now_ms, project_subagent_history, scan_scratch_artifacts, start_subscription, ClientError,
@@ -32,7 +33,7 @@ use pt_fleet::{
     LocalHostProvider, LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider,
     SshRunner, SystemSshRunner,
 };
-use pt_wire::{DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1};
+use pt_wire::{DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1, SyncSummaryV1};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
@@ -250,6 +251,31 @@ struct SessionRuntime {
     artifacts: Vec<ArtifactEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SummaryFingerprint {
+    daemon_epoch: String,
+    cursor: String,
+    activity_revision: Option<String>,
+    title: Option<String>,
+    busy: bool,
+    attention: bool,
+    history_total_items: u64,
+}
+
+impl SummaryFingerprint {
+    fn from_wire(sum: &SyncSummaryV1) -> Self {
+        Self {
+            daemon_epoch: sum.daemon_epoch.clone(),
+            cursor: sum.cursor.clone(),
+            activity_revision: sum.activity_revision.clone(),
+            title: sum.title.clone(),
+            busy: sum.busy,
+            attention: sum.attention,
+            history_total_items: sum.history_total_items,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct BackgroundTracker {
     initialized: bool,
@@ -258,6 +284,7 @@ struct BackgroundTracker {
     was_turn_in_flight: bool,
     unread_completion: bool,
     last_turn_error: Option<String>,
+    last_summary_fp: Option<SummaryFingerprint>,
 }
 
 struct FleetState {
@@ -286,6 +313,21 @@ impl FleetState {
         self.sessions.remove(key);
         self.bg_trackers.remove(key);
         self.order.retain(|existing| existing != key);
+    }
+
+    fn purge_archived_recent_for_key(&mut self, key: &str) {
+        let mut archived_tokens = Vec::new();
+        self.archived_recent.retain(|entry| {
+            if entry.session_key == key {
+                archived_tokens.push(entry.undo_token.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for token in archived_tokens {
+            self.archived_runtimes.remove(&token);
+        }
     }
 }
 
@@ -690,14 +732,37 @@ async fn poll_single_unsubscribed_session(
 
     let client = connection.client.clone();
     let _tunnel = connection.tunnel;
+
+    // Fast path: check tiny ~150B /sync/summary before fetching full /sync + /state + /jobs.
+    let mut latest_fp: Option<SummaryFingerprint> = None;
+    if tracker.initialized && runtime.summary.activity.discreet_error.is_none() {
+        if let Ok(Ok(summary_fetched)) =
+            tokio::time::timeout(Duration::from_millis(800), client.get_sync_summary()).await
+        {
+            let fp = SummaryFingerprint::from_wire(&summary_fetched.value);
+            if tracker.last_summary_fp.as_ref() == Some(&fp) {
+                return None;
+            }
+            latest_fp = Some(fp);
+        }
+    }
+
     let fetched = tokio::time::timeout(Duration::from_millis(1500), async {
-        tokio::join!(client.get_sync(), client.get_state(), client.get_jobs())
+        tokio::join!(
+            client.get_sync_summary(),
+            client.get_sync(),
+            client.get_state(),
+            client.get_jobs()
+        )
     })
     .await;
 
-    let Ok((sync_res, state_res, jobs_res)) = fetched else {
+    let Ok((sum_res, sync_res, state_res, jobs_res)) = fetched else {
         return None;
     };
+    if let Ok(sum) = sum_res {
+        latest_fp = Some(SummaryFingerprint::from_wire(&sum.value));
+    }
 
     let (Ok(sync), Ok(state)) = (sync_res, state_res) else {
         return None;
@@ -832,6 +897,7 @@ async fn poll_single_unsubscribed_session(
     if turn_in_flight {
         tracker.unread_completion = false;
     }
+    tracker.last_summary_fp = latest_fp;
     let systemic = summarize_systemic_failure(&state.value.systemic_failure);
     let discreet_error = systemic.or_else(|| tracker.last_turn_error.clone());
     let unread_completion =
@@ -905,266 +971,424 @@ async fn watch_fleet(weak: Weak<Inner>) {
     }
 }
 
-async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
-    let membership_snap = inner
-        .membership
+enum DiscoveryScope {
+    Local {
+        ok: bool,
+    },
+    Ssh {
+        configured_aliases: HashSet<String>,
+        successful_aliases: Vec<String>,
+    },
+}
+
+struct ScopeCommitResult {
+    poll_targets: Vec<(SessionRuntime, BackgroundTracker)>,
+    removed_keys: Vec<String>,
+    changed_sessions: bool,
+    changed_hosts: bool,
+}
+
+async fn commit_scope_and_collect_polls(
+    inner: &Arc<Inner>,
+    scope: DiscoveryScope,
+    discovered: Vec<SessionRuntime>,
+    ssh_host_summaries: Option<Vec<HostSummary>>,
+) -> ScopeCommitResult {
+    let mut fleet = inner.fleet.lock().await;
+    let old_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
+    let old_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
+
+    let membership_snap = if let Ok(mut m) = inner.membership.lock() {
+        let _ = m.flush_if_dirty();
+        m.snapshot().clone()
+    } else {
+        Default::default()
+    };
+
+    let mut removed_keys: Vec<String> = Vec::new();
+    let mut admitted_keys: Vec<String> = Vec::new();
+    let discovered_keys: HashSet<String> = discovered
+        .iter()
+        .map(|runtime| runtime.summary.session_key.clone())
+        .collect();
+
+    match &scope {
+        DiscoveryScope::Local { ok } => {
+            if *ok {
+                let recent_archived_keys: HashSet<String> = fleet
+                    .archived_recent
+                    .iter()
+                    .map(|entry| entry.session_key.clone())
+                    .collect();
+                let remove: Vec<String> = fleet
+                    .sessions
+                    .iter()
+                    .filter(|(key, runtime)| {
+                        runtime.ssh_alias.is_none()
+                            && !discovered_keys.contains(*key)
+                            && !recent_archived_keys.contains(*key)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in remove {
+                    fleet.remove_session(&key);
+                    removed_keys.push(key);
+                }
+            }
+        }
+        DiscoveryScope::Ssh {
+            configured_aliases,
+            successful_aliases,
+        } => {
+            let configured_removed: Vec<String> = fleet
+                .sessions
+                .iter()
+                .filter_map(|(key, runtime)| {
+                    runtime
+                        .ssh_alias
+                        .as_ref()
+                        .filter(|alias| !configured_aliases.contains(alias.as_str()))
+                        .map(|_| key.clone())
+                })
+                .collect();
+            for key in configured_removed {
+                fleet.remove_session(&key);
+                removed_keys.push(key);
+            }
+            let recent_archived_keys: HashSet<String> = fleet
+                .archived_recent
+                .iter()
+                .map(|entry| entry.session_key.clone())
+                .collect();
+            for alias in successful_aliases {
+                let remove: Vec<String> = fleet
+                    .sessions
+                    .iter()
+                    .filter(|(key, runtime)| {
+                        runtime.ssh_alias.as_deref() == Some(alias.as_str())
+                            && !discovered_keys.contains(*key)
+                            && !recent_archived_keys.contains(*key)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in remove {
+                    fleet.remove_session(&key);
+                    removed_keys.push(key);
+                }
+            }
+        }
+    }
+
+    for runtime in discovered {
+        let key = runtime.summary.session_key.clone();
+        let is_live = runtime.summary.lifecycle == SessionLifecycleState::Live;
+        let sig = daemon_signature(&runtime);
+
+        let mut re_admitting_archived = false;
+        if let Some(arch) = membership_snap.archived.get(&key) {
+            let externally_relaunched =
+                is_live && sig.is_some() && sig != arch.archived_daemon_signature;
+            if !externally_relaunched {
+                continue;
+            }
+            fleet.purge_archived_recent_for_key(&key);
+            re_admitting_archived = true;
+        } else if fleet.archived_recent.iter().any(|e| e.session_key == key) {
+            continue;
+        }
+
+        let in_working_set =
+            membership_snap.working_set.contains(&key) || fleet.sessions.contains_key(&key);
+        if !is_live && !in_working_set {
+            continue;
+        }
+
+        if re_admitting_archived || !membership_snap.working_set.contains(&key) {
+            admitted_keys.push(key.clone());
+        }
+        if let Some(existing) = fleet.sessions.get_mut(&key) {
+            merge_runtime(existing, runtime);
+        } else {
+            if !fleet.order.contains(&key) {
+                fleet.order.push(key.clone());
+            }
+            fleet.sessions.insert(key, runtime);
+        }
+    }
+
+    let existing_keys: HashSet<String> = fleet.sessions.keys().cloned().collect();
+    fleet.order.retain(|key| existing_keys.contains(key));
+    if let Some(mut ssh_hosts) = ssh_host_summaries {
+        let mut combined = vec![local_host_summary()];
+        combined.append(&mut ssh_hosts);
+        fleet.hosts = combined;
+    }
+
+    // Commit membership updates WHILE holding `fleet` lock, BEFORE awaiting any background polls,
+    // so a concurrent `archive_session` during poll wait can never be overwritten by stale batch data.
+    if !admitted_keys.is_empty() || !removed_keys.is_empty() {
+        if let Ok(mut membership) = inner.membership.lock() {
+            let _ = membership.apply_batch_updates(&admitted_keys, &removed_keys, &fleet.order);
+        }
+    }
+
+    let subscribed_keys: HashSet<String> = inner
+        .subscriptions
         .lock()
-        .map(|m| m.snapshot().clone())
+        .map(|subs| subs.keys().cloned().collect())
         .unwrap_or_default();
-    let (ssh_configs, tracked_local_ids) = {
+
+    let is_local_scope = matches!(scope, DiscoveryScope::Local { .. });
+    let poll_targets: Vec<(SessionRuntime, BackgroundTracker)> = fleet
+        .order
+        .iter()
+        .filter(|key| !subscribed_keys.contains(*key))
+        .filter_map(|key| {
+            let rt = fleet.sessions.get(key)?;
+            if rt.ssh_alias.is_none() != is_local_scope {
+                return None;
+            }
+            if rt.summary.lifecycle != SessionLifecycleState::Live {
+                return None;
+            }
+            let tracker = fleet.bg_trackers.get(key).cloned().unwrap_or_default();
+            Some((rt.clone(), tracker))
+        })
+        .collect();
+
+    let new_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
+    let new_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
+    ScopeCommitResult {
+        poll_targets,
+        removed_keys,
+        changed_sessions: new_sessions != old_sessions,
+        changed_hosts: new_hosts != old_hosts,
+    }
+}
+
+async fn run_polls_and_apply(
+    inner: &Arc<Inner>,
+    poll_targets: Vec<(SessionRuntime, BackgroundTracker)>,
+) -> bool {
+    if poll_targets.is_empty() {
+        return false;
+    }
+    let mut poll_outcomes = Vec::new();
+    let mut join_set = JoinSet::new();
+    for (runtime, tracker) in poll_targets {
+        let inner_clone = inner.clone();
+        join_set.spawn(async move {
+            poll_single_unsubscribed_session(inner_clone, runtime, tracker).await
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(outcome)) = res {
+            poll_outcomes.push(outcome);
+        }
+    }
+    if poll_outcomes.is_empty() {
+        return false;
+    }
+    let mut fleet = inner.fleet.lock().await;
+    let old_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
+    let subscribed_now: HashSet<String> = inner
+        .subscriptions
+        .lock()
+        .map(|subs| subs.keys().cloned().collect())
+        .unwrap_or_default();
+
+    for outcome in poll_outcomes {
+        if subscribed_now.contains(&outcome.session_key) {
+            continue;
+        }
+        let mut updated = false;
+        if let Some(rt) = fleet.sessions.get_mut(&outcome.session_key) {
+            updated = true;
+            if rt.summary.lifecycle == SessionLifecycleState::Live {
+                if let Some(title) = outcome.title {
+                    rt.summary.title = title;
+                }
+                if let Some(starred) = outcome.starred {
+                    rt.summary.starred = starred;
+                }
+                rt.summary.activity = outcome.activity;
+                rt.summary.archive_risk = outcome.archive_risk;
+            }
+        }
+        if updated {
+            fleet
+                .bg_trackers
+                .insert(outcome.session_key, outcome.tracker);
+        }
+    }
+    let new_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
+    new_sessions != old_sessions
+}
+
+async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
+    // Phase 1: Local discovery, serialized membership commit, and local summary polls (never delayed by SSH!).
+    let (ssh_configs, tracked_local_ids, tracked_by_ssh) = {
         let fleet = inner.fleet.lock().await;
-        let mut tracked: HashSet<String> = membership_snap
+        let membership_snap = inner
+            .membership
+            .lock()
+            .map(|m| m.snapshot().clone())
+            .unwrap_or_default();
+        let mut local_ids: HashSet<String> = membership_snap
             .working_set
             .iter()
             .filter_map(|key| key.strip_prefix("local:").map(str::to_string))
             .collect();
-        for key in fleet.sessions.keys() {
+        let mut by_ssh: HashMap<String, HashSet<String>> = HashMap::new();
+        for key in &membership_snap.working_set {
+            if let Some(rest) = key.strip_prefix("ssh:") {
+                if let Some((alias, sid)) = rest.split_once(':') {
+                    by_ssh
+                        .entry(alias.to_string())
+                        .or_default()
+                        .insert(sid.to_string());
+                }
+            }
+        }
+        for (key, rt) in &fleet.sessions {
             if let Some(id) = key.strip_prefix("local:") {
-                tracked.insert(id.to_string());
+                local_ids.insert(id.to_string());
+            } else if let Some(alias) = &rt.ssh_alias {
+                by_ssh
+                    .entry(alias.clone())
+                    .or_default()
+                    .insert(rt.summary.session_id.clone());
             }
         }
-        (fleet.ssh_hosts.clone(), tracked)
+        (fleet.ssh_hosts.clone(), local_ids, by_ssh)
     };
-    let local_result = inner.local.discover_active_and_tracked(&tracked_local_ids).await;
-    let mut discovered: Vec<SessionRuntime> = Vec::new();
-    let mut host_summaries = vec![local_host_summary()];
-    let local_ok = match local_result {
-        Ok(sessions) => {
-            discovered.extend(sessions.into_iter().map(runtime_from_local));
-            true
-        }
-        Err(_) => false,
-    };
-    let mut successful_ssh_aliases = Vec::new();
-    for config in &ssh_configs {
-        let provider = SshHostProvider::new(config.clone(), inner.ssh_runner.clone());
-        let result = match tokio::time::timeout(
-            Duration::from_secs(5),
-            provider.discover_sessions(),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(FleetError::Timeout(format!(
-                "remote discovery on {} timed out",
-                config.alias
-            ))),
+
+    let (local_ok, local_discovered) =
+        match inner.local.discover_active_and_tracked(&tracked_local_ids).await {
+            Ok(sessions) => (
+                true,
+                sessions.into_iter().map(runtime_from_local).collect(),
+            ),
+            Err(_) => (false, Vec::new()),
         };
-        match result {
-            Ok(sessions) => {
-                successful_ssh_aliases.push(config.alias.clone());
-                discovered.extend(sessions.into_iter().map(runtime_from_ssh));
-                host_summaries.push(host_summary_for(
-                    &config.alias,
-                    HostConnectionState::Connected,
-                    None,
-                ));
-            }
-            Err(error) => {
-                host_summaries.push(host_summary_for(
-                    &config.alias,
-                    HostConnectionState::Error,
-                    Some(error.to_string()),
-                ));
-            }
-        }
-    }
 
-    let mut removed_keys: Vec<String> = Vec::new();
-    let mut admitted_keys: Vec<String> = Vec::new();
-    let (poll_targets, old_sessions, old_hosts) = {
-        let mut fleet = inner.fleet.lock().await;
-        let old_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
-        let old_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
-        let configured_aliases: HashSet<String> = ssh_configs
-            .iter()
-            .map(|config| config.alias.clone())
-            .collect();
-        let configured_removed: Vec<String> = fleet
-            .sessions
-            .iter()
-            .filter_map(|(key, runtime)| {
-                runtime
-                    .ssh_alias
-                    .as_ref()
-                    .filter(|alias| !configured_aliases.contains(alias.as_str()))
-                    .map(|_| key.clone())
-            })
-            .collect();
-        for key in configured_removed {
-            fleet.remove_session(&key);
-            removed_keys.push(key);
-        }
-        let discovered_keys: HashSet<String> = discovered
-            .iter()
-            .map(|runtime| runtime.summary.session_key.clone())
-            .collect();
-        let recent_archived_keys: HashSet<String> = fleet
-            .archived_recent
-            .iter()
-            .map(|entry| entry.session_key.clone())
-            .collect();
-        if local_ok {
-            let remove: Vec<String> = fleet
-                .sessions
-                .iter()
-                .filter(|(key, runtime)| {
-                    runtime.ssh_alias.is_none()
-                        && !discovered_keys.contains(*key)
-                        && !recent_archived_keys.contains(*key)
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in remove {
-                fleet.remove_session(&key);
-                removed_keys.push(key);
-            }
-        }
-        for alias in &successful_ssh_aliases {
-            let remove: Vec<String> = fleet
-                .sessions
-                .iter()
-                .filter(|(key, runtime)| {
-                    runtime.ssh_alias.as_deref() == Some(alias.as_str())
-                        && !discovered_keys.contains(*key)
-                        && !recent_archived_keys.contains(*key)
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in remove {
-                fleet.remove_session(&key);
-                removed_keys.push(key);
-            }
-        }
-
-        for runtime in discovered {
-            let key = runtime.summary.session_key.clone();
-            let is_live = runtime.summary.lifecycle == SessionLifecycleState::Live;
-            let sig = daemon_signature(&runtime);
-
-            if let Some(arch) = membership_snap.archived.get(&key) {
-                let externally_relaunched =
-                    is_live && sig.is_some() && sig != arch.archived_daemon_signature;
-                if !externally_relaunched {
-                    continue;
-                }
-            } else if recent_archived_keys.contains(&key) {
-                continue;
-            }
-
-            let in_working_set =
-                membership_snap.working_set.contains(&key) || fleet.sessions.contains_key(&key);
-            if !is_live && !in_working_set {
-                continue;
-            }
-
-            admitted_keys.push(key.clone());
-            if let Some(existing) = fleet.sessions.get_mut(&key) {
-                merge_runtime(existing, runtime);
-            } else {
-                if !fleet.order.contains(&key) {
-                    fleet.order.push(key.clone());
-                }
-                fleet.sessions.insert(key, runtime);
-            }
-        }
-
-        let existing_keys: HashSet<String> = fleet.sessions.keys().cloned().collect();
-        fleet.order.retain(|key| existing_keys.contains(key));
-        fleet.hosts = host_summaries;
-
-        let subscribed_keys: HashSet<String> = inner
-            .subscriptions
-            .lock()
-            .map(|subs| subs.keys().cloned().collect())
-            .unwrap_or_default();
-
-        let poll_targets: Vec<(SessionRuntime, BackgroundTracker)> = fleet
-            .order
-            .iter()
-            .filter(|key| !subscribed_keys.contains(*key))
-            .filter_map(|key| {
-                let rt = fleet.sessions.get(key)?;
-                if rt.summary.lifecycle != SessionLifecycleState::Live {
-                    return None;
-                }
-                let tracker = fleet.bg_trackers.get(key).cloned().unwrap_or_default();
-                Some((rt.clone(), tracker))
-            })
-            .collect();
-
-        (poll_targets, old_sessions, old_hosts)
-    };
-
-    let mut poll_outcomes = Vec::new();
-    if !poll_targets.is_empty() {
-        let mut join_set = JoinSet::new();
-        for (runtime, tracker) in poll_targets {
-            let inner_clone = inner.clone();
-            join_set.spawn(async move {
-                poll_single_unsubscribed_session(inner_clone, runtime, tracker).await
-            });
-        }
-        while let Some(res) = join_set.join_next().await {
-            if let Ok(Some(outcome)) = res {
-                poll_outcomes.push(outcome);
-            }
-        }
-    }
-
-    let (changed_sessions, changed_hosts, final_order) = {
-        let mut fleet = inner.fleet.lock().await;
-        let subscribed_now: HashSet<String> = inner
-            .subscriptions
-            .lock()
-            .map(|subs| subs.keys().cloned().collect())
-            .unwrap_or_default();
-
-        for outcome in poll_outcomes {
-            if subscribed_now.contains(&outcome.session_key) {
-                continue;
-            }
-            fleet
-                .bg_trackers
-                .insert(outcome.session_key.clone(), outcome.tracker);
-            if let Some(rt) = fleet.sessions.get_mut(&outcome.session_key) {
-                if rt.summary.lifecycle == SessionLifecycleState::Live {
-                    if let Some(title) = outcome.title {
-                        rt.summary.title = title;
-                    }
-                    if let Some(starred) = outcome.starred {
-                        rt.summary.starred = starred;
-                    }
-                    rt.summary.activity = outcome.activity;
-                    rt.summary.archive_risk = outcome.archive_risk;
-                }
-            }
-        }
-
-        let new_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
-        let new_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
-        (
-            new_sessions != old_sessions,
-            new_hosts != old_hosts,
-            fleet.order.clone(),
-        )
-    };
-
-    if let Ok(mut membership) = inner.membership.lock() {
-        let _ = membership.apply_batch_updates(&admitted_keys, &removed_keys, &final_order);
-    }
-
-    for key in removed_keys {
+    let local_commit = commit_scope_and_collect_polls(
+        inner,
+        DiscoveryScope::Local { ok: local_ok },
+        local_discovered,
+        if ssh_configs.is_empty() {
+            Some(Vec::new())
+        } else {
+            None
+        },
+    )
+    .await;
+    for key in local_commit.removed_keys {
         stop_subscription(inner, &key);
         if let Ok(mut snapshots) = inner.snapshots.lock() {
             snapshots.remove(&key);
         }
     }
+    let local_poll_changed = run_polls_and_apply(inner, local_commit.poll_targets).await;
     if emit_changes {
-        if changed_hosts {
+        if local_commit.changed_hosts {
             inner.emit_hosts_updated().await;
         }
-        if changed_sessions {
+        if local_commit.changed_sessions || local_poll_changed {
+            inner.emit_sessions_updated().await;
+        }
+    }
+
+    if ssh_configs.is_empty() {
+        return Ok(());
+    }
+
+    // Phase 2: Concurrent SSH discovery across configured remote hosts + remote summary polls.
+    let configured_aliases: HashSet<String> = ssh_configs
+        .iter()
+        .map(|config| config.alias.clone())
+        .collect();
+    let mut ssh_join = JoinSet::new();
+    for config in ssh_configs {
+        let runner = inner.ssh_runner.clone();
+        let tracked = tracked_by_ssh.get(&config.alias).cloned().unwrap_or_default();
+        ssh_join.spawn(async move {
+            let alias = config.alias.clone();
+            let provider = SshHostProvider::new(config, runner);
+            let result = match tokio::time::timeout(
+                Duration::from_secs(5),
+                provider.discover_active_and_tracked(&tracked),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(FleetError::Timeout(format!(
+                    "remote discovery on {alias} timed out"
+                ))),
+            };
+            (alias, result)
+        });
+    }
+
+    let mut ssh_results: HashMap<String, Result<Vec<SshDiscoveredSession>, FleetError>> =
+        HashMap::new();
+    while let Some(joined) = ssh_join.join_next().await {
+        if let Ok((alias, res)) = joined {
+            ssh_results.insert(alias, res);
+        }
+    }
+
+    let mut ssh_discovered = Vec::new();
+    let mut successful_aliases = Vec::new();
+    let mut ssh_host_summaries = Vec::new();
+    let ordered_aliases: Vec<String> = {
+        let fleet = inner.fleet.lock().await;
+        fleet.ssh_hosts.iter().map(|c| c.alias.clone()).collect()
+    };
+    for alias in ordered_aliases {
+        match ssh_results.remove(&alias) {
+            Some(Ok(sessions)) => {
+                successful_aliases.push(alias.clone());
+                ssh_discovered.extend(sessions.into_iter().map(runtime_from_ssh));
+                ssh_host_summaries.push(host_summary_for(
+                    &alias,
+                    HostConnectionState::Connected,
+                    None,
+                ));
+            }
+            Some(Err(error)) => {
+                ssh_host_summaries.push(host_summary_for(
+                    &alias,
+                    HostConnectionState::Error,
+                    Some(error.to_string()),
+                ));
+            }
+            None => {}
+        }
+    }
+
+    let ssh_commit = commit_scope_and_collect_polls(
+        inner,
+        DiscoveryScope::Ssh {
+            configured_aliases,
+            successful_aliases,
+        },
+        ssh_discovered,
+        Some(ssh_host_summaries),
+    )
+    .await;
+    for key in ssh_commit.removed_keys {
+        stop_subscription(inner, &key);
+        if let Ok(mut snapshots) = inner.snapshots.lock() {
+            snapshots.remove(&key);
+        }
+    }
+    let ssh_poll_changed = run_polls_and_apply(inner, ssh_commit.poll_targets).await;
+    if emit_changes {
+        if ssh_commit.changed_hosts {
+            inner.emit_hosts_updated().await;
+        }
+        if ssh_commit.changed_sessions || ssh_poll_changed {
             inner.emit_sessions_updated().await;
         }
     }
@@ -1190,6 +1414,7 @@ fn stop_subscription_returning_seed(
         was_turn_in_flight: summary.activity.turn_in_flight,
         unread_completion: false,
         last_turn_error: summary.activity.discreet_error,
+        last_summary_fp: None,
     })
 }
 
@@ -1601,7 +1826,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     format!("unknown host_id: {host_id}"),
                 ));
             };
-            let session = register_session(inner, runtime).await;
+            let session = register_session(inner, runtime).await?;
             encode(CreateOrResumeSessionResponse { session })
         }
         BridgeRequest::ResumeSession {
@@ -1637,7 +1862,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     format!("unknown host_id: {host_id}"),
                 ));
             };
-            let session = register_session(inner, runtime).await;
+            let session = register_session(inner, runtime).await?;
             encode(CreateOrResumeSessionResponse { session })
         }
         BridgeRequest::ArchiveSession {
@@ -2324,6 +2549,48 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
             encode(SavedAckResponse { saved: true })
         }
+        BridgeRequest::SubmitGuiFeedback { text, context } => {
+            if !inner.dev_ui_feedback_enabled {
+                return Err(rpc_error(
+                    "forbidden",
+                    "GUI feedback mode is disabled in this build",
+                ));
+            }
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(rpc_error("invalid_argument", "feedback text must not be empty"));
+            }
+            let target_path = std::env::var_os("PT_GUI_FEEDBACK_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let msgboard = PathBuf::from(
+                        "/Users/timo/src/polytoken-gui/.workspaces/msgboard/USER_FEEDBACK.md",
+                    );
+                    if msgboard.parent().is_some_and(Path::is_dir) {
+                        msgboard
+                    } else {
+                        inner.state_dir.join("USER_FEEDBACK.md")
+                    }
+                });
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| rpc_error("io_error", format!("create feedback dir: {e}")))?;
+            }
+            let ctx = context.as_deref().unwrap_or("gui");
+            let entry = format!("\n## Feedback · {} · {}\n\n{}\n", now_ms(), ctx, trimmed);
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&target_path)
+                .map_err(|e| rpc_error("io_error", format!("open feedback inbox: {e}")))?;
+            file.write_all(entry.as_bytes())
+                .map_err(|e| rpc_error("io_error", format!("write feedback inbox: {e}")))?;
+            let _ = file.sync_all();
+            encode(SubmitGuiFeedbackResponse {
+                saved_path: target_path.to_string_lossy().into_owned(),
+            })
+        }
     }
 }
 
@@ -2433,35 +2700,38 @@ fn validate_ssh_hosts(hosts: Vec<SshHostConfig>) -> Result<Vec<SshHostConfig>, R
     Ok(validated)
 }
 
-async fn register_session(inner: &Arc<Inner>, runtime: SessionRuntime) -> SessionSummary {
+async fn register_session(
+    inner: &Arc<Inner>,
+    runtime: SessionRuntime,
+) -> Result<SessionSummary, RpcError> {
     let key = runtime.summary.session_key.clone();
     let summary = runtime.summary.clone();
-    {
+    let persist_result = {
         let mut fleet = inner.fleet.lock().await;
-        let mut archived_tokens = Vec::new();
-        fleet.archived_recent.retain(|entry| {
-            if entry.session_key == key {
-                archived_tokens.push(entry.undo_token.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for token in archived_tokens {
-            fleet.archived_runtimes.remove(&token);
-        }
+        fleet.purge_archived_recent_for_key(&key);
         if fleet.sessions.contains_key(&key) {
             fleet.sessions.insert(key.clone(), runtime);
         } else {
             fleet.order.push(key.clone());
             fleet.sessions.insert(key.clone(), runtime);
         }
-    }
-    if let Ok(mut membership) = inner.membership.lock() {
-        let _ = membership.admit_working(&key);
-    }
+        inner
+            .membership
+            .lock()
+            .map_err(|_| anyhow::anyhow!("membership store lock poisoned"))
+            .and_then(|mut m| m.admit_working(&key))
+    };
     inner.emit_sessions_updated().await;
-    summary
+    if let Err(err) = persist_result {
+        return Err(RpcError {
+            code: "membership_persistence_failed".to_string(),
+            message: format!("session registered, but failed to persist sidebar membership: {err}"),
+            http_status: None,
+            retryable: Some(true),
+            raw: Some(json!({ "session_key": key })),
+        });
+    }
+    Ok(summary)
 }
 
 async fn probe_runtime_presence(
@@ -2597,10 +2867,7 @@ async fn archive_session(
                 stop_outcome: ArchiveStopOutcome::Stopped,
                 stop_detail: None,
             };
-            if let Ok(mut membership) = inner.membership.lock() {
-                let _ = membership.record_archived(session_key, archived_sig, archived_at_ms);
-            }
-            let response = {
+            let (response, persist_result) = {
                 let mut fleet = inner.fleet.lock().await;
                 let removed = fleet.sessions.remove(session_key);
                 fleet.bg_trackers.remove(session_key);
@@ -2609,17 +2876,39 @@ async fn archive_session(
                 fleet
                     .archived_runtimes
                     .insert(undo_token, removed.unwrap_or(runtime));
-                ArchiveSessionResponse::Accepted {
-                    archived,
-                    sessions: fleet.sessions_vec(),
-                    archived_recent: fleet.archived_recent.clone(),
-                }
+                let persist_res = inner
+                    .membership
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("membership store lock poisoned"))
+                    .and_then(|mut m| m.record_archived(session_key, archived_sig, archived_at_ms));
+                (
+                    ArchiveSessionResponse::Accepted {
+                        archived,
+                        sessions: fleet.sessions_vec(),
+                        archived_recent: fleet.archived_recent.clone(),
+                    },
+                    persist_res,
+                )
             };
             stop_subscription(inner, session_key);
             if let Ok(mut snapshots) = inner.snapshots.lock() {
                 snapshots.remove(session_key);
             }
             inner.emit_sessions_updated().await;
+            if let Err(err) = persist_result {
+                return Err(RpcError {
+                    code: "membership_persistence_failed".to_string(),
+                    message: format!(
+                        "daemon stopped, but failed to persist sidebar archive membership: {err}"
+                    ),
+                    http_status: None,
+                    retryable: Some(true),
+                    raw: Some(json!({
+                        "stop_outcome": "stopped",
+                        "session_key": session_key,
+                    })),
+                });
+            }
             Ok(response)
         }
     }
@@ -2629,7 +2918,7 @@ async fn undo_archive_session(
     inner: &Arc<Inner>,
     undo_token: &str,
 ) -> Result<UndoArchiveSessionResponse, RpcError> {
-    let response = {
+    let (response, persist_result) = {
         let mut fleet = inner.fleet.lock().await;
         let Some(position) = fleet
             .archived_recent
@@ -2641,6 +2930,18 @@ async fn undo_archive_session(
                 format!("unknown archive token: {undo_token}"),
             ));
         };
+        let target_key = fleet.archived_recent[position].session_key.clone();
+        if fleet
+            .sessions
+            .get(&target_key)
+            .is_some_and(|rt| rt.summary.lifecycle == SessionLifecycleState::Live)
+        {
+            fleet.purge_archived_recent_for_key(&target_key);
+            return Err(rpc_error(
+                "unknown_archive_token",
+                format!("archive undo token invalidated by live relaunch: {undo_token}"),
+            ));
+        }
         let entry = fleet.archived_recent.remove(position);
         let mut runtime = fleet
             .archived_runtimes
@@ -2661,21 +2962,37 @@ async fn undo_archive_session(
         if !fleet.order.contains(&key) {
             fleet.order.push(key.clone());
         }
-        fleet.sessions.insert(key, runtime);
-        UndoArchiveSessionResponse {
-            restored_session: restored,
-            sessions: fleet.sessions_vec(),
-            archived_recent: fleet.archived_recent.clone(),
-        }
+        fleet.sessions.insert(key.clone(), runtime);
+        let persist_res = inner
+            .membership
+            .lock()
+            .map_err(|_| anyhow::anyhow!("membership store lock poisoned"))
+            .and_then(|mut m| m.admit_working(&key));
+        (
+            UndoArchiveSessionResponse {
+                restored_session: restored,
+                sessions: fleet.sessions_vec(),
+                archived_recent: fleet.archived_recent.clone(),
+            },
+            persist_res,
+        )
     };
-    if let Ok(mut membership) = inner.membership.lock() {
-        let _ = membership.admit_working(&response.restored_session.session_key);
-    }
     stop_subscription(inner, &response.restored_session.session_key);
     if let Ok(mut snapshots) = inner.snapshots.lock() {
         snapshots.remove(&response.restored_session.session_key);
     }
     inner.emit_sessions_updated().await;
+    if let Err(err) = persist_result {
+        return Err(RpcError {
+            code: "membership_persistence_failed".to_string(),
+            message: format!("session restored in memory, but failed to persist sidebar membership: {err}"),
+            http_status: None,
+            retryable: Some(true),
+            raw: Some(json!({
+                "session_key": response.restored_session.session_key,
+            })),
+        });
+    }
     Ok(response)
 }
 

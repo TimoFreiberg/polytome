@@ -241,6 +241,7 @@ export interface BridgeResponseMap {
   submit_feedback_report: { submitted: true };
   put_client_store_entry: { saved: true };
   save_preferences: { saved: true };
+  submit_gui_feedback: { saved_path: string };
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

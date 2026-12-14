@@ -1266,6 +1266,11 @@ pub enum BridgeRequest {
     SavePreferences {
         preferences: PartialClientPreferences,
     },
+    SubmitGuiFeedback {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1747,6 +1752,11 @@ pub struct SubmitFeedbackReportResponse {
 pub struct SavedAckResponse {
     #[serde(default = "bool_true")]
     pub saved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitGuiFeedbackResponse {
+    pub saved_path: String,
 }
 
 // ============================================================================

@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
+    "build:fast": "vite build",
     "test": "playwright test",
     "check": "tsc --noEmit"
   },

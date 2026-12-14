@@ -146,6 +146,7 @@ pub struct SidebarMembershipSnapshot {
 pub struct SidebarMembershipStore {
     path: PathBuf,
     snapshot: SidebarMembershipSnapshot,
+    dirty: bool,
 }
 
 impl SidebarMembershipStore {
@@ -162,11 +163,28 @@ impl SidebarMembershipStore {
                     .with_context(|| format!("read sidebar membership {}", path.display()));
             }
         };
-        Ok(Self { path, snapshot })
+        Ok(Self {
+            path,
+            snapshot,
+            dirty: false,
+        })
     }
 
     pub fn snapshot(&self) -> &SidebarMembershipSnapshot {
         &self.snapshot
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn flush_if_dirty(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.save()?;
+        self.dirty = false;
+        Ok(())
     }
 
     pub fn admit_working(&mut self, session_key: &str) -> Result<()> {
@@ -177,9 +195,9 @@ impl SidebarMembershipStore {
             self.snapshot.working_order.push(session_key.to_string());
         }
         if self.snapshot != before {
-            self.save()?;
+            self.dirty = true;
         }
-        Ok(())
+        self.flush_if_dirty()
     }
 
     pub fn record_archived(
@@ -199,9 +217,9 @@ impl SidebarMembershipStore {
             },
         );
         if self.snapshot != before {
-            self.save()?;
+            self.dirty = true;
         }
-        Ok(())
+        self.flush_if_dirty()
     }
 
     pub fn apply_batch_updates(
@@ -236,9 +254,9 @@ impl SidebarMembershipStore {
             self.snapshot.working_order = next_order;
         }
         if self.snapshot != before {
-            self.save()?;
+            self.dirty = true;
         }
-        Ok(())
+        self.flush_if_dirty()
     }
 
     fn save(&self) -> Result<()> {

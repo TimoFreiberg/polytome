@@ -787,6 +787,7 @@ struct SimState {
     last_rewind: Option<Value>,
     terminated: bool,
     terminate_behavior: SimTerminateBehavior,
+    sync_summary_delay_ms: u64,
     written_record_path: Option<PathBuf>,
     companion: Option<CompanionProcess>,
 }
@@ -1021,6 +1022,10 @@ impl SimController {
 
     pub fn set_terminate_behavior(&self, behavior: SimTerminateBehavior) {
         self.shared.state().terminate_behavior = behavior;
+    }
+
+    pub fn set_sync_summary_delay_ms(&self, delay_ms: u64) {
+        self.shared.state().sync_summary_delay_ms = delay_ms;
     }
 
     pub fn pid(&self) -> u32 {
@@ -2072,6 +2077,7 @@ impl SimDaemon {
             last_rewind: None,
             terminated: false,
             terminate_behavior: SimTerminateBehavior::Shutdown,
+            sync_summary_delay_ms: 0,
             written_record_path: None,
             companion,
         };
@@ -2662,6 +2668,10 @@ async fn get_sync(State(shared): State<Arc<SimShared>>) -> Response {
 }
 
 async fn get_sync_summary(State(shared): State<Arc<SimShared>>) -> Response {
+    let delay_ms = shared.state().sync_summary_delay_ms;
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     let st = shared.state();
     let summary = SyncSummaryV1 {
         version: 1,

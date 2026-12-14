@@ -445,9 +445,27 @@ impl SshRunner for MockSshRunner {
                 });
             }
             if command.contains("===SESSION") {
+                let filtered: Vec<MockRemoteSession> = if let Some(rest) =
+                    command.split("PT_TRACKED_IDS=").nth(1)
+                {
+                    let raw_list = rest
+                        .trim_start_matches('\'')
+                        .split('\'')
+                        .next()
+                        .unwrap_or("");
+                    let tracked: std::collections::HashSet<&str> =
+                        raw_list.split_whitespace().collect();
+                    host.sessions
+                        .iter()
+                        .filter(|s| s.pid_alive || tracked.contains(s.session_id.as_str()))
+                        .cloned()
+                        .collect()
+                } else {
+                    host.sessions.clone()
+                };
                 return Ok(SshOutput {
                     status: Some(0),
-                    stdout: render_mock_discovery(&host.sessions),
+                    stdout: render_mock_discovery(&filtered),
                     stderr: String::new(),
                 });
             }
@@ -708,14 +726,23 @@ impl SshHostProvider {
         self
     }
 
-    fn discovery_command(&self) -> String {
+    fn discovery_command(&self, tracked_ids: Option<&std::collections::HashSet<String>>) -> String {
         let sessions_root = format!("{}/sessions-v1", self.data_path().trim_end_matches('/'));
         let mut script = String::new();
         script.push_str("sessions_root=");
         script.push_str(&shell_quote(&sessions_root));
-        script.push_str(
-            "; for d in \"$sessions_root\"/*; do [ -d \"$d\" ] || continue; printf '===SESSION %s\\n' \"$(basename \"$d\")\"; printf '===SESSION_JSON\\n'; [ -f \"$d/session.json\" ] && cat \"$d/session.json\"; printf '\\n===RECORD_JSON\\n'; [ -f \"$d/record.json\" ] && cat \"$d/record.json\"; printf '\\n===CREDENTIAL_JSON\\n'; cred=\"\"; rpid=\"\"; if [ -f \"$d/record.json\" ]; then cred=$(sed -n 's/.*\"credential_file_path\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$d/record.json\" | head -n 1); rpid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$d/record.json\" | head -n 1); fi; if [ -z \"$cred\" ]; then cred=\"$d/credential.json\"; fi; if [ -f \"$cred\" ]; then cat \"$cred\"; fi; if [ -n \"$rpid\" ] && [ \"$rpid\" -gt 0 ] 2>/dev/null && ! kill -0 \"$rpid\" 2>/dev/null; then printf '\\n===PID_DEAD'; fi; printf '\\n===END\\n'; done",
-        );
+        if let Some(tracked) = tracked_ids {
+            let joined = tracked.iter().cloned().collect::<Vec<_>>().join(" ");
+            script.push_str("; PT_TRACKED_IDS=");
+            script.push_str(&shell_quote(&joined));
+            script.push_str(
+                "; for d in \"$sessions_root\"/*; do [ -d \"$d\" ] || continue; sid=\"$(basename \"$d\")\"; if [ ! -f \"$d/record.json\" ]; then case \" $PT_TRACKED_IDS \" in *\" $sid \"*) ;; *) continue ;; esac; fi; printf '===SESSION %s\\n' \"$sid\"; printf '===SESSION_JSON\\n'; [ -f \"$d/session.json\" ] && cat \"$d/session.json\"; printf '\\n===RECORD_JSON\\n'; [ -f \"$d/record.json\" ] && cat \"$d/record.json\"; printf '\\n===CREDENTIAL_JSON\\n'; cred=\"\"; rpid=\"\"; if [ -f \"$d/record.json\" ]; then cred=$(sed -n 's/.*\"credential_file_path\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$d/record.json\" | head -n 1); rpid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$d/record.json\" | head -n 1); fi; if [ -z \"$cred\" ]; then cred=\"$d/credential.json\"; fi; if [ -f \"$cred\" ]; then cat \"$cred\"; fi; if [ -n \"$rpid\" ] && [ \"$rpid\" -gt 0 ] 2>/dev/null && ! kill -0 \"$rpid\" 2>/dev/null; then printf '\\n===PID_DEAD'; fi; printf '\\n===END\\n'; done",
+            );
+        } else {
+            script.push_str(
+                "; for d in \"$sessions_root\"/*; do [ -d \"$d\" ] || continue; printf '===SESSION %s\\n' \"$(basename \"$d\")\"; printf '===SESSION_JSON\\n'; [ -f \"$d/session.json\" ] && cat \"$d/session.json\"; printf '\\n===RECORD_JSON\\n'; [ -f \"$d/record.json\" ] && cat \"$d/record.json\"; printf '\\n===CREDENTIAL_JSON\\n'; cred=\"\"; rpid=\"\"; if [ -f \"$d/record.json\" ]; then cred=$(sed -n 's/.*\"credential_file_path\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$d/record.json\" | head -n 1); rpid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$d/record.json\" | head -n 1); fi; if [ -z \"$cred\" ]; then cred=\"$d/credential.json\"; fi; if [ -f \"$cred\" ]; then cat \"$cred\"; fi; if [ -n \"$rpid\" ] && [ \"$rpid\" -gt 0 ] 2>/dev/null && ! kill -0 \"$rpid\" 2>/dev/null; then printf '\\n===PID_DEAD'; fi; printf '\\n===END\\n'; done",
+            );
+        }
         script
     }
 
@@ -780,8 +807,22 @@ impl SshHostProvider {
         }
     }
 
+    pub async fn discover_active_and_tracked(
+        &self,
+        tracked_session_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<SshDiscoveredSession>, FleetError> {
+        self.discover_with_filter(Some(tracked_session_ids)).await
+    }
+
     pub async fn discover_sessions(&self) -> Result<Vec<SshDiscoveredSession>, FleetError> {
-        let command = self.discovery_command();
+        self.discover_with_filter(None).await
+    }
+
+    async fn discover_with_filter(
+        &self,
+        tracked_session_ids: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Vec<SshDiscoveredSession>, FleetError> {
+        let command = self.discovery_command(tracked_session_ids);
         let output = self
             .runner
             .run_command(&self.config.alias, &command)
