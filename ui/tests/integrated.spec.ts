@@ -196,7 +196,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
       timeout: 15_000,
     });
     const cacheBadge = page.locator(
-      '.session small[title="Estimated prompt cache lifetime"]',
+      '.session small[title^="Estimated prompt cache"]',
     );
     await expect(cacheBadge).toHaveCount(0);
 
@@ -223,10 +223,10 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     );
     await expect(cacheBadge).toBeVisible({ timeout: 15_000 });
 
-    // 2. Real JJ diff opens as the second pane in a 50/50 split.
+    // 2. Real JJ diff opens as the second pane in a 50/50 split; drawer stays expanded under cursor.
     await page.getByTitle("Open JJ diff").click();
     await expect(page.locator(".pane")).toHaveCount(2);
-    await expect(page.locator(".drawer")).not.toHaveClass(/full/);
+    await expect(page.locator(".drawer")).toHaveClass(/full/);
     const jjPane = page.locator('[data-pane="jj"]');
     await expect(jjPane).toContainText("src/dashboard.ts", { timeout: 15_000 });
     expect(await jjPane.locator(".add").count()).toBeGreaterThan(0);

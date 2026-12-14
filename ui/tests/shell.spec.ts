@@ -8,7 +8,11 @@ test.beforeEach(async ({ page }) => {
 });
 test("columns, zoom, overview, restore layout", async ({ page: p }) => {
   await p.getByTitle("Open startup.html").click();
+  await expect(p.locator(".drawer")).toHaveClass(/full/);
+  await p.locator("[data-toggle-drawer]").click();
   await expect(p.locator(".drawer")).not.toHaveClass(/full/);
+  await p.locator("[data-toggle-drawer]").click();
+  await expect(p.locator(".drawer")).toHaveClass(/full/);
   await p.getByTitle("Open loader.rs").click();
   await expect(p.locator(".pane")).toHaveCount(3);
   expect(
