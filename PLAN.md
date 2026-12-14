@@ -1,16 +1,26 @@
-# Polytoken GUI delivery plan
+# Overnight polish
 
-See [UX decisions](docs/ux.md). Build a single local macOS app with Tauri 2, Solid and TypeScript. Keep the Rust client the sole holder of credentials, process ownership and network access. The desktop and a development-only loopback host share a typed bridge. The latter must restrict access to the authorized test client. No production remote control. Artifacts and plugin pages are untrusted and must never gain app IPC access.
+**Start in the default checkout.** Read [workflow](docs/workflow.md) and the shared board. Gemini continues the unfinished jj change in `.workspaces/carbon-req002` (change `omyozrro`, based on `1bb6a8b7`). Inspect `jj status` there and rebase onto local main if needed. The UI dependency symlink appears in the diff. Unlink only the workspace symlink and install locally before committing. Keep the shared dependency directory intact.
 
-## Ownership and acceptance
+## 1. Protect work in progress
 
-Two active changes at most. Carbon owns Cargo, crates, protocol and native app. Astra owns ui/ including pnpm lock and browser tests. JJ workspaces under .workspaces, base main. Record decisions and review requests in .workspaces/msgboard. Review each other's diffs and tests before integration. Astra serializes integration and rechecks combined builds. Prefer deterministic generators to hand-maintained copies. Delegate bounded mechanical tasks to DeepSeek V4 Flash, keep design decisions and reviews with the two leads. Avoid exposing live session data and secrets to workers.
+Finish the three open reviews together. Add focused tests for the failure cases in `REVIEW_FINDINGS.md`. Start with queue recall. The WebKit test at `ui/tests/live.spec.ts:2960` supplies only a preview. Cover refusal without a dequeue, then seed a real queued acknowledgement and verify full text, attachments and prior draft through reload. Exercise delayed first-send acknowledgement and stale lag recovery independently. Submit as REQ-012.
 
-1. Carbon builds wire inventory, standalone check-compat and simulator. Astra builds shell, navigation, archive safety, multi-pane layout, action map, themes and test fixture. Agree bridge before integration. Standalone checks for schema drift, browser interactions and responsive geometry.
-2. Carbon builds client and fleet. Read the ordered sync stream for authority, live daemon events for additional telemetry, resync after gaps. Cover local and SSH sessions, new/resume/stop, correlated requests, warm cache estimates and JJ. Astra builds transcript, jobs, interview and other interrogatives, durable drafts, references, composer, commands, MCP and tool details. Verify with replay fixtures and real isolated daemons without model spend.
-3. Carbon delivers shared Rust core, Tauri and headless host, isolated surface and artifact handling. Astra connects the UI and implements point-and-comment across content and development UI. Verify isolation, preview accuracy, batch comments and origin navigation. No arbitrary agent HTML in privileged contexts.
-4. Integrated QA on WebKit and Chromium with the real bridge. Smoke-test native bundle, record exact reproducible commands, known gaps and coverage for tools, messages and commands. Never use user sessions for destructive tests.
+## 2. Make reading predictable
 
-## Details from parallel design review
+Fix the bottom-follow report in `USER_FEEDBACK.md`. Run the same turn through live, completed and reopened states. Combine expanding, streaming, sending, Find, resizing, loading images and switching sessions. Assert the visible passage or bottom gap after each transition. Include cancellation, failure and replies without final prose. Submit the scroll and transcript fixes together.
 
-Use charcoal, gold and silver CSS tokens, proportional sans including headings and metadata except code, a fading hairline next to the duration. Quiet session rows show title, remote project host, running or waiting state, and cache time only when known warm. Keep controls out of the way. Central rebindable shortcuts. A session drawer for jobs, artifacts, flags, plans, todos and comparisons contracts beside secondary panes. Overview and reorder for long strips. No full configuration editor or side-chat emulation. No active version gates or backwards compatibility. Preserve and surface actual unknown protocol messages and unhandled fields, with a separate offline inventory check.
+## 3. Polish daily workflows
+
+Use realistic long sessions at normal and narrow widths. Inspect screenshots and keyboard focus at each transition. Fix clear friction as you find it, add small regressions and repeat.
+
+- Start → choose project → dictate → attach → send. Check keyboard-only use, SSH destinations and error recovery.
+- Interview → switch sessions → return → review → submit. Check focus, Escape and draft persistence.
+- Open a job, subagent or diff → quote several passages → maximize → compose → revisit each source. Check recipient, selection, clipping and layout stability.
+- Run a long unattended turn → receive attention → navigate back → archive and undo. Check stale actions, duplicate notifications and resource cleanup.
+
+## 4. Measure and deliver
+
+Replay identical bursty output and long history before and after changes. Compare typing delay, visible frame gaps, session switching, idle work and memory after repeated pane opens. Fix measured bottlenecks and remove redundant code. Use remaining time to repeat the weakest workflow. Prioritize lost work, wrong recipients and missing answers over visual refinements.
+
+Run the [integrated checkpoint](docs/workflow.md#integrated-checkpoint), build one signed app and report the tested revision, outstanding reviews, skipped checks and any native behavior needing a human eye. Leave a short next action if interrupted.
