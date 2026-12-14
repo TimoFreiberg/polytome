@@ -8,7 +8,17 @@ import {
   onMount,
   type JSX,
 } from "solid-js";
-import { ChevronRight, LoaderCircle, RotateCcw } from "lucide-solid";
+import {
+  ArrowDown,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  LoaderCircle,
+  RotateCcw,
+  X,
+} from "lucide-solid";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import type {
@@ -16,10 +26,82 @@ import type {
   DeterministicActivityGroup,
   ToolInvocationDetail,
 } from "./bridge-contract";
-import type { Live } from "./live";
 import { openExternalUrl } from "./transport";
 
+const [relClock, setRelClock] = createSignal(Date.now());
+if (typeof window !== "undefined") {
+  window.setInterval(() => setRelClock(Date.now()), 30_000);
+}
+
+const savedScrollState = new Map<
+  string,
+  { top: number; follow: boolean }
+>();
+
+export async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback below.
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function CopyActionButton(p: {
+  label: string;
+  kind: "prompt" | "answer";
+  getText: () => string;
+}) {
+  const [copied, setCopied] = createSignal(false);
+  let timer: number | undefined;
+  onCleanup(() => clearTimeout(timer));
+  return (
+    <button
+      type="button"
+      class="msg-action copy-btn"
+      data-ui-control
+      data-copy-kind={p.kind}
+      title={copied() ? "Copied" : p.label}
+      aria-label={p.label}
+      onClick={async () => {
+        const ok = await writeClipboard(p.getText());
+        if (!ok) return;
+        clearTimeout(timer);
+        setCopied(true);
+        timer = window.setTimeout(() => setCopied(false), 1400);
+      }}
+    >
+      <Show when={copied()} fallback={<Copy />}>
+        <Check />
+      </Show>
+    </button>
+  );
+}
+
+const COPY_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+const CHECK_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><path d="M20 6 9 17l-5-5"/></svg>';
+
 export function Markdown(p: { text: string }) {
+  let root!: HTMLDivElement;
+  let lastHtml = "__uninitialized__";
   const html = createMemo(() =>
     DOMPurify.sanitize(marked.parse(p.text, { async: false }), {
       ALLOWED_TAGS: [
@@ -59,10 +141,47 @@ export function Markdown(p: { text: string }) {
       ALLOWED_URI_REGEXP: /^https?:\/\//i,
     }),
   );
+  createEffect(() => {
+    const next = html();
+    if (!root || next === lastHtml) return;
+    lastHtml = next;
+    root.innerHTML = next;
+    for (const pre of Array.from(root.querySelectorAll("pre"))) {
+      if (pre.parentElement?.classList.contains("code-block")) continue;
+      const wrap = document.createElement("div");
+      wrap.className = "code-block";
+      pre.replaceWith(wrap);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "code-copy msg-action";
+      btn.setAttribute("data-ui-control", "true");
+      btn.setAttribute("data-copy-code", "true");
+      btn.setAttribute("aria-label", "Copy code");
+      btn.title = "Copy code";
+      btn.innerHTML = COPY_SVG;
+      let timer: number | undefined;
+      btn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const codeEl = pre.querySelector("code") ?? pre;
+        const rawCode = (codeEl.textContent ?? "").replace(/\n$/, "");
+        const ok = await writeClipboard(rawCode);
+        if (!ok) return;
+        clearTimeout(timer);
+        btn.innerHTML = CHECK_SVG;
+        btn.title = "Copied";
+        timer = window.setTimeout(() => {
+          btn.innerHTML = COPY_SVG;
+          btn.title = "Copy code";
+        }, 1400);
+      });
+      wrap.append(btn, pre);
+    }
+  });
   return (
     <div
       class="markdown"
-      innerHTML={html()}
+      ref={root}
       onClick={(e) => {
         const a = (e.target as HTMLElement).closest("a");
         if (a) {
@@ -73,15 +192,16 @@ export function Markdown(p: { text: string }) {
     />
   );
 }
+
 export function Json(p: { value: unknown }) {
   return <pre>{JSON.stringify(p.value, null, 2)}</pre>;
 }
+
 function fmtElapsed(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
-  return (
-    (sec >= 60 ? Math.floor(sec / 60) + "m " : "") + (sec % 60) + "s"
-  );
+  return (sec >= 60 ? Math.floor(sec / 60) + "m " : "") + (sec % 60) + "s";
 }
+
 function duration(n?: number | null) {
   if (n == null) return "Worked";
   const sec = Math.max(0, Math.round(n / 1000));
@@ -92,50 +212,113 @@ function duration(n?: number | null) {
     "s"
   );
 }
+
+function parseTimestampMs(
+  iso?: string | null,
+  fallbackMs?: number | null,
+): number | null {
+  if (iso) {
+    const parsed = Date.parse(iso);
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+  }
+  if (typeof fallbackMs === "number" && fallbackMs > 1_000_000_000_000) {
+    return fallbackMs;
+  }
+  return null;
+}
+
+function formatRelativeTime(atMs: number | null, nowMs: number): string {
+  if (atMs === null) return "";
+  const diff = Math.max(0, nowMs - atMs);
+  if (diff < 45_000) return "just now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+  return `${Math.floor(diff / 86_400_000)}d ago`;
+}
+
 function singleLine(raw: string): string {
   return raw.replace(/\s*\n+\s*/g, " ⏎ ");
 }
-function tool(t: ToolInvocationDetail) {
-  const rawLabel = t.summary_label || t.tool_name;
+
+function useTemporaryDetailsOpen(
+  getEl: () => HTMLDetailsElement | undefined,
+  forceOpen: () => boolean,
+) {
+  let openedByFind = false;
+  createEffect(() => {
+    const want = forceOpen();
+    const el = getEl();
+    if (!el) return;
+    if (want) {
+      if (!el.open) {
+        openedByFind = true;
+        el.open = true;
+      }
+    } else if (openedByFind) {
+      openedByFind = false;
+      el.open = false;
+    }
+  });
+}
+
+function ToolRow(p: {
+  item: () => ToolInvocationDetail | undefined;
+  findOpen: () => boolean;
+}) {
+  let detailsEl: HTMLDetailsElement | undefined;
+  useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
   return (
-    <details data-origin={t.tool_name + " · " + t.tool_use_id}>
-      <summary
-        class="tool-summary"
-        classList={{ error: t.status === "error" }}
-        data-full-summary={rawLabel}
-      >
-        <ChevronRight class="disclosure" />
-        <span class="summary-text truncate">{singleLine(rawLabel)}</span>
-        <small class="summary-meta">· {t.status}</small>
-      </summary>
-      <Show when={t.input_json !== null && t.input_json !== undefined}>
-        <Json value={t.input_json} />
-      </Show>
-      <Show when={t.output_text}>
-        <pre>{t.output_text}</pre>
-      </Show>
-      <Show when={t.diff_preview}>
-        <Json value={t.diff_preview} />
-      </Show>
-      <For each={t.images}>
-        {(x) => (
-          <Show
-            when={
-              x.data_base64 &&
-              /^image\/(png|jpeg|gif|webp)$/.test(x.media_type || "")
-            }
-            fallback={<Json value={{ attachment: x.attachment_id }} />}
+    <Show when={p.item()}>
+      {(t) => {
+        const rawLabel = () => t().summary_label || t().tool_name;
+        return (
+          <details
+            ref={detailsEl}
+            data-origin={t().tool_name + " · " + t().tool_use_id}
           >
-            <img
-              alt={t.tool_name}
-              src={"data:" + x.media_type + ";base64," + x.data_base64}
-            />
-          </Show>
-        )}
-      </For>
-    </details>
+            <summary
+              class="tool-summary"
+              classList={{ error: t().status === "error" }}
+              data-full-summary={rawLabel()}
+            >
+              <ChevronRight class="disclosure" />
+              <span class="summary-text truncate">
+                {singleLine(rawLabel())}
+              </span>
+              <small class="summary-meta">· {t().status}</small>
+            </summary>
+            <Show when={t().input_json !== null && t().input_json !== undefined}>
+              <Json value={t().input_json} />
+            </Show>
+            <Show when={t().output_text}>
+              <pre>{t().output_text}</pre>
+            </Show>
+            <Show when={t().diff_preview}>
+              <Json value={t().diff_preview} />
+            </Show>
+            <For each={t().images}>
+              {(x) => (
+                <Show
+                  when={
+                    x.data_base64 &&
+                    /^image\/(png|jpeg|gif|webp)$/.test(x.media_type || "")
+                  }
+                  fallback={<Json value={{ attachment: x.attachment_id }} />}
+                >
+                  <img
+                    alt={t().tool_name}
+                    src={"data:" + x.media_type + ";base64," + x.data_base64}
+                  />
+                </Show>
+              )}
+            </For>
+          </details>
+        );
+      }}
+    </Show>
   );
 }
+
 type Turn = Extract<TranscriptItem, { kind: "turn" }>;
 type Marker = Extract<TranscriptItem, { kind: "lifecycle_marker" }>;
 
@@ -173,25 +356,48 @@ function NoticeDetail(p: { detail: unknown; label: string }) {
   );
 }
 
-function ContextGroup(p: { notices: Marker[] }) {
+function NoticeItem(p: { notice: () => Marker | undefined; findOpen: () => boolean }) {
+  let detailsEl: HTMLDetailsElement | undefined;
+  useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
   return (
-    <details class="group" data-origin="Session context">
+    <Show when={p.notice()}>
+      {(n) => (
+        <details ref={detailsEl} data-origin={n().label}>
+          <summary class="tool-summary" data-full-summary={n().label}>
+            <ChevronRight class="disclosure" />
+            <span class="summary-text truncate">{singleLine(n().label)}</span>
+          </summary>
+          <NoticeDetail detail={n().detail} label={n().label} />
+        </details>
+      )}
+    </Show>
+  );
+}
+
+function ContextGroup(p: {
+  notices: () => Marker[];
+  findOpenIds?: () => ReadonlySet<string>;
+}) {
+  let groupEl: HTMLDetailsElement | undefined;
+  const anyNoticeMatched = () =>
+    p.notices().some((n) => p.findOpenIds?.().has("notice:" + n.id));
+  useTemporaryDetailsOpen(() => groupEl, anyNoticeMatched);
+  const ids = createMemo(() => p.notices().map((n) => n.id));
+  return (
+    <details ref={groupEl} class="group" data-origin="Session context">
       <summary class="tool-summary">
         <ChevronRight class="disclosure" />
         <span class="summary-text truncate">
-          Context · {p.notices.length}{" "}
-          {p.notices.length === 1 ? "item" : "items"}
+          Context · {p.notices().length}{" "}
+          {p.notices().length === 1 ? "item" : "items"}
         </span>
       </summary>
-      <For each={p.notices}>
-        {(n) => (
-          <details data-origin={n.label}>
-            <summary class="tool-summary" data-full-summary={n.label}>
-              <ChevronRight class="disclosure" />
-              <span class="summary-text truncate">{singleLine(n.label)}</span>
-            </summary>
-            <NoticeDetail detail={n.detail} label={n.label} />
-          </details>
+      <For each={ids()}>
+        {(nid) => (
+          <NoticeItem
+            notice={() => p.notices().find((n) => n.id === nid)}
+            findOpen={() => !!p.findOpenIds?.().has("notice:" + nid)}
+          />
         )}
       </For>
     </details>
@@ -220,74 +426,111 @@ function MetricBadge(p: { metric?: string | null; inProgress?: boolean }) {
   );
 }
 
-function Group(p: { g: DeterministicActivityGroup }) {
-  const isThinking = () =>
-    p.g.items.length > 0 && p.g.items.every((i) => i.tool_name === "thinking");
+function Group(p: {
+  g: () => DeterministicActivityGroup | undefined;
+  findOpenIds: () => ReadonlySet<string>;
+}) {
+  let detailsEl: HTMLDetailsElement | undefined;
+  const groupOpenForFind = () => {
+    const grp = p.g();
+    if (!grp) return false;
+    const set = p.findOpenIds();
+    return (
+      set.has("group:" + grp.group_id) ||
+      grp.items.some((i) => set.has("tool:" + i.tool_use_id))
+    );
+  };
+  useTemporaryDetailsOpen(() => detailsEl, groupOpenForFind);
   return (
-    <details class="group" data-origin={p.g.label}>
-      <summary class="tool-summary" data-full-summary={p.g.label}>
-        <ChevronRight class="disclosure" />
-        <span class="summary-text truncate">{singleLine(p.g.label)}</span>
-        <MetricBadge metric={p.g.metric} inProgress={p.g.in_progress} />
-      </summary>
-      <Show
-        when={isThinking()}
-        fallback={<For each={p.g.items}>{tool}</For>}
-      >
-        <Show
-          when={p.g.items.length === 1}
-          fallback={
-            <For each={p.g.items}>
-              {(item, idx) => (
-                <details data-origin={"Thinking · " + (idx() + 1)}>
-                  <summary>Step {idx() + 1}</summary>
-                  <Show when={item.output_text}>
-                    <pre>{item.output_text}</pre>
-                  </Show>
-                </details>
-              )}
-            </For>
-          }
-        >
-          <Show when={p.g.items[0]?.output_text}>
-            <pre>{p.g.items[0].output_text}</pre>
-          </Show>
-        </Show>
-      </Show>
-    </details>
+    <Show when={p.g()}>
+      {(grp) => {
+        const isThinking = () =>
+          grp().items.length > 0 &&
+          grp().items.every((i) => i.tool_name === "thinking");
+        const toolIds = createMemo(() => grp().items.map((i) => i.tool_use_id));
+        return (
+          <details ref={detailsEl} class="group" data-origin={grp().label}>
+            <summary class="tool-summary" data-full-summary={grp().label}>
+              <ChevronRight class="disclosure" />
+              <span class="summary-text truncate">
+                {singleLine(grp().label)}
+              </span>
+              <MetricBadge
+                metric={grp().metric}
+                inProgress={grp().in_progress}
+              />
+            </summary>
+            <Show
+              when={isThinking()}
+              fallback={
+                <For each={toolIds()}>
+                  {(tid) => (
+                    <ToolRow
+                      item={() =>
+                        grp().items.find((x) => x.tool_use_id === tid)
+                      }
+                      findOpen={() => p.findOpenIds().has("tool:" + tid)}
+                    />
+                  )}
+                </For>
+              }
+            >
+              <Show when={grp().items[0]?.output_text}>
+                <pre>{grp().items[0].output_text}</pre>
+              </Show>
+            </Show>
+          </details>
+        );
+      }}
+    </Show>
   );
 }
 
+const LONG_PROMPT_CHAR_THRESHOLD = 560;
+const LONG_PROMPT_LINE_THRESHOLD = 10;
+
 function TurnView(p: {
-  t: Turn;
-  notices: Marker[];
+  t: () => Turn;
+  notices: () => Marker[];
   expanded: () => boolean;
   setExpanded: (v: boolean) => void;
+  findRevealActivity: () => boolean;
+  findRevealPrompt: () => boolean;
+  findOpenIds: () => ReadonlySet<string>;
   rewind?: (target: string) => Promise<void>;
 }) {
-  const done = () => p.t.completion.state === "completed_collapsed";
-  const inProg = () => p.t.completion.state === "in_progress";
-  const collapsible = () => done() || inProg();
+  const state = () => p.t().completion.state;
+  const done = () => state() === "completed_collapsed";
+  const inProg = () => state() === "in_progress";
+  const failedOrCancelled = () =>
+    state() === "failed" || state() === "cancelled";
+
   const [ask, setAsk] = createSignal(false),
     [error, fail] = createSignal(""),
-    [nowMs, setNowMs] = createSignal(Date.now());
+    [nowMs, setNowMs] = createSignal(Date.now()),
+    [promptExpanded, setPromptExpanded] = createSignal(false);
+
   createEffect(() => {
     if (!inProg()) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     onCleanup(() => clearInterval(timer));
   });
+
   const order = createMemo(
-    () =>
-      p.t.content_order?.length
-        ? p.t.content_order
+    () => {
+      const turn = p.t();
+      return turn.content_order?.length
+        ? turn.content_order
         : [
-            ...p.t.pre_answer_prose.map((_, prose_index) => ({ prose_index })),
-            ...p.t.activity_groups.map((g) => ({ group_id: g.group_id })),
-          ],
+            ...turn.pre_answer_prose.map((_, prose_index) => ({ prose_index })),
+            ...turn.activity_groups.map((g) => ({ group_id: g.group_id })),
+          ];
+    },
     undefined,
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
+
   const splitOrder = createMemo(() => {
     const items = order();
     if (!inProg()) return { activity: items, trailingProse: [] as number[] };
@@ -303,15 +546,24 @@ function TurnView(p: {
       const entry = items[i];
       if ("prose_index" in entry) trailingProse.push(entry.prose_index);
     }
-    const activity =
-      lastGroupIdx >= 0 ? items.slice(0, lastGroupIdx + 1) : [];
+    const activity = lastGroupIdx >= 0 ? items.slice(0, lastGroupIdx + 1) : [];
     return { activity, trailingProse };
   });
+
+  const activityKeys = createMemo(() => {
+    const items = inProg() ? splitOrder().activity : order();
+    return items.map((item) =>
+      "prose_index" in item
+        ? `prose:${item.prose_index}`
+        : `group:${item.group_id}`,
+    );
+  });
+
   const inProgressSummary = createMemo(() => {
-    if (p.t.completion.state !== "in_progress")
-      return { label: "", elapsed: "" };
-    const elapsed = fmtElapsed(nowMs() - p.t.completion.started_at_ms);
-    const toolGroups = p.t.activity_groups.filter((g) =>
+    const comp = p.t().completion;
+    if (comp.state !== "in_progress") return { label: "", elapsed: "" };
+    const elapsed = fmtElapsed(nowMs() - comp.started_at_ms);
+    const toolGroups = p.t().activity_groups.filter((g) =>
       g.items.some((i) => i.tool_name !== "thinking"),
     );
     const totalTools = toolGroups.reduce(
@@ -319,9 +571,16 @@ function TurnView(p: {
         sum + g.items.filter((i) => i.tool_name !== "thinking").length,
       0,
     );
-    const phase = p.t.completion.phase?.trim() || "";
+    const phase = comp.phase?.trim() || "";
     const phaseNote =
-      phase && !["started", "starting", "streaming", "tool_execution", "finalizing"].includes(phase)
+      phase &&
+      ![
+        "started",
+        "starting",
+        "streaming",
+        "tool_execution",
+        "finalizing",
+      ].includes(phase)
         ? phase
         : "";
     let label = "Working";
@@ -336,7 +595,7 @@ function TurnView(p: {
       }
       if (phaseNote) label += ` · ${phaseNote}`;
     } else if (
-      p.t.activity_groups.some((g) =>
+      p.t().activity_groups.some((g) =>
         g.items.every((i) => i.tool_name === "thinking"),
       )
     ) {
@@ -346,27 +605,103 @@ function TurnView(p: {
     }
     return { label, elapsed };
   });
+
+  const terminalErrorSummary = createMemo(() => {
+    const comp = p.t().completion;
+    if (comp.state === "cancelled") {
+      const r = comp.reason?.trim() || "";
+      const distinct =
+        r && !["cancelled", "canceled", "interrupted"].includes(r.toLowerCase())
+          ? ` · ${singleLine(r)}`
+          : "";
+      const time =
+        comp.duration_ms != null ? fmtElapsed(comp.duration_ms) : "";
+      return { label: `Turn cancelled${distinct}`, elapsed: time };
+    }
+    if (comp.state === "failed") {
+      const msg = comp.error_message?.trim() || "failed";
+      const distinct =
+        msg.toLowerCase() === "failed" ? "" : ` · ${singleLine(msg)}`;
+      const time =
+        comp.duration_ms != null ? fmtElapsed(comp.duration_ms) : "";
+      return { label: `Turn failed${distinct}`, elapsed: time };
+    }
+    return { label: "", elapsed: "" };
+  });
+
+  const promptTimestamp = createMemo(() => {
+    const ms = parseTimestampMs(
+      p.t().user_prompt?.submitted_at,
+      p.t().started_at_ms,
+    );
+    return formatRelativeTime(ms, relClock());
+  });
+
+  const answerTimestamp = createMemo(() => {
+    const ms =
+      parseTimestampMs(null, p.t().ended_at_ms) ??
+      parseTimestampMs(p.t().user_prompt?.submitted_at, p.t().started_at_ms);
+    return formatRelativeTime(ms, relClock());
+  });
+
+  const showActivity = () => p.expanded() || p.findRevealActivity();
+
   return (
-    <article data-turn={p.t.turn_id}>
-      <Show when={p.t.user_prompt}>
-        {(q) => (
-          <div class="operator" data-origin="Your prompt">
-            {q().text}
-            {q().images_count ? " · " + q().images_count + " images" : ""}
-            <Show when={p.rewind && p.t.rewind_target_id}>
-              <button
-                class="rewind"
-                title="Rewind to this prompt"
-                onClick={() => setAsk(true)}
+    <article data-turn={p.t().turn_id}>
+      <Show when={p.t().user_prompt}>
+        {(q) => {
+          const isLong = () =>
+            q().text.length > LONG_PROMPT_CHAR_THRESHOLD ||
+            q().text.split("\n").length > LONG_PROMPT_LINE_THRESHOLD;
+          const isFolded = () =>
+            isLong() && !promptExpanded() && !p.findRevealPrompt();
+          return (
+            <div class="operator-wrap">
+              <div
+                class="operator"
+                classList={{ "prompt-folded": isFolded() }}
+                data-origin="Your prompt"
               >
-                <RotateCcw />
-              </button>
-            </Show>
-          </div>
-        )}
+                {q().text}
+                {q().images_count ? " · " + q().images_count + " images" : ""}
+              </div>
+              <div class="msg-meta operator-meta" data-ui-control>
+                <Show when={promptTimestamp()}>
+                  {(ts) => <time class="msg-time">{ts()}</time>}
+                </Show>
+                <Show when={isLong()}>
+                  <button
+                    type="button"
+                    class="prompt-toggle"
+                    aria-expanded={promptExpanded()}
+                    onClick={() => setPromptExpanded(!promptExpanded())}
+                  >
+                    {promptExpanded() ? "Show less" : "Show full prompt"}
+                  </button>
+                </Show>
+                <CopyActionButton
+                  label="Copy prompt"
+                  kind="prompt"
+                  getText={() => q().text}
+                />
+                <Show when={p.rewind && p.t().rewind_target_id}>
+                  <button
+                    type="button"
+                    class="msg-action rewind"
+                    title="Rewind to this prompt"
+                    aria-label="Rewind to this prompt"
+                    onClick={() => setAsk(true)}
+                  >
+                    <RotateCcw />
+                  </button>
+                </Show>
+              </div>
+            </div>
+          );
+        }}
       </Show>
       <Show when={ask()}>
-        <div class="row">
+        <div class="row" data-ui-control>
           <span class="fill">Discard the conversation after this point?</span>
           <button onClick={() => setAsk(false)}>Cancel</button>
           <button
@@ -374,7 +709,7 @@ function TurnView(p: {
             onClick={async () => {
               setAsk(false);
               try {
-                await p.rewind!(p.t.rewind_target_id!);
+                await p.rewind!(p.t().rewind_target_id!);
               } catch (e) {
                 fail(String(e));
               }
@@ -387,27 +722,45 @@ function TurnView(p: {
       <Show when={error()}>
         <div class="error">{error()}</div>
       </Show>
-      <Show when={collapsible()}>
-        <button
-          class="duration"
-          classList={{ running: inProg() }}
-          aria-expanded={p.expanded()}
-          onClick={() => p.setExpanded(!p.expanded())}
+      <button
+        type="button"
+        class="duration"
+        classList={{
+          running: inProg(),
+          "terminal-error": failedOrCancelled(),
+        }}
+        aria-expanded={showActivity()}
+        onClick={() => p.setExpanded(!p.expanded())}
+      >
+        <ChevronRight />
+        <Show
+          when={!done()}
+          fallback={
+            <span>
+              {duration(
+                (
+                  p.t().completion as Extract<
+                    Turn["completion"],
+                    { state: "completed_collapsed" }
+                  >
+                ).duration_ms,
+              )}
+            </span>
+          }
         >
-          <ChevronRight />
           <Show
             when={inProg()}
             fallback={
-              <span>
-                {duration(
-                  (
-                    p.t.completion as Extract<
-                      Turn["completion"],
-                      { state: "completed_collapsed" }
-                    >
-                  ).duration_ms,
-                )}
-              </span>
+              <>
+                <span class="summary-text truncate">
+                  {terminalErrorSummary().label}
+                </span>
+                <Show when={terminalErrorSummary().elapsed}>
+                  <span class="duration-time">
+                    {terminalErrorSummary().elapsed}
+                  </span>
+                </Show>
+              </>
             }
           >
             <LoaderCircle class="spin duration-spin" />
@@ -416,40 +769,53 @@ function TurnView(p: {
             </span>
             <span class="duration-time">{inProgressSummary().elapsed}</span>
           </Show>
-        </button>
-      </Show>
-      <Show when={!collapsible() || p.expanded()}>
-        <div
-          class="activity"
-          onClick={(e) => {
-            if ((e.target as HTMLElement).closest("summary"))
-              p.setExpanded(true);
-          }}
-        >
-          <Show when={p.notices.length > 0}>
-            <ContextGroup notices={p.notices} />
+        </Show>
+      </button>
+      <Show when={showActivity()}>
+        <div class="activity">
+          <Show when={p.notices().length > 0}>
+            <ContextGroup
+              notices={p.notices}
+              findOpenIds={p.findOpenIds}
+            />
           </Show>
-          <For each={inProg() ? splitOrder().activity : order()}>
-            {(item) =>
-              "prose_index" in item ? (
-                <Markdown text={p.t.pre_answer_prose[item.prose_index] || ""} />
+          <For each={activityKeys()}>
+            {(itemKey) =>
+              itemKey.startsWith("prose:") ? (
+                <Markdown
+                  text={
+                    p.t().pre_answer_prose[Number(itemKey.slice(6))] || ""
+                  }
+                />
               ) : (
-                <Show
-                  when={p.t.activity_groups.find(
-                    (g) => g.group_id === item.group_id,
-                  )}
-                >
-                  {(g) => <Group g={g()} />}
-                </Show>
+                <Group
+                  g={() =>
+                    p
+                      .t()
+                      .activity_groups.find(
+                        (g) => g.group_id === itemKey.slice(6),
+                      )
+                  }
+                  findOpenIds={p.findOpenIds}
+                />
               )
             }
           </For>
+          <Show when={failedOrCancelled()}>
+            <details data-diagnostic-details>
+              <summary class="tool-summary">
+                <ChevronRight class="disclosure" />
+                <span class="summary-text">Diagnostics</span>
+              </summary>
+              <Json value={p.t().completion} />
+            </details>
+          </Show>
           <Show
             when={
-              collapsible() &&
-              p.expanded() &&
-              (inProg() ? splitOrder().activity : order()).length === 0 &&
-              p.notices.length === 0
+              !failedOrCancelled() &&
+              showActivity() &&
+              activityKeys().length === 0 &&
+              p.notices().length === 0
             }
           >
             <small class="muted">
@@ -459,22 +825,30 @@ function TurnView(p: {
         </div>
       </Show>
       <Show when={inProg() && splitOrder().trailingProse.length > 0}>
-        <div data-origin="Agent answer">
-          <For each={splitOrder().trailingProse}>
-            {(idx) => <Markdown text={p.t.pre_answer_prose[idx] || ""} />}
-          </For>
-        </div>
-      </Show>
-      <Show when={["failed", "cancelled"].includes(p.t.completion.state)}>
-        <div class="error">
-          Turn {p.t.completion.state}
-          <Json value={p.t.completion} />
-        </div>
-      </Show>
-      <Show when={p.t.final_answer_markdown}>
-        {(text) => (
+        <div class="answer-wrap">
           <div data-origin="Agent answer">
-            <Markdown text={text()} />
+            <For each={splitOrder().trailingProse}>
+              {(idx) => <Markdown text={p.t().pre_answer_prose[idx] || ""} />}
+            </For>
+          </div>
+        </div>
+      </Show>
+      <Show when={p.t().final_answer_markdown}>
+        {(text) => (
+          <div class="answer-wrap">
+            <div data-origin="Agent answer">
+              <Markdown text={text()} />
+            </div>
+            <div class="msg-meta answer-meta" data-ui-control>
+              <Show when={answerTimestamp()}>
+                {(ts) => <time class="msg-time">{ts()}</time>}
+              </Show>
+              <CopyActionButton
+                label="Copy answer"
+                kind="answer"
+                getText={() => text()}
+              />
+            </div>
           </div>
         )}
       </Show>
@@ -486,21 +860,63 @@ type DisplayEntry =
   | { kind: "turn"; turn: Turn; notices: Marker[] }
   | { kind: "context_only"; notices: Marker[] }
   | { kind: "marker"; marker: Marker }
-  | { kind: "unknown"; item: Extract<TranscriptItem, { kind: "unknown_wire" }> };
+  | {
+      kind: "unknown";
+      item: Extract<TranscriptItem, { kind: "unknown_wire" }>;
+    };
+
+const savedTerminalExpanded = new Map<string, Record<string, boolean>>();
+
+function clearFindHighlights() {
+  try {
+    const hl = (CSS as unknown as { highlights?: Map<string, unknown> })
+      .highlights;
+    hl?.delete("pt-find");
+    hl?.delete("pt-find-current");
+  } catch {
+    // Highlight API optional.
+  }
+}
 
 export function Transcript(p: {
+  sessionKey?: string;
   items: TranscriptItem[];
   rewind?: (id: string) => Promise<void>;
   children?: JSX.Element;
 }) {
   let el!: HTMLDivElement,
     content!: HTMLDivElement,
+    findInputEl: HTMLInputElement | undefined,
     follow = true,
     suppressFollowUntil = 0,
-    lastScrollTop = 0;
-  const [expandedTurns, setExpandedTurns] = createSignal<
+    lastScrollTop = 0,
+    lockedRestoreTop: number | null = null;
+
+  const [atBottom, setAtBottom] = createSignal(true);
+  const [liveExpanded, setLiveExpanded] = createSignal<Record<string, boolean>>(
+    {},
+  );
+  const [terminalExpanded, setTerminalExpanded] = createSignal<
     Record<string, boolean>
-  >({});
+  >(p.sessionKey ? { ...(savedTerminalExpanded.get(p.sessionKey) ?? {}) } : {});
+  const [activeTurnId, setActiveTurnId] = createSignal("");
+  const [minimapPreview, setMinimapPreview] = createSignal<{
+    text: string;
+    top: number;
+  } | null>(null);
+
+  const [findOpen, setFindOpen] = createSignal(false);
+  const [findQuery, setFindQuery] = createSignal("");
+  const [findIdx, setFindIdx] = createSignal(0);
+  const [findTotal, setFindTotal] = createSignal(0);
+  let findRanges: Range[] = [];
+  let savedBeforeFind: {
+    el: HTMLElement | null;
+    range: Range | null;
+    scrollTop: number;
+    follow: boolean;
+  } | null = null;
+
   const [summaryTip, setSummaryTip] = createSignal<{
     text: string;
     x: number;
@@ -509,18 +925,24 @@ export function Transcript(p: {
   } | null>(null);
   let tipTimer: number | undefined,
     hoveredSummary: HTMLElement | null = null;
+
   function clearTip() {
     clearTimeout(tipTimer);
     tipTimer = undefined;
     hoveredSummary = null;
     setSummaryTip(null);
   }
+
   function onSummaryHover(e: PointerEvent) {
     const sum =
       e.target instanceof Element
         ? e.target.closest<HTMLElement>(".tool-summary[data-full-summary]")
         : null;
-    if (sum && sum === hoveredSummary && (tipTimer !== undefined || summaryTip()))
+    if (
+      sum &&
+      sum === hoveredSummary &&
+      (tipTimer !== undefined || summaryTip())
+    )
       return;
     clearTip();
     if (!sum) return;
@@ -543,24 +965,56 @@ export function Transcript(p: {
       });
     }, 180);
   }
-  onCleanup(() => clearTimeout(tipTimer));
-  onMount(() => {
-    const observer = new ResizeObserver(() => {
-      if (follow && performance.now() > suppressFollowUntil) {
-        el.scrollTop = el.scrollHeight;
-        lastScrollTop = el.scrollTop;
+
+  function updateActiveMinimapTurn() {
+    if (!el || !content) return;
+    const articles = Array.from(
+      content.querySelectorAll<HTMLElement>("article[data-turn]"),
+    );
+    if (!articles.length) {
+      setActiveTurnId("");
+      return;
+    }
+    const isBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
+    if (isBottom) {
+      setActiveTurnId(articles[articles.length - 1].dataset.turn || "");
+      return;
+    }
+    const anchorY = el.getBoundingClientRect().top + el.clientHeight * 0.32;
+    let chosen = articles[0].dataset.turn || "";
+    for (const art of articles) {
+      const rect = art.getBoundingClientRect();
+      if (rect.top <= anchorY) {
+        chosen = art.dataset.turn || chosen;
+      } else {
+        break;
       }
-    });
-    observer.observe(content);
+    }
+    setActiveTurnId(chosen);
+  }
+
+  function persistScroll() {
+    if (!p.sessionKey || !el) return;
+    savedScrollState.set(p.sessionKey, { top: el.scrollTop, follow });
+  }
+
+  function jumpToLatest() {
+    if (!el) return;
+    lockedRestoreTop = null;
+    follow = true;
+    setAtBottom(true);
     el.scrollTop = el.scrollHeight;
     lastScrollTop = el.scrollTop;
-    onCleanup(() => observer.disconnect());
-  });
-  const displayEntries = createMemo<DisplayEntry[]>(() => {
-    const rows: DisplayEntry[] = [];
+    persistScroll();
+    updateActiveMinimapTurn();
+  }
+
+  const entryIndex = createMemo(() => {
+    const keys: string[] = [];
+    const map = new Map<string, DisplayEntry>();
     const noticesByTurn = new Map<string, Marker[]>();
     let pendingNotices: Marker[] = [];
-    let lastTurnEntry: Extract<DisplayEntry, { kind: "turn" }> | undefined;
+    let lastTurnId: string | undefined;
 
     for (const item of p.items) {
       if (item.kind === "turn") {
@@ -570,13 +1024,10 @@ export function Transcript(p: {
           pendingNotices = [];
         }
         noticesByTurn.set(item.turn_id, list);
-        const entry: Extract<DisplayEntry, { kind: "turn" }> = {
-          kind: "turn",
-          turn: item,
-          notices: list,
-        };
-        rows.push(entry);
-        lastTurnEntry = entry;
+        const k = "turn:" + item.turn_id;
+        keys.push(k);
+        map.set(k, { kind: "turn", turn: item, notices: list });
+        lastTurnId = item.turn_id;
       } else if (
         item.kind === "lifecycle_marker" &&
         item.marker_type === "system_notice"
@@ -588,79 +1039,575 @@ export function Transcript(p: {
           pendingNotices.push(item);
         }
       } else if (item.kind === "lifecycle_marker") {
-        rows.push({ kind: "marker", marker: item });
+        const k = "marker:" + item.id;
+        keys.push(k);
+        map.set(k, { kind: "marker", marker: item });
       } else {
-        rows.push({ kind: "unknown", item });
+        const k = "unknown:" + item.diagnostic.id;
+        keys.push(k);
+        map.set(k, { kind: "unknown", item });
       }
     }
 
     if (pendingNotices.length > 0) {
-      if (lastTurnEntry) {
-        lastTurnEntry.notices.push(...pendingNotices);
+      if (lastTurnId && map.has("turn:" + lastTurnId)) {
+        const prev = map.get("turn:" + lastTurnId) as Extract<
+          DisplayEntry,
+          { kind: "turn" }
+        >;
+        prev.notices.push(...pendingNotices);
       } else {
-        rows.unshift({ kind: "context_only", notices: pendingNotices });
+        keys.unshift("context_only");
+        map.set("context_only", {
+          kind: "context_only",
+          notices: pendingNotices,
+        });
       }
     }
-    return rows;
+    return { keys, map };
   });
-  const prompts = () =>
-    p.items.filter((t): t is Turn => t.kind === "turn" && !!t.user_prompt);
-  return (
-    <div
-      class="thread scroll"
-      ref={el}
-      onScroll={() => {
-        if (Math.abs(el.scrollTop - lastScrollTop) > 2) clearTip();
+
+  const entryKeys = createMemo(() => entryIndex().keys, undefined, {
+    equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+  });
+
+  const findReveals = createMemo(() => {
+    const q = findOpen() ? findQuery().trim().toLowerCase() : "";
+    const activityTurns = new Set<string>();
+    const promptTurns = new Set<string>();
+    const openIds = new Set<string>();
+    if (!q) return { activityTurns, promptTurns, openIds };
+
+    const has = (val: unknown): boolean => {
+      if (typeof val === "string") return val.toLowerCase().includes(q);
+      if (val && typeof val === "object") {
+        try {
+          return JSON.stringify(val).toLowerCase().includes(q);
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    for (const entry of entryIndex().map.values()) {
+      if (entry.kind === "turn") {
+        const t = entry.turn;
+        if (has(t.user_prompt?.text)) promptTurns.add(t.turn_id);
+        let inAct = t.pre_answer_prose.some(has);
+        for (const n of entry.notices) {
+          if (has(n.label) || has(n.detail)) {
+            inAct = true;
+            openIds.add("notice:" + n.id);
+          }
+        }
+        for (const g of t.activity_groups) {
+          if (has(g.label) || has(g.metric)) {
+            inAct = true;
+            openIds.add("group:" + g.group_id);
+          }
+          for (const item of g.items) {
+            if (
+              has(item.summary_label) ||
+              has(item.tool_name) ||
+              has(item.output_text) ||
+              has(item.input_json)
+            ) {
+              inAct = true;
+              openIds.add("group:" + g.group_id);
+              openIds.add("tool:" + item.tool_use_id);
+            }
+          }
+        }
+        if (
+          (t.completion.state === "failed" ||
+            t.completion.state === "cancelled") &&
+          has(t.completion)
+        ) {
+          inAct = true;
+        }
+        if (inAct) activityTurns.add(t.turn_id);
+      } else if (entry.kind === "context_only") {
+        for (const n of entry.notices) {
+          if (has(n.label) || has(n.detail)) openIds.add("notice:" + n.id);
+        }
+      } else if (entry.kind === "marker") {
+        if (has(entry.marker.label) || has(entry.marker.detail)) {
+          openIds.add("marker:" + entry.marker.id);
+        }
+      }
+    }
+    return { activityTurns, promptTurns, openIds };
+  });
+
+  function scrollFindRangeIntoView(idx: number) {
+    const r = findRanges[idx];
+    if (!r || !el) return;
+    try {
+      const hlCtor = (
+        window as unknown as { Highlight?: new (...r: Range[]) => unknown }
+      ).Highlight;
+      const hlMap = (CSS as unknown as { highlights?: Map<string, unknown> })
+        .highlights;
+      if (hlCtor && hlMap) {
+        hlMap.set("pt-find", new hlCtor(...findRanges));
+        hlMap.set("pt-find-current", new hlCtor(r));
+      }
+    } catch {
+      // Optional CSS Custom Highlight API.
+    }
+    const rect = r.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    if (rect.height === 0 && rect.width === 0) return;
+    suppressFollowUntil = performance.now() + 350;
+    follow = false;
+    lockedRestoreTop = null;
+    if (rect.top < box.top + 36 || rect.bottom > box.bottom - 36) {
+      el.scrollTop += rect.top - box.top - el.clientHeight * 0.4;
+      lastScrollTop = el.scrollTop;
+      setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+      updateActiveMinimapTurn();
+    }
+  }
+
+  function recomputeFindMatches(preserveIndex = false) {
+    clearFindHighlights();
+    findRanges = [];
+    const q = findOpen() ? findQuery().trim().toLowerCase() : "";
+    if (!q || !content) {
+      setFindTotal(0);
+      setFindIdx(0);
+      return;
+    }
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (
+          parent.closest(
+            "[data-ui-control], [data-find-bar], script, style",
+          )
+        ) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    while (walker.nextNode()) {
+      const textNode = walker.currentNode as Text;
+      const hay = textNode.data.toLowerCase();
+      let from = 0;
+      while (from <= hay.length - q.length) {
+        const hit = hay.indexOf(q, from);
+        if (hit < 0) break;
+        const range = document.createRange();
+        range.setStart(textNode, hit);
+        range.setEnd(textNode, hit + q.length);
+        findRanges.push(range);
+        from = hit + q.length;
+      }
+    }
+    setFindTotal(findRanges.length);
+    if (!findRanges.length) {
+      setFindIdx(0);
+      return;
+    }
+    const nextIdx = preserveIndex
+      ? Math.min(findIdx(), findRanges.length - 1)
+      : 0;
+    setFindIdx(nextIdx);
+    scrollFindRangeIntoView(nextIdx);
+  }
+
+  createEffect(() => {
+    const open = findOpen();
+    const q = findQuery();
+    p.items.length;
+    findReveals();
+    if (!open) {
+      clearFindHighlights();
+      return;
+    }
+    void q;
+    queueMicrotask(() => recomputeFindMatches(false));
+  });
+
+  function stepFind(delta: 1 | -1) {
+    if (!findRanges.length) return;
+    const next =
+      (findIdx() + delta + findRanges.length) % findRanges.length;
+    setFindIdx(next);
+    scrollFindRangeIntoView(next);
+  }
+
+  function openFindBar() {
+    if (!findOpen()) {
+      const active =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const sel = getSelection();
+      const range =
+        active &&
+        sel?.rangeCount &&
+        active.contains(sel.anchorNode) &&
+        active.contains(sel.focusNode)
+          ? sel.getRangeAt(0).cloneRange()
+          : null;
+      savedBeforeFind = {
+        el: active,
+        range,
+        scrollTop: el?.scrollTop ?? 0,
+        follow,
+      };
+      setFindOpen(true);
+    }
+    queueMicrotask(() => {
+      findInputEl?.focus();
+      findInputEl?.select();
+    });
+  }
+
+  function closeFindBar() {
+    const saved = savedBeforeFind;
+    savedBeforeFind = null;
+    clearFindHighlights();
+    suppressFollowUntil = performance.now() + 400;
+    setFindOpen(false);
+    queueMicrotask(() => {
+      if (saved && el) {
+        follow = saved.follow;
+        el.scrollTop = saved.follow ? el.scrollHeight : saved.scrollTop;
         lastScrollTop = el.scrollTop;
-        follow = el.scrollHeight - el.scrollTop - el.clientHeight < 45;
-      }}
-    >
+        setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+        persistScroll();
+        updateActiveMinimapTurn();
+      }
+      if (saved?.el?.isConnected) {
+        saved.el.focus();
+        if (saved.range && saved.el.contains(saved.range.startContainer)) {
+          const sel = getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(saved.range);
+        }
+      }
+    });
+  }
+
+  onCleanup(() => {
+    clearTimeout(tipTimer);
+    clearFindHighlights();
+    persistScroll();
+  });
+
+  onMount(() => {
+    const prev = p.sessionKey ? savedScrollState.get(p.sessionKey) : undefined;
+    if (prev && !prev.follow) {
+      follow = false;
+      lockedRestoreTop = prev.top;
+      el.scrollTop = prev.top;
+      lastScrollTop = el.scrollTop;
+      setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+    } else {
+      follow = true;
+      lockedRestoreTop = null;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTop = el.scrollTop;
+      setAtBottom(true);
+    }
+    updateActiveMinimapTurn();
+
+    const observer = new ResizeObserver(() => {
+      if (lockedRestoreTop !== null) {
+        el.scrollTop = lockedRestoreTop;
+        lastScrollTop = el.scrollTop;
+        setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+        updateActiveMinimapTurn();
+        return;
+      }
+      if (follow && performance.now() > suppressFollowUntil) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTop = el.scrollTop;
+        setAtBottom(true);
+      } else {
+        setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+      }
+      updateActiveMinimapTurn();
+    });
+    observer.observe(content);
+
+    const onWindowKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented) return;
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.code === "KeyF"
+      ) {
+        const myPane = el.closest("[data-pane]");
+        if (!myPane || myPane.hasAttribute("hidden")) return;
+        if (myPane.getAttribute("data-pane") !== "chat") return;
+        const active = document.activeElement;
+        if (active instanceof HTMLIFrameElement) return;
+        if (active instanceof Element) {
+          const activePane = active.closest("[data-pane]");
+          if (activePane && activePane !== myPane) return;
+          if (
+            active.closest(
+              ".modal, .foot-pop, textarea, input:not([data-find-input])",
+            )
+          ) {
+            return;
+          }
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        openFindBar();
+        return;
+      }
+      if (e.key === "Escape" && findOpen()) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFindBar();
+      }
+    };
+    window.addEventListener("keydown", onWindowKey, true);
+    onCleanup(() => {
+      observer.disconnect();
+      window.removeEventListener("keydown", onWindowKey, true);
+    });
+  });
+
+  const prompts = createMemo(() =>
+    p.items.filter((t): t is Turn => t.kind === "turn" && !!t.user_prompt),
+  );
+
+  return (
+    <div class="thread-wrap fill">
+      <Show when={findOpen()}>
+        <div
+          class="find-bar row"
+          role="search"
+          aria-label="Find in conversation"
+          data-find-bar
+          data-ui-control
+        >
+          <input
+            ref={findInputEl}
+            type="text"
+            data-find-input
+            aria-label="Find in conversation"
+            placeholder="Find in conversation…"
+            value={findQuery()}
+            onInput={(e) => setFindQuery(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                stepFind(e.shiftKey ? -1 : 1);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                closeFindBar();
+              }
+            }}
+          />
+          <small class="muted find-count" data-find-count>
+            {findQuery().trim()
+              ? `${findTotal() ? findIdx() + 1 : 0} / ${findTotal()}`
+              : ""}
+          </small>
+          <button
+            type="button"
+            title="Previous match"
+            aria-label="Previous match"
+            data-find-prev
+            disabled={!findTotal()}
+            onClick={() => stepFind(-1)}
+          >
+            <ChevronUp />
+          </button>
+          <button
+            type="button"
+            title="Next match"
+            aria-label="Next match"
+            data-find-next
+            disabled={!findTotal()}
+            onClick={() => stepFind(1)}
+          >
+            <ChevronDown />
+          </button>
+          <button
+            type="button"
+            title="Close find"
+            aria-label="Close find"
+            data-find-close
+            onClick={closeFindBar}
+          >
+            <X />
+          </button>
+        </div>
+      </Show>
       <div
-        class="prose"
-        ref={content}
-        onPointerOver={onSummaryHover}
-        onPointerMove={onSummaryHover}
-        onPointerLeave={clearTip}
-        onClick={() => {
-          suppressFollowUntil = performance.now() + 300;
-          clearTip();
+        class="thread scroll"
+        ref={el}
+        onWheel={() => {
+          lockedRestoreTop = null;
+        }}
+        onPointerDown={() => {
+          lockedRestoreTop = null;
+        }}
+        onScroll={() => {
+          if (Math.abs(el.scrollTop - lastScrollTop) > 2) clearTip();
+          lastScrollTop = el.scrollTop;
+          if (lockedRestoreTop !== null) {
+            if (Math.abs(el.scrollTop - lockedRestoreTop) > 4) {
+              lockedRestoreTop = null;
+            }
+          }
+          const isBottom =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 45;
+          follow = isBottom;
+          setAtBottom(isBottom);
+          persistScroll();
+          updateActiveMinimapTurn();
         }}
       >
-        {p.children}
-        <For each={displayEntries()}>
-          {(entry) =>
-            entry.kind === "turn" ? (
-              <TurnView
-                t={entry.turn}
-                notices={entry.notices}
-                expanded={() => !!expandedTurns()[entry.turn.turn_id]}
-                setExpanded={(v) =>
-                  setExpandedTurns((prev) => ({
-                    ...prev,
-                    [entry.turn.turn_id]: v,
-                  }))
-                }
-                rewind={p.rewind}
-              />
-            ) : entry.kind === "context_only" ? (
-              <ContextGroup notices={entry.notices} />
-            ) : entry.kind === "marker" ? (
-              <details>
-                <summary>{entry.marker.label}</summary>
-                <NoticeDetail
-                  detail={entry.marker.detail}
-                  label={entry.marker.label}
-                />
-              </details>
-            ) : (
-              <details class="error">
-                <summary>Unhandled wire message / field</summary>
-                <Json value={entry.item} />
-              </details>
-            )
-          }
-        </For>
+        <div
+          class="prose"
+          ref={content}
+          onPointerOver={onSummaryHover}
+          onPointerMove={onSummaryHover}
+          onPointerLeave={clearTip}
+          onClick={() => {
+            suppressFollowUntil = performance.now() + 300;
+            clearTip();
+          }}
+        >
+          {p.children}
+          <For each={entryKeys()}>
+            {(key) => {
+              const entry = () => entryIndex().map.get(key);
+              return (
+                <Show when={entry()}>
+                  {(e) =>
+                    e().kind === "turn" ? (
+                      <TurnView
+                        t={() =>
+                          (
+                            e() as Extract<DisplayEntry, { kind: "turn" }>
+                          ).turn
+                        }
+                        notices={() =>
+                          (
+                            e() as Extract<DisplayEntry, { kind: "turn" }>
+                          ).notices
+                        }
+                        expanded={() => {
+                          const turn = (
+                            e() as Extract<DisplayEntry, { kind: "turn" }>
+                          ).turn;
+                          return turn.completion.state === "in_progress"
+                            ? !!liveExpanded()[turn.turn_id]
+                            : !!terminalExpanded()[turn.turn_id];
+                        }}
+                        setExpanded={(v) => {
+                          const turn = (
+                            e() as Extract<DisplayEntry, { kind: "turn" }>
+                          ).turn;
+                          if (turn.completion.state === "in_progress") {
+                            setLiveExpanded((prev) => ({
+                              ...prev,
+                              [turn.turn_id]: v,
+                            }));
+                          } else {
+                            setTerminalExpanded((prev) => {
+                              const next = { ...prev, [turn.turn_id]: v };
+                              if (p.sessionKey)
+                                savedTerminalExpanded.set(p.sessionKey, next);
+                              return next;
+                            });
+                          }
+                        }}
+                        findRevealActivity={() =>
+                          findReveals().activityTurns.has(
+                            (
+                              e() as Extract<DisplayEntry, { kind: "turn" }>
+                            ).turn.turn_id,
+                          )
+                        }
+                        findRevealPrompt={() =>
+                          findReveals().promptTurns.has(
+                            (
+                              e() as Extract<DisplayEntry, { kind: "turn" }>
+                            ).turn.turn_id,
+                          )
+                        }
+                        findOpenIds={() => findReveals().openIds}
+                        rewind={p.rewind}
+                      />
+                    ) : e().kind === "context_only" ? (
+                      <ContextGroup
+                        notices={() =>
+                          (
+                            e() as Extract<
+                              DisplayEntry,
+                              { kind: "context_only" }
+                            >
+                          ).notices
+                        }
+                        findOpenIds={() => findReveals().openIds}
+                      />
+                    ) : e().kind === "marker" ? (
+                      <MarkerEntry
+                        marker={() =>
+                          (
+                            e() as Extract<DisplayEntry, { kind: "marker" }>
+                          ).marker
+                        }
+                        findOpen={() =>
+                          findReveals().openIds.has(
+                            "marker:" +
+                              (
+                                e() as Extract<
+                                  DisplayEntry,
+                                  { kind: "marker" }
+                                >
+                              ).marker.id,
+                          )
+                        }
+                      />
+                    ) : (
+                      <details class="error">
+                        <summary>Unhandled wire message / field</summary>
+                        <Json
+                          value={
+                            (
+                              e() as Extract<DisplayEntry, { kind: "unknown" }>
+                            ).item
+                          }
+                        />
+                      </details>
+                    )
+                  }
+                </Show>
+              );
+            }}
+          </For>
+        </div>
       </div>
+      <Show when={!atBottom()}>
+        <button
+          type="button"
+          class="jump-latest"
+          data-jump-latest
+          data-ui-control
+          title="Jump to latest"
+          aria-label="Jump to latest"
+          onClick={jumpToLatest}
+        >
+          <ArrowDown />
+        </button>
+      </Show>
       <Show when={summaryTip()}>
         {(tip) => (
           <pre
@@ -677,24 +1624,68 @@ export function Transcript(p: {
         )}
       </Show>
       <Show when={prompts().length > 1}>
-        <div class="minimap">
+        <div class="minimap" data-ui-control>
           <For each={prompts()}>
-            {(t) => (
-              <button
-                title={t.user_prompt?.text}
-                aria-label={"Jump to " + t.user_prompt?.text}
-                onClick={() =>
-                  content
-                    .querySelector(
-                      '[data-turn="' + CSS.escape(t.turn_id) + '"]',
-                    )
-                    ?.scrollIntoView({ block: "start" })
-                }
-              />
-            )}
+            {(t) => {
+              const showPreview = (btn: HTMLElement) => {
+                const r = btn.getBoundingClientRect();
+                const wrapRect = btn.parentElement?.getBoundingClientRect();
+                setMinimapPreview({
+                  text: singleLine(t.user_prompt?.text || "").slice(0, 120),
+                  top: r.top - (wrapRect?.top ?? 0) + r.height / 2,
+                });
+              };
+              return (
+                <button
+                  type="button"
+                  classList={{ current: activeTurnId() === t.turn_id }}
+                  aria-current={
+                    activeTurnId() === t.turn_id ? "true" : undefined
+                  }
+                  title={t.user_prompt?.text}
+                  aria-label={"Jump to " + t.user_prompt?.text}
+                  onMouseEnter={(ev) => showPreview(ev.currentTarget)}
+                  onMouseLeave={() => setMinimapPreview(null)}
+                  onFocus={(ev) => showPreview(ev.currentTarget)}
+                  onBlur={() => setMinimapPreview(null)}
+                  onClick={() => {
+                    lockedRestoreTop = null;
+                    suppressFollowUntil = performance.now() + 400;
+                    content
+                      .querySelector(
+                        '[data-turn="' + CSS.escape(t.turn_id) + '"]',
+                      )
+                      ?.scrollIntoView({ block: "start" });
+                    setActiveTurnId(t.turn_id);
+                  }}
+                />
+              );
+            }}
           </For>
+          <Show when={minimapPreview()}>
+            {(mp) => (
+              <div
+                class="minimap-preview truncate"
+                data-minimap-preview
+                style={{ top: mp().top + "px" }}
+              >
+                {mp().text}
+              </div>
+            )}
+          </Show>
         </div>
       </Show>
     </div>
+  );
+}
+
+function MarkerEntry(p: { marker: () => Marker; findOpen: () => boolean }) {
+  let detailsEl: HTMLDetailsElement | undefined;
+  useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
+  return (
+    <details ref={detailsEl}>
+      <summary>{p.marker().label}</summary>
+      <NoticeDetail detail={p.marker().detail} label={p.marker().label} />
+    </details>
   );
 }

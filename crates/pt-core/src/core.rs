@@ -160,6 +160,7 @@ impl Core {
             snapshots: StdMutex::new(HashMap::new()),
             subscriptions: StdMutex::new(HashMap::new()),
             sandbox: SandboxState::new(sandbox_port),
+            external_url_opener: StdMutex::new(None),
         });
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
@@ -185,6 +186,12 @@ impl Core {
 
     pub fn sandbox_port(&self) -> u16 {
         self.inner.sandbox.port()
+    }
+
+    pub fn set_external_url_opener(&self, opener: PathBuf) {
+        if let Ok(mut slot) = self.inner.external_url_opener.lock() {
+            *slot = Some(opener);
+        }
     }
 
     pub async fn rpc(&self, req: Value) -> Value {
@@ -219,6 +226,7 @@ pub(crate) struct Inner {
     snapshots: StdMutex<HashMap<String, SessionViewSnapshot>>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     sandbox: SandboxState,
+    external_url_opener: StdMutex<Option<PathBuf>>,
 }
 
 impl Inner {
@@ -1756,10 +1764,11 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
             served_model: None,
             reasoning_effort: None,
             model_options: BTreeMap::new(),
-            permission_monitor: "standard".to_string(),
+            permission_monitor: "unknown".to_string(),
             context_usage: None,
             current_goal: None,
             notification_autodrain: false,
+            notification_autodrain_known: false,
             systemic_failure: runtime
                 .summary
                 .activity
@@ -2094,7 +2103,21 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         }
         BridgeRequest::OpenExternalUrl { url } => {
             let trimmed = url.trim();
-            let uri = http::Uri::try_from(trimmed)
+            if trimmed.is_empty()
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(rpc_error(
+                    "invalid_url",
+                    "invalid URL: contains whitespace or control characters",
+                ));
+            }
+            let (base_part, fragment_opt) = match trimmed.split_once('#') {
+                Some((b, f)) => (b, Some(f)),
+                None => (trimmed, None),
+            };
+            let uri = http::Uri::try_from(base_part)
                 .map_err(|e| rpc_error("invalid_url", format!("invalid URL: {e}")))?;
             let valid_scheme = matches!(uri.scheme_str(), Some("http") | Some("https"));
             let valid_host = uri.authority().is_some_and(|auth| !auth.host().is_empty());
@@ -2104,19 +2127,37 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     "only http:// and https:// URLs may be opened externally",
                 ));
             }
-            let normalized = uri.to_string();
-            let skip_open = std::env::var("PT_NO_BROWSER_OPEN")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+            let mut normalized = uri.to_string();
+            if let Some(frag) = fragment_opt {
+                normalized.push('#');
+                normalized.push_str(frag);
+            }
+            let custom_opener = inner
+                .external_url_opener
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let skip_open = custom_opener.is_none()
+                && std::env::var("PT_NO_BROWSER_OPEN")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
             if !skip_open {
-                #[cfg(target_os = "macos")]
-                let status = std::process::Command::new("/usr/bin/open")
-                    .arg(&normalized)
-                    .status();
-                #[cfg(not(target_os = "macos"))]
-                let status = std::process::Command::new("xdg-open")
-                    .arg(&normalized)
-                    .status();
+                let status = if let Some(opener) = custom_opener {
+                    std::process::Command::new(opener).arg(&normalized).status()
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        std::process::Command::new("/usr/bin/open")
+                            .arg(&normalized)
+                            .status()
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        std::process::Command::new("xdg-open")
+                            .arg(&normalized)
+                            .status()
+                    }
+                };
                 match status {
                     Ok(s) if s.success() => {}
                     Ok(s) => {

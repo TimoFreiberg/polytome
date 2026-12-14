@@ -53,6 +53,10 @@ export function Composer(p: {
     [status, info] = createSignal(""),
     [sending, wait] = createSignal(false),
     [suggestions, suggest] = createSignal<string[]>([]),
+    [sugIdx, setSugIdx] = createSignal(0),
+    [sugMoved, setSugMoved] = createSignal(false),
+    [suppressSuggest, setSuppressSuggest] = createSignal(false),
+    [caretTick, bumpCaret] = createSignal(0),
     [preview, peek] = createSignal(""),
     [content, update] = createSignal("");
   const activeTurn = () => {
@@ -68,21 +72,83 @@ export function Composer(p: {
   function jump(r: Reference) {
     p.api().open({ id: r.pane, title: r.title, kind: "details" });
     requestAnimationFrame(() => {
-      let root = document.querySelector(
+      const paneRoot = document.querySelector<HTMLElement>(
         '[data-pane="' + CSS.escape(r.pane) + '"]',
       );
-      if (r.turn)
-        root =
-          root?.querySelector('[data-turn="' + CSS.escape(r.turn) + '"]') ||
-          null;
-      const node = r.anchor
-        ? root?.querySelector('[data-origin="' + CSS.escape(r.anchor) + '"]')
-        : root;
-      if (!node) {
+      const turnRoot = r.turn
+        ? paneRoot?.querySelector<HTMLElement>(
+            '[data-turn="' + CSS.escape(r.turn) + '"]',
+          ) || null
+        : paneRoot;
+      const findAnchor = () =>
+        r.anchor
+          ? (turnRoot ?? paneRoot)?.querySelector<HTMLElement>(
+              '[data-origin="' + CSS.escape(r.anchor) + '"]',
+            ) || null
+          : turnRoot;
+      if (turnRoot && (r.inActivity || (r.anchor && !findAnchor()))) {
+        turnRoot
+          .querySelector<HTMLButtonElement>('.duration[aria-expanded="false"]')
+          ?.click();
+      }
+      let anchorRoot = findAnchor();
+      if (!anchorRoot) {
         info("Source unavailable. The quote is still in the draft.");
         return;
       }
-      node.scrollIntoView({ block: "center", inline: "nearest" });
+      if (anchorRoot.classList.contains("prompt-folded")) {
+        turnRoot
+          ?.querySelector<HTMLButtonElement>(
+            '.prompt-toggle[aria-expanded="false"]',
+          )
+          ?.click();
+        anchorRoot = findAnchor() ?? anchorRoot;
+      }
+      const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+      const wanted = norm(r.text || "");
+      let node: HTMLElement = anchorRoot;
+      if (r.subpath?.length) {
+        let cur: HTMLElement | null = anchorRoot;
+        for (const idx of r.subpath) {
+          const child: Element | null | undefined = cur?.children.item(idx);
+          cur = child instanceof HTMLElement ? child : null;
+          if (!cur) break;
+        }
+        if (
+          cur &&
+          (!wanted ||
+            norm(cur.innerText || cur.textContent || "").includes(wanted))
+        ) {
+          node = cur;
+        }
+      }
+      if (node === anchorRoot && wanted) {
+        const candidates = Array.from(
+          anchorRoot.querySelectorAll<HTMLElement>(
+            "p, li, pre, td, h1, h2, h3, summary, .tool-head",
+          ),
+        ).filter((cand) =>
+          norm(cand.innerText || cand.textContent || "").includes(wanted),
+        );
+        if (candidates.length) {
+          candidates.sort(
+            (a, b) =>
+              (a.textContent?.length ?? 0) - (b.textContent?.length ?? 0),
+          );
+          node = candidates[0];
+        }
+      }
+      let anc: HTMLElement | null = node;
+      while (anc && anc !== paneRoot) {
+        if (anc instanceof HTMLDetailsElement && !anc.open) anc.open = true;
+        anc = anc.parentElement;
+      }
+      const reveal = () => {
+        if (!node.isConnected) return;
+        node.scrollIntoView({ block: "center", inline: "nearest" });
+      };
+      reveal();
+      requestAnimationFrame(reveal);
       node.classList.add("target");
       setTimeout(() => node.classList.remove("target"), 1600);
     });
@@ -176,6 +242,7 @@ export function Composer(p: {
   }
   function applyDraftToDom(payload: DraftPayload) {
     applyingHistory = true;
+    setSuppressSuggest(true);
     try {
       el.replaceChildren();
       refs.clear();
@@ -197,11 +264,10 @@ export function Composer(p: {
       applyingHistory = false;
     }
   }
-  function hasLineBreakAroundCaret(dir: "before" | "after"): boolean {
+  function hasHardBreakAroundCaret(dir: "before" | "after"): boolean {
     if (!content().includes("\n")) return false;
     const sel = getSelection();
     if (!sel || !sel.rangeCount) return false;
-    if (!sel.isCollapsed) return true;
     const caret = sel.getRangeAt(0);
     if (!el.contains(caret.startContainer)) return false;
     const slice = document.createRange();
@@ -213,7 +279,6 @@ export function Composer(p: {
     }
     const frag = slice.cloneContents();
     if (frag.querySelector("br, div, p")) {
-      // An empty trailing wrapper with no text doesn't represent a line break.
       const text = frag.textContent || "";
       if (text.length > 0 || frag.querySelectorAll("br, div, p").length > 1)
         return true;
@@ -221,6 +286,59 @@ export function Composer(p: {
       if (single?.nodeName === "BR") return true;
     }
     return (frag.textContent || "").includes("\n");
+  }
+  function isCaretOnVisualEdge(edge: "first" | "last"): boolean {
+    const sel = getSelection();
+    if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return false;
+    if (!(el.textContent || "").length && !el.querySelector(".chip"))
+      return true;
+    if (!sel || !sel.rangeCount) return false;
+    const caret = sel.getRangeAt(0);
+    if (!el.contains(caret.startContainer)) return false;
+    if (hasHardBreakAroundCaret(edge === "first" ? "before" : "after"))
+      return false;
+    const all = document.createRange();
+    all.selectNodeContents(el);
+    const rects = Array.from(all.getClientRects()).filter(
+      (r) => r.height > 0 && r.width >= 0,
+    );
+    if (!rects.length) return true;
+    let minTop = Infinity,
+      maxBottom = -Infinity;
+    for (const r of rects) {
+      if (r.top < minTop) minTop = r.top;
+      if (r.bottom > maxBottom) maxBottom = r.bottom;
+    }
+    const caretRects = Array.from(caret.getClientRects()).filter(
+      (r) => r.height > 0,
+    );
+    let caretRect: DOMRect | undefined = caretRects[caretRects.length - 1];
+    if (!caretRect && caret.startContainer.nodeType === Node.TEXT_NODE) {
+      const tn = caret.startContainer as Text;
+      if (tn.data.length > 0) {
+        const probe = document.createRange();
+        if (caret.startOffset < tn.data.length) {
+          probe.setStart(tn, caret.startOffset);
+          probe.setEnd(tn, caret.startOffset + 1);
+        } else {
+          probe.setStart(tn, tn.data.length - 1);
+          probe.setEnd(tn, tn.data.length);
+        }
+        caretRect = probe.getClientRects()[0];
+      }
+    } else if (!caretRect && caret.startContainer === el) {
+      if (caret.startOffset === 0) {
+        if (edge === "first") return true;
+        caretRect = rects[0];
+      } else {
+        caretRect = rects[rects.length - 1];
+      }
+    }
+    if (!caretRect || caretRect.height === 0) return true;
+    const tol = Math.max(6, caretRect.height * 0.45);
+    return edge === "first"
+      ? caretRect.top <= minTop + tol
+      : caretRect.bottom >= maxBottom - tol;
   }
   function stepPromptHistory(delta: -1 | 1): boolean {
     const entries = promptHistory();
@@ -272,6 +390,7 @@ export function Composer(p: {
     range = undefined;
     historyIdx = -1;
     stashedDraft = null;
+    setSuppressSuggest(false);
     refs.clear();
     setImages([]);
     update("");
@@ -282,8 +401,10 @@ export function Composer(p: {
       sel?.rangeCount &&
       el.contains(sel.anchorNode) &&
       el.contains(sel.focusNode)
-    )
+    ) {
       range = sel.getRangeAt(0).cloneRange();
+      bumpCaret((n) => n + 1);
+    }
   }
   function insert(value: Reference | string) {
     let n =
@@ -381,42 +502,149 @@ export function Composer(p: {
       reader.readAsDataURL(f);
     }
   }
+  type CaretToken = {
+    node: Text;
+    start: number;
+    end: number;
+    token: string;
+  };
+  function findCaretTextToken(): CaretToken | null {
+    if (!el) return null;
+    const sel = getSelection();
+    const r =
+      sel?.rangeCount && el.contains(sel.anchorNode)
+        ? sel.getRangeAt(0)
+        : range && el.contains(range.startContainer)
+          ? range
+          : null;
+    if (!r || !r.collapsed) return null;
+    let node: Text | null = null;
+    let offset = 0;
+    if (r.startContainer.nodeType === Node.TEXT_NODE) {
+      node = r.startContainer as Text;
+      offset = r.startOffset;
+    } else if (r.startContainer instanceof HTMLElement) {
+      const prev =
+        r.startOffset > 0
+          ? r.startContainer.childNodes[r.startOffset - 1]
+          : null;
+      if (prev?.nodeType === Node.TEXT_NODE) {
+        node = prev as Text;
+        offset = node.data.length;
+      }
+    }
+    if (!node) return null;
+    const data = node.data;
+    let start = offset;
+    while (start > 0 && !/\s/.test(data[start - 1])) start -= 1;
+    let end = offset;
+    while (end < data.length && !/\s/.test(data[end])) end += 1;
+    return { node, start, end, token: data.slice(start, end) };
+  }
+  function updateSuggestions(next: string[]) {
+    const prev = suggestions();
+    const same =
+      prev.length === next.length && prev.every((v, i) => v === next[i]);
+    if (!same) {
+      suggest(next);
+      setSugIdx(0);
+      setSugMoved(false);
+    }
+  }
+  let searchSeq = 0;
   createEffect(() => {
-    const text = content(),
-      word = text.split(/\s/).at(-1) || "";
-    if (/^\/\S*$/.test(text)) {
-      suggest(
+    const text = content();
+    caretTick();
+    if (suppressSuggest()) {
+      searchSeq += 1;
+      updateSuggestions([]);
+      return;
+    }
+    if (/^\s*\/\S+$/.test(text) && !el?.querySelector(".chip")) {
+      const q = text.trim();
+      searchSeq += 1;
+      updateSuggestions(
         p.client.boot.slash_commands
+          .filter(
+            (s) =>
+              s.canonical.startsWith(q) ||
+              s.aliases.some((a) => a.startsWith(q)),
+          )
           .map((s) => s.canonical)
-          .filter((s) => s.startsWith(text))
           .slice(0, 7),
       );
       return;
     }
-    suggest([]);
+    const tok = findCaretTextToken();
+    const word = tok ? tok.token : text.split(/\s/).at(-1) || "";
     if (word.startsWith("@")) {
+      const seq = ++searchSeq;
+      const query = word.slice(1);
       const timer = setTimeout(
         () =>
           void call({
             type: "search_session_files",
             session_key: id,
-            query: word.slice(1),
+            query,
             limit: 8,
           })
             .then((r) => {
-              if (content() === text)
-                suggest(r.entries.map((e) => "@" + e.path));
+              if (seq === searchSeq)
+                updateSuggestions(r.entries.map((e) => "@" + e.path));
             })
             .catch((e) => info(String(e))),
-        180,
+        40,
       );
       onCleanup(() => clearTimeout(timer));
+      return;
     }
+    searchSeq += 1;
+    updateSuggestions([]);
   });
   function complete(name: string) {
-    const last = content().split(/\s/).at(-1) || "";
-    insert(name.slice(last.length) + " ");
-    suggest([]);
+    const tok = findCaretTextToken();
+    const replacement = name + " ";
+    if (
+      tok &&
+      ((name.startsWith("@") && tok.token.startsWith("@")) ||
+        (name.startsWith("/") && tok.token.startsWith("/")))
+    ) {
+      tok.node.replaceData(tok.start, tok.end - tok.start, replacement);
+      const nextOffset = tok.start + replacement.length;
+      const r = document.createRange();
+      r.setStart(tok.node, nextOffset);
+      r.collapse(true);
+      range = r.cloneRange();
+      save();
+      el.focus();
+      const sel = getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(r);
+      updateSuggestions([]);
+      return;
+    }
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let lastText: Text | null = null;
+    while (walker.nextNode()) lastText = walker.currentNode as Text;
+    if (lastText) {
+      let start = lastText.data.length;
+      while (start > 0 && !/\s/.test(lastText.data[start - 1])) start -= 1;
+      lastText.replaceData(start, lastText.data.length - start, replacement);
+      const nextOffset = start + replacement.length;
+      const r = document.createRange();
+      r.setStart(lastText, nextOffset);
+      r.collapse(true);
+      range = r.cloneRange();
+      save();
+      el.focus();
+      const sel = getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(r);
+      updateSuggestions([]);
+      return;
+    }
+    insert(replacement);
+    updateSuggestions([]);
   }
   async function deliverGuiFeedback(rawBody: string): Promise<boolean> {
     if (!p.client.boot.dev_ui_feedback_enabled) {
@@ -717,10 +945,14 @@ export function Composer(p: {
         </pre>
       </Show>
       <Show when={suggestions().length}>
-        <div class="suggestions">
+        <div class="suggestions" role="listbox" aria-label="Suggestions">
           <For each={suggestions()}>
-            {(s) => (
+            {(s, i) => (
               <button
+                role="option"
+                classList={{ active: i() === sugIdx() }}
+                aria-selected={i() === sugIdx()}
+                onMouseEnter={() => setSugIdx(i())}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => complete(s)}
               >
@@ -783,6 +1015,7 @@ export function Composer(p: {
         aria-label="Message session"
         ref={el}
         onInput={() => {
+          setSuppressSuggest(false);
           if (!applyingHistory) {
             historyIdx = -1;
             stashedDraft = null;
@@ -802,22 +1035,59 @@ export function Composer(p: {
         }}
         onKeyDown={(e) => {
           if (e.isComposing) return;
+          const sugs = suggestions();
           if (e.key === "Escape") {
-            if (suggestions().length) {
+            if (sugs.length) {
               e.preventDefault();
               e.stopPropagation();
-              suggest([]);
+              updateSuggestions([]);
             }
             return;
+          }
+          if (
+            sugs.length &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            !e.shiftKey
+          ) {
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              const delta = e.key === "ArrowDown" ? 1 : -1;
+              setSugIdx((idx) => (idx + delta + sugs.length) % sugs.length);
+              setSugMoved(true);
+              return;
+            }
+            if (e.key === "Tab") {
+              e.preventDefault();
+              complete(sugs[sugIdx()] ?? sugs[0]);
+              return;
+            }
+            if (e.key === "Enter" && e.target === el) {
+              const picked = sugs[sugIdx()] ?? sugs[0];
+              const trimmed = content().trim();
+              const isExactSlash =
+                picked.startsWith("/") &&
+                !sugMoved() &&
+                p.client.boot.slash_commands.some(
+                  (s) =>
+                    s.canonical === trimmed || s.aliases.includes(trimmed),
+                );
+              if (!isExactSlash) {
+                e.preventDefault();
+                if (!e.repeat) complete(picked);
+                return;
+              }
+            }
           }
           if (
             !e.metaKey &&
             !e.ctrlKey &&
             !e.altKey &&
             !e.shiftKey &&
-            !suggestions().length
+            !sugs.length
           ) {
-            if (e.key === "ArrowUp" && !hasLineBreakAroundCaret("before")) {
+            if (e.key === "ArrowUp" && isCaretOnVisualEdge("first")) {
               if (stepPromptHistory(-1)) {
                 e.preventDefault();
                 return;
@@ -826,17 +1096,13 @@ export function Composer(p: {
             if (
               e.key === "ArrowDown" &&
               historyIdx >= 0 &&
-              !hasLineBreakAroundCaret("after")
+              isCaretOnVisualEdge("last")
             ) {
               if (stepPromptHistory(1)) {
                 e.preventDefault();
                 return;
               }
             }
-          }
-          if (e.key === "Tab" && suggestions().length) {
-            e.preventDefault();
-            complete(suggestions()[0]);
           }
           if (
             e.key === "Enter" &&

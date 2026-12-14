@@ -172,6 +172,7 @@ export interface SessionHeaderState {
     queued_control?: "resume" | "clear" | null;
   } | null;
   notification_autodrain: boolean;
+  notification_autodrain_known?: boolean;
   systemic_failure?: unknown | null;
 }
 
@@ -276,6 +277,8 @@ export type TranscriptItem =
         submitted_at?: string | null;
         images_count?: number;
       } | null;
+      started_at_ms?: number | null;
+      ended_at_ms?: number | null;
       pre_answer_prose: string[];
       content_order?: Array<{ prose_index: number } | { group_id: string }>;
       activity_groups: DeterministicActivityGroup[];

@@ -1682,7 +1682,7 @@ async fn req006_cross_client_targeted_cancel_turn_fails_closed_leaving_newer_tui
         .turn
         .is_none());
 
-    // 5. External URL validation rejects non-http(s) schemes and accepts valid https URLs.
+    // 5. External URL validation rejects non-http(s) schemes and passes exact validated URL (including ?query and #fragment) to opener!
     let bad_scheme = core
         .rpc(json!({
             "type": "open_external_url",
@@ -1691,15 +1691,31 @@ async fn req006_cross_client_targeted_cancel_turn_fails_closed_leaving_newer_tui
         .await;
     assert_eq!(expect_err(&bad_scheme)["code"], "invalid_url");
 
-    std::env::set_var("PT_NO_BROWSER_OPEN", "1");
-    expect_ok(
-        &core
-            .rpc(json!({
-                "type": "open_external_url",
-                "url": "https://docs.polytoken.dev/reference/client-protocol/"
-            }))
-            .await,
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let out_file = temp.path().join("opened_url.txt");
+        let opener_script = temp.path().join("mock-opener.sh");
+        std::fs::write(
+            &opener_script,
+            format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", out_file.display()),
+        )
+        .expect("write mock opener");
+        std::fs::set_permissions(&opener_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock opener");
+        core.set_external_url_opener(opener_script);
+        let full_url = "https://docs.polytoken.dev/reference/client-protocol/?tab=wire#L42";
+        expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "open_external_url",
+                    "url": full_url
+                }))
+                .await,
+        );
+        let recorded = std::fs::read_to_string(&out_file).expect("read recorded url");
+        assert_eq!(recorded, full_url);
+    }
 
     drop(core);
     sim.shutdown().await;

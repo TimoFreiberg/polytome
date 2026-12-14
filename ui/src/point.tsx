@@ -8,6 +8,8 @@ export type Reference = {
   pane: string;
   anchor?: string;
   turn?: string;
+  subpath?: number[];
+  inActivity?: boolean;
   selector?: string;
   uid: string;
 };
@@ -48,7 +50,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     if (
       !(t instanceof HTMLElement || t instanceof SVGElement) ||
       t.closest(
-        ".pin,.compose,.overlay,[data-point],input,textarea,[contenteditable]",
+        ".pin,.compose,.overlay,[data-point],[data-ui-control],[data-find-bar],[data-jump-latest],input,textarea,[contenteditable]",
       )
     )
       return;
@@ -63,6 +65,24 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
         : null)
     );
   }
+  function computeSubpath(
+    root: HTMLElement | null | undefined,
+    target: HTMLElement,
+  ): number[] | undefined {
+    if (!root || root === target || !root.contains(target)) return undefined;
+    const path: number[] = [];
+    let cur: HTMLElement | null = target;
+    while (cur && cur !== root) {
+      const parentEl: HTMLElement | null = cur.parentElement;
+      if (!parentEl) return undefined;
+      const idx = Array.prototype.indexOf.call(parentEl.children, cur);
+      if (idx < 0) return undefined;
+      path.push(idx);
+      cur = parentEl;
+    }
+    path.reverse();
+    return path.length ? path : undefined;
+  }
   function inspect(el: HTMLElement, text?: string): Reference {
     const parent = el.closest<HTMLElement>("[data-origin]"),
       pane = el.closest<HTMLElement>("[data-pane]")?.dataset.pane || "chat";
@@ -75,6 +95,8 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       pane,
       turn: el.closest<HTMLElement>("[data-turn]")?.dataset.turn,
       anchor: parent?.dataset.origin,
+      subpath: computeSubpath(parent, el),
+      inActivity: !!el.closest(".activity"),
       selector: ui
         ? [
             el.dataset.ptSource,

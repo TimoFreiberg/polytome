@@ -1566,3 +1566,711 @@ test("diff +/- colors, single pinned FYI banner, external browser links, Option+
   await copySidBtn.click();
   await expect(copySidBtn).toContainText("Copied");
 });
+
+test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and find-in-conversation", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.addInitScript(() => {
+    (window as unknown as { __copiedText?: string }).__copiedText = "";
+    const clip = navigator.clipboard;
+    if (clip) {
+      Object.defineProperty(clip, "writeText", {
+        configurable: true,
+        value: async (t: string) => {
+          (window as unknown as { __copiedText?: string }).__copiedText = t;
+        },
+      });
+    } else {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (t: string) => {
+            (window as unknown as { __copiedText?: string }).__copiedText = t;
+          },
+        },
+      });
+    }
+  });
+
+  const now = Date.now();
+  const longPrompt =
+    "Investigate every edge case in the transcript folding pipeline:\n" +
+    Array.from(
+      { length: 14 },
+      (_, i) =>
+        `Requirement line ${i + 1}: keep ordinary prompts open while folding very long multi-line briefs cleanly.`,
+    ).join("\n");
+  const richMarkdown = [
+    "Summary of changes:",
+    "",
+    "- Top item",
+    "  - Nested item alpha",
+    "  - Nested item beta",
+    "",
+    "```rust",
+    "fn compute() {",
+    "    let x = 42;",
+    "    println!(\"{x}\");",
+    "}",
+    "```",
+    "",
+    ...Array.from(
+      { length: 40 },
+      (_, i) =>
+        `\nParagraph ${i + 1}: Detailed architectural prose line for scroll and point-jump verification.`,
+    ),
+  ].join("\n");
+
+  const turnRich = {
+    kind: "turn",
+    turn_id: "t-rich",
+    prompt_id: "p-rich",
+    generation: 1,
+    started_at_ms: now - 180_000,
+    ended_at_ms: now - 160_000,
+    user_prompt: { text: longPrompt },
+    pre_answer_prose: ["Inspecting target module"],
+    activity_groups: [
+      {
+        group_id: "g-rich",
+        kind: "read",
+        label: "Read 1 file",
+        items: [
+          {
+            tool_name: "file_read",
+            tool_use_id: "tu-deep",
+            input_json: { path: "src/deep_target.rs" },
+            output_text: "needle_inside_folded_tool_output = true;",
+            summary_label: "Read src/deep_target.rs",
+            status: "ok",
+          },
+        ],
+      },
+    ],
+    completion: { state: "completed_collapsed", duration_ms: 19000 },
+    final_answer_markdown: richMarkdown,
+  };
+
+  const turnFailed = {
+    kind: "turn",
+    turn_id: "t-fail",
+    prompt_id: "p-fail",
+    generation: 2,
+    started_at_ms: now - 90_000,
+    ended_at_ms: now - 85_000,
+    user_prompt: { text: "Run flaky deploy" },
+    pre_answer_prose: ["Intermediate progress before failure"],
+    activity_groups: [
+      {
+        group_id: "g-fail",
+        kind: "command",
+        label: "1 command",
+        items: [
+          {
+            tool_name: "shell_exec",
+            tool_use_id: "tu-fail",
+            input_json: { command: "deploy --prod" },
+            summary_label: "$ deploy --prod",
+            status: "error",
+          },
+        ],
+      },
+    ],
+    completion: {
+      state: "failed",
+      error_message: "upstream_rate_limit",
+    },
+    final_answer_markdown: null,
+  };
+
+  const turnCancelled = {
+    kind: "turn",
+    turn_id: "t-cancel",
+    prompt_id: "p-cancel",
+    generation: 3,
+    started_at_ms: now - 45_000,
+    ended_at_ms: now - 42_000,
+    user_prompt: { text: "Cancel me mid-flight" },
+    pre_answer_prose: ["Starting cancelled work"],
+    activity_groups: [],
+    completion: { state: "cancelled" },
+    final_answer_markdown: null,
+  };
+
+  const sessA = {
+    ...session,
+    session_key: "local:a",
+    session_id: "a",
+    title: "Session Alpha",
+  };
+  const sessB = {
+    ...session,
+    session_key: "local:b",
+    session_id: "b",
+    title: "Session Beta",
+  };
+
+  let viewATranscript: unknown[] = [turnRich, turnFailed, turnCancelled];
+  let emit = (_ev: unknown) => {};
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [sessA, sessB],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        if (req.session_key === "local:b") {
+          reply({
+            ...view,
+            session_key: "local:b",
+            transcript: [{ ...turn, turn_id: "tb-1" }],
+          });
+        } else {
+          reply({
+            ...view,
+            session_key: "local:a",
+            transcript: viewATranscript,
+          });
+        }
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+
+  // 1. Failed & cancelled turns fold intermediate prose/tools behind .duration.terminal-error with Diagnostics disclosure.
+  const failBtn = p.locator('[data-turn="t-fail"] .duration.terminal-error');
+  await expect(failBtn).toContainText("Turn failed · upstream_rate_limit");
+  await expect(
+    p.getByText("Intermediate progress before failure"),
+  ).toHaveCount(0);
+  await expect(p.getByText('"state": "failed"')).toHaveCount(0);
+  await failBtn.click();
+  await expect(
+    p.getByText("Intermediate progress before failure"),
+  ).toBeVisible();
+  await expect(
+    p.locator('[data-turn="t-fail"] [data-diagnostic-details]'),
+  ).toBeVisible();
+  await failBtn.click();
+
+  const cancelBtn = p.locator(
+    '[data-turn="t-cancel"] .duration.terminal-error',
+  );
+  await expect(cancelBtn).toContainText("Turn cancelled");
+  await expect(p.getByText("Starting cancelled work")).toHaveCount(0);
+
+  // 2. Live peek during in_progress still auto-collapses on completion, while post-completion expansion survives snapshot replacement.
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: {
+      ...turn,
+      turn_id: "t-live",
+      completion: { state: "in_progress", started_at_ms: Date.now() - 3000 },
+      final_answer_markdown: null,
+    },
+  });
+  const liveBar = p.locator('[data-turn="t-live"] .duration.running');
+  await liveBar.click();
+  const liveToolSummary = p
+    .locator('[data-turn="t-live"] .activity summary')
+    .first();
+  await liveToolSummary.click();
+  await liveToolSummary.click();
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: {
+      ...turn,
+      turn_id: "t-live",
+      completion: { state: "completed_collapsed", duration_ms: 4000 },
+    },
+  });
+  await expect(p.locator('[data-turn="t-live"] .activity')).toHaveCount(0);
+  // Expand post-completion and emit session_snapshot_replaced -> stays open!
+  await p.locator('[data-turn="t-live"] .duration').click();
+  await expect(p.locator('[data-turn="t-live"] .activity')).toBeVisible();
+  viewATranscript = [
+    turnRich,
+    turnFailed,
+    turnCancelled,
+    {
+      ...turn,
+      turn_id: "t-live",
+      completion: { state: "completed_collapsed", duration_ms: 4000 },
+    },
+  ];
+  emit({
+    type: "session_snapshot_replaced",
+    view: {
+      ...view,
+      session_key: "local:a",
+      transcript: viewATranscript,
+    },
+  });
+  await expect(p.locator('[data-turn="t-live"] .activity')).toBeVisible();
+
+  // 3. Very long prompt folds while ordinary prompt ("Run flaky deploy") stays unfolded; Copy prompt/answer/code & timestamps.
+  const promptToggle = p.locator('[data-turn="t-rich"] .prompt-toggle');
+  await expect(promptToggle).toHaveText("Show full prompt");
+  await expect(
+    p.locator('[data-turn="t-fail"] .prompt-toggle'),
+  ).toHaveCount(0);
+  await expect(
+    p.locator('[data-turn="t-rich"] .msg-time').first(),
+  ).toBeVisible();
+
+  await p.locator('[data-turn="t-rich"] [data-copy-kind="prompt"]').click();
+  expect(
+    await p.evaluate(
+      () => (window as unknown as { __copiedText?: string }).__copiedText,
+    ),
+  ).toBe(longPrompt);
+
+  await p.locator('[data-turn="t-rich"] [data-copy-kind="answer"]').click();
+  const copiedMd = await p.evaluate(
+    () => (window as unknown as { __copiedText?: string }).__copiedText,
+  );
+  expect(copiedMd).toBe(richMarkdown);
+  expect(copiedMd).toContain("  - Nested item alpha");
+
+  await p.locator('[data-turn="t-rich"] [data-copy-code]').first().click();
+  const copiedCode = await p.evaluate(
+    () => (window as unknown as { __copiedText?: string }).__copiedText,
+  );
+  expect(copiedCode).toBe(
+    'fn compute() {\n    let x = 42;\n    println!("{x}");\n}',
+  );
+  expect(copiedCode).not.toContain("```");
+
+  // 4. DOM stability: open nested <details> and active text selection in t-rich survive appending a new turn!
+  await p.locator('[data-turn="t-rich"] .duration').click();
+  const deepDetails = p
+    .locator('[data-turn="t-rich"] .activity details')
+    .first();
+  await deepDetails.locator("summary").first().click();
+  await expect(deepDetails).toHaveJSProperty("open", true);
+  await p.evaluate(() => {
+    const pEl = Array.from(
+      document.querySelectorAll('[data-turn="t-rich"] .markdown p'),
+    ).find((el) => el.textContent?.includes("Paragraph 2:"));
+    if (!pEl || !pEl.firstChild) throw new Error("missing Paragraph 2");
+    const r = document.createRange();
+    r.setStart(pEl.firstChild, 0);
+    r.setEnd(pEl.firstChild, 11);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: { ...turn, turn_id: "t-appended" },
+  });
+  await expect(p.locator('[data-turn="t-appended"]')).toBeVisible();
+  await expect(deepDetails).toHaveJSProperty("open", true);
+  expect(await p.evaluate(() => window.getSelection()?.toString())).toBe(
+    "Paragraph 2",
+  );
+
+  // 5. Granular Point & Refer jump: chip to tool inside collapsed Worked + chip to Paragraph 2 of 40-paragraph answer.
+  await p.getByTitle("Point and comment").click();
+  await p
+    .locator('[data-turn="t-rich"] .activity summary')
+    .first()
+    .click();
+  await p.getByText("Add to draft").click();
+  // Collapse Worked so chip 1 must auto-reveal it!
+  await p.locator('[data-turn="t-rich"] .duration').click();
+  await expect(p.locator('[data-turn="t-rich"] .activity')).toHaveCount(0);
+
+  await p.getByTitle("Point and comment").click();
+  await p
+    .locator('[data-turn="t-rich"] .markdown p', { hasText: "Paragraph 2:" })
+    .click();
+  await p.getByText("Add to draft").click();
+  await expect(p.locator(".chip")).toHaveCount(2);
+
+  // Scroll away to very bottom, then click chip 2 (Paragraph 2) -> Paragraph 2 is targeted & inside viewport!
+  const thread = p.locator('[data-pane="chat"] .thread');
+  await thread.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await p.locator(".chip").nth(1).locator("button").first().click();
+  const para2 = p.locator('[data-turn="t-rich"] .markdown p', {
+    hasText: "Paragraph 2:",
+  });
+  await expect(para2).toHaveClass(/target/);
+  const para2Visible = await para2.evaluate((el) => {
+    const scroller = el.closest(".thread")!;
+    const er = el.getBoundingClientRect();
+    const sr = scroller.getBoundingClientRect();
+    return er.top >= sr.top - 4 && er.bottom <= sr.bottom + 4;
+  });
+  expect(para2Visible).toBe(true);
+
+  // Click chip 1 (tool inside collapsed Worked) -> Worked expands and tool summary is targeted!
+  await p.locator(".chip").nth(0).locator("button").first().click();
+  await expect(p.locator('[data-turn="t-rich"] .activity')).toBeVisible();
+  // Re-collapse t-rich so Find test below verifies temporary folded reveal!
+  await p.locator('[data-turn="t-rich"] .duration').click();
+  await expect(p.locator('[data-turn="t-rich"] .activity')).toHaveCount(0);
+
+  // 6. Scroll position preservation across session switches (even when new turns arrive while away), Jump to latest, and minimap current/preview.
+  await thread.evaluate((el) => {
+    el.scrollTop = 180;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(p.locator("[data-jump-latest]")).toBeVisible();
+  await expect(p.locator(".minimap button.current")).toHaveCount(1);
+  await p.locator(".minimap button").first().hover();
+  await expect(p.locator("[data-minimap-preview]")).toBeVisible();
+
+  await p.locator(".session", { hasText: "Session Beta" }).click();
+  await expect(p.locator('[data-turn="tb-1"]')).toBeVisible();
+  // Emit a new turn in Session Alpha while viewing Session Beta
+  viewATranscript = [
+    ...viewATranscript,
+    { ...turn, turn_id: "t-while-away" },
+  ];
+  await p.locator(".session", { hasText: "Session Alpha" }).click();
+  await expect(p.locator('[data-turn="t-while-away"]')).toBeVisible();
+  const restoredTop = await thread.evaluate((el) => el.scrollTop);
+  expect(Math.abs(restoredTop - 180)).toBeLessThan(30);
+
+  // 7. Cmd+F Find-in-conversation reveals match inside folded Worked tool output and re-folds temporary disclosure on Escape!
+  // Note: t-live was manually expanded earlier, while t-rich is collapsed.
+  await expect(p.locator('[data-turn="t-live"] .activity')).toBeVisible();
+  await p.locator('[data-pane="chat"]').click({ position: { x: 12, y: 12 } });
+  await p.keyboard.press("Meta+KeyF");
+  const findInput = p.locator("[data-find-input]");
+  await expect(findInput).toBeFocused();
+  await findInput.fill("needle_inside_folded_tool_output");
+  await expect(p.locator("[data-find-count]")).toHaveText("1 / 1");
+  await expect(p.locator('[data-turn="t-rich"] .activity')).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(p.locator("[data-find-bar]")).toHaveCount(0);
+  // Temporary disclosure on t-rich re-folded, manual disclosure on t-live preserved!
+  await expect(p.locator('[data-turn="t-rich"] .activity')).toHaveCount(0);
+  await expect(p.locator('[data-turn="t-live"] .activity')).toBeVisible();
+
+  // Click Jump to latest -> scrolls to bottom and hides button.
+  await p.locator("[data-jump-latest]").click();
+  await expect(p.locator("[data-jump-latest]")).toHaveCount(0);
+});
+
+test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forward, Cmd+1..9, modal focus restore, and maximized Compose", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  const calls: Record<string, unknown>[] = [];
+  const mkSession = (key: string, title: string, project: string) => ({
+    ...session,
+    session_key: key,
+    session_id: key.split(":")[1],
+    title,
+    project_name: project,
+  });
+  const sessions = [
+    mkSession("local:s1", "Alpha One", "proj-1"),
+    mkSession("local:s2", "Beta Two", "proj-1"),
+    mkSession("local:s3", "Gamma Three", "proj-2"),
+    mkSession("local:s4", "Delta Four", "proj-2"),
+  ];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions,
+          archived_recent: [],
+          slash_commands: [
+            {
+              canonical: "/model",
+              aliases: ["/m"],
+              description: "Switch model",
+            },
+            {
+              canonical: "/model-option",
+              aliases: [],
+              description: "Set model option",
+            },
+            {
+              canonical: "/help",
+              aliases: ["/h"],
+              description: "Show commands",
+            },
+          ],
+          hosts: [],
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          session_key: req.session_key,
+          catalog: {
+            models: [{ id: "anthropic/claude-sonnet-4.5" }],
+            facets: ["execute"],
+            mcp_servers: [],
+          },
+          transcript: [
+            {
+              ...turn,
+              turn_id: "t-hist",
+              user_prompt: { text: "Historical prompt one" },
+            },
+            {
+              ...turn,
+              turn_id: "t-running",
+              generation: 9,
+              prompt_id: "p-running",
+              user_prompt: null,
+              completion: {
+                state: "in_progress",
+                started_at_ms: Date.now() - 2000,
+              },
+              final_answer_markdown: null,
+            },
+          ],
+          attached: {
+            ...view.attached,
+            surfaces: [
+              {
+                id: "jj",
+                kind: "jj_diff",
+                title: "Working diff",
+                diff_files: [
+                  {
+                    path: "src/main.rs",
+                    status: "modified",
+                    hunks: ["@@ -1 +1 @@\n-old\n+new"],
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        return;
+      }
+      if (req.type === "search_session_files") {
+        reply({
+          entries: [
+            { path: "src/main.rs", kind: "file" },
+            { path: "src/lib.rs", kind: "file" },
+          ],
+        });
+        return;
+      }
+      if (req.type === "get_jj_diff") {
+        reply({
+          available: true,
+          summary: "1 file changed",
+          files: [
+            {
+              path: "src/main.rs",
+              status: "modified",
+              hunks: ["@@ -1 +1 @@\n-old\n+new"],
+            },
+          ],
+        });
+        return;
+      }
+      if (req.type === "send_prompt") {
+        reply({
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  // 1. @file completion replaces partial token (@main -> @src/main.rs ) and ArrowDown + Enter selects 2nd file without sending.
+  await composer.click();
+  await p.keyboard.type("Look at @main");
+  await expect(p.locator(".suggestions button")).toHaveCount(2);
+  await p.keyboard.press("Tab");
+  await expect(composer).toHaveText("Look at @src/main.rs ");
+  await expect(p.locator(".suggestions")).toHaveCount(0);
+
+  await p.keyboard.type("and @");
+  await expect(p.locator(".suggestions button")).toHaveCount(2);
+  await p.keyboard.press("ArrowDown");
+  await expect(p.locator(".suggestions button").nth(1)).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await p.keyboard.press("Enter");
+  await expect(composer).toHaveText("Look at @src/main.rs and @src/lib.rs ");
+  expect(calls.filter((c) => c.type === "send_prompt")).toHaveLength(0);
+
+  // 2. /slash completion: partial "/mod" + Enter completes "/model " without error; exact "/model" + Enter opens popup!
+  await composer.fill("/mod");
+  await expect(p.locator(".suggestions button").first()).toHaveText("/model");
+  await p.keyboard.press("Enter");
+  await expect(composer).toHaveText("/model ");
+  await expect(p.locator(".notice")).toHaveCount(0);
+
+  await composer.fill("/model");
+  await expect(p.locator(".suggestions button").first()).toHaveText("/model");
+  await p.keyboard.press("Enter");
+  await expect(p.locator('[data-session-popup="model"]')).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(p.locator('[data-session-popup="model"]')).toHaveCount(0);
+
+  // 3. Cmd+K -> Escape restores composer focus & caret offset WITHOUT cancelling the active turn!
+  await composer.fill("Draft before palette");
+  await composer.evaluate((el) => {
+    const tn = el.firstChild!;
+    const r = document.createRange();
+    r.setStart(tn, 5);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  await p.keyboard.press("Meta+KeyK");
+  await expect(p.locator(".overlay")).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(p.locator(".overlay")).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  expect(
+    await composer.evaluate(() => window.getSelection()?.anchorOffset ?? -1),
+  ).toBe(5);
+  expect(calls.filter((c) => c.type === "cancel_turn")).toHaveLength(0);
+
+  // 4. Visual-line-aware prompt history: wrapped single paragraph + selection + stashed draft with chip!
+  await composer.fill("");
+  await p.getByTitle("Point and comment").click();
+  await p.locator('[data-turn="t-hist"] .operator').click();
+  await p.getByText("Add to draft").click();
+  await expect(p.locator(".chip")).toHaveCount(1);
+  const wrappedSentence =
+    "Review every visual line of this wrapped paragraph carefully before recalling history. ".repeat(
+      5,
+    );
+  await p.keyboard.type(wrappedSentence);
+  // Caret is at the end (last visual line of wrapped paragraph) -> ArrowUp must NOT replace draft with history!
+  await p.keyboard.press("ArrowUp");
+  await expect(composer).toContainText("Review every visual line");
+  await expect(p.locator(".chip")).toHaveCount(1);
+
+  // Non-collapsed selection -> ArrowUp must NOT replace draft with history!
+  await composer.evaluate((el) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let lastText: Text | null = null;
+    while (walker.nextNode()) lastText = walker.currentNode as Text;
+    if (!lastText) throw new Error("missing text");
+    const r = document.createRange();
+    r.setStart(lastText, 0);
+    r.setEnd(lastText, 12);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  await p.keyboard.press("ArrowUp");
+  await expect(composer).toContainText("Review every visual line");
+  await expect(p.locator(".chip")).toHaveCount(1);
+
+  // Place caret at very start of composer (first visual line) -> ArrowUp recalls history; ArrowDown restores wrapped draft + chip!
+  await composer.evaluate((el) => {
+    const r = document.createRange();
+    r.setStart(el, 0);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  await p.keyboard.press("ArrowUp");
+  await expect(composer).toHaveText("/model");
+  await p.keyboard.press("ArrowUp");
+  await expect(composer).toHaveText("Historical prompt one");
+  await p.keyboard.press("ArrowDown");
+  await expect(composer).toHaveText("/model");
+  await p.keyboard.press("ArrowDown");
+  await expect(composer).toContainText("Review every visual line");
+  await expect(p.locator(".chip")).toHaveCount(1);
+
+  // 5. Back (Cmd+[) + Forward (Cmd+]) + branch clearing, prev/next session, and Cmd+1..9 over visible unfolded groups.
+  await p.locator(".session", { hasText: "Beta Two" }).click();
+  await expect(p.locator(".session.chosen")).toContainText("Beta Two");
+  await p.locator(".session", { hasText: "Gamma Three" }).click();
+  await expect(p.locator(".session.chosen")).toContainText("Gamma Three");
+
+  await p.keyboard.press("Meta+BracketLeft");
+  await expect(p.locator(".session.chosen")).toContainText("Beta Two");
+  await p.keyboard.press("Meta+BracketLeft");
+  await expect(p.locator(".session.chosen")).toContainText("Alpha One");
+  await p.keyboard.press("Meta+BracketRight");
+  await expect(p.locator(".session.chosen")).toContainText("Beta Two");
+  await p.keyboard.press("Meta+BracketRight");
+  await expect(p.locator(".session.chosen")).toContainText("Gamma Three");
+
+  // Back to Beta Two, visit Delta Four -> clears forward path to Gamma Three!
+  await p.keyboard.press("Meta+BracketLeft");
+  await expect(p.locator(".session.chosen")).toContainText("Beta Two");
+  await p.locator(".session", { hasText: "Delta Four" }).click();
+  await expect(p.locator(".session.chosen")).toContainText("Delta Four");
+  await p.keyboard.press("Meta+BracketRight");
+  await expect(p.locator(".session.chosen")).toContainText("Delta Four");
+
+  // Collapse proj-1 group -> Cmd+1 selects first visible session ("Gamma Three")!
+  await p.locator(".sidebar .project", { hasText: "proj-1" }).click();
+  await p.keyboard.press("Meta+Digit1");
+  await expect(p.locator(".session.chosen")).toContainText("Gamma Three");
+  await p.keyboard.press("Meta+Shift+BracketRight");
+  await expect(p.locator(".session.chosen")).toContainText("Delta Four");
+  await p.keyboard.press("Meta+Shift+BracketLeft");
+  await expect(p.locator(".session.chosen")).toContainText("Gamma Three");
+
+  // 6. Maximized JJ diff -> clicking floating Compose focuses [data-composer] at end of draft!
+  await composer.fill("Existing review note");
+  await p.locator(".drawer button", { hasText: "JJ diff" }).click();
+  const jjPane = p.locator('[data-pane="jj"]');
+  await expect(jjPane).toBeVisible();
+  await jjPane.getByTitle("Maximize pane").click();
+  await p.getByRole("button", { name: "Compose" }).click();
+  const floatingComposer = p.locator(".pane.floating [data-composer]");
+  await expect(floatingComposer).toBeFocused();
+  expect(
+    await floatingComposer.evaluate(
+      () => window.getSelection()?.anchorOffset ?? -1,
+    ),
+  ).toBe("Existing review note".length);
+});

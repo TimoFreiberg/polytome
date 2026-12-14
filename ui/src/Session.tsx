@@ -89,6 +89,7 @@ export function SessionPane(p: {
                       )}
                     </Show>
                     <Transcript
+                      sessionKey={session_key}
                       items={v().transcript}
                       rewind={async (target_id) => {
                         await c.call({

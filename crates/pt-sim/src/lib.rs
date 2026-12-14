@@ -789,6 +789,8 @@ struct SimState {
     terminate_behavior: SimTerminateBehavior,
     sync_summary_delay_ms: u64,
     state_delay_ms: u64,
+    fail_permission_monitor_gets: usize,
+    fail_autodrain_gets: usize,
     written_record_path: Option<PathBuf>,
     companion: Option<CompanionProcess>,
 }
@@ -1147,6 +1149,13 @@ impl SimController {
             let _ = emit_daemon_locked(&mut st, self.tx(), value);
         }
         true
+    }
+
+    /// Causes the next `count` `GET /permission-monitor` and `GET /notification-autodrain` reads to fail with HTTP 503.
+    pub fn fail_next_settings_reads(&self, count: usize) {
+        let mut st = self.shared.state();
+        st.fail_permission_monitor_gets = count;
+        st.fail_autodrain_gets = count;
     }
 
     /// Runs a deterministic scripted turn, emitting sync records and live daemon events.
@@ -2083,6 +2092,8 @@ impl SimDaemon {
             terminate_behavior: SimTerminateBehavior::Shutdown,
             sync_summary_delay_ms: 0,
             state_delay_ms: 0,
+            fail_permission_monitor_gets: 0,
+            fail_autodrain_gets: 0,
             written_record_path: None,
             companion,
         };
@@ -3484,7 +3495,15 @@ async fn post_model_options(
 }
 
 async fn get_permission_monitor(State(shared): State<Arc<SimShared>>) -> Response {
-    let st = shared.state();
+    let mut st = shared.state();
+    if st.fail_permission_monitor_gets > 0 {
+        st.fail_permission_monitor_gets -= 1;
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transient_unavailable",
+            "simulated permission-monitor read failure",
+        );
+    }
     json_response(
         StatusCode::OK,
         &json!({
@@ -4061,7 +4080,15 @@ async fn post_goal_clear(State(shared): State<Arc<SimShared>>) -> Response {
 }
 
 async fn get_notification_autodrain(State(shared): State<Arc<SimShared>>) -> Response {
-    let st = shared.state();
+    let mut st = shared.state();
+    if st.fail_autodrain_gets > 0 {
+        st.fail_autodrain_gets -= 1;
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transient_unavailable",
+            "simulated notification-autodrain read failure",
+        );
+    }
     json_response(
         StatusCode::OK,
         &json!({

@@ -1099,6 +1099,110 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
     let reconnected = start_sub(&handle, SessionSubscriberConfig::default()).await;
     assert_eq!(reconnected.snapshot().header.permission_monitor, "standard");
     assert!(reconnected.snapshot().header.notification_autodrain);
+    assert!(reconnected.snapshot().header.notification_autodrain_known);
+
+    // Same-epoch failed settings hydration on reconnect: TUI flips daemon to bypass_plus while disconnected,
+    // and /permission-monitor + /notification-autodrain transiently fail -> must report unknown rather than stale Standard!
+    reconnected.shutdown().await;
+    pre_client
+        .set_permission_monitor("bypass_plus")
+        .await
+        .expect("TUI switches to bypass_plus while GUI disconnected");
+    handle.controller().fail_next_settings_reads(1);
+    let degraded = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    assert_eq!(degraded.snapshot().header.permission_monitor, "unknown");
+    assert!(!degraded.snapshot().header.notification_autodrain_known);
+    degraded.shutdown().await;
+
+    // Also verify reducer-level same-epoch replace_baseline with None settings resets stale Standard -> unknown,
+    // AND idle-/sync vs racing-/history(B) + replayed TurnStarted(B) reopens inferred-completed Turn B!
+    {
+        let client = client_for(&handle);
+        let sync = client.get_sync().await.expect("sync");
+        let state = client.get_state().await.expect("state");
+        let daemon_state = client.get_daemon_state().await.expect("daemon_state");
+        let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
+        let (m_seq0, a_seq0) = reducer.setting_event_seqs();
+        let _ = reducer.replace_baseline(
+            pt_client::BaselineInput {
+                sync: sync.clone(),
+                state: state.clone(),
+                daemon_state: daemon_state.clone(),
+                history_items: Vec::new(),
+                history_diagnostics: Vec::new(),
+                jobs: Vec::new(),
+                permission_monitor: Some("standard".to_string()),
+                notification_autodrain: Some(true),
+                monitor_seq_before: m_seq0,
+                autodrain_seq_before: a_seq0,
+            },
+            SnapshotReplaceReason::Initial,
+        );
+        assert_eq!(reducer.snapshot().header.permission_monitor, "standard");
+        assert!(reducer.snapshot().header.notification_autodrain);
+        assert!(reducer.snapshot().header.notification_autodrain_known);
+
+        // Same-epoch resync where settings endpoints fail AND history already has prompt B while /sync was idle:
+        let prompt_b_history: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
+            "raw_index": 1,
+            "lineage": "abc",
+            "prompt_id": "p-overlap-b",
+            "emitted_at": "2026-12-14T17:10:00Z",
+            "attribution": { "provenance": "user", "secret_coverage": "none" },
+            "body": {
+                "type": "user_message",
+                "content": { "text": "Overlap prompt B", "truncated": false },
+                "attachments": []
+            }
+        }))
+        .expect("deserialize user_message history item");
+        let (m_seq1, a_seq1) = reducer.setting_event_seqs();
+        let _ = reducer.replace_baseline(
+            pt_client::BaselineInput {
+                sync,
+                state,
+                daemon_state,
+                history_items: vec![prompt_b_history],
+                history_diagnostics: Vec::new(),
+                jobs: Vec::new(),
+                permission_monitor: None,
+                notification_autodrain: None,
+                monitor_seq_before: m_seq1,
+                autodrain_seq_before: a_seq1,
+            },
+            SnapshotReplaceReason::Resync,
+        );
+        assert_eq!(reducer.snapshot().header.permission_monitor, "unknown");
+        assert!(!reducer.snapshot().header.notification_autodrain_known);
+        assert!(matches!(
+            find_turn(&reducer.snapshot(), "p-overlap-b")
+                .expect("turn B")
+                .completion,
+            TurnCompletionState::CompletedCollapsed { .. }
+        ));
+
+        // Now /sync/events replays TurnStarted(p-overlap-b) -> inferred completion MUST reopen to InProgress!
+        let _ = reducer.apply_sync_record(
+            &pt_wire::SyncRecordV1 {
+                revision: "999".to_string(),
+                emitted_at: "2026-12-14T17:10:01Z".to_string(),
+                lineage: "abc".to_string(),
+                record: SyncRecordKindV1::TurnStarted(pt_wire::TurnStartedSyncRecord {
+                    generation: 7,
+                    prompt_id: "p-overlap-b".to_string(),
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            },
+            &[],
+        );
+        assert!(matches!(
+            find_turn(&reducer.snapshot(), "p-overlap-b")
+                .expect("reopened turn B")
+                .completion,
+            TurnCompletionState::InProgress { .. }
+        ));
+    }
 
     // Verify live streaming Thinking is visible ONLY while it is the newest active item, then disappears when superseded.
     let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
@@ -1150,8 +1254,200 @@ async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect
     assert_eq!(turn_after_tool.activity_groups.len(), 1);
     assert_eq!(turn_after_tool.activity_groups[0].label, "cargo check");
 
-    reconnected.shutdown().await;
     handle.shutdown().await;
+}
+
+#[test]
+fn assistant_message_boundaries_and_shared_prefix_live_deltas_preserve_progress_and_final_answer() {
+    use pt_client::{SessionMetadata, SessionReducer};
+    use pt_wire::{
+        DaemonEvent, DaemonEventEnvelope, PublicHistoryPageV1,
+    };
+
+    let add_hist = |r: &mut SessionReducer, n: u32, body: serde_json::Value| {
+        let item = json!({
+            "raw_index": n,
+            "lineage": "abc",
+            "prompt_id": "p",
+            "emitted_at": "2026-12-14T13:52:48Z",
+            "attribution": { "provenance": "model", "secret_coverage": "none" },
+            "body": body,
+        });
+        let page: PublicHistoryPageV1 = serde_json::from_value(json!({
+            "checkpoint_id": "c",
+            "expires_at": "",
+            "items": [item],
+            "total_items": n,
+            "truncated": false,
+        }))
+        .expect("page");
+        let _ = r.apply_history_page_incremental(&page, &[]);
+    };
+    let text = |s: &str| json!({ "type": "text", "text": { "text": s, "truncated": false } });
+    let assistant = |blocks: Vec<serde_json::Value>| json!({ "type": "assistant_message", "blocks": blocks });
+    let tool = || {
+        json!({
+            "type": "tool_use",
+            "id": "c",
+            "name": "file_read",
+            "input": { "value": { "path": "a" }, "truncated": false }
+        })
+    };
+
+    for case in 0..=8 {
+        let mut r = SessionReducer::new(SessionMetadata::local("a", ""));
+        if case != 3 {
+            add_hist(&mut r, 1, assistant(vec![text("I will inspect."), tool()]));
+        }
+        match case {
+            0 => add_hist(&mut r, 2, assistant(vec![text("I fixed it.")])),
+            1 => {
+                add_hist(&mut r, 2, assistant(vec![text("I found it.")]));
+                add_hist(&mut r, 3, assistant(vec![text("Final answer.")]));
+            }
+            2 | 6 => {
+                for chunk in ["I", " fixed it."] {
+                    let ev = DaemonEvent::ContentBlockDelta(ContentBlockDeltaDaemonEvent {
+                        block_index: 0,
+                        delta: BlockDeltaPayload::Text(TextDeltaPayload {
+                            text: chunk.to_string(),
+                            unknown_fields: BTreeMap::new(),
+                        }),
+                        prompt_id: "p".to_string(),
+                        subagent_handle: None,
+                        unknown_fields: BTreeMap::new(),
+                    });
+                    let _ = r.apply_daemon_event(
+                        &DaemonEventEnvelope {
+                            seq: None,
+                            emitted_at: "2026-12-14T13:52:48Z".to_string(),
+                            session_id: "s".to_string(),
+                            event: ev,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                        &[],
+                    );
+                }
+                let stop = DaemonEvent::ContentBlockStop(ContentBlockStopDaemonEvent {
+                    block_index: 0,
+                    prompt_id: "p".to_string(),
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                });
+                let _ = r.apply_daemon_event(
+                    &DaemonEventEnvelope {
+                        seq: None,
+                        emitted_at: "2026-12-14T13:52:48Z".to_string(),
+                        session_id: "s".to_string(),
+                        event: stop,
+                        unknown_fields: BTreeMap::new(),
+                    },
+                    &[],
+                );
+                if case == 6 {
+                    add_hist(&mut r, 2, assistant(vec![text("I fixed it.")]));
+                }
+            }
+            3 | 4 => add_hist(&mut r, 2, assistant(vec![text("Part 1."), text("Part 2.")])),
+            5 => add_hist(&mut r, 2, assistant(vec![text("Working on it.")])),
+            7 => {
+                // Zero final prose after tool step.
+            }
+            8 => {
+                // Failed outcome must NOT promote progress text to final_answer_markdown.
+                add_hist(&mut r, 2, assistant(vec![text("Partial progress before crash.")]));
+            }
+            _ => unreachable!(),
+        }
+        let outcome = match case {
+            5 => "superseded",
+            8 => "failed",
+            _ => "completed",
+        };
+        add_hist(
+            &mut r,
+            4,
+            json!({
+                "type": "turn_outcome_v1",
+                "prompt_id": "p",
+                "ended_at": "2026-12-14T13:52:49Z",
+                "outcome": outcome
+            }),
+        );
+        // In case 2 (final-before-history), also verify late arrival of AssistantMessage 2 does not duplicate!
+        if case == 2 {
+            let snap_before_hist = r.snapshot();
+            let turn_before = find_turn(&snap_before_hist, "p").expect("turn");
+            assert_eq!(turn_before.pre_answer_prose, vec!["I will inspect."]);
+            assert_eq!(
+                turn_before.final_answer_markdown.as_deref(),
+                Some("I fixed it.")
+            );
+            add_hist(&mut r, 5, assistant(vec![text("I fixed it.")]));
+        }
+        let snap = r.snapshot();
+        let turn = find_turn(&snap, "p").expect("turn");
+        match case {
+            0 | 2 | 6 => {
+                assert_eq!(turn.pre_answer_prose, vec!["I will inspect."], "case {case}");
+                assert_eq!(
+                    turn.final_answer_markdown.as_deref(),
+                    Some("I fixed it."),
+                    "case {case}"
+                );
+            }
+            1 => {
+                assert_eq!(
+                    turn.pre_answer_prose,
+                    vec!["I will inspect.", "I found it."],
+                    "case 1"
+                );
+                assert_eq!(
+                    turn.final_answer_markdown.as_deref(),
+                    Some("Final answer."),
+                    "case 1"
+                );
+            }
+            3 => {
+                assert!(turn.pre_answer_prose.is_empty(), "case 3");
+                assert_eq!(
+                    turn.final_answer_markdown.as_deref(),
+                    Some("Part 1.\n\nPart 2."),
+                    "case 3"
+                );
+            }
+            4 => {
+                assert_eq!(turn.pre_answer_prose, vec!["I will inspect."], "case 4");
+                assert_eq!(
+                    turn.final_answer_markdown.as_deref(),
+                    Some("Part 1.\n\nPart 2."),
+                    "case 4"
+                );
+            }
+            5 => {
+                assert_eq!(turn.pre_answer_prose, vec!["I will inspect."], "case 5");
+                assert_eq!(
+                    turn.final_answer_markdown.as_deref(),
+                    Some("Working on it."),
+                    "case 5"
+                );
+            }
+            7 => {
+                assert_eq!(turn.pre_answer_prose, vec!["I will inspect."], "case 7");
+                assert_eq!(turn.final_answer_markdown, None, "case 7");
+            }
+            8 => {
+                assert_eq!(
+                    turn.pre_answer_prose,
+                    vec!["I will inspect.", "Partial progress before crash."],
+                    "case 8"
+                );
+                assert_eq!(turn.final_answer_markdown, None, "case 8");
+                assert!(matches!(turn.completion, TurnCompletionState::Failed { .. }));
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[tokio::test]

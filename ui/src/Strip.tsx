@@ -167,6 +167,21 @@ export function Strip(p: {
     e.preventDefault();
   }
   onCleanup(() => cleanup?.());
+  function focusChatComposer() {
+    requestAnimationFrame(() => {
+      const comp = strip.querySelector<HTMLElement>("[data-composer]");
+      if (!comp) return;
+      comp.focus();
+      const sel = getSelection();
+      if (sel && (!sel.rangeCount || !comp.contains(sel.anchorNode))) {
+        const r = document.createRange();
+        r.selectNodeContents(comp);
+        r.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+    });
+  }
   onMount(() =>
     p.register({
       open: (x) => show(x.id),
@@ -178,11 +193,14 @@ export function Strip(p: {
         if (a === "nextPane" || a === "prevPane")
           show(visible()[index + (a === "nextPane" ? 1 : -1)]);
         if (a === "composer") {
-          if (max() && max() !== "chat") float(!floating());
-          else show("chat");
-          requestAnimationFrame(() =>
-            strip.querySelector<HTMLElement>("[data-composer]")?.focus(),
-          );
+          if (max() && max() !== "chat") {
+            const next = !floating();
+            float(next);
+            if (next) focusChatComposer();
+          } else {
+            show("chat");
+            focusChatComposer();
+          }
         }
       },
     }),
@@ -211,7 +229,11 @@ export function Strip(p: {
                 <button
                   class="float-button"
                   title="Compose"
-                  onClick={() => float(!floating())}
+                  onClick={() => {
+                    const next = !floating();
+                    float(next);
+                    if (next) focusChatComposer();
+                  }}
                 >
                   <MessageSquare />
                 </button>

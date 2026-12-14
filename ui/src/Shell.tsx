@@ -210,10 +210,22 @@ export function Shell(p: {
       note(String(e), 8000);
     }
   }
-  let history: string[] = [],
+  let navStack: string[] = [],
+    navIndex = -1,
+    modalReturnEl: HTMLElement | null = null,
+    modalReturnRange: Range | null = null,
     api: StripActions,
     timer: number | undefined,
     armedAt = 0;
+  function recentVisited(accept: (sid: string) => boolean): string | undefined {
+    for (let k = Math.min(navIndex, navStack.length - 1); k >= 0; k -= 1) {
+      if (accept(navStack[k])) return navStack[k];
+    }
+    for (let k = navStack.length - 1; k > navIndex; k -= 1) {
+      if (accept(navStack[k])) return navStack[k];
+    }
+    return undefined;
+  }
   function clear() {
     clearTimeout(timer);
     arm(undefined);
@@ -226,16 +238,49 @@ export function Shell(p: {
     notify(t);
     timer = window.setTimeout(clear, ms);
   }
-  function dialog(t = "") {
+  function dialog(t = "", restoreFocus = true) {
+    const wasOpen = !!modal();
+    if (t && !wasOpen) {
+      modalReturnEl =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const sel = getSelection();
+      modalReturnRange =
+        modalReturnEl &&
+        sel?.rangeCount &&
+        modalReturnEl.contains(sel.anchorNode) &&
+        modalReturnEl.contains(sel.focusNode)
+          ? sel.getRangeAt(0).cloneRange()
+          : null;
+    }
     setModal(t);
     setRecord(undefined);
     search("");
     setHostNote("");
     clear();
     if (t === "Archive") fetchHistory("");
-    requestAnimationFrame(() =>
-      document.querySelector<HTMLInputElement>(".modal input")?.focus(),
-    );
+    if (t) {
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLInputElement>(".modal input")?.focus(),
+      );
+      return;
+    }
+    const targetEl = restoreFocus && wasOpen ? modalReturnEl : null;
+    const targetRange = restoreFocus && wasOpen ? modalReturnRange : null;
+    modalReturnEl = null;
+    modalReturnRange = null;
+    if (targetEl) {
+      requestAnimationFrame(() => {
+        if (!targetEl.isConnected) return;
+        targetEl.focus();
+        if (targetRange && targetEl.contains(targetRange.startContainer)) {
+          const sel = getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(targetRange);
+        }
+      });
+    }
   }
   async function archiveBatch(targetIds: string[]) {
     setCtxMenu(null);
@@ -276,7 +321,7 @@ export function Shell(p: {
     const wasCurrentRemoved = !!current() && removing.has(current()!.id);
     const rows = c.sessions();
     const fallbackNext =
-      history.find((v) => !removing.has(v) && rows.some((r) => r.id === v)) ??
+      recentVisited((v) => !removing.has(v) && rows.some((r) => r.id === v)) ??
       rows.find((r) => !removing.has(r.id))?.id ??
       "";
     clear();
@@ -378,12 +423,21 @@ export function Shell(p: {
     });
   }
   function go(next: string) {
-    let prev = current()?.id;
-    if (prev && prev !== next)
-      history = [prev, ...history.filter((x) => x !== prev)].slice(0, 100);
+    const prev = current()?.id;
+    if (prev && navStack.length === 0) {
+      navStack = [prev];
+      navIndex = 0;
+    } else if (prev && navStack[navIndex] !== prev) {
+      navStack = [...navStack.slice(0, navIndex + 1), prev].slice(-100);
+      navIndex = navStack.length - 1;
+    }
+    if (next && next !== navStack[navIndex]) {
+      navStack = [...navStack.slice(0, navIndex + 1), next].slice(-100);
+      navIndex = navStack.length - 1;
+    }
     choose(next);
     persist("last", next);
-    dialog();
+    dialog("", false);
   }
   async function archive(x: Session) {
     if (pending()) return;
@@ -410,7 +464,7 @@ export function Shell(p: {
       rows = c.sessions(),
       idx = rows.indexOf(x);
     const next =
-      history.find((v) => v !== x.id && rows.some((r) => r.id === v)) ??
+      recentVisited((v) => v !== x.id && rows.some((r) => r.id === v)) ??
       rows[idx + 1]?.id ??
       rows[idx - 1]?.id;
     try {
@@ -472,11 +526,42 @@ export function Shell(p: {
     const x = current();
     if (!x) return;
     if (a === "archive") return archive(x);
-    if (a === "back") {
-      let next = history.find(
-        (h) => h !== x.id && c.sessions().some((r) => r.id === h),
-      );
-      if (next) go(next);
+    if (a === "back" || a === "forward") {
+      if (navStack.length === 0) {
+        navStack = [x.id];
+        navIndex = 0;
+        return;
+      }
+      const step = a === "back" ? -1 : 1;
+      for (
+        let k = navIndex + step;
+        k >= 0 && k < navStack.length;
+        k += step
+      ) {
+        const candidate = navStack[k];
+        if (
+          candidate !== x.id &&
+          c.sessions().some((r) => r.id === candidate)
+        ) {
+          navIndex = k;
+          choose(candidate);
+          persist("last", candidate);
+          dialog("", false);
+          return;
+        }
+      }
+      return;
+    }
+    if (a === "prevSession" || a === "nextSession") {
+      const list = visibleSessions();
+      if (!list.length) return;
+      const idx = list.findIndex((r) => r.id === x.id);
+      const delta = a === "nextSession" ? 1 : -1;
+      const target =
+        idx < 0
+          ? list[delta > 0 ? 0 : list.length - 1]
+          : list[(idx + delta + list.length) % list.length];
+      if (target && target.id !== x.id) go(target.id);
       return;
     }
     if (a === "nextWaiting" || a === "nextUnread") {
@@ -510,7 +595,8 @@ export function Shell(p: {
       }
       if (confirm() || confirmBatch() || modal() || alert()) {
         e.preventDefault();
-        dialog();
+        e.stopPropagation();
+        dialog("", true);
         return;
       }
       const paneBtn =
@@ -547,6 +633,18 @@ export function Shell(p: {
           ]?.focus();
         }
       }
+      return;
+    }
+    if (
+      e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      /^Digit[1-9]$/.test(e.code)
+    ) {
+      e.preventDefault();
+      const target = visibleSessions()[Number(e.code.slice(5)) - 1];
+      if (target) go(target.id);
       return;
     }
     const inEditable =

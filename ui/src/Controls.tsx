@@ -1325,7 +1325,16 @@ export function SessionFooter(p: {
               <label class="row fill">
                 <input
                   type="checkbox"
-                  checked={h().notification_autodrain}
+                  ref={(el) => {
+                    createEffect(() => {
+                      el.indeterminate =
+                        h().notification_autodrain_known === false;
+                    });
+                  }}
+                  checked={
+                    h().notification_autodrain_known !== false &&
+                    h().notification_autodrain
+                  }
                   disabled={off()}
                   onChange={(e) =>
                     void run("autodrain", {
@@ -1336,6 +1345,10 @@ export function SessionFooter(p: {
                   }
                 />
                 Notification autodrain
+                <Show when={h().notification_autodrain_known === false}>
+                  {" "}
+                  (unknown)
+                </Show>
               </label>
               <button
                 type="button"

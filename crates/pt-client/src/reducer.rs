@@ -98,11 +98,16 @@ struct TurnTracker {
     user_prompt: Option<UserPromptSummary>,
     entries: Vec<DraftEntry>,
     prose: Vec<String>,
+    prose_steps: Vec<u32>,
+    next_message_step: u32,
+    live_message_step: Option<u32>,
     groups: Vec<DeterministicActivityGroup>,
     history_prose_originals: HashMap<usize, String>,
+    sealed_history_prose: HashSet<usize>,
     adopted_history_prose: HashSet<usize>,
     seen_assistant_raw_indices: HashSet<u64>,
     open_text_blocks: HashMap<u32, usize>,
+    speculative_text_blocks: HashMap<u32, (usize, String)>,
     active_thinking: Option<String>,
     active_thinking_block: Option<u32>,
     tool_locations: HashMap<String, (usize, usize)>,
@@ -113,6 +118,7 @@ struct TurnTracker {
     ended_at_ms: Option<i64>,
     completion: TurnCompletionState,
     has_outcome: bool,
+    inferred_outcome: bool,
 }
 
 impl TurnTracker {
@@ -125,11 +131,16 @@ impl TurnTracker {
             user_prompt: None,
             entries: Vec::new(),
             prose: Vec::new(),
+            prose_steps: Vec::new(),
+            next_message_step: 1,
+            live_message_step: None,
             groups: Vec::new(),
             history_prose_originals: HashMap::new(),
+            sealed_history_prose: HashSet::new(),
             adopted_history_prose: HashSet::new(),
             seen_assistant_raw_indices: HashSet::new(),
             open_text_blocks: HashMap::new(),
+            speculative_text_blocks: HashMap::new(),
             active_thinking: None,
             active_thinking_block: None,
             tool_locations: HashMap::new(),
@@ -143,7 +154,51 @@ impl TurnTracker {
                 phase: None,
             },
             has_outcome: false,
+            inferred_outcome: false,
         }
+    }
+
+    fn alloc_step(&mut self) -> u32 {
+        let step = self.next_message_step;
+        self.next_message_step = self.next_message_step.saturating_add(1);
+        step
+    }
+
+    fn current_or_new_live_step(&mut self) -> u32 {
+        if let Some(step) = self.live_message_step {
+            step
+        } else {
+            let step = self.alloc_step();
+            self.live_message_step = Some(step);
+            step
+        }
+    }
+
+    fn seal_all_history_prose(&mut self) {
+        self.sealed_history_prose
+            .extend(self.history_prose_originals.keys().copied());
+    }
+
+    fn flush_all_open_text_blocks(&mut self) {
+        let spec_keys: Vec<u32> = self.speculative_text_blocks.keys().copied().collect();
+        for block_idx in spec_keys {
+            self.close_text_block(block_idx);
+        }
+        let open_keys: Vec<u32> = self.open_text_blocks.keys().copied().collect();
+        for block_idx in open_keys {
+            self.close_text_block(block_idx);
+        }
+    }
+
+    fn begin_live_message(&mut self) {
+        self.flush_all_open_text_blocks();
+        let step = self.alloc_step();
+        self.live_message_step = Some(step);
+    }
+
+    fn end_live_message(&mut self) {
+        self.flush_all_open_text_blocks();
+        self.live_message_step = None;
     }
 
     fn touch_activity(&mut self, at_ms: Option<i64>) {
@@ -165,9 +220,10 @@ impl TurnTracker {
     }
 
     fn finalize_inferred_completed(&mut self) -> bool {
-        if self.has_outcome {
+        if self.has_outcome || self.inferred_outcome {
             return false;
         }
+        self.flush_all_open_text_blocks();
         self.clear_active_thinking();
         let ended = self.ended_at_ms.or(self.last_activity_ms);
         let duration_ms = self.duration_ms(ended);
@@ -176,8 +232,19 @@ impl TurnTracker {
             duration_ms,
             superseded_by: None,
         };
-        self.has_outcome = true;
+        self.inferred_outcome = true;
         true
+    }
+
+    fn reopen_if_inferred(&mut self, fallback_started_ms: i64, phase: Option<String>) {
+        if !self.has_outcome && self.inferred_outcome {
+            self.inferred_outcome = false;
+            self.ended_at_ms = None;
+            self.completion = TurnCompletionState::InProgress {
+                started_at_ms: self.started_at_ms.unwrap_or(fallback_started_ms),
+                phase,
+            };
+        }
     }
 
     fn set_started(&mut self, started_ms: i64) {
@@ -214,59 +281,88 @@ impl TurnTracker {
             }
             return !text.is_empty();
         }
-        if text.is_empty() {
-            return false;
-        }
-        // If a history AssistantMessage already contains this prose block and the
-        // daemon stream replays the same deltas after the history fetch, adopt the
-        // existing prose slot instead of appending a duplicate block.
-        let adopted = (0..self.prose.len()).find(|index| {
-            self.history_prose_originals
-                .get(index)
-                .map(|original| {
-                    !self.adopted_history_prose.contains(index) && original.starts_with(text)
-                })
-                .unwrap_or(false)
-        });
-        if let Some(prose_index) = adopted {
-            self.adopted_history_prose.insert(prose_index);
-            if let Some(prose) = self.prose.get_mut(prose_index) {
-                prose.clear();
-                prose.push_str(text);
+        if let Some((adopted_idx, mut buf)) = self.speculative_text_blocks.remove(&block_index) {
+            buf.push_str(text);
+            let still_matches = self
+                .history_prose_originals
+                .get(&adopted_idx)
+                .is_some_and(|orig| orig.starts_with(buf.as_str()));
+            if still_matches {
+                self.speculative_text_blocks
+                    .insert(block_index, (adopted_idx, buf));
+                return !text.is_empty();
             }
+            // Diverged from the earlier history block: leave the history slot untouched
+            // and materialize a brand-new prose slot at the end of the turn!
+            self.adopted_history_prose.remove(&adopted_idx);
+            let step = self.current_or_new_live_step();
+            let prose_index = self.prose.len();
+            self.prose.push(buf);
+            self.prose_steps.push(step);
+            self.entries.push(DraftEntry::Prose(prose_index));
             self.open_text_blocks.insert(block_index, prose_index);
             return true;
         }
+        if text.is_empty() {
+            return false;
+        }
+        // Only unsealed history prose slots (not followed by a tool call or MessageStart)
+        // may be speculatively matched against delayed daemon_stream replay deltas,
+        // without mutating the history slot in place.
+        let adopted = (0..self.prose.len()).find(|index| {
+            !self.sealed_history_prose.contains(index)
+                && !self.adopted_history_prose.contains(index)
+                && self
+                    .history_prose_originals
+                    .get(index)
+                    .is_some_and(|original| original.starts_with(text))
+        });
+        if let Some(prose_index) = adopted {
+            self.adopted_history_prose.insert(prose_index);
+            self.speculative_text_blocks
+                .insert(block_index, (prose_index, text.to_string()));
+            return true;
+        }
+        let step = self.current_or_new_live_step();
         let prose_index = self.prose.len();
         self.prose.push(text.to_string());
+        self.prose_steps.push(step);
         self.entries.push(DraftEntry::Prose(prose_index));
         self.open_text_blocks.insert(block_index, prose_index);
         true
     }
 
     fn close_text_block(&mut self, block_index: u32) {
-        let Some(prose_index) = self.open_text_blocks.remove(&block_index) else {
-            return;
-        };
-        if let Some(original) = self.history_prose_originals.get(&prose_index).cloned() {
-            if let Some(prose) = self.prose.get_mut(prose_index) {
-                if original.starts_with(prose.as_str()) && original.len() > prose.len() {
-                    *prose = original;
-                }
+        if let Some((adopted_idx, buf)) = self.speculative_text_blocks.remove(&block_index) {
+            let exact_match = self
+                .history_prose_originals
+                .get(&adopted_idx)
+                .is_some_and(|orig| orig == &buf);
+            if !exact_match && !buf.is_empty() {
+                self.adopted_history_prose.remove(&adopted_idx);
+                let step = self.current_or_new_live_step();
+                let prose_index = self.prose.len();
+                self.prose.push(buf);
+                self.prose_steps.push(step);
+                self.entries.push(DraftEntry::Prose(prose_index));
             }
+            return;
         }
+        let _ = self.open_text_blocks.remove(&block_index);
     }
 
-    fn push_history_prose(&mut self, text: &str) {
+    fn push_history_prose_with_step(&mut self, text: &str, step: u32) -> Option<usize> {
         if text.is_empty() {
-            return;
+            return None;
         }
         self.clear_active_thinking();
         let prose_index = self.prose.len();
         self.prose.push(text.to_string());
+        self.prose_steps.push(step);
         self.entries.push(DraftEntry::Prose(prose_index));
         self.history_prose_originals
             .insert(prose_index, text.to_string());
+        Some(prose_index)
     }
 
     fn push_static_prose(&mut self, text: &str) {
@@ -274,8 +370,10 @@ impl TurnTracker {
             return;
         }
         self.clear_active_thinking();
+        let step = self.current_or_new_live_step();
         let prose_index = self.prose.len();
         self.prose.push(text.to_string());
+        self.prose_steps.push(step);
         self.entries.push(DraftEntry::Prose(prose_index));
     }
 
@@ -339,6 +437,9 @@ impl TurnTracker {
         is_error: bool,
     ) -> bool {
         self.clear_active_thinking();
+        self.flush_all_open_text_blocks();
+        self.seal_all_history_prose();
+        self.live_message_step = None;
         self.tool_results
             .insert(call_id.to_string(), (content.clone(), is_error));
         if let Some(&(group_index, item_index)) = self.tool_locations.get(call_id) {
@@ -393,11 +494,14 @@ impl TurnTracker {
         if !self.seen_assistant_raw_indices.insert(raw_index) {
             return;
         }
-        self.open_text_blocks.clear();
+        self.flush_all_open_text_blocks();
         self.active_thinking_block = None;
+        self.live_message_step = None;
+        let msg_step = self.alloc_step();
         let mut unfinalized_prose: std::collections::VecDeque<usize> = (0..self.prose.len())
             .filter(|idx| !self.history_prose_originals.contains_key(idx))
             .collect();
+        let mut msg_prose_indices = Vec::new();
 
         for block in blocks {
             match block {
@@ -410,10 +514,16 @@ impl TurnTracker {
                         if let Some(slot) = self.prose.get_mut(live_idx) {
                             *slot = text.text.text.clone();
                         }
+                        if let Some(step_slot) = self.prose_steps.get_mut(live_idx) {
+                            *step_slot = msg_step;
+                        }
                         self.history_prose_originals
                             .insert(live_idx, text.text.text.clone());
-                    } else {
-                        self.push_history_prose(&text.text.text);
+                        msg_prose_indices.push(live_idx);
+                    } else if let Some(idx) =
+                        self.push_history_prose_with_step(&text.text.text, msg_step)
+                    {
+                        msg_prose_indices.push(idx);
                     }
                 }
                 PublicBlockV1::Thinking(thinking) => {
@@ -423,6 +533,10 @@ impl TurnTracker {
                     self.set_active_thinking(&thinking.text.text);
                 }
                 PublicBlockV1::ToolUse(tool_use) => {
+                    // Any prose emitted before a tool_use cannot be adopted by a post-tool message step.
+                    for &idx in &msg_prose_indices {
+                        self.sealed_history_prose.insert(idx);
+                    }
                     let detail = tool_detail_from_parts(
                         tool_use.id.clone(),
                         tool_use.name.clone(),
@@ -457,7 +571,7 @@ impl TurnTracker {
 
     fn materialize(&self) -> TranscriptTurn {
         enum SeqItem<'a> {
-            Prose(usize, &'a str),
+            Prose(usize, u32, &'a str),
             Group(usize),
         }
         let mut seq = Vec::new();
@@ -466,7 +580,8 @@ impl TurnTracker {
                 DraftEntry::Prose(index) => {
                     if let Some(text) = self.prose.get(index) {
                         if !text.is_empty() {
-                            seq.push(SeqItem::Prose(index, text.as_str()));
+                            let step = self.prose_steps.get(index).copied().unwrap_or(0);
+                            seq.push(SeqItem::Prose(index, step, text.as_str()));
                         }
                     }
                 }
@@ -487,39 +602,25 @@ impl TurnTracker {
             TurnCompletionState::CompletedCollapsed { .. }
         );
         if collapsed {
-            let last_tool_group = seq
-                .iter()
-                .rposition(|item| matches!(item, SeqItem::Group(_)));
-            let trailing: Vec<usize> = last_tool_group
-                .map(|pos| {
-                    seq[pos + 1..]
+            if let Some(&SeqItem::Prose(_, final_step, _)) = seq.last() {
+                let mut trailing_rev = Vec::new();
+                for item in seq.iter().rev() {
+                    match *item {
+                        SeqItem::Prose(index, step, _) if step == final_step => {
+                            trailing_rev.push(index);
+                        }
+                        _ => break,
+                    }
+                }
+                trailing_rev.reverse();
+                if !trailing_rev.is_empty() {
+                    let text = trailing_rev
                         .iter()
-                        .filter_map(|item| match item {
-                            SeqItem::Prose(index, _) => Some(*index),
-                            SeqItem::Group(_) => None,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !trailing.is_empty() {
-                let text = trailing
-                    .iter()
-                    .filter_map(|index| self.prose.get(*index).map(String::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                final_answer = Some(text);
-                moved_prose.extend(trailing);
-            } else if last_tool_group.is_none() {
-                let prose_indices: Vec<usize> = seq
-                    .iter()
-                    .filter_map(|item| match item {
-                        SeqItem::Prose(index, _) => Some(*index),
-                        SeqItem::Group(_) => None,
-                    })
-                    .collect();
-                if let Some(&last_index) = prose_indices.last() {
-                    final_answer = self.prose.get(last_index).cloned();
-                    moved_prose.insert(last_index);
+                        .filter_map(|index| self.prose.get(*index).map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    final_answer = Some(text);
+                    moved_prose.extend(trailing_rev);
                 }
             }
         }
@@ -528,8 +629,8 @@ impl TurnTracker {
         let mut content_order = Vec::new();
         for item in seq {
             match item {
-                SeqItem::Prose(index, _) if moved_prose.contains(&index) => {}
-                SeqItem::Prose(_, text) => {
+                SeqItem::Prose(index, _, _) if moved_prose.contains(&index) => {}
+                SeqItem::Prose(_, _, text) => {
                     let prose_index = pre_answer_prose.len();
                     pre_answer_prose.push(text.to_string());
                     content_order.push(TurnContentOrderItem::Prose { prose_index });
@@ -581,6 +682,8 @@ impl TurnTracker {
             generation: self.generation,
             rewind_target_id: self.prompt_id.clone(),
             user_prompt: self.user_prompt.clone(),
+            started_at_ms: self.started_at_ms,
+            ended_at_ms: self.ended_at_ms,
             pre_answer_prose,
             activity_groups,
             content_order: if content_order.is_empty() {
@@ -605,6 +708,7 @@ pub struct SessionReducer {
     title_override: Option<(String, bool)>,
     permission_monitor: String,
     notification_autodrain: bool,
+    notification_autodrain_known: bool,
     monitor_event_seq: u64,
     autodrain_event_seq: u64,
     warm_cache: WarmCacheStatus,
@@ -1555,6 +1659,7 @@ impl SessionReducer {
             title_override: None,
             permission_monitor: "unknown".to_string(),
             notification_autodrain: false,
+            notification_autodrain_known: false,
             monitor_event_seq: 0,
             autodrain_event_seq: 0,
             warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
@@ -1809,6 +1914,7 @@ impl SessionReducer {
             context_usage,
             current_goal,
             notification_autodrain: self.notification_autodrain,
+            notification_autodrain_known: self.notification_autodrain_known,
             systemic_failure,
         }
     }
@@ -2309,20 +2415,20 @@ impl SessionReducer {
         self.history_item_count = 0;
         self.title_override = None;
         if self.monitor_event_seq == monitor_seq_before {
-            self.permission_monitor = permission_monitor.unwrap_or_else(|| {
-                if !epoch_changed && self.permission_monitor != "unknown" {
-                    self.permission_monitor.clone()
-                } else {
-                    "unknown".to_string()
-                }
-            });
+            self.permission_monitor =
+                permission_monitor.unwrap_or_else(|| "unknown".to_string());
         }
         if self.autodrain_event_seq == autodrain_seq_before {
-            self.notification_autodrain = notification_autodrain.unwrap_or(if !epoch_changed {
-                self.notification_autodrain
-            } else {
-                false
-            });
+            match notification_autodrain {
+                Some(enabled) => {
+                    self.notification_autodrain = enabled;
+                    self.notification_autodrain_known = true;
+                }
+                None => {
+                    self.notification_autodrain = false;
+                    self.notification_autodrain_known = false;
+                }
+            }
         }
         self.live_turn_in_flight = false;
         self.last_error = None;
@@ -2610,7 +2716,7 @@ impl SessionReducer {
                     .prompt_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{}", item.raw_index));
-                let prior_finalized = if !self.turns.contains_key(&turn_id) {
+                let prior_finalized = if emit && !self.turns.contains_key(&turn_id) {
                     self.finalize_inactive_turns(Some(&turn_id))
                 } else {
                     Vec::new()
@@ -2685,12 +2791,14 @@ impl SessionReducer {
                 let ended_ms = parse_rfc3339_ms(&body.ended_at).or(emitted_ms);
                 let completed = is_completed_outcome(&body.outcome);
                 let turn = self.ensure_turn(&turn_id, ended_ms);
+                turn.flush_all_open_text_blocks();
                 turn.clear_active_thinking();
                 turn.prompt_id = Some(turn_id.clone());
                 let duration_ms = turn.duration_ms(ended_ms);
                 turn.ended_at_ms = ended_ms;
                 turn.completion =
                     completion_from_outcome(&body.outcome, body.superseded_by.clone(), duration_ms);
+                turn.inferred_outcome = false;
                 turn.has_outcome = true;
                 if mark_warm_on_complete && completed {
                     self.mark_warm(None, None, ended_ms.unwrap_or_else(now_ms));
@@ -2833,6 +2941,7 @@ impl SessionReducer {
                 let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
                 turn.prompt_id = Some(body.prompt_id.clone());
                 turn.touch_activity(Some(emitted_ms));
+                turn.reopen_if_inferred(emitted_ms, None);
                 events.extend(self.turn_delta_events(&body.prompt_id));
             }
             SyncRecordKindV1::PromptQueued(body) => {
@@ -2891,6 +3000,7 @@ impl SessionReducer {
                 turn.set_started(emitted_ms);
                 turn.prompt_id = Some(body.prompt_id.clone());
                 turn.generation = Some(body.generation);
+                turn.reopen_if_inferred(emitted_ms, Some("started".to_string()));
                 if !turn.has_outcome {
                     turn.completion = TurnCompletionState::InProgress {
                         started_at_ms: turn.started_at_ms.unwrap_or(emitted_ms),
@@ -2912,6 +3022,7 @@ impl SessionReducer {
                 turn.prompt_id = Some(body.prompt_id.clone());
                 turn.generation = Some(body.generation);
                 turn.touch_activity(Some(emitted_ms));
+                turn.reopen_if_inferred(emitted_ms, None);
                 if !turn.has_outcome {
                     turn.set_phase(body.phase.clone());
                 }
@@ -2920,6 +3031,7 @@ impl SessionReducer {
             SyncRecordKindV1::RetryScheduled(body) => {
                 if let Some(prompt_id) = &body.prompt_id {
                     let turn = self.ensure_turn(prompt_id, Some(emitted_ms));
+                    turn.reopen_if_inferred(emitted_ms, None);
                     if !turn.has_outcome {
                         turn.set_phase(format!("retrying ({}/{})", body.attempt, body.max_retries));
                     }
@@ -2929,6 +3041,7 @@ impl SessionReducer {
             SyncRecordKindV1::TurnCancelRequested(body) => {
                 if let Some(prompt_id) = &body.prompt_id {
                     let turn = self.ensure_turn(prompt_id, Some(emitted_ms));
+                    turn.reopen_if_inferred(emitted_ms, None);
                     if !turn.has_outcome {
                         turn.set_phase("cancelling");
                     }
@@ -2939,6 +3052,7 @@ impl SessionReducer {
                 let mut completed_now = false;
                 {
                     let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                    turn.flush_all_open_text_blocks();
                     turn.clear_active_thinking();
                     turn.prompt_id = Some(body.prompt_id.clone());
                     turn.generation = Some(body.generation);
@@ -2949,6 +3063,7 @@ impl SessionReducer {
                             duration_ms,
                             superseded_by: None,
                         };
+                        turn.inferred_outcome = false;
                         turn.has_outcome = true;
                         completed_now = true;
                     }
@@ -2972,6 +3087,7 @@ impl SessionReducer {
                 let last_error;
                 {
                     let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                    turn.flush_all_open_text_blocks();
                     turn.clear_active_thinking();
                     turn.prompt_id = Some(body.prompt_id.clone());
                     turn.generation = Some(body.generation);
@@ -2982,6 +3098,7 @@ impl SessionReducer {
                         error_message: body.reason.clone(),
                         raw: None,
                     };
+                    turn.inferred_outcome = false;
                     turn.has_outcome = true;
                     last_error = body.reason.clone();
                 }
@@ -3141,6 +3258,7 @@ impl SessionReducer {
                     let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
                     turn.prompt_id = Some(event.prompt_id.clone());
                     turn.set_started(event_ms);
+                    turn.begin_live_message();
                     if !turn.has_outcome {
                         turn.set_phase("streaming");
                     }
@@ -3204,6 +3322,9 @@ impl SessionReducer {
             }
             DaemonEvent::MessageComplete(event) => {
                 if event.subagent_handle.is_none() {
+                    if let Some(turn) = self.turns.get_mut(&event.prompt_id) {
+                        turn.end_live_message();
+                    }
                     if let Some(alert) = &event.cache_miss_alert {
                         self.warm_cache = WarmCacheStatus::UnknownOrCold {
                             pause_reason: Some(reason_for_alert(alert)),
@@ -3217,6 +3338,7 @@ impl SessionReducer {
                 let completed = is_completed_outcome(&event.outcome);
                 {
                     let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                    turn.flush_all_open_text_blocks();
                     turn.clear_active_thinking();
                     turn.prompt_id = Some(event.prompt_id.clone());
                     let duration_ms = turn.duration_ms(Some(ended_ms));
@@ -3226,6 +3348,7 @@ impl SessionReducer {
                         event.superseded_by.clone(),
                         duration_ms,
                     );
+                    turn.inferred_outcome = false;
                     turn.has_outcome = true;
                 }
                 if let Some(sync) = self.sync.as_mut() {
@@ -3258,6 +3381,7 @@ impl SessionReducer {
                             duration_ms,
                             reason: Some(event.reason.clone()),
                         };
+                        turn.inferred_outcome = false;
                         turn.has_outcome = true;
                     }
                     if let Some(sync) = self.sync.as_mut() {
@@ -3286,6 +3410,7 @@ impl SessionReducer {
                             error_message: event.reason.clone(),
                             raw: serde_json::to_value(event).ok(),
                         };
+                        turn.inferred_outcome = false;
                         turn.has_outcome = true;
                     }
                     if let Some(sync) = self.sync.as_mut() {
@@ -3407,6 +3532,7 @@ impl SessionReducer {
             }
             DaemonEvent::NotificationAutodrainSwitch(event) => {
                 self.notification_autodrain = event.enabled;
+                self.notification_autodrain_known = true;
                 self.autodrain_event_seq = self.autodrain_event_seq.wrapping_add(1);
                 events.extend(self.header_updated_event());
             }

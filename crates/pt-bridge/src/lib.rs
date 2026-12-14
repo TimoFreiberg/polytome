@@ -299,6 +299,10 @@ pub struct HeaderGoalSummary {
     pub queued_control: Option<QueuedGoalControl>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionHeaderState {
     pub title: String,
@@ -322,6 +326,8 @@ pub struct SessionHeaderState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_goal: Option<HeaderGoalSummary>,
     pub notification_autodrain: bool,
+    #[serde(default = "default_true")]
+    pub notification_autodrain_known: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub systemic_failure: Option<Value>,
 }
@@ -554,6 +560,10 @@ pub struct TranscriptTurn {
     pub rewind_target_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_prompt: Option<UserPromptSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
     pub pre_answer_prose: Vec<String>,
     pub activity_groups: Vec<DeterministicActivityGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -585,6 +595,7 @@ pub struct LifecycleMarkerItem {
     pub detail: Option<Value>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptItem {
     Turn(TranscriptTurn),
