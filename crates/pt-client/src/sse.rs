@@ -100,23 +100,12 @@ impl SyncEventStream {
         let Some(data) = self.reader.next_event().await? else {
             return Ok(None);
         };
-        let is_wrapped = serde_json::from_str::<serde_json::Value>(&data)
-            .ok()
-            .and_then(|v| v.as_object().map(|m| m.contains_key("event")))
-            .unwrap_or(false);
-        if is_wrapped {
-            match decode_strict::<SyncEventEnvelope>(WireStreamKind::Sync, &data) {
-                Ok(decoded) => Ok(Some(WireFrame::Decoded(StrictDecoded {
-                    value: decoded.value.event,
-                    diagnostics: decoded.diagnostics,
-                }))),
-                Err(diagnostic) => Ok(Some(WireFrame::Diagnostic(diagnostic))),
-            }
-        } else {
-            match decode_strict::<SyncRecordV1>(WireStreamKind::Sync, &data) {
-                Ok(decoded) => Ok(Some(WireFrame::Decoded(decoded))),
-                Err(diagnostic) => Ok(Some(WireFrame::Diagnostic(diagnostic))),
-            }
+        match decode_strict::<SyncEventEnvelope>(WireStreamKind::Sync, &data) {
+            Ok(decoded) => Ok(Some(WireFrame::Decoded(StrictDecoded {
+                value: decoded.value.event,
+                diagnostics: decoded.diagnostics,
+            }))),
+            Err(diagnostic) => Ok(Some(WireFrame::Diagnostic(diagnostic))),
         }
     }
 }

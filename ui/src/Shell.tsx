@@ -91,7 +91,10 @@ export function Shell(p: {
     [alert, notify] = createSignal(""),
     [undo, allow] = createSignal(""),
     [confirm, arm] = createSignal<Session>(),
-    [confirmBatch, armBatch] = createSignal<Session[]>(),
+    [confirmBatch, armBatch] = createSignal<{
+      ids: string[];
+      busyIds: Set<string>;
+    }>(),
     [selected, setSelected] = createSignal<string[]>([]),
     [anchor, setAnchor] = createSignal(""),
     [ctxMenu, setCtxMenu] = createSignal<{
@@ -234,37 +237,42 @@ export function Shell(p: {
       document.querySelector<HTMLInputElement>(".modal input")?.focus(),
     );
   }
-  async function archiveBatch(targetIds: string[], forceConfirmed = false) {
+  async function archiveBatch(targetIds: string[]) {
     setCtxMenu(null);
     if (pending()) return;
     const targets = c.sessions().filter((s) => targetIds.includes(s.id));
     if (!targets.length) return;
-    if (targets.length === 1 && !forceConfirmed) {
+    if (targets.length === 1) {
       setSelected([]);
       return archive(targets[0]);
     }
-    const busyTargets = targets.filter(busy);
-    if (busyTargets.length > 0 && !forceConfirmed) {
-      if (
-        !confirmBatch() ||
-        confirmBatch()!.map((s) => s.id).join(",") !==
-          targets.map((s) => s.id).join(",")
-      ) {
+    const orderedIds = targets.map((s) => s.id);
+    const nowBusyIds = new Set(targets.filter(busy).map((s) => s.id));
+    const armed = confirmBatch();
+    if (nowBusyIds.size > 0) {
+      const sameTargets =
+        !!armed &&
+        armed.ids.length === orderedIds.length &&
+        armed.ids.every((sid, i) => sid === orderedIds[i]);
+      const allBusyCovered =
+        !!armed && [...nowBusyIds].every((sid) => armed.busyIds.has(sid));
+      if (!sameTargets || !allBusyCovered) {
         note(
           "Stop and archive " +
             targets.length +
             " sessions (" +
-            busyTargets.length +
+            nowBusyIds.size +
             " active)?",
           6000,
         );
-        armBatch(targets);
+        armBatch({ ids: orderedIds, busyIds: nowBusyIds });
         armedAt = performance.now();
         return;
       }
       if (performance.now() - armedAt < 400) return;
     }
-    const removing = new Set(targets.map((t) => t.id));
+    const authorizedBusyIds = armed?.busyIds ?? new Set<string>();
+    const removing = new Set(orderedIds);
     const wasCurrentRemoved = !!current() && removing.has(current()!.id);
     const rows = c.sessions();
     const fallbackNext =
@@ -279,7 +287,7 @@ export function Shell(p: {
     try {
       for (const target of targets) {
         try {
-          await c.archive(target.id, forceConfirmed || busy(target));
+          await c.archive(target.id, authorizedBusyIds.has(target.id));
           archivedCount += 1;
           lastArchivedId = target.id;
         } catch (err) {
@@ -738,14 +746,9 @@ export function Shell(p: {
               {(batch) => (
                 <button
                   class="danger"
-                  onClick={() =>
-                    void archiveBatch(
-                      batch().map((s) => s.id),
-                      true,
-                    )
-                  }
+                  onClick={() => void archiveBatch(batch().ids)}
                 >
-                  Stop &amp; archive {batch().length} sessions
+                  Stop &amp; archive {batch().ids.length} sessions
                 </button>
               )}
             </Show>

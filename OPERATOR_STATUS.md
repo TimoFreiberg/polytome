@@ -1,6 +1,6 @@
 # Operator Status
 
-- **State:** `REQ-002` fixes + first 6 live in-app UI feedback items landed & rebuilt (`REQ-003` queued for review).
+- **State:** `REQ-003` review findings + first 6 live UI feedback items verified & rebuilt (`REQ-004` queued for review).
 - **Launch App:** `open "/Users/timo/src/polytoken-gui/target/release/bundle/macos/Polytoken GUI.app"`
 - **Fast Rebuild (`~4s` warm) / Full Release:** `./scripts/build-macos-app.sh --fast` · `./scripts/build-macos-app.sh`
 - **Live Native HMR (`<200ms`):** `./scripts/dev-macos-app.sh` (strict port `:5173` guard + native Tauri IPC)
@@ -8,8 +8,8 @@
 - **Clean-Checkout Lint:** `PT_GUI_FEEDBACK=1 pnpm --dir ui build && cargo clippy --workspace --all-targets -- -D warnings`
 
 ## Latest Polish & Hardening
-- **Live Feedback Wave 1:** `system_notice` context folded into `Worked for Xs`; multi-step `AssistantMessage` + `Thinking` turn expansion fixed; live `0.10.3` SSE `SyncEventEnvelope` fixed; `Escape` turn cancel (no cancel checkbox); `↑`/`↓` prompt history; sidebar `Shift+Click` + right-click mass-archive.
-- **`REQ-002` Hardening:** Single pre-detail `/sync/summary` fingerprint read, decoupled `1s` local / `2s` SSH watchers, strict workspace port `:5173` guard, image-safe multiline GUI feedback helper.
+- **`REQ-003` Fixes:** Transient `↑`/`↓` history preview preserves persisted unsent drafts & chips across remount/restart + deduplicates local/transcript overlap; bulk archive enforces 400ms cooldown & per-row armed busy authorization; single-pass `SyncEventEnvelope` SSE decoding.
+- **Live Feedback Wave 1:** `system_notice` context folded into `Worked for Xs`; multi-step `AssistantMessage` + `Thinking` turn expansion fixed; `Escape` turn cancel (no cancel checkbox); `↑`/`↓` prompt history; sidebar `Shift+Click` + right-click mass-archive.
 
 ## Latest Gate Results
 - **Rust & Compat:** `43/43` workspace tests pass, strict `clippy -D warnings` clean, `pt-check-compat` `0` drifts on `0.10.3`.

@@ -896,6 +896,15 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
         other => panic!("expected StreamBlockDelta, got {other:?}"),
     }
 
+    // 1b. Negative test: bare SyncRecordV1 without the SSE outer envelope is rejected with DecodeError (no bespoke fallback).
+    let bare_sync = r#"{"revision":"108","lineage":"z2hKaeMQguQdUQZBYRBZoQ","emitted_at":"2026-12-14T13:52:51.301750Z","record":{"type":"stream_block_delta","block_id":"b1","delta":" need"}}"#;
+    let bare_err = pt_wire::decode_strict::<pt_wire::SyncEventEnvelope>(
+        pt_wire::WireStreamKind::Sync,
+        bare_sync,
+    )
+    .expect_err("bare SyncRecordV1 must not silently decode as SyncEventEnvelope");
+    assert_eq!(bare_err.reason, pt_wire::UnknownWireReason::DecodeError);
+
     // 2. Multi-step turn in history preserves earlier tool calls AND thinking blocks when final AssistantMessage arrives.
     let raw_items = vec![
         json!({

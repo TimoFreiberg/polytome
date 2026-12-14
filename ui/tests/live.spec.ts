@@ -573,37 +573,70 @@ test("system_notice markers fold into turn summary with readable body and persis
   ).toBeVisible();
 });
 
-test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/ArrowDown cycles prompt history", async ({
+test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/ArrowDown cycles prompt history without clobbering persisted draft", async ({
   page: p,
 }) => {
   const calls: Array<Record<string, unknown>> = [];
+  let emit = (_event: unknown) => {};
   const activeTurn = {
     ...turn,
     completion: { state: "in_progress", started_at_ms: Date.now() },
   };
-  const activeView = {
+  let currentTranscript: Array<Record<string, unknown>> = [activeTurn];
+  const getActiveView = () => ({
     ...view,
-    transcript: [activeTurn],
+    transcript: currentTranscript,
     queued_inputs: [{ queue_item_id: "q1", preview: "Run cargo test next" }],
-  };
+  });
   await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
     ws.onMessage((m) => {
       const { req, id } = JSON.parse(String(m));
       calls.push(req);
       let data: unknown = { applied: true, saved: true };
       if (req.type === "get_bootstrap")
         data = {
-          sessions: [{ ...session, activity: { busy: true } }],
+          sessions: [
+            { ...session, activity: { busy: true } },
+            {
+              ...session,
+              session_key: "local:other",
+              session_id: "other",
+              title: "Other",
+            },
+          ],
           archived_recent: [],
           slash_commands: [],
           hosts: [],
         };
-      if (req.type === "subscribe_session") data = activeView;
-      if (req.type === "send_prompt")
+      if (req.type === "subscribe_session")
+        data =
+          req.session_key === "local:other"
+            ? { ...view, session_key: "local:other", transcript: [] }
+            : getActiveView();
+      if (req.type === "send_prompt") {
+        // Also land the sent prompt in the transcript so localSent overlaps transcriptPrompts.
+        const nextTurn = {
+          ...turn,
+          turn_id: "t-follow",
+          user_prompt: { text: req.text },
+          completion: { state: "in_progress", started_at_ms: Date.now() },
+        };
+        currentTranscript = [...currentTranscript, nextTurn];
         data = {
           client_draft_id: req.client_draft_id,
-          disposition: "queued",
+          disposition: "accepted",
         };
+        queueMicrotask(() =>
+          emit({
+            type: "session_turn_delta",
+            session_key: "local:a",
+            turn: nextTurn,
+            fyi_updates: [],
+            queued_inputs: [],
+          }),
+        );
+      }
       ws.send(JSON.stringify({ id, res: { ok: true, data } }));
     });
   });
@@ -619,31 +652,72 @@ test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/Ar
     .poll(() => calls.some((c) => c.type === "cancel_turn"))
     .toBe(true);
 
-  // Send a new prompt, then use ArrowUp/ArrowDown to recall history and restore stashed draft.
+  // Send a new prompt (which now exists in BOTH localSent and transcript), verifying zero duplicate history replay.
   await edit.fill("Follow-up prompt");
   await p.getByTitle("Send", { exact: true }).click();
   await expect(edit).toHaveText("");
+  await expect(p.getByText("Follow-up prompt")).toBeVisible();
 
-  await edit.fill("Unfinished draft");
-  // Move caret to single-line draft and press ArrowUp twice -> "Follow-up prompt", then "What changed?", then ArrowDown twice -> "Unfinished draft".
-  await edit.focus();
+  // Create an unsent draft containing a pointed reference chip + text.
+  await p.locator("[data-point]").click();
+  await p.locator('[data-origin="Agent answer"] p').first().click();
+  await p.getByLabel("Reference comment").fill("check reader");
+  await p.getByRole("button", { name: "Add to draft" }).click();
+  await p.keyboard.type("Unfinished draft");
+  await expect(edit.locator(".chip")).toHaveCount(1);
+
+  // Press ArrowUp twice -> "Follow-up prompt", then "What changed?" (no duplicate replay despite localSent overlap!).
   await p.keyboard.press("ArrowUp");
   await expect(edit).toHaveText("Follow-up prompt");
   await p.keyboard.press("ArrowUp");
   await expect(edit).toHaveText("What changed?");
-  await p.keyboard.press("ArrowDown");
+  // Pressing ArrowUp at the top stays at "What changed?".
+  await p.keyboard.press("ArrowUp");
+  await expect(edit).toHaveText("What changed?");
+
+  // Remounting (switching sessions) and reloading while previewing history MUST restore the unsent draft + reference chip!
+  await p.locator(".session button.fill", { hasText: "Other" }).click();
+  await p.locator(".session button.fill", { hasText: "Reader" }).click();
+  await expect(edit.locator(".chip")).toHaveCount(1);
+  await expect(edit).toContainText("Unfinished draft");
+
+  // Preview history again and reload the whole page (restart check).
+  await edit.focus();
+  await p.keyboard.press("ArrowUp");
   await expect(edit).toHaveText("Follow-up prompt");
+  await p.reload();
+  await expect(p.locator("[data-composer] .chip")).toHaveCount(1);
+  await expect(p.locator("[data-composer]")).toContainText("Unfinished draft");
+
+  // ArrowUp -> ArrowDown back to bottom also restores chip + text in-place.
+  await p.locator("[data-composer]").focus();
+  await p.keyboard.press("ArrowUp");
+  await expect(p.locator("[data-composer]")).toHaveText("Follow-up prompt");
   await p.keyboard.press("ArrowDown");
-  await expect(edit).toHaveText("Unfinished draft");
+  await expect(p.locator("[data-composer] .chip")).toHaveCount(1);
+  await expect(p.locator("[data-composer]")).toContainText("Unfinished draft");
 });
 
-test("sidebar shift-click range selection and right-click mass-archive", async ({
+test("sidebar shift-click range selection, cooldown, per-row busy confirmation, and mass-archive", async ({
   page: p,
 }) => {
-  const archivedKeys: string[] = [];
-  let sessionsList = [
+  const archiveCalls: Array<{
+    session_key: string;
+    confirmed_active_work: boolean;
+  }> = [];
+  let sessionsList: Array<Record<string, unknown>> = [
     { ...session, session_key: "local:s1", session_id: "s1", title: "Alpha" },
-    { ...session, session_key: "local:s2", session_id: "s2", title: "Beta" },
+    {
+      ...session,
+      session_key: "local:s2",
+      session_id: "s2",
+      title: "Beta",
+      activity: { turn_in_flight: true },
+      archive_risk: {
+        requires_double_confirm: true,
+        at_risk_items: ["active turn"],
+      },
+    },
     { ...session, session_key: "local:s3", session_id: "s3", title: "Gamma" },
     { ...session, session_key: "local:s4", session_id: "s4", title: "Delta" },
   ];
@@ -663,7 +737,10 @@ test("sidebar shift-click range selection and right-click mass-archive", async (
       if (req.type === "subscribe_session")
         data = { ...view, session_key: req.session_key };
       if (req.type === "archive_session") {
-        archivedKeys.push(req.session_key);
+        archiveCalls.push({
+          session_key: req.session_key,
+          confirmed_active_work: !!req.confirmed_active_work,
+        });
         sessionsList = sessionsList.filter(
           (s) => s.session_key !== req.session_key,
         );
@@ -672,29 +749,109 @@ test("sidebar shift-click range selection and right-click mass-archive", async (
           sessions: sessionsList,
           archived_recent: [],
         });
-        data = { archived: true };
+        data = {
+          accepted: true,
+          archived: {
+            session_key: req.session_key,
+            stop_outcome: "stopped",
+            undo_token: "u-" + req.session_key,
+            undo_expires_at_ms: Date.now() + 10_000,
+          },
+          sessions: sessionsList,
+          archived_recent: [],
+        };
       }
       ws.send(JSON.stringify({ id, res: { ok: true, data } }));
     });
   });
 
   await p.goto("/?pt_token=test");
+  // 1. Select idle Alpha .. busy Beta (2 sessions) and right-click -> Archive 2 sessions.
+  await p.locator(".session button.fill", { hasText: "Alpha" }).click();
+  await p
+    .locator(".session button.fill", { hasText: "Beta" })
+    .click({ modifiers: ["Shift"] });
+  await expect(p.locator(".session.selected")).toHaveCount(2);
+
+  await p.locator(".session", { hasText: "Beta" }).click({ button: "right" });
+  await p.getByRole("menuitem", { name: "Archive 2 sessions" }).click();
+  await expect(p.locator(".toast")).toContainText(
+    "Stop and archive 2 sessions (1 active)?",
+  );
+  expect(archiveCalls.length).toBe(0);
+
+  // 2. Immediate click (<400ms cooldown) on confirmation button is ignored.
+  await p
+    .getByRole("button", { name: "Stop & archive 2 sessions" })
+    .click();
+  expect(archiveCalls.length).toBe(0);
+
+  // 3. Previously idle Alpha starts active work before confirmation; clicking confirm after cooldown re-arms (2 active) without archiving.
+  await p.waitForTimeout(430);
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:s1"
+      ? {
+          ...s,
+          activity: { active_job_count: 1 },
+          archive_risk: {
+            requires_double_confirm: true,
+            at_risk_items: ["1 job"],
+          },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: [],
+  });
+  await p
+    .getByRole("button", { name: "Stop & archive 2 sessions" })
+    .click();
+  expect(archiveCalls.length).toBe(0);
+  await expect(p.locator(".toast")).toContainText(
+    "Stop and archive 2 sessions (2 active)?",
+  );
+
+  // 4. Now make Alpha idle again, select Alpha..Gamma (idle Alpha, busy Beta, idle Gamma), arm (1 active), wait >400ms, confirm:
+  //    idle Alpha and Gamma MUST send confirmed_active_work=false while busy Beta sends confirmed_active_work=true!
+  await p.getByTitle("Dismiss").click();
+  sessionsList = sessionsList.map((s) =>
+    s.session_key === "local:s1"
+      ? {
+          ...s,
+          activity: {},
+          archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+        }
+      : s,
+  );
+  emit({
+    type: "sessions_updated",
+    sessions: sessionsList,
+    archived_recent: [],
+  });
+
   await p.locator(".session button.fill", { hasText: "Alpha" }).click();
   await p
     .locator(".session button.fill", { hasText: "Gamma" })
     .click({ modifiers: ["Shift"] });
   await expect(p.locator(".session.selected")).toHaveCount(3);
-
+  await p.locator(".session", { hasText: "Beta" }).click({ button: "right" });
+  await p.getByRole("menuitem", { name: "Archive 3 sessions" }).click();
+  await expect(p.locator(".toast")).toContainText(
+    "Stop and archive 3 sessions (1 active)?",
+  );
+  await p.waitForTimeout(430);
   await p
-    .locator(".session", { hasText: "Beta" })
-    .click({ button: "right" });
-  const archiveItem = p.getByRole("menuitem", {
-    name: "Archive 3 sessions",
-  });
-  await expect(archiveItem).toBeVisible();
-  await archiveItem.click();
+    .getByRole("button", { name: "Stop & archive 3 sessions" })
+    .click();
 
+  await expect(p.locator(".toast")).toContainText("Archived 3 sessions");
+  expect(archiveCalls).toEqual([
+    { session_key: "local:s1", confirmed_active_work: false },
+    { session_key: "local:s2", confirmed_active_work: true },
+    { session_key: "local:s3", confirmed_active_work: false },
+  ]);
   await expect(p.locator(".session")).toHaveCount(1);
-  expect(archivedKeys).toEqual(["local:s1", "local:s2", "local:s3"]);
   await expect(p.locator(".session")).toContainText("Delta");
 });

@@ -133,10 +133,28 @@ export function Composer(p: {
       const text = raw?.trim();
       if (text && out[out.length - 1] !== text) out.push(text);
     };
+    const transcriptPrompts: string[] = [];
     for (const item of p.view.transcript) {
-      if (item.kind === "turn") pushUnique(item.user_prompt?.text);
+      if (item.kind === "turn") {
+        const text = item.user_prompt?.text?.trim();
+        if (text) transcriptPrompts.push(text);
+      }
     }
-    for (const item of localSent()) pushUnique(item);
+    const localItems = localSent();
+    let localCursor = 0;
+    for (const tp of transcriptPrompts) {
+      const matchIdx = localItems.indexOf(tp, localCursor);
+      if (matchIdx !== -1) {
+        for (let i = localCursor; i < matchIdx; i += 1) {
+          pushUnique(localItems[i]);
+        }
+        localCursor = matchIdx + 1;
+      }
+      pushUnique(tp);
+    }
+    for (let i = localCursor; i < localItems.length; i += 1) {
+      pushUnique(localItems[i]);
+    }
     return out;
   }
   function applyDraftToDom(payload: DraftPayload) {
@@ -157,7 +175,7 @@ export function Composer(p: {
       sel?.removeAllRanges();
       sel?.addRange(r);
       range = r.cloneRange();
-      save();
+      syncContent();
     } finally {
       applyingHistory = false;
     }
@@ -224,6 +242,10 @@ export function Composer(p: {
     return value;
   }
   function save() {
+    if (!applyingHistory) {
+      historyIdx = -1;
+      stashedDraft = null;
+    }
     const value = syncContent();
     if (!recordDraftEdit(id, value, writeDraftStore))
       info("Could not save this draft locally. Keep this view open.");
