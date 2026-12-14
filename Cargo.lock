@@ -702,6 +702,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "pt-client"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "pt-bridge",
+ "pt-sim",
+ "pt-wire",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pt-fleet"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "libc",
+ "pt-bridge",
+ "pt-client",
+ "pt-sim",
+ "pt-wire",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pt-sim"
 version = "0.1.0"
 dependencies = [

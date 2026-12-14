@@ -1,0 +1,3272 @@
+//! Deterministic projection of daemon wire data into the shared bridge view model.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pt_bridge::{
+    ActivityRowKind, ActivePlanSnapshot, ArchiveRiskSummary, ArtifactEntry, ArtifactKind,
+    ArtifactSource, BridgeEvent, CatalogFacetEntry, CatalogMcpServerEntry, CatalogModelEntry,
+    CatalogModelGroupEntry, CatalogNamedEntry, CatalogPluginEntry, ContextUsageGauge,
+    DeterministicActivityGroup, FlaggedFileEntry, HeaderGoalSummary, HostId, InterrogativeKindTag,
+    JobSummary, LifecycleMarkerItem, LifecycleMarkerType, PendingInterrogative, PluginSurfaceEntry,
+    QueuedInputPreview, SessionActivitySummary, SessionAttachedState, SessionCatalogState,
+    SessionHeaderState, SessionKey, SessionLifecycleState, SessionSummary, SessionViewSnapshot,
+    SnapshotReplaceReason, TodoEntry, ToolInvocationDetail, ToolInvocationStatus, TranscriptItem,
+    TranscriptTurn, TurnCompletionState, TurnContentOrderItem, TurnKindTag, UnknownWireDiagnostic,
+    UserPromptSummary, WaitingInterrogativeSummary, WarmCacheStatus,
+};
+use pt_wire::{
+    BlockDeltaPayload, ContentBlockKind, DaemonCatalogV1, DaemonEvent, DaemonEventEnvelope,
+    InterrogativeType, PublicBlockV1, PublicHistoryBodyV1, PublicHistoryItemV1,
+    PublicHistoryPageV1, PublicInterrogativePreviewV1, PublicToolResultBlockV1,
+    PublicToolResultContentV1, SessionStateSnapshot, SessionSyncSnapshotV1, SyncRecordKindV1,
+    SyncRecordV1, ToolCallDaemonEvent, ToolResultDaemonEvent,
+};
+
+use crate::client::Fetched;
+
+/// Session identity and lifecycle metadata supplied by the host/fleet layer.
+#[derive(Debug, Clone)]
+pub struct SessionMetadata {
+    pub session_key: SessionKey,
+    pub host_id: HostId,
+    pub remote_host_label: Option<String>,
+    pub session_id: String,
+    pub project_path: String,
+    pub project_name: String,
+    pub started_at: Option<String>,
+    pub lifecycle: SessionLifecycleState,
+}
+
+impl SessionMetadata {
+    pub fn local(session_id: impl Into<String>, project_path: impl Into<String>) -> Self {
+        let session_id = session_id.into();
+        let project_path = project_path.into();
+        let project_name = project_path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(&project_path)
+            .to_string();
+        Self {
+            session_key: format!("local:{session_id}"),
+            host_id: "local".to_string(),
+            remote_host_label: None,
+            session_id,
+            project_path,
+            project_name,
+            started_at: None,
+            lifecycle: SessionLifecycleState::Live,
+        }
+    }
+}
+
+/// One full baseline fetch used to replace the reducer state.
+#[derive(Debug, Clone)]
+pub struct BaselineInput {
+    pub sync: Fetched<SessionSyncSnapshotV1>,
+    pub state: Fetched<SessionStateSnapshot>,
+    pub daemon_state: Fetched<DaemonCatalogV1>,
+    pub history_items: Vec<PublicHistoryItemV1>,
+    pub history_diagnostics: Vec<UnknownWireDiagnostic>,
+    pub jobs: Vec<JobSummary>,
+}
+
+#[derive(Debug, Clone)]
+enum TranscriptSlot {
+    Turn(String),
+    Marker(String),
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftEntry {
+    Prose(usize),
+    Group(usize),
+}
+
+#[derive(Debug, Clone)]
+struct TurnTracker {
+    turn_id: String,
+    prompt_id: Option<String>,
+    user_prompt: Option<UserPromptSummary>,
+    entries: Vec<DraftEntry>,
+    prose: Vec<String>,
+    groups: Vec<DeterministicActivityGroup>,
+    history_prose_originals: HashMap<usize, String>,
+    adopted_history_prose: HashSet<usize>,
+    open_text_blocks: HashMap<u32, usize>,
+    tool_locations: HashMap<String, (usize, usize)>,
+    tool_results: HashMap<String, (Option<String>, bool)>,
+    tool_started_ms: HashMap<String, i64>,
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+    completion: TurnCompletionState,
+    has_outcome: bool,
+}
+
+impl TurnTracker {
+    fn new(turn_id: String, started_ms: Option<i64>) -> Self {
+        let started = started_ms.unwrap_or_else(now_ms);
+        Self {
+            turn_id,
+            prompt_id: None,
+            user_prompt: None,
+            entries: Vec::new(),
+            prose: Vec::new(),
+            groups: Vec::new(),
+            history_prose_originals: HashMap::new(),
+            adopted_history_prose: HashSet::new(),
+            open_text_blocks: HashMap::new(),
+            tool_locations: HashMap::new(),
+            tool_results: HashMap::new(),
+            tool_started_ms: HashMap::new(),
+            started_at_ms: started_ms.or(Some(started)),
+            ended_at_ms: None,
+            completion: TurnCompletionState::InProgress {
+                started_at_ms: started,
+                phase: None,
+            },
+            has_outcome: false,
+        }
+    }
+
+    fn set_started(&mut self, started_ms: i64) {
+        if self.started_at_ms.is_none() {
+            self.started_at_ms = Some(started_ms);
+        }
+        if let TurnCompletionState::InProgress {
+            started_at_ms, ..
+        } = &mut self.completion
+        {
+            *started_at_ms = self.started_at_ms.unwrap_or(started_ms);
+        }
+    }
+
+    fn set_phase(&mut self, phase: impl Into<String>) {
+        if let TurnCompletionState::InProgress {
+            started_at_ms,
+            phase: current_phase,
+        } = &mut self.completion
+        {
+            *started_at_ms = self.started_at_ms.unwrap_or(*started_at_ms);
+            *current_phase = Some(phase.into());
+        }
+    }
+
+    fn append_text_delta(&mut self, block_index: u32, text: &str) -> bool {
+        if let Some(&prose_index) = self.open_text_blocks.get(&block_index) {
+            if let Some(prose) = self.prose.get_mut(prose_index) {
+                prose.push_str(text);
+            }
+            return !text.is_empty();
+        }
+        if text.is_empty() {
+            return false;
+        }
+        // If a history AssistantMessage already contains this prose block and the
+        // daemon stream replays the same deltas after the history fetch, adopt the
+        // existing prose slot instead of appending a duplicate block.
+        let adopted = (0..self.prose.len()).find(|index| {
+            self.history_prose_originals
+                .get(index)
+                .map(|original| {
+                    !self.adopted_history_prose.contains(index) && original.starts_with(text)
+                })
+                .unwrap_or(false)
+        });
+        if let Some(prose_index) = adopted {
+            self.adopted_history_prose.insert(prose_index);
+            if let Some(prose) = self.prose.get_mut(prose_index) {
+                prose.clear();
+                prose.push_str(text);
+            }
+            self.open_text_blocks.insert(block_index, prose_index);
+            return true;
+        }
+        let prose_index = self.prose.len();
+        self.prose.push(text.to_string());
+        self.entries.push(DraftEntry::Prose(prose_index));
+        self.open_text_blocks.insert(block_index, prose_index);
+        true
+    }
+
+    fn close_text_block(&mut self, block_index: u32) {
+        let Some(prose_index) = self.open_text_blocks.remove(&block_index) else {
+            return;
+        };
+        if let Some(original) = self.history_prose_originals.get(&prose_index).cloned() {
+            if let Some(prose) = self.prose.get_mut(prose_index) {
+                if original.starts_with(prose.as_str()) && original.len() > prose.len() {
+                    *prose = original;
+                }
+            }
+        }
+    }
+
+    fn push_history_prose(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let prose_index = self.prose.len();
+        self.prose.push(text.to_string());
+        self.entries.push(DraftEntry::Prose(prose_index));
+        self.history_prose_originals
+            .insert(prose_index, text.to_string());
+    }
+
+    fn push_static_prose(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let prose_index = self.prose.len();
+        self.prose.push(text.to_string());
+        self.entries.push(DraftEntry::Prose(prose_index));
+    }
+
+    fn push_tool_detail(&mut self, mut detail: ToolInvocationDetail) {
+        if let Some((content, is_error)) = self.tool_results.get(&detail.tool_use_id).cloned() {
+            apply_result_to_detail(&mut detail, content, is_error);
+        }
+        if let Some(&(group_index, item_index)) = self.tool_locations.get(&detail.tool_use_id) {
+            if let Some(group) = self.groups.get_mut(group_index) {
+                if let Some(item) = group.items.get_mut(item_index) {
+                    *item = detail;
+                }
+                refresh_group(group);
+            }
+            return;
+        }
+        let call_id = detail.tool_use_id.clone();
+        let category = detail.category;
+        let should_append = matches!(self.entries.last(), Some(DraftEntry::Group(index)) if self.groups.get(*index).map(|group| group.kind == category).unwrap_or(false));
+        if should_append {
+            if let Some(DraftEntry::Group(group_index)) = self.entries.last().copied() {
+                let item_index = self.groups[group_index].items.len();
+                self.groups[group_index].items.push(detail);
+                refresh_group(&mut self.groups[group_index]);
+                self.tool_locations.insert(call_id, (group_index, item_index));
+                return;
+            }
+        }
+        let group_index = self.groups.len();
+        let mut group = DeterministicActivityGroup {
+            group_id: format!("grp-{}-{group_index}", self.turn_id),
+            kind: category,
+            label: String::new(),
+            metric: None,
+            in_progress: false,
+            items: vec![detail],
+        };
+        refresh_group(&mut group);
+        self.groups.push(group);
+        self.entries.push(DraftEntry::Group(group_index));
+        self.tool_locations.insert(call_id, (group_index, 0));
+    }
+
+    fn apply_tool_result_by_id(
+        &mut self,
+        call_id: &str,
+        content: Option<String>,
+        is_error: bool,
+    ) -> bool {
+        self.tool_results
+            .insert(call_id.to_string(), (content.clone(), is_error));
+        if let Some(&(group_index, item_index)) = self.tool_locations.get(call_id) {
+            let started = self.tool_started_ms.get(call_id).copied();
+            let duration_ms = started.map(|start| {
+                let elapsed = now_ms().saturating_sub(start);
+                elapsed.max(0) as u64
+            });
+            if let Some(group) = self.groups.get_mut(group_index) {
+                if let Some(item) = group.items.get_mut(item_index) {
+                    item.status = if is_error {
+                        ToolInvocationStatus::Error
+                    } else {
+                        ToolInvocationStatus::Ok
+                    };
+                    if content.is_some() {
+                        item.output_text = content;
+                    }
+                    if duration_ms.is_some() {
+                        item.duration_ms = duration_ms;
+                    }
+                }
+                refresh_group(group);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn rebuild_from_history_blocks(&mut self, blocks: &[PublicBlockV1]) {
+        self.entries.clear();
+        self.prose.clear();
+        self.groups.clear();
+        self.history_prose_originals.clear();
+        self.adopted_history_prose.clear();
+        self.open_text_blocks.clear();
+        self.tool_locations.clear();
+        for block in blocks {
+            match block {
+                PublicBlockV1::Text(text) => self.push_history_prose(&text.text.text),
+                PublicBlockV1::ToolUse(tool_use) => {
+                    let detail = tool_detail_from_parts(
+                        tool_use.id.clone(),
+                        tool_use.name.clone(),
+                        tool_use.input.value.clone(),
+                        None,
+                    );
+                    self.push_tool_detail(detail);
+                }
+                PublicBlockV1::ToolResult(result) => {
+                    let (text, is_error) = tool_result_block_parts(result);
+                    self.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
+                }
+                PublicBlockV1::Image(_)
+                | PublicBlockV1::Thinking(_)
+                | PublicBlockV1::Unknown(_) => {}
+            }
+        }
+    }
+
+    fn duration_ms(&self, end_ms: Option<i64>) -> Option<u64> {
+        let end = end_ms?;
+        let start = self.started_at_ms?;
+        if end >= start {
+            Some((end - start) as u64)
+        } else {
+            None
+        }
+    }
+
+    fn materialize(&self) -> TranscriptTurn {
+        enum SeqItem<'a> {
+            Prose(usize, &'a str),
+            Group(usize),
+        }
+        let mut seq = Vec::new();
+        for entry in &self.entries {
+            match *entry {
+                DraftEntry::Prose(index) => {
+                    if let Some(text) = self.prose.get(index) {
+                        if !text.is_empty() {
+                            seq.push(SeqItem::Prose(index, text.as_str()));
+                        }
+                    }
+                }
+                DraftEntry::Group(index) => {
+                    if let Some(group) = self.groups.get(index) {
+                        if !group.items.is_empty() {
+                            seq.push(SeqItem::Group(index));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut final_answer: Option<String> = None;
+        let mut moved_prose: HashSet<usize> = HashSet::new();
+        let collapsed = matches!(
+            self.completion,
+            TurnCompletionState::CompletedCollapsed { .. }
+        );
+        if collapsed {
+            if let Some(last_group_pos) = seq
+                .iter()
+                .rposition(|item| matches!(item, SeqItem::Group(_)))
+            {
+                let trailing: Vec<usize> = seq[last_group_pos + 1..]
+                    .iter()
+                    .filter_map(|item| match item {
+                        SeqItem::Prose(index, _) => Some(*index),
+                        SeqItem::Group(_) => None,
+                    })
+                    .collect();
+                if !trailing.is_empty() {
+                    let text = trailing
+                        .iter()
+                        .filter_map(|index| self.prose.get(*index).map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    final_answer = Some(text);
+                    moved_prose.extend(trailing);
+                }
+            } else {
+                let prose_indices: Vec<usize> = seq
+                    .iter()
+                    .filter_map(|item| match item {
+                        SeqItem::Prose(index, _) => Some(*index),
+                        SeqItem::Group(_) => None,
+                    })
+                    .collect();
+                if let Some(&last_index) = prose_indices.last() {
+                    final_answer = self.prose.get(last_index).cloned();
+                    moved_prose.insert(last_index);
+                }
+            }
+        }
+
+        let mut pre_answer_prose = Vec::new();
+        let mut content_order = Vec::new();
+        for item in seq {
+            match item {
+                SeqItem::Prose(index, _) if moved_prose.contains(&index) => {}
+                SeqItem::Prose(_, text) => {
+                    let prose_index = pre_answer_prose.len();
+                    pre_answer_prose.push(text.to_string());
+                    content_order.push(TurnContentOrderItem::Prose { prose_index });
+                }
+                SeqItem::Group(group_index) => {
+                    if let Some(group) = self.groups.get(group_index) {
+                        content_order.push(TurnContentOrderItem::ActivityGroup {
+                            group_id: group.group_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        TranscriptTurn {
+            kind: TurnKindTag,
+            turn_id: self.turn_id.clone(),
+            prompt_id: self.prompt_id.clone(),
+            rewind_target_id: self.prompt_id.clone(),
+            user_prompt: self.user_prompt.clone(),
+            pre_answer_prose,
+            activity_groups: self.groups.clone(),
+            content_order: if content_order.is_empty() {
+                None
+            } else {
+                Some(content_order)
+            },
+            final_answer_markdown: final_answer,
+            completion: self.completion.clone(),
+        }
+    }
+}
+
+pub struct SessionReducer {
+    metadata: SessionMetadata,
+    daemon_epoch: String,
+    cursor: String,
+    sync: Option<SessionSyncSnapshotV1>,
+    state: Option<SessionStateSnapshot>,
+    catalog: Option<DaemonCatalogV1>,
+    jobs: Vec<JobSummary>,
+    title_override: Option<(String, bool)>,
+    permission_monitor: String,
+    notification_autodrain: bool,
+    warm_cache: WarmCacheStatus,
+    cache_ttl_ms: i64,
+    last_cached_tokens: Option<u64>,
+    live_turn_in_flight: bool,
+    last_error: Option<String>,
+    slots: Vec<TranscriptSlot>,
+    turns: HashMap<String, TurnTracker>,
+    markers: HashMap<String, LifecycleMarkerItem>,
+    unknown_order: Vec<String>,
+    unknown_by_id: HashMap<String, UnknownWireDiagnostic>,
+    history_seen: HashSet<u64>,
+    history_item_count: usize,
+    interrogatives: Vec<PendingInterrogative>,
+    pending_resync: Option<(String, SnapshotReplaceReason)>,
+    state_refresh_requested: bool,
+    jobs_refresh_requested: bool,
+    catalog_refresh_requested: bool,
+}
+
+// ============================================================================
+// Time & outcome helpers
+// ============================================================================
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+pub fn parse_rfc3339_ms(input: &str) -> Option<i64> {
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let year: i64 = trimmed.get(0..4)?.parse().ok()?;
+    let month: i64 = trimmed.get(5..7)?.parse().ok()?;
+    let day: i64 = trimmed.get(8..10)?.parse().ok()?;
+    let hour: i64 = trimmed.get(11..13)?.parse().ok()?;
+    let minute: i64 = trimmed.get(14..16)?.parse().ok()?;
+    let second: i64 = trimmed.get(17..19)?.parse().ok()?;
+    if !(b'T' == bytes[10] || b't' == bytes[10] || b' ' == bytes[10]) {
+        return None;
+    }
+    let mut index = 19;
+    let mut millis = 0i64;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        let fraction = trimmed.get(start..index)?;
+        let mut value = 0i64;
+        let mut scale = 100i64;
+        for digit in fraction.chars().take(3) {
+            value += digit.to_digit(10)? as i64 * scale;
+            scale /= 10;
+        }
+        millis = value;
+    }
+    let mut offset_seconds = 0i64;
+    if index < bytes.len() {
+        match bytes[index] {
+            b'Z' | b'z' => {}
+            b'+' | b'-' => {
+                let sign = if bytes[index] == b'-' { -1 } else { 1 };
+                let remainder = trimmed.get(index + 1..)?;
+                let (offset_hour, offset_minute) = if let Some((hh, mm)) = remainder.split_once(':')
+                {
+                    (hh.parse::<i64>().ok()?, mm.parse::<i64>().ok()?)
+                } else if remainder.len() >= 4 {
+                    (
+                        remainder.get(0..2)?.parse::<i64>().ok()?,
+                        remainder.get(2..4)?.parse::<i64>().ok()?,
+                    )
+                } else {
+                    return None;
+                };
+                offset_seconds = sign * (offset_hour * 3600 + offset_minute * 60);
+            }
+            _ => return None,
+        }
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset_seconds;
+    Some(seconds * 1000 + millis)
+}
+
+fn is_completed_outcome(outcome: &str) -> bool {
+    matches!(
+        outcome.to_ascii_lowercase().as_str(),
+        "completed" | "succeeded" | "success" | "ok"
+    )
+}
+
+fn completion_from_outcome(
+    outcome: &str,
+    superseded_by: Option<String>,
+    duration_ms: Option<u64>,
+) -> TurnCompletionState {
+    let lower = outcome.to_ascii_lowercase();
+    match lower.as_str() {
+        "completed" | "succeeded" | "success" | "ok" => {
+            TurnCompletionState::CompletedCollapsed {
+                duration_ms,
+                superseded_by,
+            }
+        }
+        "superseded" => TurnCompletionState::CompletedCollapsed {
+            duration_ms,
+            superseded_by: Some(superseded_by.unwrap_or_else(|| "superseded".to_string())),
+        },
+        "cancelled" | "canceled" | "interrupted" => TurnCompletionState::Cancelled {
+            duration_ms,
+            reason: Some(outcome.to_string()),
+        },
+        "failed" | "error" | "errored" => TurnCompletionState::Failed {
+            duration_ms,
+            error_message: outcome.to_string(),
+            raw: None,
+        },
+        _ => TurnCompletionState::Failed {
+            duration_ms,
+            error_message: format!("turn outcome: {outcome}"),
+            raw: Some(serde_json::json!({ "outcome": outcome })),
+        },
+    }
+}
+
+// ============================================================================
+// Tool categorization, grouping labels and edit metrics
+// ============================================================================
+
+fn categorize_tool(name: &str, _input: &serde_json::Value) -> ActivityRowKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("mcp__") || lower.starts_with("mcp_") {
+        return ActivityRowKind::Mcp;
+    }
+    match lower.as_str() {
+        "file_read" | "file_read_hashline" | "scratch_file_read" | "scratch_file_read_hashline" => {
+            ActivityRowKind::Read
+        }
+        "file_edit_search_replace"
+        | "file_edit_hashline"
+        | "patch_edit"
+        | "scratch_file_edit_search_replace"
+        | "scratch_file_edit_hashline"
+        | "scratch_patch_edit"
+        | "file_write"
+        | "scratch_file_write"
+        | "file_delete" => ActivityRowKind::Edit,
+        "glob" | "grep" => ActivityRowKind::Search,
+        "shell_exec" | "shell_monitor" | "shell_service" | "pushd" | "popd" => {
+            ActivityRowKind::Shell
+        }
+        "subagent" | "message_subagent" => ActivityRowKind::Subagent,
+        "job_status" | "job_block" | "job_result" | "job_cancel" | "list_jobs" => {
+            ActivityRowKind::Job
+        }
+        "write_plan" | "edit_plan" | "handoff_plan" => ActivityRowKind::Plan,
+        "propose_goal" | "read_goal" | "complete_goal" | "block_goal" | "resume_goal" => {
+            ActivityRowKind::Goal
+        }
+        "tool_flow" => ActivityRowKind::ToolFlow,
+        "decision_agent" => ActivityRowKind::Decision,
+        _ => ActivityRowKind::Other,
+    }
+}
+
+fn input_string(input: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let object = input.as_object()?;
+    for key in keys {
+        if let Some(value) = object.get(*key).and_then(serde_json::Value::as_str) {
+            if !value.trim().is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn basename_from_input(input: &serde_json::Value) -> Option<String> {
+    let path = input_string(
+        input,
+        &["path", "file_path", "filePath", "file", "target", "source"],
+    )?;
+    let trimmed = path.trim_end_matches('/');
+    let name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn line_count(text: &str) -> u32 {
+    if text.is_empty() {
+        0
+    } else {
+        text.lines().count().max(1) as u32
+    }
+}
+
+fn edit_counts(input: &serde_json::Value) -> (u32, u32) {
+    let mut additions = 0u32;
+    let mut deletions = 0u32;
+    if let Some(object) = input.as_object() {
+        if let Some(edits) = object.get("edits").and_then(serde_json::Value::as_array) {
+            for edit in edits {
+                let (add, del) = edit_counts(edit);
+                additions += add;
+                deletions += del;
+            }
+        }
+        let old = ["old_string", "old_text", "old_content", "old"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str));
+        let new = ["new_string", "new_text", "new_content", "new"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str));
+        if let Some(old) = old {
+            deletions += line_count(old);
+        }
+        if let Some(new) = new {
+            additions += line_count(new);
+        }
+        if old.is_none() && new.is_none() {
+            if let Some(content) = object
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+            {
+                additions += line_count(content);
+            }
+        }
+    }
+    (additions, deletions)
+}
+
+fn files_label(verb: &str, items: &[ToolInvocationDetail]) -> String {
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(|item| basename_from_input(&item.input_json))
+        .collect();
+    if items.len() > 3 {
+        format!("{verb} {} files", items.len())
+    } else if !names.is_empty() {
+        format!("{verb} {}", names.join(", "))
+    } else if items.len() == 1 {
+        format!("{verb} 1 file")
+    } else {
+        format!("{verb} {} files", items.len())
+    }
+}
+
+fn refresh_group(group: &mut DeterministicActivityGroup) {
+    let count = group.items.len();
+    let mut metric = None;
+    let label = match group.kind {
+        ActivityRowKind::Read => files_label("Read", &group.items),
+        ActivityRowKind::Edit => {
+            let (mut additions, mut deletions) = (0u32, 0u32);
+            for item in &group.items {
+                let (add, del) = edit_counts(&item.input_json);
+                additions += add;
+                deletions += del;
+            }
+            metric = Some(format!("+{additions} -{deletions}"));
+            files_label("Edit", &group.items)
+        }
+        ActivityRowKind::Search => {
+            let query = group
+                .items
+                .iter()
+                .find_map(|item| input_string(&item.input_json, &["query", "pattern"]));
+            match query {
+                Some(query) => format!("Search {query}"),
+                None if count == 1 => "Search".to_string(),
+                None => format!("Search {count} searches"),
+            }
+        }
+        ActivityRowKind::Shell => {
+            if count == 1 {
+                group
+                    .items
+                    .first()
+                    .and_then(|item| input_string(&item.input_json, &["command", "cmd", "script"]))
+                    .unwrap_or_else(|| "Shell".to_string())
+            } else {
+                format!("{count} commands")
+            }
+        }
+        ActivityRowKind::Subagent => {
+            if count == 1 {
+                match group
+                    .items
+                    .first()
+                    .and_then(|item| input_string(&item.input_json, &["subagent_type", "name", "agent"]))
+                {
+                    Some(name) => format!("Subagent {name}"),
+                    None => "Subagent".to_string(),
+                }
+            } else {
+                format!("{count} subagents")
+            }
+        }
+        ActivityRowKind::Job => {
+            if count == 1 {
+                match group
+                    .items
+                    .first()
+                    .and_then(|item| input_string(&item.input_json, &["handle", "job_id", "id"]))
+                {
+                    Some(handle) => format!("Job {handle}"),
+                    None => "Job".to_string(),
+                }
+            } else {
+                format!("{count} jobs")
+            }
+        }
+        ActivityRowKind::Plan => {
+            if count == 1 {
+                "Plan".to_string()
+            } else {
+                format!("{count} plan steps")
+            }
+        }
+        ActivityRowKind::Goal => {
+            if count == 1 {
+                "Goal".to_string()
+            } else {
+                format!("{count} goal updates")
+            }
+        }
+        ActivityRowKind::Mcp => {
+            if count == 1 {
+                format!("MCP {}", group.items[0].tool_name)
+            } else {
+                format!("{count} MCP calls")
+            }
+        }
+        ActivityRowKind::ToolFlow => {
+            if count == 1 {
+                "Tool flow".to_string()
+            } else {
+                format!("{count} tool flows")
+            }
+        }
+        ActivityRowKind::Decision => {
+            if count == 1 {
+                "Decision".to_string()
+            } else {
+                format!("{count} decisions")
+            }
+        }
+        ActivityRowKind::Other => {
+            if count == 1 {
+                let name = group.items[0].tool_name.clone();
+                if name.is_empty() {
+                    "Tool".to_string()
+                } else {
+                    name
+                }
+            } else {
+                format!("{count} tool calls")
+            }
+        }
+    };
+    group.label = label;
+    group.metric = metric;
+    group.in_progress = group
+        .items
+        .iter()
+        .any(|item| item.status == ToolInvocationStatus::Running);
+}
+
+fn item_summary_label(category: ActivityRowKind, tool_name: &str, input: &serde_json::Value) -> String {
+    match category {
+        ActivityRowKind::Read
+        | ActivityRowKind::Edit
+        | ActivityRowKind::Plan
+        | ActivityRowKind::Goal => basename_from_input(input).unwrap_or_else(|| tool_name.to_string()),
+        ActivityRowKind::Search => {
+            input_string(input, &["query", "pattern"]).unwrap_or_else(|| tool_name.to_string())
+        }
+        ActivityRowKind::Shell => input_string(input, &["command", "cmd", "script"])
+            .unwrap_or_else(|| tool_name.to_string()),
+        ActivityRowKind::Subagent
+        | ActivityRowKind::Job
+        | ActivityRowKind::Mcp
+        | ActivityRowKind::ToolFlow
+        | ActivityRowKind::Decision
+        | ActivityRowKind::Other => tool_name.to_string(),
+    }
+}
+
+fn tool_detail_from_parts(
+    call_id: String,
+    name: String,
+    input_json: serde_json::Value,
+    started_ms: Option<i64>,
+) -> ToolInvocationDetail {
+    let category = categorize_tool(&name, &input_json);
+    let summary_label = item_summary_label(category, &name, &input_json);
+    let mut detail = ToolInvocationDetail {
+        tool_use_id: call_id,
+        tool_name: name,
+        category,
+        status: ToolInvocationStatus::Running,
+        summary_label,
+        duration_ms: None,
+        input_json,
+        output_text: None,
+        diff_preview: None,
+        images: None,
+        promoted_job_handle: None,
+    };
+    if started_ms.is_some() {
+        detail.status = ToolInvocationStatus::Running;
+    }
+    detail
+}
+
+fn apply_result_to_detail(
+    detail: &mut ToolInvocationDetail,
+    content: Option<String>,
+    is_error: bool,
+) {
+    detail.status = if is_error {
+        ToolInvocationStatus::Error
+    } else {
+        ToolInvocationStatus::Ok
+    };
+    if content.is_some() {
+        detail.output_text = content;
+    }
+}
+
+fn tool_result_block_parts(block: &PublicToolResultBlockV1) -> (Option<String>, bool) {
+    let mut text = String::new();
+    for content in &block.content {
+        if let PublicToolResultContentV1::Text(part) = content {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&part.text.text);
+        }
+    }
+    (
+        if text.is_empty() { None } else { Some(text) },
+        block.is_error.unwrap_or(false),
+    )
+}
+
+fn value_to_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Object(map) => map
+            .get("type")
+            .or_else(|| map.get("state"))
+            .or_else(|| map.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn value_to_map(value: Option<&serde_json::Value>) -> Option<BTreeMap<String, serde_json::Value>> {
+    value.and_then(|value| {
+        value.as_object().map(|object| {
+            object
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<BTreeMap<_, _>>()
+        })
+    })
+}
+
+fn reason_for_alert(alert: &serde_json::Value) -> String {
+    alert
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| value_to_string(alert))
+        .unwrap_or_else(|| "cache_miss_alert".to_string())
+}
+
+// ============================================================================
+// Interrogative projection
+// ============================================================================
+
+fn kind_tag_for_interrogative_type(kind: &InterrogativeType) -> InterrogativeKindTag {
+    match kind {
+        InterrogativeType::AskUserQuestion => InterrogativeKindTag::AskUserQuestion,
+        InterrogativeType::Permission => InterrogativeKindTag::Permission,
+        InterrogativeType::PlanHandoff => InterrogativeKindTag::PlanHandoff,
+        InterrogativeType::GoalProposal => InterrogativeKindTag::GoalProposal,
+        InterrogativeType::Confirmation => InterrogativeKindTag::Confirmation,
+        InterrogativeType::Clarification => InterrogativeKindTag::Clarification,
+        InterrogativeType::Capability => InterrogativeKindTag::Capability,
+        InterrogativeType::Unknown(_) => InterrogativeKindTag::Unknown,
+    }
+}
+
+fn kind_tag_from_str(kind: &str) -> InterrogativeKindTag {
+    match kind {
+        "ask_user_question" => InterrogativeKindTag::AskUserQuestion,
+        "permission" => InterrogativeKindTag::Permission,
+        "plan_handoff" => InterrogativeKindTag::PlanHandoff,
+        "goal_proposal" => InterrogativeKindTag::GoalProposal,
+        "confirmation" => InterrogativeKindTag::Confirmation,
+        "clarification" => InterrogativeKindTag::Clarification,
+        "capability" => InterrogativeKindTag::Capability,
+        _ => InterrogativeKindTag::Unknown,
+    }
+}
+
+fn pending_interrogative_from_event(
+    event: &DaemonEvent,
+    registered_at: Option<&str>,
+) -> Option<PendingInterrogative> {
+    match event {
+        DaemonEvent::AskUserQuestion(event) => {
+            let question = event
+                .payload
+                .questions
+                .first()
+                .map(|item| item.question.clone());
+            let questions =
+                serde_json::to_value(&event.payload.questions).unwrap_or(serde_json::Value::Array(vec![]));
+            let payload = serde_json::json!({
+                "questions": questions,
+                "question": question,
+                "text": question,
+            });
+            Some(PendingInterrogative {
+                id: event.interrogative_id.clone(),
+                kind: InterrogativeKindTag::AskUserQuestion,
+                prompt_id: Some(event.prompt_id.clone()),
+                subagent_handle: event.subagent_handle.clone(),
+                registered_at: registered_at.map(str::to_string),
+                question,
+                payload,
+            })
+        }
+        DaemonEvent::Interrogative(event) => {
+            let kind = kind_tag_for_interrogative_type(&event.interrogative_type);
+            let mut payload = serde_json::Map::new();
+            payload.insert(
+                "question".to_string(),
+                serde_json::Value::String(event.question.clone()),
+            );
+            payload.insert(
+                "text".to_string(),
+                serde_json::Value::String(event.question.clone()),
+            );
+            if let Some(interrogative_type) = event.interrogative_type.as_str() {
+                payload.insert(
+                    "interrogative_type".to_string(),
+                    serde_json::Value::String(interrogative_type.to_string()),
+                );
+            }
+            if let Some(plan) = &event.plan_handoff {
+                payload.insert(
+                    "plan_path".to_string(),
+                    serde_json::Value::String(plan.plan_path.clone()),
+                );
+                payload.insert(
+                    "display_path".to_string(),
+                    serde_json::Value::String(plan.display_path.clone()),
+                );
+                payload.insert(
+                    "plan_text".to_string(),
+                    serde_json::Value::String(plan.plan_text.clone()),
+                );
+                payload.insert(
+                    "target_facet".to_string(),
+                    serde_json::Value::String(plan.target_facet.clone()),
+                );
+                payload.insert(
+                    "title".to_string(),
+                    serde_json::Value::String(plan.title.clone()),
+                );
+                if let Ok(value) = serde_json::to_value(&plan.action_labels) {
+                    payload.insert("action_labels".to_string(), value);
+                }
+                if let Ok(value) = serde_json::to_value(plan) {
+                    payload.insert("plan_handoff".to_string(), value);
+                }
+            }
+            if let Some(goal) = &event.goal_proposal {
+                payload.insert(
+                    "title".to_string(),
+                    serde_json::Value::String(goal.title.clone()),
+                );
+                payload.insert(
+                    "proposed_summary".to_string(),
+                    serde_json::Value::String(goal.proposed_summary.clone()),
+                );
+                if let Some(path) = &goal.proposed_file_path {
+                    payload.insert(
+                        "proposed_file_path".to_string(),
+                        serde_json::Value::String(path.clone()),
+                    );
+                }
+                if let Ok(value) = serde_json::to_value(&goal.action_labels) {
+                    payload.insert("action_labels".to_string(), value);
+                }
+                if let Ok(value) = serde_json::to_value(goal) {
+                    payload.insert("goal_proposal".to_string(), value);
+                }
+            }
+            if let Some(options) = &event.clarification_options {
+                if let Ok(value) = serde_json::to_value(options) {
+                    payload.insert("clarification_options".to_string(), value);
+                }
+            }
+            if let Some(permission) = &event.permission_tool_call {
+                if let Ok(value) = serde_json::to_value(permission) {
+                    payload.insert("permission_tool_call".to_string(), value);
+                }
+            }
+            if let Some(rule) = &event.permission_candidate_rule {
+                if let Ok(value) = serde_json::to_value(rule) {
+                    payload.insert("permission_candidate_rule".to_string(), value);
+                }
+            }
+            if let Some(report) = &event.permission_classifier_unsure_report {
+                if let Ok(value) = serde_json::to_value(report) {
+                    payload.insert("permission_classifier_unsure_report".to_string(), value);
+                }
+            }
+            if let Some(extension) = &event.extension_context {
+                if let Ok(value) = serde_json::to_value(extension) {
+                    payload.insert("extension_context".to_string(), value);
+                }
+            }
+            Some(PendingInterrogative {
+                id: event.interrogative_id.clone(),
+                kind,
+                prompt_id: Some(event.prompt_id.clone()),
+                subagent_handle: event.subagent_handle.clone(),
+                registered_at: registered_at.map(str::to_string),
+                question: Some(event.question.clone()),
+                payload: serde_json::Value::Object(payload),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn pending_from_preview(
+    id: &str,
+    kind_hint: &str,
+    preview: Option<&PublicInterrogativePreviewV1>,
+    registered_at: Option<&str>,
+) -> PendingInterrogative {
+    let kind = preview
+        .map(|preview| kind_tag_for_interrogative_type(&preview.kind))
+        .unwrap_or_else(|| kind_tag_from_str(kind_hint));
+    let display = preview.map(|preview| preview.display.clone()).unwrap_or_default();
+    let payload = serde_json::json!({
+        "question": display,
+        "text": display,
+        "preview": preview.and_then(|preview| serde_json::to_value(preview).ok()),
+    });
+    PendingInterrogative {
+        id: id.to_string(),
+        kind,
+        prompt_id: None,
+        subagent_handle: None,
+        registered_at: registered_at.map(str::to_string),
+        question: if display.is_empty() {
+            None
+        } else {
+            Some(display)
+        },
+        payload,
+    }
+}
+
+// ============================================================================
+// Scratch artifact scanning
+// ============================================================================
+
+fn artifact_kind_for_extension(extension: &str) -> Option<ArtifactKind> {
+    match extension.to_ascii_lowercase().as_str() {
+        "html" | "htm" => Some(ArtifactKind::Html),
+        "md" => Some(ArtifactKind::Markdown),
+        "mmd" | "mermaid" => Some(ArtifactKind::Mermaid),
+        "svg" | "png" | "jpg" | "jpeg" | "webp" => Some(ArtifactKind::Image),
+        _ => None,
+    }
+}
+
+fn collect_scratch_files(base: &Path, current: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_scratch_files(base, &path, depth + 1, out);
+        } else if path.is_file() && path.starts_with(base) {
+            out.push(path);
+        }
+    }
+}
+
+/// Scan a session `scratch/` directory for renderable artifacts.
+pub fn scan_scratch_artifacts(scratch_dir: &Path) -> Vec<ArtifactEntry> {
+    let mut files = Vec::new();
+    collect_scratch_files(scratch_dir, scratch_dir, 0, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let extension = path.extension()?.to_str()?;
+            let kind = artifact_kind_for_extension(extension)?;
+            let relative = path
+                .strip_prefix(scratch_dir)
+                .ok()
+                .map(|relative| relative.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let title = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&relative)
+                .to_string();
+            let updated_at_ms = std::fs::metadata(&path)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as i64);
+            Some(ArtifactEntry {
+                artifact_key: relative,
+                kind,
+                title,
+                path: path.to_string_lossy().into_owned(),
+                source: ArtifactSource::Scratch,
+                updated_at_ms,
+            })
+        })
+        .collect()
+}
+
+/// Derive archive risk from the session activity summary.
+pub fn archive_risk_from_activity(activity: &SessionActivitySummary) -> ArchiveRiskSummary {
+    let mut at_risk_items = Vec::new();
+    if activity.turn_in_flight {
+        at_risk_items.push("active turn".to_string());
+    }
+    if let Some(interrogative) = &activity.waiting_interrogative {
+        let label = interrogative
+            .summary
+            .clone()
+            .unwrap_or_else(|| format!("{:?}", interrogative.kind).to_ascii_lowercase());
+        at_risk_items.push(format!("waiting interrogative: {label}"));
+    }
+    if activity.active_job_count > 0 {
+        let plural = if activity.active_job_count == 1 { "" } else { "s" };
+        at_risk_items.push(format!("{} running job{plural}", activity.active_job_count));
+    }
+    if activity.active_service_count > 0 {
+        let plural = if activity.active_service_count == 1 {
+            ""
+        } else {
+            "s"
+        };
+        at_risk_items.push(format!(
+            "{} active service{plural}",
+            activity.active_service_count
+        ));
+    }
+    ArchiveRiskSummary {
+        requires_double_confirm: !at_risk_items.is_empty(),
+        at_risk_items,
+    }
+}
+
+fn job_is_active(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "running"
+            | "queued"
+            | "reserved"
+            | "pending"
+            | "starting"
+            | "reconnecting"
+            | "in_progress"
+            | "stopping"
+    )
+}
+
+// ============================================================================
+// SessionReducer
+// ============================================================================
+
+impl SessionReducer {
+    pub fn new(metadata: SessionMetadata) -> Self {
+        Self {
+            metadata,
+            daemon_epoch: String::new(),
+            cursor: String::new(),
+            sync: None,
+            state: None,
+            catalog: None,
+            jobs: Vec::new(),
+            title_override: None,
+            permission_monitor: "standard".to_string(),
+            notification_autodrain: false,
+            warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+            cache_ttl_ms: 300_000,
+            last_cached_tokens: None,
+            live_turn_in_flight: false,
+            last_error: None,
+            slots: Vec::new(),
+            turns: HashMap::new(),
+            markers: HashMap::new(),
+            unknown_order: Vec::new(),
+            unknown_by_id: HashMap::new(),
+            history_seen: HashSet::new(),
+            history_item_count: 0,
+            interrogatives: Vec::new(),
+            pending_resync: None,
+            state_refresh_requested: false,
+            jobs_refresh_requested: false,
+            catalog_refresh_requested: false,
+        }
+    }
+
+    pub fn set_cache_ttl_ms(&mut self, cache_ttl_ms: i64) {
+        self.cache_ttl_ms = cache_ttl_ms.max(0);
+    }
+
+    pub fn cache_ttl_ms(&self) -> i64 {
+        self.cache_ttl_ms
+    }
+
+    pub fn metadata(&self) -> &SessionMetadata {
+        &self.metadata
+    }
+
+    pub fn daemon_epoch(&self) -> &str {
+        &self.daemon_epoch
+    }
+
+    pub fn cursor(&self) -> &str {
+        &self.cursor
+    }
+
+    pub fn known_history_count(&self) -> usize {
+        self.history_item_count
+    }
+
+    pub fn take_resync_request(&mut self) -> Option<(String, SnapshotReplaceReason)> {
+        self.pending_resync.take()
+    }
+
+    pub fn take_state_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.state_refresh_requested)
+    }
+
+    pub fn take_jobs_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.jobs_refresh_requested)
+    }
+
+    pub fn take_catalog_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.catalog_refresh_requested)
+    }
+
+    pub fn warm_cache_status(&self) -> WarmCacheStatus {
+        self.warm_cache_at(now_ms())
+    }
+
+    pub fn warm_cache_at(&self, at_ms: i64) -> WarmCacheStatus {
+        match &self.warm_cache {
+            WarmCacheStatus::Warm { expires_at_ms, .. } if at_ms >= *expires_at_ms => {
+                WarmCacheStatus::UnknownOrCold {
+                    pause_reason: Some("cache_ttl_expired".to_string()),
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    fn current_active_model(&self) -> Option<String> {
+        self.sync
+            .as_ref()
+            .map(|sync| sync.selections.model.clone())
+            .filter(|model| !model.is_empty())
+            .or_else(|| {
+                self.state
+                    .as_ref()
+                    .and_then(|state| state.active_model.clone())
+                    .filter(|model| !model.is_empty())
+            })
+    }
+
+    fn mark_warm(&mut self, model: Option<String>, cached_tokens: Option<u64>, at_ms: i64) {
+        if let Some(tokens) = cached_tokens {
+            self.last_cached_tokens = Some(tokens);
+        }
+        let model = model
+            .filter(|model| !model.is_empty())
+            .or_else(|| self.current_active_model())
+            .unwrap_or_else(|| "unknown".to_string());
+        self.warm_cache = WarmCacheStatus::Warm {
+            expires_at_ms: at_ms + self.cache_ttl_ms,
+            last_refreshed_at_ms: at_ms,
+            cached_tokens: self.last_cached_tokens,
+            model,
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Snapshot projections
+    // ------------------------------------------------------------------
+
+    pub fn header(&self) -> SessionHeaderState {
+        let sync = self.sync.as_ref();
+        let state = self.state.as_ref();
+        let title = self
+            .title_override
+            .as_ref()
+            .map(|(title, _)| title.clone())
+            .or_else(|| sync.and_then(|sync| sync.title.clone()))
+            .or_else(|| state.map(|state| state.session_title.clone()))
+            .unwrap_or_else(|| self.metadata.project_name.clone());
+        let title_is_manual = self
+            .title_override
+            .as_ref()
+            .map(|(_, manual)| *manual)
+            .or_else(|| sync.and_then(|sync| sync.title_applied))
+            .unwrap_or(false);
+        let starred = state.map(|state| state.session_starred).unwrap_or(false);
+        let cwd = state
+            .and_then(|state| state.cwd.clone())
+            .or_else(|| state.and_then(|state| state.project_cwd.clone()))
+            .unwrap_or_else(|| self.metadata.project_path.clone());
+        let project_cwd = state
+            .and_then(|state| state.project_cwd.clone())
+            .unwrap_or_else(|| cwd.clone());
+        let source_control = state
+            .and_then(|state| state.source_control.as_ref())
+            .map(|source| {
+                if source.kind.is_empty() {
+                    source.label.clone()
+                } else if source.label.is_empty() {
+                    source.kind.clone()
+                } else {
+                    format!("{} {}", source.kind, source.label)
+                }
+            });
+        let active_facet = sync
+            .map(|sync| sync.selections.facet.clone())
+            .filter(|facet| !facet.is_empty())
+            .unwrap_or_else(|| {
+                state
+                    .map(|state| state.active_facet.clone())
+                    .unwrap_or_else(|| "execute".to_string())
+            });
+        let active_model = sync
+            .map(|sync| sync.selections.model.clone())
+            .filter(|model| !model.is_empty())
+            .or_else(|| state.and_then(|state| state.active_model.clone()))
+            .unwrap_or_default();
+        let served_model = state
+            .and_then(|state| state.served_model.as_ref())
+            .and_then(value_to_string);
+        let reasoning_effort = sync
+            .and_then(|sync| sync.selections.effort.clone())
+            .or_else(|| state.and_then(|state| state.active_reasoning_effort.clone()));
+        let model_options = value_to_map(
+            sync.and_then(|sync| sync.selections.request_options.as_ref())
+                .or_else(|| state.and_then(|state| state.model_options.as_ref())),
+        )
+        .unwrap_or_default();
+        let context_usage = sync
+            .and_then(|sync| sync.context.usage.as_ref())
+            .or_else(|| state.and_then(|state| state.context_usage.as_ref()))
+            .map(|usage| ContextUsageGauge {
+                used_tokens: usage.used_tokens,
+                limit_tokens: usage.limit_tokens,
+                effective_limit_tokens: usage.effective_limit_tokens,
+                source: usage.source.clone(),
+            });
+        let goal = state
+            .and_then(|state| state.current_goal.as_ref())
+            .map(|goal| {
+                (
+                    goal.lifecycle.clone(),
+                    goal.summary.clone(),
+                    Some(goal.continuation_count),
+                    state
+                        .and_then(|state| state.goal_limits.as_ref())
+                        .map(|limits| limits.max_continuations_per_goal),
+                )
+            })
+            .or_else(|| {
+                sync.and_then(|sync| sync.goal.as_ref())
+                    .and_then(|goal| goal.current_goal.as_ref())
+                    .map(|goal| {
+                        (
+                            goal.lifecycle.clone(),
+                            goal.summary.clone(),
+                            Some(goal.continuation_count),
+                            state
+                                .and_then(|state| state.goal_limits.as_ref())
+                                .map(|limits| limits.max_continuations_per_goal),
+                        )
+                    })
+            });
+        let current_goal = goal.map(
+            |(lifecycle, text, continuations_used, continuations_max)| HeaderGoalSummary {
+                lifecycle,
+                text,
+                continuations_used,
+                continuations_max,
+                queued_control: None,
+            },
+        );
+        let systemic_failure = state.and_then(|state| {
+            let value = &state.systemic_failure;
+            if value.is_null() || value.as_object().map(|map| map.is_empty()).unwrap_or(false) {
+                None
+            } else {
+                Some(value.clone())
+            }
+        });
+        SessionHeaderState {
+            title,
+            title_is_manual,
+            starred,
+            cwd,
+            project_cwd,
+            source_control,
+            active_facet,
+            active_model,
+            served_model,
+            reasoning_effort,
+            model_options,
+            permission_monitor: self.permission_monitor.clone(),
+            context_usage,
+            current_goal,
+            notification_autodrain: self.notification_autodrain,
+            systemic_failure,
+        }
+    }
+
+    pub fn catalog(&self) -> SessionCatalogState {
+        let sync = self.sync.as_ref();
+        let state = self.state.as_ref();
+        let daemon_catalog = self.catalog.as_ref();
+        let catalog_revision = sync
+            .map(|sync| sync.catalog_revision.clone())
+            .filter(|revision| !revision.is_empty())
+            .or_else(|| daemon_catalog.map(|catalog| catalog.catalog_revision.clone()))
+            .unwrap_or_else(|| "1".to_string());
+
+        let facets = daemon_catalog
+            .map(|catalog| {
+                catalog
+                    .facets
+                    .iter()
+                    .filter_map(catalog_facet_entry)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let mut models = daemon_catalog
+            .map(|catalog| {
+                catalog
+                    .models
+                    .iter()
+                    .filter_map(catalog_model_entry)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if models.is_empty() {
+            if let Some(state) = state {
+                models = state
+                    .available_models
+                    .iter()
+                    .filter_map(catalog_model_entry)
+                    .collect();
+            }
+        }
+
+        let model_groups = state
+            .and_then(|state| state.model_groups.as_ref())
+            .map(catalog_model_groups)
+            .unwrap_or_default();
+
+        let named_entries = |values: &[serde_json::Value]| {
+            values
+                .iter()
+                .filter_map(|value| {
+                    let name = value.get("name").and_then(serde_json::Value::as_str)?;
+                    Some(CatalogNamedEntry {
+                        name: name.to_string(),
+                        description: value
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string),
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let skills = daemon_catalog
+            .map(|catalog| named_entries(&catalog.skills))
+            .unwrap_or_default();
+        let subagents = daemon_catalog
+            .map(|catalog| named_entries(&catalog.subagents))
+            .unwrap_or_default();
+        let mcp_servers = self.mcp_catalog_entries();
+        let plugins = daemon_catalog
+            .map(|catalog| {
+                catalog
+                    .extensions
+                    .iter()
+                    .filter_map(|extension| {
+                        let name = extension
+                            .get("name")
+                            .or_else(|| extension.get("plugin"))
+                            .and_then(serde_json::Value::as_str)?;
+                        let state = extension
+                            .get("state")
+                            .and_then(value_to_string)
+                            .unwrap_or_else(|| "unknown".to_string());
+                        Some(CatalogPluginEntry {
+                            name: name.to_string(),
+                            state,
+                            detail: Some(extension.clone()),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        SessionCatalogState {
+            catalog_revision,
+            context_clear_disabled: state
+                .map(|state| state.context_clear_disabled)
+                .unwrap_or(false),
+            facets,
+            models,
+            model_groups,
+            skills,
+            subagents,
+            mcp_servers,
+            plugins,
+        }
+    }
+
+    fn mcp_catalog_entries(&self) -> Vec<CatalogMcpServerEntry> {
+        let mut entries: Vec<CatalogMcpServerEntry> = Vec::new();
+        if let Some(catalog) = &self.catalog {
+            for value in &catalog.mcp {
+                let name = value
+                    .get("name")
+                    .or_else(|| value.get("server_name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                entries.push(CatalogMcpServerEntry {
+                    name: name.to_string(),
+                    transport: value
+                        .get("transport")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    state: value
+                        .get("state")
+                        .and_then(value_to_string)
+                        .unwrap_or_else(|| "disconnected".to_string()),
+                    enabled: value
+                        .get("enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true),
+                    tool_count: value
+                        .get("tool_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .map(|count| count as u32),
+                    oauth_required: value
+                        .get("oauth_required")
+                        .and_then(serde_json::Value::as_bool),
+                });
+            }
+        }
+        if let Some(state) = &self.state {
+            for server in &state.mcp_servers {
+                let state_label = server
+                    .status
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| server.status.get("state").and_then(value_to_string))
+                    .unwrap_or_else(|| "unknown".to_string());
+                if let Some(existing) = entries
+                    .iter_mut()
+                    .find(|entry| entry.name == server.server_name)
+                {
+                    existing.state = state_label.clone();
+                    existing.enabled = state_label != "disabled";
+                    existing.tool_count = Some(server.tool_count);
+                } else {
+                    entries.push(CatalogMcpServerEntry {
+                        name: server.server_name.clone(),
+                        transport: None,
+                        state: state_label.clone(),
+                        enabled: state_label != "disabled",
+                        tool_count: Some(server.tool_count),
+                        oauth_required: None,
+                    });
+                }
+            }
+        }
+        entries
+    }
+
+    pub fn attached(&self) -> SessionAttachedState {
+        let state = self.state.as_ref();
+        let sync = self.sync.as_ref();
+        let mut jobs = self.jobs.clone();
+        if jobs.is_empty() {
+            if let Some(sync) = sync {
+                jobs = sync
+                    .jobs
+                    .iter()
+                    .map(|job| JobSummary {
+                        handle: job.handle.clone(),
+                        parent_handle: None,
+                        job_kind: job.kind.clone(),
+                        status: job.status.clone(),
+                        label: job.handle.clone(),
+                        command_or_model: None,
+                        started_at: None,
+                        duration_ms: None,
+                    })
+                    .collect();
+            }
+        }
+        let flags = state
+            .map(|state| {
+                state
+                    .flags
+                    .iter()
+                    .map(|flag| FlaggedFileEntry {
+                        path: flag.path.clone(),
+                        mode: Some(flag.mode.clone()),
+                        note: None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let artifacts = state
+            .and_then(|state| state.session_dir.as_ref())
+            .map(|session_dir| scan_scratch_artifacts(&PathBuf::from(session_dir).join("scratch")))
+            .unwrap_or_default();
+        let surfaces = sync
+            .map(|sync| {
+                sync.surfaces
+                    .iter()
+                    .map(|surface| {
+                        let http_path = match &surface.source {
+                            pt_wire::SurfaceSourceV1::PluginHttp { path } => path.clone(),
+                        };
+                        PluginSurfaceEntry {
+                            plugin: surface.plugin_name.clone(),
+                            surface_id: surface.surface_id.clone(),
+                            generation: surface.generation.clone(),
+                            revision: surface.revision.clone(),
+                            http_path,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let todos = match state {
+            Some(state) if !state.todos.is_empty() => state.todos.as_slice(),
+            Some(state) => state.todos.as_slice(),
+            None => sync.map(|sync| sync.todos.as_slice()).unwrap_or(&[]),
+        };
+        let todos = todos
+            .iter()
+            .map(|todo| TodoEntry {
+                id: todo.id.to_string(),
+                title: todo.title.clone(),
+                status: todo.status.clone(),
+                depends_on: todo
+                    .dependencies
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect(),
+            })
+            .collect();
+        let active_plan = state
+            .and_then(|state| state.active_plan.as_ref())
+            .map(|plan| {
+                if plan.contains('\n') {
+                    ActivePlanSnapshot {
+                        path: None,
+                        content: plan.clone(),
+                    }
+                } else {
+                    let content = std::fs::read_to_string(plan).unwrap_or_default();
+                    ActivePlanSnapshot {
+                        path: Some(plan.clone()),
+                        content,
+                    }
+                }
+            });
+        SessionAttachedState {
+            jobs,
+            flags,
+            artifacts,
+            surfaces,
+            todos,
+            active_plan,
+        }
+    }
+
+    fn fyi_updates(&self) -> Vec<String> {
+        self.state
+            .as_ref()
+            .map(|state| {
+                state
+                    .conversation_updates
+                    .iter()
+                    .map(|update| update.text.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn queued_inputs(&self) -> Vec<QueuedInputPreview> {
+        self.sync
+            .as_ref()
+            .map(|sync| {
+                sync.queue
+                    .items
+                    .iter()
+                    .map(|item| QueuedInputPreview {
+                        id: item.queue_item_id.clone(),
+                        preview: item.content_preview.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn transcript(&self) -> Vec<TranscriptItem> {
+        let mut items = Vec::new();
+        for slot in &self.slots {
+            match slot {
+                TranscriptSlot::Turn(turn_id) => {
+                    if let Some(turn) = self.turns.get(turn_id) {
+                        items.push(TranscriptItem::Turn(turn.materialize()));
+                    }
+                }
+                TranscriptSlot::Marker(marker_id) => {
+                    if let Some(marker) = self.markers.get(marker_id) {
+                        items.push(TranscriptItem::LifecycleMarker(marker.clone()));
+                    }
+                }
+                TranscriptSlot::Unknown(diagnostic_id) => {
+                    if let Some(diagnostic) = self.unknown_by_id.get(diagnostic_id) {
+                        items.push(TranscriptItem::UnknownWire {
+                            diagnostic: diagnostic.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        items
+    }
+
+    pub fn snapshot(&self) -> SessionViewSnapshot {
+        SessionViewSnapshot {
+            session_key: self.metadata.session_key.clone(),
+            daemon_epoch: self.daemon_epoch.clone(),
+            cursor: self.cursor.clone(),
+            has_older_history: false,
+            oldest_history_token: None,
+            header: self.header(),
+            catalog: self.catalog(),
+            fyi_updates: self.fyi_updates(),
+            queued_inputs: self.queued_inputs(),
+            interrogatives: self.interrogatives.clone(),
+            transcript: self.transcript(),
+            attached: self.attached(),
+        }
+    }
+
+    pub fn activity(&self) -> SessionActivitySummary {
+        let mut active_job_count = 0u32;
+        let mut active_service_count = 0u32;
+        for job in &self.jobs {
+            if job_is_active(&job.status) {
+                if job.job_kind == "service" {
+                    active_service_count += 1;
+                } else {
+                    active_job_count += 1;
+                }
+            }
+        }
+        let turn_in_flight = self.live_turn_in_flight
+            || self
+                .state
+                .as_ref()
+                .map(|state| state.turn_in_flight)
+                .unwrap_or(false)
+            || self
+                .sync
+                .as_ref()
+                .map(|sync| sync.turn.is_some())
+                .unwrap_or(false);
+        let waiting_interrogative = self.interrogatives.first().map(|interrogative| {
+            WaitingInterrogativeSummary {
+                id: interrogative.id.clone(),
+                kind: interrogative.kind,
+                summary: interrogative.question.clone().or_else(|| {
+                    interrogative
+                        .payload
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                }),
+            }
+        });
+        let unread_completion = self
+            .sync
+            .as_ref()
+            .map(|sync| sync.notification_count > 0)
+            .unwrap_or(false);
+        SessionActivitySummary {
+            turn_in_flight,
+            active_job_count,
+            active_service_count,
+            waiting_interrogative,
+            unread_completion,
+            discreet_error: self.last_error.clone(),
+        }
+    }
+
+    pub fn summary(&self) -> SessionSummary {
+        let header = self.header();
+        let activity = self.activity();
+        let archive_risk = archive_risk_from_activity(&activity);
+        SessionSummary {
+            session_key: self.metadata.session_key.clone(),
+            host_id: self.metadata.host_id.clone(),
+            remote_host_label: self.metadata.remote_host_label.clone(),
+            session_id: self.metadata.session_id.clone(),
+            project_path: self.metadata.project_path.clone(),
+            project_name: self.metadata.project_name.clone(),
+            title: header.title,
+            starred: header.starred,
+            started_at: self.metadata.started_at.clone(),
+            lifecycle: self.metadata.lifecycle,
+            activity,
+            warm_cache: self.warm_cache_status(),
+            archive_risk,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Baseline replacement and diagnostics
+    // ------------------------------------------------------------------
+
+    fn record_unknown_diagnostics(
+        &mut self,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        let mut events = Vec::new();
+        for diagnostic in diagnostics {
+            if self.unknown_by_id.contains_key(&diagnostic.id) {
+                continue;
+            }
+            self.unknown_by_id
+                .insert(diagnostic.id.clone(), diagnostic.clone());
+            self.unknown_order.push(diagnostic.id.clone());
+            self.slots
+                .push(TranscriptSlot::Unknown(diagnostic.id.clone()));
+            events.push(BridgeEvent::SessionUnknownWire {
+                session_key: self.metadata.session_key.clone(),
+                diagnostic: diagnostic.clone(),
+            });
+        }
+        events
+    }
+
+    pub fn ingest_unknown_diagnostics(
+        &mut self,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        self.record_unknown_diagnostics(diagnostics)
+    }
+
+    pub fn replace_baseline(
+        &mut self,
+        input: BaselineInput,
+        reason: SnapshotReplaceReason,
+    ) -> Vec<BridgeEvent> {
+        let BaselineInput {
+            sync,
+            state,
+            daemon_state,
+            history_items,
+            history_diagnostics,
+            jobs,
+        } = input;
+        let Fetched {
+            value: sync_value,
+            diagnostics: sync_diags,
+        } = sync;
+        let Fetched {
+            value: state_value,
+            diagnostics: state_diags,
+        } = state;
+        let Fetched {
+            value: catalog_value,
+            diagnostics: catalog_diags,
+        } = daemon_state;
+
+        let new_epoch = sync_value.daemon_epoch.clone();
+        let epoch_changed = !self.daemon_epoch.is_empty() && self.daemon_epoch != new_epoch;
+        if epoch_changed || self.daemon_epoch.is_empty() {
+            self.warm_cache = WarmCacheStatus::UnknownOrCold {
+                pause_reason: None,
+            };
+            self.last_cached_tokens = None;
+        }
+        self.daemon_epoch = new_epoch;
+        self.cursor = sync_value.cursor.clone();
+        self.slots.clear();
+        self.turns.clear();
+        self.markers.clear();
+        self.history_seen.clear();
+        self.history_item_count = 0;
+        self.title_override = None;
+        self.permission_monitor = "standard".to_string();
+        self.notification_autodrain = false;
+        self.live_turn_in_flight = false;
+        self.last_error = None;
+        self.pending_resync = None;
+        self.state_refresh_requested = false;
+        self.jobs_refresh_requested = false;
+        self.catalog_refresh_requested = false;
+
+        self.sync = Some(sync_value.clone());
+        self.state = Some(state_value.clone());
+        self.catalog = Some(catalog_value);
+        self.jobs = jobs;
+
+        for item in &history_items {
+            let _ = self.apply_history_item(item, false, false);
+        }
+
+        if let Some(turn_state) = sync_value.turn.as_ref() {
+            let turn_id = turn_state
+                .prompt_id
+                .clone()
+                .unwrap_or_else(|| format!("turn-{}", turn_state.generation));
+            let started = now_ms();
+            {
+                let turn = self.ensure_turn(&turn_id, Some(started));
+                turn.set_started(started);
+                turn.set_phase(turn_state.phase.clone());
+            }
+            for block in &sync_value.active_blocks {
+                match block {
+                    PublicBlockV1::Text(text) => {
+                        if let Some(turn) = self.turns.get_mut(&turn_id) {
+                            turn.push_static_prose(&text.text.text);
+                        }
+                    }
+                    PublicBlockV1::ToolUse(tool_use) => {
+                        let detail = tool_detail_from_parts(
+                            tool_use.id.clone(),
+                            tool_use.name.clone(),
+                            tool_use.input.value.clone(),
+                            None,
+                        );
+                        if let Some(turn) = self.turns.get_mut(&turn_id) {
+                            turn.push_tool_detail(detail);
+                        }
+                    }
+                    PublicBlockV1::ToolResult(result) => {
+                        let (text, is_error) = tool_result_block_parts(result);
+                        if let Some(turn) = self.turns.get_mut(&turn_id) {
+                            turn.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
+                        }
+                    }
+                    PublicBlockV1::Image(_)
+                    | PublicBlockV1::Thinking(_)
+                    | PublicBlockV1::Unknown(_) => {}
+                }
+            }
+            self.live_turn_in_flight = true;
+        }
+
+        self.interrogatives = self.build_baseline_interrogatives(&state_value, &sync_value);
+
+        for id in self.unknown_order.clone() {
+            self.slots.push(TranscriptSlot::Unknown(id));
+        }
+
+        let mut all_diagnostics = Vec::new();
+        all_diagnostics.extend(sync_diags);
+        all_diagnostics.extend(state_diags);
+        all_diagnostics.extend(catalog_diags);
+        all_diagnostics.extend(history_diagnostics);
+        let mut events = self.record_unknown_diagnostics(&all_diagnostics);
+        let snapshot = self.snapshot();
+        events.push(BridgeEvent::SessionSnapshotReplaced {
+            session_key: self.metadata.session_key.clone(),
+            snapshot: Box::new(snapshot),
+            reason,
+        });
+        events
+    }
+
+    fn build_baseline_interrogatives(
+        &self,
+        state: &SessionStateSnapshot,
+        sync: &SessionSyncSnapshotV1,
+    ) -> Vec<PendingInterrogative> {
+        let mut by_id: HashMap<String, PendingInterrogative> = HashMap::new();
+        let mut state_order: Vec<String> = Vec::new();
+        for event in &state.pending_interrogatives {
+            if let Some(pending) = pending_interrogative_from_event(event, None) {
+                state_order.push(pending.id.clone());
+                by_id.insert(pending.id.clone(), pending);
+            }
+        }
+        let mut ordered = Vec::new();
+        let mut used: HashSet<String> = HashSet::new();
+        for preview in &sync.interrogatives {
+            let id = &preview.interrogative_id;
+            used.insert(id.clone());
+            if let Some(mut existing) = by_id.remove(id) {
+                if existing.registered_at.is_none() {
+                    existing.registered_at = Some(preview.emitted_at.clone());
+                }
+                ordered.push(existing);
+            } else {
+                ordered.push(pending_from_preview(
+                    id,
+                    preview.preview.kind.as_str().unwrap_or("unknown"),
+                    Some(&preview.preview),
+                    Some(&preview.emitted_at),
+                ));
+            }
+        }
+        for id in state_order {
+            if used.contains(&id) {
+                continue;
+            }
+            if let Some(pending) = by_id.remove(&id) {
+                ordered.push(pending);
+            }
+        }
+        ordered
+    }
+
+    fn ensure_turn(&mut self, turn_id: &str, started_ms: Option<i64>) -> &mut TurnTracker {
+        if !self.turns.contains_key(turn_id) {
+            self.turns.insert(
+                turn_id.to_string(),
+                TurnTracker::new(turn_id.to_string(), started_ms),
+            );
+            self.slots
+                .push(TranscriptSlot::Turn(turn_id.to_string()));
+        }
+        self.turns
+            .get_mut(turn_id)
+            .expect("turn was just inserted")
+    }
+
+    fn turn_delta_events(&self, turn_id: &str) -> Vec<BridgeEvent> {
+        let Some(turn) = self.turns.get(turn_id) else {
+            return Vec::new();
+        };
+        vec![BridgeEvent::SessionTurnDelta {
+            session_key: self.metadata.session_key.clone(),
+            turn: turn.materialize(),
+            fyi_updates: self.fyi_updates(),
+            queued_inputs: self.queued_inputs(),
+        }]
+    }
+
+    fn header_updated_event(&self) -> Vec<BridgeEvent> {
+        vec![BridgeEvent::SessionHeaderUpdated {
+            session_key: self.metadata.session_key.clone(),
+            header: self.header(),
+        }]
+    }
+
+    fn attached_updated_event(&self) -> Vec<BridgeEvent> {
+        vec![BridgeEvent::SessionAttachedUpdated {
+            session_key: self.metadata.session_key.clone(),
+            attached: self.attached(),
+        }]
+    }
+
+    fn catalog_updated_event(&self) -> Vec<BridgeEvent> {
+        vec![BridgeEvent::SessionCatalogUpdated {
+            session_key: self.metadata.session_key.clone(),
+            catalog: self.catalog(),
+        }]
+    }
+
+    fn interrogatives_updated_event(&self) -> Vec<BridgeEvent> {
+        vec![BridgeEvent::SessionInterrogativesUpdated {
+            session_key: self.metadata.session_key.clone(),
+            interrogatives: self.interrogatives.clone(),
+        }]
+    }
+
+    fn upsert_interrogative(&mut self, incoming: PendingInterrogative) -> bool {
+        if let Some(existing) = self
+            .interrogatives
+            .iter_mut()
+            .find(|interrogative| interrogative.id == incoming.id)
+        {
+            let incoming_is_preview = incoming.payload.get("preview").is_some()
+                && incoming.payload.get("questions").is_none();
+            let existing_is_preview = existing.payload.get("preview").is_some()
+                && existing.payload.get("questions").is_none();
+            existing.kind = incoming.kind;
+            if incoming.prompt_id.is_some() {
+                existing.prompt_id = incoming.prompt_id;
+            }
+            if incoming.subagent_handle.is_some() {
+                existing.subagent_handle = incoming.subagent_handle;
+            }
+            if existing.registered_at.is_none() {
+                existing.registered_at = incoming.registered_at;
+            }
+            if incoming.question.is_some() {
+                existing.question = incoming.question;
+            }
+            if !(incoming_is_preview && !existing_is_preview) {
+                existing.payload = incoming.payload;
+            }
+            return true;
+        }
+        self.interrogatives.push(incoming);
+        true
+    }
+
+    fn remove_interrogative(&mut self, id: &str) -> bool {
+        let before = self.interrogatives.len();
+        self.interrogatives
+            .retain(|interrogative| interrogative.id != id);
+        self.interrogatives.len() != before
+    }
+
+    fn add_marker(&mut self, id: String, marker: LifecycleMarkerItem, emit: bool) -> Vec<BridgeEvent> {
+        if self.markers.contains_key(&id) {
+            return Vec::new();
+        }
+        self.markers.insert(id.clone(), marker.clone());
+        self.slots.push(TranscriptSlot::Marker(id));
+        if emit {
+            vec![BridgeEvent::SessionTranscriptAppended {
+                session_key: self.metadata.session_key.clone(),
+                items: vec![TranscriptItem::LifecycleMarker(marker)],
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // History projection
+    // ------------------------------------------------------------------
+
+    fn apply_history_item(
+        &mut self,
+        item: &PublicHistoryItemV1,
+        emit: bool,
+        mark_warm_on_complete: bool,
+    ) -> Vec<BridgeEvent> {
+        if !self.history_seen.insert(item.raw_index) {
+            return Vec::new();
+        }
+        self.history_item_count = self.history_seen.len();
+        let emitted_ms = item.emitted_at.as_deref().and_then(parse_rfc3339_ms);
+        match &item.body {
+            PublicHistoryBodyV1::UserMessage(body) => {
+                let turn_id = item
+                    .prompt_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{}", item.raw_index));
+                let user_prompt = UserPromptSummary {
+                    text: body.content.text.clone(),
+                    submitted_at: item.emitted_at.clone(),
+                    images_count: if body.attachments.is_empty() {
+                        None
+                    } else {
+                        Some(body.attachments.len() as u32)
+                    },
+                };
+                let turn = self.ensure_turn(&turn_id, emitted_ms);
+                if let Some(emitted_ms) = emitted_ms {
+                    turn.set_started(emitted_ms);
+                }
+                turn.prompt_id = Some(turn_id.clone());
+                turn.user_prompt = Some(user_prompt);
+                if emit {
+                    self.turn_delta_events(&turn_id)
+                } else {
+                    Vec::new()
+                }
+            }
+            PublicHistoryBodyV1::AssistantMessage(body) => {
+                let turn_id = item
+                    .prompt_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{}", item.raw_index));
+                let turn = self.ensure_turn(&turn_id, emitted_ms);
+                if let Some(emitted_ms) = emitted_ms {
+                    turn.set_started(emitted_ms);
+                }
+                turn.prompt_id = Some(turn_id.clone());
+                turn.rebuild_from_history_blocks(&body.blocks);
+                if emit {
+                    self.turn_delta_events(&turn_id)
+                } else {
+                    Vec::new()
+                }
+            }
+            PublicHistoryBodyV1::ToolResult(body) => {
+                let turn_id = item
+                    .prompt_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{}", item.raw_index));
+                let turn = self.ensure_turn(&turn_id, emitted_ms);
+                turn.prompt_id = Some(turn_id.clone());
+                for block in &body.results {
+                    if let PublicBlockV1::ToolResult(result) = block {
+                        let (text, is_error) = tool_result_block_parts(result);
+                        turn.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
+                    }
+                }
+                if emit {
+                    self.turn_delta_events(&turn_id)
+                } else {
+                    Vec::new()
+                }
+            }
+            PublicHistoryBodyV1::TurnOutcomeV1(body) => {
+                let turn_id = body.prompt_id.clone();
+                let ended_ms = parse_rfc3339_ms(&body.ended_at).or(emitted_ms);
+                let completed = is_completed_outcome(&body.outcome);
+                let turn = self.ensure_turn(&turn_id, ended_ms);
+                turn.prompt_id = Some(turn_id.clone());
+                let duration_ms = turn.duration_ms(ended_ms);
+                turn.ended_at_ms = ended_ms;
+                turn.completion =
+                    completion_from_outcome(&body.outcome, body.superseded_by.clone(), duration_ms);
+                turn.has_outcome = true;
+                if mark_warm_on_complete && completed {
+                    self.mark_warm(None, None, ended_ms.unwrap_or_else(now_ms));
+                }
+                if emit {
+                    self.turn_delta_events(&turn_id)
+                } else {
+                    Vec::new()
+                }
+            }
+            PublicHistoryBodyV1::FacetSwitch(body) => {
+                let marker = LifecycleMarkerItem {
+                    id: format!("marker-{}", item.raw_index),
+                    marker_type: LifecycleMarkerType::FacetSwitch,
+                    rewind_target_id: item.prompt_id.clone(),
+                    label: format!("Facet: {} -> {}", body.from, body.to),
+                    detail: Some(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+                };
+                self.add_marker(marker.id.clone(), marker, emit)
+            }
+            PublicHistoryBodyV1::ModelSwitch(body) => {
+                let marker = LifecycleMarkerItem {
+                    id: format!("marker-{}", item.raw_index),
+                    marker_type: LifecycleMarkerType::ModelSwitch,
+                    rewind_target_id: item.prompt_id.clone(),
+                    label: format!("Model: {} -> {}", body.from_model, body.to_model),
+                    detail: Some(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+                };
+                self.add_marker(marker.id.clone(), marker, emit)
+            }
+            PublicHistoryBodyV1::Compaction(body) => {
+                let marker = LifecycleMarkerItem {
+                    id: format!("marker-{}", item.raw_index),
+                    marker_type: LifecycleMarkerType::Compaction,
+                    rewind_target_id: item.prompt_id.clone(),
+                    label: "Context compacted".to_string(),
+                    detail: Some(serde_json::json!({
+                        "compaction_id": body.compaction_id,
+                        "summary": body.summary.text,
+                    })),
+                };
+                self.add_marker(marker.id.clone(), marker, emit)
+            }
+            PublicHistoryBodyV1::ContextCleared(body) => {
+                let marker = LifecycleMarkerItem {
+                    id: format!("marker-{}", item.raw_index),
+                    marker_type: LifecycleMarkerType::ContextCleared,
+                    rewind_target_id: item.prompt_id.clone(),
+                    label: "Context cleared".to_string(),
+                    detail: Some(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+                };
+                self.add_marker(marker.id.clone(), marker, emit)
+            }
+            PublicHistoryBodyV1::SystemReminder(body) => {
+                let marker = LifecycleMarkerItem {
+                    id: format!("marker-{}", item.raw_index),
+                    marker_type: LifecycleMarkerType::SystemNotice,
+                    rewind_target_id: item.prompt_id.clone(),
+                    label: if body.display_name.is_empty() {
+                        body.reason.clone()
+                    } else {
+                        body.display_name.clone()
+                    },
+                    detail: Some(serde_json::json!({
+                        "slug": body.slug,
+                        "reason": body.reason,
+                        "body": body.body.text,
+                    })),
+                };
+                self.add_marker(marker.id.clone(), marker, emit)
+            }
+            PublicHistoryBodyV1::SessionLifecycle(body) => {
+                let marker = LifecycleMarkerItem {
+                    id: format!("marker-{}", item.raw_index),
+                    marker_type: LifecycleMarkerType::SystemNotice,
+                    rewind_target_id: None,
+                    label: body
+                        .text
+                        .clone()
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or_else(|| body.kind.clone()),
+                    detail: Some(serde_json::to_value(body).unwrap_or(serde_json::Value::Null)),
+                };
+                self.add_marker(marker.id.clone(), marker, emit)
+            }
+            PublicHistoryBodyV1::McpServerSwitch(_)
+            | PublicHistoryBodyV1::ModelOptionsChanged(_)
+            | PublicHistoryBodyV1::NotificationBatch(_)
+            | PublicHistoryBodyV1::SubagentSpawn(_)
+            | PublicHistoryBodyV1::SubagentComplete(_)
+            | PublicHistoryBodyV1::PluginCard(_)
+            | PublicHistoryBodyV1::ClassifierDecision(_)
+            | PublicHistoryBodyV1::ImageReference(_)
+            | PublicHistoryBodyV1::LocalCommand(_)
+            | PublicHistoryBodyV1::Unknown(_) => Vec::new(),
+        }
+    }
+
+    pub fn apply_history_page_incremental(
+        &mut self,
+        page: &PublicHistoryPageV1,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        let mut events = Vec::new();
+        for item in &page.items {
+            events.extend(self.apply_history_item(item, true, true));
+        }
+        events.extend(self.record_unknown_diagnostics(diagnostics));
+        events
+    }
+
+    // ------------------------------------------------------------------
+    // Live sync records
+    // ------------------------------------------------------------------
+
+    pub fn apply_sync_record(
+        &mut self,
+        record: &SyncRecordV1,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        self.cursor = record.revision.clone();
+        let emitted_ms = parse_rfc3339_ms(&record.emitted_at).unwrap_or_else(now_ms);
+        let mut events = self.record_unknown_diagnostics(diagnostics);
+        if matches!(&record.record, SyncRecordKindV1::Unknown(_)) && diagnostics.is_empty() {
+            if let SyncRecordKindV1::Unknown(variant) = &record.record {
+                events.extend(self.record_unknown_diagnostics(std::slice::from_ref(&variant.diagnostic)));
+            }
+        }
+        match &record.record {
+            SyncRecordKindV1::EpochStarted(body) => {
+                if !self.daemon_epoch.is_empty() && body.epoch != self.daemon_epoch {
+                    self.pending_resync =
+                        Some(("epoch_started".to_string(), SnapshotReplaceReason::Resync));
+                }
+            }
+            SyncRecordKindV1::PromptAccepted(body) => {
+                self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                events.extend(self.turn_delta_events(&body.prompt_id));
+            }
+            SyncRecordKindV1::PromptQueued(body) => {
+                if let Some(sync) = self.sync.as_mut() {
+                    if let Some(item) = &body.item {
+                        sync.queue.items.push(item.clone());
+                    } else {
+                        sync.queue.items.push(pt_wire::PublicQueuedInputV1 {
+                            queue_item_id: body.queue_item_id.clone(),
+                            content_preview: String::new(),
+                            image_count: 0,
+                            unknown_fields: BTreeMap::new(),
+                        });
+                    }
+                }
+            }
+            SyncRecordKindV1::QueueChanged(body) => {
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.queue.revision = body.queue_revision.clone();
+                    if body.size == 0 {
+                        sync.queue.items.clear();
+                    }
+                }
+            }
+            SyncRecordKindV1::QueueItemRemoved(body) => {
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.queue
+                        .items
+                        .retain(|item| item.queue_item_id != body.queue_item_id);
+                }
+            }
+            SyncRecordKindV1::HistoryAppended(_) => {}
+            SyncRecordKindV1::HistoryRewritten(body) => {
+                let reason = if body.reason == "rewind" {
+                    SnapshotReplaceReason::Rewind
+                } else {
+                    SnapshotReplaceReason::Resync
+                };
+                self.pending_resync = Some((body.reason.clone(), reason));
+            }
+            SyncRecordKindV1::TurnStarted(body) => {
+                let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                if let Some(emitted_ms) = Some(emitted_ms) {
+                    turn.set_started(emitted_ms);
+                }
+                turn.prompt_id = Some(body.prompt_id.clone());
+                if !turn.has_outcome {
+                    turn.completion = TurnCompletionState::InProgress {
+                        started_at_ms: turn.started_at_ms.unwrap_or(emitted_ms),
+                        phase: Some("started".to_string()),
+                    };
+                }
+                self.live_turn_in_flight = true;
+                events.extend(self.turn_delta_events(&body.prompt_id));
+            }
+            SyncRecordKindV1::TurnPhaseChanged(body) => {
+                let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                turn.prompt_id = Some(body.prompt_id.clone());
+                if !turn.has_outcome {
+                    turn.set_phase(body.phase.clone());
+                }
+                events.extend(self.turn_delta_events(&body.prompt_id));
+            }
+            SyncRecordKindV1::RetryScheduled(body) => {
+                if let Some(prompt_id) = &body.prompt_id {
+                    let turn = self.ensure_turn(prompt_id, Some(emitted_ms));
+                    if !turn.has_outcome {
+                        turn.set_phase(format!("retrying ({}/{})", body.attempt, body.max_retries));
+                    }
+                    events.extend(self.turn_delta_events(prompt_id));
+                }
+            }
+            SyncRecordKindV1::TurnCancelRequested(body) => {
+                if let Some(prompt_id) = &body.prompt_id {
+                    let turn = self.ensure_turn(prompt_id, Some(emitted_ms));
+                    if !turn.has_outcome {
+                        turn.set_phase("cancelling");
+                    }
+                    events.extend(self.turn_delta_events(prompt_id));
+                }
+            }
+            SyncRecordKindV1::TurnCompleted(body) => {
+                let mut completed_now = false;
+                {
+                    let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                    turn.prompt_id = Some(body.prompt_id.clone());
+                    if !turn.has_outcome {
+                        let duration_ms = turn.duration_ms(Some(emitted_ms));
+                        turn.ended_at_ms = Some(emitted_ms);
+                        turn.completion = TurnCompletionState::CompletedCollapsed {
+                            duration_ms,
+                            superseded_by: None,
+                        };
+                        turn.has_outcome = true;
+                        completed_now = true;
+                    }
+                }
+                if completed_now {
+                    self.mark_warm(None, None, emitted_ms);
+                }
+                self.live_turn_in_flight = false;
+                events.extend(self.turn_delta_events(&body.prompt_id));
+            }
+            SyncRecordKindV1::TurnFailed(body) => {
+                let last_error;
+                {
+                    let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                    turn.prompt_id = Some(body.prompt_id.clone());
+                    let duration_ms = turn.duration_ms(Some(emitted_ms));
+                    turn.ended_at_ms = Some(emitted_ms);
+                    turn.completion = TurnCompletionState::Failed {
+                        duration_ms,
+                        error_message: body.reason.clone(),
+                        raw: None,
+                    };
+                    turn.has_outcome = true;
+                    last_error = body.reason.clone();
+                }
+                self.last_error = Some(last_error);
+                self.live_turn_in_flight = false;
+                events.extend(self.turn_delta_events(&body.prompt_id));
+            }
+            SyncRecordKindV1::SlotReleased(_) => {}
+            SyncRecordKindV1::InterrogativeRegistered(body) => {
+                let pending = pending_from_preview(
+                    &body.interrogative_id,
+                    &body.kind,
+                    body.preview.as_ref(),
+                    Some(&record.emitted_at),
+                );
+                if self.upsert_interrogative(pending) {
+                    events.extend(self.interrogatives_updated_event());
+                }
+            }
+            SyncRecordKindV1::InterrogativeResolved(body) => {
+                if self.remove_interrogative(&body.interrogative_id) {
+                    events.extend(self.interrogatives_updated_event());
+                }
+            }
+            SyncRecordKindV1::InterrogativeWithdrawn(body) => {
+                if self.remove_interrogative(&body.interrogative_id) {
+                    events.extend(self.interrogatives_updated_event());
+                }
+            }
+            SyncRecordKindV1::TitleChanged(body) => {
+                if let Some(title) = &body.title {
+                    self.title_override = Some((
+                        title.clone(),
+                        body.title_applied.unwrap_or(!title.is_empty()),
+                    ));
+                }
+                events.extend(self.header_updated_event());
+            }
+            SyncRecordKindV1::FacetChanged(body) => {
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.selections.facet = body.to.clone();
+                }
+                if let Some(state) = self.state.as_mut() {
+                    state.active_facet = body.to.clone();
+                }
+                events.extend(self.header_updated_event());
+            }
+            SyncRecordKindV1::ModelChanged(body) => {
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.selections.model = body.to.clone();
+                }
+                if let Some(state) = self.state.as_mut() {
+                    state.active_model = Some(body.to.clone());
+                }
+                events.extend(self.header_updated_event());
+            }
+            SyncRecordKindV1::MonitorChanged(body) => {
+                self.permission_monitor = body.mode.clone();
+                events.extend(self.header_updated_event());
+            }
+            SyncRecordKindV1::CwdChanged(body) => {
+                if let Some(state) = self.state.as_mut() {
+                    state.cwd = Some(body.current.clone());
+                }
+                events.extend(self.header_updated_event());
+            }
+            SyncRecordKindV1::ContextChanged(body) => {
+                if let Some(usage) = &body.usage {
+                    if let Some(sync) = self.sync.as_mut() {
+                        sync.context.usage = Some(usage.clone());
+                    }
+                    if let Some(state) = self.state.as_mut() {
+                        state.context_usage = Some(usage.clone());
+                    }
+                }
+                events.extend(self.header_updated_event());
+            }
+            SyncRecordKindV1::GoalChanged(body) => {
+                if body.lifecycle.as_deref() == Some("cleared") {
+                    if let Some(state) = self.state.as_mut() {
+                        state.current_goal = None;
+                    }
+                } else if let Some(state) = self.state.as_mut() {
+                    if let Some(goal) = state.current_goal.as_mut() {
+                        if let Some(lifecycle) = &body.lifecycle {
+                            goal.lifecycle = lifecycle.clone();
+                        }
+                        if let Some(summary) = &body.summary {
+                            goal.summary = summary.clone();
+                        }
+                    }
+                }
+                events.extend(self.header_updated_event());
+            }
+            SyncRecordKindV1::TodosChanged(_) => {
+                self.state_refresh_requested = true;
+            }
+            SyncRecordKindV1::JobsChanged(_) => {
+                self.jobs_refresh_requested = true;
+            }
+            SyncRecordKindV1::CatalogPublished(body) => {
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.catalog_revision = body.catalog_revision.clone();
+                }
+                self.catalog_refresh_requested = true;
+            }
+            SyncRecordKindV1::ResetRequired(body) => {
+                self.pending_resync =
+                    Some((body.reason.clone(), SnapshotReplaceReason::Resync));
+            }
+            SyncRecordKindV1::CompactionStarted(_)
+            | SyncRecordKindV1::CompactionCompleted(_)
+            | SyncRecordKindV1::CompactionFailed(_)
+            | SyncRecordKindV1::StreamBlockStarted(_)
+            | SyncRecordKindV1::StreamBlockDelta(_)
+            | SyncRecordKindV1::StreamBlockCompleted(_)
+            | SyncRecordKindV1::SubagentChanged(_)
+            | SyncRecordKindV1::SubagentModelFailover(_)
+            | SyncRecordKindV1::NotificationCountChanged(_)
+            | SyncRecordKindV1::PluginEvent(_)
+            | SyncRecordKindV1::Heartbeat(_)
+            | SyncRecordKindV1::Unknown(_) => {}
+        }
+        events
+    }
+
+    // ------------------------------------------------------------------
+    // Live daemon events
+    // ------------------------------------------------------------------
+
+    pub fn apply_daemon_event(
+        &mut self,
+        envelope: &DaemonEventEnvelope,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        let event_ms = parse_rfc3339_ms(&envelope.emitted_at).unwrap_or_else(now_ms);
+        let mut events = self.record_unknown_diagnostics(diagnostics);
+        if matches!(&envelope.event, DaemonEvent::Unknown(_)) && diagnostics.is_empty() {
+            if let DaemonEvent::Unknown(variant) = &envelope.event {
+                events.extend(self.record_unknown_diagnostics(std::slice::from_ref(&variant.diagnostic)));
+            }
+        }
+        let emitted_at = Some(envelope.emitted_at.as_str());
+        match &envelope.event {
+            DaemonEvent::MessageStart(event) => {
+                if event.subagent_handle.is_none() {
+                    let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                    turn.prompt_id = Some(event.prompt_id.clone());
+                    turn.set_started(event_ms);
+                    if !turn.has_outcome {
+                        turn.set_phase("streaming");
+                    }
+                    self.live_turn_in_flight = true;
+                    events.extend(self.turn_delta_events(&event.prompt_id));
+                }
+            }
+            DaemonEvent::ContentBlockStart(event) => {
+                if event.subagent_handle.is_none()
+                    && matches!(&event.block_type, ContentBlockKind::Text(_))
+                {
+                    let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                    turn.prompt_id = Some(event.prompt_id.clone());
+                }
+            }
+            DaemonEvent::ContentBlockDelta(event) => {
+                if event.subagent_handle.is_none() {
+                    if let BlockDeltaPayload::Text(payload) = &event.delta {
+                        let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                        turn.prompt_id = Some(event.prompt_id.clone());
+                        let changed = turn.append_text_delta(event.block_index, &payload.text);
+                        if changed {
+                            events.extend(self.turn_delta_events(&event.prompt_id));
+                        }
+                    }
+                }
+            }
+            DaemonEvent::ContentBlockStop(event) => {
+                if event.subagent_handle.is_none() {
+                    if let Some(turn) = self.turns.get_mut(&event.prompt_id) {
+                        turn.close_text_block(event.block_index);
+                    }
+                }
+            }
+            DaemonEvent::ToolCall(event) => {
+                if event.subagent_handle.is_none() {
+                    self.apply_tool_call_event(event, event_ms);
+                    events.extend(self.turn_delta_events(&event.prompt_id));
+                }
+            }
+            DaemonEvent::ToolResult(event) => {
+                if event.subagent_handle.is_none() {
+                    self.apply_tool_result_event(event);
+                    events.extend(self.turn_delta_events(&event.prompt_id));
+                }
+            }
+            DaemonEvent::MessageComplete(event) => {
+                if event.subagent_handle.is_none() {
+                    if let Some(alert) = &event.cache_miss_alert {
+                        self.warm_cache = WarmCacheStatus::UnknownOrCold {
+                            pause_reason: Some(reason_for_alert(alert)),
+                        };
+                    }
+                    // Never collapse here: only turn_outcome_v1 / turn_completed / history confirm.
+                }
+            }
+            DaemonEvent::TurnOutcomeV1(event) => {
+                let ended_ms = parse_rfc3339_ms(&event.ended_at).unwrap_or(event_ms);
+                let completed = is_completed_outcome(&event.outcome);
+                {
+                    let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                    turn.prompt_id = Some(event.prompt_id.clone());
+                    let duration_ms = turn.duration_ms(Some(ended_ms));
+                    turn.ended_at_ms = Some(ended_ms);
+                    turn.completion = completion_from_outcome(
+                        &event.outcome,
+                        event.superseded_by.clone(),
+                        duration_ms,
+                    );
+                    turn.has_outcome = true;
+                }
+                if completed {
+                    self.mark_warm(None, None, ended_ms);
+                }
+                self.live_turn_in_flight = false;
+                events.extend(self.turn_delta_events(&event.prompt_id));
+            }
+            DaemonEvent::SessionIdle(_) => {
+                self.live_turn_in_flight = false;
+            }
+            DaemonEvent::TurnCancelled(event) => {
+                if event.subagent_handle.is_none() {
+                    {
+                        let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                        turn.prompt_id = Some(event.prompt_id.clone());
+                        let duration_ms = turn.duration_ms(Some(event_ms));
+                        turn.ended_at_ms = Some(event_ms);
+                        turn.completion = TurnCompletionState::Cancelled {
+                            duration_ms,
+                            reason: Some(event.reason.clone()),
+                        };
+                        turn.has_outcome = true;
+                    }
+                    self.live_turn_in_flight = false;
+                    events.extend(self.turn_delta_events(&event.prompt_id));
+                }
+            }
+            DaemonEvent::HarnessError(event) => {
+                if event.subagent_handle.is_none() {
+                    {
+                        let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                        turn.prompt_id = Some(event.prompt_id.clone());
+                        let duration_ms = turn.duration_ms(Some(event_ms));
+                        turn.ended_at_ms = Some(event_ms);
+                        turn.completion = TurnCompletionState::Failed {
+                            duration_ms,
+                            error_message: event.reason.clone(),
+                            raw: serde_json::to_value(event).ok(),
+                        };
+                        turn.has_outcome = true;
+                    }
+                    self.last_error = Some(event.reason.clone());
+                    self.live_turn_in_flight = false;
+                    events.extend(self.turn_delta_events(&event.prompt_id));
+                }
+            }
+            DaemonEvent::ModelError(event) => {
+                if event.subagent_handle.is_none() {
+                    self.last_error = Some(
+                        value_to_string(&event.error)
+                            .unwrap_or_else(|| event.error.to_string()),
+                    );
+                }
+            }
+            DaemonEvent::Interrogative(_) | DaemonEvent::AskUserQuestion(_) => {
+                if let Some(pending) =
+                    pending_interrogative_from_event(&envelope.event, emitted_at)
+                {
+                    self.upsert_interrogative(pending);
+                    events.extend(self.interrogatives_updated_event());
+                }
+            }
+            DaemonEvent::InterrogativeWithdrawn(event) => {
+                if self.remove_interrogative(&event.interrogative_id) {
+                    events.extend(self.interrogatives_updated_event());
+                }
+            }
+            DaemonEvent::CacheWarmResultV1(event) => {
+                if event.subagent_handle.is_none() {
+                    let outcome = event.outcome.to_ascii_lowercase();
+                    if matches!(
+                        outcome.as_str(),
+                        "completed" | "succeeded" | "success" | "warmed" | "warm" | "ok"
+                    ) {
+                        self.mark_warm(
+                            Some(event.model.clone()),
+                            event.cached_tokens.map(|tokens| tokens as u64),
+                            event_ms,
+                        );
+                    } else {
+                        self.warm_cache = WarmCacheStatus::UnknownOrCold {
+                            pause_reason: Some(format!("cache_warm_{}", event.outcome)),
+                        };
+                    }
+                }
+            }
+            DaemonEvent::CacheWarmingPausedV1(event) => {
+                if event.subagent_handle.is_none() {
+                    self.warm_cache = WarmCacheStatus::UnknownOrCold {
+                        pause_reason: Some(event.reason.clone()),
+                    };
+                }
+            }
+            DaemonEvent::SessionTitleChanged(event) => {
+                if event.subagent_handle.is_none() {
+                    self.title_override = Some((
+                        event.title.clone(),
+                        event
+                            .title_applied
+                            .unwrap_or(!event.title.is_empty()),
+                    ));
+                    if let Some(sync) = self.sync.as_mut() {
+                        sync.title = Some(event.title.clone());
+                        sync.title_applied = event.title_applied;
+                    }
+                    events.extend(self.header_updated_event());
+                }
+            }
+            DaemonEvent::FacetSwitch(event) => {
+                if event.subagent_handle.is_none() {
+                    if let Some(sync) = self.sync.as_mut() {
+                        sync.selections.facet = event.to_facet.clone();
+                    }
+                    if let Some(state) = self.state.as_mut() {
+                        state.active_facet = event.to_facet.clone();
+                    }
+                    events.extend(self.header_updated_event());
+                }
+            }
+            DaemonEvent::ModelSwitch(event) => {
+                if event.subagent_handle.is_none() {
+                    if let Some(sync) = self.sync.as_mut() {
+                        sync.selections.model = event.to_model.clone();
+                        if event.to_reasoning_effort.is_some() {
+                            sync.selections.effort = event.to_reasoning_effort.clone();
+                        }
+                    }
+                    if let Some(state) = self.state.as_mut() {
+                        state.active_model = Some(event.to_model.clone());
+                    }
+                    events.extend(self.header_updated_event());
+                }
+            }
+            DaemonEvent::ModelOptionsChanged(event) => {
+                if event.subagent_handle.is_none() {
+                    if let Some(sync) = self.sync.as_mut() {
+                        sync.selections.request_options = Some(event.selection.clone());
+                    }
+                    events.extend(self.header_updated_event());
+                }
+            }
+            DaemonEvent::PermissionMonitorSwitch(event) => {
+                if event.subagent_handle.is_none() {
+                    self.permission_monitor =
+                        crate::client::permission_monitor_label(&event.to_monitor);
+                    events.extend(self.header_updated_event());
+                }
+            }
+            DaemonEvent::NotificationAutodrainSwitch(event) => {
+                self.notification_autodrain = event.enabled;
+                events.extend(self.header_updated_event());
+            }
+            DaemonEvent::GoalDriverUpdate(event) => {
+                if event.subagent_handle.is_none() {
+                    if let Some(state) = self.state.as_mut() {
+                        if let Some(goal) = &event.goal {
+                            state.current_goal = Some(goal.clone());
+                        } else if event.transition == "cleared" {
+                            state.current_goal = None;
+                        }
+                    }
+                    events.extend(self.header_updated_event());
+                }
+            }
+            DaemonEvent::JobPromoted(event) => {
+                self.upsert_job_status(&event.job_id, "running");
+                events.extend(self.attached_updated_event());
+            }
+            DaemonEvent::JobCompleted(event) => {
+                self.upsert_job_status(&event.job_id, "completed");
+                events.extend(self.attached_updated_event());
+            }
+            DaemonEvent::JobCancelled(event) => {
+                self.upsert_job_status(&event.job_id, "cancelled");
+                events.extend(self.attached_updated_event());
+            }
+            DaemonEvent::JobUpdated(_) => {
+                self.jobs_refresh_requested = true;
+            }
+            DaemonEvent::SessionRewound(event) => {
+                if event.subagent_handle.is_none() {
+                    let sequence = envelope.seq.unwrap_or(0);
+                    let marker = LifecycleMarkerItem {
+                        id: format!("rewound-{}-{sequence}", event.rewound_to_index),
+                        marker_type: LifecycleMarkerType::SessionRewound,
+                        rewind_target_id: event.rewound_to_prompt_id.clone(),
+                        label: "Session rewound".to_string(),
+                        detail: Some(serde_json::json!({
+                            "rewound_to_index": event.rewound_to_index,
+                            "rewound_to_prompt_id": event.rewound_to_prompt_id,
+                            "reask_submitted_call_id": event.reask_submitted_call_id,
+                        })),
+                    };
+                    events.extend(self.add_marker(marker.id.clone(), marker, true));
+                }
+            }
+            DaemonEvent::DaemonCatalogChanged(_) => {
+                self.catalog_refresh_requested = true;
+            }
+            DaemonEvent::SessionStateChanged(_) => {
+                self.state_refresh_requested = true;
+                self.jobs_refresh_requested = true;
+            }
+            DaemonEvent::SubagentStarted(_)
+            | DaemonEvent::SubagentCompleted(_)
+            | DaemonEvent::SubagentMessaged(_)
+            | DaemonEvent::SubagentModelFailover(_)
+            | DaemonEvent::ServiceStateChanged(_) => {
+                self.jobs_refresh_requested = true;
+            }
+            DaemonEvent::ContextCleared(_) => {
+                self.state_refresh_requested = true;
+            }
+            DaemonEvent::CompactionComplete(_) => {
+                self.state_refresh_requested = true;
+            }
+            _ => {}
+        }
+        events
+    }
+
+    fn apply_tool_call_event(&mut self, event: &ToolCallDaemonEvent, event_ms: i64) {
+        let input = event.input.clone().unwrap_or(serde_json::Value::Null);
+        let detail = tool_detail_from_parts(
+            event.call_id.clone(),
+            event.name.clone(),
+            input,
+            Some(event_ms),
+        );
+        let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+        turn.prompt_id = Some(event.prompt_id.clone());
+        turn.tool_started_ms.insert(event.call_id.clone(), event_ms);
+        turn.push_tool_detail(detail);
+    }
+
+    fn apply_tool_result_event(&mut self, event: &ToolResultDaemonEvent) {
+        let turn = self.ensure_turn(&event.prompt_id, None);
+        turn.prompt_id = Some(event.prompt_id.clone());
+        turn.apply_tool_result_by_id(
+            &event.call_id,
+            event.content.clone(),
+            event.is_error.unwrap_or(false),
+        );
+    }
+
+    fn upsert_job_status(&mut self, handle: &str, status: &str) {
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.handle == handle) {
+            job.status = status.to_string();
+            return;
+        }
+        self.jobs.push(JobSummary {
+            handle: handle.to_string(),
+            parent_handle: None,
+            job_kind: "unknown".to_string(),
+            status: status.to_string(),
+            label: handle.to_string(),
+            command_or_model: None,
+            started_at: None,
+            duration_ms: None,
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // State / jobs / catalog refresh
+    // ------------------------------------------------------------------
+
+    pub fn apply_state_snapshot(
+        &mut self,
+        state: SessionStateSnapshot,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        let incoming = state.pending_interrogatives.clone();
+        self.state = Some(state);
+        let mut events = self.record_unknown_diagnostics(diagnostics);
+        if !incoming.is_empty() {
+            let ids: HashSet<String> = incoming
+                .iter()
+                .filter_map(|event| pending_interrogative_from_event(event, None))
+                .map(|pending| pending.id)
+                .collect();
+            let before = self.interrogatives.clone();
+            self.interrogatives
+                .retain(|interrogative| ids.contains(&interrogative.id));
+            for event in &incoming {
+                if let Some(pending) = pending_interrogative_from_event(event, None) {
+                    if let Some(existing) = self
+                        .interrogatives
+                        .iter_mut()
+                        .find(|existing| existing.id == pending.id)
+                    {
+                        if existing.registered_at.is_none() {
+                            existing.registered_at = pending.registered_at;
+                        }
+                    } else {
+                        self.interrogatives.push(pending);
+                    }
+                }
+            }
+            if before != self.interrogatives {
+                events.extend(self.interrogatives_updated_event());
+            }
+        }
+        events.extend(self.header_updated_event());
+        events.extend(self.attached_updated_event());
+        events.extend(self.catalog_updated_event());
+        events
+    }
+
+    pub fn apply_jobs(&mut self, jobs: Vec<JobSummary>) -> Vec<BridgeEvent> {
+        self.jobs = jobs;
+        self.attached_updated_event()
+    }
+
+    pub fn apply_catalog(
+        &mut self,
+        catalog: DaemonCatalogV1,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        self.catalog = Some(catalog);
+        let mut events = self.record_unknown_diagnostics(diagnostics);
+        events.extend(self.catalog_updated_event());
+        events
+    }
+}
+
+fn catalog_facet_entry(value: &serde_json::Value) -> Option<CatalogFacetEntry> {
+    let name = value
+        .get("name")
+        .or_else(|| value.get("id"))
+        .and_then(serde_json::Value::as_str)?;
+    Some(CatalogFacetEntry {
+        name: name.to_string(),
+        description: value
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        pinned_model: value
+            .get("pinned_model")
+            .or_else(|| value.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn catalog_model_entry(value: &serde_json::Value) -> Option<CatalogModelEntry> {
+    let locator = value
+        .get("locator")
+        .or_else(|| value.get("name"))
+        .or_else(|| value.get("id"))
+        .and_then(serde_json::Value::as_str)?;
+    let reasoning_efforts = value
+        .get("reasoning_efforts")
+        .or_else(|| value.get("reasoningEfforts"))
+        .and_then(serde_json::Value::as_array)
+        .map(|efforts| {
+            efforts
+                .iter()
+                .filter_map(|effort| {
+                    effort
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| effort.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
+                        .or_else(|| effort.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
+                })
+                .collect::<Vec<_>>()
+        });
+    Some(CatalogModelEntry {
+        locator: locator.to_string(),
+        provider: value
+            .get("provider")
+            .or_else(|| value.get("provider_name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        family: value
+            .get("family")
+            .or_else(|| value.get("variant"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        reasoning_efforts,
+        default_reasoning: value
+            .get("default_reasoning")
+            .or_else(|| value.get("default_reasoning_effort"))
+            .or_else(|| value.get("default_effort"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        request_options: value
+            .get("request_options")
+            .cloned()
+            .filter(|options| !options.is_null()),
+    })
+}
+
+fn catalog_model_groups(value: &serde_json::Value) -> Vec<CatalogModelGroupEntry> {
+    let mut groups = Vec::new();
+    if let Some(array) = value.as_array() {
+        for item in array {
+            let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let members = item
+                .get("members")
+                .and_then(serde_json::Value::as_array)
+                .map(|members| {
+                    members
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                });
+            groups.push(CatalogModelGroupEntry {
+                name: name.to_string(),
+                members,
+            });
+        }
+    } else if let Some(object) = value.as_object() {
+        for (name, members_value) in object {
+            let members = match members_value {
+                serde_json::Value::String(member) => Some(vec![member.clone()]),
+                serde_json::Value::Array(items) => Some(
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                ),
+                _ => None,
+            };
+            groups.push(CatalogModelGroupEntry {
+                name: name.clone(),
+                members,
+            });
+        }
+    }
+    groups
+}
+
+/// Best-effort projection of subagent history messages into transcript items.
+pub fn project_subagent_history(
+    handle: &str,
+    raw: &[serde_json::Value],
+) -> pt_bridge::SubagentHistoryResponse {
+    let metadata = SessionMetadata::local(format!("subagent-{handle}"), "");
+    let mut reducer = SessionReducer::new(metadata);
+    for value in raw {
+        if let Ok(item) = serde_json::from_value::<PublicHistoryItemV1>(value.clone()) {
+            let _ = reducer.apply_history_item(&item, false, false);
+        }
+    }
+    let items = reducer.transcript();
+    pt_bridge::SubagentHistoryResponse {
+        handle: handle.to_string(),
+        model: None,
+        subagent_type: None,
+        status: "unknown".to_string(),
+        items,
+    }
+}

@@ -1,0 +1,699 @@
+//! Session baseline loading, dual-stream subscription and automatic resynchronization.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pt_bridge::{
+    BridgeEvent, SessionSummary, SessionViewSnapshot, SnapshotReplaceReason, UnknownWireDiagnostic,
+};
+use pt_wire::{
+    DaemonEventEnvelope, PublicHistoryPageV1, SyncRecordV1, SyncRecordKindV1,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::client::{DaemonClient, Fetched};
+use crate::error::ClientError;
+use crate::reducer::{BaselineInput, SessionMetadata, SessionReducer};
+use crate::sse::WireFrame;
+
+/// Foreground subscriber: owns the reducer and can load baselines or ingest frames directly.
+#[derive(Clone)]
+pub struct SessionSubscriber {
+    client: Arc<DaemonClient>,
+    metadata: SessionMetadata,
+    reducer: Arc<Mutex<SessionReducer>>,
+}
+
+impl SessionSubscriber {
+    pub fn new(client: Arc<DaemonClient>, metadata: SessionMetadata) -> Self {
+        let reducer = SessionReducer::new(metadata.clone());
+        Self {
+            client,
+            metadata,
+            reducer: Arc::new(Mutex::new(reducer)),
+        }
+    }
+
+    pub fn metadata(&self) -> &SessionMetadata {
+        &self.metadata
+    }
+
+    pub fn client(&self) -> &Arc<DaemonClient> {
+        &self.client
+    }
+
+    pub fn set_cache_ttl_ms(&self, cache_ttl_ms: i64) {
+        self.lock_reducer().set_cache_ttl_ms(cache_ttl_ms);
+    }
+
+    fn lock_reducer(&self) -> std::sync::MutexGuard<'_, SessionReducer> {
+        self.reducer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn snapshot(&self) -> SessionViewSnapshot {
+        self.lock_reducer().snapshot()
+    }
+
+    pub fn summary(&self) -> SessionSummary {
+        self.lock_reducer().summary()
+    }
+
+    pub fn cursor(&self) -> String {
+        self.lock_reducer().cursor().to_string()
+    }
+
+    pub fn known_history_count(&self) -> usize {
+        self.lock_reducer().known_history_count()
+    }
+
+    pub fn warm_cache_at(&self, at_ms: i64) -> pt_bridge::WarmCacheStatus {
+        self.lock_reducer().warm_cache_at(at_ms)
+    }
+
+    pub fn take_resync_request(&self) -> Option<(String, SnapshotReplaceReason)> {
+        self.lock_reducer().take_resync_request()
+    }
+
+    pub fn take_state_refresh_request(&self) -> bool {
+        self.lock_reducer().take_state_refresh_request()
+    }
+
+    pub fn take_jobs_refresh_request(&self) -> bool {
+        self.lock_reducer().take_jobs_refresh_request()
+    }
+
+    pub fn take_catalog_refresh_request(&self) -> bool {
+        self.lock_reducer().take_catalog_refresh_request()
+    }
+
+    pub async fn load_baseline(
+        &self,
+        reason: SnapshotReplaceReason,
+    ) -> Result<Vec<BridgeEvent>, ClientError> {
+        let sync = self.client.get_sync().await?;
+        let state = self.client.get_state().await?;
+        let daemon_state = self.client.get_daemon_state().await?;
+        let jobs = self.client.get_jobs().await?;
+
+        let mut history_items = Vec::new();
+        let mut history_diagnostics = Vec::new();
+        let mut checkpoint = "fresh".to_string();
+        for _ in 0..100 {
+            let page = self
+                .client
+                .get_history(Some(checkpoint.as_str()), None, Some(500))
+                .await?;
+            let Fetched {
+                value,
+                diagnostics,
+            } = page;
+            history_diagnostics.extend(diagnostics);
+            history_items.extend(value.items.iter().cloned());
+            match value.next_page {
+                Some(next) => checkpoint = next,
+                None => break,
+            }
+        }
+
+        self.client.set_correlation_from_sync(&sync.value);
+        let input = BaselineInput {
+            sync,
+            state,
+            daemon_state,
+            history_items,
+            history_diagnostics,
+            jobs,
+        };
+        let events = self.lock_reducer().replace_baseline(input, reason);
+        Ok(events)
+    }
+
+    pub async fn resync(&self, reason: SnapshotReplaceReason) -> Result<Vec<BridgeEvent>, ClientError> {
+        self.load_baseline(reason).await
+    }
+
+    pub async fn resync_from_error(
+        &self,
+        error: &ClientError,
+    ) -> Result<Option<Vec<BridgeEvent>>, ClientError> {
+        if matches!(error, ClientError::ResyncRequired { .. }) {
+            Ok(Some(
+                self.load_baseline(SnapshotReplaceReason::Resync).await?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn fetch_history_delta(&self) -> Result<Vec<BridgeEvent>, ClientError> {
+        let offset = self.known_history_count() as u64;
+        let mut events = Vec::new();
+        let mut next_token: Option<String> = None;
+        for page_index in 0..100 {
+            let page: Fetched<PublicHistoryPageV1> = if page_index == 0 {
+                self.client
+                    .get_history(Some("fresh"), Some(offset), Some(500))
+                    .await?
+            } else {
+                let token = next_token.clone().unwrap_or_else(|| "fresh".to_string());
+                self.client
+                    .get_history(Some(token.as_str()), None, Some(500))
+                    .await?
+            };
+            let Fetched {
+                value,
+                diagnostics,
+            } = page;
+            events.extend(
+                self.lock_reducer()
+                    .apply_history_page_incremental(&value, &diagnostics),
+            );
+            match value.next_page {
+                Some(token) => next_token = Some(token),
+                None => break,
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn ingest_sync_record(
+        &self,
+        record: &SyncRecordV1,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        self.lock_reducer().apply_sync_record(record, diagnostics)
+    }
+
+    pub fn ingest_daemon_event(
+        &self,
+        envelope: &DaemonEventEnvelope,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        self.lock_reducer()
+            .apply_daemon_event(envelope, diagnostics)
+    }
+
+    pub fn ingest_unknown_diagnostics(
+        &self,
+        diagnostics: &[UnknownWireDiagnostic],
+    ) -> Vec<BridgeEvent> {
+        self.lock_reducer()
+            .ingest_unknown_diagnostics(diagnostics)
+    }
+
+    pub async fn refresh_state(&self) -> Result<Vec<BridgeEvent>, ClientError> {
+        let page = self.client.get_state().await?;
+        let Fetched {
+            value,
+            diagnostics,
+        } = page;
+        Ok(self
+            .lock_reducer()
+            .apply_state_snapshot(value, &diagnostics))
+    }
+
+    pub async fn refresh_jobs(&self) -> Result<Vec<BridgeEvent>, ClientError> {
+        let jobs = self.client.get_jobs().await?;
+        Ok(self.lock_reducer().apply_jobs(jobs))
+    }
+
+    pub async fn refresh_catalog(&self) -> Result<Vec<BridgeEvent>, ClientError> {
+        let page = self.client.get_daemon_state().await?;
+        let Fetched {
+            value,
+            diagnostics,
+        } = page;
+        Ok(self.lock_reducer().apply_catalog(value, &diagnostics))
+    }
+}
+
+/// Tuning for background subscriptions.
+#[derive(Debug, Clone)]
+pub struct SessionSubscriberConfig {
+    pub cache_ttl_ms: i64,
+    pub reconnect_delay_ms: u64,
+}
+
+impl Default for SessionSubscriberConfig {
+    fn default() -> Self {
+        Self {
+            cache_ttl_ms: 300_000,
+            reconnect_delay_ms: 50,
+        }
+    }
+}
+
+enum SubscriptionControl {
+    Stop,
+    Resync(SnapshotReplaceReason),
+}
+
+enum Inbound {
+    SyncFrame(Box<WireFrame<SyncRecordV1>>),
+    SyncDisconnected { resync: bool },
+    DaemonFrame(Box<WireFrame<DaemonEventEnvelope>>),
+    DaemonDisconnected,
+}
+
+/// Background dual-stream subscription (`/events?after=` + `/events`) with auto-resync.
+pub struct SessionSubscription {
+    subscriber: Arc<SessionSubscriber>,
+    events: mpsc::UnboundedReceiver<BridgeEvent>,
+    control: mpsc::UnboundedSender<SubscriptionControl>,
+    task: JoinHandle<()>,
+}
+
+impl SessionSubscription {
+    pub fn subscriber(&self) -> &SessionSubscriber {
+        &self.subscriber
+    }
+
+    pub fn snapshot(&self) -> SessionViewSnapshot {
+        self.subscriber.snapshot()
+    }
+
+    pub fn summary(&self) -> SessionSummary {
+        self.subscriber.summary()
+    }
+
+    pub fn cursor(&self) -> String {
+        self.subscriber.cursor()
+    }
+
+    pub fn warm_cache_at(&self, at_ms: i64) -> pt_bridge::WarmCacheStatus {
+        self.subscriber.warm_cache_at(at_ms)
+    }
+
+    pub fn try_recv(&mut self) -> Option<BridgeEvent> {
+        self.events.try_recv().ok()
+    }
+
+    pub async fn next_event(&mut self) -> Option<BridgeEvent> {
+        self.events.recv().await
+    }
+
+    pub fn drain_events(&mut self) -> Vec<BridgeEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    pub fn request_resync(&self, reason: SnapshotReplaceReason) {
+        let _ = self.control.send(SubscriptionControl::Resync(reason));
+    }
+
+    pub async fn shutdown(mut self) {
+        let _ = self.control.send(SubscriptionControl::Stop);
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for SessionSubscription {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Fetch the baseline and start the background dual-stream subscription.
+pub async fn start_subscription(
+    client: Arc<DaemonClient>,
+    metadata: SessionMetadata,
+    config: SessionSubscriberConfig,
+) -> Result<SessionSubscription, ClientError> {
+    let subscriber = Arc::new(SessionSubscriber::new(client, metadata));
+    subscriber.set_cache_ttl_ms(config.cache_ttl_ms);
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    let baseline_events = subscriber
+        .load_baseline(SnapshotReplaceReason::Initial)
+        .await?;
+    for event in baseline_events {
+        let _ = events_tx.send(event);
+    }
+    let sync_stream = subscriber
+        .client
+        .open_sync_event_stream(&subscriber.cursor())
+        .await?;
+    let daemon_stream = subscriber.client.open_daemon_event_stream().await?;
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let delay = Duration::from_millis(config.reconnect_delay_ms.max(1));
+    let task = tokio::spawn(run_subscription(
+        subscriber.clone(),
+        events_tx,
+        control_rx,
+        delay,
+        sync_stream,
+        daemon_stream,
+    ));
+    Ok(SessionSubscription {
+        subscriber,
+        events: events_rx,
+        control: control_tx,
+        task,
+    })
+}
+
+fn forward(
+    events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    events: Vec<BridgeEvent>,
+) -> bool {
+    for event in events {
+        if events_tx.send(event).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn spawn_readers(
+    subscriber: &Arc<SessionSubscriber>,
+    inbound_tx: &mpsc::UnboundedSender<Inbound>,
+    delay: Duration,
+) -> (JoinHandle<()>, JoinHandle<()>) {
+    let sync_task = tokio::spawn(sync_reader_loop(
+        subscriber.clone(),
+        inbound_tx.clone(),
+        delay,
+        None,
+    ));
+    let daemon_task = tokio::spawn(daemon_reader_loop(
+        subscriber.clone(),
+        inbound_tx.clone(),
+        delay,
+        None,
+    ));
+    (sync_task, daemon_task)
+}
+
+async fn sync_reader_loop(
+    subscriber: Arc<SessionSubscriber>,
+    inbound_tx: mpsc::UnboundedSender<Inbound>,
+    delay: Duration,
+    initial: Option<crate::sse::SyncEventStream>,
+) {
+    let mut next_stream = initial;
+    loop {
+        if inbound_tx.is_closed() {
+            return;
+        }
+        let opened = match next_stream.take() {
+            Some(stream) => Ok(stream),
+            None => {
+                let cursor = subscriber.cursor();
+                subscriber.client.open_sync_event_stream(&cursor).await
+            }
+        };
+        match opened {
+            Ok(mut stream) => loop {
+                let next = tokio::select! {
+                    _ = inbound_tx.closed() => return,
+                    frame = stream.next_frame() => frame,
+                };
+                match next {
+                    Ok(Some(frame)) => {
+                        if inbound_tx
+                            .send(Inbound::SyncFrame(Box::new(frame)))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = inbound_tx.send(Inbound::SyncDisconnected { resync: false });
+                        return;
+                    }
+                    Err(error) => {
+                        let resync = matches!(error, ClientError::ResyncRequired { .. });
+                        let _ = inbound_tx.send(Inbound::SyncDisconnected { resync });
+                        return;
+                    }
+                }
+            },
+            Err(error) => {
+                let resync = matches!(error, ClientError::ResyncRequired { .. });
+                if resync {
+                    let _ = inbound_tx.send(Inbound::SyncDisconnected { resync: true });
+                    return;
+                }
+                tokio::select! {
+                    _ = inbound_tx.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn daemon_reader_loop(
+    subscriber: Arc<SessionSubscriber>,
+    inbound_tx: mpsc::UnboundedSender<Inbound>,
+    delay: Duration,
+    initial: Option<crate::sse::DaemonEventStream>,
+) {
+    let mut next_stream = initial;
+    loop {
+        if inbound_tx.is_closed() {
+            return;
+        }
+        let opened = match next_stream.take() {
+            Some(stream) => Ok(stream),
+            None => subscriber.client.open_daemon_event_stream().await,
+        };
+        match opened {
+            Ok(mut stream) => loop {
+                let next = tokio::select! {
+                    _ = inbound_tx.closed() => return,
+                    frame = stream.next_frame() => frame,
+                };
+                match next {
+                    Ok(Some(frame)) => {
+                        if inbound_tx
+                            .send(Inbound::DaemonFrame(Box::new(frame)))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        let _ = inbound_tx.send(Inbound::DaemonDisconnected);
+                        return;
+                    }
+                }
+            },
+            Err(_) => {
+                tokio::select! {
+                    _ = inbound_tx.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn do_resync(
+    subscriber: &Arc<SessionSubscriber>,
+    events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    inbound_rx: &mut mpsc::UnboundedReceiver<Inbound>,
+    reason: SnapshotReplaceReason,
+    delay: Duration,
+) -> bool {
+    loop {
+        match subscriber.load_baseline(reason).await {
+            Ok(events) => {
+                if !forward(events_tx, events) {
+                    return false;
+                }
+                break;
+            }
+            Err(_) => {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+    while inbound_rx.try_recv().is_ok() {}
+    true
+}
+
+async fn run_subscription(
+    subscriber: Arc<SessionSubscriber>,
+    events_tx: mpsc::UnboundedSender<BridgeEvent>,
+    mut control_rx: mpsc::UnboundedReceiver<SubscriptionControl>,
+    delay: Duration,
+    sync_stream: crate::sse::SyncEventStream,
+    daemon_stream: crate::sse::DaemonEventStream,
+) {
+    let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
+    let mut sync_task = tokio::spawn(sync_reader_loop(
+        subscriber.clone(),
+        inbound_tx.clone(),
+        delay,
+        Some(sync_stream),
+    ));
+    let mut daemon_task = tokio::spawn(daemon_reader_loop(
+        subscriber.clone(),
+        inbound_tx.clone(),
+        delay,
+        Some(daemon_stream),
+    ));
+
+    loop {
+        let mut resync_reason: Option<SnapshotReplaceReason> = None;
+        tokio::select! {
+            control = control_rx.recv() => match control {
+                None | Some(SubscriptionControl::Stop) => {
+                    sync_task.abort();
+                    daemon_task.abort();
+                    break;
+                }
+                Some(SubscriptionControl::Resync(reason)) => {
+                    resync_reason = Some(reason);
+                }
+            },
+            message = inbound_rx.recv() => match message {
+                None => {
+                    sync_task.abort();
+                    daemon_task.abort();
+                    break;
+                }
+                Some(Inbound::SyncFrame(frame)) => {
+                    let mut events = Vec::new();
+                    let mut history_appended = false;
+                    match *frame {
+                        WireFrame::Decoded(decoded) => {
+                            history_appended = matches!(
+                                &decoded.value.record,
+                                SyncRecordKindV1::HistoryAppended(_)
+                            );
+                            events.extend(subscriber.ingest_sync_record(
+                                &decoded.value,
+                                &decoded.diagnostics,
+                            ));
+                        }
+                        WireFrame::Diagnostic(diagnostic) => {
+                            events.extend(
+                                subscriber.ingest_unknown_diagnostics(&[diagnostic]),
+                            );
+                        }
+                    }
+                    if !forward(&events_tx, events) {
+                        break;
+                    }
+                    if history_appended {
+                        match subscriber.fetch_history_delta().await {
+                            Ok(events) => {
+                                if !forward(&events_tx, events) {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                if matches!(error, ClientError::ResyncRequired { .. }) {
+                                    resync_reason = Some(SnapshotReplaceReason::Resync);
+                                }
+                            }
+                        }
+                    }
+                    if subscriber.take_state_refresh_request() {
+                        if let Ok(events) = subscriber.refresh_state().await {
+                            if !forward(&events_tx, events) {
+                                break;
+                            }
+                        }
+                    }
+                    if subscriber.take_jobs_refresh_request() {
+                        if let Ok(events) = subscriber.refresh_jobs().await {
+                            if !forward(&events_tx, events) {
+                                break;
+                            }
+                        }
+                    }
+                    if subscriber.take_catalog_refresh_request() {
+                        if let Ok(events) = subscriber.refresh_catalog().await {
+                            if !forward(&events_tx, events) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(Inbound::DaemonFrame(frame)) => {
+                    let events = match *frame {
+                        WireFrame::Decoded(decoded) => subscriber.ingest_daemon_event(
+                            &decoded.value,
+                            &decoded.diagnostics,
+                        ),
+                        WireFrame::Diagnostic(diagnostic) => {
+                            subscriber.ingest_unknown_diagnostics(&[diagnostic])
+                        }
+                    };
+                    if !forward(&events_tx, events) {
+                        break;
+                    }
+                    if subscriber.take_state_refresh_request() {
+                        if let Ok(events) = subscriber.refresh_state().await {
+                            if !forward(&events_tx, events) {
+                                break;
+                            }
+                        }
+                    }
+                    if subscriber.take_jobs_refresh_request() {
+                        if let Ok(events) = subscriber.refresh_jobs().await {
+                            if !forward(&events_tx, events) {
+                                break;
+                            }
+                        }
+                    }
+                    if subscriber.take_catalog_refresh_request() {
+                        if let Ok(events) = subscriber.refresh_catalog().await {
+                            if !forward(&events_tx, events) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(Inbound::SyncDisconnected { resync }) => {
+                    sync_task.abort();
+                    if resync {
+                        resync_reason = Some(SnapshotReplaceReason::Resync);
+                    } else {
+                        tokio::time::sleep(delay).await;
+                        sync_task = tokio::spawn(sync_reader_loop(
+                            subscriber.clone(),
+                            inbound_tx.clone(),
+                            delay,
+                            None,
+                        ));
+                    }
+                }
+                Some(Inbound::DaemonDisconnected) => {
+                    daemon_task.abort();
+                    tokio::time::sleep(delay).await;
+                    daemon_task = tokio::spawn(daemon_reader_loop(
+                        subscriber.clone(),
+                        inbound_tx.clone(),
+                        delay,
+                        None,
+                    ));
+                }
+            },
+        }
+
+        if resync_reason.is_none() {
+            if let Some((_, reason)) = subscriber.take_resync_request() {
+                resync_reason = Some(reason);
+            }
+        }
+        if let Some(reason) = resync_reason {
+            sync_task.abort();
+            daemon_task.abort();
+            if !do_resync(&subscriber, &events_tx, &mut inbound_rx, reason, delay).await {
+                break;
+            }
+            let (new_sync, new_daemon) = spawn_readers(&subscriber, &inbound_tx, delay);
+            sync_task = new_sync;
+            daemon_task = new_daemon;
+        }
+    }
+}

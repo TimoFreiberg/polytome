@@ -1,0 +1,875 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pt_bridge::{
+    BridgeEvent, SessionViewSnapshot, SnapshotReplaceReason, TranscriptItem, TranscriptTurn,
+    TurnCompletionState, TurnContentOrderItem, WarmCacheStatus,
+};
+use pt_client::{
+    start_subscription, ClientError, DaemonClient, SessionMetadata, SessionSubscriber,
+    SessionSubscriberConfig, SessionSubscription, ZeroizingToken,
+};
+use pt_sim::{
+    ScriptedInterrogative, ScriptedToolCall, ScriptedTurn, SimConfig, SimDaemon,
+    SimDaemonHandle,
+};
+use pt_wire::{
+    AskUserQuestionReply, BlockDeltaPayload, ContentBlockDeltaDaemonEvent, ContentBlockKind,
+    ContentBlockStartDaemonEvent, ContentBlockStopDaemonEvent, DaemonEvent, HeartbeatSyncRecord,
+    HistoryRewrittenSyncRecord, InterrogativeResponse, ResetRequiredSyncRecord, SyncRecordKindV1,
+    TextDeltaPayload, TurnOutcomeV1DaemonEvent, UnitBlockKind,
+};
+use serde_json::json;
+use tokio::time::Instant;
+
+async fn start_sim(session_id: &str) -> SimDaemonHandle {
+    SimDaemon::start(SimConfig::default().with_session_id(session_id))
+        .await
+        .expect("starts simulator")
+}
+
+fn client_for(handle: &SimDaemonHandle) -> Arc<DaemonClient> {
+    Arc::new(DaemonClient::new(
+        handle.base_url(),
+        ZeroizingToken::new(handle.token()),
+    ))
+}
+
+fn metadata_for(handle: &SimDaemonHandle) -> SessionMetadata {
+    SessionMetadata::local(handle.session_id(), "/tmp/pt-client-test-project")
+}
+
+async fn start_sub(
+    handle: &SimDaemonHandle,
+    config: SessionSubscriberConfig,
+) -> SessionSubscription {
+    start_subscription(client_for(handle), metadata_for(handle), config)
+        .await
+        .expect("starts subscription")
+}
+
+fn find_turn<'a>(snapshot: &'a SessionViewSnapshot, prompt_id: &str) -> Option<&'a TranscriptTurn> {
+    snapshot.transcript.iter().find_map(|item| match item {
+        TranscriptItem::Turn(turn) if turn.prompt_id.as_deref() == Some(prompt_id) => Some(turn),
+        _ => None,
+    })
+}
+
+fn unknown_diagnostics(snapshot: &SessionViewSnapshot) -> Vec<pt_bridge::UnknownWireDiagnostic> {
+    snapshot
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::UnknownWire { diagnostic } => Some(diagnostic.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_for_snapshot<F>(sub: &SessionSubscription, mut predicate: F, label: &str)
+where
+    F: FnMut(&SessionViewSnapshot) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if predicate(&sub.snapshot()) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out waiting for snapshot condition: {label}\nSNAPSHOT={:#?}",
+                sub.snapshot()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_events<F>(
+    sub: &mut SessionSubscription,
+    collected: &mut Vec<BridgeEvent>,
+    mut predicate: F,
+    label: &str,
+) where
+    F: FnMut(&[BridgeEvent]) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        collected.extend(sub.drain_events());
+        if predicate(collected) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for event condition: {label}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_summary<F>(sub: &SessionSubscription, mut predicate: F, label: &str)
+where
+    F: FnMut(&pt_bridge::SessionSummary) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if predicate(&sub.summary()) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for summary condition: {label}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn dual_stream_subscription_groups_activity_and_collapses_only_on_turn_outcome() {
+    let handle = start_sim("0simclient1").await;
+    let mut sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+
+    let mut collected = sub.drain_events();
+    assert!(collected.iter().any(|event| matches!(
+        event,
+        BridgeEvent::SessionSnapshotReplaced {
+            reason: SnapshotReplaceReason::Initial,
+            ..
+        }
+    )));
+
+    let controller = handle.controller();
+    let run = controller.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose_chunks(vec!["Working".to_string(), " on it.".to_string()])
+            .with_tool_call(ScriptedToolCall::new(
+                "shell_exec",
+                json!({"command": "echo hi"}),
+                "hi\n",
+            ))
+            .without_turn_outcome()
+            .leave_open(),
+    );
+    let prompt_id = run.prompt_id.clone();
+
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            find_turn(snapshot, &prompt_id)
+                .map(|turn| {
+                    !turn.activity_groups.is_empty()
+                        && turn.pre_answer_prose.join("") == "Working on it."
+                        && matches!(turn.completion, TurnCompletionState::InProgress { .. })
+                })
+                .unwrap_or(false)
+        },
+        "uncollapsed streaming turn",
+    )
+    .await;
+
+    // Ensure the incremental history fetch has landed so the later manual prose
+    // block cannot be overwritten by an AssistantMessage rebuild.
+    let history_deadline = Instant::now() + Duration::from_secs(8);
+    while sub.subscriber().known_history_count() < 2 {
+        assert!(Instant::now() < history_deadline, "history delta did not arrive");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let snapshot = sub.snapshot();
+    let turn = find_turn(&snapshot, &prompt_id).expect("turn present");
+    assert!(matches!(turn.completion, TurnCompletionState::InProgress { .. }));
+    assert_eq!(turn.pre_answer_prose, vec!["Working on it.".to_string()]);
+    assert_eq!(turn.final_answer_markdown, None);
+    assert_eq!(turn.activity_groups.len(), 1);
+    let group = &turn.activity_groups[0];
+    assert_eq!(group.kind, pt_bridge::ActivityRowKind::Shell);
+    assert_eq!(group.label, "echo hi");
+    assert_eq!(group.items.len(), 1);
+    assert_eq!(group.items[0].status, pt_bridge::ToolInvocationStatus::Ok);
+    assert_eq!(group.items[0].output_text.as_deref(), Some("hi\n"));
+    let order = turn.content_order.as_ref().expect("content order");
+    assert_eq!(order.len(), 2);
+    assert_eq!(order[0], TurnContentOrderItem::Prose { prose_index: 0 });
+    assert_eq!(
+        order[1],
+        TurnContentOrderItem::ActivityGroup {
+            group_id: group.group_id.clone()
+        }
+    );
+
+    // Trailing prose after the tool group must not collapse the turn by itself.
+    controller.emit_daemon_event(DaemonEvent::ContentBlockStart(
+        ContentBlockStartDaemonEvent {
+            block_index: 1,
+            block_type: ContentBlockKind::Text(UnitBlockKind::default()),
+            prompt_id: prompt_id.clone(),
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        },
+    ));
+    controller.emit_daemon_event(DaemonEvent::ContentBlockDelta(
+        ContentBlockDeltaDaemonEvent {
+            block_index: 1,
+            delta: BlockDeltaPayload::Text(TextDeltaPayload {
+                text: "Done.".to_string(),
+                unknown_fields: BTreeMap::new(),
+            }),
+            prompt_id: prompt_id.clone(),
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        },
+    ));
+    controller.emit_daemon_event(DaemonEvent::ContentBlockStop(
+        ContentBlockStopDaemonEvent {
+            block_index: 1,
+            prompt_id: prompt_id.clone(),
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        },
+    ));
+
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            find_turn(snapshot, &prompt_id)
+                .map(|turn| turn.pre_answer_prose.len() == 2)
+                .unwrap_or(false)
+        },
+        "trailing prose block",
+    )
+    .await;
+    let turn = find_turn(&sub.snapshot(), &prompt_id).expect("turn present").clone();
+    assert!(matches!(turn.completion, TurnCompletionState::InProgress { .. }));
+    assert_eq!(turn.final_answer_markdown, None);
+
+    controller.emit_daemon_event(DaemonEvent::TurnOutcomeV1(TurnOutcomeV1DaemonEvent {
+        ended_at: "2099-01-01T00:00:00Z".to_string(),
+        outcome: "completed".to_string(),
+        prompt_id: prompt_id.clone(),
+        superseded_by: None,
+        unknown_fields: BTreeMap::new(),
+    }));
+
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            find_turn(snapshot, &prompt_id)
+                .map(|turn| matches!(turn.completion, TurnCompletionState::CompletedCollapsed { .. }))
+                .unwrap_or(false)
+        },
+        "collapsed turn after turn_outcome_v1",
+    )
+    .await;
+
+    let snapshot = sub.snapshot();
+    let turn = find_turn(&snapshot, &prompt_id).expect("turn present");
+    assert_eq!(turn.final_answer_markdown.as_deref(), Some("Done."));
+    assert_eq!(turn.pre_answer_prose, vec!["Working on it.".to_string()]);
+    match &turn.completion {
+        TurnCompletionState::CompletedCollapsed {
+            duration_ms,
+            superseded_by,
+        } => {
+            assert!(duration_ms.is_some());
+            assert_eq!(superseded_by, &None);
+        }
+        other => panic!("unexpected completion: {other:?}"),
+    }
+    let order = turn.content_order.as_ref().expect("content order");
+    assert_eq!(order.len(), 2);
+    assert_eq!(order[0], TurnContentOrderItem::Prose { prose_index: 0 });
+    assert!(matches!(
+        order[1],
+        TurnContentOrderItem::ActivityGroup { .. }
+    ));
+
+    wait_for_summary(
+        &sub,
+        |summary| matches!(summary.warm_cache, WarmCacheStatus::Warm { .. }),
+        "completed turn marks cache warm",
+    )
+    .await;
+
+    let _ = &mut collected;
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn turn_outcome_edge_cases_superseded_zero_prose_failed_and_cancelled() {
+    let handle = start_sim("0simclient2").await;
+    let mut sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    let _ = sub.drain_events();
+    let controller = handle.controller();
+
+    let superseded = controller.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose("Partial answer")
+            .with_superseded_by("newer-prompt"),
+    );
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            find_turn(snapshot, &superseded.prompt_id)
+                .map(|turn| {
+                    matches!(
+                        &turn.completion,
+                        TurnCompletionState::CompletedCollapsed {
+                            superseded_by: Some(reason),
+                            ..
+                        } if reason == "newer-prompt"
+                    )
+                })
+                .unwrap_or(false)
+        },
+        "superseded turn",
+    )
+    .await;
+
+    let zero = controller.run_scripted_turn(ScriptedTurn::default());
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            find_turn(snapshot, &zero.prompt_id)
+                .map(|turn| {
+                    matches!(
+                        turn.completion,
+                        TurnCompletionState::CompletedCollapsed { .. }
+                    ) && turn.final_answer_markdown.is_none()
+                        && turn.pre_answer_prose.is_empty()
+                        && turn.activity_groups.is_empty()
+                })
+                .unwrap_or(false)
+        },
+        "zero prose turn",
+    )
+    .await;
+
+    let failed = controller.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose("Oops")
+            .with_outcome("failed"),
+    );
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            find_turn(snapshot, &failed.prompt_id)
+                .map(|turn| {
+                    matches!(turn.completion, TurnCompletionState::Failed { .. })
+                        && turn.final_answer_markdown.is_none()
+                        && turn.pre_answer_prose == vec!["Oops".to_string()]
+                })
+                .unwrap_or(false)
+        },
+        "failed turn remains uncollapsed",
+    )
+    .await;
+
+    let cancelled = controller.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_tool_call(ScriptedToolCall::new(
+                "file_read",
+                json!({"path": "/tmp/project/src/sync.rs"}),
+                "contents",
+            ))
+            .with_outcome("cancelled"),
+    );
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            find_turn(snapshot, &cancelled.prompt_id)
+                .map(|turn| {
+                    matches!(turn.completion, TurnCompletionState::Cancelled { .. })
+                        && !turn.activity_groups.is_empty()
+                        && turn.final_answer_markdown.is_none()
+                })
+                .unwrap_or(false)
+        },
+        "cancelled turn keeps activity legible",
+    )
+    .await;
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cursor_too_old_410_triggers_resync_and_snapshot_replacement() {
+    let handle = start_sim("0simclient3").await;
+    let client = client_for(&handle);
+    let subscriber = SessionSubscriber::new(client.clone(), metadata_for(&handle));
+
+    let initial_events = subscriber
+        .load_baseline(SnapshotReplaceReason::Initial)
+        .await
+        .expect("loads baseline");
+    assert!(initial_events.iter().any(|event| matches!(
+        event,
+        BridgeEvent::SessionSnapshotReplaced {
+            reason: SnapshotReplaceReason::Initial,
+            ..
+        }
+    )));
+    assert_eq!(subscriber.cursor(), "0");
+
+    let controller = handle.controller();
+    controller.emit_sync_record(SyncRecordKindV1::Heartbeat(HeartbeatSyncRecord {
+        at: "2026-12-14T10:00:00Z".to_string(),
+        unknown_fields: BTreeMap::new(),
+    }));
+    controller.expire_cursors_before("1");
+
+    let error = client
+        .open_sync_event_stream(&subscriber.cursor())
+        .await
+        .err()
+        .expect("cursor expiry must fail the stream open");
+    assert_eq!(
+        error,
+        ClientError::ResyncRequired {
+            reason: "cursor_too_old".to_string()
+        }
+    );
+
+    let resync_events = subscriber
+        .resync_from_error(&error)
+        .await
+        .expect("resync succeeds")
+        .expect("resync requested");
+    assert!(resync_events.iter().any(|event| matches!(
+        event,
+        BridgeEvent::SessionSnapshotReplaced {
+            reason: SnapshotReplaceReason::Resync,
+            ..
+        }
+    )));
+    assert_eq!(subscriber.cursor(), "1");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn reset_required_and_history_rewritten_trigger_background_resync_events() {
+    let handle = start_sim("0simclient4").await;
+    let mut sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    let mut collected = sub.drain_events();
+    let controller = handle.controller();
+
+    controller.emit_sync_record(SyncRecordKindV1::ResetRequired(ResetRequiredSyncRecord {
+        reason: "test_reset".to_string(),
+        unknown_fields: BTreeMap::new(),
+    }));
+    wait_for_events(
+        &mut sub,
+        &mut collected,
+        |events| {
+            events.iter().any(|event| matches!(
+                event,
+                BridgeEvent::SessionSnapshotReplaced {
+                    reason: SnapshotReplaceReason::Resync,
+                    ..
+                }
+            ))
+        },
+        "resync snapshot replacement",
+    )
+    .await;
+
+    let before = collected.len();
+    controller.emit_sync_record(SyncRecordKindV1::HistoryRewritten(
+        HistoryRewrittenSyncRecord {
+            reason: "rewind".to_string(),
+            unknown_fields: BTreeMap::new(),
+        },
+    ));
+    wait_for_events(
+        &mut sub,
+        &mut collected,
+        |events| {
+            events[before..].iter().any(|event| matches!(
+                event,
+                BridgeEvent::SessionSnapshotReplaced {
+                    reason: SnapshotReplaceReason::Rewind,
+                    ..
+                }
+            ))
+        },
+        "rewind snapshot replacement",
+    )
+    .await;
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn warm_cache_turns_warm_on_cache_event_and_completed_turn_and_cools_on_pause() {
+    let handle = start_sim("0simclient5").await;
+    let mut sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    let _ = sub.drain_events();
+
+    assert!(matches!(
+        sub.summary().warm_cache,
+        WarmCacheStatus::UnknownOrCold { .. }
+    ));
+
+    let controller = handle.controller();
+    controller.emit_cache_warm_result("warm-model", "completed");
+    wait_for_summary(
+        &sub,
+        |summary| {
+            matches!(
+                &summary.warm_cache,
+                WarmCacheStatus::Warm {
+                    cached_tokens: Some(1024),
+                    model,
+                    expires_at_ms,
+                    last_refreshed_at_ms,
+                } if model == "warm-model"
+                    && *expires_at_ms - *last_refreshed_at_ms == 300_000
+            )
+        },
+        "cache warm event",
+    )
+    .await;
+
+    let summary = sub.summary();
+    let refreshed = match summary.warm_cache {
+        WarmCacheStatus::Warm {
+            last_refreshed_at_ms,
+            ..
+        } => last_refreshed_at_ms,
+        other => panic!("expected warm cache, got {other:?}"),
+    };
+    assert_eq!(
+        sub.warm_cache_at(refreshed + 300_000),
+        WarmCacheStatus::UnknownOrCold {
+            pause_reason: Some("cache_ttl_expired".to_string()),
+        }
+    );
+
+    controller.emit_cache_warming_paused("warm-model", "idle");
+    wait_for_summary(
+        &sub,
+        |summary| {
+            matches!(
+                &summary.warm_cache,
+                WarmCacheStatus::UnknownOrCold {
+                    pause_reason: Some(reason)
+                } if reason == "idle"
+            )
+        },
+        "cache warming paused",
+    )
+    .await;
+
+    let run = controller.run_scripted_turn(ScriptedTurn::default().with_prose("Finished"));
+    let mut collected = Vec::new();
+    wait_for_events(
+        &mut sub,
+        &mut collected,
+        |events| {
+            events.iter().any(|event| matches!(
+                event,
+                BridgeEvent::SessionTurnDelta { turn, .. }
+                    if turn.prompt_id.as_deref() == Some(run.prompt_id.as_str())
+                        && matches!(turn.completion, TurnCompletionState::CompletedCollapsed { .. })
+            ))
+        },
+        "completed turn delta",
+    )
+    .await;
+    wait_for_summary(
+        &sub,
+        |summary| matches!(summary.warm_cache, WarmCacheStatus::Warm { .. }),
+        "completed turn refreshes warm cache",
+    )
+    .await;
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_variant_and_unhandled_fields_surface_in_transcript_and_events() {
+    let handle = start_sim("0simclient6").await;
+    let mut sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    let mut collected = sub.drain_events();
+    let controller = handle.controller();
+
+    controller.emit_raw_daemon_event_json(json!({
+        "type": "future_telemetry_ping_v2",
+        "latency_ns": 9900
+    }));
+    controller.emit_raw_daemon_event_json(json!({
+        "type": "heartbeat",
+        "timestamp": "2026-12-14T10:00:00Z",
+        "extra_event_field": 1
+    }));
+    controller.emit_raw_sync_record_json(json!({
+        "type": "future_sync_record_v9",
+        "qubit_count": 64
+    }));
+    controller.emit_raw_sync_record_json(json!({
+        "revision": "ignored",
+        "lineage": "old",
+        "emitted_at": "2026-12-14T10:00:01Z",
+        "extra_envelope_field": true,
+        "record": {
+            "type": "heartbeat",
+            "at": "2026-12-14T10:00:02Z",
+            "extra_record_field": "yes"
+        }
+    }));
+
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            let diagnostics = unknown_diagnostics(snapshot);
+            diagnostics.len() >= 4
+                && diagnostics.iter().any(|diagnostic| {
+                    diagnostic.reason == pt_bridge::UnknownWireReason::UnknownVariant
+                        && diagnostic.wire_type.as_deref() == Some("future_telemetry_ping_v2")
+                })
+                && diagnostics.iter().any(|diagnostic| {
+                    diagnostic.reason == pt_bridge::UnknownWireReason::UnhandledFields
+                        && diagnostic
+                            .unhandled_field_paths
+                            .iter()
+                            .any(|path| path == "event.extra_event_field")
+                })
+                && diagnostics.iter().any(|diagnostic| {
+                    diagnostic.reason == pt_bridge::UnknownWireReason::UnknownVariant
+                        && diagnostic.wire_type.as_deref() == Some("future_sync_record_v9")
+                })
+                && diagnostics.iter().any(|diagnostic| {
+                    diagnostic.reason == pt_bridge::UnknownWireReason::UnhandledFields
+                        && diagnostic
+                            .unhandled_field_paths
+                            .iter()
+                            .any(|path| path == "record.extra_record_field")
+                })
+        },
+        "unknown wire transcript items",
+    )
+    .await;
+
+    wait_for_events(
+        &mut sub,
+        &mut collected,
+        |events| {
+            let unknown_events: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    BridgeEvent::SessionUnknownWire { diagnostic, .. } => Some(diagnostic),
+                    _ => None,
+                })
+                .collect();
+            unknown_events.len() >= 4
+                && unknown_events.iter().any(|diagnostic| {
+                    diagnostic.wire_type.as_deref() == Some("future_telemetry_ping_v2")
+                })
+                && unknown_events.iter().any(|diagnostic| {
+                    diagnostic
+                        .unhandled_field_paths
+                        .iter()
+                        .any(|path| path == "event.extra_event_field")
+                })
+                && unknown_events.iter().any(|diagnostic| {
+                    diagnostic.wire_type.as_deref() == Some("future_sync_record_v9")
+                })
+                && unknown_events.iter().any(|diagnostic| {
+                    diagnostic
+                        .unhandled_field_paths
+                        .iter()
+                        .any(|path| path == "record.extra_record_field")
+                })
+        },
+        "SessionUnknownWire events",
+    )
+    .await;
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn correlated_prompt_retry_conflict_epoch_and_window_expiry() {
+    let handle = start_sim("0simclient7").await;
+    let client = client_for(&handle);
+    let controller = handle.controller();
+
+    let sync = client.get_sync().await.expect("sync");
+    client.set_correlation_from_sync(&sync.value);
+    assert!(client.next_operation_context().is_some());
+    let window = sync.value.operation_window.clone().expect("operation window");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let context = pt_wire::ClientOperationContextV1 {
+        daemon_epoch: sync.value.daemon_epoch.clone(),
+        window: window.token.clone(),
+        operation: operation.clone(),
+    };
+
+    let first = client
+        .prompt_with_operation("hello", Vec::new(), Some(context.clone()))
+        .await
+        .expect("first prompt accepted");
+    let retry = client
+        .prompt_with_operation("hello", Vec::new(), Some(context.clone()))
+        .await
+        .expect("retry returns stored response");
+    assert_eq!(first.prompt_id, retry.prompt_id);
+    assert_eq!(
+        first
+            .operation_result
+            .as_ref()
+            .map(|result| result.operation.as_str()),
+        Some(operation.as_str())
+    );
+
+    let conflict = client
+        .prompt_with_operation("different payload", Vec::new(), Some(context.clone()))
+        .await
+        .expect_err("payload conflict");
+    assert!(matches!(
+        &conflict,
+        ClientError::OperationConflict { code, .. } if code == "operation_payload_conflict"
+    ));
+
+    let wrong_epoch = client
+        .prompt_with_operation(
+            "epoch test",
+            Vec::new(),
+            Some(pt_wire::ClientOperationContextV1 {
+                daemon_epoch: "not-the-epoch".to_string(),
+                window: window.token.clone(),
+                operation: uuid::Uuid::new_v4().to_string(),
+            }),
+        )
+        .await
+        .expect_err("epoch mismatch");
+    assert_eq!(
+        wrong_epoch,
+        ClientError::ResyncRequired {
+            reason: "epoch_mismatch".to_string()
+        }
+    );
+
+    controller.expire_operation_window();
+    let expired = client
+        .prompt_with_operation("expired", Vec::new(), Some(context))
+        .await
+        .expect_err("window expired");
+    assert!(expired.is_operation_expired());
+    match &expired {
+        ClientError::OperationConflict {
+            status, code, ..
+        } => {
+            assert_eq!(*status, 410);
+            assert_eq!(code, "operation_expired");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // A fresh request automatically correlates after refreshing the snapshot.
+    controller.rotate_operation_window();
+    let refreshed = client.get_sync().await.expect("sync refreshed");
+    client.set_correlation_from_sync(&refreshed.value);
+    let auto = client
+        .prompt("auto correlated", Vec::new())
+        .await
+        .expect("auto correlated prompt");
+    assert!(auto.operation_result.is_some());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrogative_projection_and_response_roundtrip() {
+    let handle = start_sim("0simclient8").await;
+    let client = client_for(&handle);
+    let sync = client.get_sync().await.expect("sync");
+    client.set_correlation_from_sync(&sync.value);
+    let mut sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    let _ = sub.drain_events();
+    let controller = handle.controller();
+
+    controller.register_interrogative(
+        ScriptedInterrogative::ask_user_question("Which architecture?").with_id("ask-1"),
+    );
+    controller.register_interrogative(
+        ScriptedInterrogative::plan_handoff("plans/001.md", "Plan 1").with_id("plan-1"),
+    );
+
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            snapshot.interrogatives.len() == 2
+                && snapshot.interrogatives.iter().any(|interrogative| {
+                    interrogative.id == "ask-1"
+                        && interrogative.kind == pt_bridge::InterrogativeKindTag::AskUserQuestion
+                        && interrogative
+                            .payload
+                            .get("questions")
+                            .and_then(|questions| questions.as_array())
+                            .map(|questions| questions.len() == 1)
+                            .unwrap_or(false)
+                })
+                && snapshot.interrogatives.iter().any(|interrogative| {
+                    interrogative.id == "plan-1"
+                        && interrogative.payload.get("question").and_then(|value| value.as_str())
+                            == Some("Hand off plan: Plan 1")
+                        && interrogative.payload.get("text").and_then(|value| value.as_str())
+                            == Some("Hand off plan: Plan 1")
+                        && interrogative
+                            .payload
+                            .get("plan_text")
+                            .and_then(|value| value.as_str())
+                            .map(|text| text.contains("# Plan 1"))
+                            .unwrap_or(false)
+                })
+        },
+        "interrogatives projected with rich payload",
+    )
+    .await;
+
+    let response = client
+        .respond_interrogative(
+            "ask-1",
+            &InterrogativeResponse::AskUserQuestionAnswers {
+                answers: vec![AskUserQuestionReply {
+                    question_id: "q1".to_string(),
+                    selected_option_ids: vec!["opt_a".to_string()],
+                    free_text: None,
+                }],
+            },
+        )
+        .await
+        .expect("response accepted");
+    assert_eq!(response["status"], "resolved");
+    assert_eq!(
+        controller
+            .last_interrogative_response()
+            .map(|(id, _)| id)
+            .as_deref(),
+        Some("ask-1")
+    );
+
+    wait_for_snapshot(
+        &sub,
+        |snapshot| {
+            snapshot.interrogatives.len() == 1
+                && snapshot.interrogatives[0].id == "plan-1"
+        },
+        "resolved interrogative removed",
+    )
+    .await;
+
+    let missing = client
+        .respond_interrogative_value("ask-1", json!({"kind": "cancel"}))
+        .await
+        .expect_err("missing interrogative");
+    assert_eq!(missing.status(), Some(404));
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}

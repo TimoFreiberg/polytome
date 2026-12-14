@@ -1,0 +1,869 @@
+//! SSH remote host supervision: discovery, credential-only-to-RAM handling, tunnels and jj.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use pt_bridge::{JjDiffDocument, JjDiffSpec, SessionSummary, SshHostConfig};
+use pt_client::{DaemonClient, ZeroizingToken};
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::error::FleetError;
+use crate::jj::{get_jj_diff_remote, shell_quote};
+use crate::local::{
+    build_session_summary, parse_credential_json, parse_record_value, parse_session_file,
+    SessionRecord,
+};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Result of one remote SSH command execution.
+#[derive(Debug, Clone, Default)]
+pub struct SshOutput {
+    pub status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Byte stream used for a forwarded TCP connection.
+pub trait TunnelStream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> TunnelStream for T {}
+
+/// Abstract command and tunnel execution used by [`SshHostProvider`].
+pub trait SshRunner: Send + Sync {
+    fn run_command<'a>(
+        &'a self,
+        alias: &'a str,
+        command: &'a str,
+    ) -> BoxFuture<'a, Result<SshOutput, FleetError>>;
+
+    fn open_tunnel<'a>(
+        &'a self,
+        alias: &'a str,
+        remote_port: u16,
+    ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>>;
+}
+
+fn validate_ssh_alias(alias: &str) -> Result<(), FleetError> {
+    if alias.trim().is_empty() {
+        return Err(FleetError::InvalidArgument(
+            "ssh alias must not be empty".to_string(),
+        ));
+    }
+    if alias.contains('\0') || alias.contains('\n') || alias.contains('\r') {
+        return Err(FleetError::InvalidArgument(
+            "ssh alias contains control bytes".to_string(),
+        ));
+    }
+    if alias.starts_with('-') {
+        return Err(FleetError::InvalidArgument(
+            "ssh alias must not start with '-'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+struct ChildGuard {
+    child: Mutex<Option<tokio::process::Child>>,
+}
+
+impl ChildGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        Self {
+            child: Mutex::new(Some(child)),
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut child) = guard.take() {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
+}
+
+struct SystemTunnel {
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    _guard: Arc<ChildGuard>,
+}
+
+impl AsyncRead for SystemTunnel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SystemTunnel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+/// Default runner that spawns the system `ssh` client in `BatchMode=yes`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemSshRunner;
+
+impl SshRunner for SystemSshRunner {
+    fn run_command<'a>(
+        &'a self,
+        alias: &'a str,
+        command: &'a str,
+    ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+        Box::pin(async move {
+            validate_ssh_alias(alias)?;
+            let output = tokio::process::Command::new("ssh")
+                .args(["-o", "BatchMode=yes", alias, command])
+                .output()
+                .await
+                .map_err(|error| FleetError::Spawn(format!("ssh: {error}")))?;
+            Ok(SshOutput {
+                status: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        })
+    }
+
+    fn open_tunnel<'a>(
+        &'a self,
+        alias: &'a str,
+        remote_port: u16,
+    ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+        Box::pin(async move {
+            validate_ssh_alias(alias)?;
+            let mut child = tokio::process::Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-W",
+                    &format!("127.0.0.1:{remote_port}"),
+                    alias,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|error| FleetError::Spawn(format!("ssh tunnel: {error}")))?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| FleetError::Ssh("ssh tunnel stdin unavailable".to_string()))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| FleetError::Ssh("ssh tunnel stdout unavailable".to_string()))?;
+            let guard = Arc::new(ChildGuard::new(child));
+            let tunnel = SystemTunnel {
+                stdin,
+                stdout,
+                _guard: guard,
+            };
+            Ok(Box::new(tunnel) as Box<dyn TunnelStream>)
+        })
+    }
+}
+
+/// An in-memory remote session fixture used by [`MockSshRunner`] tests.
+#[derive(Debug, Clone)]
+pub struct MockRemoteSession {
+    pub session_id: String,
+    pub project_path: String,
+    pub title: String,
+    pub starred: bool,
+    pub model: String,
+    pub facet: String,
+    pub port: u16,
+    pub pid: u32,
+    pub token: String,
+    pub credential_path: String,
+    pub data_path: String,
+}
+
+impl MockRemoteSession {
+    pub fn new(
+        session_id: impl Into<String>,
+        project_path: impl Into<String>,
+        port: u16,
+        token: impl Into<String>,
+    ) -> Self {
+        let session_id = session_id.into();
+        Self {
+            session_id: session_id.clone(),
+            project_path: project_path.into(),
+            title: "Mock remote session".to_string(),
+            starred: false,
+            model: "mock/model".to_string(),
+            facet: "execute".to_string(),
+            port,
+            pid: 4242,
+            token: token.into(),
+            credential_path: format!("/remote/cred/{session_id}.json"),
+            data_path: "~/.local/share/polytoken".to_string(),
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn with_starred(mut self, starred: bool) -> Self {
+        self.starred = starred;
+        self
+    }
+}
+
+#[derive(Debug, Default)]
+struct MockHostState {
+    sessions: Vec<MockRemoteSession>,
+    jj_diff: Option<String>,
+    tunnel_map: HashMap<u16, u16>,
+    fail_next_tunnels: usize,
+}
+
+/// Deterministic `SshRunner` that keeps remote sessions and credentials in memory and
+/// forwards tunnels to local loopback ports.
+#[derive(Debug, Default)]
+pub struct MockSshRunner {
+    hosts: Mutex<HashMap<String, MockHostState>>,
+}
+
+impl MockSshRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_host<R>(&self, alias: &str, f: impl FnOnce(&mut MockHostState) -> R) -> R {
+        let mut hosts = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = hosts.entry(alias.to_string()).or_default();
+        f(host)
+    }
+
+    pub fn add_session(&self, alias: &str, session: MockRemoteSession) {
+        self.with_host(alias, |host| host.sessions.push(session));
+    }
+
+    pub fn set_jj_diff(&self, alias: &str, raw_diff: impl Into<String>) {
+        self.with_host(alias, |host| host.jj_diff = Some(raw_diff.into()));
+    }
+
+    pub fn set_tunnel_port(&self, alias: &str, remote_port: u16, local_port: u16) {
+        self.with_host(alias, |host| {
+            host.tunnel_map.insert(remote_port, local_port);
+        });
+    }
+
+    pub fn fail_next_tunnels(&self, alias: &str, count: usize) {
+        self.with_host(alias, |host| host.fail_next_tunnels = count);
+    }
+}
+
+fn render_mock_discovery(sessions: &[MockRemoteSession]) -> String {
+    let mut sorted = sessions.to_vec();
+    sorted.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+    let mut out = String::new();
+    for session in sorted {
+        let session_json = json!({
+            "version": 2,
+            "session_id": session.session_id,
+            "project_path": session.project_path,
+            "created_at": "2026-12-14T10:00:00Z",
+            "last_activity_at": "2026-12-14T10:00:00Z",
+            "usage_tracking": true,
+            "first_user_activity_at": Value::Null,
+            "last_user_message_preview": "",
+            "initial_model_name": session.model,
+            "initial_facet": { "name": session.facet },
+            "harness_type": "mock",
+            "inferred_title": session.title,
+            "parent_session_id": { "kind": "standalone" },
+            "starred": session.starred,
+        });
+        let record = json!({
+            "session_id": session.session_id,
+            "pid": session.pid,
+            "process_start_token": 1,
+            "port": session.port,
+            "project_path": session.project_path,
+            "parent_session_id": { "kind": "standalone" },
+            "started_at": "2026-12-14T10:00:00Z",
+            "last_heartbeat_at": "2026-12-14T10:00:00Z",
+            "model": session.model,
+            "session_title": session.title,
+            "credential_file_path": session.credential_path,
+        });
+        let credential = json!({
+            "version": 1,
+            "kind": "polytoken-daemon-credential",
+            "token": session.token,
+        });
+        out.push_str(&format!("===SESSION {}\n", session.session_id));
+        out.push_str("===SESSION_JSON\n");
+        out.push_str(&serde_json::to_string(&session_json).unwrap_or_else(|_| "{}".to_string()));
+        out.push_str("\n===RECORD_JSON\n");
+        out.push_str(&serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_string()));
+        out.push_str("\n===CREDENTIAL_JSON\n");
+        out.push_str(
+            &serde_json::to_string(&credential).unwrap_or_else(|_| "{}".to_string()),
+        );
+        out.push_str("\n===END\n");
+    }
+    out
+}
+
+impl SshRunner for MockSshRunner {
+    fn run_command<'a>(
+        &'a self,
+        alias: &'a str,
+        command: &'a str,
+    ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+        Box::pin(async move {
+            validate_ssh_alias(alias)?;
+            let hosts = self
+                .hosts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(host) = hosts.get(alias) else {
+                return Ok(SshOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("unknown mock ssh host: {alias}"),
+                });
+            };
+            if command.contains("===SESSION") {
+                return Ok(SshOutput {
+                    status: Some(0),
+                    stdout: render_mock_discovery(&host.sessions),
+                    stderr: String::new(),
+                });
+            }
+            if command.contains("--no-pager") {
+                return Ok(SshOutput {
+                    status: Some(0),
+                    stdout: host.jj_diff.clone().unwrap_or_default(),
+                    stderr: String::new(),
+                });
+            }
+            if command.contains(" new --no-attach") || command.contains(" continue ") {
+                return Ok(SshOutput {
+                    status: Some(0),
+                    stdout: "session_id=000001-mock\nport=4000\n".to_string(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(SshOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
+    }
+
+    fn open_tunnel<'a>(
+        &'a self,
+        alias: &'a str,
+        remote_port: u16,
+    ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+        Box::pin(async move {
+            validate_ssh_alias(alias)?;
+            let target_port = {
+                let mut hosts = self
+                    .hosts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(host) = hosts.get_mut(alias) else {
+                    return Err(FleetError::Ssh(format!("unknown mock ssh host: {alias}")));
+                };
+                if host.fail_next_tunnels > 0 {
+                    host.fail_next_tunnels -= 1;
+                    return Err(FleetError::Ssh(format!(
+                        "simulated tunnel failure for {alias}:{remote_port}"
+                    )));
+                }
+                host.tunnel_map.get(&remote_port).copied().unwrap_or(remote_port)
+            };
+            let stream = TcpStream::connect(("127.0.0.1", target_port))
+                .await
+                .map_err(|error| {
+                    FleetError::Ssh(format!(
+                        "mock tunnel connect {alias}:{remote_port}: {error}"
+                    ))
+                })?;
+            let _ = stream.set_nodelay(true);
+            Ok(Box::new(stream) as Box<dyn TunnelStream>)
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SshDiscoveredSession {
+    pub host_id: String,
+    pub config: SshHostConfig,
+    pub summary: SessionSummary,
+    pub record: Option<SessionRecord>,
+    pub credential: Option<ZeroizingToken>,
+}
+
+impl SshDiscoveredSession {
+    pub fn session_id(&self) -> &str {
+        &self.summary.session_id
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.record.as_ref().and_then(|record| record.port)
+    }
+
+    pub fn token(&self) -> Option<&ZeroizingToken> {
+        self.credential.as_ref()
+    }
+}
+
+struct RemoteBlock {
+    session_id: String,
+    session_json: String,
+    record_json: String,
+    credential_json: String,
+}
+
+fn parse_discovery_blocks(stdout: &str) -> Result<Vec<RemoteBlock>, FleetError> {
+    #[derive(Clone, Copy)]
+    enum Section {
+        SessionJson,
+        RecordJson,
+        CredentialJson,
+        Other,
+    }
+    let mut blocks = Vec::new();
+    let mut current: Option<RemoteBlock> = None;
+    let mut section = Section::Other;
+    let flush = |current: &mut Option<RemoteBlock>, blocks: &mut Vec<RemoteBlock>| {
+        if let Some(block) = current.take() {
+            if !block.session_id.is_empty() {
+                blocks.push(block);
+            }
+        }
+    };
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("===SESSION ") {
+            flush(&mut current, &mut blocks);
+            current = Some(RemoteBlock {
+                session_id: rest.trim().to_string(),
+                session_json: String::new(),
+                record_json: String::new(),
+                credential_json: String::new(),
+            });
+            section = Section::Other;
+        } else if line == "===SESSION_JSON" {
+            section = Section::SessionJson;
+        } else if line == "===RECORD_JSON" {
+            section = Section::RecordJson;
+        } else if line == "===CREDENTIAL_JSON" {
+            section = Section::CredentialJson;
+        } else if line == "===END" {
+            flush(&mut current, &mut blocks);
+            section = Section::Other;
+        } else if let Some(block) = current.as_mut() {
+            match section {
+                Section::SessionJson => {
+                    block.session_json.push_str(line);
+                    block.session_json.push('\n');
+                }
+                Section::RecordJson => {
+                    block.record_json.push_str(line);
+                    block.record_json.push('\n');
+                }
+                Section::CredentialJson => {
+                    block.credential_json.push_str(line);
+                    block.credential_json.push('\n');
+                }
+                Section::Other => {}
+            }
+        }
+    }
+    flush(&mut current, &mut blocks);
+    Ok(blocks)
+}
+
+fn extract_output_field(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(position) = line.find(key) {
+            let rest = &line[position + key.len()..];
+            let rest = rest.trim_start_matches(['=', ':', ' ', '"']);
+            let value: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// An on-demand local TCP loopback tunnel forwarding to a remote HTTP port over SSH.
+pub struct LocalTunnel {
+    local_addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    handle: JoinHandle<()>,
+}
+
+impl LocalTunnel {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_addr.port()
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.local_addr)
+    }
+
+    pub async fn close(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        let _ = (&mut self.handle).await;
+    }
+}
+
+impl Drop for LocalTunnel {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        self.handle.abort();
+    }
+}
+
+/// Per-host SSH supervisor.
+#[derive(Clone)]
+pub struct SshHostProvider {
+    config: SshHostConfig,
+    runner: Arc<dyn SshRunner>,
+    tunnel_open_attempts: usize,
+}
+
+impl SshHostProvider {
+    pub fn new(config: SshHostConfig, runner: Arc<dyn SshRunner>) -> Self {
+        Self {
+            config,
+            runner,
+            tunnel_open_attempts: 3,
+        }
+    }
+
+    pub fn with_system(config: SshHostConfig) -> Self {
+        Self::new(config, Arc::new(SystemSshRunner))
+    }
+
+    pub fn config(&self) -> &SshHostConfig {
+        &self.config
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.config.alias
+    }
+
+    pub fn polytoken_bin(&self) -> &str {
+        self.config
+            .polytoken_bin
+            .as_deref()
+            .unwrap_or("polytoken")
+    }
+
+    pub fn data_path(&self) -> &str {
+        self.config
+            .data_path
+            .as_deref()
+            .unwrap_or("~/.local/share/polytoken")
+    }
+
+    pub fn with_tunnel_open_attempts(mut self, attempts: usize) -> Self {
+        self.tunnel_open_attempts = attempts.max(1);
+        self
+    }
+
+    fn discovery_command(&self) -> String {
+        let sessions_root = format!("{}/sessions-v1", self.data_path().trim_end_matches('/'));
+        let mut script = String::new();
+        script.push_str("sessions_root=");
+        script.push_str(&shell_quote(&sessions_root));
+        script.push_str(
+            "; for d in \"$sessions_root\"/*; do [ -d \"$d\" ] || continue; printf '===SESSION %s\\n' \"$(basename \"$d\")\"; printf '===SESSION_JSON\\n'; [ -f \"$d/session.json\" ] && cat \"$d/session.json\"; printf '\\n===RECORD_JSON\\n'; [ -f \"$d/record.json\" ] && cat \"$d/record.json\"; printf '\\n===CREDENTIAL_JSON\\n'; cred=\"\"; if [ -f \"$d/record.json\" ]; then cred=$(sed -n 's/.*\"credential_file_path\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$d/record.json\" | head -n 1); fi; if [ -z \"$cred\" ]; then cred=\"$d/credential.json\"; fi; if [ -f \"$cred\" ]; then cat \"$cred\"; fi; printf '\\n===END\\n'; done",
+        );
+        script
+    }
+
+    pub async fn discover_sessions(&self) -> Result<Vec<SshDiscoveredSession>, FleetError> {
+        let command = self.discovery_command();
+        let output = self
+            .runner
+            .run_command(&self.config.alias, &command)
+            .await?;
+        if output.status != Some(0) {
+            return Err(FleetError::Ssh(format!(
+                "remote discovery on {} failed: {}",
+                self.config.alias,
+                output.stderr.trim()
+            )));
+        }
+        let blocks = parse_discovery_blocks(&output.stdout)?;
+        let mut sessions = Vec::new();
+        for block in blocks {
+            let session_value: Option<Value> = if block.session_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str(&block.session_json).ok()
+            };
+            let session_meta = session_value.as_ref().map(parse_session_file);
+            let record = if block.record_json.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Value>(&block.record_json)
+                    .ok()
+                    .map(|value| parse_record_value(&value))
+            };
+            let credential = if block.credential_json.trim().is_empty() {
+                None
+            } else {
+                parse_credential_json(
+                    &block.credential_json,
+                    &format!("{}:{}", self.config.alias, block.session_id),
+                )
+                .ok()
+            };
+            let live = record.as_ref().and_then(|record| record.port).is_some()
+                && credential.is_some();
+            let session_dir = PathBuf::from(&block.session_id);
+            let summary = build_session_summary(
+                self.host_id(),
+                Some(self.host_id()),
+                Some(&session_dir),
+                session_meta.as_ref(),
+                record.as_ref(),
+                live,
+            );
+            sessions.push(SshDiscoveredSession {
+                host_id: self.host_id().to_string(),
+                config: self.config.clone(),
+                summary,
+                record,
+                credential,
+            });
+        }
+        Ok(sessions)
+    }
+
+    pub async fn open_tunnel(&self, remote_port: u16) -> Result<LocalTunnel, FleetError> {
+        validate_ssh_alias(&self.config.alias)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let runner = self.runner.clone();
+        let alias = self.config.alias.clone();
+        let attempts = self.tunnel_open_attempts;
+        let handle = tokio::spawn(async move {
+            let mut shutdown = shutdown_rx;
+            let mut tasks = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut local, _peer)) = accepted else { break; };
+                        let runner = runner.clone();
+                        let alias = alias.clone();
+                        tasks.spawn(async move {
+                            for attempt in 0..attempts {
+                                match runner.open_tunnel(&alias, remote_port).await {
+                                    Ok(mut remote) => {
+                                        let _ = tokio::io::copy_bidirectional(&mut local, &mut *remote).await;
+                                        return;
+                                    }
+                                    Err(_) if attempt + 1 < attempts => {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            tasks.abort_all();
+        });
+        Ok(LocalTunnel {
+            local_addr,
+            shutdown: Some(shutdown_tx),
+            handle,
+        })
+    }
+
+    pub async fn daemon_client_for(
+        &self,
+        session: &SshDiscoveredSession,
+    ) -> Result<(Arc<DaemonClient>, LocalTunnel), FleetError> {
+        let port = session.port().ok_or_else(|| {
+            FleetError::Ssh(format!(
+                "remote session {} has no daemon port",
+                session.session_id()
+            ))
+        })?;
+        let token = session.credential.clone().ok_or_else(|| FleetError::Credential {
+            path: format!("{}:{}", self.config.alias, session.session_id()),
+            reason: "remote credential is unavailable".to_string(),
+        })?;
+        let tunnel = self.open_tunnel(port).await?;
+        let client = Arc::new(DaemonClient::new(tunnel.base_url(), token));
+        Ok((client, tunnel))
+    }
+
+    pub async fn create_session(
+        &self,
+        project_path: &str,
+        model: Option<&str>,
+        facet: Option<&str>,
+        initial_prompt: Option<&str>,
+    ) -> Result<SshDiscoveredSession, FleetError> {
+        let mut command = format!(
+            "cd {} && POLYTOKEN_DATA_PATH={} {} --working-dir {} new --no-attach",
+            shell_quote(project_path),
+            shell_quote(self.data_path()),
+            shell_quote(self.polytoken_bin()),
+            shell_quote(project_path),
+        );
+        if let Some(model) = model {
+            command.push_str(" --model ");
+            command.push_str(&shell_quote(model));
+        }
+        if let Some(facet) = facet {
+            command.push_str(" --facet ");
+            command.push_str(&shell_quote(facet));
+        }
+        if let Some(prompt) = initial_prompt {
+            command.push_str(" --prompt ");
+            command.push_str(&shell_quote(prompt));
+        }
+        let output = self
+            .runner
+            .run_command(&self.config.alias, &command)
+            .await?;
+        if output.status != Some(0) {
+            return Err(FleetError::Ssh(format!(
+                "remote new session on {} failed: {}",
+                self.config.alias,
+                output.stderr.trim()
+            )));
+        }
+        let session_id = extract_output_field(&output.stdout, "session_id")
+            .or_else(|| extract_output_field(&output.stderr, "session_id"));
+        let sessions = self.discover_sessions().await?;
+        if let Some(session_id) = session_id {
+            if let Some(session) = sessions
+                .into_iter()
+                .find(|session| session.session_id() == session_id)
+            {
+                return Ok(session);
+            }
+            return Err(FleetError::Timeout(format!(
+                "remote session {session_id} was not discovered"
+            )));
+        }
+        sessions.into_iter().next().ok_or_else(|| {
+            FleetError::Timeout("no remote session appeared after new".to_string())
+        })
+    }
+
+    pub async fn resume_session(
+        &self,
+        session_id: &str,
+    ) -> Result<SshDiscoveredSession, FleetError> {
+        let command = format!(
+            "POLYTOKEN_DATA_PATH={} {} continue {} --no-attach",
+            shell_quote(self.data_path()),
+            shell_quote(self.polytoken_bin()),
+            shell_quote(session_id),
+        );
+        let output = self
+            .runner
+            .run_command(&self.config.alias, &command)
+            .await?;
+        if output.status != Some(0) {
+            return Err(FleetError::Ssh(format!(
+                "remote continue {session_id} on {} failed: {}",
+                self.config.alias,
+                output.stderr.trim()
+            )));
+        }
+        let sessions = self.discover_sessions().await?;
+        sessions
+            .into_iter()
+            .find(|session| session.session_id() == session_id)
+            .ok_or_else(|| {
+                FleetError::Timeout(format!(
+                    "remote session {session_id} was not discovered after continue"
+                ))
+            })
+    }
+
+    pub async fn jj_diff(
+        &self,
+        repo_cwd: &str,
+        spec: &JjDiffSpec,
+        paths: Option<&[String]>,
+    ) -> Result<JjDiffDocument, FleetError> {
+        get_jj_diff_remote(
+            self.runner.as_ref(),
+            &self.config.alias,
+            repo_cwd,
+            spec,
+            paths,
+        )
+        .await
+    }
+}

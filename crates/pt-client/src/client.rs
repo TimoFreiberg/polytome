@@ -1,0 +1,1745 @@
+//! HTTP + SSE client for the Polytoken 0.10.3 daemon API.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pt_bridge::{
+    Base64ImageInput, CompactContextResponse, EffectiveToolsBridgeResponse, FeedbackArtifactEntry,
+    FeedbackArtifactListResponse, JobDetailResponse, JobOutputStream, JobOutputResponse,
+    JobResultResponse, JobSummary, LocalShellResponse, LspStatusBridgeResponse, McpControlAction,
+    McpControlResponse, ReadAttachmentResponse, ReadLocalImageResponse, ReadVfsResponse,
+    ReloadDaemonResponse, SearchSessionFilesResponse, SessionSearchEntry,
+    SessionSearchEntryKind, SetAutodrainResponse, SubagentHistoryResponse,
+    SubmitFeedbackReportResponse, ToggleStarResponse, VfsDirectoryEntry, VfsNodeKind,
+};
+use pt_wire::{
+    ClientOperationContextV1, DaemonCatalogV1, GoalStatusResponse, HealthResponse,
+    InterrogativeResponse, PluginStatusEntry, PluginsStatusResponse, PromptAccepted,
+    PromptImagePart, PublicHistoryPageV1, SessionStateSnapshot, SessionSyncSnapshotV1,
+    SyncSummaryV1, VersionResponse, WireStrict,
+};
+use reqwest::{Method, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use crate::error::ClientError;
+use crate::sse::{DaemonEventStream, SyncEventStream};
+use crate::token::ZeroizingToken;
+
+/// A strict-decoded response together with any unknown-wire diagnostics collected while
+/// decoding it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetched<T> {
+    pub value: T,
+    pub diagnostics: Vec<pt_wire::UnknownWireDiagnostic>,
+}
+
+/// Raw non-JSON response body for plugin HTTP proxy requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginHttpResponse {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct CorrelationState {
+    daemon_epoch: Option<String>,
+    window: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct DaemonClient {
+    base_url: String,
+    token: ZeroizingToken,
+    http: reqwest::Client,
+    correlation: Arc<Mutex<CorrelationState>>,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DaemonClient")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token)
+            .finish()
+    }
+}
+
+type QueryPairs = Vec<(String, String)>;
+
+fn query(pairs: Vec<(&str, String)>) -> QueryPairs {
+    pairs
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect()
+}
+
+pub(crate) fn encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+fn encode_path(path: &str) -> String {
+    path.split('/')
+        .map(encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn normalize_vfs_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let stripped = trimmed.strip_prefix("polytoken://").unwrap_or(trimmed);
+    stripped.trim_matches('/').to_string()
+}
+
+fn looks_like_file(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .map(|name| name.contains('.'))
+        .unwrap_or(false)
+}
+
+fn transport_error(error: reqwest::Error) -> ClientError {
+    ClientError::Transport(error.to_string())
+}
+
+fn parse_error_body(status: u16, bytes: &[u8]) -> ClientError {
+    let parsed: Option<Value> = serde_json::from_slice(bytes).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|value| value.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http_{status}"));
+    let message = parsed
+        .as_ref()
+        .and_then(|value| value.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let text = String::from_utf8_lossy(bytes).trim().to_string();
+            if text.is_empty() {
+                StatusCode::from_u16(status)
+                    .ok()
+                    .and_then(|code| code.canonical_reason())
+                    .unwrap_or("request failed")
+                    .to_string()
+            } else {
+                text
+            }
+        });
+    match status {
+        401 => ClientError::Unauthorized(message),
+        410 if code == "cursor_too_old" || code == "checkpoint_expired" => {
+            ClientError::ResyncRequired { reason: code }
+        }
+        409 if code == "epoch_mismatch" => ClientError::ResyncRequired { reason: code },
+        409 | 410 => ClientError::OperationConflict {
+            status,
+            code,
+            message,
+        },
+        _ => ClientError::Http {
+            status,
+            code,
+            message,
+        },
+    }
+}
+
+fn decode_json_value(bytes: &[u8]) -> Result<Value, ClientError> {
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(bytes).map_err(|error| ClientError::Decode(error.to_string()))
+}
+
+fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ClientError> {
+    serde_json::from_slice(bytes).map_err(|error| ClientError::Decode(error.to_string()))
+}
+
+fn decode_strict_fetched<T: DeserializeOwned + WireStrict>(
+    stream: pt_wire::WireStreamKind,
+    bytes: &[u8],
+) -> Result<Fetched<T>, ClientError> {
+    let raw = String::from_utf8_lossy(bytes);
+    match pt_wire::decode_strict::<T>(stream, raw.as_ref()) {
+        Ok(decoded) => Ok(Fetched {
+            value: decoded.value,
+            diagnostics: decoded.diagnostics,
+        }),
+        Err(diagnostic) => Err(ClientError::Decode(format!(
+            "{} ({})",
+            diagnostic.reason.as_str(),
+            diagnostic.wire_type.unwrap_or_else(|| "unknown".to_string())
+        ))),
+    }
+}
+
+fn job_status_string(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_string();
+    }
+    value
+        .get("status")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("state").and_then(Value::as_str))
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+pub fn job_summary_from_value(value: &Value) -> Option<JobSummary> {
+    let handle = value.get("handle").and_then(Value::as_str)?.to_string();
+    let tool_name = value
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let job_kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or(tool_name)
+        .to_string();
+    let status = value
+        .get("status")
+        .map(job_status_string)
+        .unwrap_or_else(|| "unknown".to_string());
+    let command_line = value
+        .get("command_line")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let label = command_line
+        .clone()
+        .or_else(|| {
+            value
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            if !tool_name.is_empty() {
+                tool_name.to_string()
+            } else if !job_kind.is_empty() {
+                job_kind.clone()
+            } else {
+                handle.clone()
+            }
+        });
+    let parent_handle = value
+        .get("parent_handle")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("parent")
+                .and_then(|parent| parent.get("handle"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    let started_at = value
+        .get("started_at")
+        .or_else(|| value.get("created_at"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let duration_ms = value.get("duration_ms").and_then(Value::as_u64);
+    Some(JobSummary {
+        handle,
+        parent_handle,
+        job_kind,
+        status,
+        label,
+        command_or_model: command_line.or(model),
+        started_at,
+        duration_ms,
+    })
+}
+
+fn project_job_detail(value: &Value, handle: &str) -> JobDetailResponse {
+    let job = job_summary_from_value(value).unwrap_or_else(|| JobSummary {
+        handle: handle.to_string(),
+        parent_handle: None,
+        job_kind: value
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        status: value
+            .get("status")
+            .map(job_status_string)
+            .unwrap_or_else(|| "unknown".to_string()),
+        label: handle.to_string(),
+        command_or_model: None,
+        started_at: None,
+        duration_ms: None,
+    });
+    let status_object = value.get("status").filter(|status| status.is_object());
+    let cwd = value
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let exit_code = value
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            status_object
+                .and_then(|status| status.get("exit_code"))
+                .and_then(Value::as_i64)
+        })
+        .map(|code| code as i32);
+    let outcome = value
+        .get("outcome")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| status_object.map(job_status_string));
+    let error = value
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            status_object
+                .and_then(|status| status.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    let children = value
+        .get("children")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(job_summary_from_value)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    JobDetailResponse {
+        job,
+        cwd,
+        exit_code,
+        outcome,
+        error,
+        children,
+        raw: Some(value.clone()),
+    }
+}
+
+impl DaemonClient {
+    pub fn new(base_url: impl Into<String>, token: ZeroizingToken) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            base_url,
+            token,
+            http,
+            correlation: Arc::new(Mutex::new(CorrelationState::default())),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn token(&self) -> &ZeroizingToken {
+        &self.token
+    }
+
+    pub fn set_correlation(&self, daemon_epoch: Option<String>, operation_window: Option<String>) {
+        let mut state = self
+            .correlation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.daemon_epoch = daemon_epoch;
+        state.window = operation_window;
+    }
+
+    pub fn set_correlation_from_sync(&self, sync: &SessionSyncSnapshotV1) {
+        let window = sync
+            .operation_window
+            .as_ref()
+            .map(|window| window.token.clone());
+        self.set_correlation(Some(sync.daemon_epoch.clone()), window);
+    }
+
+    pub fn next_operation_context(&self) -> Option<ClientOperationContextV1> {
+        let state = self
+            .correlation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let epoch = state.daemon_epoch.clone()?;
+        let window = state.window.clone()?;
+        if epoch.is_empty() || window.is_empty() {
+            return None;
+        }
+        Some(ClientOperationContextV1 {
+            daemon_epoch: epoch,
+            window,
+            operation: Uuid::new_v4().to_string(),
+        })
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &QueryPairs,
+        body: Option<&Value>,
+    ) -> Result<Response, ClientError> {
+        let url = format!("{}{}", self.base_url, path);
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(self.token.expose());
+        if !query.is_empty() {
+            request = request.query(query);
+        }
+        if let Some(body) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(body)
+                        .map_err(|error| ClientError::Decode(error.to_string()))?,
+                );
+        }
+        request.send().await.map_err(transport_error)
+    }
+
+    async fn check(response: Response) -> Result<Response, ClientError> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        let bytes = response.bytes().await.unwrap_or_default();
+        Err(parse_error_body(status, &bytes))
+    }
+
+    async fn bytes(
+        &self,
+        method: Method,
+        path: &str,
+        query: &QueryPairs,
+        body: Option<&Value>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let response = Self::check(self.send(method, path, query, body).await?).await?;
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(transport_error)
+    }
+
+    async fn value(
+        &self,
+        method: Method,
+        path: &str,
+        query: &QueryPairs,
+        body: Option<&Value>,
+    ) -> Result<Value, ClientError> {
+        let bytes = self.bytes(method, path, query, body).await?;
+        decode_json_value(&bytes)
+    }
+
+    async fn get_value(&self, path: &str, query: &QueryPairs) -> Result<Value, ClientError> {
+        self.value(Method::GET, path, query, None).await
+    }
+
+    async fn post_value(&self, path: &str, body: Option<&Value>) -> Result<Value, ClientError> {
+        self.value(Method::POST, path, &Vec::new(), body).await
+    }
+
+    async fn strict_get<T: DeserializeOwned + WireStrict>(
+        &self,
+        path: &str,
+        query: &QueryPairs,
+        stream: pt_wire::WireStreamKind,
+    ) -> Result<Fetched<T>, ClientError> {
+        let bytes = self.bytes(Method::GET, path, query, None).await?;
+        decode_strict_fetched(stream, &bytes)
+    }
+
+    // ------------------------------------------------------------------
+    // Read endpoints
+    // ------------------------------------------------------------------
+
+    pub async fn get_health(&self) -> Result<HealthResponse, ClientError> {
+        let bytes = self
+            .bytes(Method::GET, "/health", &Vec::new(), None)
+            .await?;
+        if let Ok(parsed) = decode_json::<HealthResponse>(&bytes) {
+            return Ok(parsed);
+        }
+        let value = decode_json_value(&bytes)?;
+        parse_health_value(&value).ok_or_else(|| {
+            ClientError::Decode("health response is missing required fields".to_string())
+        })
+    }
+
+    pub async fn get_version(&self) -> Result<VersionResponse, ClientError> {
+        let bytes = self
+            .bytes(Method::GET, "/version", &Vec::new(), None)
+            .await?;
+        decode_json(&bytes)
+    }
+
+    pub async fn get_sync(&self) -> Result<Fetched<SessionSyncSnapshotV1>, ClientError> {
+        self.strict_get("/sync", &Vec::new(), pt_wire::WireStreamKind::HttpResponse)
+            .await
+    }
+
+    pub async fn get_sync_summary(&self) -> Result<Fetched<SyncSummaryV1>, ClientError> {
+        self.strict_get(
+            "/sync/summary",
+            &Vec::new(),
+            pt_wire::WireStreamKind::HttpResponse,
+        )
+        .await
+    }
+
+    pub async fn get_state(&self) -> Result<Fetched<SessionStateSnapshot>, ClientError> {
+        self.strict_get("/state", &Vec::new(), pt_wire::WireStreamKind::HttpResponse)
+            .await
+    }
+
+    pub async fn get_daemon_state(&self) -> Result<Fetched<DaemonCatalogV1>, ClientError> {
+        self.strict_get(
+            "/daemon-state",
+            &Vec::new(),
+            pt_wire::WireStreamKind::HttpResponse,
+        )
+        .await
+    }
+
+    pub async fn get_history(
+        &self,
+        checkpoint: Option<&str>,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<Fetched<PublicHistoryPageV1>, ClientError> {
+        let mut pairs = vec![(
+            "checkpoint".to_string(),
+            checkpoint.unwrap_or("fresh").to_string(),
+        )];
+        if let Some(offset) = offset {
+            pairs.push(("offset".to_string(), offset.to_string()));
+        }
+        if let Some(limit) = limit {
+            pairs.push(("limit".to_string(), limit.to_string()));
+        }
+        let bytes = self.bytes(Method::GET, "/history", &pairs, None).await?;
+        decode_strict_fetched(pt_wire::WireStreamKind::History, &bytes)
+    }
+
+    pub async fn history_fresh(
+        &self,
+        limit: Option<u64>,
+    ) -> Result<Fetched<PublicHistoryPageV1>, ClientError> {
+        self.get_history(Some("fresh"), None, limit).await
+    }
+
+    pub async fn get_jobs_raw(&self) -> Result<Vec<Value>, ClientError> {
+        let value = self.get_value("/jobs", &Vec::new()).await?;
+        match value {
+            Value::Array(items) => Ok(items),
+            Value::Object(map) => Ok(map
+                .get("jobs")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn get_jobs(&self) -> Result<Vec<JobSummary>, ClientError> {
+        let raw = self.get_jobs_raw().await?;
+        Ok(raw.iter().filter_map(job_summary_from_value).collect())
+    }
+
+    pub async fn get_job_detail(&self, handle: &str) -> Result<JobDetailResponse, ClientError> {
+        let path = format!("/job/{}", encode_segment(handle));
+        let value = self.get_value(&path, &Vec::new()).await?;
+        Ok(project_job_detail(&value, handle))
+    }
+
+    pub async fn get_job_output(
+        &self,
+        handle: &str,
+        stream: JobOutputStream,
+        page_token: Option<&str>,
+    ) -> Result<JobOutputResponse, ClientError> {
+        let channel = match stream {
+            JobOutputStream::Stdout => "stdout",
+            JobOutputStream::Stderr => "stderr",
+        };
+        let offset = page_token
+            .and_then(|token| token.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut pairs = query(vec![("channel", channel.to_string())]);
+        pairs.push(("offset".to_string(), offset.to_string()));
+        pairs.push(("limit".to_string(), "65536".to_string()));
+        let path = format!("/job/{}/output", encode_segment(handle));
+        let value = self.get_value(&path, &pairs).await?;
+        let content = value
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let response_offset = value
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(offset);
+        let total = value
+            .get("total")
+            .and_then(Value::as_u64)
+            .or_else(|| value.get("total_length").and_then(Value::as_u64));
+        let is_complete = total
+            .map(|total| response_offset + content.len() as u64 >= total)
+            .unwrap_or_else(|| {
+                value
+                    .get("is_complete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+            });
+        let next_page_token = if is_complete {
+            None
+        } else {
+            Some((response_offset + content.len() as u64).to_string())
+        };
+        Ok(JobOutputResponse {
+            handle: handle.to_string(),
+            stream,
+            content,
+            next_page_token,
+            prev_page_token: None,
+            is_complete,
+        })
+    }
+
+    pub async fn get_job_result(&self, handle: &str) -> Result<JobResultResponse, ClientError> {
+        let path = format!("/job/{}/result", encode_segment(handle));
+        let value = self.get_value(&path, &Vec::new()).await?;
+        let status = value
+            .get("status")
+            .map(job_status_string)
+            .unwrap_or_else(|| "unknown".to_string());
+        let content_value = value.get("content");
+        let output_text = content_value
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                content_value
+                    .and_then(|content| content.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                value
+                    .get("output_text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let structured_result = value
+            .get("structured_result")
+            .cloned()
+            .filter(|result| !result.is_null());
+        Ok(JobResultResponse {
+            handle: handle.to_string(),
+            status,
+            output_text,
+            structured_result,
+        })
+    }
+
+    pub async fn get_subagent_history_raw(
+        &self,
+        handle: &str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<Vec<Value>, ClientError> {
+        let mut pairs = Vec::new();
+        if let Some(offset) = offset {
+            pairs.push(("offset".to_string(), offset.to_string()));
+        }
+        if let Some(limit) = limit {
+            pairs.push(("limit".to_string(), limit.to_string()));
+        }
+        let path = format!("/subagent/{}/history", encode_segment(handle));
+        let value = self.get_value(&path, &pairs).await?;
+        match value {
+            Value::Array(items) => Ok(items),
+            Value::Object(map) => Ok(map
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn get_subagent_history(
+        &self,
+        handle: &str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<SubagentHistoryResponse, ClientError> {
+        let raw = self.get_subagent_history_raw(handle, offset, limit).await?;
+        Ok(crate::reducer::project_subagent_history(handle, &raw))
+    }
+
+    pub async fn search_files(
+        &self,
+        query_text: &str,
+        path: Option<&str>,
+        include_ignored: Option<bool>,
+        limit: Option<u32>,
+    ) -> Result<SearchSessionFilesResponse, ClientError> {
+        let mut pairs = Vec::new();
+        if !query_text.is_empty() {
+            pairs.push(("query".to_string(), query_text.to_string()));
+        }
+        if let Some(path) = path {
+            pairs.push(("path".to_string(), path.to_string()));
+        }
+        if let Some(include_ignored) = include_ignored {
+            pairs.push(("include_ignored".to_string(), include_ignored.to_string()));
+        }
+        if let Some(limit) = limit {
+            pairs.push(("limit".to_string(), limit.to_string()));
+        }
+        let value = self.get_value("/files", &pairs).await?;
+        let mut entries = Vec::new();
+        if let Some(files) = value.get("files").and_then(Value::as_array) {
+            for item in files {
+                if let Some(path) = item.as_str() {
+                    let is_dir = path.ends_with('/');
+                    entries.push(SessionSearchEntry {
+                        path: path.to_string(),
+                        kind: if is_dir {
+                            SessionSearchEntryKind::Dir
+                        } else {
+                            SessionSearchEntryKind::File
+                        },
+                    });
+                } else if let Some(object) = item.as_object() {
+                    let path = object
+                        .get("path")
+                        .or_else(|| object.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if path.is_empty() {
+                        continue;
+                    }
+                    let is_dir = object
+                        .get("is_dir")
+                        .and_then(Value::as_bool)
+                        .or_else(|| {
+                            object
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .map(|kind| kind == "dir" || kind == "directory")
+                        })
+                        .unwrap_or_else(|| path.ends_with('/'));
+                    entries.push(SessionSearchEntry {
+                        path,
+                        kind: if is_dir {
+                            SessionSearchEntryKind::Dir
+                        } else {
+                            SessionSearchEntryKind::File
+                        },
+                    });
+                }
+            }
+        }
+        Ok(SearchSessionFilesResponse { entries })
+    }
+
+    pub async fn get_vfs(&self, path: Option<&str>) -> Result<ReadVfsResponse, ClientError> {
+        let normalized = path
+            .map(normalize_vfs_path)
+            .filter(|value| !value.is_empty());
+        let pairs = normalized
+            .as_ref()
+            .map(|path| vec![("path".to_string(), path.clone())])
+            .unwrap_or_default();
+        let value = self.get_value("/vfs", &pairs).await?;
+        let response_path = value
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or(normalized)
+            .unwrap_or_default();
+        let entries = value
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let name = item.get("name").and_then(Value::as_str)?.to_string();
+                        let is_dir = item
+                            .get("is_dir")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let entry_path = if response_path.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{}/{}", response_path.trim_end_matches('/'), name)
+                        };
+                        Some(VfsDirectoryEntry {
+                            name,
+                            path: entry_path,
+                            is_dir,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(ReadVfsResponse {
+            path: response_path,
+            kind: VfsNodeKind::Directory,
+            entries: Some(entries),
+            content: None,
+        })
+    }
+
+    pub async fn get_vfs_content(&self, path: &str) -> Result<ReadVfsResponse, ClientError> {
+        let normalized = normalize_vfs_path(path);
+        let pairs = vec![("path".to_string(), normalized.clone())];
+        let value = self.get_value("/vfs/content", &pairs).await?;
+        let response_path = value
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or(normalized);
+        let content = value
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(ReadVfsResponse {
+            path: response_path,
+            kind: VfsNodeKind::File,
+            entries: None,
+            content: Some(content),
+        })
+    }
+
+    pub async fn read_vfs(&self, path: &str) -> Result<ReadVfsResponse, ClientError> {
+        let normalized = normalize_vfs_path(path);
+        if looks_like_file(&normalized) {
+            match self.get_vfs_content(&normalized).await {
+                Ok(value) => Ok(value),
+                Err(error) if error.status() == Some(404) => self.get_vfs(Some(&normalized)).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            match self.get_vfs(Some(&normalized)).await {
+                Ok(value) => Ok(value),
+                Err(error) if error.status() == Some(404) => {
+                    self.get_vfs_content(&normalized).await
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    pub async fn get_local_image(&self, path: &str) -> Result<ReadLocalImageResponse, ClientError> {
+        let pairs = vec![("path".to_string(), path.to_string())];
+        let value = self.get_value("/local-image", &pairs).await?;
+        let media_type = value
+            .get("media_type")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let data_base64 = value
+            .get("data")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("data_base64").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        Ok(ReadLocalImageResponse {
+            path: path.to_string(),
+            media_type,
+            data_base64,
+        })
+    }
+
+    pub async fn get_attachment(
+        &self,
+        artifact_id: &str,
+        offset: Option<u64>,
+    ) -> Result<ReadAttachmentResponse, ClientError> {
+        let mut pairs = Vec::new();
+        if let Some(offset) = offset {
+            pairs.push(("offset".to_string(), offset.to_string()));
+        }
+        let path = format!("/attachments/{}", encode_segment(artifact_id));
+        let value = self.get_value(&path, &pairs).await?;
+        let response_offset = value.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let total_bytes = value
+            .get("total_length")
+            .and_then(Value::as_u64)
+            .or_else(|| value.get("total_bytes").and_then(Value::as_u64));
+        let media_type = value
+            .get("media_type")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let data_base64 = value
+            .get("data_base64")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("data").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        Ok(ReadAttachmentResponse {
+            artifact_id: artifact_id.to_string(),
+            offset: response_offset,
+            total_bytes,
+            media_type,
+            data_base64,
+        })
+    }
+
+    pub async fn get_lsp_status(&self) -> Result<LspStatusBridgeResponse, ClientError> {
+        let value = self.get_value("/lsp/status", &Vec::new()).await?;
+        let array_field = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        Ok(LspStatusBridgeResponse {
+            active: array_field("active"),
+            installed: array_field("installed"),
+            missing: array_field("missing"),
+            failure_history: value
+                .get("failure_history")
+                .and_then(Value::as_array)
+                .cloned(),
+        })
+    }
+
+    pub async fn get_tools_effective(
+        &self,
+        facet: Option<&str>,
+    ) -> Result<EffectiveToolsBridgeResponse, ClientError> {
+        let pairs = facet
+            .map(|facet| vec![("facet".to_string(), facet.to_string())])
+            .unwrap_or_default();
+        let value = self.get_value("/tools/effective", &pairs).await?;
+        let json_string = |key: &str| {
+            value
+                .get(key)
+                .and_then(|entry| entry.as_str().map(str::to_string))
+                .or_else(|| {
+                    value
+                        .get(key)
+                        .and_then(|entry| entry.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default()
+        };
+        Ok(EffectiveToolsBridgeResponse {
+            facet: json_string("facet"),
+            model: json_string("model"),
+            model_selection: value
+                .get("model_selection")
+                .and_then(|entry| entry.as_str().map(str::to_string)),
+            plan: value.get("plan").cloned().unwrap_or(Value::Null),
+        })
+    }
+
+    pub async fn get_feedback_artifacts(
+        &self,
+    ) -> Result<FeedbackArtifactListResponse, ClientError> {
+        let value = self.get_value("/feedback/artifacts", &Vec::new()).await?;
+        let catalog_version = value
+            .get("catalog_version")
+            .and_then(Value::as_str)
+            .unwrap_or("1")
+            .to_string();
+        let artifacts = value
+            .get("entries")
+            .or_else(|| value.get("artifacts"))
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let id = entry
+                            .get("id")
+                            .or_else(|| entry.get("artifact_id"))
+                            .and_then(Value::as_str)?
+                            .to_string();
+                        let label = entry
+                            .get("label")
+                            .or_else(|| entry.get("display_name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&id)
+                            .to_string();
+                        let size_bytes = entry
+                            .get("size_bytes")
+                            .or_else(|| entry.get("byte_length"))
+                            .and_then(Value::as_u64);
+                        let available = entry
+                            .get("available")
+                            .and_then(Value::as_bool)
+                            .or_else(|| {
+                                entry
+                                    .get("availability")
+                                    .and_then(Value::as_str)
+                                    .map(|value| value == "available")
+                            })
+                            .unwrap_or(true);
+                        Some(FeedbackArtifactEntry {
+                            id,
+                            label,
+                            size_bytes,
+                            available,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(FeedbackArtifactListResponse {
+            catalog_version,
+            artifacts,
+        })
+    }
+
+    pub async fn get_plugins(&self) -> Result<PluginsStatusResponse, ClientError> {
+        let value = self.get_value("/plugins", &Vec::new()).await?;
+        let plugins: Vec<PluginStatusEntry> = value
+            .get("plugins")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let approval_path_fingerprint = value
+            .get("approval_path_fingerprint")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(PluginsStatusResponse {
+            plugins,
+            approval_path_fingerprint,
+        })
+    }
+
+    pub async fn plugin_http(
+        &self,
+        method: Method,
+        plugin: &str,
+        path: &str,
+        query: &QueryPairs,
+        body: Option<Vec<u8>>,
+        content_type: Option<&str>,
+    ) -> Result<PluginHttpResponse, ClientError> {
+        let encoded_plugin = encode_segment(plugin);
+        let encoded_path = encode_path(path.trim_start_matches('/'));
+        let request_path = if encoded_path.is_empty() {
+            format!("/plugins/{encoded_plugin}/http/")
+        } else {
+            format!("/plugins/{encoded_plugin}/http/{encoded_path}")
+        };
+        let url = format!("{}{}", self.base_url, request_path);
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(self.token.expose());
+        if !query.is_empty() {
+            request = request.query(query);
+        }
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        if let Some(content_type) = content_type {
+            request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let response = request.send().await.map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(transport_error)?;
+        Ok(PluginHttpResponse {
+            status,
+            content_type,
+            body,
+        })
+    }
+
+    pub async fn plugin_http_get(
+        &self,
+        plugin: &str,
+        path: &str,
+    ) -> Result<PluginHttpResponse, ClientError> {
+        self.plugin_http(Method::GET, plugin, path, &Vec::new(), None, None)
+            .await
+    }
+
+    pub async fn plugin_http_post_json(
+        &self,
+        plugin: &str,
+        path: &str,
+        body: &Value,
+    ) -> Result<PluginHttpResponse, ClientError> {
+        let encoded =
+            serde_json::to_vec(body).map_err(|error| ClientError::Decode(error.to_string()))?;
+        self.plugin_http(
+            Method::POST,
+            plugin,
+            path,
+            &Vec::new(),
+            Some(encoded),
+            Some("application/json"),
+        )
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // Mutations
+    // ------------------------------------------------------------------
+
+    pub async fn prompt(
+        &self,
+        content: impl Into<String>,
+        images: Vec<PromptImagePart>,
+    ) -> Result<PromptAccepted, ClientError> {
+        let operation_context = self.next_operation_context();
+        self.prompt_with_operation(content, images, operation_context)
+            .await
+    }
+
+    pub async fn prompt_with_operation(
+        &self,
+        content: impl Into<String>,
+        images: Vec<PromptImagePart>,
+        operation_context: Option<ClientOperationContextV1>,
+    ) -> Result<PromptAccepted, ClientError> {
+        let mut body = Map::new();
+        body.insert("content".to_string(), Value::String(content.into()));
+        if !images.is_empty() {
+            body.insert(
+                "images".to_string(),
+                serde_json::to_value(&images)
+                    .map_err(|error| ClientError::Decode(error.to_string()))?,
+            );
+        }
+        if let Some(context) = operation_context {
+            body.insert(
+                "operation_context".to_string(),
+                serde_json::to_value(&context)
+                    .map_err(|error| ClientError::Decode(error.to_string()))?,
+            );
+        }
+        let value = self.post_value("/prompt", Some(&Value::Object(body))).await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn dequeue_newest_prompt(
+        &self,
+        content: &str,
+        expected_queue_revision: Option<u64>,
+    ) -> Result<Value, ClientError> {
+        let mut body = Map::new();
+        body.insert("content".to_string(), Value::String(content.to_string()));
+        if let Some(revision) = expected_queue_revision {
+            body.insert("expected_queue_revision".to_string(), json!(revision));
+        }
+        if let Some(context) = self.next_operation_context() {
+            body.insert(
+                "operation_context".to_string(),
+                serde_json::to_value(&context)
+                    .map_err(|error| ClientError::Decode(error.to_string()))?,
+            );
+        }
+        self.value(
+            Method::DELETE,
+            "/turn/input/newest",
+            &Vec::new(),
+            Some(&Value::Object(body)),
+        )
+        .await
+    }
+
+    pub async fn cancel_turn(
+        &self,
+        generation: Option<u64>,
+        prompt_id: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let mut body = Map::new();
+        if let Some(generation) = generation {
+            body.insert("generation".to_string(), json!(generation));
+        }
+        if let Some(prompt_id) = prompt_id {
+            body.insert(
+                "prompt_id".to_string(),
+                Value::String(prompt_id.to_string()),
+            );
+        }
+        if let Some(context) = self.next_operation_context() {
+            body.insert(
+                "operation_context".to_string(),
+                serde_json::to_value(&context)
+                    .map_err(|error| ClientError::Decode(error.to_string()))?,
+            );
+        }
+        self.post_value("/turn/cancel", Some(&Value::Object(body)))
+            .await
+    }
+
+    pub async fn background_current_tool(&self) -> Result<Value, ClientError> {
+        self.post_value("/turn/background-current-tool", None).await
+    }
+
+    pub async fn respond_interrogative(
+        &self,
+        interrogative_id: &str,
+        response: &InterrogativeResponse,
+    ) -> Result<Value, ClientError> {
+        let value = serde_json::to_value(response)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        self.respond_interrogative_value(interrogative_id, value)
+            .await
+    }
+
+    pub async fn respond_interrogative_value(
+        &self,
+        interrogative_id: &str,
+        response: Value,
+    ) -> Result<Value, ClientError> {
+        let mut body = match response {
+            Value::Object(map) => map,
+            other => {
+                let mut map = Map::new();
+                map.insert("value".to_string(), other);
+                map
+            }
+        };
+        if !body.contains_key("operation_context") {
+            if let Some(context) = self.next_operation_context() {
+                body.insert(
+                    "operation_context".to_string(),
+                    serde_json::to_value(&context)
+                        .map_err(|error| ClientError::Decode(error.to_string()))?,
+                );
+            }
+        }
+        let path = format!(
+            "/interrogative/{}/respond",
+            encode_segment(interrogative_id)
+        );
+        self.post_value(&path, Some(&Value::Object(body))).await
+    }
+
+    pub async fn set_facet(&self, facet: &str) -> Result<Value, ClientError> {
+        self.post_value("/facet", Some(&json!({ "facet": facet })))
+            .await
+    }
+
+    pub async fn set_model(
+        &self,
+        model: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let mut body = Map::new();
+        body.insert("model".to_string(), Value::String(model.to_string()));
+        if let Some(effort) = reasoning_effort {
+            body.insert(
+                "reasoning_effort".to_string(),
+                Value::String(effort.to_string()),
+            );
+        }
+        self.post_value("/model", Some(&Value::Object(body))).await
+    }
+
+    pub async fn set_model_option(&self, key: &str, value: Value) -> Result<Value, ClientError> {
+        let body = json!({ "type": "set", "key": key, "value": value });
+        self.post_value("/model/options", Some(&body)).await
+    }
+
+    pub async fn set_model_options(&self, mutation: &Value) -> Result<Value, ClientError> {
+        self.post_value("/model/options", Some(mutation)).await
+    }
+
+    pub async fn get_permission_monitor(&self) -> Result<String, ClientError> {
+        let value = self.get_value("/permission-monitor", &Vec::new()).await?;
+        Ok(permission_monitor_label(
+            value.get("monitor").unwrap_or(&Value::Null),
+        ))
+    }
+
+    pub async fn set_permission_monitor(&self, mode: &str) -> Result<Value, ClientError> {
+        self.post_value("/permission-monitor", Some(&json!({ "mode": mode })))
+            .await
+    }
+
+    pub async fn set_title(&self, title: Option<&str>) -> Result<Value, ClientError> {
+        self.post_value(
+            "/title",
+            Some(&json!({ "title": title.unwrap_or_default() })),
+        )
+        .await
+    }
+
+    pub async fn toggle_star(&self) -> Result<ToggleStarResponse, ClientError> {
+        let value = self.post_value("/session/star", None).await?;
+        Ok(ToggleStarResponse {
+            starred: value
+                .get("starred")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    pub async fn clear_context(&self) -> Result<Value, ClientError> {
+        self.post_value("/clear", None).await
+    }
+
+    pub async fn compact_context(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<CompactContextResponse, ClientError> {
+        let body = match instructions {
+            Some(instructions) => json!({ "guidance": instructions }),
+            None => json!({}),
+        };
+        let value = self.post_value("/compact", Some(&body)).await?;
+        let compaction_id = value
+            .get("compaction_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(CompactContextResponse { compaction_id })
+    }
+
+    pub async fn cancel_compact(&self, compaction_id: &str) -> Result<Value, ClientError> {
+        let path = format!("/compact/{}/cancel", encode_segment(compaction_id));
+        self.post_value(&path, None).await
+    }
+
+    pub async fn rewind(
+        &self,
+        target_id: Option<&str>,
+        to_message_index: Option<u32>,
+        domains: Option<Vec<String>>,
+        reask_question_call_id: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let mut effective_domains = match domains {
+            Some(domains) if !domains.is_empty() => domains,
+            _ => vec!["conversation".to_string(), "todos".to_string()],
+        };
+        if reask_question_call_id.is_some()
+            && !effective_domains
+                .iter()
+                .any(|domain| domain == "conversation")
+        {
+            effective_domains.insert(0, "conversation".to_string());
+        }
+        let mut body = Map::new();
+        body.insert(
+            "domains".to_string(),
+            Value::Array(effective_domains.into_iter().map(Value::String).collect()),
+        );
+        if let Some(target_id) = target_id {
+            body.insert(
+                "to_prompt_id".to_string(),
+                Value::String(target_id.to_string()),
+            );
+        }
+        if let Some(index) = to_message_index {
+            body.insert("to_message_index".to_string(), json!(index));
+        }
+        if let Some(call_id) = reask_question_call_id {
+            body.insert(
+                "reask_question".to_string(),
+                json!({ "call_id": call_id }),
+            );
+        }
+        self.post_value("/rewind", Some(&Value::Object(body)))
+            .await
+    }
+
+    pub async fn get_goal(&self) -> Result<GoalStatusResponse, ClientError> {
+        let bytes = self.bytes(Method::GET, "/goal", &Vec::new(), None).await?;
+        decode_json(&bytes)
+    }
+
+    pub async fn set_goal(&self, summary: &str) -> Result<Value, ClientError> {
+        self.post_value("/goal", Some(&json!({ "summary": summary })))
+            .await
+    }
+
+    pub async fn pause_goal(&self) -> Result<Value, ClientError> {
+        self.post_value("/goal/pause", None).await
+    }
+
+    pub async fn resume_goal(&self) -> Result<Value, ClientError> {
+        self.post_value("/goal/resume", None).await
+    }
+
+    pub async fn clear_goal(&self) -> Result<Value, ClientError> {
+        self.post_value("/goal/clear", None).await
+    }
+
+    pub async fn get_notification_autodrain(&self) -> Result<SetAutodrainResponse, ClientError> {
+        let value = self.get_value("/notification-autodrain", &Vec::new()).await?;
+        Ok(SetAutodrainResponse {
+            notification_autodrain: value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    pub async fn set_notification_autodrain(
+        &self,
+        enabled: bool,
+    ) -> Result<SetAutodrainResponse, ClientError> {
+        let value = self
+            .post_value(
+                "/notification-autodrain",
+                Some(&json!({ "enabled": enabled })),
+            )
+            .await?;
+        Ok(SetAutodrainResponse {
+            notification_autodrain: value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(enabled),
+        })
+    }
+
+    pub async fn reload_daemon(&self) -> Result<ReloadDaemonResponse, ClientError> {
+        let value = self.post_value("/reload", None).await?;
+        let warnings = value
+            .get("failed")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .or_else(|| Some(item.to_string()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|warnings| !warnings.is_empty());
+        Ok(ReloadDaemonResponse {
+            reloaded: value
+                .get("reloaded")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            warnings,
+        })
+    }
+
+    pub async fn reset_shell(&self) -> Result<Value, ClientError> {
+        self.post_value("/reset-shell", None).await
+    }
+
+    pub async fn run_local_shell(
+        &self,
+        command: &str,
+        shared_with_agent: bool,
+    ) -> Result<LocalShellResponse, ClientError> {
+        let value = self
+            .post_value(
+                "/local-shell",
+                Some(&json!({
+                    "command": command,
+                    "shared_with_agent": shared_with_agent,
+                })),
+            )
+            .await?;
+        Ok(LocalShellResponse {
+            command: value
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or(command)
+                .to_string(),
+            exit_code: value
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .map(|code| code as i32),
+            stdout: value
+                .get("stdout")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            stderr: value
+                .get("stderr")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            timed_out: value.get("timed_out").and_then(Value::as_bool),
+        })
+    }
+
+    pub async fn local_shell(&self, command: &str) -> Result<LocalShellResponse, ClientError> {
+        self.run_local_shell(command, true).await
+    }
+
+    pub async fn mcp_control(
+        &self,
+        server_name: &str,
+        action: McpControlAction,
+        callback_url: Option<&str>,
+    ) -> Result<McpControlResponse, ClientError> {
+        let server = encode_segment(server_name);
+        let (path, body) = match action {
+            McpControlAction::Enable => (format!("/mcp/{server}/enable"), None),
+            McpControlAction::Disable => (format!("/mcp/{server}/disable"), None),
+            McpControlAction::Reconnect => (format!("/mcp/{server}/reconnect"), None),
+            McpControlAction::Disconnect => (format!("/mcp/{server}/disconnect"), None),
+            McpControlAction::OauthStart => {
+                let mut map = Map::new();
+                if let Some(redirect_uri) = callback_url {
+                    map.insert(
+                        "redirect_uri".to_string(),
+                        Value::String(redirect_uri.to_string()),
+                    );
+                }
+                (
+                    format!("/mcp/{server}/oauth/start"),
+                    Some(Value::Object(map)),
+                )
+            }
+            McpControlAction::OauthCallback => (
+                format!("/mcp/{server}/oauth/callback"),
+                Some(json!({ "redirect_url": callback_url.unwrap_or_default() })),
+            ),
+        };
+        let value = self
+            .post_value(&path, body.as_ref())
+            .await
+            .unwrap_or(Value::Null);
+        match action {
+            McpControlAction::OauthStart => {
+                let local_callback = value
+                    .get("local_callback")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Ok(McpControlResponse {
+                    server_name: server_name.to_string(),
+                    state: "authorizing".to_string(),
+                    enabled: true,
+                    authorization_url: value
+                        .get("authorization_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    requires_manual_callback_paste: Some(!local_callback),
+                    catalog: None,
+                })
+            }
+            McpControlAction::OauthCallback => {
+                let available = value
+                    .get("access_token_available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Ok(McpControlResponse {
+                    server_name: server_name.to_string(),
+                    state: if available {
+                        "connected".to_string()
+                    } else {
+                        "disconnected".to_string()
+                    },
+                    enabled: available,
+                    authorization_url: None,
+                    requires_manual_callback_paste: None,
+                    catalog: None,
+                })
+            }
+            _ => {
+                let fallback_state = match action {
+                    McpControlAction::Enable | McpControlAction::Reconnect => "connected",
+                    McpControlAction::Disable => "disabled",
+                    McpControlAction::Disconnect => "disconnected",
+                    _ => "unknown",
+                };
+                let state = value
+                    .get("status")
+                    .or_else(|| value.get("state"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(fallback_state)
+                    .to_string();
+                let enabled = value
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(state == "connected" || state == "enabled");
+                Ok(McpControlResponse {
+                    server_name: server_name.to_string(),
+                    state,
+                    enabled,
+                    authorization_url: None,
+                    requires_manual_callback_paste: None,
+                    catalog: None,
+                })
+            }
+        }
+    }
+
+    pub async fn delete_todo(&self, todo_id: &str) -> Result<Value, ClientError> {
+        let path = format!("/todos/{}", encode_segment(todo_id));
+        self.value(Method::DELETE, &path, &Vec::new(), None).await
+    }
+
+    pub async fn cancel_job(&self, handle: &str) -> Result<Value, ClientError> {
+        let path = format!("/job/{}/cancel", encode_segment(handle));
+        self.post_value(&path, None).await
+    }
+
+    pub async fn submit_feedback_report(
+        &self,
+        message: &str,
+        artifact_ids: &[String],
+        images: &[Base64ImageInput],
+    ) -> Result<SubmitFeedbackReportResponse, ClientError> {
+        let _ = artifact_ids;
+        let screenshots = images
+            .iter()
+            .enumerate()
+            .map(|(index, image)| {
+                json!({
+                    "filename": format!("image-{index}.png"),
+                    "content_type": image.media_type,
+                    "data": image.data_base64,
+                })
+            })
+            .collect::<Vec<_>>();
+        let body = json!({
+            "text": message,
+            "daemon_log_selected": false,
+            "diagnostics": [],
+            "screenshots": screenshots,
+        });
+        let value = self.post_value("/feedback/report", Some(&body)).await?;
+        let submitted = value
+            .get("submitted")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                value
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .map(|outcome| outcome == "submitted")
+            })
+            .unwrap_or(true);
+        Ok(SubmitFeedbackReportResponse { submitted })
+    }
+
+    pub async fn terminate(&self) -> Result<Value, ClientError> {
+        self.post_value("/terminate", None).await
+    }
+
+    // ------------------------------------------------------------------
+    // SSE streams
+    // ------------------------------------------------------------------
+
+    async fn open_stream(&self, path: &str, query: &QueryPairs) -> Result<Response, ClientError> {
+        let url = format!("{}{}", self.base_url, path);
+        let mut request = self
+            .http
+            .request(Method::GET, url)
+            .bearer_auth(self.token.expose())
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if !query.is_empty() {
+            request = request.query(query);
+        }
+        let response = request.send().await.map_err(transport_error)?;
+        Self::check(response).await
+    }
+
+    pub async fn open_sync_event_stream(&self, after: &str) -> Result<SyncEventStream, ClientError> {
+        let query = vec![("after".to_string(), after.to_string())];
+        let response = self.open_stream("/events", &query).await?;
+        Ok(SyncEventStream::new(response))
+    }
+
+    pub async fn open_daemon_event_stream(&self) -> Result<DaemonEventStream, ClientError> {
+        let response = self.open_stream("/events", &Vec::new()).await?;
+        Ok(DaemonEventStream::new(response))
+    }
+}
+
+fn parse_health_value(value: &Value) -> Option<HealthResponse> {
+    let session_id = value.get("session_id")?.as_str()?.to_string();
+    let pid = value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let port = value.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+    let project_path = value
+        .get("project_path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let parent_session_id = value.get("parent_session_id").and_then(|parent| {
+        parent
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| {
+                parent
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+    });
+    let started_at = value
+        .get("started_at")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let last_heartbeat_at = value
+        .get("last_heartbeat_at")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| started_at.clone());
+    Some(HealthResponse {
+        session_id,
+        pid,
+        port,
+        project_path,
+        parent_session_id,
+        process_start_token: value.get("process_start_token").and_then(Value::as_u64),
+        session_title: value
+            .get("session_title")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        started_at,
+        last_heartbeat_at,
+    })
+}
+
+pub(crate) fn permission_monitor_label(monitor: &Value) -> String {
+    if let Some(text) = monitor.as_str() {
+        return text.to_string();
+    }
+    monitor
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| monitor.get("mode").and_then(Value::as_str))
+        .unwrap_or("standard")
+        .to_string()
+}

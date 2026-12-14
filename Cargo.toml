@@ -4,6 +4,12 @@ members = [
     "crates/pt-wire",
     "crates/pt-bridge",
     "crates/pt-sim",
+    "crates/pt-client",
+    "crates/pt-fleet",
+]
+exclude = [
+    "crates/pt-headless-host",
+    "crates/pt-tauri",
 ]
 
 [workspace.package]

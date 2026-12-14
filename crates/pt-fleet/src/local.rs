@@ -1,0 +1,660 @@
+//! Local Polytoken session discovery and lifecycle management.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use pt_bridge::{
+    ArchiveRiskSummary, ArtifactEntry, HistoricalSessionEntry, SessionActivitySummary,
+    SessionLifecycleState, SessionSummary, WarmCacheStatus,
+};
+use pt_client::{scan_scratch_artifacts, DaemonClient, ZeroizingToken};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::FleetError;
+
+pub const DEFAULT_POLYTOKEN_BIN: &str = "/Users/timo/.nix-profile/bin/polytoken";
+
+/// Parsed `record.json` written by a local daemon session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionRecord {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub process_start_token: Option<u64>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub project_path: Option<String>,
+    #[serde(default)]
+    pub session_title: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub last_heartbeat_at: Option<String>,
+    #[serde(default)]
+    pub credential_file_path: Option<String>,
+}
+
+/// Parsed `session.json` metadata (subset used by the fleet).
+#[derive(Debug, Clone, Default)]
+pub struct ParsedSessionFile {
+    pub session_id: Option<String>,
+    pub project_path: Option<String>,
+    pub title: Option<String>,
+    pub starred: bool,
+    pub created_at: Option<String>,
+    pub last_activity_at: Option<String>,
+}
+
+fn value_str(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn value_u64(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(Value::as_u64)
+}
+
+pub(crate) fn parse_record_value(value: &Value) -> SessionRecord {
+    SessionRecord {
+        session_id: value_str(value, "session_id"),
+        pid: value_u64(value, "pid").and_then(|pid| u32::try_from(pid).ok()),
+        process_start_token: value_u64(value, "process_start_token"),
+        port: value_u64(value, "port").and_then(|port| u16::try_from(port).ok()),
+        project_path: value_str(value, "project_path"),
+        session_title: value_str(value, "session_title"),
+        model: value_str(value, "model"),
+        started_at: value_str(value, "started_at"),
+        last_heartbeat_at: value_str(value, "last_heartbeat_at"),
+        credential_file_path: value_str(value, "credential_file_path"),
+    }
+}
+
+pub(crate) fn parse_session_file(value: &Value) -> ParsedSessionFile {
+    let title = value_str(value, "inferred_title")
+        .or_else(|| value_str(value, "session_title"))
+        .or_else(|| value_str(value, "title"))
+        .or_else(|| value_str(value, "last_user_message_preview"));
+    let starred = value
+        .get("starred")
+        .and_then(Value::as_bool)
+        .or_else(|| value.get("session_starred").and_then(Value::as_bool))
+        .unwrap_or(false);
+    ParsedSessionFile {
+        session_id: value_str(value, "session_id"),
+        project_path: value_str(value, "project_path"),
+        title,
+        starred,
+        created_at: value_str(value, "created_at"),
+        last_activity_at: value_str(value, "last_activity_at"),
+    }
+}
+
+/// Validate and parse a Polytoken daemon credential JSON document.
+pub fn parse_credential_json(raw: &str, source: &str) -> Result<ZeroizingToken, FleetError> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| FleetError::Credential {
+        path: source.to_string(),
+        reason: "credential file is not valid JSON".to_string(),
+    })?;
+    let version = value.get("version").and_then(Value::as_u64);
+    let kind = value.get("kind").and_then(Value::as_str);
+    let token = value.get("token").and_then(Value::as_str);
+    if version != Some(1) {
+        return Err(FleetError::Credential {
+            path: source.to_string(),
+            reason: "unsupported credential version".to_string(),
+        });
+    }
+    if kind != Some("polytoken-daemon-credential") {
+        return Err(FleetError::Credential {
+            path: source.to_string(),
+            reason: "unexpected credential kind".to_string(),
+        });
+    }
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return Err(FleetError::Credential {
+            path: source.to_string(),
+            reason: "credential token is missing".to_string(),
+        });
+    };
+    Ok(ZeroizingToken::new(token))
+}
+
+pub fn read_credential_token(path: &Path) -> Result<ZeroizingToken, FleetError> {
+    let raw = std::fs::read_to_string(path).map_err(|error| FleetError::Credential {
+        path: path.to_string_lossy().into_owned(),
+        reason: error.kind().to_string(),
+    })?;
+    parse_credential_json(&raw, &path.to_string_lossy())
+}
+
+fn project_name_for(project_path: &str) -> String {
+    let trimmed = project_path.trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+pub(crate) fn build_session_summary(
+    host_id: &str,
+    remote_host_label: Option<&str>,
+    session_dir: Option<&Path>,
+    session_meta: Option<&ParsedSessionFile>,
+    record: Option<&SessionRecord>,
+    live: bool,
+) -> SessionSummary {
+    let dir_session_id = session_dir
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_string);
+    let session_id = record
+        .and_then(|record| record.session_id.clone())
+        .or_else(|| session_meta.and_then(|meta| meta.session_id.clone()))
+        .or(dir_session_id)
+        .unwrap_or_default();
+    let project_path = record
+        .and_then(|record| record.project_path.clone())
+        .or_else(|| session_meta.and_then(|meta| meta.project_path.clone()))
+        .unwrap_or_default();
+    let project_name = project_name_for(&project_path);
+    let title = record
+        .and_then(|record| record.session_title.clone())
+        .filter(|title| !title.is_empty())
+        .or_else(|| session_meta.and_then(|meta| meta.title.clone()))
+        .unwrap_or_else(|| project_name.clone());
+    let starred = session_meta.map(|meta| meta.starred).unwrap_or(false);
+    let started_at = session_meta
+        .and_then(|meta| meta.created_at.clone())
+        .or_else(|| record.and_then(|record| record.started_at.clone()));
+    let session_key = format!("{host_id}:{session_id}");
+    SessionSummary {
+        session_key,
+        host_id: host_id.to_string(),
+        remote_host_label: remote_host_label.map(str::to_string),
+        session_id,
+        project_path,
+        project_name,
+        title,
+        starred,
+        started_at,
+        lifecycle: if live {
+            SessionLifecycleState::Live
+        } else {
+            SessionLifecycleState::Stopped
+        },
+        activity: SessionActivitySummary {
+            turn_in_flight: false,
+            active_job_count: 0,
+            active_service_count: 0,
+            waiting_interrogative: None,
+            unread_completion: false,
+            discreet_error: None,
+        },
+        warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+        archive_risk: ArchiveRiskSummary {
+            requires_double_confirm: false,
+            at_risk_items: Vec::new(),
+        },
+    }
+}
+
+/// A discovered session directory with its live metadata/token and scratch artifacts.
+#[derive(Debug, Clone)]
+pub struct DiscoveredSession {
+    pub session_dir: PathBuf,
+    pub summary: SessionSummary,
+    pub record: Option<SessionRecord>,
+    pub token: Option<ZeroizingToken>,
+    pub artifacts: Vec<ArtifactEntry>,
+}
+
+impl DiscoveredSession {
+    pub fn session_id(&self) -> &str {
+        &self.summary.session_id
+    }
+
+    pub fn session_key(&self) -> &str {
+        &self.summary.session_key
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.record.as_ref().and_then(|record| record.port)
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.record.as_ref().and_then(|record| record.pid)
+    }
+
+    pub fn base_url(&self) -> Option<String> {
+        self.port().map(|port| format!("http://127.0.0.1:{port}"))
+    }
+
+    pub fn daemon_client(&self) -> Result<DaemonClient, FleetError> {
+        let port = self.port().ok_or_else(|| {
+            FleetError::Spawn(format!(
+                "session {} has no daemon port record",
+                self.summary.session_id
+            ))
+        })?;
+        let token = self.token.clone().ok_or_else(|| FleetError::Credential {
+            path: self.session_dir.to_string_lossy().into_owned(),
+            reason: "session credential is unavailable".to_string(),
+        })?;
+        Ok(DaemonClient::new(format!("http://127.0.0.1:{port}"), token))
+    }
+}
+
+/// Discovers and drives local Polytoken sessions beneath one data directory.
+#[derive(Debug, Clone)]
+pub struct LocalHostProvider {
+    polytoken_data_dir: PathBuf,
+    polytoken_bin: PathBuf,
+}
+
+impl LocalHostProvider {
+    pub fn new(
+        polytoken_data_dir: impl Into<PathBuf>,
+        polytoken_bin: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            polytoken_data_dir: polytoken_data_dir.into(),
+            polytoken_bin: polytoken_bin.into(),
+        }
+    }
+
+    pub fn with_default_bin(polytoken_data_dir: impl Into<PathBuf>) -> Self {
+        Self::new(polytoken_data_dir, PathBuf::from(DEFAULT_POLYTOKEN_BIN))
+    }
+
+    pub fn polytoken_data_dir(&self) -> &Path {
+        &self.polytoken_data_dir
+    }
+
+    pub fn polytoken_bin(&self) -> &Path {
+        &self.polytoken_bin
+    }
+
+    pub fn sessions_v1_dir(&self) -> PathBuf {
+        self.polytoken_data_dir.join("sessions-v1")
+    }
+
+    fn apply_env(&self, command: &mut tokio::process::Command) {
+        command.env("POLYTOKEN_DATA_PATH", &self.polytoken_data_dir);
+    }
+
+    async fn inspect_session_dir(&self, session_dir: &Path) -> Option<DiscoveredSession> {
+        let session_json_path = session_dir.join("session.json");
+        let record_json_path = session_dir.join("record.json");
+        let session_meta = std::fs::read_to_string(&session_json_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .map(|value| parse_session_file(&value));
+        let record = std::fs::read_to_string(&record_json_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .map(|value| parse_record_value(&value));
+        if session_meta.is_none() && record.is_none() {
+            return None;
+        }
+        let token = record
+            .as_ref()
+            .and_then(|record| record.credential_file_path.as_ref())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let fallback = session_dir.join("credential.json");
+                fallback.is_file().then_some(fallback)
+            })
+            .and_then(|path| read_credential_token(&path).ok());
+
+        let live = if let (Some(port), Some(token)) = (
+            record.as_ref().and_then(|record| record.port),
+            token.as_ref(),
+        ) {
+            let client = DaemonClient::new(format!("http://127.0.0.1:{port}"), token.clone());
+            tokio::time::timeout(Duration::from_millis(1500), client.get_health())
+                .await
+                .map(|result| result.is_ok())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let summary = build_session_summary(
+            "local",
+            None,
+            Some(session_dir),
+            session_meta.as_ref(),
+            record.as_ref(),
+            live,
+        );
+        let scratch_dir = session_dir.join("scratch");
+        let artifacts = scan_scratch_artifacts(&scratch_dir);
+        Some(DiscoveredSession {
+            session_dir: session_dir.to_path_buf(),
+            summary,
+            record,
+            token,
+            artifacts,
+        })
+    }
+
+    async fn session_dirs(&self) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(self.sessions_v1_dir()) else {
+            return Vec::new();
+        };
+        let mut dirs = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        dirs.sort();
+        dirs
+    }
+
+    pub async fn discover_session_by_id(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<DiscoveredSession>, FleetError> {
+        let session_dir = self.sessions_v1_dir().join(session_id);
+        if !session_dir.is_dir() {
+            return Ok(None);
+        }
+        Ok(self.inspect_session_dir(&session_dir).await)
+    }
+
+    pub async fn discover_sessions(&self) -> Result<Vec<DiscoveredSession>, FleetError> {
+        let mut sessions = Vec::new();
+        for session_dir in self.session_dirs().await {
+            if let Some(session) = self.inspect_session_dir(&session_dir).await {
+                sessions.push(session);
+            }
+        }
+        Ok(sessions)
+    }
+
+    pub async fn list_historical_sessions(
+        &self,
+        query: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<HistoricalSessionEntry>, FleetError> {
+        let mut entries = Vec::new();
+        for session_dir in self.session_dirs().await {
+            let session_json_path = session_dir.join("session.json");
+            let Ok(raw) = std::fs::read_to_string(&session_json_path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let meta = parse_session_file(&value);
+            let record = std::fs::read_to_string(session_dir.join("record.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .map(|value| parse_record_value(&value));
+            let token = record
+                .as_ref()
+                .and_then(|record| record.credential_file_path.as_ref())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let fallback = session_dir.join("credential.json");
+                    fallback.is_file().then_some(fallback)
+                })
+                .and_then(|path| read_credential_token(&path).ok());
+            let is_live = if let (Some(port), Some(token)) = (
+                record.as_ref().and_then(|record| record.port),
+                token.as_ref(),
+            ) {
+                let client = DaemonClient::new(format!("http://127.0.0.1:{port}"), token.clone());
+                tokio::time::timeout(Duration::from_millis(1500), client.get_health())
+                    .await
+                    .map(|result| result.is_ok())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let summary = build_session_summary(
+                "local",
+                None,
+                Some(&session_dir),
+                Some(&meta),
+                record.as_ref(),
+                is_live,
+            );
+            if let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) {
+                if !matches_query(
+                    query,
+                    &[
+                        &summary.title,
+                        &summary.project_path,
+                        &summary.project_name,
+                        &summary.session_id,
+                    ],
+                ) {
+                    continue;
+                }
+            }
+            entries.push(HistoricalSessionEntry {
+                host_id: "local".to_string(),
+                session_id: summary.session_id,
+                project_path: summary.project_path,
+                project_name: summary.project_name,
+                title: summary.title,
+                starred: meta.starred,
+                last_active_at: meta
+                    .last_activity_at
+                    .or_else(|| record.as_ref().and_then(|record| record.last_heartbeat_at.clone()))
+                    .or(summary.started_at),
+                is_live,
+            });
+        }
+        entries.sort_by(|left, right| {
+            right
+                .last_active_at
+                .cmp(&left.last_active_at)
+                .then_with(|| left.title.cmp(&right.title))
+                .then_with(|| left.session_id.cmp(&right.session_id))
+        });
+        if let Some(limit) = limit {
+            entries.truncate(limit as usize);
+        }
+        Ok(entries)
+    }
+
+    async fn wait_for_live_session(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<DiscoveredSession, FleetError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(discovered) = self.discover_session_by_id(session_id).await? {
+                if discovered.summary.lifecycle == SessionLifecycleState::Live {
+                    return Ok(discovered);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(FleetError::Timeout(format!(
+                    "session {session_id} did not become live"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub async fn create_session(
+        &self,
+        project_path: &Path,
+        model: Option<&str>,
+        facet: Option<&str>,
+        initial_prompt: Option<&str>,
+    ) -> Result<SessionSummary, FleetError> {
+        let before = self
+            .session_dirs()
+            .await
+            .into_iter()
+            .filter_map(|dir| dir.file_name().and_then(|name| name.to_str()).map(str::to_string))
+            .collect::<std::collections::HashSet<_>>();
+        let mut command = tokio::process::Command::new(&self.polytoken_bin);
+        self.apply_env(&mut command);
+        command
+            .arg("--working-dir")
+            .arg(project_path)
+            .arg("new")
+            .arg("--no-attach");
+        if let Some(model) = model {
+            command.arg("--model").arg(model);
+        }
+        if let Some(facet) = facet {
+            command.arg("--facet").arg(facet);
+        }
+        if let Some(prompt) = initial_prompt {
+            command.arg("--prompt").arg(prompt);
+        }
+        let output = command.output().await.map_err(|error| {
+            FleetError::Spawn(format!("{} new: {error}", self.polytoken_bin.display()))
+        })?;
+        if !output.status.success() {
+            return Err(FleetError::CommandFailed {
+                command: format!("{} new --no-attach", self.polytoken_bin.display()),
+                status: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let session_id = extract_output_value(&stdout, "session_id");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(session_id) = &session_id {
+                if let Some(discovered) = self.discover_session_by_id(session_id).await? {
+                    if discovered.summary.lifecycle == SessionLifecycleState::Live {
+                        return Ok(discovered.summary);
+                    }
+                }
+            } else {
+                let discovered = self.discover_sessions().await?;
+                for session in discovered {
+                    if !before.contains(&session.summary.session_id)
+                        && session.summary.lifecycle == SessionLifecycleState::Live
+                    {
+                        return Ok(session.summary);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(FleetError::Timeout(
+                    "new session did not become live".to_string(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub async fn resume_session(&self, session_id: &str) -> Result<SessionSummary, FleetError> {
+        let mut command = tokio::process::Command::new(&self.polytoken_bin);
+        self.apply_env(&mut command);
+        command
+            .arg("continue")
+            .arg(session_id)
+            .arg("--no-attach");
+        let output = command.output().await.map_err(|error| {
+            FleetError::Spawn(format!("{} continue: {error}", self.polytoken_bin.display()))
+        })?;
+        if !output.status.success() {
+            return Err(FleetError::CommandFailed {
+                command: format!("{} continue {session_id} --no-attach", self.polytoken_bin.display()),
+                status: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        let discovered = self
+            .wait_for_live_session(session_id, Duration::from_secs(10))
+            .await?;
+        Ok(discovered.summary)
+    }
+
+    pub async fn export_session_html(
+        &self,
+        session_id: &str,
+        out_dir: &Path,
+    ) -> Result<PathBuf, FleetError> {
+        std::fs::create_dir_all(out_dir)?;
+        let output_path = out_dir.join(format!("{session_id}.html"));
+        let mut command = tokio::process::Command::new(&self.polytoken_bin);
+        self.apply_env(&mut command);
+        command
+            .arg("export-session")
+            .arg(session_id)
+            .arg("--output-file")
+            .arg(&output_path)
+            .arg("--force");
+        let output = command.output().await.map_err(|error| {
+            FleetError::Spawn(format!(
+                "{} export-session: {error}",
+                self.polytoken_bin.display()
+            ))
+        })?;
+        if !output.status.success() {
+            return Err(FleetError::CommandFailed {
+                command: format!(
+                    "{} export-session {session_id} --output-file {}",
+                    self.polytoken_bin.display(),
+                    output_path.display()
+                ),
+                status: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        if !output_path.is_file() {
+            return Err(FleetError::Spawn(format!(
+                "export-session did not produce {}",
+                output_path.display()
+            )));
+        }
+        Ok(output_path)
+    }
+}
+
+fn extract_output_value(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(position) = line.find(key) {
+            let rest = &line[position + key.len()..];
+            let rest = rest.trim_start_matches(['=', ':', ' ', '"']);
+            let value: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut haystack_chars = haystack.chars();
+    needle
+        .chars()
+        .all(|needle_char| haystack_chars.any(|hay_char| hay_char == needle_char))
+}
+
+fn matches_query(query: &str, fields: &[&str]) -> bool {
+    let needle = query.to_ascii_lowercase();
+    let haystack = fields
+        .iter()
+        .map(|field| field.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    haystack.contains(&needle) || is_subsequence(&needle, &haystack)
+}
