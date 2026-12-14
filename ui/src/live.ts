@@ -15,11 +15,14 @@ import { connect, setExternalOpener, type Rpc } from "./transport";
 import { applyKeyOverrides, setKeySync } from "./keys";
 import {
   cloneDraftBasePayload,
+  getDraftRevision,
   hasUnsentDraft,
   isBaseDraftPayloadNonEmpty,
+  isDraftPayloadNonEmpty,
   isPasteBlock,
   QUEUED_PAYLOADS_STORE_PREFIX,
   reconcileAcceptedDraft,
+  recordDraftEdit,
   recordRejectedFirstPrompt,
   refreshUnsentDraftFlags,
   setUnsentDraftFlag,
@@ -1053,6 +1056,7 @@ export async function live(): Promise<Live> {
       setDrafts((prev) =>
         prev.map((d) => (d.id === draftId ? { ...d, launching: true } : d)),
       );
+      const preCreateRev = getDraftRevision(draftId);
       const storedFirstDraft = local<DraftPayload | null>(
         "draft:" + draftId,
         null,
@@ -1087,6 +1091,17 @@ export async function live(): Promise<Live> {
           prev.map((d) => (d.id === draftId ? { ...d, launching: false } : d)),
         );
         throw e;
+      }
+
+      // If the operator edited the draft (text or attachments) while create_session was pending, migrate that newer draft onto realKey before promoting!
+      if (getDraftRevision(draftId) !== preCreateRev) {
+        const postSubmitDraft = local<DraftPayload | null>(
+          "draft:" + draftId,
+          null,
+        );
+        if (isDraftPayloadNonEmpty(postSubmitDraft)) {
+          recordDraftEdit(realKey, postSubmitDraft!, writeDraftStore);
+        }
       }
 
       // Remove the lazy draft row from live drafts() and notify Shell (only transitions active view if still viewing draftId!).

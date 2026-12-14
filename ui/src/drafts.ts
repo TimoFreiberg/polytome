@@ -350,6 +350,10 @@ export function recordDraftEdit(
   return ok;
 }
 
+export function getDraftRevision(sessionKey: string): number {
+  return stateFor(sessionKey).revision;
+}
+
 export function recordDraftSubmission(
   sessionKey: string,
   clientDraftId: string,

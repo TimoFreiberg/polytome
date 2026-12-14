@@ -4888,3 +4888,134 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
   expect(setModelCall?.model).toBe("anthropic/claude-4");
   expect(setModelCall?.reasoning_effort).toBe("medium");
 });
+
+test("REQ-016: edits and attachments typed while create_session is pending survive promotion through acceptance and rejection", async ({
+  page: p,
+}) => {
+  const calls: Record<string, unknown>[] = [];
+  let releaseCreate = () => {};
+  let createdCount = 0;
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [
+            {
+              ...session,
+              project_path: "/work/atlas",
+              project_name: "atlas",
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "create_session") {
+        createdCount += 1;
+        const realKey = `local:slow-${createdCount}`;
+        const sendCreated = () =>
+          reply({
+            session: {
+              ...session,
+              session_key: realKey,
+              session_id: `slow-${createdCount}`,
+              title: `Slow ${createdCount}`,
+              project_path: req.project_path,
+              project_name: "atlas",
+            },
+          });
+        releaseCreate = sendCreated;
+        return;
+      }
+      if (req.type === "send_prompt") {
+        if (req.session_key === "local:slow-2") {
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: { code: "rejected", message: "rejected after slow create" },
+              },
+            }),
+          );
+          return;
+        }
+        reply({
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  // 1. Delayed create_session + edit + image attachment -> accepted!
+  await composer.click();
+  await p.keyboard.press("Alt+KeyN");
+  await expect(p.locator("[data-composer-project]")).toBeVisible();
+  await composer.fill("First while create pending");
+  await composer.press("Enter");
+  await expect
+    .poll(() => calls.filter((c) => c.type === "create_session").length)
+    .toBe(1);
+
+  // Replace draft and attach image while create_session is still pending!
+  await composer.fill("Write this next during create");
+  await p.locator('.compose input[type="file"]').setInputFiles({
+    name: "pending.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  });
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+
+  releaseCreate();
+  await expect
+    .poll(() =>
+      calls.some(
+        (c) => c.type === "send_prompt" && c.session_key === "local:slow-1",
+      ),
+    )
+    .toBe(true);
+  await expect(composer).toHaveText("Write this next during create");
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+
+  // 2. Delayed create_session + edit -> rejected send_prompt preserves BOTH newer draft and rejected first prompt!
+  await composer.click();
+  await p.keyboard.press("Alt+KeyN");
+  await expect(p.locator("[data-composer-project]")).toBeVisible();
+  await composer.fill("Rejected first during slow create");
+  await composer.press("Enter");
+  await expect
+    .poll(() => calls.filter((c) => c.type === "create_session").length)
+    .toBe(2);
+  await composer.fill("Newer draft kept on reject");
+  releaseCreate();
+
+  await expect(composer).toHaveText("Newer draft kept on reject");
+  await expect(p.locator("[data-rejected-first-prompt]")).toContainText(
+    "rejected after slow create",
+  );
+});
