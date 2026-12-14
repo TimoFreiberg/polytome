@@ -82,11 +82,16 @@ function Diff(p: DocumentProps) {
                                   f.path + " L" + (l.new_line ?? l.old_line)
                                 }
                               >
-                                {l.kind === "add"
-                                  ? "+"
-                                  : l.kind === "del"
-                                    ? "-"
-                                    : " "}
+                                <span class="ln">
+                                  {l.new_line ?? l.old_line ?? ""}
+                                </span>
+                                <span class="sign">
+                                  {l.kind === "add"
+                                    ? "+"
+                                    : l.kind === "del"
+                                      ? "-"
+                                      : " "}
+                                </span>
                                 {l.text}
                               </div>
                             )}

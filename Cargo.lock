@@ -2536,6 +2536,7 @@ name = "pt-sim"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "clap",
  "futures-core",
  "futures-util",
  "http",

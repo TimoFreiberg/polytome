@@ -3,21 +3,39 @@ import { createStore, reconcile } from "solid-js/store";
 import type {
   BootstrapSnapshot,
   BridgeEvent,
+  ClientStoreSnapshot,
   SessionViewSnapshot,
   SessionSummary,
+  HostSummary,
   ArchivedSessionEntry,
   TranscriptItem,
 } from "./bridge-contract";
 import { connect, type Rpc } from "./transport";
-import type { Client, Pane, Session } from "./model";
+import { applyKeyOverrides, setKeySync } from "./keys";
+import type {
+  Client,
+  ClientStoreNamespace,
+  Pane,
+  Session,
+  SshHostInput,
+} from "./model";
 export interface Live extends Client {
   call: Rpc;
   boot: BootstrapSnapshot;
   view: (id: string) => SessionViewSnapshot | undefined;
+  summary: (id: string) => SessionSummary | undefined;
   refresh: (id: string) => Promise<void>;
   older: (id: string) => Promise<void>;
   subscribe: (id: string) => () => void;
   failure: () => string;
+  putStore: (
+    namespace: ClientStoreNamespace,
+    key: string,
+    value: unknown | null,
+  ) => Promise<void>;
+  savePrefs: (
+    preferences: Partial<ClientStoreSnapshot["preferences"]>,
+  ) => Promise<void>;
 }
 function attachments(v?: SessionViewSnapshot): Pane[] {
   if (!v) return [];
@@ -62,15 +80,58 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     project: x.project_name,
     host: x.remote_host_label || "local",
     running: x.lifecycle === "live",
-    waiting: !!x.activity.waiting_interrogative,
-    risk: x.archive_risk.at_risk_items,
-    busy: x.activity.turn_in_flight || x.archive_risk.requires_double_confirm,
-    unread: x.activity.unread_completion,
-    error: x.activity.discreet_error || undefined,
+    waiting: !!x.activity?.waiting_interrogative,
+    risk: x.archive_risk?.at_risk_items,
+    busy:
+      !!x.activity?.turn_in_flight ||
+      !!x.archive_risk?.requires_double_confirm,
+    unread: !!x.activity?.unread_completion,
+    error: x.activity?.discreet_error || undefined,
     warmUntil:
-      x.warm_cache.state === "warm" ? x.warm_cache.expires_at_ms : undefined,
+      x.warm_cache?.state === "warm" ? x.warm_cache.expires_at_ms : undefined,
     attachments: attachments(v),
   };
+}
+function writeIfAbsent(storageKey: string, value: unknown) {
+  try {
+    if (localStorage.getItem(storageKey) === null)
+      localStorage.setItem(storageKey, JSON.stringify(value));
+  } catch {
+    // Storage may be unavailable; the live session still works.
+  }
+}
+function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
+  if (!store) return;
+  for (const [key, value] of Object.entries(store.prompt_drafts ?? {}))
+    writeIfAbsent("pt:draft:" + key, value);
+  for (const [key, value] of Object.entries(store.interview_drafts ?? {})) {
+    if (key.startsWith("[")) {
+      writeIfAbsent("pt:interview:" + key, value);
+      continue;
+    }
+    const split = key.lastIndexOf(":");
+    if (split > 0)
+      writeIfAbsent(
+        "pt:interview:" + JSON.stringify([key.slice(0, split), key.slice(split + 1)]),
+        value,
+      );
+  }
+  for (const [key, value] of Object.entries(store.view_strips ?? {}))
+    writeIfAbsent("pt:layout:" + key, value);
+  const preferences = store.preferences;
+  if (preferences) {
+    if (preferences.theme_id)
+      writeIfAbsent("pt:theme", preferences.theme_id);
+    const overrides = preferences.keymap_overrides ?? {};
+    let hasStoredKeys = false;
+    try {
+      hasStoredKeys = localStorage.getItem("keys.bindings.v1") !== null;
+    } catch {
+      hasStoredKeys = false;
+    }
+    if (Object.keys(overrides).length || !hasStoredKeys)
+      applyKeyOverrides(overrides);
+  }
 }
 export async function live(): Promise<Live> {
   const [failure, fail] = createSignal("");
@@ -78,14 +139,19 @@ export async function live(): Promise<Live> {
   const [rows, update] = createStore<{
     sessions: SessionSummary[];
     archive: ArchivedSessionEntry[];
-  }>({ sessions: [], archive: [] });
+    hosts: HostSummary[];
+  }>({ sessions: [], archive: [], hosts: [] });
   const [active, select] = createSignal("");
   const replace = (id: string, v: SessionViewSnapshot) =>
     set(id, reconcile(v, { key: null, merge: true }));
   const events = (e: BridgeEvent) => {
+    if (e.type === "hosts_updated") {
+      update("hosts", reconcile(e.hosts ?? [], { key: "host_id" }));
+      return;
+    }
     if (e.type === "sessions_updated") {
       update("sessions", reconcile(e.sessions, { key: "session_key" }));
-      update("archive", e.archived_recent);
+      update("archive", e.archived_recent ?? []);
       return;
     }
     if (!("session_key" in e) || active() !== e.session_key) return;
@@ -117,7 +183,17 @@ export async function live(): Promise<Live> {
         set(id, "transcript", (t) => [...t, ...e.items]);
         break;
       case "session_interrogatives_updated":
-        set(id, "interrogatives", reconcile(e.interrogatives));
+        set(
+          id,
+          "interrogatives",
+          e.interrogatives.map((item) => ({
+            ...item,
+            payload:
+              item.payload && typeof item.payload === "object"
+                ? { ...(item.payload as Record<string, unknown>) }
+                : item.payload,
+          })),
+        );
         break;
       case "session_attached_updated":
         set(id, "attached", reconcile(e.attached, { key: null, merge: true }));
@@ -136,8 +212,27 @@ export async function live(): Promise<Live> {
   };
   const call = await connect(events, fail);
   const boot = await call({ type: "get_bootstrap" });
-  update("sessions", boot.sessions);
-  update("archive", boot.archived_recent);
+  update("sessions", boot.sessions ?? []);
+  update("archive", boot.archived_recent ?? []);
+  update("hosts", boot.hosts ?? []);
+  hydrateClientStore(boot.client_store);
+  setKeySync((overrides) => {
+    void call({
+      type: "save_preferences",
+      preferences: { keymap_overrides: overrides },
+    }).catch(() => {});
+  });
+  const putStore: Live["putStore"] = async (namespace, key, value) => {
+    await call({
+      type: "put_client_store_entry",
+      namespace,
+      key,
+      value,
+    });
+  };
+  const savePrefs: Live["savePrefs"] = async (preferences) => {
+    await call({ type: "save_preferences", preferences });
+  };
   let generation = 0;
   const stable = new Map<string, Session>();
   function session(x: SessionSummary) {
@@ -161,7 +256,10 @@ export async function live(): Promise<Live> {
     boot,
     call,
     failure,
+    putStore,
+    savePrefs,
     view: (id) => views[id],
+    summary: (id) => rows.sessions.find((x) => x.session_key === id),
     async refresh(id) {
       const v = await call({ type: "subscribe_session", session_key: id });
       if (id === active()) replace(id, v);
@@ -212,6 +310,27 @@ export async function live(): Promise<Live> {
         running: false,
         attachments: [],
       })),
+    hosts: () => rows.hosts,
+    themes: () => boot.themes ?? [],
+    history: async (query) => {
+      const res = await call({
+        type: "list_historical_sessions",
+        query: query.trim() || undefined,
+        limit: 50,
+      });
+      return res.entries ?? [];
+    },
+    resume: async (host_id, session_id) => {
+      const res = await call({ type: "resume_session", host_id, session_id });
+      const summary = res.session;
+      if (summary && !rows.sessions.some((x) => x.session_key === summary.session_key))
+        update("sessions", (xs) => [...xs, summary]);
+      return summary.session_key;
+    },
+    configure: async (hosts: SshHostInput[]) => {
+      const res = await call({ type: "configure_ssh_hosts", hosts });
+      update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+    },
     archive: async (id, confirmed) => {
       const entry = await call({
         type: "archive_session",

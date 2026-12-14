@@ -303,6 +303,47 @@ function loadKeys(): KeyMap {
 
 const [keys, setKeys] = createSignal<KeyMap>(loadKeys());
 
+type KeySync = (overrides: Record<string, string[]>) => void;
+let keySync: KeySync | undefined;
+
+/** Expose only the bindings that differ from defaults as override arrays. */
+export function keyOverrides(): Record<string, string[]> {
+  const current = keys();
+  const overrides: Record<string, string[]> = {};
+  for (const action of ACTIONS) {
+    if (current[action] !== defaults[action]) overrides[action] = [current[action]];
+  }
+  return overrides;
+}
+
+/** Apply durable keymap overrides loaded from the client store. */
+export function applyKeyOverrides(
+  overrides: Record<string, string[]> | undefined,
+): void {
+  const next = cloneDefaults();
+  const used = new Set<string>();
+  for (const action of ACTIONS) {
+    const chord = overrides?.[action]?.[0];
+    const normalized = chord ? normalizeChord(chord) : null;
+    if (
+      normalized !== null &&
+      !used.has(normalized) &&
+      !ACTIONS.some(
+        (other) => other !== action && next[other] === normalized,
+      )
+    ) {
+      next[action] = normalized;
+      used.add(normalized);
+    }
+  }
+  setKeys(next);
+  persistKeys(next);
+}
+
+export function setKeySync(sync: KeySync | undefined): void {
+  keySync = sync;
+}
+
 export function chordOf(event: KeyboardEvent): string {
   const code = event.code;
   if (!code || MODIFIER_CODES.has(code)) return "";
@@ -353,12 +394,14 @@ export function rebind(action: Action, chord: string): boolean {
   next[action] = normalized;
   setKeys(next);
   persistKeys(next);
+  keySync?.(keyOverrides());
   return true;
 }
 
 export function resetKeys(): void {
   setKeys(cloneDefaults());
   clearStoredKeys();
+  keySync?.({});
 }
 
 function keyLabel(code: string): string {

@@ -33,7 +33,8 @@ export function Composer(p: {
   let el!: HTMLDivElement,
     file!: HTMLInputElement,
     range: Range | undefined,
-    revision = 0;
+    revision = 0,
+    mirror: number | undefined;
   const [images, setImages] = createSignal(initial.images),
     [status, info] = createSignal(""),
     [sending, wait] = createSignal(false),
@@ -116,6 +117,13 @@ export function Composer(p: {
     );
     if (!persist(key, value))
       info("Could not save this draft locally. Keep this view open.");
+    clearTimeout(mirror);
+    mirror = window.setTimeout(() => {
+      const empty = !value.parts.length && !value.images.length;
+      void p.client
+        .putStore("prompt_drafts", id, empty ? null : value)
+        .catch(() => {});
+    }, 160);
   }
   function remember() {
     let sel = getSelection();
@@ -150,6 +158,7 @@ export function Composer(p: {
     range = r.cloneRange();
   }
   onMount(() => {
+    onCleanup(() => clearTimeout(mirror));
     for (let part of initial.parts)
       el.append(
         typeof part === "string" ? document.createTextNode(part) : chip(part),

@@ -24,7 +24,9 @@ import {
   Zap,
   X,
   ArchiveRestore,
+  Server,
 } from "lucide-solid";
+import type { HistoricalSessionEntry, HostSummary } from "./bridge-contract";
 import {
   binding,
   pretty,
@@ -39,11 +41,18 @@ import {
   type Client,
   type Session,
   type Pane,
+  type SshHostInput,
   busy,
   persist,
   local,
 } from "./model";
 import { Strip, type StripActions } from "./Strip";
+type ThemeOption = { id: string; title: string; tokens: Record<string, string> };
+const fallbackThemes: ThemeOption[] = ["alloy", "copper", "paper"].map((id) => ({
+  id,
+  title: id,
+  tokens: {},
+}));
 function Cache(p: { until: number }) {
   const [now, set] = createSignal(Date.now()),
     left = () => Math.ceil((p.until - now()) / 1000);
@@ -81,13 +90,108 @@ export function Shell(p: {
     [pending, stop] = createSignal(""),
     [alert, notify] = createSignal(""),
     [undo, allow] = createSignal(""),
-    [confirm, arm] = createSignal<Session>();
+    [confirm, arm] = createSignal<Session>(),
+    [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>([]),
+    [historyNote, setHistoryNote] = createSignal(""),
+    [hostAlias, setHostAlias] = createSignal(""),
+    [hostNote, setHostNote] = createSignal("");
+  let historySeq = 0;
   const current = createMemo(
       () => c.sessions().find((x) => x.id === id()) ?? c.sessions()[0],
     ),
     groups = createMemo(() => [
       ...new Set(c.sessions().map((x) => x.host + " / " + x.project)),
-    ]);
+    ]),
+    themes = createMemo<ThemeOption[]>(() => {
+      const list = c.themes?.() ?? [];
+      return list.length
+        ? list.map((t) => ({
+            id: t.id,
+            title: t.title || t.id,
+            tokens: t.tokens ?? {},
+          }))
+        : fallbackThemes;
+    }),
+    themeStyle = createMemo(() => {
+      const tokens = themes().find((t) => t.id === theme())?.tokens ?? {};
+      const style: Record<string, string> = {};
+      for (const key of [
+        "bg",
+        "rail",
+        "fg",
+        "mut",
+        "line",
+        "gold",
+        "error",
+        "sel",
+        "box",
+      ]) {
+        const value = tokens[key];
+        if (value) style["--" + key] = value;
+      }
+      return style;
+    }),
+    sshAliases = createMemo(() =>
+      (c.hosts?.() ?? [])
+        .filter((x) => !x.is_local)
+        .map((x) => x.ssh_target || x.host_id.replace(/^ssh:/, "")),
+    );
+  function hostState(host: HostSummary) {
+    if (host.connection_state === "connected") return "connected";
+    if (host.connection_state === "connecting") return "connecting";
+    if (host.connection_state === "reconnecting") return "reconnecting";
+    return host.last_error ? "error · " + host.last_error : "error";
+  }
+  function fetchHistory(text: string) {
+    const seq = ++historySeq;
+    setHistoryNote("");
+    if (!c.history) {
+      setHistoryRows([]);
+      return;
+    }
+    void c
+      .history(text)
+      .then((rows) => {
+        if (seq === historySeq) setHistoryRows(rows);
+      })
+      .catch((e) => {
+        if (seq === historySeq) {
+          setHistoryRows([]);
+          setHistoryNote(String(e));
+        }
+      });
+  }
+  function historicalMatches() {
+    const working = new Set(c.sessions().map((x) => x.id));
+    return historyRows().filter(
+      (entry) =>
+        !entry.is_live &&
+        !working.has(entry.host_id + ":" + entry.session_id),
+    );
+  }
+  async function saveHosts(hosts: SshHostInput[]) {
+    if (!c.configure) {
+      setHostNote("Host configuration unavailable");
+      return;
+    }
+    try {
+      await c.configure(hosts);
+      setHostAlias("");
+      setHostNote("Saved");
+    } catch (e) {
+      setHostNote(String(e));
+    }
+  }
+  async function resumeHistory(entry: HistoricalSessionEntry) {
+    try {
+      if (!c.resume) throw Error("Resume unavailable");
+      const key = await c.resume(entry.host_id, entry.session_id);
+      go(key);
+    } catch (e) {
+      dialog();
+      note(String(e), 8000);
+    }
+  }
   let history: string[] = [],
     api: StripActions,
     timer: number | undefined,
@@ -107,7 +211,9 @@ export function Shell(p: {
     setModal(t);
     setRecord(undefined);
     search("");
+    setHostNote("");
     clear();
+    if (t === "Archive") fetchHistory("");
     requestAnimationFrame(() =>
       document.querySelector<HTMLInputElement>(".modal input")?.focus(),
     );
@@ -286,7 +392,11 @@ export function Shell(p: {
     window.removeEventListener("blur", blur);
   });
   return (
-    <div class="shell" data-theme={theme()}>
+    <div
+      class="shell"
+      data-theme={theme()}
+      style={themeStyle() as JSX.CSSProperties}
+    >
       <Show
         when={side()}
         fallback={
@@ -397,6 +507,9 @@ export function Shell(p: {
               Archive
             </button>
             <span class="fill" />
+            <button title="Hosts" onClick={() => dialog("Hosts")}>
+              <Server />
+            </button>
             <button title="Appearance" onClick={() => dialog("Appearance")}>
               <Palette />
             </button>
@@ -421,6 +534,7 @@ export function Shell(p: {
         {(sid) => (
           <Strip
             session={c.sessions().find((x) => x.id === sid)!}
+            client={c}
             register={(a) => (api = a)}
             renderPane={(pane) => p.render(current()!, pane, () => api)}
           />
@@ -461,19 +575,81 @@ export function Shell(p: {
               </button>
             </div>
             <Show when={modal() === "Appearance"}>
-              <For each={["alloy", "copper", "paper"]}>
+              <For each={themes()}>
                 {(t) => (
                   <button
-                    classList={{ chosen: t === theme() }}
+                    classList={{ chosen: t.id === theme() }}
                     onClick={() => {
-                      setTheme(t);
-                      persist("theme", t);
+                      setTheme(t.id);
+                      persist("theme", t.id);
+                      void c
+                        .savePrefs?.({ theme_id: t.id })
+                        .catch(() => {});
                     }}
                   >
-                    {t}
+                    <span class="fill truncate">{t.title}</span>
+                    <small>{t.id}</small>
                   </button>
                 )}
               </For>
+            </Show>
+            <Show when={modal() === "Hosts"}>
+              <p class="muted">
+                Connection state for configured local and SSH hosts.
+              </p>
+              <For each={c.hosts?.() ?? []}>
+                {(h) => (
+                  <div class="row host-row">
+                    <span class="fill truncate">
+                      {h.label}
+                      <small> · {h.host_id}</small>
+                    </span>
+                    <small>{hostState(h)}</small>
+                    <Show when={!h.is_local}>
+                      <button
+                        title={"Remove host " + h.label}
+                        onClick={() =>
+                          void saveHosts(
+                            sshAliases()
+                              .filter(
+                                (alias) =>
+                                  alias !==
+                                  (h.ssh_target || h.host_id.replace(/^ssh:/, "")),
+                              )
+                              .map((alias) => ({ alias })),
+                          )
+                        }
+                      >
+                        Remove
+                      </button>
+                    </Show>
+                  </div>
+                )}
+              </For>
+              <form
+                class="row"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const alias = hostAlias().trim();
+                  if (!alias) return;
+                  const next = sshAliases().includes(alias)
+                    ? sshAliases()
+                    : [...sshAliases(), alias];
+                  await saveHosts(next.map((a) => ({ alias: a })));
+                }}
+              >
+                <input
+                  class="fill"
+                  aria-label="SSH host alias"
+                  placeholder="SSH host alias"
+                  value={hostAlias()}
+                  onInput={(e) => setHostAlias(e.currentTarget.value)}
+                />
+                <button type="submit">Add host</button>
+              </form>
+              <Show when={hostNote()}>
+                <p class="muted">{hostNote()}</p>
+              </Show>
             </Show>
             <Show when={modal() === "Shortcuts"}>
               <For each={Object.keys(defaults) as Action[]}>
@@ -519,15 +695,37 @@ export function Shell(p: {
                   placeholder="Absolute project path"
                   required
                 />
-                <input name="host" placeholder="SSH alias (optional)" />
-                <button type="submit">Start session</button>
+                <input
+                  name="host"
+                  list="pt-ssh-hosts"
+                  placeholder="SSH alias (optional)"
+                />
+                <datalist id="pt-ssh-hosts">
+                  <For each={sshAliases()}>
+                    {(alias) => <option value={alias} />}
+                  </For>
+                </datalist>
+                <div class="row">
+                  <button
+                    type="button"
+                    onClick={() => dialog("Hosts")}
+                  >
+                    Configure hosts
+                  </button>
+                  <span class="fill" />
+                  <button type="submit">Start session</button>
+                </div>
               </form>
             </Show>
             <Show when={modal() === "Search sessions" || modal() === "Archive"}>
               <input
                 aria-label="Search"
                 placeholder="Search…"
-                onInput={(e) => search(e.currentTarget.value)}
+                onInput={(e) => {
+                  search(e.currentTarget.value);
+                  if (modal() === "Archive")
+                    fetchHistory(e.currentTarget.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter")
                     document
@@ -535,7 +733,45 @@ export function Shell(p: {
                       ?.click();
                 }}
               />
-              <For each={matches()} fallback={<p>No matches</p>}>
+              <Show when={modal() === "Archive"}>
+                <Show
+                  when={
+                    historicalMatches().length > 0 || !!historyNote()
+                  }
+                >
+                  <h3 class="modal-section">Stopped history</h3>
+                </Show>
+                <For each={historicalMatches()}>
+                  {(entry) => (
+                    <button
+                      class="result"
+                      onClick={() => void resumeHistory(entry)}
+                    >
+                      <span class="fill truncate">{entry.title}</span>
+                      <small>{entry.project_name}</small>
+                    </button>
+                  )}
+                </For>
+                <Show when={historyNote()}>
+                  <p class="error">{historyNote()}</p>
+                </Show>
+              </Show>
+              <Show when={modal() === "Archive" && matches().length > 0}>
+                <h3 class="modal-section">Recently archived</h3>
+              </Show>
+              <For
+                each={matches()}
+                fallback={
+                  <Show
+                    when={
+                      modal() !== "Archive" ||
+                      historicalMatches().length === 0
+                    }
+                  >
+                    <p>No matches</p>
+                  </Show>
+                }
+              >
                 {(x) => (
                   <button
                     class="result"

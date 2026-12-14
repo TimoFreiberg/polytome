@@ -33,7 +33,7 @@ export default defineConfig(({ command }) => ({
     solid({
       babel: {
         plugins:
-          command === "serve" || process.env.PT_GUI_FEEDBACK === "1"
+          command === "serve" || process.env.PT_GUI_FEEDBACK !== "0"
             ? [sourceLabels]
             : [],
       },

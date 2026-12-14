@@ -1,0 +1,410 @@
+//! Standalone fixture daemon used by the integrated browser E2E suite.
+//!
+//! Starts a `pt-sim` daemon, writes Polytoken-compatible session files under
+//! `<data-dir>/sessions-v1/<session-id>`, seeds a realistic scripted turn and
+//! plugin surface, and accepts JSON-line admin commands on stdin.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
+use pt_sim::{
+    ScriptedInterrogative, ScriptedToolCall, ScriptedTurn, SimConfig, SimController, SimDaemon,
+};
+use pt_wire::{AskUserQuestion, AskUserQuestionMode, AskUserQuestionOption, PluginStatusEntry};
+use serde_json::{json, Value};
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long)]
+    data_dir: PathBuf,
+    #[arg(long)]
+    project_dir: PathBuf,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    title: Option<String>,
+}
+
+const MODEL: &str = "anthropic/claude-sonnet-4.5";
+
+const ARCHITECTURE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Latency Architecture</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #222; background: #faf9f5; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 22px 0 8px; }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; }
+  .metric { border: 1px solid #d9d3c6; border-radius: 8px; padding: 12px 14px; min-width: 140px; background: #fff; }
+  .metric strong { display: block; font-size: 22px; }
+  .bar { height: 10px; border-radius: 5px; background: linear-gradient(90deg, #e5c486, #ca5038); margin-top: 8px; }
+  button { padding: 7px 12px; border-radius: 6px; border: 1px solid #b7ae9c; background: #fff; cursor: pointer; }
+  #breakdown { margin-top: 10px; font-size: 13px; color: #555; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Latency Architecture</h1>
+  <p>Median request latency across the desktop bridge and local daemon.</p>
+  <section class="cards">
+    <div class="metric" id="latency-p50"><span>p50 latency</span><strong>240 ms</strong><div class="bar" style="width: 40%"></div></div>
+    <div class="metric" id="latency-p95"><span>p95 latency</span><strong>410 ms</strong><div class="bar" style="width: 65%"></div></div>
+    <div class="metric" id="latency-p99"><span>p99 latency</span><strong>780 ms</strong><div class="bar" style="width: 95%"></div></div>
+  </section>
+  <h2>Request pipeline</h2>
+  <ol>
+    <li>Renderer RPC frame</li>
+    <li>pt-core bridge dispatch</li>
+    <li>Local daemon HTTP + SSE</li>
+  </ol>
+  <button id="toggle-breakdown" onclick="document.getElementById('breakdown').style.display = document.getElementById('breakdown').style.display === 'none' ? 'block' : 'none'">Toggle breakdown</button>
+  <div id="breakdown">Bridge dispatch: 38 ms · daemon round-trip: 196 ms · render: 6 ms</div>
+</main>
+</body>
+</html>
+"#;
+
+const METRICS_PLUGIN_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Metrics overview</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 22px; color: #222; background: #fbfaf6; }
+  h1 { font-size: 20px; margin: 0 0 10px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid #e0dbcf; }
+  .ok { color: #2f7d5a; font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Metrics overview</h1>
+  <table>
+    <thead><tr><th>Signal</th><th>Value</th><th>State</th></tr></thead>
+    <tbody>
+      <tr><td>Turn completion rate</td><td>99.4%</td><td class="ok">healthy</td></tr>
+      <tr><td>Cache warm hit rate</td><td>87%</td><td class="ok">healthy</td></tr>
+      <tr><td>Bridge latency p95</td><td>410 ms</td><td class="ok">within budget</td></tr>
+    </tbody>
+  </table>
+</main>
+</body>
+</html>
+"#;
+
+fn facets() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "plan",
+            "description": "Research, design and hand off an implementation plan",
+            "tools": ["file_read", "grep", "glob", "write_plan"],
+            "tools_deny": ["file_write", "shell_exec"]
+        }),
+        json!({
+            "name": "execute",
+            "description": "Implement changes and run verification commands",
+            "tools": ["file_read", "file_edit_search_replace", "shell_exec"],
+            "tools_deny": []
+        }),
+        json!({
+            "name": "orchestrate",
+            "description": "Coordinate subagents and long-running implementation jobs",
+            "tools": ["subagent", "list_jobs", "job_result"],
+            "tools_deny": []
+        }),
+    ]
+}
+
+fn models() -> Vec<Value> {
+    vec![
+        json!({
+            "name": MODEL,
+            "label": "Claude Sonnet 4.5",
+            "provider": "anthropic",
+            "family": "sonnet",
+            "api_type": "chat",
+            "reasoning_efforts": ["low", "medium", "high"],
+            "default_reasoning": "medium"
+        }),
+        json!({
+            "name": "openai/gpt-5.1",
+            "label": "GPT-5.1",
+            "provider": "openai",
+            "family": "gpt",
+            "api_type": "chat",
+            "reasoning_efforts": ["minimal", "medium", "high"],
+            "default_reasoning": "medium"
+        }),
+        json!({
+            "name": "deepseek/deepseek-v4-flash",
+            "label": "DeepSeek V4 Flash",
+            "provider": "deepseek",
+            "family": "flash",
+            "api_type": "chat",
+            "reasoning_efforts": ["low", "high"],
+            "default_reasoning": "low"
+        }),
+    ]
+}
+
+fn mcp_servers() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "filesystem",
+            "transport": "stdio",
+            "state": "ready",
+            "enabled": true,
+            "tool_count": 4
+        }),
+        json!({
+            "name": "github",
+            "transport": "http",
+            "state": "disconnected",
+            "enabled": false,
+            "tool_count": 0,
+            "oauth_required": true
+        }),
+    ]
+}
+
+fn metrics_plugin() -> PluginStatusEntry {
+    PluginStatusEntry {
+        name: "metrics-plugin".to_string(),
+        version: "1.0.0".to_string(),
+        package_digest: "fixture-digest".to_string(),
+        state: json!({"type": "running"}),
+        capabilities: vec!["http_surface".to_string()],
+        provenance: json!({"kind": "local"}),
+        tool_names: vec!["metrics_snapshot".to_string()],
+        skill_count: 0,
+        facet_count: 0,
+        subagent_count: 0,
+        health: None,
+    }
+}
+
+fn scripted_turn() -> ScriptedTurn {
+    ScriptedTurn::new()
+        .with_prose_chunks(vec![
+            "Let me read the dashboard layout and the latency helpers first.\n\n".to_string(),
+            "I'll group the latency bars so they stack in one column.\n\n".to_string(),
+        ])
+        .with_tool_calls(vec![
+            ScriptedToolCall::new(
+                "file_read",
+                json!({"path": "src/Dashboard.tsx"}),
+                "export function Dashboard() {\n  return <LatencyPanel />;\n}\n",
+            )
+            .with_id("call-read-dashboard"),
+            ScriptedToolCall::new(
+                "file_read",
+                json!({"path": "src/latency.ts"}),
+                "export const latencySeries = ['p50', 'p95', 'p99'];\n",
+            )
+            .with_id("call-read-latency"),
+            ScriptedToolCall::new(
+                "file_edit_search_replace",
+                json!({
+                    "path": "src/Dashboard.tsx",
+                    "old_string": "<LatencyBar />",
+                    "new_string": "<LatencyBar stacked />"
+                }),
+                "Applied edit to src/Dashboard.tsx (+1 -1)\n",
+            )
+            .with_id("call-edit-dashboard"),
+        ])
+        .with_final_prose(
+            "## Summary\n\n\
+             - Grouped the latency bars in `src/Dashboard.tsx` so p50, p95 and p99 stack cleanly.\n\
+             - Reused the existing latency helpers and left the metric copy unchanged.\n\n\
+             The change is in the working copy. Review it through the compiled [`[jj:@]`](https://docs.polytoken.dev/jj) diff.\n",
+        )
+        .with_outcome("completed")
+        .with_cache_warm_result(MODEL, "warm")
+}
+
+fn interview_request() -> ScriptedInterrogative {
+    let questions = vec![
+        AskUserQuestion {
+            id: "q1".to_string(),
+            question: "Which palette should the latency chart use?".to_string(),
+            mode: AskUserQuestionMode::SingleSelect,
+            allow_free_text: true,
+            context: Some("The architecture artifact needs a readable contrast ratio.".to_string()),
+            options: vec![
+                AskUserQuestionOption {
+                    id: "blue".to_string(),
+                    label: "Blue".to_string(),
+                    description: "Cool neutral tint for latency bars".to_string(),
+                    justification: None,
+                    unknown_fields: Default::default(),
+                },
+                AskUserQuestionOption {
+                    id: "amber".to_string(),
+                    label: "Amber".to_string(),
+                    description: "Warm accent matching the gold rail".to_string(),
+                    justification: None,
+                    unknown_fields: Default::default(),
+                },
+            ],
+            unknown_fields: Default::default(),
+        },
+        AskUserQuestion {
+            id: "q2".to_string(),
+            question: "How should we summarize the metric change?".to_string(),
+            mode: AskUserQuestionMode::Text,
+            allow_free_text: true,
+            context: Some("One short sentence for the release note.".to_string()),
+            options: Vec::new(),
+            unknown_fields: Default::default(),
+        },
+    ];
+    ScriptedInterrogative {
+        id: Some("fixture-interview".to_string()),
+        kind: pt_sim::ScriptedInterrogativeKind::AskUserQuestion,
+        prompt_id: None,
+        question: "Latency chart follow-up".to_string(),
+        display: None,
+        allowed_responses: Vec::new(),
+        persistence_choices: Vec::new(),
+        extension_context: None,
+        clarification_options: None,
+        goal_proposal: None,
+        plan_handoff: None,
+        permission_tool_call: None,
+        permission_candidate_rule: None,
+        permission_classifier_unsure_report: None,
+        questions: Some(questions),
+    }
+}
+
+fn handle_admin(controller: &SimController, line: &str) {
+    let value: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("pt-sim-fixture: invalid admin JSON: {error}");
+            return;
+        }
+    };
+    match value.get("cmd").and_then(Value::as_str) {
+        Some("register_interview") => {
+            controller.register_interrogative(interview_request());
+        }
+        Some("register_plan_handoff") => {
+            controller.register_interrogative(ScriptedInterrogative::plan_handoff(
+                "docs/wave4-plan.md",
+                "Wave 4 UI hardening",
+            ));
+        }
+        Some("emit_unknown_event") => {
+            controller.emit_raw_daemon_event_json(json!({
+                "type": "future_telemetry_ping_v2",
+                "latency_ns": 9900
+            }));
+        }
+        other => {
+            eprintln!("pt-sim-fixture: unknown admin command: {other:?}");
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let data_dir = absolute_path(&args.data_dir)?;
+    let project_dir = absolute_path(&args.project_dir)?;
+    std::fs::create_dir_all(&project_dir)?;
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1)?;
+
+    let session_id = args
+        .session_id
+        .clone()
+        .unwrap_or_else(|| "0fixture-wave4".to_string());
+    let title = args
+        .title
+        .clone()
+        .unwrap_or_else(|| "Latency dashboard review".to_string());
+    let session_dir = sessions_v1.join(&session_id);
+
+    let config = SimConfig {
+        session_id: Some(session_id.clone()),
+        project_path: Some(project_dir.to_string_lossy().into_owned()),
+        session_dir: Some(session_dir.to_string_lossy().into_owned()),
+        session_title: Some(title.clone()),
+        model: Some(MODEL.to_string()),
+        facet: Some("execute".to_string()),
+        facets: facets(),
+        models: models(),
+        mcp: mcp_servers(),
+        plugins: vec![metrics_plugin()],
+        ..SimConfig::default()
+    };
+    let handle = SimDaemon::start(config).await?;
+    let controller = handle.controller();
+    let session_dir = handle.write_session_files(&sessions_v1)?;
+
+    let scratch_dir = session_dir.join("scratch");
+    std::fs::create_dir_all(&scratch_dir)?;
+    std::fs::write(scratch_dir.join("architecture.html"), ARCHITECTURE_HTML)?;
+
+    controller.register_plugin_with_html("metrics-plugin", METRICS_PLUGIN_HTML);
+    controller.register_surface("metrics-plugin", "overview", "index.html");
+    controller.enqueue_scripted_turn(scripted_turn());
+
+    let startup = json!({
+        "session_id": session_id,
+        "base_url": handle.base_url(),
+        "admin_info": {
+            "stdin": "json-lines",
+            "commands": [
+                "register_interview",
+                "register_plan_handoff",
+                "emit_unknown_event"
+            ],
+            "session_dir": session_dir.to_string_lossy(),
+            "title": title
+        }
+    });
+    {
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "{}", serde_json::to_string(&startup)?)?;
+        stdout.flush()?;
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    while let Some(line) = rx.recv().await {
+        handle_admin(&controller, &line);
+    }
+
+    handle.shutdown().await;
+    Ok(())
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, std::io::Error> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}

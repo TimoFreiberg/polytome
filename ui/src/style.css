@@ -508,9 +508,14 @@ pre {
   flex-wrap: wrap;
 }
 .settings input:not([type="checkbox"]),
-.settings select {
+.settings select,
+.document .row input:not([type="checkbox"]) {
+  width: auto;
   min-width: 100px;
   flex: 1;
+}
+.document .row input:not([type="checkbox"]) {
+  margin: 0;
 }
 .settings input[type="checkbox"] {
   width: auto;
@@ -756,3 +761,55 @@ article img {
   background: var(--box);
   border: 1px solid var(--line);
 }
+.stopped-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px auto 0;
+  padding: 8px 12px;
+  width: min(760px, 94%);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--box);
+  color: var(--mut);
+  font-size: 13px;
+}
+.stopped-banner .primary {
+  margin-left: auto;
+}
+.modal-section {
+  margin: 14px 0 4px;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--mut);
+}
+.host-row {
+  justify-content: space-between;
+  padding: 2px 0;
+}
+.classifier-report {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--box);
+  font-size: 13px;
+}
+.classifier-report p {
+  margin: 4px 0;
+}
+.ln {
+  display: inline-block;
+  min-width: 2.6em;
+  margin-right: 8px;
+  color: var(--mut);
+  user-select: none;
+  text-align: right;
+}
+.sign {
+  display: inline-block;
+  width: 1ch;
+  user-select: none;
+}
+

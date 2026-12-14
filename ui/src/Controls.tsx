@@ -14,11 +14,15 @@ export function Controls(p: {
   const [out, setOut] = createSignal<string | null>(null);
   const [confirm, setConfirm] = createSignal<"clear" | "compact" | null>(null);
   const [title, setTitle] = createSignal(h().title);
+  const [starredOverride, setStarredOverride] = createSignal<boolean | null>(
+    null,
+  );
   const [monitor, setMonitor] = createSignal(h().permission_monitor);
   const [goal, setGoal] = createSignal("");
   const [optKey, setOptKey] = createSignal("");
   const [optJson, setOptJson] = createSignal("null");
   const [instr, setInstr] = createSignal("");
+  const [vfsPath, setVfsPath] = createSignal("polytoken://themes");
   const [cbs, setCbs] = createSignal<Record<string, string>>({});
 
   const run = async (id: string, req: BridgeRequest) => {
@@ -197,11 +201,25 @@ export function Controls(p: {
           <button
             type="button"
             disabled={off()}
-            onClick={() =>
-              void run("star", { type: "toggle_star", session_key: key() })
-            }
+            onClick={async () => {
+              if (off()) return;
+              setBusy("star");
+              setErr(null);
+              try {
+                const result = (await p.call({
+                  type: "toggle_star",
+                  session_key: key(),
+                })) as { starred?: boolean } | undefined;
+                setStarredOverride(!!result?.starred);
+                setOut("star: " + JSON.stringify(result));
+              } catch (e) {
+                setErr(e instanceof Error ? e.message : String(e));
+              } finally {
+                setBusy(null);
+              }
+            }}
           >
-            {h().starred ? "Unstar" : "Star"}
+            {(starredOverride() ?? h().starred) ? "Unstar" : "Star"}
           </button>
           <Show when={h().title_is_manual}>
             <span class="muted">manual</span>
@@ -511,6 +529,28 @@ export function Controls(p: {
             </div>
           )}
         </For>
+        <h3>VFS</h3>
+        <div class="row">
+          <input
+            class="fill"
+            aria-label="VFS path"
+            value={vfsPath()}
+            onInput={(e) => setVfsPath(e.currentTarget.value)}
+          />
+          <button
+            type="button"
+            disabled={off()}
+            onClick={() =>
+              void run("vfs", {
+                type: "read_vfs",
+                session_key: key(),
+                path: vfsPath().trim(),
+              })
+            }
+          >
+            Inspect VFS
+          </button>
+        </div>
         <details>
           <summary>Extensions and diagnostics</summary>
           <pre>{JSON.stringify(c().plugins, null, 2)}</pre>

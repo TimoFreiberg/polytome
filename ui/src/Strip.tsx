@@ -26,7 +26,14 @@ import {
   ListChecks,
   Settings2,
 } from "lucide-solid";
-import { type Session, type Pane, conversation, local, persist } from "./model";
+import {
+  type Client,
+  type Session,
+  type Pane,
+  conversation,
+  local,
+  persist,
+} from "./model";
 import type { Action } from "./keys";
 export type StripActions = {
   open: (pane: Pane) => void;
@@ -34,6 +41,7 @@ export type StripActions = {
 };
 export function Strip(p: {
   session: Session;
+  client?: Client;
   register: (api: StripActions) => void;
   renderPane: (pane: Pane) => JSX.Element;
 }) {
@@ -61,8 +69,19 @@ export function Strip(p: {
   });
   let strip!: HTMLDivElement,
     drag = "",
-    cleanup: (() => void) | undefined;
-  createEffect(() => persist(key, { ids: ids(), widths: widths() }));
+    cleanup: (() => void) | undefined,
+    mirror: number | undefined;
+  createEffect(() => {
+    const value = { ids: ids(), widths: widths() };
+    persist(key, value);
+    clearTimeout(mirror);
+    mirror = window.setTimeout(() => {
+      void p.client
+        ?.putStore?.("view_strips", p.session.id, value)
+        .catch(() => {});
+    }, 160);
+  });
+  onCleanup(() => clearTimeout(mirror));
   createEffect(() => {
     if (!visible().includes(focus())) select("chat");
     if (max() && !visible().includes(max())) zoom("");

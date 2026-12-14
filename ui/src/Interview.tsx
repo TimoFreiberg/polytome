@@ -1,6 +1,7 @@
 import { createSignal, onMount, onCleanup, For, Show } from "solid-js";
 import { local, persist } from "./model";
 import type { PendingInterrogative } from "./bridge-contract";
+import { Markdown } from "./Transcript";
 type Question = {
   id: string;
   question: string;
@@ -19,20 +20,55 @@ type Answer = {
   selected_option_ids: string[];
   free_text: string | null;
 };
+type PlanHandoffLabels = {
+  implement_new_context?: string;
+  implement_current_context?: string;
+  cancel?: string;
+  refuse?: string;
+};
+type ClassifierUnsureReport = {
+  risk_level?: string;
+  user_permissiveness_level?: string;
+  explanation?: string;
+};
 type Props = {
   session: string;
   request: PendingInterrogative;
+  contextClearDisabled?: boolean;
   submit: (value: unknown) => Promise<void>;
+  saveDraft?: (value: unknown | null) => void;
 };
 export function Interview(p: Props) {
   const data = p.request.payload as {
     questions?: Question[];
-    clarification_options?: { label: string; id?: string }[];
+    clarification_options?: { label: string; key?: string; id?: string }[];
     plan_text?: string;
     title?: string;
     command?: string;
     text?: string;
+    question?: string;
+    proposed_summary?: string;
+    action_labels?: PlanHandoffLabels;
+    permission_classifier_unsure_report?: ClassifierUnsureReport;
   };
+  let mirror: number | undefined;
+  function mirrorDraft(value: unknown | null) {
+    clearTimeout(mirror);
+    if (!p.saveDraft) return;
+    mirror = window.setTimeout(() => p.saveDraft?.(value), 180);
+  }
+  function promptText() {
+    return (
+      data.proposed_summary ||
+      data.question ||
+      p.request.question ||
+      data.text ||
+      JSON.stringify(data, null, 2)
+    );
+  }
+  function planLabel(decision: "implement_new_context" | "implement_current_context") {
+    return data.action_labels?.[decision] || decision.replaceAll("_", " ");
+  }
   const list = data.questions ?? [],
     key = "interview:" + JSON.stringify([p.session, p.request.id]);
   const empty = {
@@ -54,6 +90,7 @@ export function Interview(p: Props) {
   function save(value: typeof empty) {
     change(value);
     fail(persist(key, value) ? "" : "Draft storage unavailable");
+    mirrorDraft(value);
   }
   function answer(patch: Partial<Answer>) {
     save({
@@ -82,6 +119,7 @@ export function Interview(p: Props) {
     try {
       await p.submit(value);
       localStorage.removeItem("pt:" + key);
+      mirrorDraft(null);
     } catch (e) {
       wait(false);
       fail(String(e));
@@ -125,7 +163,10 @@ export function Interview(p: Props) {
   }
   onMount(() => {
     window.addEventListener("keydown", keypress);
-    onCleanup(() => window.removeEventListener("keydown", keypress));
+    onCleanup(() => {
+      window.removeEventListener("keydown", keypress);
+      clearTimeout(mirror);
+    });
   });
   return (
     <div class="interview scroll">
@@ -134,9 +175,18 @@ export function Interview(p: Props) {
         fallback={
           <>
             <h2>{data.title || p.request.kind.replaceAll("_", " ")}</h2>
-            <pre data-origin="Request details">
-              {data.plan_text || data.text || JSON.stringify(data, null, 2)}
-            </pre>
+            <Show
+              when={data.plan_text}
+              fallback={
+                <pre data-origin="Request details">{promptText()}</pre>
+              }
+            >
+              {(text) => (
+                <div data-origin="Plan handoff">
+                  <Markdown text={text()} />
+                </div>
+              )}
+            </Show>
             <Show when={p.request.kind === "clarification"}>
               <For each={data.clarification_options}>
                 {(o) => (
@@ -144,7 +194,7 @@ export function Interview(p: Props) {
                     onClick={() =>
                       submit({
                         kind: "clarification_choice",
-                        choice: o.id ?? o.label,
+                        choice: o.id ?? o.key ?? o.label,
                       })
                     }
                   >
@@ -188,6 +238,21 @@ export function Interview(p: Props) {
               </For>
             </Show>
             <Show when={p.request.kind === "permission"}>
+              <Show when={data.permission_classifier_unsure_report}>
+                {(report) => (
+                  <div class="classifier-report" data-origin="Permission classifier">
+                    <p>
+                      <strong>Risk:</strong>{" "}
+                      {report().risk_level || "unknown"} ·{" "}
+                      <strong>Permissiveness:</strong>{" "}
+                      {report().user_permissiveness_level || "unknown"}
+                    </p>
+                    <Show when={report().explanation}>
+                      <p>{report().explanation}</p>
+                    </Show>
+                  </div>
+                )}
+              </Show>
               <select
                 aria-label="Permission scope"
                 value={scope()}
@@ -259,10 +324,17 @@ export function Interview(p: Props) {
                   })
                 }
               >
-                Request changes
+                {data.action_labels?.refuse || "Request changes"}
               </button>
               <For
-                each={["implement_current_context", "implement_new_context"]}
+                each={
+                  p.contextClearDisabled
+                    ? (["implement_current_context"] as const)
+                    : ([
+                        "implement_current_context",
+                        "implement_new_context",
+                      ] as const)
+                }
               >
                 {(decision) => (
                   <button
@@ -270,10 +342,20 @@ export function Interview(p: Props) {
                       submit({ kind: "plan_handoff_answer", decision })
                     }
                   >
-                    {decision.replaceAll("_", " ")}
+                    {planLabel(decision)}
                   </button>
                 )}
               </For>
+              <button
+                onClick={() =>
+                  submit({
+                    kind: "plan_handoff_answer",
+                    decision: "cancel",
+                  })
+                }
+              >
+                {data.action_labels?.cancel || "Cancel handoff"}
+              </button>
             </Show>
           </>
         }

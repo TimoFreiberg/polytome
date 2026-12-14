@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+clap.workspace = true
 futures-core.workspace = true
 futures-util.workspace = true
 http.workspace = true

@@ -1,3 +1,10 @@
+import type {
+  ClientStoreSnapshot,
+  HistoricalSessionEntry,
+  HostSummary,
+  ThemeCatalogEntry,
+} from "./bridge-contract";
+
 export type PaneKind =
   | "conversation"
   | "job"
@@ -33,12 +40,34 @@ export type Session = {
   model?: string;
   facet?: string;
 };
+export type SshHostInput = {
+  alias: string;
+  polytoken_bin?: string;
+  data_path?: string;
+};
+export type ClientStoreNamespace =
+  | "prompt_drafts"
+  | "interview_drafts"
+  | "view_strips";
 export interface Client {
   sessions: () => Session[];
   archive: (id: string, confirmed: boolean) => Promise<void>;
   restore: (id: string) => Promise<void>;
   archived: () => Session[];
   start: (path: string, host: string) => Promise<string>;
+  history?: (query: string) => Promise<HistoricalSessionEntry[]>;
+  resume?: (host_id: string, session_id: string) => Promise<string>;
+  hosts?: () => HostSummary[];
+  configure?: (hosts: SshHostInput[]) => Promise<void>;
+  themes?: () => ThemeCatalogEntry[];
+  putStore?: (
+    namespace: ClientStoreNamespace,
+    key: string,
+    value: unknown | null,
+  ) => Promise<void>;
+  savePrefs?: (
+    preferences: Partial<ClientStoreSnapshot["preferences"]>,
+  ) => Promise<void>;
 }
 export function local<T>(key: string, fallback: T): T {
   try {

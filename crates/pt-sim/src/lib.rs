@@ -86,6 +86,7 @@ pub struct SimConfig {
     pub token: Option<String>,
     pub session_id: Option<String>,
     pub project_path: Option<String>,
+    pub session_dir: Option<String>,
     pub session_title: Option<String>,
     pub model: Option<String>,
     pub facet: Option<String>,
@@ -121,6 +122,11 @@ impl SimConfig {
 
     pub fn with_project_path(mut self, project_path: impl Into<String>) -> Self {
         self.project_path = Some(project_path.into());
+        self
+    }
+
+    pub fn with_session_dir(mut self, session_dir: impl Into<String>) -> Self {
+        self.session_dir = Some(session_dir.into());
         self
     }
 
@@ -465,6 +471,7 @@ pub struct ScriptedTurn {
     pub user_prompt: Option<String>,
     pub prose: String,
     pub prose_chunks: Vec<String>,
+    pub final_prose: Option<String>,
     pub tool_calls: Vec<ScriptedToolCall>,
     pub interrogative: Option<ScriptedInterrogative>,
     pub superseded_by: Option<String>,
@@ -504,6 +511,12 @@ impl ScriptedTurn {
     pub fn with_prose_chunks(mut self, chunks: Vec<String>) -> Self {
         self.prose = chunks.concat();
         self.prose_chunks = chunks;
+        self
+    }
+
+    /// Emits a trailing text block after all tool calls (the final markdown answer).
+    pub fn with_final_prose(mut self, prose: impl Into<String>) -> Self {
+        self.final_prose = Some(prose.into());
         self
     }
 
@@ -654,6 +667,7 @@ struct SimState {
     session_id: String,
     version: String,
     project_path: String,
+    session_dir: Option<String>,
     parent_session_id: Option<String>,
     pid: u32,
     port: u16,
@@ -1333,6 +1347,85 @@ impl SimController {
             );
         }
 
+        if let Some(final_prose) = script.final_prose.clone().filter(|text| !text.is_empty()) {
+            let block_id = format!("blk-{generation}-final");
+            emit_sync_locked(
+                &mut st,
+                tx,
+                json_record(&SyncRecordKindV1::StreamBlockStarted(
+                    StreamBlockStartedSyncRecord {
+                        block_id: block_id.clone(),
+                        kind: "text".to_string(),
+                        unknown_fields: BTreeMap::new(),
+                    },
+                )),
+            );
+            emit_event_locked(
+                &mut st,
+                tx,
+                DaemonEvent::ContentBlockStart(ContentBlockStartDaemonEvent {
+                    block_index: 1,
+                    block_type: ContentBlockKind::Text(UnitBlockKind::default()),
+                    prompt_id: prompt_id.clone(),
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+            );
+            emit_sync_locked(
+                &mut st,
+                tx,
+                json_record(&SyncRecordKindV1::StreamBlockDelta(
+                    StreamBlockDeltaSyncRecord {
+                        block_id: block_id.clone(),
+                        delta: final_prose.clone(),
+                        unknown_fields: BTreeMap::new(),
+                    },
+                )),
+            );
+            emit_event_locked(
+                &mut st,
+                tx,
+                DaemonEvent::ContentBlockDelta(ContentBlockDeltaDaemonEvent {
+                    block_index: 1,
+                    delta: BlockDeltaPayload::Text(TextDeltaPayload {
+                        text: final_prose.clone(),
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                    prompt_id: prompt_id.clone(),
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+            );
+            emit_event_locked(
+                &mut st,
+                tx,
+                DaemonEvent::ContentBlockStop(ContentBlockStopDaemonEvent {
+                    block_index: 1,
+                    prompt_id: prompt_id.clone(),
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+            );
+            let final_block = PublicBlockV1::Text(PublicTextBlockV1 {
+                text: bounded_text(&final_prose),
+                presentation: None,
+                unknown_fields: BTreeMap::new(),
+            });
+            st.last_assistant_text = Some(final_prose);
+            emit_sync_locked(
+                &mut st,
+                tx,
+                json_record(&SyncRecordKindV1::StreamBlockCompleted(
+                    StreamBlockCompletedSyncRecord {
+                        block: Some(final_block.clone()),
+                        block_id,
+                        unknown_fields: BTreeMap::new(),
+                    },
+                )),
+            );
+            assistant_blocks.push(final_block);
+        }
+
         if !assistant_blocks.is_empty() {
             let first_idx = push_history_item_locked(
                 &mut st,
@@ -1569,6 +1662,24 @@ impl SimController {
         self.register_plugin_with_html(name, html);
     }
 
+    /// Publishes a plugin HTTP surface entry in the sync snapshot.
+    pub fn register_surface(&self, plugin_name: &str, surface_id: &str, http_path: &str) {
+        let mut st = self.shared.state();
+        st.surfaces.retain(|surface| {
+            !(surface.plugin_name == plugin_name && surface.surface_id == surface_id)
+        });
+        st.surfaces.push(SurfaceSnapshotV1 {
+            plugin_name: plugin_name.to_string(),
+            surface_id: surface_id.to_string(),
+            generation: "1".to_string(),
+            revision: "1".to_string(),
+            source: SurfaceSourceV1::PluginHttp {
+                path: http_path.to_string(),
+            },
+            unknown_fields: BTreeMap::new(),
+        });
+    }
+
     pub fn add_todo(
         &self,
         id: u64,
@@ -1796,6 +1907,7 @@ impl SimDaemon {
             session_id: session_id.clone(),
             version,
             project_path: project_path.clone(),
+            session_dir: config.session_dir.clone(),
             parent_session_id: None,
             pid: std::process::id(),
             port: addr.port(),
@@ -2549,9 +2661,9 @@ async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
         project_cwd: Some(st.project_cwd.clone()),
         provider_notices: Vec::new(),
         served_model: None,
-        session_dir: None,
         session_starred: st.session_starred,
         session_title: st.session_title.clone(),
+        session_dir: st.session_dir.clone(),
         skill_load_warnings: Vec::new(),
         source_control: st.source_control.clone(),
         subagent_active_backoffs: Vec::new(),
