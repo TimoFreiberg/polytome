@@ -232,7 +232,9 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     expect(await jjPane.locator(".add").count()).toBeGreaterThan(0);
     expect(await jjPane.locator(".del").count()).toBeGreaterThan(0);
     await expect(
-      jjPane.locator('[data-origin*="src/dashboard.ts "]').first(),
+      jjPane
+        .locator('.diff-line[data-diff-side][data-origin*="src/dashboard.ts "]')
+        .first(),
     ).toBeVisible();
     const lineNumbers = await jjPane.locator(".ln").allTextContents();
     expect(lineNumbers.some((value) => /\d+/.test(value))).toBe(true);

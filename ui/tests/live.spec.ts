@@ -2040,7 +2040,7 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
           ...view,
           session_key: req.session_key,
           catalog: {
-            models: [{ id: "anthropic/claude-sonnet-4.5" }],
+            models: [{ locator: "anthropic/claude-sonnet-4.5" }],
             facets: ["execute"],
             mcp_servers: [],
           },

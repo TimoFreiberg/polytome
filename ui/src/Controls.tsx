@@ -633,10 +633,10 @@ export function SessionFooter(p: {
     if (!cur) return undefined;
     return (
       c().models.find((m) => m.locator === cur) ??
-      c().models.find((m) => m.locator?.split("/").at(-1) === cur) ??
+      c().models.find((m) => m.locator.split("/").at(-1) === cur) ??
       c().models.find(
         (m) =>
-          m.locator?.toLowerCase() === cur.toLowerCase() ||
+          m.locator.toLowerCase() === cur.toLowerCase() ||
           (m.family && m.family.toLowerCase() === cur.toLowerCase()),
       )
     );

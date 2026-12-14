@@ -1184,7 +1184,7 @@ export function Transcript(p: {
     hoveredSummary = sum;
     tipTimer = window.setTimeout(() => {
       tipTimer = undefined;
-      if (!sum.isConnected) return;
+      if (!sum.isConnected || !sum.matches(":hover")) return;
       const r = sum.getBoundingClientRect();
       const above = r.top > 180;
       setSummaryTip({
