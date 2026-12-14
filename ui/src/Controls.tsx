@@ -512,19 +512,7 @@ export function SessionFooter(p: {
           if (!target || off()) return;
           e.preventDefault();
           e.stopPropagation();
-          void run(
-            "model",
-            {
-              type: "set_model",
-              session_key: key(),
-              model: target.locator,
-              reasoning_effort:
-                target.locator === h().active_model
-                  ? (h().reasoning_effort ?? null)
-                  : null,
-            },
-            true,
-          );
+          selectModel(target);
           return;
         }
         if (e.key === "Tab") {
@@ -656,6 +644,23 @@ export function SessionFooter(p: {
   const efforts = createMemo(
     () => activeModelEntry()?.reasoning_efforts ?? [],
   );
+  const selectModel = (
+    m: SessionViewSnapshot["catalog"]["models"][number],
+  ) => {
+    const curEffort = h().reasoning_effort ?? null;
+    const keptEffort =
+      curEffort && m.reasoning_efforts?.includes(curEffort) ? curEffort : null;
+    void run(
+      "model",
+      {
+        type: "set_model",
+        session_key: key(),
+        model: m.locator,
+        reasoning_effort: keptEffort,
+      },
+      true,
+    );
+  };
   const filteredModels = createMemo(() => {
     const q = modelQuery().trim().toLowerCase();
     if (!q) return c().models;
@@ -908,23 +913,7 @@ export function SessionFooter(p: {
                   disabled={off()}
                   onFocus={() => setActiveModelIdx(idx())}
                   onMouseEnter={() => setActiveModelIdx(idx())}
-                  onClick={() => {
-                    const curEffort = h().reasoning_effort ?? null;
-                    const keptEffort =
-                      curEffort && m.reasoning_efforts?.includes(curEffort)
-                        ? curEffort
-                        : null;
-                    void run(
-                      "model",
-                      {
-                        type: "set_model",
-                        session_key: key(),
-                        model: m.locator,
-                        reasoning_effort: keptEffort,
-                      },
-                      true,
-                    );
-                  }}
+                  onClick={() => selectModel(m)}
                 >
                   <span class="fill truncate">{m.locator}</span>
                   <Show when={(m.reasoning_efforts?.length ?? 0) > 0}>

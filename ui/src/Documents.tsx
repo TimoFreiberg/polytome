@@ -153,10 +153,25 @@ function Diff(p: DocumentProps) {
                           <span class="muted">{h.header}</span>
                           <For each={h.lines}>
                             {(l, li) => {
-                              const lineNum = l.new_line ?? l.old_line;
+                              const side =
+                                l.kind === "del"
+                                  ? "old"
+                                  : l.kind === "add"
+                                    ? "new"
+                                    : "ctx";
+                              const lineNum =
+                                l.kind === "del"
+                                  ? l.old_line
+                                  : (l.new_line ?? l.old_line);
+                              const revLabel = d().spec_label;
                               const origin =
-                                f.path + (lineNum != null ? " L" + lineNum : "");
-                              const lineKey = `${f.path}:${h.header}:${li()}`;
+                                `${revLabel} · ${f.path} ${side}` +
+                                (lineNum != null ? ` L${lineNum}` : "");
+                              const shortLabel =
+                                `${f.path} (${side}` +
+                                (lineNum != null ? ` L${lineNum}` : "") +
+                                ` · ${revLabel})`;
+                              const lineKey = `${revLabel}:${f.path}:${h.header}:${side}:${li()}`;
                               const isCommenting = () =>
                                 commentingKey() === lineKey;
                               return (
@@ -164,13 +179,15 @@ function Diff(p: DocumentProps) {
                                   <div
                                     class={`diff-line ${l.kind}`}
                                     data-origin={origin}
+                                    data-diff-side={side}
+                                    data-diff-line={lineNum ?? ""}
                                   >
                                     <button
                                       type="button"
                                       class="diff-comment-btn"
                                       data-diff-comment-btn
-                                      title={`Comment on ${origin}`}
-                                      aria-label={`Comment on ${origin}`}
+                                      title={`Comment on ${shortLabel}`}
+                                      aria-label={`Comment on ${shortLabel}`}
                                       onClick={(ev) => {
                                         ev.stopPropagation();
                                         if (isCommenting()) {
@@ -212,8 +229,8 @@ function Diff(p: DocumentProps) {
                                                 session_key: p.view.session_key,
                                                 reference: {
                                                   uid: crypto.randomUUID(),
-                                                  title: origin,
-                                                  text: l.text.trim(),
+                                                  title: shortLabel,
+                                                  text: l.text,
                                                   note,
                                                   pane: p.pane.id,
                                                   anchor: origin,
@@ -229,8 +246,8 @@ function Diff(p: DocumentProps) {
                                       <input
                                         type="text"
                                         class="fill"
-                                        aria-label={`Line comment for ${origin}`}
-                                        placeholder={`Comment on ${origin}…`}
+                                        aria-label={`Line comment for ${shortLabel}`}
+                                        placeholder={`Comment on ${shortLabel}…`}
                                         value={commentText()}
                                         onInput={(ev) =>
                                           setCommentText(ev.currentTarget.value)

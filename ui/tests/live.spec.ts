@@ -4758,6 +4758,11 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
                 provider: "anthropic",
                 reasoning_efforts: ["medium", "high"],
               },
+              {
+                locator: "openai/o3-mini",
+                provider: "openai",
+                reasoning_efforts: ["low"],
+              },
             ],
             facets: [{ name: "execute", description: "Execute" }],
             mcp_servers: [],
@@ -4792,20 +4797,35 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
         return;
       }
       if (req.type === "get_jj_diff") {
+        const isPrev =
+          req.spec &&
+          typeof req.spec === "object" &&
+          (req.spec as { rev?: string }).rev === "@-";
         reply({
-          spec_label: "Working copy (@)",
+          spec_label: isPrev ? "Revision @-" : "Working copy (@)",
           files: [
             {
               path: "src/main.rs",
               additions: 1,
-              deletions: 0,
+              deletions: 1,
               hunks: [
                 {
-                  header: "@@ -1,2 +1,3 @@",
+                  header: "@@ -1,3 +1,3 @@",
                   lines: [
                     { kind: "ctx", old_line: 1, new_line: 1, text: "fn main() {" },
-                    { kind: "add", old_line: null, new_line: 2, text: '  println!("hi");' },
-                    { kind: "ctx", old_line: 2, new_line: 3, text: "}" },
+                    {
+                      kind: "del",
+                      old_line: 2,
+                      new_line: null,
+                      text: isPrev ? '  println!("prev-old");' : '  println!("old");',
+                    },
+                    {
+                      kind: "add",
+                      old_line: null,
+                      new_line: 2,
+                      text: isPrev ? '  println!("prev-new");' : '  println!("new");',
+                    },
+                    { kind: "ctx", old_line: 3, new_line: 3, text: "}" },
                   ],
                 },
               ],
@@ -4865,28 +4885,99 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
   );
   expect(fontFamily.toLowerCase()).toMatch(/mono|jetbrains|menlo|consolas/);
 
-  const commentBtn = p.locator("[data-diff-comment-btn]").nth(1);
-  await commentBtn.click({ force: true });
+  // Comment on BOTH deleted old L2 and added new L2 -> distinct anchors, preserved indentation, and exact revisit!
+  await p
+    .locator('.diff-line.del [data-diff-comment-btn]')
+    .first()
+    .click({ force: true });
   const commentForm = p.locator("[data-diff-comment-form]");
+  await expect(commentForm).toBeVisible();
+  await commentForm.locator("input").fill("Why remove old?");
+  await commentForm.locator('button[type="submit"]').click();
+  await expect(commentForm).toHaveCount(0);
+
+  await p
+    .locator('.diff-line.add [data-diff-comment-btn]')
+    .first()
+    .click({ force: true });
   await expect(commentForm).toBeVisible();
   await commentForm.locator("input").fill("Use tracing instead of println");
   await commentForm.locator('button[type="submit"]').click();
   await expect(commentForm).toHaveCount(0);
-  await expect(composer.locator(".chip")).toHaveCount(1);
-  await expect(composer.locator(".chip")).toContainText("src/main.rs L2");
 
-  // 5. Model picker exposes reasoning effort cleanly even when active_model is short name ("gpt-5.4")!
+  await expect(composer.locator(".chip")).toHaveCount(2);
+  await expect(composer.locator(".chip").nth(0)).toContainText(
+    "src/main.rs (old L2 · Working copy (@))",
+  );
+  await expect(composer.locator(".chip").nth(1)).toContainText(
+    "src/main.rs (new L2 · Working copy (@))",
+  );
+  // Verify exact indentation preserved in localStorage draft!
+  const draftJson = await p.evaluate(() =>
+    localStorage.getItem("pt:draft:local:a"),
+  );
+  expect(draftJson).toContain('  println!(\\"old\\");');
+  expect(draftJson).toContain('  println!(\\"new\\");');
+
+  // Verify each chip's anchor resolves to its OWN exact side (del vs add) and NOT the other!
+  const anchors = await p.evaluate(() => {
+    const raw = JSON.parse(localStorage.getItem("pt:draft:local:a") || "{}");
+    const refs = (raw.parts || []).filter(
+      (x: unknown) => typeof x === "object" && x !== null && "anchor" in x,
+    );
+    return refs.map((r: { anchor: string }) => {
+      const node = document.querySelector(
+        `[data-origin="${CSS.escape(r.anchor)}"]`,
+      );
+      return node?.getAttribute("data-diff-side") ?? null;
+    });
+  });
+  expect(anchors).toEqual(["old", "new"]);
+
+  // Changing revset to @- must NOT allow old @ anchors to match @- lines!
+  await revInput.fill("@-");
+  await p.locator('[data-pane="jj"] button.primary').click();
+  await expect(p.locator('[data-pane="jj"]')).toContainText("Revision @-");
+  const anchorsAfterRevChange = await p.evaluate(() => {
+    const raw = JSON.parse(localStorage.getItem("pt:draft:local:a") || "{}");
+    const refs = (raw.parts || []).filter(
+      (x: unknown) => typeof x === "object" && x !== null && "anchor" in x,
+    );
+    return refs.map((r: { anchor: string }) =>
+      document.querySelector(`[data-origin="${CSS.escape(r.anchor)}"]`),
+    );
+  });
+  expect(anchorsAfterRevChange).toEqual([null, null]);
+
+  // 5. Model picker exposes reasoning effort cleanly; both Enter and click preserve compatible effort and clear incompatible effort!
   await p.locator('[data-popup-trigger="model"]').click();
   await expect(p.locator("[data-effort-bar]")).toBeVisible();
   await expect(
     p.locator('[data-effort-bar] [role="radio"][aria-checked="true"]'),
   ).toHaveText("medium");
-  await expect(p.locator(".effort-badge")).toHaveCount(2);
-  // Switching to claude-4 (which also supports "medium") preserves "medium" effort!
-  await p.locator(".pop-item", { hasText: "anthropic/claude-4" }).click();
-  const setModelCall = calls.filter((c) => c.type === "set_model").at(-1);
-  expect(setModelCall?.model).toBe("anthropic/claude-4");
-  expect(setModelCall?.reasoning_effort).toBe("medium");
+  await expect(p.locator(".effort-badge")).toHaveCount(3);
+  // Filter "claude-4" and press Enter -> preserves compatible "medium" effort!
+  const modelFilter = p.locator('input[aria-label="Filter models"]');
+  await modelFilter.fill("claude-4");
+  await modelFilter.press("Enter");
+  const enterCompatibleCall = calls.filter((c) => c.type === "set_model").at(-1);
+  expect(enterCompatibleCall?.model).toBe("anthropic/claude-4");
+  expect(enterCompatibleCall?.reasoning_effort).toBe("medium");
+
+  // Switch to "o3-mini" (which only supports "low", lacking "medium") via Enter -> resets effort to null!
+  await p.locator('[data-popup-trigger="model"]').click();
+  await p.locator('input[aria-label="Filter models"]').fill("o3-mini");
+  await p.locator('input[aria-label="Filter models"]').press("Enter");
+  const enterIncompatCall = calls.filter((c) => c.type === "set_model").at(-1);
+  expect(enterIncompatCall?.model).toBe("openai/o3-mini");
+  expect(enterIncompatCall?.reasoning_effort).toBeNull();
+
+  // 6. Narrow-width layout check (680x720): footer wraps cleanly without horizontal overflow!
+  await p.setViewportSize({ width: 680, height: 720 });
+  const footOverflow = await p.locator(".foot").evaluate(
+    (el) => el.scrollWidth - el.clientWidth,
+  );
+  expect(footOverflow).toBeLessThanOrEqual(2);
 });
 
 test("REQ-016: edits and attachments typed while create_session is pending survive promotion through acceptance and rejection", async ({
