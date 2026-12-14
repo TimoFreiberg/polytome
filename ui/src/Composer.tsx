@@ -21,13 +21,45 @@ import type { StripActions } from "./Strip";
 import { Point, type Reference, serialize } from "./point";
 import {
   cancelDraftSubmission,
+  isDraftPayloadNonEmpty,
+  isPasteBlock,
   reconcileAcceptedDraft,
   recordDraftEdit,
   recordDraftSubmission,
   registerMountedDraftEditor,
   type DraftImage,
+  type DraftPart,
   type DraftPayload,
+  type PasteBlock,
 } from "./drafts";
+
+const LARGE_PASTE_LINE_THRESHOLD = 12;
+const LARGE_PASTE_CHAR_THRESHOLD = 900;
+const queuedTextLedger = new Map<
+  string,
+  Array<{ preview: string; fullText: string }>
+>();
+
+function shouldFoldPaste(text: string): boolean {
+  if (text.length >= LARGE_PASTE_CHAR_THRESHOLD) return true;
+  let nl = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      nl += 1;
+      if (nl + 1 >= LARGE_PASTE_LINE_THRESHOLD) return true;
+    }
+  }
+  return false;
+}
+
+function countLines(text: string): number {
+  if (!text) return 1;
+  return text.split("\n").length;
+}
+
+const TEXT_DROP_EXT_RE =
+  /\.(?:txt|md|markdown|json|jsonl|toml|yaml|yml|rs|ts|tsx|js|jsx|mjs|cjs|py|sh|zsh|bash|css|html|svg|xml|sql|go|c|h|cc|cpp|java|kt|swift|rb|nix|lock|log|csv)$/i;
+
 export function Composer(p: {
   client: Live;
   view: SessionViewSnapshot;
@@ -58,8 +90,14 @@ export function Composer(p: {
     [sugMoved, setSugMoved] = createSignal(false),
     [suppressSuggest, setSuppressSuggest] = createSignal(false),
     [caretTick, bumpCaret] = createSignal(0),
+    [dropping, setDropping] = createSignal(false),
+    [recallingQueue, setRecallingQueue] = createSignal(false),
+    [stashedForRecall, setStashedForRecall] = createSignal<DraftPayload | null>(
+      null,
+    ),
     [preview, peek] = createSignal(""),
     [content, update] = createSignal("");
+  let pasteUndoStack: DraftPayload[] = [];
   const activeTurn = () => {
     for (let i = p.view.transcript.length - 1; i >= 0; i -= 1) {
       const item = p.view.transcript[i];
@@ -88,6 +126,7 @@ export function Composer(p: {
     return { path, name, hostId, hostLabel };
   };
   const refs = new Map<string, Reference>();
+  const pastes = new Map<string, PasteBlock>();
   function jump(r: Reference) {
     p.api().open({ id: r.pane, title: r.title, kind: "details" });
     requestAnimationFrame(() => {
@@ -204,10 +243,114 @@ export function Composer(p: {
     e.append(link, x);
     return e;
   }
+  function pasteChip(block: PasteBlock) {
+    const entry: PasteBlock = {
+      kind: "paste",
+      uid: block.uid,
+      text: block.text,
+      lines: countLines(block.text),
+    };
+    pastes.set(entry.uid, entry);
+    const wrap = document.createElement("span");
+    wrap.className = "chip paste-chip";
+    wrap.contentEditable = "false";
+    wrap.dataset.pasteUid = entry.uid;
+    wrap.setAttribute("data-paste-chip", "true");
+
+    const head = document.createElement("span");
+    head.className = "paste-chip-head";
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.setAttribute("data-paste-toggle", "true");
+    const updateLabel = () => {
+      const n = entry.lines;
+      toggle.textContent = `Pasted text · ${n} ${n === 1 ? "line" : "lines"}`;
+    };
+    updateLabel();
+
+    let editorWrap: HTMLDivElement | null = null;
+    toggle.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (editorWrap) {
+        editorWrap.remove();
+        editorWrap = null;
+        wrap.classList.remove("expanded");
+        return;
+      }
+      wrap.classList.add("expanded");
+      editorWrap = document.createElement("div");
+      editorWrap.className = "paste-editor-wrap";
+      const ta = document.createElement("textarea");
+      ta.className = "paste-editor";
+      ta.setAttribute("data-paste-editor", "true");
+      ta.setAttribute("aria-label", "Edit pasted text");
+      ta.rows = Math.min(14, Math.max(4, entry.lines));
+      ta.value = entry.text;
+      ta.oninput = () => {
+        entry.text = ta.value;
+        entry.lines = countLines(entry.text);
+        updateLabel();
+        save();
+      };
+      ta.onkeydown = (ke) => {
+        ke.stopPropagation();
+        if (ke.key === "Escape") {
+          ke.preventDefault();
+          editorWrap?.remove();
+          editorWrap = null;
+          wrap.classList.remove("expanded");
+          el.focus();
+        }
+      };
+      editorWrap.append(ta);
+      wrap.append(editorWrap);
+      requestAnimationFrame(() => ta.focus());
+    };
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.setAttribute("data-paste-remove", "true");
+    removeBtn.title = "Remove pasted text";
+    removeBtn.textContent = "×";
+    removeBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      pushPasteUndo();
+      pastes.delete(entry.uid);
+      wrap.remove();
+      save();
+    };
+
+    head.append(toggle, removeBtn);
+    wrap.append(head);
+    return wrap;
+  }
+  function pushPasteUndo() {
+    pasteUndoStack.push({
+      parts: parts().map((pt) =>
+        isPasteBlock(pt) ? { ...pt } : typeof pt === "string" ? pt : { ...pt },
+      ),
+      images: [...images()],
+    });
+    if (pasteUndoStack.length > 25) pasteUndoStack.shift();
+  }
+  function domNodeForPart(part: DraftPart): Node {
+    if (typeof part === "string") return document.createTextNode(part);
+    if (isPasteBlock(part)) return pasteChip(part);
+    return chip(part);
+  }
   function parts() {
     const list: DraftPayload["parts"] = [];
     function read(n: Node) {
       if (n.nodeType === 3) list.push(n.textContent || "");
+      else if (
+        n instanceof HTMLElement &&
+        n.dataset.pasteUid &&
+        pastes.has(n.dataset.pasteUid)
+      )
+        list.push({ ...pastes.get(n.dataset.pasteUid)! });
       else if (
         n instanceof HTMLElement &&
         n.dataset.uid &&
@@ -259,17 +402,16 @@ export function Composer(p: {
     }
     return out;
   }
-  function applyDraftToDom(payload: DraftPayload) {
+  function applyDraftToDom(payload: DraftPayload, suppressAutocomplete = true) {
     applyingHistory = true;
-    setSuppressSuggest(true);
+    setSuppressSuggest(suppressAutocomplete);
     try {
       el.replaceChildren();
       refs.clear();
+      pastes.clear();
       setImages(payload.images);
       for (const part of payload.parts) {
-        el.append(
-          typeof part === "string" ? document.createTextNode(part) : chip(part),
-        );
+        el.append(domNodeForPart(part));
       }
       const r = document.createRange();
       r.selectNodeContents(el);
@@ -390,7 +532,13 @@ export function Composer(p: {
     const value: DraftPayload = { parts: parts(), images: images() };
     update(
       value.parts
-        .map((i) => (typeof i === "string" ? i : serialize(i)))
+        .map((i) =>
+          typeof i === "string"
+            ? i
+            : isPasteBlock(i)
+              ? i.text
+              : serialize(i),
+        )
         .join(""),
     );
     return value;
@@ -409,8 +557,10 @@ export function Composer(p: {
     range = undefined;
     historyIdx = -1;
     stashedDraft = null;
+    pasteUndoStack = [];
     setSuppressSuggest(false);
     refs.clear();
+    pastes.clear();
     setImages([]);
     update("");
   }
@@ -425,9 +575,8 @@ export function Composer(p: {
       bumpCaret((n) => n + 1);
     }
   }
-  function insert(value: Reference | string) {
-    let n =
-      typeof value === "string" ? document.createTextNode(value) : chip(value);
+  function insert(value: DraftPart) {
+    let n = domNodeForPart(value);
     const r =
       range && el.contains(range.startContainer)
         ? range
@@ -453,10 +602,7 @@ export function Composer(p: {
     onCleanup(unregister);
     const current = local<DraftPayload>(key, { parts: [], images: [] });
     setImages(current.images);
-    for (let part of current.parts)
-      el.append(
-        typeof part === "string" ? document.createTextNode(part) : chip(part),
-      );
+    for (let part of current.parts) el.append(domNodeForPart(part));
     syncContent();
     if (p.client.isDraft(id)) {
       requestAnimationFrame(() => {
@@ -511,22 +657,244 @@ export function Composer(p: {
       window.removeEventListener("keydown", onWindowKey);
     });
   });
-  async function attach(files: FileList | null) {
-    for (const f of Array.from(files || [])) {
-      if (!f.type.startsWith("image/")) continue;
+  function readFileAsBase64Image(f: File): Promise<DraftImage> {
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => {
-        setImages((img) => [
-          ...img,
-          {
-            media_type: f.type,
-            data_base64: String(reader.result).split(",")[1],
-          },
-        ]);
-        save();
+        const b64 = String(reader.result).split(",")[1] || "";
+        resolve({ media_type: f.type || "image/png", data_base64: b64 });
       };
+      reader.onerror = () => reject(reader.error || new Error("Read failed"));
       reader.readAsDataURL(f);
+    });
+  }
+  async function attach(files: FileList | File[] | null) {
+    const list = Array.from(files || []);
+    let added = false;
+    for (const f of list) {
+      if (!f.type.startsWith("image/")) continue;
+      const img = await readFileAsBase64Image(f);
+      if (!img.data_base64) continue;
+      setImages((prev) => {
+        if (
+          prev.some(
+            (x) =>
+              x.media_type === img.media_type &&
+              x.data_base64 === img.data_base64,
+          )
+        ) {
+          return prev;
+        }
+        added = true;
+        return [...prev, img];
+      });
     }
+    if (added) save();
+  }
+  function insertPastedText(raw: string) {
+    if (!raw) return;
+    if (shouldFoldPaste(raw)) {
+      pushPasteUndo();
+      insert({
+        kind: "paste",
+        uid: crypto.randomUUID(),
+        text: raw,
+        lines: countLines(raw),
+      });
+      return;
+    }
+    const ok = document.execCommand("insertText", false, raw);
+    if (!ok) insert(raw);
+  }
+  function placeCaretAtPoint(clientX: number, clientY: number) {
+    const doc = document as Document & {
+      caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      caretPositionFromPoint?: (
+        x: number,
+        y: number,
+      ) => { offsetNode: Node; offset: number } | null;
+    };
+    let dropRange: Range | null = null;
+    if (doc.caretRangeFromPoint) {
+      dropRange = doc.caretRangeFromPoint(clientX, clientY);
+    } else if (doc.caretPositionFromPoint) {
+      const pos = doc.caretPositionFromPoint(clientX, clientY);
+      if (pos) {
+        dropRange = document.createRange();
+        dropRange.setStart(pos.offsetNode, pos.offset);
+        dropRange.collapse(true);
+      }
+    }
+    if (dropRange && el.contains(dropRange.startContainer)) {
+      if (
+        dropRange.startContainer instanceof Element &&
+        dropRange.startContainer.closest(".chip")
+      ) {
+        const chipEl = dropRange.startContainer.closest(".chip")!;
+        const after = document.createRange();
+        after.setStartAfter(chipEl);
+        after.collapse(true);
+        range = after;
+      } else {
+        dropRange.collapse(true);
+        range = dropRange;
+      }
+      const sel = getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+  }
+  async function resolveDroppedProjectRef(f: File): Promise<string | null> {
+    const nativePath = (f as File & { path?: string }).path?.trim();
+    const pm = projectMeta();
+    if (nativePath) {
+      const rootPrefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
+      const rel =
+        rootPrefix && nativePath.startsWith(rootPrefix)
+          ? nativePath.slice(rootPrefix.length)
+          : nativePath;
+      return rel;
+    }
+    if (!f.name) return null;
+    try {
+      const res = p.client.isDraft(id)
+        ? await call({
+            type: "search_project_files",
+            host_id: pm.hostId,
+            project_path: pm.path,
+            query: f.name,
+            limit: 8,
+          })
+        : await call({
+            type: "search_session_files",
+            session_key: id,
+            query: f.name,
+            limit: 8,
+          });
+      const exact = res.entries.find(
+        (e) => e.path === f.name || e.path.endsWith("/" + f.name),
+      );
+      return exact ? exact.path : null;
+    } catch {
+      return null;
+    }
+  }
+  async function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    setDropping(false);
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    placeCaretAtPoint(e.clientX, e.clientY);
+    const files = Array.from(dt.files || []);
+    if (!files.length) {
+      const uriList = dt.getData("text/uri-list")?.trim();
+      if (uriList && uriList.startsWith("file://")) {
+        const decoded = decodeURIComponent(uriList.replace(/^file:\/\//, "").split(/\r?\n/)[0]);
+        const pm = projectMeta();
+        const prefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
+        const rel = prefix && decoded.startsWith(prefix) ? decoded.slice(prefix.length) : decoded;
+        const tok = "@" + rel;
+        if (!content().split(/\s+/).includes(tok)) insert(tok + " ");
+        return;
+      }
+      const plain = dt.getData("text/plain");
+      if (plain) insertPastedText(plain);
+      return;
+    }
+    const imageFiles = files.filter((f) =>
+      /^image\/(?:png|jpeg|jpg|gif|webp|svg\+xml)$/i.test(f.type) ||
+      /\.(?:png|jpe?g|gif|webp)$/i.test(f.name),
+    );
+    if (imageFiles.length) await attach(imageFiles);
+
+    const otherFiles = files.filter((f) => !imageFiles.includes(f));
+    const unsupported: string[] = [];
+    for (const f of otherFiles) {
+      const matchedPath = await resolveDroppedProjectRef(f);
+      if (matchedPath) {
+        const tok = "@" + matchedPath;
+        if (!content().split(/\s+/).includes(tok)) {
+          const needsLead =
+            content().length > 0 && !/\s$/.test(content()) ? " " : "";
+          insert(needsLead + tok + " ");
+        }
+        continue;
+      }
+      const isTextLike =
+        f.type.startsWith("text/") ||
+        f.type === "application/json" ||
+        TEXT_DROP_EXT_RE.test(f.name);
+      if (isTextLike && f.size <= 512_000) {
+        try {
+          const txt = await f.text();
+          insertPastedText(txt);
+          continue;
+        } catch {
+          // Fall through to unsupported below.
+        }
+      }
+      unsupported.push(f.name || "unnamed file");
+    }
+    if (unsupported.length) {
+      info("Unsupported dropped file: " + unsupported.join(", "));
+    }
+  }
+  async function recallNewestQueued(item: { id: string; preview: string }) {
+    if (recallingQueue() || sending()) return;
+    const newest = p.view.queued_inputs[p.view.queued_inputs.length - 1];
+    if (!newest || newest.id !== item.id) {
+      info("Queue changed before recall. Check the updated queue.");
+      return;
+    }
+    setRecallingQueue(true);
+    info("");
+    try {
+      await call({
+        type: "dequeue_newest_prompt",
+        session_key: id,
+      });
+      const ledger = queuedTextLedger.get(id) ?? [];
+      let fullText = item.preview;
+      for (let i = ledger.length - 1; i >= 0; i -= 1) {
+        if (
+          ledger[i].preview === item.preview ||
+          ledger[i].fullText.startsWith(item.preview.replace(/…$/, ""))
+        ) {
+          fullText = ledger[i].fullText;
+          ledger.splice(i, 1);
+          break;
+        }
+      }
+      const existing = syncContent();
+      if (isDraftPayloadNonEmpty(existing)) {
+        setStashedForRecall({
+          parts: existing.parts.map((pt) =>
+            isPasteBlock(pt)
+              ? { ...pt }
+              : typeof pt === "string"
+                ? pt
+                : { ...pt },
+          ),
+          images: [...existing.images],
+        });
+      }
+      applyDraftToDom({ parts: [fullText], images: [] }, false);
+      save();
+      el.focus();
+    } catch (err) {
+      info("Could not recall queued prompt (it may have already started): " + String(err));
+    } finally {
+      setRecallingQueue(false);
+    }
+  }
+  function restoreStashedRecallDraft() {
+    const stashed = stashedForRecall();
+    if (!stashed) return;
+    setStashedForRecall(null);
+    applyDraftToDom(stashed, false);
+    save();
+    el.focus();
   }
   type CaretToken = {
     node: Text;
@@ -991,6 +1359,12 @@ export function Composer(p: {
           cancelDraftSubmission(id, draft);
           throw Error("Unconfirmed prompt. Check the session before retrying.");
         }
+        if (ack.disposition === "queued") {
+          const list = queuedTextLedger.get(id) ?? [];
+          list.push({ preview: text.slice(0, 120), fullText: text });
+          if (list.length > 30) list.shift();
+          queuedTextLedger.set(id, list);
+        }
       }
       if (text && !/^\/gui-feedback(?:\s|$)/.test(text)) {
         const prevHist =
@@ -1006,7 +1380,16 @@ export function Composer(p: {
       }
       historyIdx = -1;
       stashedDraft = null;
-      reconcileAcceptedDraft(id, draft, writeDraftStore);
+      pasteUndoStack = [];
+      const pendingRestore = stashedForRecall();
+      if (pendingRestore) {
+        setStashedForRecall(null);
+        cancelDraftSubmission(id, draft);
+        applyDraftToDom(pendingRestore, false);
+        save();
+      } else {
+        reconcileAcceptedDraft(id, draft, writeDraftStore);
+      }
     } catch (e) {
       cancelDraftSubmission(id, draft);
       info(String(e));
@@ -1015,7 +1398,26 @@ export function Composer(p: {
     }
   }
   return (
-    <div class="compose">
+    <div
+      class="compose"
+      classList={{ "drop-target": dropping() }}
+      onDragOver={(e) => {
+        if (e.dataTransfer) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          setDropping(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (
+          !(e.relatedTarget instanceof Node) ||
+          !e.currentTarget.contains(e.relatedTarget)
+        ) {
+          setDropping(false);
+        }
+      }}
+      onDrop={(e) => void handleDrop(e)}
+    >
       <Point client={p.client} insert={insert} />
       <Show when={preview()}>
         <pre
@@ -1052,12 +1454,36 @@ export function Composer(p: {
           {status()}
         </div>
       </Show>
+      <Show when={stashedForRecall()}>
+        <div class="row stashed-draft-bar" data-stashed-draft>
+          <span class="fill truncate muted">
+            Previous draft saved while editing recalled prompt
+          </span>
+          <button
+            type="button"
+            data-restore-stashed-draft
+            onClick={restoreStashedRecallDraft}
+          >
+            Restore draft
+          </button>
+        </div>
+      </Show>
       <For each={p.view.queued_inputs}>
         {(item, i) => (
-          <div class="row">
+          <div class="row" data-queued-row>
             <span class="fill truncate">{item.preview}</span>
             <Show when={i() === p.view.queued_inputs.length - 1}>
               <button
+                type="button"
+                data-recall-queued
+                disabled={recallingQueue() || sending()}
+                onClick={() => void recallNewestQueued(item)}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                disabled={recallingQueue()}
                 onClick={() =>
                   call({
                     type: "dequeue_newest_prompt",
@@ -1104,19 +1530,27 @@ export function Composer(p: {
           }
           save();
         }}
-        onDrop={(e) => e.preventDefault()}
+        onDrop={(e) => void handleDrop(e)}
         onPaste={(e) => {
           e.preventDefault();
           if (e.clipboardData?.files.length) void attach(e.clipboardData.files);
-          else
-            document.execCommand(
-              "insertText",
-              false,
-              e.clipboardData?.getData("text/plain") || "",
-            );
+          else insertPastedText(e.clipboardData?.getData("text/plain") || "");
         }}
         onKeyDown={(e) => {
           if (e.isComposing) return;
+          if (
+            (e.metaKey || e.ctrlKey) &&
+            !e.shiftKey &&
+            !e.altKey &&
+            e.code === "KeyZ" &&
+            pasteUndoStack.length > 0
+          ) {
+            e.preventDefault();
+            const prevPayload = pasteUndoStack.pop()!;
+            applyDraftToDom(prevPayload, false);
+            save();
+            return;
+          }
           const sugs = suggestions();
           if (e.key === "Escape") {
             if (sugs.length) {

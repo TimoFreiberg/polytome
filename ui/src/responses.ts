@@ -72,6 +72,12 @@ export interface PickProjectFolderResponse {
   path?: string | null;
 }
 
+export interface CheckLocalPathResponse {
+  exists: boolean;
+  is_dir: boolean;
+  canonical_path?: string | null;
+}
+
 export interface LoadOlderHistoryResponse {
   session_key: SessionKey;
   prepended_items: TranscriptItem[];
@@ -210,6 +216,8 @@ export interface BridgeResponseMap {
   list_historical_sessions: ListHistoricalSessionsResponse;
   list_projects: ListProjectsResponse;
   pick_project_folder: PickProjectFolderResponse;
+  check_local_path: CheckLocalPathResponse;
+  reveal_in_finder: AckResponse;
   search_project_files: SearchSessionFilesResponse;
   subscribe_session: SessionViewSnapshot;
   unsubscribe_session: { unsubscribed: true };

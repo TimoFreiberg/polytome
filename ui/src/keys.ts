@@ -5,6 +5,7 @@ export const defaults = {
   projectPicker: "Meta+KeyP",
   newSession: "Alt+KeyN",
   archive: "Alt+KeyA",
+  restoreArchived: "Meta+Shift+KeyT",
   nextWaiting: "Alt+KeyW",
   nextUnread: "Alt+KeyU",
   back: "Meta+BracketLeft",

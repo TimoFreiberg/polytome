@@ -43,11 +43,26 @@ const POINT_SCRIPT_TEMPLATE: &str = r##"(function(){
   }
   window.addEventListener("message", function(ev){
     var d=ev.data;
-    if (!d || d.kind!=="pt_point_mode" || d.frame_nonce!==nonce) return;
-    enabled=!!d.enabled;
-    if (!enabled) clearHover();
-    document.documentElement.style.cursor=enabled?"crosshair":"";
+    if (!d || d.frame_nonce!==nonce) return;
+    if (d.kind==="pt_point_mode") {
+      enabled=!!d.enabled;
+      if (!enabled) clearHover();
+      document.documentElement.style.cursor=enabled?"crosshair":"";
+    } else if (d.kind==="pt_restore_scroll") {
+      var y=Number(d.top)||0;
+      window.scrollTo(0,y);
+      requestAnimationFrame(function(){ window.scrollTo(0,y); });
+    }
   });
+  window.addEventListener("scroll", function(){
+    var sc=document.scrollingElement||document.documentElement||document.body;
+    if (!sc) return;
+    var top=window.scrollY||sc.scrollTop||0;
+    var follow=(sc.scrollHeight - top - window.innerHeight) < 32;
+    try {
+      window.parent.postMessage({kind:"pt_sandbox_scroll",frame_nonce:nonce,top:top,follow:follow},"*");
+    } catch (e) {}
+  }, {passive:true});
   document.addEventListener("pointerover", function(ev){
     if (!enabled) return;
     var el=ev.target && ev.target.nodeType===1 ? ev.target : null;

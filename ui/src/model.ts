@@ -77,6 +77,10 @@ export interface Client {
   }>;
   pickFolder?: () => Promise<string | null>;
   saveProjectRoots?: (roots: string[]) => Promise<void>;
+  rename?: (id: string, title: string) => Promise<void>;
+  checkLocalPath?: (path: string) => Promise<boolean>;
+  revealInFinder?: (path: string) => Promise<void>;
+  onNotificationFocus?: (cb: (sessionId: string) => void) => void;
   history?: (query: string) => Promise<HistoricalSessionEntry[]>;
   resume?: (host_id: string, session_id: string) => Promise<string>;
   hosts?: () => HostSummary[];

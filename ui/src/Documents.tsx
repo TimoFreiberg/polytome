@@ -1,28 +1,96 @@
 import {
+  createEffect,
   createSignal,
   createResource,
   For,
   Show,
   onCleanup,
   onMount,
-  type JSX,
 } from "solid-js";
 import type { Live } from "./live";
 import type { Pane } from "./model";
 import type {
   SessionViewSnapshot,
   JjDiffSpec,
-  ArtifactSandboxTicket,
 } from "./bridge-contract";
 import { Transcript, Markdown, Json } from "./Transcript";
 import { Controls } from "./Controls";
 import { RefreshCw, Square } from "lucide-solid";
+
 export type DocumentProps = {
   view: SessionViewSnapshot;
   pane: Pane;
   client: Live;
 };
+
+const savedPaneScroll = new Map<
+  string,
+  { top: number; follow: boolean }
+>();
+
+function usePaneScrollMemory(
+  getEl: () => HTMLElement | undefined,
+  getKey: () => string,
+  autoFollowDefault: boolean,
+) {
+  createEffect(() => {
+    const el = getEl();
+    const key = getKey();
+    if (!el || !key) return;
+    const saved = savedPaneScroll.get(key);
+    let follow = saved ? saved.follow : autoFollowDefault;
+    let lockedTop: number | null = saved && !saved.follow ? saved.top : null;
+
+    const applyInitial = () => {
+      if (!el.isConnected) return;
+      if (lockedTop !== null) {
+        el.scrollTop = lockedTop;
+      } else if (follow && autoFollowDefault) {
+        el.scrollTop = el.scrollHeight;
+      } else if (saved) {
+        el.scrollTop = saved.top;
+      }
+    };
+    applyInitial();
+    requestAnimationFrame(applyInitial);
+
+    const onUserIntent = () => {
+      lockedTop = null;
+    };
+    const onScroll = () => {
+      if (lockedTop !== null && Math.abs(el.scrollTop - lockedTop) > 4) {
+        lockedTop = null;
+      }
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+      follow = autoFollowDefault ? atBottom : false;
+      savedPaneScroll.set(key, { top: el.scrollTop, follow });
+    };
+    const observer = new ResizeObserver(() => {
+      if (lockedTop !== null) {
+        el.scrollTop = lockedTop;
+        return;
+      }
+      if (autoFollowDefault && follow) {
+        el.scrollTop = el.scrollHeight;
+        savedPaneScroll.set(key, { top: el.scrollTop, follow: true });
+      }
+    });
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    el.addEventListener("wheel", onUserIntent, { passive: true });
+    el.addEventListener("pointerdown", onUserIntent, { passive: true });
+    el.addEventListener("scroll", onScroll, { passive: true });
+    onCleanup(() => {
+      observer.disconnect();
+      el.removeEventListener("wheel", onUserIntent);
+      el.removeEventListener("pointerdown", onUserIntent);
+      el.removeEventListener("scroll", onScroll);
+    });
+  });
+}
+
 function Diff(p: DocumentProps) {
+  let scroller: HTMLDivElement | undefined;
   const [revision, edit] = createSignal("@"),
     [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" });
   const [data] = createResource(spec, (spec) =>
@@ -31,6 +99,11 @@ function Diff(p: DocumentProps) {
       session_key: p.view.session_key,
       spec,
     }),
+  );
+  usePaneScrollMemory(
+    () => scroller,
+    () => `${p.view.session_key}\0${p.pane.id}`,
+    false,
   );
   function submit(e: Event) {
     e.preventDefault();
@@ -45,7 +118,7 @@ function Diff(p: DocumentProps) {
     );
   }
   return (
-    <div class="scroll document">
+    <div class="scroll document" ref={scroller}>
       <form class="row" onSubmit={submit}>
         <input
           aria-label="JJ revision or range"
@@ -111,6 +184,84 @@ function Diff(p: DocumentProps) {
     </div>
   );
 }
+
+function JobOutputScroller(p: {
+  scrollKey: string;
+  handle: string;
+  stream: "stdout" | "stderr";
+  content: () => string;
+  loading: () => boolean;
+}) {
+  let preEl!: HTMLPreElement;
+  let innerEl!: HTMLDivElement;
+  onMount(() => {
+    const saved = savedPaneScroll.get(p.scrollKey);
+    let follow = saved ? saved.follow : true;
+    let lockedTop: number | null = saved && !saved.follow ? saved.top : null;
+    if (lockedTop !== null) {
+      preEl.scrollTop = lockedTop;
+    } else {
+      preEl.scrollTop = preEl.scrollHeight;
+    }
+    const clearLock = () => {
+      lockedTop = null;
+    };
+    const onScroll = () => {
+      if (lockedTop !== null && Math.abs(preEl.scrollTop - lockedTop) > 4) {
+        lockedTop = null;
+      }
+      follow = preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight < 36;
+      savedPaneScroll.set(p.scrollKey, { top: preEl.scrollTop, follow });
+    };
+    const observer = new ResizeObserver(() => {
+      if (lockedTop !== null) {
+        preEl.scrollTop = lockedTop;
+        return;
+      }
+      if (follow) {
+        preEl.scrollTop = preEl.scrollHeight;
+        savedPaneScroll.set(p.scrollKey, {
+          top: preEl.scrollTop,
+          follow: true,
+        });
+      }
+    });
+    observer.observe(preEl);
+    observer.observe(innerEl);
+    preEl.addEventListener("wheel", clearLock, { passive: true });
+    preEl.addEventListener("pointerdown", clearLock, { passive: true });
+    preEl.addEventListener("scroll", onScroll, { passive: true });
+    onCleanup(() => {
+      observer.disconnect();
+      preEl.removeEventListener("wheel", clearLock);
+      preEl.removeEventListener("pointerdown", clearLock);
+      preEl.removeEventListener("scroll", onScroll);
+    });
+  });
+  return (
+    <pre
+      class="scroll"
+      ref={preEl}
+      data-job-scroller={p.stream}
+      aria-busy={p.loading()}
+    >
+      <div ref={innerEl}>
+        <For each={p.content().split("\n")}>
+          {(line, i) => (
+            <div
+              data-origin={
+                "Job " + p.handle + " " + p.stream + " L" + (i() + 1)
+              }
+            >
+              {line || " "}
+            </div>
+          )}
+        </For>
+      </div>
+    </pre>
+  );
+}
+
 function Job(p: DocumentProps) {
   const handle = p.pane.id.slice(4),
     session_key = p.view.session_key,
@@ -209,6 +360,7 @@ function Job(p: DocumentProps) {
                 when={d().kind === "job"}
                 fallback={
                   <Transcript
+                    sessionKey={`${session_key}\0${p.pane.id}`}
                     items={
                       (
                         d() as Extract<
@@ -220,36 +372,20 @@ function Job(p: DocumentProps) {
                   />
                 }
               >
-                <pre class="scroll" aria-busy={data.loading}>
-                  <For
-                    each={(
-                      d() as Extract<
-                        NonNullable<ReturnType<typeof data>>,
-                        { kind: "job" }
-                      >
-                    ).content.split("\n")}
-                  >
-                    {(line, i) => (
-                      <div
-                        data-origin={
-                          "Job " +
-                          handle +
-                          " " +
-                          (
-                            d() as Extract<
-                              NonNullable<ReturnType<typeof data>>,
-                              { kind: "job" }
-                            >
-                          ).stream +
-                          " L" +
-                          (i() + 1)
-                        }
-                      >
-                        {line || " "}
-                      </div>
-                    )}
-                  </For>
-                </pre>
+                <Show when={stream()} keyed>
+                  {(activeStream) => (
+                    <JobOutputScroller
+                      scrollKey={`${session_key}\0${p.pane.id}:${activeStream}`}
+                      handle={handle}
+                      stream={activeStream}
+                      loading={() => data.loading}
+                      content={() => {
+                        const cur = d();
+                        return cur.kind === "job" ? cur.content : "";
+                      }}
+                    />
+                  )}
+                </Show>
               </Show>
             )}
           </Show>
@@ -258,7 +394,10 @@ function Job(p: DocumentProps) {
     </>
   );
 }
+
 function Artifact(p: DocumentProps) {
+  let frameEl: HTMLIFrameElement | undefined;
+  const scrollKey = `${p.view.session_key}\0${p.pane.id}`;
   const a = p.view.attached,
     f = a.artifacts.find((x) => "file:" + x.artifact_key === p.pane.id),
     s = a.surfaces.find(
@@ -291,6 +430,23 @@ function Artifact(p: DocumentProps) {
       throw Error("Unisolated artifact refused");
     return t;
   });
+  onMount(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (!frameEl || e.source !== frameEl.contentWindow) return;
+      if (
+        e.data?.kind === "pt_sandbox_scroll" &&
+        frameEl.dataset.nonce &&
+        e.data.frame_nonce === frameEl.dataset.nonce
+      ) {
+        savedPaneScroll.set(scrollKey, {
+          top: Number(e.data.top) || 0,
+          follow: !!e.data.follow,
+        });
+      }
+    };
+    window.addEventListener("message", onMessage);
+    onCleanup(() => window.removeEventListener("message", onMessage));
+  });
   return (
     <>
       <button onClick={() => refetch()}>
@@ -304,12 +460,26 @@ function Artifact(p: DocumentProps) {
         <Show when={ticket()}>
           {(t) => (
             <iframe
+              ref={frameEl}
               title={p.pane.title}
               sandbox="allow-scripts"
               referrerpolicy="no-referrer"
               class="fill"
               data-nonce={t().frame_nonce}
               src={t().sandbox_url}
+              onLoad={() => {
+                const saved = savedPaneScroll.get(scrollKey);
+                if (saved && saved.top > 0) {
+                  frameEl?.contentWindow?.postMessage(
+                    {
+                      kind: "pt_restore_scroll",
+                      frame_nonce: t().frame_nonce,
+                      top: saved.top,
+                    },
+                    "*",
+                  );
+                }
+              }}
             />
           )}
         </Show>
@@ -317,28 +487,49 @@ function Artifact(p: DocumentProps) {
     </>
   );
 }
+
+function PlanDoc(p: DocumentProps) {
+  let scroller: HTMLDivElement | undefined;
+  usePaneScrollMemory(
+    () => scroller,
+    () => `${p.view.session_key}\0${p.pane.id}`,
+    false,
+  );
+  return (
+    <div class="scroll document" ref={scroller} data-origin="Active plan">
+      <Markdown text={p.view.attached.active_plan?.content || ""} />
+    </div>
+  );
+}
+
+function TodosDoc(p: DocumentProps) {
+  let scroller: HTMLDivElement | undefined;
+  usePaneScrollMemory(
+    () => scroller,
+    () => `${p.view.session_key}\0${p.pane.id}`,
+    false,
+  );
+  return (
+    <div class="scroll document" ref={scroller}>
+      <For each={p.view.attached.todos}>
+        {(t) => (
+          <p data-origin={"Todo " + t.id}>
+            {t.title} · {t.status}
+          </p>
+        )}
+      </For>
+    </div>
+  );
+}
+
 export function Document(p: DocumentProps) {
   switch (p.pane.kind) {
     case "tools":
       return <Controls view={p.view} call={p.client.call} />;
     case "plan":
-      return (
-        <div class="scroll document" data-origin="Active plan">
-          <Markdown text={p.view.attached.active_plan?.content || ""} />
-        </div>
-      );
+      return <PlanDoc {...p} />;
     case "todos":
-      return (
-        <div class="scroll document">
-          <For each={p.view.attached.todos}>
-            {(t) => (
-              <p data-origin={"Todo " + t.id}>
-                {t.title} · {t.status}
-              </p>
-            )}
-          </For>
-        </div>
-      );
+      return <TodosDoc {...p} />;
     case "job":
     case "agent":
       return <Job {...p} />;

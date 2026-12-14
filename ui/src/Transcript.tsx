@@ -123,21 +123,92 @@ export function Markdown(p: { text: string }) {
         "details",
         "summary",
       ],
-      ALLOWED_ATTR: ["href", "title", "start"],
+      ALLOWED_ATTR: ["href", "title", "start", "class"],
       ALLOW_DATA_ATTR: false,
       ALLOWED_URI_REGEXP: /^https?:\/\//i,
     }),
   );
+  function captureTextSelection(): { start: number; end: number } | null {
+    const sel = typeof getSelection === "function" ? getSelection() : null;
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+    const r = sel.getRangeAt(0);
+    if (!root || !root.contains(r.startContainer) || !root.contains(r.endContainer))
+      return null;
+    const pre = document.createRange();
+    pre.selectNodeContents(root);
+    pre.setEnd(r.startContainer, r.startOffset);
+    const start = pre.toString().length;
+    const len = r.toString().length;
+    return len > 0 ? { start, end: start + len } : null;
+  }
+  function restoreTextSelection(saved: { start: number; end: number }) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        return n.parentElement?.closest("[data-ui-control]")
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let pos = 0;
+    let sNode: Text | null = null,
+      sOff = 0,
+      eNode: Text | null = null,
+      eOff = 0;
+    while (walker.nextNode()) {
+      const tn = walker.currentNode as Text;
+      const nextPos = pos + tn.data.length;
+      if (!sNode && saved.start >= pos && saved.start <= nextPos) {
+        sNode = tn;
+        sOff = saved.start - pos;
+      }
+      if (!eNode && saved.end >= pos && saved.end <= nextPos) {
+        eNode = tn;
+        eOff = saved.end - pos;
+        break;
+      }
+      pos = nextPos;
+    }
+    if (sNode && eNode) {
+      const r = document.createRange();
+      r.setStart(sNode, sOff);
+      r.setEnd(eNode, eOff);
+      const sel = getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(r);
+    }
+  }
   createEffect(() => {
     const next = html();
     if (!root || next === lastHtml) return;
+    const savedSel = captureTextSelection();
     lastHtml = next;
     root.innerHTML = next;
+    // Strip any non-language classes so DOMPurify class allowance stays tightly scoped.
+    for (const elWithClass of Array.from(root.querySelectorAll("[class]"))) {
+      if (elWithClass.tagName === "CODE") {
+        const langMatch = elWithClass.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
+        elWithClass.className = langMatch ? `language-${langMatch[1]}` : "";
+        if (!elWithClass.className) elWithClass.removeAttribute("class");
+      } else {
+        elWithClass.removeAttribute("class");
+      }
+    }
     for (const pre of Array.from(root.querySelectorAll("pre"))) {
       if (pre.parentElement?.classList.contains("code-block")) continue;
+      const codeEl = pre.querySelector("code");
+      const langMatch = codeEl?.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
+      const langLabel = langMatch?.[1] || "";
       const wrap = document.createElement("div");
       wrap.className = "code-block";
       pre.replaceWith(wrap);
+      const head = document.createElement("div");
+      head.className = "code-head";
+      head.setAttribute("data-ui-control", "true");
+      head.setAttribute("data-code-head", "true");
+      const langSpan = document.createElement("span");
+      langSpan.className = "code-lang";
+      langSpan.setAttribute("data-code-lang", langLabel);
+      langSpan.textContent = langLabel;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "code-copy msg-action";
@@ -150,8 +221,8 @@ export function Markdown(p: { text: string }) {
       btn.addEventListener("click", async (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        const codeEl = pre.querySelector("code") ?? pre;
-        const rawCode = (codeEl.textContent ?? "").replace(/\n$/, "");
+        const innerCode = pre.querySelector("code") ?? pre;
+        const rawCode = (innerCode.textContent ?? "").replace(/\n$/, "");
         const ok = await writeClipboard(rawCode);
         if (!ok) return;
         clearTimeout(timer);
@@ -162,8 +233,10 @@ export function Markdown(p: { text: string }) {
           btn.title = "Copy code";
         }, 1400);
       });
-      wrap.append(btn, pre);
+      head.append(langSpan, btn);
+      wrap.append(head, pre);
     }
+    if (savedSel) restoreTextSelection(savedSel);
   });
   return (
     <div
@@ -178,6 +251,116 @@ export function Markdown(p: { text: string }) {
       }}
     />
   );
+}
+
+function prefersReducedMotion(): boolean {
+  try {
+    return !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  } catch {
+    return false;
+  }
+}
+
+function clampSurrogateSafe(str: string, len: number): number {
+  if (len <= 0) return 0;
+  if (len >= str.length) return str.length;
+  const code = str.charCodeAt(len - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    return Math.min(str.length, len + 1);
+  }
+  return len;
+}
+
+function SmoothMarkdown(p: {
+  text: () => string;
+  live: () => boolean;
+  animateInitial?: () => boolean;
+}) {
+  const initial = p.text();
+  const canAnimateMount =
+    p.live() &&
+    !prefersReducedMotion() &&
+    initial.length > 0 &&
+    (p.animateInitial ? p.animateInitial() : initial.length <= 160);
+  let shownLen = canAnimateMount
+    ? clampSurrogateSafe(initial, Math.min(initial.length, 28))
+    : initial.length;
+  let targetText = initial;
+  let rafId = 0;
+  const [displayed, setDisplayed] = createSignal(initial.slice(0, shownLen));
+
+  function stopAnim() {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+
+  function stepFrame() {
+    rafId = 0;
+    if (!p.live() || prefersReducedMotion()) {
+      shownLen = targetText.length;
+      setDisplayed(targetText);
+      return;
+    }
+    const backlog = targetText.length - shownLen;
+    if (backlog <= 0) return;
+    const step = Math.max(4, Math.ceil(backlog * 0.22));
+    shownLen = clampSurrogateSafe(
+      targetText,
+      Math.min(targetText.length, shownLen + step),
+    );
+    setDisplayed(targetText.slice(0, shownLen));
+    if (shownLen < targetText.length) {
+      rafId = requestAnimationFrame(stepFrame);
+    }
+  }
+
+  function ensureRunning() {
+    if (!rafId && shownLen < targetText.length) {
+      rafId = requestAnimationFrame(stepFrame);
+    }
+  }
+
+  if (shownLen < targetText.length) {
+    ensureRunning();
+  }
+
+  createEffect(() => {
+    const next = p.text();
+    const isLive = p.live();
+    if (!isLive || prefersReducedMotion()) {
+      stopAnim();
+      targetText = next;
+      shownLen = next.length;
+      setDisplayed(next);
+      return;
+    }
+    if (next === targetText) {
+      if (shownLen < targetText.length) ensureRunning();
+      return;
+    }
+    const prevTarget = targetText;
+    const isPrefixGrowth =
+      next.length > prevTarget.length && next.startsWith(prevTarget);
+    targetText = next;
+    if (!isPrefixGrowth) {
+      stopAnim();
+      shownLen = next.length;
+      setDisplayed(next);
+      return;
+    }
+    if (shownLen === 0 && next.length > 0) {
+      shownLen = clampSurrogateSafe(next, Math.min(next.length, 28));
+      setDisplayed(next.slice(0, shownLen));
+    }
+    if (shownLen < next.length) {
+      ensureRunning();
+    }
+  });
+
+  onCleanup(stopAnim);
+  return <Markdown text={displayed()} />;
 }
 
 export function Json(p: { value: unknown }) {
@@ -484,6 +667,7 @@ function TurnView(p: {
   findRevealActivity: () => boolean;
   findRevealPrompt: () => boolean;
   findOpenIds: () => ReadonlySet<string>;
+  animateLiveMounts: () => boolean;
   rewind?: (target: string) => Promise<void>;
 }) {
   const state = () => p.t().completion.state;
@@ -815,7 +999,13 @@ function TurnView(p: {
         <div class="answer-wrap">
           <div data-origin="Agent answer">
             <For each={splitOrder().trailingProse}>
-              {(idx) => <Markdown text={p.t().pre_answer_prose[idx] || ""} />}
+              {(idx) => (
+                <SmoothMarkdown
+                  text={() => p.t().pre_answer_prose[idx] || ""}
+                  live={inProg}
+                  animateInitial={p.animateLiveMounts}
+                />
+              )}
             </For>
           </div>
         </div>
@@ -824,7 +1014,11 @@ function TurnView(p: {
         {(text) => (
           <div class="answer-wrap">
             <div data-origin="Agent answer">
-              <Markdown text={text()} />
+              <SmoothMarkdown
+                text={text}
+                live={inProg}
+                animateInitial={p.animateLiveMounts}
+              />
             </div>
             <div class="msg-meta answer-meta" data-ui-control>
               <Show when={answerTimestamp()}>
@@ -877,7 +1071,24 @@ export function Transcript(p: {
     follow = true,
     suppressFollowUntil = 0,
     lastScrollTop = 0,
-    lockedRestoreTop: number | null = null;
+    lastClientHeight = 0,
+    lockedRestoreTop: number | null = null,
+    readingAnchor: { node: HTMLElement; offsetTop: number } | null = null,
+    adjustingAnchor = false,
+    hydratedInitialItems = p.items.length > 0;
+  const mountedAt = performance.now();
+  createEffect(() => {
+    const len = p.items.length;
+    if (!hydratedInitialItems && len > 0) {
+      queueMicrotask(() => {
+        hydratedInitialItems = true;
+      });
+    } else if (!hydratedInitialItems && performance.now() - mountedAt > 250) {
+      hydratedInitialItems = true;
+    }
+  });
+  const canAnimateLiveMount = () =>
+    hydratedInitialItems || performance.now() - mountedAt > 250;
 
   const [atBottom, setAtBottom] = createSignal(true);
   const [liveExpanded, setLiveExpanded] = createSignal<Record<string, boolean>>(
@@ -981,6 +1192,51 @@ export function Transcript(p: {
     setActiveTurnId(chosen);
   }
 
+  function captureReadingAnchor() {
+    if (!el || !content) {
+      readingAnchor = null;
+      return;
+    }
+    const box = el.getBoundingClientRect();
+    const candidates = content.querySelectorAll<HTMLElement>(
+      ".operator, .duration, .markdown > *, .activity details > summary, .code-block",
+    );
+    for (const cand of Array.from(candidates)) {
+      const r = cand.getBoundingClientRect();
+      if (r.height > 0 && r.bottom > box.top + 6) {
+        readingAnchor = { node: cand, offsetTop: r.top - box.top };
+        return;
+      }
+    }
+    readingAnchor = null;
+  }
+
+  function restoreReadingAnchor() {
+    if (
+      (follow && performance.now() > suppressFollowUntil) ||
+      !readingAnchor ||
+      !el ||
+      !content ||
+      !readingAnchor.node.isConnected ||
+      !content.contains(readingAnchor.node)
+    ) {
+      return;
+    }
+    const box = el.getBoundingClientRect();
+    const r = readingAnchor.node.getBoundingClientRect();
+    if (r.height === 0 && r.width === 0) return;
+    const delta = r.top - box.top - readingAnchor.offsetTop;
+    if (Math.abs(delta) > 1) {
+      adjustingAnchor = true;
+      el.scrollTop += delta;
+      lastScrollTop = el.scrollTop;
+      persistScroll();
+      requestAnimationFrame(() => {
+        adjustingAnchor = false;
+      });
+    }
+  }
+
   function persistScroll() {
     if (!p.sessionKey || !el) return;
     savedScrollState.set(p.sessionKey, { top: el.scrollTop, follow });
@@ -993,6 +1249,7 @@ export function Transcript(p: {
     setAtBottom(true);
     el.scrollTop = el.scrollHeight;
     lastScrollTop = el.scrollTop;
+    captureReadingAnchor();
     persistScroll();
     updateActiveMinimapTurn();
   }
@@ -1163,7 +1420,11 @@ export function Transcript(p: {
       el.scrollTop += rect.top - box.top - el.clientHeight * 0.4;
       lastScrollTop = el.scrollTop;
       setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+      captureReadingAnchor();
+      persistScroll();
       updateActiveMinimapTurn();
+    } else {
+      captureReadingAnchor();
     }
   }
 
@@ -1252,7 +1513,11 @@ export function Transcript(p: {
   }
 
   createEffect(() => {
-    const open = findOpen();
+    if (!findOpen()) {
+      lastFindQuery = "";
+      clearFindHighlights();
+      return;
+    }
     const q = findQuery();
     p.items.length;
     for (const item of p.items) {
@@ -1262,11 +1527,6 @@ export function Transcript(p: {
       }
     }
     findReveals();
-    if (!open) {
-      lastFindQuery = "";
-      clearFindHighlights();
-      return;
-    }
     void q;
     queueMicrotask(() => recomputeFindMatches(false));
   });
@@ -1319,6 +1579,7 @@ export function Transcript(p: {
         el.scrollTop = saved.follow ? el.scrollHeight : saved.scrollTop;
         lastScrollTop = el.scrollTop;
         setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+        captureReadingAnchor();
         persistScroll();
         updateActiveMinimapTurn();
       }
@@ -1354,13 +1615,17 @@ export function Transcript(p: {
       lastScrollTop = el.scrollTop;
       setAtBottom(true);
     }
+    lastClientHeight = el.clientHeight;
     updateActiveMinimapTurn();
+    captureReadingAnchor();
 
     const observer = new ResizeObserver(() => {
+      lastClientHeight = el.clientHeight;
       if (lockedRestoreTop !== null) {
         el.scrollTop = lockedRestoreTop;
         lastScrollTop = el.scrollTop;
         setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+        captureReadingAnchor();
         updateActiveMinimapTurn();
         return;
       }
@@ -1368,14 +1633,25 @@ export function Transcript(p: {
         el.scrollTop = el.scrollHeight;
         lastScrollTop = el.scrollTop;
         setAtBottom(true);
+        captureReadingAnchor();
         persistScroll();
       } else {
+        restoreReadingAnchor();
         setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
       }
       updateActiveMinimapTurn();
     });
     observer.observe(content);
     observer.observe(el);
+    const onImgLoad = () => {
+      if (!follow) restoreReadingAnchor();
+      else if (performance.now() > suppressFollowUntil) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTop = el.scrollTop;
+        captureReadingAnchor();
+      }
+    };
+    el.addEventListener("load", onImgLoad, true);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.defaultPrevented) return;
@@ -1415,6 +1691,7 @@ export function Transcript(p: {
     window.addEventListener("keydown", onWindowKey, true);
     onCleanup(() => {
       observer.disconnect();
+      el.removeEventListener("load", onImgLoad, true);
       window.removeEventListener("keydown", onWindowKey, true);
     });
   });
@@ -1498,6 +1775,8 @@ export function Transcript(p: {
           lockedRestoreTop = null;
         }}
         onScroll={() => {
+          if (Math.abs(el.scrollTop - lastScrollTop) < 0.5) return;
+          if (follow && el.clientHeight < lastClientHeight - 1) return;
           if (Math.abs(el.scrollTop - lastScrollTop) > 2) clearTip();
           lastScrollTop = el.scrollTop;
           if (lockedRestoreTop !== null) {
@@ -1509,6 +1788,7 @@ export function Transcript(p: {
             el.scrollHeight - el.scrollTop - el.clientHeight < 45;
           follow = isBottom;
           setAtBottom(isBottom);
+          if (!adjustingAnchor) captureReadingAnchor();
           persistScroll();
           updateActiveMinimapTurn();
         }}
@@ -1584,6 +1864,7 @@ export function Transcript(p: {
                           )
                         }
                         findOpenIds={() => findReveals().openIds}
+                        animateLiveMounts={canAnimateLiveMount}
                         rewind={p.rewind}
                       />
                     ) : e().kind === "context_only" ? (

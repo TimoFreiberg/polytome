@@ -14,10 +14,21 @@ import type {
 import { connect, setExternalOpener, type Rpc } from "./transport";
 import { applyKeyOverrides, setKeySync } from "./keys";
 import {
+  isPasteBlock,
   reconcileAcceptedDraft,
+  refreshUnsentDraftFlags,
+  setUnsentDraftFlag,
   type DraftImage,
   type DraftPayload,
 } from "./drafts";
+
+export type DesktopNotificationEvent = {
+  sessionKey: string;
+  kind: "interview" | "failure" | "completed";
+  title: string;
+  body: string;
+  tag: string;
+};
 import {
   type Client,
   type ClientStoreNamespace,
@@ -54,7 +65,13 @@ function draftPayloadHasContent(draftId: string): {
     images: [],
   });
   const text = payload.parts
-    .map((p) => (typeof p === "string" ? p : "[" + p.title + "]"))
+    .map((p) =>
+      typeof p === "string"
+        ? p
+        : isPasteBlock(p)
+          ? p.text
+          : "[" + p.title + "]",
+    )
     .join("")
     .trim();
   const nonEmpty =
@@ -224,6 +241,147 @@ export async function live(): Promise<Live> {
   const replace = (id: string, v: SessionViewSnapshot) =>
     set(id, reconcile(v, { key: null, merge: true }));
   let rpcRef: Rpc | undefined;
+  let notificationFocusCb: ((sessionId: string) => void) | undefined;
+  const notifiedTags = new Set<string>();
+  const prevSessionActivity = new Map<
+    string,
+    {
+      inFlight: boolean;
+      waitingId: string;
+      error: string;
+      unread: boolean;
+      completionNotified: boolean;
+    }
+  >();
+
+  function emitDesktopNotification(ev: DesktopNotificationEvent) {
+    if (notifiedTags.has(ev.tag)) return;
+    notifiedTags.add(ev.tag);
+    const click = () => {
+      try {
+        window.focus();
+      } catch {
+        // Ignore window focus restrictions.
+      }
+      notificationFocusCb?.(ev.sessionKey);
+    };
+    const customSink = (
+      window as Window & {
+        __PT_NOTIFICATION_SINK__?: (
+          item: DesktopNotificationEvent & { click: () => void },
+        ) => void;
+      }
+    ).__PT_NOTIFICATION_SINK__;
+    if (typeof customSink === "function") {
+      try {
+        customSink({ ...ev, click });
+      } catch {
+        // Ignore test sink errors.
+      }
+      return;
+    }
+    try {
+      if (typeof Notification === "undefined") return;
+      const fire = () => {
+        try {
+          const n = new Notification(ev.title, {
+            body: ev.body,
+            tag: ev.tag,
+          });
+          n.onclick = () => {
+            click();
+            n.close();
+          };
+        } catch {
+          // Ignore platform notification constructor errors.
+        }
+      };
+      if (Notification.permission === "granted") {
+        fire();
+      } else if (Notification.permission === "default") {
+        void Notification.requestPermission()
+          .then((perm) => {
+            if (perm === "granted") fire();
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // Denied or unsupported Notification API handled silently.
+    }
+  }
+
+  function observeSessionNotifications(
+    sessions: SessionSummary[],
+    isInitialSeed: boolean,
+  ) {
+    const focusedActive =
+      typeof document !== "undefined" && document.hasFocus() ? active() : "";
+    for (const s of sessions) {
+      const key = s.session_key;
+      const inFlight = !!s.activity?.turn_in_flight;
+      const waiting = s.activity?.waiting_interrogative ?? null;
+      const waitingId = waiting?.id || "";
+      const error = s.activity?.discreet_error || "";
+      const unread = !!s.activity?.unread_completion;
+      const prev = prevSessionActivity.get(key);
+
+      let completionNotified = prev?.completionNotified ?? unread;
+      if (!unread || inFlight) {
+        completionNotified = false;
+      }
+
+      if (!isInitialSeed && key !== focusedActive) {
+        const label = s.title || s.project_name || s.session_id;
+        if (waitingId && waitingId !== (prev?.waitingId || "")) {
+          emitDesktopNotification({
+            sessionKey: key,
+            kind: "interview",
+            title: `${label} · Input needed`,
+            body: waiting?.summary || waiting?.kind.replaceAll("_", " ") || "Session is waiting for input",
+            tag: `${key}:interview:${waitingId}`,
+          });
+        } else if (error && error !== (prev?.error || "")) {
+          emitDesktopNotification({
+            sessionKey: key,
+            kind: "failure",
+            title: `${label} · Turn failed`,
+            body: error,
+            tag: `${key}:failure:${error}`,
+          });
+        } else if (
+          !inFlight &&
+          !waitingId &&
+          !error &&
+          unread &&
+          !completionNotified &&
+          (prev?.inFlight || !(prev?.unread ?? false))
+        ) {
+          completionNotified = true;
+          const stamp =
+            s.warm_cache?.state === "warm"
+              ? String(s.warm_cache.expires_at_ms)
+              : String(prev?.inFlight ? "fin" : "unread");
+          emitDesktopNotification({
+            sessionKey: key,
+            kind: "completed",
+            title: `${label} · Completed`,
+            body: s.project_name
+              ? `Finished in ${s.project_name}`
+              : "Turn finished",
+            tag: `${key}:completed:${stamp}:${notifiedTags.size}`,
+          });
+        }
+      }
+
+      prevSessionActivity.set(key, {
+        inFlight,
+        waitingId,
+        error,
+        unread,
+        completionNotified,
+      });
+    }
+  }
   const writeDraftStore = async (key: string, value: DraftPayload | null) => {
     if (!rpcRef) return;
     await rpcRef({
@@ -239,6 +397,7 @@ export async function live(): Promise<Live> {
       return;
     }
     if (e.type === "sessions_updated") {
+      observeSessionNotifications(e.sessions ?? [], false);
       update("sessions", reconcile(e.sessions, { key: "session_key" }));
       update("archive", e.archived_recent ?? []);
       return;
@@ -312,10 +471,12 @@ export async function live(): Promise<Live> {
     await call({ type: "open_external_url", url });
   });
   const boot = await call({ type: "get_bootstrap" });
+  observeSessionNotifications(boot.sessions ?? [], true);
   update("sessions", boot.sessions ?? []);
   update("archive", boot.archived_recent ?? []);
   update("hosts", boot.hosts ?? []);
   hydrateClientStore(boot.client_store);
+  refreshUnsentDraftFlags();
   setKeySync((overrides) => {
     void call({
       type: "save_preferences",
@@ -359,6 +520,7 @@ export async function live(): Promise<Live> {
     );
   }
   function removeDraftStorage(draftId: string) {
+    setUnsentDraftFlag(draftId, false);
     try {
       localStorage.removeItem("pt:draft:" + draftId);
     } catch {
@@ -524,6 +686,38 @@ export async function live(): Promise<Live> {
     isDraft: (id) => id.startsWith("new:"),
     onDraftPromoted: (cb) => {
       promotedCb = cb;
+    },
+    onNotificationFocus: (cb) => {
+      notificationFocusCb = cb;
+    },
+    rename: async (sessionKey, title) => {
+      const cleaned = title.trim();
+      if (!cleaned) throw Error("Title must not be empty.");
+      if (sessionKey.startsWith("new:")) {
+        const next = drafts().map((d) =>
+          d.id === sessionKey ? { ...d, title: cleaned } : d,
+        );
+        setDrafts(next);
+        persistDraftSessions(next);
+        return;
+      }
+      await call({ type: "set_title", session_key: sessionKey, title: cleaned });
+      update(
+        "sessions",
+        (s) => s.session_key === sessionKey,
+        "title",
+        cleaned,
+      );
+      if (views[sessionKey]) {
+        set(sessionKey, "header", "title", cleaned);
+      }
+    },
+    checkLocalPath: async (path) => {
+      const res = await call({ type: "check_local_path", path });
+      return !!(res.exists && res.is_dir);
+    },
+    revealInFinder: async (path) => {
+      await call({ type: "reveal_in_finder", path });
     },
     createDraft(dest) {
       const seed = findSeedView(dest);

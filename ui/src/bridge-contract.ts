@@ -584,6 +584,8 @@ export type BridgeRequest =
     }
   | { type: "list_projects" }
   | { type: "pick_project_folder" }
+  | { type: "check_local_path"; path: string }
+  | { type: "reveal_in_finder"; path: string }
   | {
       type: "search_project_files";
       host_id: HostId;

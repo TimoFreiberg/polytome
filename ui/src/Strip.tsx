@@ -83,12 +83,98 @@ export function Strip(p: {
     max();
     float(false);
   });
+  const [draggingPane, setDraggingPane] = createSignal("");
+  const [dropTargetPane, setDropTargetPane] = createSignal("");
+  function startHeaderDrag(e: PointerEvent, id: string) {
+    if (e.button !== 0 || max() || visible().length <= 1) return;
+    if (
+      e.target instanceof Element &&
+      e.target.closest("button, input, a, select")
+    ) {
+      return;
+    }
+    const startContentX = e.clientX + strip.scrollLeft;
+    const startY = e.clientY;
+    let active = false;
+    let targetId = "";
+
+    const resolveTarget = (clientX: number, clientY: number): string => {
+      const hit = document
+        .elementFromPoint(clientX, clientY)
+        ?.closest<HTMLElement>(".strip > .pane[data-pane]");
+      if (hit?.dataset.pane) return hit.dataset.pane;
+      const panes = Array.from(
+        strip.querySelectorAll<HTMLElement>(":scope > .pane[data-pane]"),
+      );
+      let best = "";
+      let bestDist = Infinity;
+      for (const el of panes) {
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0) continue;
+        const mid = r.left + r.width / 2;
+        const d = Math.abs(clientX - mid);
+        if (d < bestDist) {
+          bestDist = d;
+          best = el.dataset.pane || "";
+        }
+      }
+      return best;
+    };
+
+    const movedEnough = (clientX: number, clientY: number) =>
+      Math.hypot(clientX + strip.scrollLeft - startContentX, clientY - startY) >=
+      6;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!active) {
+        if (!movedEnough(ev.clientX, ev.clientY)) return;
+        active = true;
+        drag = id;
+        setDraggingPane(id);
+      }
+      ev.preventDefault();
+      const sr = strip.getBoundingClientRect();
+      if (ev.clientX < sr.left + 48) strip.scrollLeft -= 18;
+      else if (ev.clientX > sr.right - 48) strip.scrollLeft += 18;
+      const over = resolveTarget(ev.clientX, ev.clientY);
+      targetId = over && over !== id ? over : "";
+      setDropTargetPane(targetId);
+    };
+
+    const finish = (commit: boolean, ev?: PointerEvent) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      const didDrag =
+        active || (!!ev && movedEnough(ev.clientX, ev.clientY));
+      if (didDrag && commit) {
+        const finalTarget =
+          (ev ? resolveTarget(ev.clientX, ev.clientY) : targetId) || targetId;
+        if (finalTarget && finalTarget !== id) {
+          const fromIdx = visible().indexOf(id);
+          const toIdx = visible().indexOf(finalTarget);
+          if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+            move(id, toIdx - fromIdx);
+          }
+        }
+      }
+      drag = "";
+      setDraggingPane("");
+      setDropTargetPane("");
+    };
+    const onUp = (ev: PointerEvent) => finish(true, ev);
+    const onCancel = () => finish(false);
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  }
   let strip!: HTMLDivElement,
     drag = "",
+    draggingResize = false,
     cleanup: (() => void) | undefined,
     mirror: number | undefined;
-  createEffect(() => {
-    const value = { ids: ids(), widths: widths() };
+  function flushLayoutPersistence(value = { ids: ids(), widths: widths() }) {
     persist(key, value);
     clearTimeout(mirror);
     mirror = window.setTimeout(() => {
@@ -96,8 +182,19 @@ export function Strip(p: {
         ?.putStore?.("view_strips", p.session.id, value)
         .catch(() => {});
     }, 160);
+  }
+  createEffect(() => {
+    const value = { ids: ids(), widths: widths() };
+    if (draggingResize) return;
+    flushLayoutPersistence(value);
   });
-  onCleanup(() => clearTimeout(mirror));
+  onCleanup(() => {
+    if (draggingResize) {
+      draggingResize = false;
+      flushLayoutPersistence();
+    }
+    clearTimeout(mirror);
+  });
   createEffect(() => {
     if (!visible().includes(focus())) select("chat");
     if (max() && !visible().includes(max())) zoom("");
@@ -136,6 +233,19 @@ export function Strip(p: {
     zoom(max() ? "" : id);
     show(id);
   }
+  function equalizeAdjacent(index: number) {
+    const left = strip.children[index - 1] as HTMLElement | undefined;
+    const right = strip.children[index] as HTMLElement | undefined;
+    if (!left || !right) return;
+    const [a, b] = visible().slice(index - 1, index + 1);
+    if (!a || !b) return;
+    const total = left.clientWidth + right.clientWidth;
+    const half =
+      total >= 640
+        ? Math.min(total - 320, Math.max(320, Math.round(total / 2)))
+        : Math.round(total / 2);
+    size({ ...widths(), [a]: half, [b]: total - half });
+  }
   function resize(e: PointerEvent, index: number) {
     let left = strip.children[index - 1],
       right = strip.children[index],
@@ -143,14 +253,22 @@ export function Strip(p: {
       total = w + right.clientWidth,
       x = e.clientX;
     const [a, b] = visible().slice(index - 1, index + 1);
+    draggingResize = true;
     const change = (ev: PointerEvent) => {
-      const n = Math.min(total - 320, Math.max(320, w + ev.clientX - x));
+      const n =
+        total >= 640
+          ? Math.min(total - 320, Math.max(320, w + ev.clientX - x))
+          : Math.max(120, Math.min(total - 120, w + ev.clientX - x));
       size({ ...widths(), [a]: n, [b]: total - n });
     };
     cleanup = () => {
       window.removeEventListener("pointermove", change);
       window.removeEventListener("pointerup", cleanup!);
       window.removeEventListener("pointercancel", cleanup!);
+      if (draggingResize) {
+        draggingResize = false;
+        flushLayoutPersistence();
+      }
     };
     window.addEventListener("pointermove", change);
     window.addEventListener("pointerup", cleanup);
@@ -230,9 +348,64 @@ export function Strip(p: {
                 </button>
               </Show>
               <Show when={i() && !max()}>
-                <div class="resize" onPointerDown={(e) => resize(e, i())} />
+                <div
+                  class="resize"
+                  data-pane-divider={i()}
+                  onPointerDown={(e) => resize(e, i())}
+                  onDblClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    equalizeAdjacent(i());
+                  }}
+                />
               </Show>
-              <div class="bar">
+              <div
+                class="bar"
+                classList={{
+                  "pane-bar-dragging": draggingPane() === id,
+                  "pane-bar-drop-target": dropTargetPane() === id,
+                }}
+                data-pane-header={id}
+                onPointerDown={(e) => startHeaderDrag(e, id)}
+                onDragStart={(e) => {
+                  if (
+                    e.target instanceof Element &&
+                    e.target.closest("button, input, a, select")
+                  ) {
+                    e.preventDefault();
+                    return;
+                  }
+                  drag = id;
+                  e.dataTransfer?.setData("text/plain", id);
+                }}
+                onDragOver={(e) => {
+                  if (drag && drag !== id) e.preventDefault();
+                }}
+                onDrop={(e) => {
+                  if (!drag || drag === id) return;
+                  e.preventDefault();
+                  const fromIdx = visible().indexOf(drag);
+                  const toIdx = visible().indexOf(id);
+                  if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+                    move(drag, toIdx - fromIdx);
+                  }
+                  drag = "";
+                }}
+                onDragEnd={() => {
+                  drag = "";
+                }}
+                onDblClick={(e) => {
+                  if (visible().length <= 1) return;
+                  if (
+                    e.target instanceof Element &&
+                    e.target.closest("button, input, a, select")
+                  ) {
+                    return;
+                  }
+                  e.preventDefault();
+                  toggle(id);
+                }}
+              >
                 <span class="truncate fill">
                   {id === "chat" ? p.session.title : pane(id)?.title}
                 </span>

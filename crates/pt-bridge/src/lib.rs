@@ -983,6 +983,14 @@ pub struct PickProjectFolderResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckLocalPathResponse {
+    pub exists: bool,
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_id: Option<String>,
@@ -1146,6 +1154,12 @@ pub enum BridgeRequest {
     },
     ListProjects,
     PickProjectFolder,
+    CheckLocalPath {
+        path: String,
+    },
+    RevealInFinder {
+        path: String,
+    },
     SearchProjectFiles {
         host_id: HostId,
         project_path: String,

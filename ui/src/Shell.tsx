@@ -25,6 +25,7 @@ import {
   Zap,
   X,
   ArchiveRestore,
+  Copy,
   Server,
   SlidersHorizontal,
 } from "lucide-solid";
@@ -53,8 +54,9 @@ import {
   isScratchProject,
   persist,
   local,
+  writeClipboard,
 } from "./model";
-import type { DraftPayload } from "./drafts";
+import { hasUnsentDraft, type DraftPayload } from "./drafts";
 import { Strip, type StripActions } from "./Strip";
 type ThemeOption = { id: string; title: string; tokens: Record<string, string> };
 const fallbackThemes: ThemeOption[] = ["alloy", "copper", "paper"].map((id) => ({
@@ -111,6 +113,14 @@ export function Shell(p: {
       y: number;
       ids: string[];
     } | null>(null),
+    [projMenu, setProjMenu] = createSignal<{
+      x: number;
+      y: number;
+      path: string;
+      canReveal: boolean;
+    } | null>(null),
+    [renamingId, setRenamingId] = createSignal(""),
+    [renameDraft, setRenameDraft] = createSignal(""),
     [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>([]),
     [historyNote, setHistoryNote] = createSignal(""),
     [hostAlias, setHostAlias] = createSignal(""),
@@ -813,6 +823,14 @@ export function Shell(p: {
     if (a === "search") return dialog("Search sessions");
     if (a === "projectPicker") return dialog("Open project");
     if (a === "shortcuts") return dialog("Shortcuts");
+    if (a === "restoreArchived") {
+      const newest = c.archived()[0];
+      if (!newest) {
+        note("No recently archived sessions");
+        return;
+      }
+      return void restore(newest.id);
+    }
     if (a === "newSession") {
       const dest = destinationFromSession(current());
       if (!dest) return dialog("Open project");
@@ -884,9 +902,17 @@ export function Shell(p: {
   function key(e: KeyboardEvent) {
     if (e.isComposing || e.defaultPrevented) return;
     if (e.key === "Escape") {
-      if (ctxMenu()) {
+      if (ctxMenu() || projMenu()) {
         e.preventDefault();
+        e.stopPropagation();
         setCtxMenu(null);
+        setProjMenu(null);
+        return;
+      }
+      if (renamingId()) {
+        e.preventDefault();
+        e.stopPropagation();
+        setRenamingId("");
         return;
       }
       if (confirm() || confirmBatch() || modal() || alert()) {
@@ -975,15 +1001,53 @@ export function Shell(p: {
   const blur = () => {
     if (confirm() || confirmBatch()) clear();
     setCtxMenu(null);
+    setProjMenu(null);
   };
   const closeMenu = (e: PointerEvent) => {
     if (
-      ctxMenu() &&
+      (ctxMenu() || projMenu()) &&
       !(e.target instanceof Element && e.target.closest(".context-menu"))
     ) {
       setCtxMenu(null);
+      setProjMenu(null);
     }
   };
+  async function commitRename(target: Session) {
+    const targetId = target.id;
+    const nextTitle = renameDraft().trim();
+    setRenamingId("");
+    if (!nextTitle || nextTitle === target.title) return;
+    if (!c.rename) return;
+    try {
+      await c.rename(targetId, nextTitle);
+    } catch (err) {
+      note("Could not rename session. " + String(err));
+    }
+  }
+  function onProjectContextMenu(e: MouseEvent, first?: Session) {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu(null);
+    if (!first) return;
+    const hostId = hostIdOfSession(first);
+    const actualPath = first.projectPath || first.project;
+    if (!actualPath) return;
+    const x = Math.max(8, Math.min(e.clientX, innerWidth - 230));
+    const y = Math.max(8, Math.min(e.clientY, innerHeight - 110));
+    setProjMenu({ x, y, path: actualPath, canReveal: false });
+    if (hostId === "local") {
+      if (c.checkLocalPath) {
+        void c
+          .checkLocalPath(actualPath)
+          .then((ok) => {
+            setProjMenu((cur) =>
+              cur && cur.path === actualPath ? { ...cur, canReveal: ok } : cur,
+            );
+          })
+          .catch(() => {});
+      }
+    }
+  }
   onMount(() => {
     const openPickerEvent = () => dialog("Open project");
     c.onDraftPromoted?.((draftId, realId) => {
@@ -1008,6 +1072,17 @@ export function Shell(p: {
         choose(realId);
         persist("last", realId);
       }
+    });
+    c.onNotificationFocus?.((targetId) => {
+      const target = c.sessions().find((s) => s.id === targetId);
+      if (!target) return;
+      const gKey = groupKeyOf(target);
+      if (fold().includes(gKey)) {
+        const nextFold = fold().filter((x) => x !== gKey);
+        setFold(nextFold);
+        persist("fold", nextFold);
+      }
+      go(targetId);
     });
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
@@ -1081,7 +1156,12 @@ export function Shell(p: {
                 };
                 return (
                   <>
-                    <div class="project-head row">
+                    <div
+                      class="project-head row"
+                      onContextMenu={(e) =>
+                        onProjectContextMenu(e, firstSession())
+                      }
+                    >
                       <button
                         class="project fill"
                         onClick={() => {
@@ -1124,26 +1204,83 @@ export function Shell(p: {
                             }}
                             onContextMenu={(e) => onSessionContextMenu(e, x)}
                           >
-                            <button
-                              class="fill"
-                              onClick={(e) => onSessionClick(e, x)}
+                            <Show
+                              when={renamingId() === x.id}
+                              fallback={
+                                <button
+                                  class="fill"
+                                  onClick={(e) => onSessionClick(e, x)}
+                                  onDblClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setRenameDraft(x.title);
+                                    setRenamingId(x.id);
+                                    requestAnimationFrame(() => {
+                                      const inp =
+                                        document.querySelector<HTMLInputElement>(
+                                          "[data-rename-session]",
+                                        );
+                                      inp?.focus();
+                                      inp?.select();
+                                    });
+                                  }}
+                                >
+                                  <span class="state">
+                                    {x.waiting ? (
+                                      <CircleHelp class="gold" />
+                                    ) : x.error ? (
+                                      <CircleAlert class="error" />
+                                    ) : x.busy ? (
+                                      <LoaderCircle class="spin" />
+                                    ) : x.unread ? (
+                                      <i />
+                                    ) : null}
+                                  </span>
+                                  <span class="fill truncate session-title">
+                                    {x.title}
+                                  </span>
+                                  <Show
+                                    when={x.isDraft || hasUnsentDraft(x.id)}
+                                  >
+                                    <small
+                                      class="draft-badge"
+                                      data-draft-indicator
+                                      title="Unsent draft"
+                                    >
+                                      Draft
+                                    </small>
+                                  </Show>
+                                  <Show when={x.warmUntil}>
+                                    {(t) => <Cache until={t()} />}
+                                  </Show>
+                                </button>
+                              }
                             >
-                              <span class="state">
-                                {x.waiting ? (
-                                  <CircleHelp class="gold" />
-                                ) : x.error ? (
-                                  <CircleAlert class="error" />
-                                ) : x.busy ? (
-                                  <LoaderCircle class="spin" />
-                                ) : x.unread ? (
-                                  <i />
-                                ) : null}
-                              </span>
-                              <span class="fill truncate">{x.title}</span>
-                              <Show when={x.warmUntil}>
-                                {(t) => <Cache until={t()} />}
-                              </Show>
-                            </button>
+                              <input
+                                class="rename-input fill"
+                                data-rename-session
+                                aria-label="Rename session"
+                                value={renameDraft()}
+                                onInput={(e) =>
+                                  setRenameDraft(e.currentTarget.value)
+                                }
+                                onClick={(e) => e.stopPropagation()}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    void commitRename(x);
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setRenamingId("");
+                                  }
+                                }}
+                                onBlur={() => {
+                                  if (renamingId() === x.id) setRenamingId("");
+                                }}
+                              />
+                            </Show>
                             <button
                               class="archive"
                               disabled={!!pending()}
@@ -1619,6 +1756,43 @@ export function Shell(p: {
                 Clear selection
               </button>
             </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={projMenu()}>
+        {(menu) => (
+          <div
+            class="context-menu"
+            data-project-context-menu
+            role="menu"
+            style={{ left: menu().x + "px", top: menu().y + "px" }}
+          >
+            <Show when={menu().canReveal && c.revealInFinder}>
+              <button
+                role="menuitem"
+                data-reveal-finder
+                onClick={() => {
+                  const pth = menu().path;
+                  setProjMenu(null);
+                  void c.revealInFinder!(pth).catch((err) => note(String(err)));
+                }}
+              >
+                <FolderOpen />
+                Reveal in Finder
+              </button>
+            </Show>
+            <button
+              role="menuitem"
+              data-copy-project-path
+              onClick={() => {
+                const pth = menu().path;
+                setProjMenu(null);
+                void writeClipboard(pth);
+              }}
+            >
+              <Copy />
+              Copy Project Path
+            </button>
           </div>
         )}
       </Show>

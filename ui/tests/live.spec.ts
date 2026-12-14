@@ -2688,3 +2688,942 @@ test("REQ-009 lazy new session (Opt+N & group +), Cmd+P project picker, destinat
     p.locator(".session", { hasText: "Created picked-app" }),
   ).toBeVisible();
 });
+
+test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-paste fold/edit/undo/restore, file & image drop, sticky code bar, reading anchor, and queue recall", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.addInitScript(() => {
+    (window as unknown as { __copiedText?: string }).__copiedText = "";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (t: string) => {
+          (window as unknown as { __copiedText?: string }).__copiedText = t;
+        },
+      },
+    });
+  });
+
+  const calls: Record<string, unknown>[] = [];
+  let emit = (_ev: unknown) => {};
+  let queuedInputs = [
+    { id: "q-1", preview: "Queued follow-up task to refine" },
+  ];
+  const tallCode = [
+    "```rust",
+    ...Array.from({ length: 45 }, (_, i) => `fn step_${i + 1}() -> usize { ${i + 1} }`),
+    "```",
+    "",
+    ...Array.from(
+      { length: 24 },
+      (_, i) => `Anchor paragraph ${i + 1}: steady text below tall code block.\n`,
+    ),
+  ].join("\n");
+
+  const initialTurns = [
+    {
+      ...turn,
+      turn_id: "t-above",
+      user_prompt: { text: "Earlier turn with tall activity" },
+      activity_groups: [
+        {
+          group_id: "g-tall",
+          kind: "read",
+          label: "Read 12 files",
+          items: Array.from({ length: 12 }, (_, i) => ({
+            tool_name: "file_read",
+            tool_use_id: `tu-above-${i}`,
+            input_json: { path: `src/mod_${i}.rs` },
+            summary_label: `Read src/mod_${i}.rs`,
+            status: "ok",
+          })),
+        },
+      ],
+      final_answer_markdown: "Earlier short summary.",
+    },
+    {
+      ...turn,
+      turn_id: "t-code",
+      user_prompt: { text: "Show tall Rust implementation" },
+      final_answer_markdown: tallCode,
+    },
+  ];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [
+            {
+              ...session,
+              project_path: "/work/atlas",
+              project_name: "atlas",
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          transcript: initialTurns,
+          queued_inputs: queuedInputs,
+        });
+        return;
+      }
+      if (req.type === "search_session_files") {
+        reply({
+          entries: [{ path: "src/main.rs", kind: "file" }],
+        });
+        return;
+      }
+      if (req.type === "dequeue_newest_prompt") {
+        queuedInputs = queuedInputs.slice(0, -1);
+        reply({ applied: true });
+        queueMicrotask(() =>
+          emit({
+            type: "session_turn_delta",
+            session_key: "local:a",
+            turn: initialTurns[1],
+            fyi_updates: [],
+            queued_inputs: queuedInputs,
+          }),
+        );
+        return;
+      }
+      if (req.type === "send_prompt") {
+        reply({
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+
+  // 1. Historical turns render full Markdown immediately (never replayed as typewriter!).
+  const codeHead = p.locator('[data-turn="t-code"] [data-code-head]');
+  await expect(codeHead.locator("[data-code-lang]")).toHaveText("rust");
+  await codeHead.locator("[data-copy-code]").click();
+  const copiedRust = await p.evaluate(
+    () => (window as unknown as { __copiedText?: string }).__copiedText || "",
+  );
+  expect(copiedRust).toContain("fn step_1() -> usize { 1 }");
+  expect(copiedRust).not.toContain("```");
+  expect(copiedRust.startsWith("rust")).toBe(false);
+
+  // 2. Above-viewport reading anchor: scroll partway down (follow = false), expand t-above's Worked block ABOVE viewport -> anchor paragraph stays put!
+  const thread = p.locator('[data-pane="chat"] .thread');
+  const anchorPara = p.locator('[data-turn="t-code"] .markdown p', {
+    hasText: "Anchor paragraph 6:",
+  });
+  await anchorPara.scrollIntoViewIfNeeded();
+  await thread.evaluate((el) => {
+    const paras = Array.from(
+      el.querySelectorAll<HTMLElement>('[data-turn="t-code"] .markdown p'),
+    );
+    const para = paras.find((n) =>
+      (n.textContent || "").includes("Anchor paragraph 6:"),
+    )!;
+    const boxTop = el.getBoundingClientRect().top;
+    const paraTop = para.getBoundingClientRect().top;
+    el.scrollTop = Math.max(200, el.scrollTop + (paraTop - boxTop) - 48);
+    el.dispatchEvent(new Event("scroll"));
+  });
+  const yBeforeExpand = await anchorPara.evaluate(
+    (el) => el.getBoundingClientRect().top,
+  );
+  // Trigger disclosure expansion above viewport without Playwright scrolling the viewport up first!
+  await p
+    .locator('[data-turn="t-above"] .duration')
+    .evaluate((b: HTMLElement) => b.click());
+  await expect(p.locator('[data-turn="t-above"] .activity')).toHaveCount(1);
+  await expect
+    .poll(async () =>
+      Math.abs(
+        (await anchorPara.evaluate((el) => el.getBoundingClientRect().top)) -
+          yBeforeExpand,
+      ),
+    )
+    .toBeLessThan(8);
+  // Also narrow the viewport width while reading -> above-viewport text wraps onto more lines, and reading anchor stays pinned!
+  await p.setViewportSize({ width: 960, height: 760 });
+  await expect
+    .poll(async () =>
+      Math.abs(
+        (await anchorPara.evaluate((el) => el.getBoundingClientRect().top)) -
+          yBeforeExpand,
+      ),
+    )
+    .toBeLessThan(12);
+  await p.setViewportSize({ width: 1280, height: 800 });
+
+  // Return to bottom before testing live smooth streaming!
+  await p.locator("[data-jump-latest]").click();
+
+  // 3. Smooth live streaming + split surrogate Unicode + concurrent typing latency check + instant terminal flush!
+  const burstChunkA =
+    "Opening live answer 🚀✨🧪 with emoji and steady cadence. " +
+    "Streaming progressive prose ".repeat(14);
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    fyi_updates: [],
+    queued_inputs: queuedInputs,
+    turn: {
+      ...turn,
+      turn_id: "t-stream",
+      generation: 5,
+      prompt_id: "p-stream",
+      activity_groups: [],
+      pre_answer_prose: [],
+      completion: { state: "in_progress", started_at_ms: Date.now() - 500 },
+      final_answer_markdown: burstChunkA,
+    },
+  });
+  const streamMd = p.locator('[data-turn="t-stream"] .markdown');
+  await expect(streamMd).toContainText("Opening live answer");
+  const snapMid = await streamMd.evaluate((el) => el.textContent || "");
+  expect(snapMid).not.toContain("\uFFFD");
+  expect(snapMid.length).toBeGreaterThan(15);
+  expect(snapMid.length).toBeLessThan(burstChunkA.length);
+
+  // Type into composer concurrently while bursty deltas arrive -> zero lost keystrokes & fast input!
+  const composer = p.locator("[data-composer]");
+  await composer.click();
+  const t0 = Date.now();
+  const burstTimer = setInterval(() => {
+    emit({
+      type: "session_turn_delta",
+      session_key: "local:a",
+      fyi_updates: [],
+      queued_inputs: queuedInputs,
+      turn: {
+        ...turn,
+        turn_id: "t-stream",
+        generation: 5,
+        prompt_id: "p-stream",
+        activity_groups: [],
+        pre_answer_prose: [],
+        completion: { state: "in_progress", started_at_ms: Date.now() - 500 },
+        final_answer_markdown:
+          burstChunkA + "\n\n```ts\nconst ok = true;\n```\nMore live words.",
+      },
+    });
+  }, 18);
+  await p.keyboard.type("Keep my local note");
+  clearInterval(burstTimer);
+  const typingElapsedMs = Date.now() - t0;
+  expect(typingElapsedMs).toBeLessThan(2500);
+  await expect(composer).toHaveText("Keep my local note");
+
+  // Terminal completion flushes remaining animated backlog immediately!
+  const finalStreamMd =
+    burstChunkA + "\n\nFinal flushed sentence after completion 🚀.";
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    fyi_updates: [],
+    queued_inputs: queuedInputs,
+    turn: {
+      ...turn,
+      turn_id: "t-stream",
+      generation: 5,
+      prompt_id: "p-stream",
+      activity_groups: [],
+      pre_answer_prose: [],
+      completion: { state: "completed_collapsed", duration_ms: 1400 },
+      final_answer_markdown: finalStreamMd,
+    },
+  });
+  await expect(streamMd).toContainText(
+    "Final flushed sentence after completion 🚀.",
+  );
+
+  // 4. Queued prompt recall: recalls queued prompt for editing while stashing "Keep my local note", then restores stashed draft after resubmit!
+  await p.locator("[data-recall-queued]").click();
+  await expect(p.locator("[data-stashed-draft]")).toBeVisible();
+  await expect(composer).toHaveText("Queued follow-up task to refine");
+  await p.keyboard.type(" + refined");
+  await p.keyboard.press("Enter");
+  await expect
+    .poll(() =>
+      calls.find(
+        (c) =>
+          c.type === "send_prompt" &&
+          c.text === "Queued follow-up task to refine + refined",
+      ),
+    )
+    .toBeTruthy();
+  // Existing draft automatically restored!
+  await expect(composer).toHaveText("Keep my local note");
+
+  // 5. Large-paste folding ("Pasted text · 20 lines"), preview edit, Undo, reload restore, and send!
+  await composer.fill("Prefix: ");
+  await composer.evaluate((el) => {
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    r.collapse(false);
+    const s = window.getSelection();
+    s?.removeAllRanges();
+    s?.addRange(r);
+  });
+  const twentyLines = Array.from(
+    { length: 20 },
+    (_, i) => `pasted line ${i + 1} with   indentation`,
+  ).join("\n");
+  await composer.evaluate((el, txt) => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", txt);
+    el.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  }, twentyLines);
+
+  const pasteChip = p.locator("[data-paste-chip]");
+  await expect(pasteChip.locator("[data-paste-toggle]")).toHaveText(
+    "Pasted text · 20 lines",
+  );
+  // Expand preview & add line 21
+  await pasteChip.locator("[data-paste-toggle]").click();
+  const pasteEditor = pasteChip.locator("[data-paste-editor]");
+  await expect(pasteEditor).toBeVisible();
+  await pasteEditor.fill(twentyLines + "\npasted line 21 added");
+  await expect(pasteChip.locator("[data-paste-toggle]")).toHaveText(
+    "Pasted text · 21 lines",
+  );
+  await pasteEditor.press("Escape");
+
+  // Remove & Cmd+Z Undo restores folded paste block!
+  await pasteChip.locator("[data-paste-remove]").click();
+  await expect(p.locator("[data-paste-chip]")).toHaveCount(0);
+  await composer.focus();
+  await p.keyboard.press("Meta+KeyZ");
+  await expect(p.locator("[data-paste-chip] [data-paste-toggle]")).toHaveText(
+    "Pasted text · 21 lines",
+  );
+
+  // Reload page -> folded paste chip survives reload and sends exact full text!
+  await p.reload();
+  await expect(p.locator("[data-paste-chip] [data-paste-toggle]")).toHaveText(
+    "Pasted text · 21 lines",
+  );
+
+  // 6. Drop duplicate PNG screenshot (deduplicated to 1!), workspace file main.rs (@src/main.rs), and unsupported archive.zip!
+  await p.locator(".compose").evaluate((el) => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const img1 = new File([pngBytes], "shot.png", { type: "image/png" });
+    const imgDup = new File([pngBytes], "shot-copy.png", { type: "image/png" });
+    const rsFile = new File(["fn main() {}"], "main.rs", {
+      type: "application/octet-stream",
+    });
+    const badZip = new File([new Uint8Array([80, 75, 3, 4])], "archive.zip", {
+      type: "application/zip",
+    });
+    const dt = new DataTransfer();
+    dt.items.add(img1);
+    dt.items.add(imgDup);
+    dt.items.add(rsFile);
+    dt.items.add(badZip);
+    el.dispatchEvent(
+      new DragEvent("drop", {
+        dataTransfer: dt,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await expect(p.locator(".notice")).toContainText(
+    "Unsupported dropped file: archive.zip",
+  );
+  await expect(p.locator('.compose img[src^="data:image/png"]')).toHaveCount(1);
+  await expect(p.locator("[data-composer]")).toContainText("@src/main.rs");
+
+  await p.getByTitle("Send", { exact: true }).click();
+  await expect
+    .poll(() =>
+      calls.find(
+        (c) =>
+          c.type === "send_prompt" &&
+          String(c.text).includes("pasted line 21 added") &&
+          String(c.text).includes("@src/main.rs"),
+      ),
+    )
+    .toBeTruthy();
+});
+
+test("REQ-010 sidebar draft badge, notifications, double-click rename, project context menu, Cmd+Shift+T, workbench gestures & scroll memory, and Escape chain", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.addInitScript(() => {
+    (
+      window as unknown as {
+        __notifs?: Array<{
+          sessionKey: string;
+          kind: string;
+          title: string;
+          click: () => void;
+        }>;
+        __PT_NOTIFICATION_SINK__?: (n: {
+          sessionKey: string;
+          kind: string;
+          title: string;
+          click: () => void;
+        }) => void;
+        __copiedText?: string;
+      }
+    ).__notifs = [];
+    (
+      window as unknown as {
+        __notifs: Array<{
+          sessionKey: string;
+          kind: string;
+          title: string;
+          click: () => void;
+        }>;
+        __PT_NOTIFICATION_SINK__?: (n: {
+          sessionKey: string;
+          kind: string;
+          title: string;
+          click: () => void;
+        }) => void;
+      }
+    ).__PT_NOTIFICATION_SINK__ = (n) => {
+      (
+        window as unknown as {
+          __notifs: Array<{
+            sessionKey: string;
+            kind: string;
+            title: string;
+            click: () => void;
+          }>;
+        }
+      ).__notifs.push(n);
+    };
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (t: string) => {
+          (window as unknown as { __copiedText?: string }).__copiedText = t;
+        },
+      },
+    });
+  });
+
+  const calls: Record<string, unknown>[] = [];
+  let emit = (_ev: unknown) => {};
+  let failNextRename = false;
+  let activeSessions = [
+    {
+      ...session,
+      session_key: "local:a",
+      session_id: "a",
+      host_id: "local",
+      project_path: "/work/alpha",
+      project_name: "alpha",
+      title: "Alpha Session",
+    },
+    {
+      ...session,
+      session_key: "ssh:prod:b",
+      session_id: "b",
+      host_id: "ssh:prod",
+      remote_host_label: "prod",
+      project_path: "/srv/beta",
+      project_name: "beta",
+      title: "Beta Remote",
+    },
+    {
+      ...session,
+      session_key: "local:c",
+      session_id: "c",
+      host_id: "local",
+      project_path: "/work/alpha",
+      project_name: "alpha",
+      title: "Gamma Session",
+    },
+  ];
+  let archivedRecent: Array<Record<string, unknown>> = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      const fail = (code: string, message: string) =>
+        ws.send(JSON.stringify({ id, res: { ok: false, error: { code, message } } }));
+
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: activeSessions,
+          archived_recent: archivedRecent,
+          slash_commands: [],
+          hosts: [
+            {
+              host_id: "local",
+              label: "local",
+              is_local: true,
+              connection_state: "connected",
+            },
+            {
+              host_id: "ssh:prod",
+              label: "prod",
+              ssh_target: "prod",
+              is_local: false,
+              connection_state: "connected",
+            },
+          ],
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          session_key: req.session_key,
+          transcript: [
+            ...Array.from({ length: 18 }, (_, i) => ({
+              ...turn,
+              turn_id: `${req.session_key}-t-${i}`,
+              user_prompt: { text: `Prompt ${i + 1} in ${req.session_key}` },
+              final_answer_markdown: `Answer ${i + 1} for ${req.session_key}`,
+            })),
+            {
+              ...turn,
+              turn_id: `${req.session_key}-live`,
+              generation: 11,
+              prompt_id: "p-active-11",
+              completion: {
+                state: "in_progress",
+                started_at_ms: Date.now() - 1500,
+              },
+              final_answer_markdown: null,
+            },
+          ],
+          attached: {
+            ...view.attached,
+            jobs: [
+              {
+                handle: "j1",
+                job_kind: "shell",
+                label: "Server logs",
+                status: "completed",
+                command_or_model: "tail -n 200 app.log",
+              },
+            ],
+          },
+        });
+        return;
+      }
+      if (req.type === "get_jj_diff") {
+        reply({
+          spec_label: "Working copy (@)",
+          files: [
+            {
+              path: "src/lib.rs",
+              additions: 12,
+              deletions: 2,
+              hunks: [
+                {
+                  header: "@@ -1,2 +1,12 @@",
+                  lines: Array.from({ length: 40 }, (_, i) => ({
+                    kind: "add",
+                    new_line: i + 1,
+                    text: `pub const LINE_${i + 1}: usize = ${i + 1};`,
+                  })),
+                },
+              ],
+            },
+          ],
+        });
+        return;
+      }
+      if (req.type === "get_job_output") {
+        reply({
+          handle: req.handle,
+          stream: req.stream,
+          content: Array.from(
+            { length: 80 },
+            (_, i) => `[${req.stream}] log line ${i + 1}`,
+          ).join("\n"),
+          is_complete: true,
+        });
+        return;
+      }
+      if (req.type === "search_session_files") {
+        reply({ entries: [{ path: "src/app.ts", kind: "file" }] });
+        return;
+      }
+      if (req.type === "set_title") {
+        if (failNextRename) {
+          failNextRename = false;
+          fail("rename_failed", "Daemon rejected title");
+          return;
+        }
+        activeSessions = activeSessions.map((s) =>
+          s.session_key === req.session_key
+            ? { ...s, title: String(req.title) }
+            : s,
+        );
+        reply({ applied: true });
+        return;
+      }
+      if (req.type === "check_local_path") {
+        reply({
+          exists: req.path === "/work/alpha",
+          is_dir: req.path === "/work/alpha",
+          canonical_path: req.path === "/work/alpha" ? "/work/alpha" : null,
+        });
+        return;
+      }
+      if (req.type === "reveal_in_finder") {
+        reply({ applied: true });
+        return;
+      }
+      if (req.type === "archive_session") {
+        const target = activeSessions.find(
+          (s) => s.session_key === req.session_key,
+        )!;
+        activeSessions = activeSessions.filter(
+          (s) => s.session_key !== req.session_key,
+        );
+        const archivedEntry = {
+          undo_token: "undo-" + target.session_key,
+          session_key: target.session_key,
+          host_id: target.host_id,
+          session_id: target.session_id,
+          project_path: target.project_path,
+          project_name: target.project_name,
+          title: target.title,
+          archived_at_ms: Date.now(),
+          stop_outcome: "stopped",
+        };
+        archivedRecent = [archivedEntry, ...archivedRecent];
+        reply({
+          accepted: true,
+          archived: archivedEntry,
+          sessions: activeSessions,
+          archived_recent: archivedRecent,
+        });
+        return;
+      }
+      if (req.type === "undo_archive_session") {
+        const entry = archivedRecent.find(
+          (a) => a.undo_token === req.undo_token,
+        )!;
+        archivedRecent = archivedRecent.filter(
+          (a) => a.undo_token !== req.undo_token,
+        );
+        const restored = {
+          ...session,
+          session_key: String(entry.session_key),
+          session_id: String(entry.session_id),
+          host_id: String(entry.host_id),
+          remote_host_label: String(entry.host_id).startsWith("ssh:")
+            ? String(entry.host_id).slice(4)
+            : null,
+          project_path: String(entry.project_path),
+          project_name: String(entry.project_name),
+          title: String(entry.title),
+          lifecycle: "stopped",
+        };
+        activeSessions = [...activeSessions, restored];
+        reply({
+          restored_session: restored,
+          sessions: activeSessions,
+          archived_recent: archivedRecent,
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+
+  // 1. Sidebar draft indicator appears on unsent draft and clears when emptied.
+  const alphaRow = p.locator(".session", { hasText: "Alpha Session" });
+  await expect(alphaRow.locator("[data-draft-indicator]")).toHaveCount(0);
+  await composer.fill("Unsent work in Alpha");
+  await expect(alphaRow.locator("[data-draft-indicator]")).toBeVisible();
+
+  // 2. Native notifications for unattended interview (no duplicate on replay!), failure, and completion + click-to-focus!
+  const emitRemoteActivity = (activity: Record<string, unknown>) => {
+    activeSessions = activeSessions.map((s) =>
+      s.session_key === "ssh:prod:b" ? { ...s, activity } : s,
+    );
+    emit({
+      type: "sessions_updated",
+      sessions: activeSessions,
+      archived_recent: archivedRecent,
+    });
+  };
+  emitRemoteActivity({
+    turn_in_flight: false,
+    waiting_interrogative: {
+      id: "int-1",
+      kind: "permission",
+      summary: "Allow deploy?",
+    },
+    unread_completion: false,
+    discreet_error: null,
+  });
+  // Replay exact same sessions_updated -> MUST NOT duplicate!
+  emitRemoteActivity({
+    turn_in_flight: false,
+    waiting_interrogative: {
+      id: "int-1",
+      kind: "permission",
+      summary: "Allow deploy?",
+    },
+    unread_completion: false,
+    discreet_error: null,
+  });
+  emitRemoteActivity({
+    turn_in_flight: false,
+    waiting_interrogative: null,
+    unread_completion: false,
+    discreet_error: "connection_reset",
+  });
+  emitRemoteActivity({
+    turn_in_flight: true,
+    waiting_interrogative: null,
+    unread_completion: false,
+    discreet_error: null,
+  });
+  emitRemoteActivity({
+    turn_in_flight: false,
+    waiting_interrogative: null,
+    unread_completion: true,
+    discreet_error: null,
+  });
+
+  const notifKinds = await p.evaluate(() =>
+    (
+      window as unknown as {
+        __notifs: Array<{ kind: string; sessionKey: string }>;
+      }
+    ).__notifs.map((n) => `${n.kind}:${n.sessionKey}`),
+  );
+  expect(notifKinds).toEqual([
+    "interview:ssh:prod:b",
+    "failure:ssh:prod:b",
+    "completed:ssh:prod:b",
+  ]);
+
+  // Click notification -> focuses ssh:prod:b and measures fast session-switch paint!
+  const switchStart = Date.now();
+  await p.evaluate(() => {
+    (
+      window as unknown as { __notifs: Array<{ click: () => void }> }
+    ).__notifs[0].click();
+  });
+  await expect(p.locator(".session.chosen")).toContainText("Beta Remote");
+  await expect(p.locator('[data-turn="ssh:prod:b-t-0"]')).toBeVisible();
+  expect(Date.now() - switchStart).toBeLessThan(800);
+
+  // Switch back to Alpha Session -> Alpha's draft + sidebar indicator preserved!
+  await alphaRow.click();
+  await expect(composer).toHaveText("Unsent work in Alpha");
+  await expect(alphaRow.locator("[data-draft-indicator]")).toBeVisible();
+
+  // 3. Double-click session title to rename: Escape cancels, failed RPC retains old title, Enter commits!
+  const gammaTitle = p
+    .locator(".session", { hasText: "Gamma Session" })
+    .locator(".session-title");
+  await gammaTitle.dblclick();
+  const renameInput = p.locator("[data-rename-session]");
+  await expect(renameInput).toBeFocused();
+  await renameInput.fill("Cancelled Title");
+  await renameInput.press("Escape");
+  await expect(p.locator(".session", { hasText: "Gamma Session" })).toBeVisible();
+  expect(calls.filter((c) => c.type === "set_title")).toHaveLength(0);
+
+  failNextRename = true;
+  await gammaTitle.dblclick();
+  await p.locator("[data-rename-session]").fill("Rejected Title");
+  await p.locator("[data-rename-session]").press("Enter");
+  await expect(p.locator(".session", { hasText: "Gamma Session" })).toBeVisible();
+
+  await gammaTitle.dblclick();
+  await p.locator("[data-rename-session]").fill("Gamma Renamed");
+  await p.locator("[data-rename-session]").press("Enter");
+  await expect(p.locator(".session", { hasText: "Gamma Renamed" })).toBeVisible();
+
+  // 4. Project heading context menu: local offers Reveal in Finder + Copy Project Path; SSH offers only Copy Project Path!
+  await p
+    .locator(".project-head", { hasText: "alpha" })
+    .click({ button: "right" });
+  const projCtx = p.locator("[data-project-context-menu]");
+  await expect(projCtx.locator("[data-reveal-finder]")).toBeVisible();
+  await projCtx.locator("[data-copy-project-path]").click();
+  expect(
+    await p.evaluate(
+      () => (window as unknown as { __copiedText?: string }).__copiedText,
+    ),
+  ).toBe("/work/alpha");
+
+  await p
+    .locator(".project-head", { hasText: "beta" })
+    .click({ button: "right" });
+  await expect(
+    p.locator("[data-project-context-menu] [data-copy-project-path]"),
+  ).toBeVisible();
+  await expect(
+    p.locator("[data-project-context-menu] [data-reveal-finder]"),
+  ).toHaveCount(0);
+  await p.keyboard.press("Escape");
+
+  // 5. Cmd+Shift+T restores most recently archived session first, and repeated use walks back LIFO!
+  await p.getByTitle("Archive Beta Remote").click();
+  await p.getByTitle("Archive Gamma Renamed").click();
+  await expect(p.locator(".session")).toHaveCount(1);
+
+  await p.keyboard.press("Meta+Shift+KeyT");
+  await expect(p.locator(".session.chosen")).toContainText("Gamma Renamed");
+  await p.keyboard.press("Meta+Shift+KeyT");
+  await expect(p.locator(".session.chosen")).toContainText("Beta Remote");
+
+  // Return to Alpha Session for workbench + nested Escape verification!
+  await p.locator(".session", { hasText: "Alpha Session" }).click();
+
+  // 6. Workbench: open JJ diff + Job panes, single-write divider drag + double-click equalize, double-click header maximize/restore, drag header reorder, and per-pane scroll memory!
+  await p.getByTitle("Open JJ diff").click();
+  await p.getByTitle("Open Server logs").click();
+  await expect(p.locator(".pane")).toHaveCount(3);
+
+  // Count localStorage writes during divider drag -> 0 during pointermove, 1 on pointerup!
+  const dragWriteStats = await p.evaluate(() => {
+    let writesDuringMove = 0;
+    let writesOnRelease = 0;
+    let phase: "move" | "up" = "move";
+    const origSet = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k: string, v: string) {
+      if (k.startsWith("pt:layout:")) {
+        if (phase === "move") writesDuringMove += 1;
+        else writesOnRelease += 1;
+      }
+      return origSet.call(this, k, v);
+    };
+    try {
+      const div = document.querySelector<HTMLElement>('[data-pane-divider="1"]')!;
+      const r = div.getBoundingClientRect();
+      div.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          clientX: r.left,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      for (let step = 1; step <= 5; step += 1) {
+        window.dispatchEvent(
+          new PointerEvent("pointermove", {
+            clientX: r.left + step * 18,
+            bubbles: true,
+          }),
+        );
+      }
+      phase = "up";
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          clientX: r.left + 90,
+          bubbles: true,
+        }),
+      );
+    } finally {
+      Storage.prototype.setItem = origSet;
+    }
+    return { writesDuringMove, writesOnRelease };
+  });
+  expect(dragWriteStats.writesDuringMove).toBe(0);
+  expect(dragWriteStats.writesOnRelease).toBe(1);
+
+  // Double-click divider equalizes adjacent panes!
+  await p.locator('[data-pane-divider="1"]').dblclick();
+  const equalDiff = await p.evaluate(() => {
+    const panes = document.querySelectorAll<HTMLElement>(".strip > .pane");
+    return Math.abs(panes[0].clientWidth - panes[1].clientWidth);
+  });
+  expect(equalDiff).toBeLessThan(6);
+
+  // Double-click pane header maximizes, double-click again restores!
+  await p.locator('[data-pane-header="jj"]').dblclick();
+  await expect(p.locator(".pane:visible")).toHaveCount(1);
+  await p.locator('[data-pane-header="jj"]').dblclick();
+  await expect(p.locator(".pane:visible")).toHaveCount(3);
+
+  // Drag pane header to rearrange without unmounting chat or losing composer draft!
+  await p.locator('[data-pane-header="jj"]').dragTo(
+    p.locator('[data-pane-header="job:j1"]'),
+  );
+  await expect(p.locator(".pane").nth(2)).toHaveAttribute("data-pane", "jj");
+  await expect(composer).toHaveText("Unsent work in Alpha");
+
+  // Per-pane scroll memory for Job stdout across stream switch and session switch!
+  const jobPre = p.locator('[data-job-scroller="stdout"]');
+  await jobPre.evaluate((el) => {
+    el.scrollTop = 145;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await p.locator('[data-pane="job:j1"] button', { hasText: "stdout" }).click();
+  await expect(p.locator('[data-job-scroller="stderr"]')).toBeVisible();
+  await p.locator(".session", { hasText: "Beta Remote" }).click();
+  await p.locator(".session", { hasText: "Alpha Session" }).click();
+  expect(
+    Math.abs((await p.locator('[data-job-scroller="stdout"]').evaluate((el) => el.scrollTop)) - 145),
+  ).toBeLessThan(8);
+
+  // 7. Nested Escape chain: picker -> find -> @file suggestions -> finally active turn cancel (exact count = 1)!
+  const cancelsBefore = calls.filter((c) => c.type === "cancel_turn").length;
+  await composer.click();
+  await p.keyboard.press("Meta+KeyP");
+  await expect(p.getByRole("dialog", { name: "Open project" })).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(p.getByRole("dialog")).toHaveCount(0);
+  expect(calls.filter((c) => c.type === "cancel_turn")).toHaveLength(cancelsBefore);
+
+  await p.locator('[data-pane="chat"]').click({ position: { x: 14, y: 14 } });
+  await p.keyboard.press("Meta+KeyF");
+  await expect(p.locator("[data-find-bar]")).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(p.locator("[data-find-bar]")).toHaveCount(0);
+  expect(calls.filter((c) => c.type === "cancel_turn")).toHaveLength(cancelsBefore);
+
+  await composer.click();
+  await p.keyboard.type(" @app");
+  await expect(p.locator(".suggestions button")).toHaveCount(1);
+  await p.keyboard.press("Escape");
+  await expect(p.locator(".suggestions")).toHaveCount(0);
+  expect(calls.filter((c) => c.type === "cancel_turn")).toHaveLength(cancelsBefore);
+
+  // Final Escape with zero transient UI cancels the active turn exactly once!
+  await p.keyboard.press("Escape");
+  await expect
+    .poll(() => calls.filter((c) => c.type === "cancel_turn").length)
+    .toBe(cancelsBefore + 1);
+});

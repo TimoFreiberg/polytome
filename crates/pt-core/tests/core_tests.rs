@@ -1867,4 +1867,72 @@ async fn req009_project_discovery_dedup_roots_folder_picker_and_inaccessible_pro
         }))
         .await;
     assert_eq!(expect_err(&bad_create)["code"], "inaccessible_project");
+
+    // 7. check_local_path and reveal_in_finder verify local accessibility and invoke Finder opener with canonical path.
+    let ok_check = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "check_local_path",
+                "path": alpha_link.to_string_lossy()
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(ok_check["exists"], true);
+    assert_eq!(ok_check["is_dir"], true);
+    assert_eq!(
+        ok_check["canonical_path"].as_str(),
+        Some(alpha_canon.to_string_lossy().as_ref())
+    );
+
+    let missing_check = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "check_local_path",
+                "path": missing_dir.to_string_lossy()
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(missing_check["exists"], false);
+    assert_eq!(missing_check["is_dir"], false);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let revealed_out = temp.path().join("revealed.txt");
+        let finder_script = temp.path().join("mock-finder.sh");
+        std::fs::write(
+            &finder_script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n",
+                revealed_out.display()
+            ),
+        )
+        .expect("write mock finder");
+        std::fs::set_permissions(&finder_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock finder");
+        core.set_finder_opener(finder_script);
+
+        expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "reveal_in_finder",
+                    "path": alpha_link.to_string_lossy()
+                }))
+                .await,
+        );
+        assert_eq!(
+            std::fs::read_to_string(&revealed_out).expect("read revealed"),
+            alpha_canon.to_string_lossy().as_ref()
+        );
+
+        let missing_reveal = core
+            .rpc(json!({
+                "type": "reveal_in_finder",
+                "path": missing_dir.to_string_lossy()
+            }))
+            .await;
+        assert_eq!(expect_err(&missing_reveal)["code"], "inaccessible_project");
+    }
 }

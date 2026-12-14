@@ -83,7 +83,14 @@ export function demo(): Client {
   }
   return {
     sessions: () => rows().filter((x) => !hidden().includes(x.id)),
-    archived: () => rows().filter((x) => hidden().includes(x.id)),
+    archived: () =>
+      [...hidden()]
+        .reverse()
+        .map((hid) => rows().find((x) => x.id === hid))
+        .filter((x): x is Session => !!x),
+    rename: async (id, title) => {
+      set(rows().map((x) => (x.id === id ? { ...x, title } : x)));
+    },
     archive: async (id) => {
       set(
         rows().map((x) =>

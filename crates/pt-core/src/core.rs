@@ -11,7 +11,7 @@ use pt_bridge::{
     AckResponse, ArchiveRejectReason, ArchiveRiskSummary, ArchiveSessionResponse,
     ArchiveStopOutcome, ArchivedSessionEntry, ArtifactEntry, ArtifactSandboxTicket,
     ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
-    BridgeRequest, CompactContextResponse, ConfigureSshHostsResponse,
+    BridgeRequest, CheckLocalPathResponse, CompactContextResponse, ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, ExportSessionHtmlResponse, GoalControlAction,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
     ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
@@ -163,6 +163,7 @@ impl Core {
             sandbox: SandboxState::new(sandbox_port),
             external_url_opener: StdMutex::new(None),
             folder_picker_override: StdMutex::new(None),
+            finder_opener_override: StdMutex::new(None),
         });
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
@@ -202,6 +203,12 @@ impl Core {
         }
     }
 
+    pub fn set_finder_opener(&self, opener: PathBuf) {
+        if let Ok(mut slot) = self.inner.finder_opener_override.lock() {
+            *slot = Some(opener);
+        }
+    }
+
     pub async fn rpc(&self, req: Value) -> Value {
         let parsed: BridgeRequest = match serde_json::from_value(req) {
             Ok(req) => req,
@@ -236,6 +243,7 @@ pub(crate) struct Inner {
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
     folder_picker_override: StdMutex<Option<PathBuf>>,
+    finder_opener_override: StdMutex<Option<PathBuf>>,
 }
 
 impl Inner {
@@ -1973,6 +1981,73 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         BridgeRequest::PickProjectFolder => {
             let path = pick_project_folder(inner).await?;
             encode(PickProjectFolderResponse { path })
+        }
+        BridgeRequest::CheckLocalPath { path } => {
+            let expanded = expand_tilde_local(path.trim());
+            let exists = expanded.exists();
+            let is_dir = expanded.is_dir();
+            let canonical_path = if exists {
+                Some(
+                    std::fs::canonicalize(&expanded)
+                        .unwrap_or(expanded)
+                        .to_string_lossy()
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            encode(CheckLocalPathResponse {
+                exists,
+                is_dir,
+                canonical_path,
+            })
+        }
+        BridgeRequest::RevealInFinder { path } => {
+            let expanded = expand_tilde_local(path.trim());
+            if !expanded.exists() {
+                return Err(rpc_error(
+                    "inaccessible_project",
+                    format!("Local path is not accessible: {}", expanded.display()),
+                ));
+            }
+            let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+            let custom = inner
+                .finder_opener_override
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let status = if let Some(opener) = custom {
+                std::process::Command::new(opener).arg(&canon).status()
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    let mut cmd = std::process::Command::new("/usr/bin/open");
+                    if !canon.is_dir() {
+                        cmd.arg("-R");
+                    }
+                    cmd.arg(&canon).status()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let dir = if canon.is_dir() {
+                        canon.as_path()
+                    } else {
+                        canon.parent().unwrap_or(canon.as_path())
+                    };
+                    std::process::Command::new("xdg-open").arg(dir).status()
+                }
+            };
+            match status {
+                Ok(s) if s.success() => encode(AckResponse::default()),
+                Ok(s) => Err(rpc_error(
+                    "open_failed",
+                    format!("Finder opener exited with {s}"),
+                )),
+                Err(e) => Err(rpc_error(
+                    "open_failed",
+                    format!("Failed to launch Finder: {e}"),
+                )),
+            }
         }
         BridgeRequest::SearchProjectFiles {
             host_id,
