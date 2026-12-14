@@ -1,0 +1,107 @@
+import { createSignal } from "solid-js";
+import { type Session, type Client, local, persist } from "./model";
+export function demo(): Client {
+  const base = {
+    project: "atlas",
+    host: "local",
+    running: true,
+    attachments: [],
+  };
+  const [rows, set] = createSignal<Session[]>([
+    {
+      ...base,
+      id: "a",
+      title: "Cold start regression",
+      prompt:
+        "What made startup slower?\nCompare the last two builds and show me the fix.",
+      answer:
+        "Plugin discovery runs twice. The second scan adds 460 ms, accounting for 92% of the slowdown. Both passes return the same manifests.",
+      attachments: [
+        {
+          id: "report",
+          kind: "artifact",
+          title: "startup.html",
+          body: "Median start time · 1.10 s",
+        },
+        {
+          id: "review",
+          kind: "diff",
+          title: "loader.rs",
+          body: "- discover_plugins()?;\n+ reuse(manifests);",
+        },
+        {
+          id: "test",
+          kind: "job",
+          title: "Integration tests",
+          body: "27 passed · 0 failed",
+        },
+      ],
+    },
+    {
+      ...base,
+      id: "b",
+      title: "Session recovery",
+      busy: true,
+      attachments: [
+        {
+          id: "runner",
+          kind: "job",
+          title: "cargo test",
+          body: "Running 27 tests",
+        },
+      ],
+    },
+    {
+      ...base,
+      id: "c",
+      title: "Cache invalidation",
+      waiting: true,
+      warmUntil: Date.now() + 240000,
+    },
+    { ...base, id: "d", title: "Preview server", busy: true },
+    {
+      ...base,
+      id: "e",
+      host: "mini",
+      project: "rex",
+      title: "Remote shell",
+      unread: true,
+    },
+    {
+      ...base,
+      id: "f",
+      host: "mini",
+      project: "rex",
+      title: "Linux runner",
+      error: "Build failed",
+    },
+  ]);
+  const [hidden, hide] = createSignal(local<string[]>("demo-archive", []));
+  function update(ids: string[]) {
+    hide(ids);
+    persist("demo-archive", ids);
+  }
+  return {
+    sessions: () => rows().filter((x) => !hidden().includes(x.id)),
+    archived: () => rows().filter((x) => hidden().includes(x.id)),
+    archive: async (id) => {
+      set(
+        rows().map((x) =>
+          x.id === id
+            ? { ...x, busy: false, waiting: false, running: false }
+            : x,
+        ),
+      );
+      update([...hidden(), id]);
+    },
+    restore: async (id) => update(hidden().filter((i) => i !== id)),
+    start: async (path, host) => {
+      let id = crypto.randomUUID();
+      set([
+        ...rows(),
+        { ...base, id, host, project: path, title: "New session" },
+      ]);
+      return id;
+    },
+  };
+}

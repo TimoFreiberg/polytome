@@ -1,0 +1,692 @@
+// Shared Rust <-> SolidJS Typed Bridge Contract (v1)
+// Single tagged RPC command ("pt_rpc") + single server-push event channel ("pt_event")
+// Identical JSON framing over Tauri v2 IPC and pt-headless-host loopback WebSocket.
+
+export type SessionKey = string; // "<host_id>:<session_id>", e.g. "local:0ge5z3-crate" or "ssh:mac-mini:9ab1k0-mini"
+export type HostId = string; // "local" or "ssh:<alias>"
+
+export interface RpcError {
+  code: string;
+  message: string;
+  http_status?: number;
+  retryable?: boolean;
+  raw?: unknown;
+}
+
+export type RpcEnvelopeResult<T> =
+  { ok: true; data: T } | { ok: false; error: RpcError };
+
+// ============================================================================
+// 1. BOOTSTRAP, FLEET & SIDEBAR SUMMARIES
+// ============================================================================
+
+export interface BootstrapSnapshot {
+  app_mode: "desktop" | "headless_dev";
+  dev_ui_feedback_enabled: boolean;
+  polytoken_binary_version: string;
+  hosts: HostSummary[];
+  sessions: SessionSummary[];
+  archived_recent: ArchivedSessionEntry[];
+  themes: ThemeCatalogEntry[];
+  slash_commands: SlashCommandMeta[];
+  tui_actions: TuiActionMeta[];
+  tools: ToolMeta[];
+  client_store: ClientStoreSnapshot;
+}
+
+export interface HostSummary {
+  host_id: HostId;
+  label: string;
+  is_local: boolean;
+  ssh_target?: string;
+  connection_state: "connected" | "connecting" | "reconnecting" | "error";
+  last_error?: string | null;
+}
+
+export type InterrogativeKindTag =
+  | "ask_user_question"
+  | "permission"
+  | "plan_handoff"
+  | "goal_proposal"
+  | "unknown";
+
+export type WarmCacheStatus =
+  | {
+      state: "warm";
+      /** Monotonic epoch ms (Date.now() compatible) when estimated cache TTL expires. */
+      expires_at_ms: number;
+      last_refreshed_at_ms: number;
+      cached_tokens: number | null;
+      model: string;
+    }
+  | {
+      state: "unknown_or_cold";
+      pause_reason?: string | null;
+    };
+
+export interface ArchiveRiskSummary {
+  /** True when turn_in_flight, waiting interrogative, or active job/service exists. */
+  requires_double_confirm: boolean;
+  /** Human-readable work items at risk, e.g. ["active turn", "2 running jobs", "1 shell service"]. */
+  at_risk_items: string[];
+}
+
+export interface SessionSummary {
+  session_key: SessionKey;
+  host_id: HostId;
+  /** Null for local sessions; short host alias (e.g. "mac-mini") for remote sessions. */
+  remote_host_label: string | null;
+  session_id: string;
+  project_path: string;
+  project_name: string;
+  title: string;
+  starred: boolean;
+  started_at?: string | null;
+  lifecycle: "live" | "stopping" | "stopped" | "disconnected" | "error";
+  activity: {
+    turn_in_flight: boolean;
+    active_job_count: number;
+    active_service_count: number;
+    waiting_interrogative: {
+      id: string;
+      kind: InterrogativeKindTag;
+      summary?: string;
+    } | null;
+    unread_completion: boolean;
+    discreet_error: string | null;
+  };
+  warm_cache: WarmCacheStatus;
+  archive_risk: ArchiveRiskSummary;
+}
+
+export interface ArchivedSessionEntry {
+  undo_token: string;
+  session_key: SessionKey;
+  host_id: HostId;
+  session_id: string;
+  project_path: string;
+  project_name: string;
+  title: string;
+  archived_at_ms: number;
+  stop_outcome: "stopped" | "stop_uncertain" | "stop_failed";
+  stop_detail?: string | null;
+}
+
+export interface HistoricalSessionEntry {
+  host_id: HostId;
+  session_id: string;
+  project_path: string;
+  project_name: string;
+  title: string;
+  starred: boolean;
+  last_active_at?: string | null;
+  is_live: boolean;
+}
+
+// ============================================================================
+// 2. SUBSCRIBED SESSION VIEW, TRANSCRIPT & PROTOCOL STRICTNESS
+// ============================================================================
+
+export interface UnknownWireDiagnostic {
+  id: string;
+  emitted_at?: string | null;
+  stream: "sync" | "daemon_event" | "history" | "http_response";
+  /** e.g. "unknown_variant" | "unhandled_fields" | "decode_error" */
+  reason: "unknown_variant" | "unhandled_fields" | "decode_error";
+  wire_type?: string | null;
+  unhandled_field_paths: string[];
+  raw_json: string;
+}
+
+export interface ContextUsageGauge {
+  used_tokens: number;
+  limit_tokens: number;
+  effective_limit_tokens?: number | null;
+  source: string;
+}
+
+export interface SessionHeaderState {
+  title: string;
+  title_is_manual: boolean;
+  starred: boolean;
+  cwd: string;
+  project_cwd: string;
+  source_control?: string | null;
+  active_facet: string;
+  active_model: string;
+  served_model?: string | null;
+  reasoning_effort?: string | null;
+  model_options: Record<string, unknown>;
+  permission_monitor: string;
+  context_usage?: ContextUsageGauge | null;
+  current_goal?: {
+    lifecycle: "active" | "paused" | "blocked" | "complete" | string;
+    text: string;
+    continuations_used?: number;
+    continuations_max?: number;
+    queued_control?: "resume" | "clear" | null;
+  } | null;
+  notification_autodrain: boolean;
+  systemic_failure?: unknown | null;
+}
+
+export interface SessionCatalogState {
+  catalog_revision: string;
+  context_clear_disabled: boolean;
+  facets: Array<{
+    name: string;
+    description?: string;
+    pinned_model?: string | null;
+  }>;
+  models: Array<{
+    locator: string;
+    provider?: string;
+    family?: string;
+    reasoning_efforts?: string[];
+    default_reasoning?: string | null;
+    request_options?: unknown;
+  }>;
+  model_groups: Array<{ name: string; members?: string[] }>;
+  skills: Array<{ name: string; description?: string }>;
+  subagents: Array<{ name: string; description?: string }>;
+  mcp_servers: Array<{
+    name: string;
+    transport?: string;
+    state: string;
+    enabled: boolean;
+    tool_count?: number;
+    oauth_required?: boolean;
+  }>;
+  plugins: Array<{ name: string; state: string; detail?: unknown }>;
+}
+
+export type ActivityRowKind =
+  | "read"
+  | "search"
+  | "edit"
+  | "shell"
+  | "subagent"
+  | "job"
+  | "plan"
+  | "goal"
+  | "mcp"
+  | "tool_flow"
+  | "decision"
+  | "other";
+
+export interface ToolInvocationDetail {
+  tool_use_id: string;
+  tool_name: string;
+  category: ActivityRowKind;
+  status: "running" | "ok" | "error" | "interrupted" | "backgrounded";
+  summary_label: string;
+  duration_ms?: number | null;
+  input_json: unknown;
+  output_text?: string | null;
+  diff_preview?: unknown | null;
+  images?: Array<{
+    media_type?: string;
+    data_base64?: string;
+    attachment_id?: string;
+  }>;
+  promoted_job_handle?: string | null;
+}
+
+export interface DeterministicActivityGroup {
+  group_id: string;
+  kind: ActivityRowKind;
+  /** Concise deterministic summary: e.g. "Read sync.rs, replay.rs" or "Read 48 files" */
+  label: string;
+  /** Optional secondary metric: e.g. "+24 -8", "7 matches", "12s" */
+  metric?: string | null;
+  in_progress: boolean;
+  items: ToolInvocationDetail[];
+}
+
+export type TurnCompletionState =
+  | { state: "in_progress"; started_at_ms: number; phase?: string | null }
+  | {
+      /** Confirmed via turn_outcome_v1 / finalized history — collapses to duration + fading rule! */
+      state: "completed_collapsed";
+      duration_ms: number | null;
+      superseded_by?: string | null;
+    }
+  | { state: "cancelled"; duration_ms?: number | null; reason?: string }
+  | {
+      state: "failed";
+      duration_ms?: number | null;
+      error_message: string;
+      raw?: unknown;
+    };
+
+export type TranscriptItem =
+  | {
+      kind: "turn";
+      turn_id: string;
+      prompt_id?: string | null;
+      rewind_target_id?: string | null;
+      user_prompt?: {
+        text: string;
+        submitted_at?: string | null;
+        images_count?: number;
+      } | null;
+      pre_answer_prose: string[];
+      activity_groups: DeterministicActivityGroup[];
+      final_answer_markdown: string | null;
+      completion: TurnCompletionState;
+    }
+  | {
+      kind: "lifecycle_marker";
+      id: string;
+      marker_type:
+        | "facet_switch"
+        | "model_switch"
+        | "compaction"
+        | "context_cleared"
+        | "session_rewound"
+        | "goal_update"
+        | "system_notice";
+      rewind_target_id?: string | null;
+      label: string;
+      detail?: unknown;
+    }
+  | {
+      kind: "unknown_wire";
+      diagnostic: UnknownWireDiagnostic;
+    };
+
+export interface PendingInterrogative {
+  id: string;
+  kind: InterrogativeKindTag;
+  registered_at?: string | null;
+  /** Full typed payload straight from Polytoken's AskUserQuestionPayload / Permission / PlanHandoff / GoalProposal */
+  payload: unknown;
+}
+
+export interface JobSummary {
+  handle: string;
+  parent_handle?: string | null;
+  job_kind: "subagent" | "shell" | "service" | "tool_flow" | string;
+  status:
+    | "queued"
+    | "running"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "salvaged"
+    | string;
+  label: string;
+  command_or_model?: string | null;
+  started_at?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface FlaggedFileEntry {
+  path: string;
+  mode?: string;
+  note?: string | null;
+}
+
+export interface ArtifactEntry {
+  artifact_key: string;
+  kind: "html" | "markdown" | "mermaid" | "plan" | "image" | "other";
+  title: string;
+  path: string;
+  source: "scratch" | "flagged" | "plan" | "tool_output";
+  updated_at_ms?: number;
+}
+
+export interface PluginSurfaceEntry {
+  plugin: string;
+  surface_id: string;
+  generation: string;
+  revision: string;
+  http_path: string;
+}
+
+export interface TodoEntry {
+  id: string;
+  title: string;
+  status: "pending" | "in_progress" | "done" | "blocked" | string;
+  depends_on: string[];
+}
+
+export interface SessionViewSnapshot {
+  session_key: SessionKey;
+  daemon_epoch: string;
+  cursor: string;
+  has_older_history: boolean;
+  oldest_history_token?: string | null;
+  header: SessionHeaderState;
+  catalog: SessionCatalogState;
+  fyi_updates: string[];
+  queued_inputs: Array<{ id: string; preview: string }>;
+  interrogatives: PendingInterrogative[];
+  transcript: TranscriptItem[];
+  attached: {
+    jobs: JobSummary[];
+    flags: FlaggedFileEntry[];
+    artifacts: ArtifactEntry[];
+    surfaces: PluginSurfaceEntry[];
+    todos: TodoEntry[];
+    active_plan?: { path?: string; content: string } | null;
+  };
+}
+
+// ============================================================================
+// 3. JJ DIFFS, ISOLATED ARTIFACT SANDBOX & DURABLE CLIENT STORE
+// ============================================================================
+
+export type JjDiffSpec =
+  | { kind: "working_copy" }
+  | { kind: "revision"; rev: string }
+  | { kind: "range"; from: string; to: string };
+
+export interface JjDiffDocument {
+  spec_label: string;
+  resolved_from_commit?: string | null;
+  resolved_to_commit?: string | null;
+  files: Array<{
+    path: string;
+    old_path?: string | null;
+    status: "added" | "modified" | "deleted" | "renamed";
+    additions: number;
+    deletions: number;
+    hunks: Array<{
+      header: string;
+      lines: Array<{
+        kind: "context" | "add" | "del";
+        old_line: number | null;
+        new_line: number | null;
+        text: string;
+      }>;
+    }>;
+  }>;
+}
+
+export interface ArtifactSandboxTicket {
+  /** Separate untrusted origin/protocol URL with strict CSP and zero IPC access. */
+  sandbox_url: string;
+  /** Ephemeral per-frame nonce validating optional read-only postMessage point-and-refer hits. */
+  frame_nonce: string;
+  content_kind: "html" | "plugin_surface" | "markdown" | "image";
+  raw_text?: string | null;
+}
+
+export interface ClientStoreSnapshot {
+  /** Keyed by session_key -> serialized composer text + ReferencePill snapshots */
+  prompt_drafts: Record<string, unknown>;
+  /** Keyed by "<session_key>:<interrogative_id>" -> partial interview answers */
+  interview_drafts: Record<string, unknown>;
+  /** Keyed by session_key -> open horizontal view strip descriptors & scroll anchors */
+  view_strips: Record<string, unknown>;
+  preferences: {
+    theme_id?: string;
+    keymap_overrides: Record<string, string[]>;
+    ssh_hosts: Array<{
+      alias: string;
+      polytoken_bin?: string;
+      data_path?: string;
+    }>;
+  };
+}
+
+export interface ThemeCatalogEntry {
+  id: string;
+  title: string;
+  source: "gui_preset" | "polytoken_builtin" | "polytoken_user";
+  tokens: Record<string, string>;
+}
+
+export interface SlashCommandMeta {
+  canonical: string;
+  aliases: string[];
+  category: "immediate" | "choice" | "free-text" | string;
+  description: string;
+}
+
+export interface TuiActionMeta {
+  id: string;
+  label: string;
+  description: string;
+  scopes: string[];
+  default_chords: string[];
+  configurable: boolean;
+}
+
+export interface ToolMeta {
+  names: string[];
+  category: string;
+  description: string;
+}
+
+// ============================================================================
+// 4. TAGGED BRIDGE REQUESTS & SERVER-PUSH EVENTS
+// ============================================================================
+
+export type BridgeRequest =
+  | { type: "get_bootstrap" }
+  | {
+      type: "configure_ssh_hosts";
+      hosts: Array<{
+        alias: string;
+        polytoken_bin?: string;
+        data_path?: string;
+      }>;
+    }
+  | {
+      type: "create_session";
+      host_id: HostId;
+      project_path: string;
+      model?: string;
+      facet?: string;
+      initial_prompt?: string;
+    }
+  | { type: "resume_session"; host_id: HostId; session_id: string }
+  | {
+      type: "archive_session";
+      session_key: SessionKey;
+      confirmed_active_work: boolean;
+    }
+  | { type: "undo_archive_session"; undo_token: string }
+  | {
+      type: "list_historical_sessions";
+      host_id?: HostId;
+      query?: string;
+      limit?: number;
+    }
+  | { type: "subscribe_session"; session_key: SessionKey }
+  | { type: "unsubscribe_session"; session_key: SessionKey }
+  | {
+      type: "load_older_history";
+      session_key: SessionKey;
+      before_token: string;
+    }
+  | {
+      type: "send_prompt";
+      session_key: SessionKey;
+      client_draft_id: string;
+      text: string;
+      images?: Array<{ media_type: string; data_base64: string }>;
+    }
+  | { type: "dequeue_newest_prompt"; session_key: SessionKey }
+  | { type: "cancel_turn"; session_key: SessionKey }
+  | { type: "background_current_tool"; session_key: SessionKey }
+  | {
+      type: "respond_interrogative";
+      session_key: SessionKey;
+      interrogative_id: string;
+      response: unknown;
+    }
+  | { type: "set_facet"; session_key: SessionKey; facet: string }
+  | {
+      type: "set_model";
+      session_key: SessionKey;
+      model: string;
+      reasoning_effort?: string | null;
+    }
+  | {
+      type: "set_model_option";
+      session_key: SessionKey;
+      key: string;
+      value: unknown;
+    }
+  | { type: "set_permission_monitor"; session_key: SessionKey; mode: string }
+  | { type: "set_title"; session_key: SessionKey; title: string | null }
+  | { type: "toggle_star"; session_key: SessionKey }
+  | { type: "clear_context"; session_key: SessionKey }
+  | {
+      type: "compact_context";
+      session_key: SessionKey;
+      instructions?: string | null;
+    }
+  | { type: "cancel_compact"; session_key: SessionKey; compaction_id: string }
+  | { type: "rewind_session"; session_key: SessionKey; target_id: string }
+  | {
+      type: "goal_control";
+      session_key: SessionKey;
+      action:
+        | { kind: "set"; text: string }
+        | { kind: "pause" }
+        | { kind: "resume" }
+        | { kind: "clear" };
+    }
+  | { type: "set_autodrain"; session_key: SessionKey; enabled: boolean }
+  | { type: "reload_daemon"; session_key: SessionKey }
+  | { type: "reset_shell"; session_key: SessionKey }
+  | { type: "run_local_shell"; session_key: SessionKey; command: string }
+  | {
+      type: "mcp_control";
+      session_key: SessionKey;
+      server_name: string;
+      action:
+        | "enable"
+        | "disable"
+        | "reconnect"
+        | "disconnect"
+        | "oauth_start"
+        | "oauth_callback";
+      callback_url?: string;
+    }
+  | { type: "delete_todo"; session_key: SessionKey; todo_id: string }
+  | { type: "export_session_html"; session_key: SessionKey }
+  | { type: "get_job_detail"; session_key: SessionKey; handle: string }
+  | {
+      type: "get_job_output";
+      session_key: SessionKey;
+      handle: string;
+      stream: "stdout" | "stderr";
+      page_token?: string;
+    }
+  | { type: "get_job_result"; session_key: SessionKey; handle: string }
+  | { type: "cancel_job"; session_key: SessionKey; handle: string }
+  | { type: "get_subagent_history"; session_key: SessionKey; handle: string }
+  | {
+      type: "search_session_files";
+      session_key: SessionKey;
+      query: string;
+      include_ignored?: boolean;
+      limit?: number;
+    }
+  | { type: "read_vfs"; session_key?: SessionKey; path: string }
+  | { type: "read_local_image"; session_key: SessionKey; path: string }
+  | {
+      type: "read_attachment";
+      session_key: SessionKey;
+      artifact_id: string;
+      offset?: number;
+    }
+  | {
+      type: "open_artifact_ticket";
+      session_key: SessionKey;
+      target:
+        | { kind: "file"; path: string }
+        | {
+            kind: "plugin_surface";
+            plugin: string;
+            surface_id: string;
+            http_path: string;
+          };
+      enable_pointing_overlay?: boolean;
+    }
+  | {
+      type: "get_jj_diff";
+      session_key: SessionKey;
+      spec: JjDiffSpec;
+      paths?: string[];
+    }
+  | { type: "list_feedback_artifacts"; session_key: SessionKey }
+  | {
+      type: "submit_feedback_report";
+      session_key: SessionKey;
+      message: string;
+      artifact_ids: string[];
+      images?: Array<{ media_type: string; data_base64: string }>;
+    }
+  | {
+      type: "put_client_store_entry";
+      namespace: "prompt_drafts" | "interview_drafts" | "view_strips";
+      key: string;
+      value: unknown | null;
+    }
+  | {
+      type: "save_preferences";
+      preferences: Partial<ClientStoreSnapshot["preferences"]>;
+    };
+
+export type BridgeEvent =
+  | { type: "hosts_updated"; hosts: HostSummary[] }
+  | {
+      type: "sessions_updated";
+      sessions: SessionSummary[];
+      archived_recent: ArchivedSessionEntry[];
+    }
+  | {
+      type: "session_snapshot_replaced";
+      session_key: SessionKey;
+      snapshot: SessionViewSnapshot;
+      reason: "initial" | "resync" | "rewind" | "clear" | "compaction";
+    }
+  | {
+      type: "session_header_updated";
+      session_key: SessionKey;
+      header: SessionHeaderState;
+    }
+  | {
+      type: "session_catalog_updated";
+      session_key: SessionKey;
+      catalog: SessionCatalogState;
+    }
+  | {
+      type: "session_turn_delta";
+      session_key: SessionKey;
+      turn: Extract<TranscriptItem, { kind: "turn" }>;
+      fyi_updates: string[];
+      queued_inputs: Array<{ id: string; preview: string }>;
+    }
+  | {
+      type: "session_transcript_appended";
+      session_key: SessionKey;
+      items: TranscriptItem[];
+    }
+  | {
+      type: "session_interrogatives_updated";
+      session_key: SessionKey;
+      interrogatives: PendingInterrogative[];
+    }
+  | {
+      type: "session_attached_updated";
+      session_key: SessionKey;
+      attached: SessionViewSnapshot["attached"];
+    }
+  | {
+      type: "session_unknown_wire";
+      session_key: SessionKey;
+      diagnostic: UnknownWireDiagnostic;
+    }
+  | {
+      type: "prompt_acknowledged";
+      session_key: SessionKey;
+      client_draft_id: string;
+      disposition: "accepted" | "queued";
+    };
