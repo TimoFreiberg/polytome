@@ -712,15 +712,16 @@ test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/Ar
 
   // Up -> Enter sends ONLY the recalled text with images: [].
   await p.keyboard.press("ArrowUp");
+  const startCalls = calls.length;
   await p.keyboard.press("Enter");
-  const lastSend = [...calls]
-    .reverse()
-    .find((c) => c.type === "send_prompt") as {
-    text: string;
-    images: unknown[];
-  };
-  expect(lastSend.text).toBe("Follow-up prompt");
-  expect(lastSend.images).toEqual([]);
+  await expect
+    .poll(() =>
+      calls
+        .slice(startCalls)
+        .filter((c) => c.type === "send_prompt")
+        .map((c) => ({ text: c.text, images: c.images })),
+    )
+    .toEqual([{ text: "Follow-up prompt", images: [] }]);
 });
 
 test("sidebar shift-click range selection, cooldown, per-row busy confirmation, and mass-archive", async ({
@@ -879,4 +880,323 @@ test("sidebar shift-click range selection, cooldown, per-row busy confirmation, 
   ]);
   await expect(p.locator(".session")).toHaveCount(1);
   await expect(p.locator(".session")).toContainText("Delta");
+});
+
+test("long shell summary clamps to one line with full hover tooltip, chip preview stays scrollable, and contextual footer popups work", async ({
+  page: p,
+}) => {
+  const calls: Array<Record<string, unknown>> = [];
+  let emit = (_event: unknown) => {};
+  const longCmd =
+    "ssh timos-mac-mini 'ls -la ~/src/polytoken-gui && echo \"--- TARGET FILE ---\" && tail -n 80 ~/src/polytoken-gui/.workspaces/msgboard/USER_FEEDBACK.md && cargo test --workspace --exclude pt-tauri'";
+  const longQuote = Array.from(
+    { length: 24 },
+    (_, i) => `Line ${i + 1}: important context detail for scrollable preview`,
+  ).join("\n");
+
+  const shellTurn = {
+    kind: "turn",
+    turn_id: "t-shell",
+    user_prompt: { text: "Check remote feedback" },
+    pre_answer_prose: [],
+    activity_groups: [
+      {
+        group_id: "g-shell",
+        kind: "shell",
+        label: longCmd,
+        in_progress: false,
+        items: [
+          {
+            tool_name: "shell_exec",
+            tool_use_id: "sh-1",
+            category: "shell",
+            input_json: { command: longCmd },
+            summary_label: longCmd,
+            status: "ok",
+            output_text: "ok",
+          },
+        ],
+      },
+    ],
+    completion: { state: "completed_collapsed", duration_ms: 4000 },
+    final_answer_markdown: "```\n" + longQuote + "\n```",
+  };
+
+  let curHeader: Record<string, unknown> = {
+    title: "Reader",
+    title_is_manual: false,
+    starred: false,
+    cwd: "/repo",
+    project_cwd: "/repo",
+    active_facet: "execute",
+    active_model: "claude-opus-4-6",
+    reasoning_effort: "medium",
+    model_options: {},
+    permission_monitor: "standard",
+    notification_autodrain: false,
+    current_goal: null,
+    context_usage: {
+      used_tokens: 32_000,
+      limit_tokens: 200_000,
+      effective_limit_tokens: 180_000,
+      fixed_overhead_tokens: 12_000,
+      usage_includes_fixed_overhead: true,
+      source: "provider",
+    },
+  };
+
+  const richCatalog = {
+    catalog_revision: "1",
+    context_clear_disabled: false,
+    facets: [
+      { name: "execute", description: "Implement and run tools" },
+      { name: "plan", description: "Design before editing" },
+    ],
+    models: [
+      {
+        locator: "claude-opus-4-6",
+        provider: "anthropic",
+        reasoning_efforts: ["low", "medium", "high"],
+      },
+      {
+        locator: "gpt-5.4",
+        provider: "openai",
+        reasoning_efforts: ["medium", "high"],
+      },
+    ],
+    model_groups: [],
+    skills: [],
+    subagents: [],
+    mcp_servers: [
+      {
+        name: "github",
+        state: "connected",
+        enabled: true,
+        tool_count: 14,
+      },
+    ],
+    plugins: [],
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      let data: unknown = { applied: true, saved: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [
+            { canonical: "/goal", aliases: [], description: "Set goal" },
+          ],
+          hosts: [],
+        };
+      if (req.type === "subscribe_session")
+        data = {
+          ...view,
+          header: curHeader,
+          catalog: richCatalog,
+          transcript: [shellTurn],
+        };
+      if (req.type === "set_facet") {
+        curHeader = { ...curHeader, active_facet: req.facet };
+        queueMicrotask(() =>
+          emit({
+            type: "session_header_updated",
+            session_key: "local:a",
+            header: curHeader,
+          }),
+        );
+      }
+      if (req.type === "set_model") {
+        curHeader = {
+          ...curHeader,
+          active_model: req.model,
+          reasoning_effort: req.reasoning_effort,
+        };
+        queueMicrotask(() =>
+          emit({
+            type: "session_header_updated",
+            session_key: "local:a",
+            header: curHeader,
+          }),
+        );
+      }
+      if (req.type === "set_permission_monitor") {
+        curHeader = { ...curHeader, permission_monitor: req.mode };
+        queueMicrotask(() =>
+          emit({
+            type: "session_header_updated",
+            session_key: "local:a",
+            header: curHeader,
+          }),
+        );
+      }
+      if (req.type === "goal_control") {
+        if (req.action.kind === "set") {
+          curHeader = {
+            ...curHeader,
+            current_goal: {
+              lifecycle: "active",
+              text: req.action.text,
+              continuations_used: 0,
+              continuations_max: 5,
+            },
+          };
+        } else if (req.action.kind === "pause") {
+          curHeader = {
+            ...curHeader,
+            current_goal: {
+              ...(curHeader.current_goal as Record<string, unknown>),
+              lifecycle: "paused",
+            },
+          };
+        } else if (req.action.kind === "clear") {
+          curHeader = { ...curHeader, current_goal: null };
+        }
+        queueMicrotask(() =>
+          emit({
+            type: "session_header_updated",
+            session_key: "local:a",
+            header: curHeader,
+          }),
+        );
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+
+  // 1. Long shell summary is clamped to a single line and shows full command on hover.
+  await p.locator(".duration").click();
+  const groupSummary = p.locator("details.group > summary.tool-summary");
+  await expect(groupSummary).toBeVisible();
+  const box = await groupSummary.boundingBox();
+  expect(box!.height).toBeLessThan(36);
+  await groupSummary.hover();
+  await expect(p.locator("[data-summary-tooltip]")).toContainText(
+    "cargo test --workspace --exclude pt-tauri",
+  );
+
+  // 2. Point at the 24-line code block to create a chip, hover chip, then move pointer into .preview and scroll it.
+  await p.locator("[data-point]").click();
+  await p.locator('[data-origin="Agent answer"] pre').click();
+  await p.getByLabel("Reference comment").fill("scroll check");
+  await p.getByRole("button", { name: "Add to draft" }).click();
+
+  const chipBtn = p.locator(".chip button").first();
+  await chipBtn.hover();
+  const preview = p.locator("pre.preview");
+  await expect(preview).toBeVisible();
+  // Move pointer directly into .preview — it must remain mounted and scrollable!
+  await preview.hover();
+  await p.waitForTimeout(240);
+  await expect(preview).toBeVisible();
+  const scrolled = await preview.evaluate((node) => {
+    node.scrollTop = 80;
+    return node.scrollTop;
+  });
+  expect(scrolled).toBeGreaterThan(0);
+
+  // 3. Contextual footer popups: Facet, Model+Effort, Permission Mode, Goal (paragraph textarea), Context Window (with breakdown & click-twice compact), and MCP + Advanced.
+  await p.locator('[data-popup-trigger="facet"]').click();
+  await p
+    .locator('[data-session-popup="facet"] .pop-item', { hasText: "plan" })
+    .click();
+  await expect(p.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
+
+  await p.locator('[data-popup-trigger="model"]').click();
+  await p
+    .locator('[data-session-popup="model"] .effort-pills button', {
+      hasText: "high",
+    })
+    .click();
+  await expect(p.locator('[data-popup-trigger="model"]')).toContainText("high");
+  await p
+    .locator('[data-session-popup="model"] .pop-item', { hasText: "gpt-5.4" })
+    .click();
+  await expect(p.locator('[data-popup-trigger="model"]')).toContainText(
+    "gpt-5.4",
+  );
+
+  await p.locator('[data-popup-trigger="permissions"]').click();
+  await p
+    .locator('[data-session-popup="permissions"] .pop-item', {
+      hasText: "Bypass",
+    })
+    .first()
+    .click();
+  await expect(p.locator('[data-popup-trigger="permissions"]')).toHaveText(
+    "Bypass",
+  );
+
+  await p.locator('[data-popup-trigger="goal"]').click();
+  const goalArea = p.getByLabel("Goal description");
+  await expect(goalArea).toHaveAttribute("rows", "5");
+  await goalArea.fill(
+    "Finish refactoring the remote shell multiplexer.\nVerify all integration tests pass before stopping.",
+  );
+  await p.getByRole("button", { name: "Set goal" }).click();
+  await expect(p.locator('[data-popup-trigger="goal"]')).toContainText(
+    "Finish refactoring",
+  );
+  await p.locator('[data-popup-trigger="goal"]').click();
+  await p.getByRole("button", { name: "Pause" }).click();
+
+  // Context window popup shows authoritative System & tools + Conversation breakdown and click-twice Compact gate.
+  await expect(p.locator('[data-popup-trigger="context"]')).toContainText(
+    "82% left",
+  );
+  await p.locator('[data-popup-trigger="context"]').click();
+  const ctxPop = p.locator('[data-session-popup="context"]');
+  await expect(ctxPop).toContainText("32,000 / 180,000 tokens");
+  await expect(ctxPop).toContainText("System & tools");
+  await expect(ctxPop).toContainText("12,000");
+  await expect(ctxPop).toContainText("Conversation");
+  await expect(ctxPop).toContainText("20,000");
+  await expect(ctxPop).toContainText("Output reserve");
+  await ctxPop.getByLabel("Compact instructions").fill("Keep architecture decisions");
+  const compactBtn = ctxPop.locator("[data-compact-btn]");
+  await compactBtn.click();
+  await expect(compactBtn).toHaveText("Click again");
+  await compactBtn.click();
+  expect(
+    calls.some(
+      (c) =>
+        c.type === "compact_context" &&
+        c.instructions === "Keep architecture decisions",
+    ),
+  ).toBe(true);
+
+  // When fixed_overhead_tokens is null, the breakdown is omitted (zero guessing).
+  curHeader = {
+    ...curHeader,
+    context_usage: {
+      used_tokens: 45_000,
+      limit_tokens: 200_000,
+      source: "estimate",
+    },
+  };
+  emit({
+    type: "session_header_updated",
+    session_key: "local:a",
+    header: curHeader,
+  });
+  await p.locator('[data-popup-trigger="context"]').click();
+  await expect(ctxPop).toContainText("45,000 / 200,000 tokens");
+  await expect(ctxPop.getByText("System & tools")).toHaveCount(0);
+
+  // Compact Session & MCP popover keeps advanced daemon controls tucked behind Advanced.
+  await p.getByTitle("Open Session settings").click();
+  const settingsPop = p.locator("[data-settings-popover]");
+  await expect(settingsPop).toContainText("github");
+  await expect(settingsPop.getByText("Notification autodrain")).toHaveCount(0);
+  await settingsPop.getByRole("button", { name: "Advanced" }).click();
+  await expect(settingsPop.getByText("Notification autodrain")).toBeVisible();
+  await expect(settingsPop.getByLabel("Permission monitor")).toHaveValue(
+    "bypass",
+  );
 });

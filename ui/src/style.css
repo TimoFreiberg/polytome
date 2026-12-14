@@ -608,6 +608,48 @@ summary {
   color: var(--mut);
   padding: 4px;
 }
+summary.tool-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  border-radius: var(--radius);
+}
+summary.tool-summary::-webkit-details-marker {
+  display: none;
+}
+summary.tool-summary > svg.disclosure {
+  width: 13px;
+  height: 13px;
+  transition: transform 0.12s ease;
+}
+details[open] > summary.tool-summary > svg.disclosure {
+  transform: rotate(90deg);
+}
+.summary-text {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.summary-meta {
+  flex: none;
+}
+.summary-tooltip {
+  position: fixed;
+  z-index: 40;
+  max-width: min(520px, 90vw);
+  max-height: 220px;
+  margin: 0;
+  padding: 9px 11px;
+  font-size: 12px;
+  line-height: 1.45;
+  background: var(--box);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 12px 36px #0006;
+  pointer-events: none;
+}
 details details {
   margin-left: 16px;
 }
@@ -836,5 +878,172 @@ article img {
   width: 100%;
   padding: 7px 10px;
 }
+.foot {
+  position: relative;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.foot-pill {
+  padding: 3px 7px;
+  font-size: 12px;
+  color: var(--mut);
+  gap: 5px;
+}
+.foot-pill svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.foot-pill.gold {
+  color: var(--gold);
+}
+.foot-pill.error {
+  color: var(--error);
+}
+.foot-pop {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  z-index: 25;
+  width: min(280px, 92vw);
+  max-height: min(440px, 68vh);
+  padding: 10px 12px;
+  background: var(--box);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 16px 44px #0006;
+  color: var(--fg);
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.foot-pop.left {
+  left: 0;
+}
+.foot-pop.right {
+  right: 0;
+}
+.foot-pop.wide {
+  width: min(390px, 94vw);
+}
+.foot-pop input:not([type="checkbox"]),
+.foot-pop textarea {
+  margin: 2px 0;
+  padding: 7px 9px;
+  font-size: 13px;
+  background: var(--rail);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  width: 100%;
+  color: var(--fg);
+  resize: vertical;
+}
+.foot-pop input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+.pop-head {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--mut);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.pop-head button {
+  padding: 3px 6px;
+  font-size: 12px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.pop-section {
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--mut);
+}
+.pop-list {
+  max-height: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pop-item {
+  width: 100%;
+  padding: 6px 8px;
+  white-space: normal;
+}
+.effort-bar {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+.effort-pills {
+  gap: 3px;
+  flex-wrap: wrap;
+}
+.effort-pills button {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+.ctx-numbers {
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ctx-bar {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+.ctx-bar-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--fg);
+  transition: width 0.25s ease;
+}
+.ctx-bar.warn .ctx-bar-fill {
+  background: var(--gold);
+}
+.ctx-bar.danger .ctx-bar-fill {
+  background: var(--error);
+}
+.ctx-breakdown {
+  padding: 6px 0 2px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ctx-actions {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ctx-actions .row button {
+  justify-content: center;
+  border: 1px solid var(--line);
+}
+.mcp-item {
+  padding: 4px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+}
+.mcp-item:last-child {
+  border-bottom: 0;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
 
 

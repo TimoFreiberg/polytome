@@ -3,6 +3,7 @@ import type { Live } from "./live";
 import type { StripActions } from "./Strip";
 import type { Pane } from "./model";
 import { Composer } from "./Composer";
+import { SessionFooter } from "./Controls";
 import { Transcript } from "./Transcript";
 import { Interview } from "./Interview";
 import { Document } from "./Documents";
@@ -102,25 +103,7 @@ export function SessionPane(p: {
                       {(f) => <div class="muted note">{f}</div>}
                     </For>
                     <Composer view={v()} client={c} api={p.api} />
-                    <div class="foot row">
-                      <span>{v().header.active_facet}</span>
-                      <span>{v().header.permission_monitor}</span>
-                      <span class="fill" />
-                      <Show when={v().header.context_usage}>
-                        {(usage) => (
-                          <span>
-                            {Math.round(
-                              100 *
-                                (1 -
-                                  usage().used_tokens /
-                                    (usage().effective_limit_tokens ||
-                                      usage().limit_tokens)),
-                            )}
-                            % left
-                          </span>
-                        )}
-                      </Show>
-                    </div>
+                    <SessionFooter view={v()} call={c.call} />
                   </>
                 }
               >

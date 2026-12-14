@@ -1604,6 +1604,8 @@ impl SessionReducer {
                 used_tokens: usage.used_tokens,
                 limit_tokens: usage.limit_tokens,
                 effective_limit_tokens: usage.effective_limit_tokens,
+                fixed_overhead_tokens: usage.fixed_overhead_tokens,
+                usage_includes_fixed_overhead: usage.usage_includes_fixed_overhead,
                 source: usage.source.clone(),
             });
         let goal = state

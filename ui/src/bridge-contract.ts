@@ -145,6 +145,8 @@ export interface ContextUsageGauge {
   used_tokens: number;
   limit_tokens: number;
   effective_limit_tokens?: number | null;
+  fixed_overhead_tokens?: number | null;
+  usage_includes_fixed_overhead?: boolean;
   source: string;
 }
 

@@ -85,11 +85,21 @@ function duration(n?: number | null) {
     "s"
   );
 }
+function singleLine(raw: string): string {
+  return raw.replace(/\s*\n+\s*/g, " ⏎ ");
+}
 function tool(t: ToolInvocationDetail) {
+  const rawLabel = t.summary_label || t.tool_name;
   return (
     <details data-origin={t.tool_name + " · " + t.tool_use_id}>
-      <summary classList={{ error: t.status === "error" }}>
-        {t.summary_label || t.tool_name} · {t.status}
+      <summary
+        class="tool-summary"
+        classList={{ error: t.status === "error" }}
+        data-full-summary={rawLabel}
+      >
+        <ChevronRight class="disclosure" />
+        <span class="summary-text truncate">{singleLine(rawLabel)}</span>
+        <small class="summary-meta">· {t.status}</small>
       </summary>
       <Show when={t.input_json !== null && t.input_json !== undefined}>
         <Json value={t.input_json} />
@@ -159,14 +169,20 @@ function NoticeDetail(p: { detail: unknown; label: string }) {
 function ContextGroup(p: { notices: Marker[] }) {
   return (
     <details class="group" data-origin="Session context">
-      <summary>
-        Context · {p.notices.length}{" "}
-        {p.notices.length === 1 ? "item" : "items"}
+      <summary class="tool-summary">
+        <ChevronRight class="disclosure" />
+        <span class="summary-text truncate">
+          Context · {p.notices.length}{" "}
+          {p.notices.length === 1 ? "item" : "items"}
+        </span>
       </summary>
       <For each={p.notices}>
         {(n) => (
           <details data-origin={n.label}>
-            <summary>{n.label}</summary>
+            <summary class="tool-summary" data-full-summary={n.label}>
+              <ChevronRight class="disclosure" />
+              <span class="summary-text truncate">{singleLine(n.label)}</span>
+            </summary>
             <NoticeDetail detail={n.detail} label={n.label} />
           </details>
         )}
@@ -180,8 +196,14 @@ function Group(p: { g: DeterministicActivityGroup }) {
     p.g.items.length > 0 && p.g.items.every((i) => i.tool_name === "thinking");
   return (
     <details class="group" data-origin={p.g.label}>
-      <summary>
-        {p.g.label} {p.g.metric} {p.g.in_progress ? "…" : ""}
+      <summary class="tool-summary" data-full-summary={p.g.label}>
+        <ChevronRight class="disclosure" />
+        <span class="summary-text truncate">{singleLine(p.g.label)}</span>
+        <Show when={p.g.metric || p.g.in_progress}>
+          <small class="summary-meta">
+            {p.g.metric} {p.g.in_progress ? "…" : ""}
+          </small>
+        </Show>
       </summary>
       <Show
         when={isThinking()}
@@ -360,16 +382,65 @@ export function Transcript(p: {
 }) {
   let el!: HTMLDivElement,
     content!: HTMLDivElement,
-    follow = true;
+    follow = true,
+    suppressFollowUntil = 0,
+    lastScrollTop = 0;
   const [expandedTurns, setExpandedTurns] = createSignal<
     Record<string, boolean>
   >({});
+  const [summaryTip, setSummaryTip] = createSignal<{
+    text: string;
+    x: number;
+    top?: string;
+    bottom?: string;
+  } | null>(null);
+  let tipTimer: number | undefined,
+    hoveredSummary: HTMLElement | null = null;
+  function clearTip() {
+    clearTimeout(tipTimer);
+    tipTimer = undefined;
+    hoveredSummary = null;
+    setSummaryTip(null);
+  }
+  function onSummaryHover(e: PointerEvent) {
+    const sum =
+      e.target instanceof Element
+        ? e.target.closest<HTMLElement>(".tool-summary[data-full-summary]")
+        : null;
+    if (sum && sum === hoveredSummary && (tipTimer !== undefined || summaryTip()))
+      return;
+    clearTip();
+    if (!sum) return;
+    const full = sum.dataset.fullSummary || "";
+    const textSpan = sum.querySelector<HTMLElement>(".summary-text");
+    const truncated =
+      !!textSpan && textSpan.scrollWidth > textSpan.clientWidth + 1;
+    if (!truncated && !full.includes("\n")) return;
+    hoveredSummary = sum;
+    tipTimer = window.setTimeout(() => {
+      tipTimer = undefined;
+      if (!sum.isConnected) return;
+      const r = sum.getBoundingClientRect();
+      const above = r.top > 180;
+      setSummaryTip({
+        text: full,
+        x: Math.max(12, Math.min(r.left, innerWidth - 520)),
+        top: above ? undefined : r.bottom + 6 + "px",
+        bottom: above ? innerHeight - r.top + 6 + "px" : undefined,
+      });
+    }, 180);
+  }
+  onCleanup(() => clearTimeout(tipTimer));
   onMount(() => {
     const observer = new ResizeObserver(() => {
-      if (follow) el.scrollTop = el.scrollHeight;
+      if (follow && performance.now() > suppressFollowUntil) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTop = el.scrollTop;
+      }
     });
     observer.observe(content);
     el.scrollTop = el.scrollHeight;
+    lastScrollTop = el.scrollTop;
     onCleanup(() => observer.disconnect());
   });
   const displayEntries = createMemo<DisplayEntry[]>(() => {
@@ -425,11 +496,23 @@ export function Transcript(p: {
     <div
       class="thread scroll"
       ref={el}
-      onScroll={() =>
-        (follow = el.scrollHeight - el.scrollTop - el.clientHeight < 45)
-      }
+      onScroll={() => {
+        if (Math.abs(el.scrollTop - lastScrollTop) > 2) clearTip();
+        lastScrollTop = el.scrollTop;
+        follow = el.scrollHeight - el.scrollTop - el.clientHeight < 45;
+      }}
     >
-      <div class="prose" ref={content}>
+      <div
+        class="prose"
+        ref={content}
+        onPointerOver={onSummaryHover}
+        onPointerMove={onSummaryHover}
+        onPointerLeave={clearTip}
+        onClick={() => {
+          suppressFollowUntil = performance.now() + 300;
+          clearTip();
+        }}
+      >
         {p.children}
         <For each={displayEntries()}>
           {(entry) =>
@@ -465,6 +548,21 @@ export function Transcript(p: {
           }
         </For>
       </div>
+      <Show when={summaryTip()}>
+        {(tip) => (
+          <pre
+            class="summary-tooltip"
+            data-summary-tooltip
+            style={{
+              left: tip().x + "px",
+              top: tip().top,
+              bottom: tip().bottom,
+            }}
+          >
+            {tip().text}
+          </pre>
+        )}
+      </Show>
       <Show when={prompts().length > 1}>
         <div class="minimap">
           <For each={prompts()}>

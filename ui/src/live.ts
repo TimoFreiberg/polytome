@@ -68,10 +68,7 @@ function attachments(v?: SessionViewSnapshot): Pane[] {
       title: f.surface_id,
     });
   if (a.todos.length) out.push({ id: "todos", kind: "todos", title: "Todos" });
-  out.push(
-    { id: "jj", kind: "diff", title: "JJ diff" },
-    { id: "controls", kind: "tools", title: "Session settings" },
-  );
+  out.push({ id: "jj", kind: "diff", title: "JJ diff" });
   return out;
 }
 function row(x: SessionSummary, v?: SessionViewSnapshot): Session {

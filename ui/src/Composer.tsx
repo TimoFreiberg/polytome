@@ -42,6 +42,7 @@ export function Composer(p: {
   let el!: HTMLDivElement,
     file!: HTMLInputElement,
     range: Range | undefined,
+    peekTimer: number | undefined,
     historyIdx = -1,
     stashedDraft: DraftPayload | null = null,
     applyingHistory = false;
@@ -81,6 +82,15 @@ export function Composer(p: {
       setTimeout(() => node.classList.remove("target"), 1600);
     });
   }
+  function openPeek(text: string) {
+    clearTimeout(peekTimer);
+    peek(text);
+  }
+  function scheduleClosePeek() {
+    clearTimeout(peekTimer);
+    peekTimer = window.setTimeout(() => peek(""), 180);
+  }
+  onCleanup(() => clearTimeout(peekTimer));
   function chip(r: Reference) {
     refs.set(r.uid, r);
     const e = document.createElement("span");
@@ -90,12 +100,14 @@ export function Composer(p: {
     const link = document.createElement("button");
     link.textContent = r.title + (r.note ? " · " + r.note : "");
     link.onclick = () => jump(r);
-    link.onmouseenter = () => peek(serialize(r));
-    link.onmouseleave = () => peek("");
+    link.onmouseenter = () => openPeek(serialize(r));
+    link.onmouseleave = scheduleClosePeek;
     const x = document.createElement("button");
     x.title = "Remove reference";
     x.textContent = "×";
     x.onclick = () => {
+      clearTimeout(peekTimer);
+      peek("");
       e.remove();
       save();
     };
@@ -312,7 +324,7 @@ export function Composer(p: {
         return;
       if (
         document.querySelector(
-          '.overlay, .toast, .pin, .context-menu, [title="Close overview"], [title="Restore panes"]',
+          '.overlay, .toast, .pin, .context-menu, .foot-pop, [title="Close overview"], [title="Restore panes"]',
         )
       )
         return;
@@ -476,16 +488,50 @@ export function Composer(p: {
           await call({ type: "set_facet", session_key, facet: arg });
           break;
         }
+        window.dispatchEvent(
+          new CustomEvent("pt-session-popup", {
+            detail: { session_key, kind: "facet" },
+          }),
+        );
+        break;
       case "/model":
-        if (cmd === "/model" && arg) {
+        if (arg) {
           await call({ type: "set_model", session_key, model: arg });
           break;
         }
+        window.dispatchEvent(
+          new CustomEvent("pt-session-popup", {
+            detail: { session_key, kind: "model" },
+          }),
+        );
+        break;
       case "/goal":
+        window.dispatchEvent(
+          new CustomEvent("pt-session-popup", {
+            detail: { session_key, kind: "goal" },
+          }),
+        );
+        break;
       case "/permissions":
-      case "/model-option":
+        window.dispatchEvent(
+          new CustomEvent("pt-session-popup", {
+            detail: { session_key, kind: "permissions" },
+          }),
+        );
+        break;
       case "/mcp":
-        p.api().open({ id: "controls", kind: "tools", title: "Settings" });
+        window.dispatchEvent(
+          new CustomEvent("pt-session-popup", {
+            detail: { session_key, kind: "settings" },
+          }),
+        );
+        break;
+      case "/model-option":
+        window.dispatchEvent(
+          new CustomEvent("pt-session-popup", {
+            detail: { session_key, kind: "advanced" },
+          }),
+        );
         break;
       case "/jobs": {
         const j =
@@ -649,7 +695,13 @@ export function Composer(p: {
     <div class="compose">
       <Point client={p.client} insert={insert} />
       <Show when={preview()}>
-        <pre class="preview">{preview()}</pre>
+        <pre
+          class="preview"
+          onMouseEnter={() => clearTimeout(peekTimer)}
+          onMouseLeave={scheduleClosePeek}
+        >
+          {preview()}
+        </pre>
       </Show>
       <Show when={suggestions().length}>
         <div class="suggestions">
@@ -821,14 +873,7 @@ export function Composer(p: {
         <button title="Attach image" onClick={() => file.click()}>
           <ImagePlus />
         </button>
-        <button
-          class="fill truncate"
-          onClick={() =>
-            p.api().open({ id: "controls", kind: "tools", title: "Settings" })
-          }
-        >
-          {p.view.header.active_model} {p.view.header.reasoning_effort}
-        </button>
+        <span class="fill" />
         <button
           class="primary"
           disabled={sending()}

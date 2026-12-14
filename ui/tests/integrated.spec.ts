@@ -557,30 +557,30 @@ test("real polytoken 0.10.3 daemon lifecycle through the GUI", async ({
       timeout: 20_000,
     });
 
-    // Session settings exposes real catalog models/facets and VFS contents.
-    await page.getByTitle("Open Session settings").click();
-    const controls = page.locator('[data-pane="controls"]');
-    await expect(controls).toBeVisible({ timeout: 15_000 });
-    const selects = controls.locator("select");
-    await expect.poll(() => selects.nth(0).locator("option").count(), {
-      timeout: 15_000,
-    }).toBeGreaterThan(0);
-    const modelOptions = await selects.nth(0).locator("option").allTextContents();
+    // Contextual footer popups expose real catalog models/facets, title/star, and advanced VFS contents without opening a split pane.
+    await page.locator('[data-popup-trigger="model"]').click();
+    const modelPop = page.locator('[data-session-popup="model"]');
+    await expect(modelPop).toBeVisible({ timeout: 15_000 });
+    await expect
+      .poll(() => modelPop.locator(".pop-item").count(), { timeout: 15_000 })
+      .toBeGreaterThan(0);
+    const modelOptions = await modelPop.locator(".pop-item").allTextContents();
     expect(modelOptions.some((value) => value.includes("testmodel"))).toBe(true);
-    await expect.poll(() => selects.nth(1).locator("option").count(), {
-      timeout: 15_000,
-    }).toBeGreaterThan(0);
-    await controls.getByLabel("VFS path").fill("polytoken://themes");
-    await controls.getByRole("button", { name: "Inspect VFS" }).click();
-    await expect(controls.locator("pre.muted").last()).toContainText(
-      "default.yaml",
-      {
-        timeout: 15_000,
-      },
-    );
 
-    // Change title and star through the UI.
-    const titleInput = controls.locator('label:has-text("Title") input');
+    await page.locator('[data-popup-trigger="facet"]').click();
+    const facetPop = page.locator('[data-session-popup="facet"]');
+    await expect(facetPop).toBeVisible({ timeout: 15_000 });
+    await expect
+      .poll(() => facetPop.locator(".pop-item").count(), { timeout: 15_000 })
+      .toBeGreaterThan(0);
+
+    // Open compact Session & MCP popover, change title and star, then navigate to Advanced -> Inspect VFS.
+    await page.getByTitle("Open Session settings").click();
+    const controls = page.locator("[data-settings-popover]");
+    await expect(controls).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('[data-pane="controls"]')).toHaveCount(0);
+
+    const titleInput = controls.getByLabel("Title");
     await titleInput.fill("Wave 4 Real Daemon");
     await controls.getByRole("button", { name: "Set title" }).click();
     await expect(page.locator(".session")).toContainText("Wave 4 Real Daemon", {
@@ -590,6 +590,17 @@ test("real polytoken 0.10.3 daemon lifecycle through the GUI", async ({
     await expect(
       controls.getByRole("button", { name: "Unstar", exact: true }),
     ).toBeVisible({ timeout: 15_000 });
+
+    await controls.getByRole("button", { name: "Advanced" }).click();
+    await controls.getByLabel("VFS path").fill("polytoken://themes");
+    await controls.getByRole("button", { name: "Inspect VFS" }).click();
+    await expect(controls.locator("pre.muted").last()).toContainText(
+      "default.yaml",
+      {
+        timeout: 15_000,
+      },
+    );
+    await controls.getByTitle("Close").click();
 
     // Archive the idle session and verify the real daemon process exits.
     await page.locator(".session .archive").first().click();

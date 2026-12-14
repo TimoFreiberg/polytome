@@ -273,6 +273,10 @@ pub struct ContextUsageGauge {
     pub limit_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_limit_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_overhead_tokens: Option<u32>,
+    #[serde(default)]
+    pub usage_includes_fixed_overhead: bool,
     pub source: String,
 }
 
