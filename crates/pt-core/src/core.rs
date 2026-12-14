@@ -85,13 +85,15 @@ pub use pt_bridge::AppMode;
 
 pub struct Core {
     inner: Arc<Inner>,
-    watcher: JoinHandle<()>,
+    local_watcher: JoinHandle<()>,
+    ssh_watcher: JoinHandle<()>,
     sandbox_task: JoinHandle<()>,
 }
 
 impl Drop for Core {
     fn drop(&mut self) {
-        self.watcher.abort();
+        self.local_watcher.abort();
+        self.ssh_watcher.abort();
         self.sandbox_task.abort();
         if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
             for (_, entry) in subscriptions.drain() {
@@ -167,10 +169,12 @@ impl Core {
             },
         ));
         let _ = refresh_fleet(&inner, false).await;
-        let watcher = tokio::spawn(watch_fleet(Arc::downgrade(&inner)));
+        let local_watcher = tokio::spawn(watch_local_fleet(Arc::downgrade(&inner)));
+        let ssh_watcher = tokio::spawn(watch_ssh_fleet(Arc::downgrade(&inner)));
         Ok(Self {
             inner,
-            watcher,
+            local_watcher,
+            ssh_watcher,
             sandbox_task,
         })
     }
@@ -733,36 +737,34 @@ async fn poll_single_unsubscribed_session(
     let client = connection.client.clone();
     let _tunnel = connection.tunnel;
 
-    // Fast path: check tiny ~150B /sync/summary before fetching full /sync + /state + /jobs.
-    let mut latest_fp: Option<SummaryFingerprint> = None;
-    if tracker.initialized && runtime.summary.activity.discreet_error.is_none() {
-        if let Ok(Ok(summary_fetched)) =
-            tokio::time::timeout(Duration::from_millis(800), client.get_sync_summary()).await
-        {
-            let fp = SummaryFingerprint::from_wire(&summary_fetched.value);
-            if tracker.last_summary_fp.as_ref() == Some(&fp) {
-                return None;
-            }
-            latest_fp = Some(fp);
-        }
+    // Fetch /sync/summary ONCE BEFORE fetching detail snapshots so cached fingerprints can never
+    // run ahead of an older /sync or /state detail read.
+    let pre_fp: Option<SummaryFingerprint> = match tokio::time::timeout(
+        Duration::from_millis(800),
+        client.get_sync_summary(),
+    )
+    .await
+    {
+        Ok(Ok(summary_fetched)) => Some(SummaryFingerprint::from_wire(&summary_fetched.value)),
+        _ => None,
+    };
+
+    if tracker.initialized
+        && runtime.summary.activity.discreet_error.is_none()
+        && pre_fp.is_some()
+        && tracker.last_summary_fp == pre_fp
+    {
+        return None;
     }
 
     let fetched = tokio::time::timeout(Duration::from_millis(1500), async {
-        tokio::join!(
-            client.get_sync_summary(),
-            client.get_sync(),
-            client.get_state(),
-            client.get_jobs()
-        )
+        tokio::join!(client.get_sync(), client.get_state(), client.get_jobs())
     })
     .await;
 
-    let Ok((sum_res, sync_res, state_res, jobs_res)) = fetched else {
+    let Ok((sync_res, state_res, jobs_res)) = fetched else {
         return None;
     };
-    if let Ok(sum) = sum_res {
-        latest_fp = Some(SummaryFingerprint::from_wire(&sum.value));
-    }
 
     let (Ok(sync), Ok(state)) = (sync_res, state_res) else {
         return None;
@@ -897,7 +899,13 @@ async fn poll_single_unsubscribed_session(
     if turn_in_flight {
         tracker.unread_completion = false;
     }
-    tracker.last_summary_fp = latest_fp;
+    // Only cache pre_fp when it succeeded and matches the fetched /sync + /state details.
+    tracker.last_summary_fp = pre_fp.filter(|fp| {
+        fp.cursor == sync.value.cursor
+            && fp.daemon_epoch == sync.value.daemon_epoch
+            && fp.busy == turn_in_flight
+            && fp.attention == waiting_interrogative.is_some()
+    });
     let systemic = summarize_systemic_failure(&state.value.systemic_failure);
     let discreet_error = systemic.or_else(|| tracker.last_turn_error.clone());
     let unread_completion =
@@ -958,7 +966,7 @@ async fn poll_single_unsubscribed_session(
     })
 }
 
-async fn watch_fleet(weak: Weak<Inner>) {
+async fn watch_local_fleet(weak: Weak<Inner>) {
     let mut interval = tokio::time::interval(Duration::from_millis(1000));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
@@ -967,7 +975,20 @@ async fn watch_fleet(weak: Weak<Inner>) {
         let Some(inner) = weak.upgrade() else {
             break;
         };
-        let _ = refresh_fleet(&inner, true).await;
+        let _ = refresh_local_fleet(&inner, true).await;
+    }
+}
+
+async fn watch_ssh_fleet(weak: Weak<Inner>) {
+    let mut interval = tokio::time::interval(Duration::from_millis(2000));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let _ = refresh_ssh_fleet(&inner, true).await;
     }
 }
 
@@ -1225,9 +1246,8 @@ async fn run_polls_and_apply(
     new_sessions != old_sessions
 }
 
-async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
-    // Phase 1: Local discovery, serialized membership commit, and local summary polls (never delayed by SSH!).
-    let (ssh_configs, tracked_local_ids, tracked_by_ssh) = {
+async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
+    let (ssh_empty, tracked_local_ids) = {
         let fleet = inner.fleet.lock().await;
         let membership_snap = inner
             .membership
@@ -1239,28 +1259,12 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
             .iter()
             .filter_map(|key| key.strip_prefix("local:").map(str::to_string))
             .collect();
-        let mut by_ssh: HashMap<String, HashSet<String>> = HashMap::new();
-        for key in &membership_snap.working_set {
-            if let Some(rest) = key.strip_prefix("ssh:") {
-                if let Some((alias, sid)) = rest.split_once(':') {
-                    by_ssh
-                        .entry(alias.to_string())
-                        .or_default()
-                        .insert(sid.to_string());
-                }
-            }
-        }
-        for (key, rt) in &fleet.sessions {
+        for key in fleet.sessions.keys() {
             if let Some(id) = key.strip_prefix("local:") {
                 local_ids.insert(id.to_string());
-            } else if let Some(alias) = &rt.ssh_alias {
-                by_ssh
-                    .entry(alias.clone())
-                    .or_default()
-                    .insert(rt.summary.session_id.clone());
             }
         }
-        (fleet.ssh_hosts.clone(), local_ids, by_ssh)
+        (fleet.ssh_hosts.is_empty(), local_ids)
     };
 
     let (local_ok, local_discovered) =
@@ -1276,11 +1280,7 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
         inner,
         DiscoveryScope::Local { ok: local_ok },
         local_discovered,
-        if ssh_configs.is_empty() {
-            Some(Vec::new())
-        } else {
-            None
-        },
+        if ssh_empty { Some(Vec::new()) } else { None },
     )
     .await;
     for key in local_commit.removed_keys {
@@ -1298,12 +1298,42 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
             inner.emit_sessions_updated().await;
         }
     }
+    Ok(())
+}
 
-    if ssh_configs.is_empty() {
-        return Ok(());
-    }
+async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
+    let (ssh_configs, tracked_by_ssh) = {
+        let fleet = inner.fleet.lock().await;
+        if fleet.ssh_hosts.is_empty() {
+            return Ok(());
+        }
+        let membership_snap = inner
+            .membership
+            .lock()
+            .map(|m| m.snapshot().clone())
+            .unwrap_or_default();
+        let mut by_ssh: HashMap<String, HashSet<String>> = HashMap::new();
+        for key in &membership_snap.working_set {
+            if let Some(rest) = key.strip_prefix("ssh:") {
+                if let Some((alias, sid)) = rest.split_once(':') {
+                    by_ssh
+                        .entry(alias.to_string())
+                        .or_default()
+                        .insert(sid.to_string());
+                }
+            }
+        }
+        for rt in fleet.sessions.values() {
+            if let Some(alias) = &rt.ssh_alias {
+                by_ssh
+                    .entry(alias.clone())
+                    .or_default()
+                    .insert(rt.summary.session_id.clone());
+            }
+        }
+        (fleet.ssh_hosts.clone(), by_ssh)
+    };
 
-    // Phase 2: Concurrent SSH discovery across configured remote hosts + remote summary polls.
     let configured_aliases: HashSet<String> = ssh_configs
         .iter()
         .map(|config| config.alias.clone())
@@ -1393,6 +1423,11 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
         }
     }
     Ok(())
+}
+
+async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
+    refresh_local_fleet(inner, emit_changes).await?;
+    refresh_ssh_fleet(inner, emit_changes).await
 }
 
 fn stop_subscription_returning_seed(

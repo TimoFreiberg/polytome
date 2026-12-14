@@ -788,6 +788,7 @@ struct SimState {
     terminated: bool,
     terminate_behavior: SimTerminateBehavior,
     sync_summary_delay_ms: u64,
+    state_delay_ms: u64,
     written_record_path: Option<PathBuf>,
     companion: Option<CompanionProcess>,
 }
@@ -1026,6 +1027,10 @@ impl SimController {
 
     pub fn set_sync_summary_delay_ms(&self, delay_ms: u64) {
         self.shared.state().sync_summary_delay_ms = delay_ms;
+    }
+
+    pub fn set_state_delay_ms(&self, delay_ms: u64) {
+        self.shared.state().state_delay_ms = delay_ms;
     }
 
     pub fn pid(&self) -> u32 {
@@ -2078,6 +2083,7 @@ impl SimDaemon {
             terminated: false,
             terminate_behavior: SimTerminateBehavior::Shutdown,
             sync_summary_delay_ms: 0,
+            state_delay_ms: 0,
             written_record_path: None,
             companion,
         };
@@ -2254,13 +2260,53 @@ fn normalize_sync_envelope(
     mut value: Value,
 ) -> Value {
     let now = now_rfc3339();
+    if value
+        .as_object()
+        .map(|m| m.contains_key("event"))
+        .unwrap_or(false)
+    {
+        if let Value::Object(outer) = &mut value {
+            outer.entry("seq".to_string()).or_insert(Value::Null);
+            outer
+                .entry("emitted_at".to_string())
+                .or_insert_with(|| Value::String(now.clone()));
+            outer
+                .entry("session_id".to_string())
+                .or_insert_with(|| Value::String(st.session_id.clone()));
+            if let Some(inner) = outer.remove("event") {
+                let normalized_inner = normalize_sync_record_inner(st, revision, &now, inner);
+                outer.insert("event".to_string(), normalized_inner);
+            }
+        }
+        return value;
+    }
+    let sync_record = normalize_sync_record_inner(st, revision, &now, value);
+    let emitted_at = sync_record
+        .get("emitted_at")
+        .and_then(Value::as_str)
+        .unwrap_or(&now)
+        .to_string();
+    json!({
+        "seq": Value::Null,
+        "emitted_at": emitted_at,
+        "session_id": st.session_id,
+        "event": sync_record,
+    })
+}
+
+fn normalize_sync_record_inner(
+    st: &SimState,
+    revision: String,
+    now: &str,
+    mut value: Value,
+) -> Value {
     if let Value::Object(map) = &mut value {
         if map.contains_key("record") {
             map.insert("revision".to_string(), Value::String(revision));
             map.entry("lineage".to_string())
                 .or_insert_with(|| Value::String(st.lineage.clone()));
             map.entry("emitted_at".to_string())
-                .or_insert_with(|| Value::String(now));
+                .or_insert_with(|| Value::String(now.to_string()));
             return value;
         }
     }
@@ -2690,6 +2736,10 @@ async fn get_sync_summary(State(shared): State<Arc<SimShared>>) -> Response {
 }
 
 async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
+    let delay_ms = shared.state().state_delay_ms;
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     let st = shared.state();
     let snapshot = SessionStateSnapshot {
         todos: st.todos.clone(),
@@ -5226,18 +5276,20 @@ mod tests {
         let frames = read_sse_count(response, 4).await;
         assert_eq!(frames.len(), 4);
 
-        let decoded_sync = decode_strict::<SyncRecordV1>(WireStreamKind::Sync, &frames[0])
+        let decoded_sync = decode_strict::<SyncEventEnvelope>(WireStreamKind::Sync, &frames[0])
             .expect("decodes title record");
         assert!(decoded_sync.is_clean());
+        assert_eq!(decoded_sync.value.seq, None);
         assert!(matches!(
-            decoded_sync.value.record,
+            decoded_sync.value.event.record,
             SyncRecordKindV1::TitleChanged(_)
         ));
-        let decoded_heartbeat = decode_strict::<SyncRecordV1>(WireStreamKind::Sync, &frames[1])
-            .expect("decodes heartbeat");
+        let decoded_heartbeat =
+            decode_strict::<SyncEventEnvelope>(WireStreamKind::Sync, &frames[1])
+                .expect("decodes heartbeat");
         assert!(decoded_heartbeat.is_clean());
 
-        let decoded_unknown = decode_strict::<SyncRecordV1>(WireStreamKind::Sync, &frames[2])
+        let decoded_unknown = decode_strict::<SyncEventEnvelope>(WireStreamKind::Sync, &frames[2])
             .expect("decodes unknown variant");
         assert_eq!(decoded_unknown.diagnostics.len(), 1);
         assert_eq!(
@@ -5245,11 +5297,11 @@ mod tests {
             Some("future_quantum_checkpoint_v9")
         );
         assert!(matches!(
-            decoded_unknown.value.record,
+            decoded_unknown.value.event.record,
             SyncRecordKindV1::Unknown(_)
         ));
 
-        let decoded_extra = decode_strict::<SyncRecordV1>(WireStreamKind::Sync, &frames[3])
+        let decoded_extra = decode_strict::<SyncEventEnvelope>(WireStreamKind::Sync, &frames[3])
             .expect("decodes extra fields");
         assert_eq!(decoded_extra.diagnostics.len(), 1);
         assert_eq!(
@@ -5257,8 +5309,8 @@ mod tests {
             UnknownWireReason::UnhandledFields
         );
         let paths = &decoded_extra.diagnostics[0].unhandled_field_paths;
-        assert!(paths.contains(&"extra_envelope_field".to_string()));
-        assert!(paths.contains(&"record.extra_record_field".to_string()));
+        assert!(paths.contains(&"event.extra_envelope_field".to_string()));
+        assert!(paths.contains(&"event.record.extra_record_field".to_string()));
 
         controller.expire_cursors_before("3");
         let expired = auth_get(&client, &handle, "/events?after=1")
@@ -5666,10 +5718,14 @@ mod tests {
             .iter()
             .any(|interrogative| interrogative.interrogative_id == "ask-1"));
 
-        let has_resolved_record = controller.sync_records().iter().any(|record| {
-            record.get("record").and_then(|r| r.get("type")).and_then(Value::as_str)
+        let has_resolved_record = controller.sync_records().iter().any(|envelope| {
+            let inner = envelope.get("event").unwrap_or(envelope);
+            inner
+                .get("record")
+                .and_then(|r| r.get("type"))
+                .and_then(Value::as_str)
                 == Some("interrogative_resolved")
-                && record
+                && inner
                     .get("record")
                     .and_then(|r| r.get("interrogative_id"))
                     .and_then(Value::as_str)

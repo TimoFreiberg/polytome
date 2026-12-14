@@ -91,7 +91,9 @@ function tool(t: ToolInvocationDetail) {
       <summary classList={{ error: t.status === "error" }}>
         {t.summary_label || t.tool_name} · {t.status}
       </summary>
-      <Json value={t.input_json} />
+      <Show when={t.input_json !== null && t.input_json !== undefined}>
+        <Json value={t.input_json} />
+      </Show>
       <Show when={t.output_text}>
         <pre>{t.output_text}</pre>
       </Show>
@@ -117,21 +119,107 @@ function tool(t: ToolInvocationDetail) {
     </details>
   );
 }
+type Turn = Extract<TranscriptItem, { kind: "turn" }>;
+type Marker = Extract<TranscriptItem, { kind: "lifecycle_marker" }>;
+
+function NoticeDetail(p: { detail: unknown; label: string }) {
+  if (p.detail && typeof p.detail === "object" && !Array.isArray(p.detail)) {
+    const rec = p.detail as Record<string, unknown>;
+    if (typeof rec.body === "string" && rec.body.trim().length > 0) {
+      const meta = [rec.reason, rec.slug]
+        .filter(
+          (v): v is string =>
+            typeof v === "string" && v.length > 0 && v !== p.label,
+        )
+        .join(" · ");
+      return (
+        <>
+          <Show when={meta}>
+            <small class="muted">{meta}</small>
+          </Show>
+          <pre>{rec.body}</pre>
+        </>
+      );
+    }
+    if (
+      typeof rec.text === "string" &&
+      rec.text.trim().length > 0 &&
+      rec.text !== p.label
+    ) {
+      return <pre>{rec.text}</pre>;
+    }
+  }
+  return (
+    <Show when={p.detail !== undefined && p.detail !== null}>
+      <Json value={p.detail} />
+    </Show>
+  );
+}
+
+function ContextGroup(p: { notices: Marker[] }) {
+  return (
+    <details class="group" data-origin="Session context">
+      <summary>
+        Context · {p.notices.length}{" "}
+        {p.notices.length === 1 ? "item" : "items"}
+      </summary>
+      <For each={p.notices}>
+        {(n) => (
+          <details data-origin={n.label}>
+            <summary>{n.label}</summary>
+            <NoticeDetail detail={n.detail} label={n.label} />
+          </details>
+        )}
+      </For>
+    </details>
+  );
+}
+
 function Group(p: { g: DeterministicActivityGroup }) {
+  const isThinking = () =>
+    p.g.items.length > 0 && p.g.items.every((i) => i.tool_name === "thinking");
   return (
     <details class="group" data-origin={p.g.label}>
       <summary>
         {p.g.label} {p.g.metric} {p.g.in_progress ? "…" : ""}
       </summary>
-      <For each={p.g.items}>{tool}</For>
+      <Show
+        when={isThinking()}
+        fallback={<For each={p.g.items}>{tool}</For>}
+      >
+        <Show
+          when={p.g.items.length === 1}
+          fallback={
+            <For each={p.g.items}>
+              {(item, idx) => (
+                <details data-origin={"Thinking · " + (idx() + 1)}>
+                  <summary>Step {idx() + 1}</summary>
+                  <Show when={item.output_text}>
+                    <pre>{item.output_text}</pre>
+                  </Show>
+                </details>
+              )}
+            </For>
+          }
+        >
+          <Show when={p.g.items[0]?.output_text}>
+            <pre>{p.g.items[0].output_text}</pre>
+          </Show>
+        </Show>
+      </Show>
     </details>
   );
 }
-type Turn = Extract<TranscriptItem, { kind: "turn" }>;
-function TurnView(p: { t: Turn; rewind?: (target: string) => Promise<void> }) {
+
+function TurnView(p: {
+  t: Turn;
+  notices: Marker[];
+  expanded: () => boolean;
+  setExpanded: (v: boolean) => void;
+  rewind?: (target: string) => Promise<void>;
+}) {
   const done = () => p.t.completion.state === "completed_collapsed";
-  const [expanded, expand] = createSignal(false),
-    [ask, setAsk] = createSignal(false),
+  const [ask, setAsk] = createSignal(false),
     [error, fail] = createSignal("");
   const order = createMemo(
     () =>
@@ -188,8 +276,8 @@ function TurnView(p: { t: Turn; rewind?: (target: string) => Promise<void> }) {
       <Show when={done()}>
         <button
           class="duration"
-          aria-expanded={expanded()}
-          onClick={() => expand(!expanded())}
+          aria-expanded={p.expanded()}
+          onClick={() => p.setExpanded(!p.expanded())}
         >
           <ChevronRight />
           {duration(
@@ -202,13 +290,17 @@ function TurnView(p: { t: Turn; rewind?: (target: string) => Promise<void> }) {
           )}
         </button>
       </Show>
-      <Show when={!done() || expanded()}>
+      <Show when={!done() || p.expanded()}>
         <div
           class="activity"
           onClick={(e) => {
-            if ((e.target as HTMLElement).closest("summary")) expand(true);
+            if ((e.target as HTMLElement).closest("summary"))
+              p.setExpanded(true);
           }}
         >
+          <Show when={p.notices.length > 0}>
+            <ContextGroup notices={p.notices} />
+          </Show>
           <For each={order()}>
             {(item) =>
               "prose_index" in item ? (
@@ -224,6 +316,18 @@ function TurnView(p: { t: Turn; rewind?: (target: string) => Promise<void> }) {
               )
             }
           </For>
+          <Show
+            when={
+              done() &&
+              p.expanded() &&
+              order().length === 0 &&
+              p.notices.length === 0
+            }
+          >
+            <small class="muted">
+              No intermediate tool calls or context updates in this turn.
+            </small>
+          </Show>
         </div>
       </Show>
       <Show when={["failed", "cancelled"].includes(p.t.completion.state)}>
@@ -242,6 +346,13 @@ function TurnView(p: { t: Turn; rewind?: (target: string) => Promise<void> }) {
     </article>
   );
 }
+
+type DisplayEntry =
+  | { kind: "turn"; turn: Turn; notices: Marker[] }
+  | { kind: "context_only"; notices: Marker[] }
+  | { kind: "marker"; marker: Marker }
+  | { kind: "unknown"; item: Extract<TranscriptItem, { kind: "unknown_wire" }> };
+
 export function Transcript(p: {
   items: TranscriptItem[];
   rewind?: (id: string) => Promise<void>;
@@ -250,6 +361,9 @@ export function Transcript(p: {
   let el!: HTMLDivElement,
     content!: HTMLDivElement,
     follow = true;
+  const [expandedTurns, setExpandedTurns] = createSignal<
+    Record<string, boolean>
+  >({});
   onMount(() => {
     const observer = new ResizeObserver(() => {
       if (follow) el.scrollTop = el.scrollHeight;
@@ -257,6 +371,53 @@ export function Transcript(p: {
     observer.observe(content);
     el.scrollTop = el.scrollHeight;
     onCleanup(() => observer.disconnect());
+  });
+  const displayEntries = createMemo<DisplayEntry[]>(() => {
+    const rows: DisplayEntry[] = [];
+    const noticesByTurn = new Map<string, Marker[]>();
+    let pendingNotices: Marker[] = [];
+    let lastTurnEntry: Extract<DisplayEntry, { kind: "turn" }> | undefined;
+
+    for (const item of p.items) {
+      if (item.kind === "turn") {
+        const list = noticesByTurn.get(item.turn_id) ?? [];
+        if (pendingNotices.length > 0) {
+          list.push(...pendingNotices);
+          pendingNotices = [];
+        }
+        noticesByTurn.set(item.turn_id, list);
+        const entry: Extract<DisplayEntry, { kind: "turn" }> = {
+          kind: "turn",
+          turn: item,
+          notices: list,
+        };
+        rows.push(entry);
+        lastTurnEntry = entry;
+      } else if (
+        item.kind === "lifecycle_marker" &&
+        item.marker_type === "system_notice"
+      ) {
+        const targetId = item.rewind_target_id;
+        if (targetId && noticesByTurn.has(targetId)) {
+          noticesByTurn.get(targetId)!.push(item);
+        } else {
+          pendingNotices.push(item);
+        }
+      } else if (item.kind === "lifecycle_marker") {
+        rows.push({ kind: "marker", marker: item });
+      } else {
+        rows.push({ kind: "unknown", item });
+      }
+    }
+
+    if (pendingNotices.length > 0) {
+      if (lastTurnEntry) {
+        lastTurnEntry.notices.push(...pendingNotices);
+      } else {
+        rows.unshift({ kind: "context_only", notices: pendingNotices });
+      }
+    }
+    return rows;
   });
   const prompts = () =>
     p.items.filter((t): t is Turn => t.kind === "turn" && !!t.user_prompt);
@@ -270,19 +431,35 @@ export function Transcript(p: {
     >
       <div class="prose" ref={content}>
         {p.children}
-        <For each={p.items}>
-          {(t) =>
-            t.kind === "turn" ? (
-              <TurnView t={t} rewind={p.rewind} />
-            ) : t.kind === "lifecycle_marker" ? (
+        <For each={displayEntries()}>
+          {(entry) =>
+            entry.kind === "turn" ? (
+              <TurnView
+                t={entry.turn}
+                notices={entry.notices}
+                expanded={() => !!expandedTurns()[entry.turn.turn_id]}
+                setExpanded={(v) =>
+                  setExpandedTurns((prev) => ({
+                    ...prev,
+                    [entry.turn.turn_id]: v,
+                  }))
+                }
+                rewind={p.rewind}
+              />
+            ) : entry.kind === "context_only" ? (
+              <ContextGroup notices={entry.notices} />
+            ) : entry.kind === "marker" ? (
               <details>
-                <summary>{t.label}</summary>
-                <Json value={t.detail} />
+                <summary>{entry.marker.label}</summary>
+                <NoticeDetail
+                  detail={entry.marker.detail}
+                  label={entry.marker.label}
+                />
               </details>
             ) : (
               <details class="error">
                 <summary>Unhandled wire message / field</summary>
-                <Json value={t} />
+                <Json value={entry.item} />
               </details>
             )
           }

@@ -96,7 +96,11 @@ struct TurnTracker {
     groups: Vec<DeterministicActivityGroup>,
     history_prose_originals: HashMap<usize, String>,
     adopted_history_prose: HashSet<usize>,
+    seen_assistant_raw_indices: HashSet<u64>,
+    history_thinking_ids: HashSet<String>,
     open_text_blocks: HashMap<u32, usize>,
+    open_thinking_blocks: HashMap<u32, String>,
+    next_thinking_seq: u32,
     tool_locations: HashMap<String, (usize, usize)>,
     tool_results: HashMap<String, (Option<String>, bool)>,
     tool_started_ms: HashMap<String, i64>,
@@ -118,7 +122,11 @@ impl TurnTracker {
             groups: Vec::new(),
             history_prose_originals: HashMap::new(),
             adopted_history_prose: HashSet::new(),
+            seen_assistant_raw_indices: HashSet::new(),
+            history_thinking_ids: HashSet::new(),
             open_text_blocks: HashMap::new(),
+            open_thinking_blocks: HashMap::new(),
+            next_thinking_seq: 0,
             tool_locations: HashMap::new(),
             tool_results: HashMap::new(),
             tool_started_ms: HashMap::new(),
@@ -240,7 +248,10 @@ impl TurnTracker {
         }
         let call_id = detail.tool_use_id.clone();
         let category = detail.category;
-        let should_append = matches!(self.entries.last(), Some(DraftEntry::Group(index)) if self.groups.get(*index).map(|group| group.kind == category).unwrap_or(false));
+        let is_thinking = detail.tool_name == "thinking";
+        let should_append = matches!(self.entries.last(), Some(DraftEntry::Group(index)) if self.groups.get(*index).map(|group| {
+            group.kind == category && group.items.first().map(|item| (item.tool_name == "thinking") == is_thinking).unwrap_or(false)
+        }).unwrap_or(false));
         if should_append {
             if let Some(DraftEntry::Group(group_index)) = self.entries.last().copied() {
                 let item_index = self.groups[group_index].items.len();
@@ -300,17 +311,124 @@ impl TurnTracker {
         false
     }
 
-    fn rebuild_from_history_blocks(&mut self, blocks: &[PublicBlockV1]) {
-        self.entries.clear();
-        self.prose.clear();
-        self.groups.clear();
-        self.history_prose_originals.clear();
-        self.adopted_history_prose.clear();
+    fn append_thinking_delta(&mut self, block_index: u32, text: &str) -> bool {
+        if let Some(call_id) = self.open_thinking_blocks.get(&block_index).cloned() {
+            if let Some(&(group_index, item_index)) = self.tool_locations.get(&call_id) {
+                if let Some(group) = self.groups.get_mut(group_index) {
+                    if let Some(item) = group.items.get_mut(item_index) {
+                        let out = item.output_text.get_or_insert_with(String::new);
+                        out.push_str(text);
+                    }
+                    refresh_group(group);
+                }
+            }
+            return !text.is_empty();
+        }
+        if text.is_empty() {
+            return false;
+        }
+        let seq = self.next_thinking_seq;
+        self.next_thinking_seq += 1;
+        let call_id = format!("thinking-live-{}-{seq}", self.turn_id);
+        let detail = ToolInvocationDetail {
+            tool_use_id: call_id.clone(),
+            tool_name: "thinking".to_string(),
+            category: ActivityRowKind::Other,
+            summary_label: "Thinking".to_string(),
+            status: ToolInvocationStatus::Running,
+            duration_ms: None,
+            input_json: serde_json::Value::Null,
+            output_text: Some(text.to_string()),
+            diff_preview: None,
+            images: None,
+            promoted_job_handle: None,
+        };
+        self.push_tool_detail(detail);
+        self.open_thinking_blocks.insert(block_index, call_id);
+        true
+    }
+
+    fn close_thinking_block(&mut self, block_index: u32) {
+        let Some(call_id) = self.open_thinking_blocks.remove(&block_index) else {
+            return;
+        };
+        if let Some(&(group_index, item_index)) = self.tool_locations.get(&call_id) {
+            if let Some(group) = self.groups.get_mut(group_index) {
+                if let Some(item) = group.items.get_mut(item_index) {
+                    item.status = ToolInvocationStatus::Ok;
+                }
+                refresh_group(group);
+            }
+        }
+    }
+
+    fn apply_history_assistant_blocks(&mut self, raw_index: u64, blocks: &[PublicBlockV1]) {
+        if !self.seen_assistant_raw_indices.insert(raw_index) {
+            return;
+        }
         self.open_text_blocks.clear();
-        self.tool_locations.clear();
-        for block in blocks {
+        self.open_thinking_blocks.clear();
+        let mut unfinalized_prose: std::collections::VecDeque<usize> = (0..self.prose.len())
+            .filter(|idx| !self.history_prose_originals.contains_key(idx))
+            .collect();
+        let mut unfinalized_thinking: std::collections::VecDeque<String> = self
+            .tool_locations
+            .keys()
+            .filter(|id| {
+                id.starts_with("thinking-live-") && !self.history_thinking_ids.contains(*id)
+            })
+            .cloned()
+            .collect();
+
+        for (block_pos, block) in blocks.iter().enumerate() {
             match block {
-                PublicBlockV1::Text(text) => self.push_history_prose(&text.text.text),
+                PublicBlockV1::Text(text) => {
+                    if text.text.text.is_empty() {
+                        continue;
+                    }
+                    if let Some(live_idx) = unfinalized_prose.pop_front() {
+                        if let Some(slot) = self.prose.get_mut(live_idx) {
+                            *slot = text.text.text.clone();
+                        }
+                        self.history_prose_originals
+                            .insert(live_idx, text.text.text.clone());
+                    } else {
+                        self.push_history_prose(&text.text.text);
+                    }
+                }
+                PublicBlockV1::Thinking(thinking) => {
+                    if thinking.text.text.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(live_id) = unfinalized_thinking.pop_front() {
+                        self.history_thinking_ids.insert(live_id.clone());
+                        if let Some(&(g_idx, i_idx)) = self.tool_locations.get(&live_id) {
+                            if let Some(group) = self.groups.get_mut(g_idx) {
+                                if let Some(item) = group.items.get_mut(i_idx) {
+                                    item.output_text = Some(thinking.text.text.clone());
+                                    item.status = ToolInvocationStatus::Ok;
+                                }
+                                refresh_group(group);
+                            }
+                        }
+                    } else {
+                        let call_id = format!("thinking-hist-{raw_index}-{block_pos}");
+                        self.history_thinking_ids.insert(call_id.clone());
+                        self.push_tool_detail(ToolInvocationDetail {
+                            tool_use_id: call_id,
+                            tool_name: "thinking".to_string(),
+                            category: ActivityRowKind::Other,
+                            summary_label: "Thinking".to_string(),
+                            status: ToolInvocationStatus::Ok,
+                            duration_ms: None,
+                            input_json: serde_json::Value::Null,
+                            output_text: Some(thinking.text.text.clone()),
+                            diff_preview: None,
+                            images: None,
+                            promoted_job_handle: None,
+                        });
+                    }
+                }
                 PublicBlockV1::ToolUse(tool_use) => {
                     let detail = tool_detail_from_parts(
                         tool_use.id.clone(),
@@ -324,9 +442,12 @@ impl TurnTracker {
                     let (text, is_error) = tool_result_block_parts(result);
                     self.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
                 }
-                PublicBlockV1::Image(_)
-                | PublicBlockV1::Thinking(_)
-                | PublicBlockV1::Unknown(_) => {}
+                PublicBlockV1::Image(_) | PublicBlockV1::Unknown(_) => {}
+            }
+        }
+        for leftover_idx in unfinalized_prose {
+            if let Some(slot) = self.prose.get_mut(leftover_idx) {
+                slot.clear();
             }
         }
     }
@@ -373,27 +494,41 @@ impl TurnTracker {
             TurnCompletionState::CompletedCollapsed { .. }
         );
         if collapsed {
-            if let Some(last_group_pos) = seq
-                .iter()
-                .rposition(|item| matches!(item, SeqItem::Group(_)))
-            {
-                let trailing: Vec<usize> = seq[last_group_pos + 1..]
+            let trailing_after = |pos: usize| -> Vec<usize> {
+                seq[pos + 1..]
                     .iter()
                     .filter_map(|item| match item {
                         SeqItem::Prose(index, _) => Some(*index),
                         SeqItem::Group(_) => None,
                     })
-                    .collect();
-                if !trailing.is_empty() {
-                    let text = trailing
-                        .iter()
-                        .filter_map(|index| self.prose.get(*index).map(String::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    final_answer = Some(text);
-                    moved_prose.extend(trailing);
+                    .collect()
+            };
+            let last_any_group = seq
+                .iter()
+                .rposition(|item| matches!(item, SeqItem::Group(_)));
+            let last_tool_group = seq.iter().rposition(|item| match item {
+                SeqItem::Group(idx) => !self
+                    .groups
+                    .get(*idx)
+                    .map(|g| g.items.iter().all(|i| i.tool_name == "thinking"))
+                    .unwrap_or(false),
+                SeqItem::Prose(_, _) => false,
+            });
+            let mut trailing = last_any_group.map(&trailing_after).unwrap_or_default();
+            if trailing.is_empty() && last_any_group != last_tool_group {
+                if let Some(tool_pos) = last_tool_group {
+                    trailing = trailing_after(tool_pos);
                 }
-            } else {
+            }
+            if !trailing.is_empty() {
+                let text = trailing
+                    .iter()
+                    .filter_map(|index| self.prose.get(*index).map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                final_answer = Some(text);
+                moved_prose.extend(trailing);
+            } else if last_tool_group.is_none() {
                 let prose_indices: Vec<usize> = seq
                     .iter()
                     .filter_map(|item| match item {
@@ -828,7 +963,17 @@ fn refresh_group(group: &mut DeterministicActivityGroup) {
             }
         }
         ActivityRowKind::Other => {
-            if count == 1 {
+            if group
+                .items
+                .iter()
+                .all(|item| item.tool_name == "thinking")
+            {
+                if count <= 1 {
+                    "Thinking".to_string()
+                } else {
+                    format!("Thinking · {count} steps")
+                }
+            } else if count == 1 {
                 let name = group.items[0].tool_name.clone();
                 if name.is_empty() {
                     "Tool".to_string()
@@ -2313,7 +2458,7 @@ impl SessionReducer {
                     turn.set_started(emitted_ms);
                 }
                 turn.prompt_id = Some(turn_id.clone());
-                turn.rebuild_from_history_blocks(&body.blocks);
+                turn.apply_history_assistant_blocks(item.raw_index, &body.blocks);
                 if emit {
                     self.turn_delta_events(&turn_id)
                 } else {
@@ -2767,13 +2912,27 @@ impl SessionReducer {
             }
             DaemonEvent::ContentBlockDelta(event) => {
                 if event.subagent_handle.is_none() {
-                    if let BlockDeltaPayload::Text(payload) = &event.delta {
-                        let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
-                        turn.prompt_id = Some(event.prompt_id.clone());
-                        let changed = turn.append_text_delta(event.block_index, &payload.text);
-                        if changed {
-                            events.extend(self.turn_delta_events(&event.prompt_id));
+                    match &event.delta {
+                        BlockDeltaPayload::Text(payload) => {
+                            let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                            turn.prompt_id = Some(event.prompt_id.clone());
+                            let changed = turn.append_text_delta(event.block_index, &payload.text);
+                            if changed {
+                                events.extend(self.turn_delta_events(&event.prompt_id));
+                            }
                         }
+                        BlockDeltaPayload::Thinking(payload)
+                        | BlockDeltaPayload::OpenAiReasoningSummary(payload)
+                        | BlockDeltaPayload::CopilotReasoningTextV1(payload) => {
+                            let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                            turn.prompt_id = Some(event.prompt_id.clone());
+                            let changed =
+                                turn.append_thinking_delta(event.block_index, &payload.text);
+                            if changed {
+                                events.extend(self.turn_delta_events(&event.prompt_id));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2781,6 +2940,7 @@ impl SessionReducer {
                 if event.subagent_handle.is_none() {
                     if let Some(turn) = self.turns.get_mut(&event.prompt_id) {
                         turn.close_text_block(event.block_index);
+                        turn.close_thinking_block(event.block_index);
                     }
                 }
             }

@@ -646,7 +646,7 @@ async fn unknown_variant_and_unhandled_fields_surface_in_transcript_and_events()
                         && diagnostic
                             .unhandled_field_paths
                             .iter()
-                            .any(|path| path == "record.extra_record_field")
+                            .any(|path| path == "event.record.extra_record_field")
                 })
         },
         "unknown wire transcript items",
@@ -681,7 +681,7 @@ async fn unknown_variant_and_unhandled_fields_surface_in_transcript_and_events()
                     diagnostic
                         .unhandled_field_paths
                         .iter()
-                        .any(|path| path == "record.extra_record_field")
+                        .any(|path| path == "event.record.extra_record_field")
                 })
         },
         "SessionUnknownWire events",
@@ -872,4 +872,146 @@ async fn interrogative_projection_and_response_roundtrip() {
 
     sub.shutdown().await;
     handle.shutdown().await;
+}
+
+#[test]
+fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
+    // 1. Exact live Polytoken 0.10.3 SSE frame on GET /events?after=<cursor>.
+    let live_sse = r#"{"seq":null,"emitted_at":"2026-12-14T13:52:51.301750Z","session_id":"0ge5z3-crate","event":{"revision":"108","lineage":"z2hKaeMQguQdUQZBYRBZoQ","emitted_at":"2026-12-14T13:52:51.301750Z","record":{"type":"stream_block_delta","block_id":"01a274d3-bd70-7090-b3fc-e1c0c7311d86:1","delta":" need"}}}"#;
+    let decoded =
+        pt_wire::decode_strict::<pt_wire::SyncEventEnvelope>(pt_wire::WireStreamKind::Sync, live_sse)
+            .expect("live sync event envelope decodes cleanly");
+    assert!(
+        decoded.diagnostics.is_empty(),
+        "unexpected wire diagnostics: {:?}",
+        decoded.diagnostics
+    );
+    assert_eq!(decoded.value.seq, None);
+    assert_eq!(decoded.value.session_id, "0ge5z3-crate");
+    assert_eq!(decoded.value.event.revision, "108");
+    match decoded.value.event.record {
+        pt_wire::SyncRecordKindV1::StreamBlockDelta(delta) => {
+            assert_eq!(delta.delta, " need");
+        }
+        other => panic!("expected StreamBlockDelta, got {other:?}"),
+    }
+
+    // 2. Multi-step turn in history preserves earlier tool calls AND thinking blocks when final AssistantMessage arrives.
+    let raw_items = vec![
+        json!({
+            "raw_index": 1,
+            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "prompt_id": "p-multi",
+            "emitted_at": "2026-12-14T13:52:40Z",
+            "attribution": { "provenance": "operator", "secret_coverage": "none" },
+            "body": {
+                "type": "user_message",
+                "content": { "text": "What shell does rex use?", "truncated": false }
+            }
+        }),
+        json!({
+            "raw_index": 2,
+            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "prompt_id": "p-multi",
+            "emitted_at": "2026-12-14T13:52:42Z",
+            "attribution": { "provenance": "model", "secret_coverage": "none" },
+            "body": {
+                "type": "assistant_message",
+                "blocks": [
+                    {
+                        "type": "thinking",
+                        "text": { "text": "Let me inspect src/shell.rs first.", "truncated": false }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "call-read-1",
+                        "name": "file_read",
+                        "input": { "value": { "path": "src/shell.rs" }, "truncated": false }
+                    }
+                ]
+            }
+        }),
+        json!({
+            "raw_index": 3,
+            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "prompt_id": "p-multi",
+            "emitted_at": "2026-12-14T13:52:44Z",
+            "attribution": { "provenance": "tool", "secret_coverage": "none" },
+            "body": {
+                "type": "tool_result",
+                "results": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-read-1",
+                        "is_error": false,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": { "text": "pub const DEFAULT_SHELL: &str = \"zsh\";", "truncated": false }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }),
+        json!({
+            "raw_index": 4,
+            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "prompt_id": "p-multi",
+            "emitted_at": "2026-12-14T13:52:48Z",
+            "attribution": { "provenance": "model", "secret_coverage": "none" },
+            "body": {
+                "type": "assistant_message",
+                "blocks": [
+                    {
+                        "type": "thinking",
+                        "text": { "text": "Confirmed DEFAULT_SHELL is zsh.", "truncated": false }
+                    },
+                    {
+                        "type": "text",
+                        "text": { "text": "Rex defaults to `zsh`.", "truncated": false }
+                    }
+                ]
+            }
+        }),
+        json!({
+            "raw_index": 5,
+            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "prompt_id": "p-multi",
+            "emitted_at": "2026-12-14T13:52:48Z",
+            "attribution": { "provenance": "system", "secret_coverage": "none" },
+            "body": {
+                "type": "turn_outcome_v1",
+                "prompt_id": "p-multi",
+                "ended_at": "2026-12-14T13:52:48Z",
+                "outcome": "completed"
+            }
+        }),
+    ];
+
+    let projected = pt_client::project_subagent_history("multi", &raw_items);
+    assert_eq!(projected.items.len(), 1);
+    match &projected.items[0] {
+        pt_bridge::TranscriptItem::Turn(turn) => {
+            assert_eq!(
+                turn.final_answer_markdown.as_deref(),
+                Some("Rex defaults to `zsh`.")
+            );
+            assert_eq!(
+                turn.activity_groups.len(),
+                3,
+                "expected Thinking 1 + Read shell.rs + Thinking 2, got: {:?}",
+                turn.activity_groups
+            );
+            assert_eq!(turn.activity_groups[0].label, "Thinking");
+            assert!(turn.activity_groups[1].label.contains("shell.rs"));
+            assert_eq!(
+                turn.activity_groups[1].items[0].output_text.as_deref(),
+                Some("pub const DEFAULT_SHELL: &str = \"zsh\";")
+            );
+            assert_eq!(turn.activity_groups[2].label, "Thinking");
+            assert_eq!(turn.content_order.as_ref().map(Vec::len), Some(3));
+        }
+        other => panic!("expected Turn, got {other:?}"),
+    }
 }

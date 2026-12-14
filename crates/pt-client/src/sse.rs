@@ -5,8 +5,8 @@ use std::pin::Pin;
 use futures_util::Stream;
 use futures_util::StreamExt;
 use pt_wire::{
-    decode_strict, DaemonEventEnvelope, StrictDecoded, SyncRecordV1, UnknownWireDiagnostic,
-    WireStreamKind,
+    decode_strict, DaemonEventEnvelope, StrictDecoded, SyncEventEnvelope, SyncRecordV1,
+    UnknownWireDiagnostic, WireStreamKind,
 };
 
 use crate::error::ClientError;
@@ -100,9 +100,23 @@ impl SyncEventStream {
         let Some(data) = self.reader.next_event().await? else {
             return Ok(None);
         };
-        match decode_strict::<SyncRecordV1>(WireStreamKind::Sync, &data) {
-            Ok(decoded) => Ok(Some(WireFrame::Decoded(decoded))),
-            Err(diagnostic) => Ok(Some(WireFrame::Diagnostic(diagnostic))),
+        let is_wrapped = serde_json::from_str::<serde_json::Value>(&data)
+            .ok()
+            .and_then(|v| v.as_object().map(|m| m.contains_key("event")))
+            .unwrap_or(false);
+        if is_wrapped {
+            match decode_strict::<SyncEventEnvelope>(WireStreamKind::Sync, &data) {
+                Ok(decoded) => Ok(Some(WireFrame::Decoded(StrictDecoded {
+                    value: decoded.value.event,
+                    diagnostics: decoded.diagnostics,
+                }))),
+                Err(diagnostic) => Ok(Some(WireFrame::Diagnostic(diagnostic))),
+            }
+        } else {
+            match decode_strict::<SyncRecordV1>(WireStreamKind::Sync, &data) {
+                Ok(decoded) => Ok(Some(WireFrame::Decoded(decoded))),
+                Err(diagnostic) => Ok(Some(WireFrame::Diagnostic(diagnostic))),
+            }
         }
     }
 }

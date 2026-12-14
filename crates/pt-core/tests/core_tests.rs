@@ -1453,3 +1453,106 @@ async fn req001_concurrent_poll_archive_race_same_core_relaunch_undo_and_dirty_s
     drop(reboot);
     sim_a_relaunch.shutdown().await;
 }
+
+#[tokio::test]
+async fn req002_interleaved_summary_fingerprint_slow_ssh_local_cadence_and_dev_script_port_guard() {
+    let temp = TempDir::new("req002");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let sim = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0fp")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Fingerprint session"),
+    )
+    .await
+    .expect("sim");
+    sim.write_session_files(&sessions_v1).expect("files");
+    let ctl = sim.controller();
+
+    // Configure a slow/unavailable SSH remote taking 3.5s per discovery command.
+    let mock_ssh = std::sync::Arc::new(pt_fleet::MockSshRunner::new());
+    mock_ssh.fail_next_commands("slowremote", 1000);
+    mock_ssh.set_command_delay_ms("slowremote", 3500);
+
+    let core = Core::with_ssh_runner(core_options(&state_dir, &data_dir), mock_ssh)
+        .await
+        .expect("core");
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [{ "alias": "slowremote" }]
+            }))
+            .await,
+    );
+    let mut rx = core.subscribe();
+
+    // 1. Controlled interleaving: delay /state by 350ms, start a turn so /sync/summary changes and
+    // triggers a detail read, then register a question 120ms later (AFTER pre-/sync/summary completed)
+    // with NO further daemon mutations. Attention must still surface on the next 1s local tick!
+    ctl.set_state_delay_ms(350);
+    ctl.run_scripted_turn(ScriptedTurn::default().with_prose("Step 1").leave_open());
+    tokio::time::sleep(Duration::from_millis(1120)).await;
+    let q1 = ctl.register_interrogative(pt_sim::ScriptedInterrogative::ask_user_question("Interleaved?"));
+    ctl.set_state_delay_ms(0);
+
+    let start_wait = tokio::time::Instant::now();
+    let seen_q1 = recv_until(&mut rx, |ev| {
+        ev["type"] == "sessions_updated"
+            && ev["sessions"][0]["activity"]["waiting_interrogative"]["summary"] == "Interleaved?"
+    })
+    .await;
+    assert_eq!(seen_q1["sessions"][0]["session_key"], "local:0fp");
+    assert!(
+        start_wait.elapsed() < Duration::from_millis(2600),
+        "local 1s tick must not wait on 3.5s slow SSH remote: {:?}",
+        start_wait.elapsed()
+    );
+
+    // 2. Second local tick while 3.5s slowremote is still timing out.
+    let _ = ctl.withdraw_interrogative(&q1, "done");
+    ctl.run_scripted_turn(ScriptedTurn::default().with_prose("Step 2 done"));
+    let start_wait2 = tokio::time::Instant::now();
+    let seen_done = recv_until(&mut rx, |ev| {
+        ev["type"] == "sessions_updated"
+            && ev["sessions"][0]["activity"]["waiting_interrogative"].is_null()
+            && ev["sessions"][0]["activity"]["unread_completion"] == true
+    })
+    .await;
+    assert_eq!(seen_done["sessions"][0]["session_key"], "local:0fp");
+    assert!(
+        start_wait2.elapsed() < Duration::from_millis(2600),
+        "second local tick must also complete promptly without SSH delay: {:?}",
+        start_wait2.elapsed()
+    );
+
+    // 3. dev-macos-app.sh invoked from outside the repo refuses an occupied 127.0.0.1:5173 port.
+    if let Ok(_occupied) = std::net::TcpListener::bind("127.0.0.1:5173") {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root")
+            .join("scripts/dev-macos-app.sh");
+        let output = tokio::process::Command::new("bash")
+            .arg(&script)
+            .current_dir(temp.path())
+            .output()
+            .await
+            .expect("run dev-macos-app.sh");
+        assert!(
+            !output.status.success(),
+            "dev-macos-app.sh must refuse an already-occupied port 5173"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("5173 is already in use"));
+    }
+
+    drop(core);
+    sim.shutdown().await;
+}

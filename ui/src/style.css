@@ -247,6 +247,13 @@ small svg.lucide {
 .session.chosen {
   box-shadow: inset 2px 0 var(--gold);
 }
+.session.selected {
+  background: var(--sel);
+  box-shadow: inset 2px 0 color-mix(in srgb, var(--gold) 65%, transparent);
+}
+.session.chosen.selected {
+  box-shadow: inset 2px 0 var(--gold);
+}
 .session button {
   padding: 7px 9px;
 }
@@ -812,4 +819,22 @@ article img {
   width: 1ch;
   user-select: none;
 }
+.context-menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 184px;
+  padding: 5px;
+  background: var(--box);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 12px 36px #0006;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.context-menu button {
+  width: 100%;
+  padding: 7px 10px;
+}
+
 

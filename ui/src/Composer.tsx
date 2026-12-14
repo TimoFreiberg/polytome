@@ -10,13 +10,12 @@ import {
   ArrowUp,
   MousePointer2,
   SendToBack,
-  Square,
   X,
   ImagePlus,
 } from "lucide-solid";
 import type { Live } from "./live";
 import type { SessionViewSnapshot } from "./bridge-contract";
-import { local } from "./model";
+import { local, persist } from "./model";
 import type { StripActions } from "./Strip";
 import { Point, type Reference, serialize } from "./point";
 import {
@@ -35,14 +34,21 @@ export function Composer(p: {
 }) {
   const id = p.view.session_key,
     key = "draft:" + id,
+    histKey = "prompt-history:" + id,
     initial = local<DraftPayload>(key, { parts: [], images: [] }),
     call = p.client.call,
     writeDraftStore = (sessionKey: string, value: DraftPayload | null) =>
       p.client.putStore("prompt_drafts", sessionKey, value);
   let el!: HTMLDivElement,
     file!: HTMLInputElement,
-    range: Range | undefined;
+    range: Range | undefined,
+    historyIdx = -1,
+    stashedDraft: DraftPayload | null = null,
+    applyingHistory = false;
   const [images, setImages] = createSignal<DraftImage[]>(initial.images),
+    [localSent, setLocalSent] = createSignal<string[]>(
+      local<string[]>(histKey, []),
+    ),
     [status, info] = createSignal(""),
     [sending, wait] = createSignal(false),
     [suggestions, suggest] = createSignal<string[]>([]),
@@ -106,13 +112,107 @@ export function Composer(p: {
         refs.has(n.dataset.uid)
       )
         list.push(refs.get(n.dataset.uid)!);
-      else {
-        if (n.nodeName === "BR" || n.nodeName === "DIV") list.push("\n");
+      else if (n.nodeName === "BR") list.push("\n");
+      else if (n.nodeName === "DIV" || n.nodeName === "P") {
+        if (list.length > 0) list.push("\n");
+        if (n.childNodes.length === 1 && n.firstChild?.nodeName === "BR") {
+          if (list.length === 0 && n.nextSibling) list.push("");
+          return;
+        }
+        n.childNodes.forEach(read);
+      } else {
         n.childNodes.forEach(read);
       }
     }
     el.childNodes.forEach(read);
     return list;
+  }
+  function promptHistory(): string[] {
+    const out: string[] = [];
+    const pushUnique = (raw: string | undefined | null) => {
+      const text = raw?.trim();
+      if (text && out[out.length - 1] !== text) out.push(text);
+    };
+    for (const item of p.view.transcript) {
+      if (item.kind === "turn") pushUnique(item.user_prompt?.text);
+    }
+    for (const item of localSent()) pushUnique(item);
+    return out;
+  }
+  function applyDraftToDom(payload: DraftPayload) {
+    applyingHistory = true;
+    try {
+      el.replaceChildren();
+      refs.clear();
+      setImages(payload.images);
+      for (const part of payload.parts) {
+        el.append(
+          typeof part === "string" ? document.createTextNode(part) : chip(part),
+        );
+      }
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      r.collapse(false);
+      const sel = getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(r);
+      range = r.cloneRange();
+      save();
+    } finally {
+      applyingHistory = false;
+    }
+  }
+  function hasLineBreakAroundCaret(dir: "before" | "after"): boolean {
+    if (!content().includes("\n")) return false;
+    const sel = getSelection();
+    if (!sel || !sel.rangeCount) return false;
+    if (!sel.isCollapsed) return true;
+    const caret = sel.getRangeAt(0);
+    if (!el.contains(caret.startContainer)) return false;
+    const slice = document.createRange();
+    slice.selectNodeContents(el);
+    if (dir === "before") {
+      slice.setEnd(caret.startContainer, caret.startOffset);
+    } else {
+      slice.setStart(caret.endContainer, caret.endOffset);
+    }
+    const frag = slice.cloneContents();
+    if (frag.querySelector("br, div, p")) {
+      // An empty trailing wrapper with no text doesn't represent a line break.
+      const text = frag.textContent || "";
+      if (text.length > 0 || frag.querySelectorAll("br, div, p").length > 1)
+        return true;
+      const single = frag.querySelector("br, div, p");
+      if (single?.nodeName === "BR") return true;
+    }
+    return (frag.textContent || "").includes("\n");
+  }
+  function stepPromptHistory(delta: -1 | 1): boolean {
+    const entries = promptHistory();
+    if (!entries.length) return false;
+    if (delta === -1) {
+      if (historyIdx < 0) {
+        stashedDraft = { parts: parts(), images: [...images()] };
+        historyIdx = entries.length - 1;
+      } else if (historyIdx > 0) {
+        historyIdx -= 1;
+      } else {
+        return true;
+      }
+      applyDraftToDom({ parts: [entries[historyIdx]], images: images() });
+      return true;
+    }
+    if (historyIdx < 0) return false;
+    if (historyIdx < entries.length - 1) {
+      historyIdx += 1;
+      applyDraftToDom({ parts: [entries[historyIdx]], images: images() });
+      return true;
+    }
+    const restorePayload = stashedDraft ?? { parts: [], images: images() };
+    historyIdx = -1;
+    stashedDraft = null;
+    applyDraftToDom(restorePayload);
+    return true;
   }
   function syncContent(): DraftPayload {
     const value: DraftPayload = { parts: parts(), images: images() };
@@ -131,6 +231,8 @@ export function Composer(p: {
   function clearMounted() {
     if (el) el.replaceChildren();
     range = undefined;
+    historyIdx = -1;
+    stashedDraft = null;
     refs.clear();
     setImages([]);
     update("");
@@ -178,7 +280,42 @@ export function Composer(p: {
       );
     syncContent();
     document.addEventListener("selectionchange", remember);
-    onCleanup(() => document.removeEventListener("selectionchange", remember));
+    const onWindowKey = (e: KeyboardEvent) => {
+      if (
+        e.isComposing ||
+        e.defaultPrevented ||
+        e.repeat ||
+        e.key !== "Escape"
+      )
+        return;
+      if (
+        document.querySelector(
+          '.overlay, .toast, .pin, .context-menu, [title="Close overview"], [title="Restore panes"]',
+        )
+      )
+        return;
+      if (
+        e.target instanceof HTMLElement &&
+        e.target.closest(".settings, input, textarea, select")
+      )
+        return;
+      if (suggestions().length) {
+        e.preventDefault();
+        suggest([]);
+        return;
+      }
+      if (active()) {
+        e.preventDefault();
+        void call({ type: "cancel_turn", session_key: id }).catch((err) =>
+          info(String(err)),
+        );
+      }
+    };
+    window.addEventListener("keydown", onWindowKey);
+    onCleanup(() => {
+      document.removeEventListener("selectionchange", remember);
+      window.removeEventListener("keydown", onWindowKey);
+    });
   });
   async function attach(files: FileList | null) {
     for (const f of Array.from(files || [])) {
@@ -234,9 +371,34 @@ export function Composer(p: {
     insert(name.slice(last.length) + " ");
     suggest([]);
   }
-  async function command(text: string) {
-    const [raw, ...words] = text.split(/\s+/),
+  async function deliverGuiFeedback(rawBody: string): Promise<boolean> {
+    if (!p.client.boot.dev_ui_feedback_enabled) {
+      throw Error("GUI feedback mode is disabled in this build.");
+    }
+    if (images().length > 0) {
+      info(
+        "Remove attached images before sending UI feedback, or send as a session prompt.",
+      );
+      return false;
+    }
+    const preserved = rawBody.replace(/^\n+|\s+$/g, "");
+    if (!preserved) {
+      info("Point at UI elements (⌘⇧C) or type notes first, then press ⌘⇧↵.");
+      return false;
+    }
+    const saved = await call({
+      type: "submit_gui_feedback",
+      text: preserved,
+      context: id + " (" + (p.view.header.title || "session") + ")",
+    });
+    info("Sent to GUI builder inbox · " + saved.saved_path);
+    return true;
+  }
+  async function command(rawText: string) {
+    const trimmed = rawText.trim(),
+      [raw, ...words] = trimmed.split(/\s+/),
       arg = words.join(" "),
+      rawBody = rawText.replace(/^\s*\S+[ \t]*\n?/, ""),
       cmd =
         p.client.boot.slash_commands.find(
           (s) => s.canonical === raw || s.aliases.includes(raw),
@@ -374,19 +536,8 @@ export function Composer(p: {
       case "/rewind":
         info("Use Rewind on the prompt to return to.");
         break;
-      case "/gui-feedback": {
-        if (!arg) {
-          info("Point at UI elements or add notes after /gui-feedback.");
-          return false;
-        }
-        const saved = await call({
-          type: "submit_gui_feedback",
-          text: arg,
-          context: id + " (" + (p.view.header.title || "session") + ")",
-        });
-        info("Sent to GUI builder inbox · " + saved.saved_path);
-        break;
-      }
+      case "/gui-feedback":
+        return await deliverGuiFeedback(rawBody);
       default:
         throw Error("Unsupported command " + raw);
     }
@@ -395,23 +546,19 @@ export function Composer(p: {
   async function sendGuiFeedback() {
     if (sending() || !p.client.boot.dev_ui_feedback_enabled) return;
     syncContent();
-    const text = content().trim();
-    if (!text) {
-      info("Point at UI elements (⌘⇧C) or type notes first, then press ⌘⇧↵.");
-      return;
-    }
+    const raw = content();
     const draft = crypto.randomUUID();
     recordDraftSubmission(id, draft);
     wait(true);
     info("");
     try {
-      await call({
-        type: "submit_gui_feedback",
-        text,
-        context: id + " (" + (p.view.header.title || "session") + ")",
-      });
+      if (!(await deliverGuiFeedback(raw))) {
+        cancelDraftSubmission(id, draft);
+        return;
+      }
+      historyIdx = -1;
+      stashedDraft = null;
       reconcileAcceptedDraft(id, draft, writeDraftStore);
-      info("Sent to GUI builder inbox");
     } catch (e) {
       cancelDraftSubmission(id, draft);
       info(String(e));
@@ -422,7 +569,8 @@ export function Composer(p: {
   async function send() {
     if (sending()) return;
     syncContent();
-    const text = content().trim();
+    const raw = content(),
+      text = raw.trim();
     if (!text && !images().length) return;
     const draft = crypto.randomUUID();
     recordDraftSubmission(id, draft);
@@ -430,7 +578,7 @@ export function Composer(p: {
     info("");
     try {
       if (text.startsWith("/")) {
-        if (!(await command(text))) {
+        if (!(await command(raw))) {
           cancelDraftSubmission(id, draft);
           return;
         }
@@ -457,6 +605,16 @@ export function Composer(p: {
           throw Error("Unconfirmed prompt. Check the session before retrying.");
         }
       }
+      if (text && !/^\/gui-feedback(?:\s|$)/.test(text)) {
+        const nextHistory = [
+          ...localSent().filter((_, i, a) => i < a.length - 1 || a[i] !== text),
+          text,
+        ].slice(-100);
+        setLocalSent(nextHistory);
+        persist(histKey, nextHistory);
+      }
+      historyIdx = -1;
+      stashedDraft = null;
       reconcileAcceptedDraft(id, draft, writeDraftStore);
     } catch (e) {
       cancelDraftSubmission(id, draft);
@@ -537,7 +695,13 @@ export function Composer(p: {
         role="textbox"
         aria-label="Message session"
         ref={el}
-        onInput={save}
+        onInput={() => {
+          if (!applyingHistory) {
+            historyIdx = -1;
+            stashedDraft = null;
+          }
+          save();
+        }}
         onDrop={(e) => e.preventDefault()}
         onPaste={(e) => {
           e.preventDefault();
@@ -552,8 +716,36 @@ export function Composer(p: {
         onKeyDown={(e) => {
           if (e.isComposing) return;
           if (e.key === "Escape") {
-            suggest([]);
+            if (suggestions().length) {
+              e.preventDefault();
+              e.stopPropagation();
+              suggest([]);
+            }
             return;
+          }
+          if (
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            !e.shiftKey &&
+            !suggestions().length
+          ) {
+            if (e.key === "ArrowUp" && !hasLineBreakAroundCaret("before")) {
+              if (stepPromptHistory(-1)) {
+                e.preventDefault();
+                return;
+              }
+            }
+            if (
+              e.key === "ArrowDown" &&
+              historyIdx >= 0 &&
+              !hasLineBreakAroundCaret("after")
+            ) {
+              if (stepPromptHistory(1)) {
+                e.preventDefault();
+                return;
+              }
+            }
           }
           if (e.key === "Tab" && suggestions().length) {
             e.preventDefault();
@@ -615,18 +807,6 @@ export function Composer(p: {
         >
           {p.view.header.active_model} {p.view.header.reasoning_effort}
         </button>
-        <Show when={active()}>
-          <button
-            title="Cancel turn"
-            onClick={() =>
-              call({ type: "cancel_turn", session_key: id }).catch((e) =>
-                info(String(e)),
-              )
-            }
-          >
-            <Square />
-          </button>
-        </Show>
         <button
           class="primary"
           disabled={sending()}

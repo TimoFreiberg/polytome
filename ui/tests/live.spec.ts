@@ -375,3 +375,326 @@ test("job stream switch, refresh, and annotation bind strictly to displayed stre
   expect(sent.text).toContain("> OUTPUT-stderr-v1");
   expect(sent.text).not.toContain("stdout");
 });
+test("gui feedback button, hotkey, and slash command preserve multiline annotations, guard images, and handle errors/edits", async ({
+  page: p,
+}) => {
+  const feedbackCalls: Array<{ text: string; context?: string }> = [];
+  let failFeedback = false;
+  let feedbackDelayMs = 0;
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage(async (m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true, saved: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: true,
+        };
+      if (req.type === "subscribe_session") data = view;
+      if (req.type === "submit_gui_feedback") {
+        if (feedbackDelayMs > 0)
+          await new Promise((r) => setTimeout(r, feedbackDelayMs));
+        if (failFeedback) {
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: { code: "io_error", message: "disk full" },
+              },
+            }),
+          );
+          return;
+        }
+        feedbackCalls.push({ text: req.text, context: req.context });
+        data = { saved_path: "/tmp/test-feedback.md" };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+  await p.goto("/?pt_token=test");
+  const edit = p.locator("[data-composer]");
+
+  // 1. Slash command preserves multiline annotation boundaries and code indentation.
+  const multiline =
+    "/gui-feedback [Shell.tsx:12]\n> sidebar row\n  keep 2-space indent\n\n[Composer.tsx:88]\n> button";
+  await edit.fill(multiline);
+  await p.getByTitle("Send", { exact: true }).click();
+  expect(feedbackCalls.length).toBe(1);
+  expect(feedbackCalls[0].text).toBe(
+    "[Shell.tsx:12]\n> sidebar row\n  keep 2-space indent\n\n[Composer.tsx:88]\n> button",
+  );
+  await expect(edit).toHaveText("");
+
+  // 2. Attached image rejects feedback write and preserves both draft text and image.
+  const png1x1 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await p.locator('input[type="file"]').setInputFiles({
+    name: "shot.png",
+    mimeType: "image/png",
+    buffer: png1x1,
+  });
+  await edit.fill("Note with screenshot");
+  await p.locator("[data-gui-feedback]").click();
+  expect(feedbackCalls.length).toBe(1);
+  await expect(p.locator(".notice")).toContainText("Remove attached images");
+  await expect(edit).toHaveText("Note with screenshot");
+  await expect(p.getByTitle("Remove image")).toHaveCount(1);
+  await p.getByTitle("Remove image").click();
+
+  // 3. Failed write keeps draft intact; recovery via hotkey succeeds.
+  failFeedback = true;
+  await p.locator("[data-gui-feedback]").click();
+  await expect(p.locator(".notice")).toContainText("disk full");
+  await expect(edit).toHaveText("Note with screenshot");
+
+  failFeedback = false;
+  await edit.focus();
+  await p.keyboard.press("Meta+Shift+Enter");
+  await expect(edit).toHaveText("");
+  expect(feedbackCalls.length).toBe(2);
+  expect(feedbackCalls[1].text).toBe("Note with screenshot");
+
+  // 4. Editing a newer draft while feedback write is in flight preserves the newer draft.
+  feedbackDelayMs = 450;
+  await edit.fill("Batch one");
+  await p.locator("[data-gui-feedback]").click();
+  await edit.fill("Batch two still typing");
+  await p.waitForTimeout(600);
+  expect(feedbackCalls.length).toBe(3);
+  expect(feedbackCalls[2].text).toBe("Batch one");
+  await expect(edit).toHaveText("Batch two still typing");
+});
+
+test("system_notice markers fold into turn summary with readable body and persist expansion across snapshot replace", async ({
+  page: p,
+}) => {
+  let emit = (_event: unknown) => {};
+  const richTranscript = [
+    {
+      kind: "lifecycle_marker",
+      id: "m-created",
+      marker_type: "system_notice",
+      label: "created",
+      detail: { kind: "created" },
+    },
+    {
+      kind: "lifecycle_marker",
+      id: "m-repo",
+      marker_type: "system_notice",
+      label: "Repository status",
+      detail: { reason: "git_status", body: "Branch: main\nClean working tree" },
+    },
+    turn,
+    {
+      kind: "lifecycle_marker",
+      id: "m-ref",
+      marker_type: "system_notice",
+      rewind_target_id: "t1",
+      label: "File reference: bin/update",
+      detail: { reason: "file_ref", body: "#!/usr/bin/env zsh\ncargo sweep" },
+    },
+    {
+      kind: "lifecycle_marker",
+      id: "m-resume-dir",
+      marker_type: "system_notice",
+      label: "Resumed from a different directory",
+      detail: {
+        reason: "resumed_from_different_directory",
+        slug: null,
+        body: "Session project root: /Users/timo/dotfiles\nDirectory the session was resumed from: /",
+      },
+    },
+    {
+      kind: "lifecycle_marker",
+      id: "m-compact",
+      marker_type: "compaction",
+      label: "Context compacted",
+      detail: { summary: "Compacted 12 messages" },
+    },
+  ];
+  const richView = { ...view, transcript: richTranscript };
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      if (req.type === "subscribe_session") data = richView;
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  // Non-system_notice marker ("Context compacted") remains top-level, while system_notice cards are hidden inside turn summary.
+  await expect(p.getByText("Context compacted")).toBeVisible();
+  await expect(
+    p.getByText("Resumed from a different directory"),
+  ).toHaveCount(0);
+  await expect(p.getByText("File reference: bin/update")).toHaveCount(0);
+
+  // Expanding turn summary reveals "Context · 4 items" collapsed by default.
+  await p.locator(".duration").click();
+  const contextSummary = p.locator("summary", { hasText: "Context · 4 items" });
+  await expect(contextSummary).toBeVisible();
+  await contextSummary.click();
+  const resumedSummary = p.locator("summary", {
+    hasText: "Resumed from a different directory",
+  });
+  await expect(resumedSummary).toBeVisible();
+  await resumedSummary.click();
+  await expect(
+    p.locator("pre", { hasText: "Session project root: /Users/timo/dotfiles" }),
+  ).toBeVisible();
+
+  // Snapshot replacement keeps the turn expanded.
+  emit({
+    type: "session_snapshot_replaced",
+    session_key: "local:a",
+    reason: "resync",
+    snapshot: richView,
+  });
+  await expect(
+    p.locator("summary", { hasText: "Context · 4 items" }),
+  ).toBeVisible();
+});
+
+test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/ArrowDown cycles prompt history", async ({
+  page: p,
+}) => {
+  const calls: Array<Record<string, unknown>> = [];
+  const activeTurn = {
+    ...turn,
+    completion: { state: "in_progress", started_at_ms: Date.now() },
+  };
+  const activeView = {
+    ...view,
+    transcript: [activeTurn],
+    queued_inputs: [{ queue_item_id: "q1", preview: "Run cargo test next" }],
+  };
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      let data: unknown = { applied: true, saved: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: [{ ...session, activity: { busy: true } }],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      if (req.type === "subscribe_session") data = activeView;
+      if (req.type === "send_prompt")
+        data = {
+          client_draft_id: req.client_draft_id,
+          disposition: "queued",
+        };
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.getByText("Run cargo test next")).toBeVisible();
+  await expect(p.getByTitle("Cancel turn")).toHaveCount(0);
+
+  const edit = p.locator("[data-composer]");
+  await edit.focus();
+  await p.keyboard.press("Escape");
+  await expect
+    .poll(() => calls.some((c) => c.type === "cancel_turn"))
+    .toBe(true);
+
+  // Send a new prompt, then use ArrowUp/ArrowDown to recall history and restore stashed draft.
+  await edit.fill("Follow-up prompt");
+  await p.getByTitle("Send", { exact: true }).click();
+  await expect(edit).toHaveText("");
+
+  await edit.fill("Unfinished draft");
+  // Move caret to single-line draft and press ArrowUp twice -> "Follow-up prompt", then "What changed?", then ArrowDown twice -> "Unfinished draft".
+  await edit.focus();
+  await p.keyboard.press("ArrowUp");
+  await expect(edit).toHaveText("Follow-up prompt");
+  await p.keyboard.press("ArrowUp");
+  await expect(edit).toHaveText("What changed?");
+  await p.keyboard.press("ArrowDown");
+  await expect(edit).toHaveText("Follow-up prompt");
+  await p.keyboard.press("ArrowDown");
+  await expect(edit).toHaveText("Unfinished draft");
+});
+
+test("sidebar shift-click range selection and right-click mass-archive", async ({
+  page: p,
+}) => {
+  const archivedKeys: string[] = [];
+  let sessionsList = [
+    { ...session, session_key: "local:s1", session_id: "s1", title: "Alpha" },
+    { ...session, session_key: "local:s2", session_id: "s2", title: "Beta" },
+    { ...session, session_key: "local:s3", session_id: "s3", title: "Gamma" },
+    { ...session, session_key: "local:s4", session_id: "s4", title: "Delta" },
+  ];
+  let emit = (_event: unknown) => {};
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true, saved: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: sessionsList,
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      if (req.type === "subscribe_session")
+        data = { ...view, session_key: req.session_key };
+      if (req.type === "archive_session") {
+        archivedKeys.push(req.session_key);
+        sessionsList = sessionsList.filter(
+          (s) => s.session_key !== req.session_key,
+        );
+        emit({
+          type: "sessions_updated",
+          sessions: sessionsList,
+          archived_recent: [],
+        });
+        data = { archived: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.locator(".session button.fill", { hasText: "Alpha" }).click();
+  await p
+    .locator(".session button.fill", { hasText: "Gamma" })
+    .click({ modifiers: ["Shift"] });
+  await expect(p.locator(".session.selected")).toHaveCount(3);
+
+  await p
+    .locator(".session", { hasText: "Beta" })
+    .click({ button: "right" });
+  const archiveItem = p.getByRole("menuitem", {
+    name: "Archive 3 sessions",
+  });
+  await expect(archiveItem).toBeVisible();
+  await archiveItem.click();
+
+  await expect(p.locator(".session")).toHaveCount(1);
+  expect(archivedKeys).toEqual(["local:s1", "local:s2", "local:s3"]);
+  await expect(p.locator(".session")).toContainText("Delta");
+});

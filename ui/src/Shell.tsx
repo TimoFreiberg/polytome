@@ -91,6 +91,14 @@ export function Shell(p: {
     [alert, notify] = createSignal(""),
     [undo, allow] = createSignal(""),
     [confirm, arm] = createSignal<Session>(),
+    [confirmBatch, armBatch] = createSignal<Session[]>(),
+    [selected, setSelected] = createSignal<string[]>([]),
+    [anchor, setAnchor] = createSignal(""),
+    [ctxMenu, setCtxMenu] = createSignal<{
+      x: number;
+      y: number;
+      ids: string[];
+    } | null>(null),
     [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>([]),
     [historyNote, setHistoryNote] = createSignal(""),
     [hostAlias, setHostAlias] = createSignal(""),
@@ -102,6 +110,13 @@ export function Shell(p: {
     groups = createMemo(() => [
       ...new Set(c.sessions().map((x) => x.host + " / " + x.project)),
     ]),
+    visibleSessions = createMemo(() =>
+      groups()
+        .filter((g) => !fold().includes(g))
+        .flatMap((g) =>
+          c.sessions().filter((x) => x.host + " / " + x.project === g),
+        ),
+    ),
     themes = createMemo<ThemeOption[]>(() => {
       const list = c.themes?.() ?? [];
       return list.length
@@ -199,6 +214,7 @@ export function Shell(p: {
   function clear() {
     clearTimeout(timer);
     arm(undefined);
+    armBatch(undefined);
     notify("");
     allow("");
   }
@@ -217,6 +233,141 @@ export function Shell(p: {
     requestAnimationFrame(() =>
       document.querySelector<HTMLInputElement>(".modal input")?.focus(),
     );
+  }
+  async function archiveBatch(targetIds: string[], forceConfirmed = false) {
+    setCtxMenu(null);
+    if (pending()) return;
+    const targets = c.sessions().filter((s) => targetIds.includes(s.id));
+    if (!targets.length) return;
+    if (targets.length === 1 && !forceConfirmed) {
+      setSelected([]);
+      return archive(targets[0]);
+    }
+    const busyTargets = targets.filter(busy);
+    if (busyTargets.length > 0 && !forceConfirmed) {
+      if (
+        !confirmBatch() ||
+        confirmBatch()!.map((s) => s.id).join(",") !==
+          targets.map((s) => s.id).join(",")
+      ) {
+        note(
+          "Stop and archive " +
+            targets.length +
+            " sessions (" +
+            busyTargets.length +
+            " active)?",
+          6000,
+        );
+        armBatch(targets);
+        armedAt = performance.now();
+        return;
+      }
+      if (performance.now() - armedAt < 400) return;
+    }
+    const removing = new Set(targets.map((t) => t.id));
+    const wasCurrentRemoved = !!current() && removing.has(current()!.id);
+    const rows = c.sessions();
+    const fallbackNext =
+      history.find((v) => !removing.has(v) && rows.some((r) => r.id === v)) ??
+      rows.find((r) => !removing.has(r.id))?.id ??
+      "";
+    clear();
+    stop(targets[0].id);
+    let archivedCount = 0;
+    let lastArchivedId = "";
+    let firstError = "";
+    try {
+      for (const target of targets) {
+        try {
+          await c.archive(target.id, forceConfirmed || busy(target));
+          archivedCount += 1;
+          lastArchivedId = target.id;
+        } catch (err) {
+          if (!firstError) firstError = String(err);
+        }
+      }
+      setSelected((prev) =>
+        prev.filter((sid) => c.sessions().some((r) => r.id === sid)),
+      );
+      if (
+        wasCurrentRemoved &&
+        (!id() ||
+          removing.has(id()) ||
+          !c.sessions().some((r) => r.id === id()))
+      ) {
+        go(fallbackNext);
+      }
+      if (firstError) {
+        note(
+          "Archived " +
+            archivedCount +
+            "/" +
+            targets.length +
+            " sessions. " +
+            firstError,
+          10000,
+        );
+      } else if (archivedCount === 1) {
+        const only = targets.find((t) => t.id === lastArchivedId);
+        note("Archived “" + (only?.title || "session") + "”");
+        allow(lastArchivedId);
+      } else if (archivedCount > 1) {
+        note("Archived " + archivedCount + " sessions");
+      }
+    } finally {
+      stop("");
+    }
+  }
+  function onSessionClick(e: MouseEvent, x: Session) {
+    setCtxMenu(null);
+    if (e.shiftKey) {
+      e.preventDefault();
+      const list = visibleSessions();
+      const baseId = anchor() || current()?.id || x.id;
+      const a = list.findIndex((s) => s.id === baseId);
+      const b = list.findIndex((s) => s.id === x.id);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a <= b ? [a, b] : [b, a];
+        setSelected(list.slice(lo, hi + 1).map((s) => s.id));
+        if (!anchor()) setAnchor(baseId);
+      } else {
+        setSelected([x.id]);
+        setAnchor(x.id);
+      }
+      return;
+    }
+    if (e.metaKey || e.ctrlKey) {
+      e.preventDefault();
+      const seed = selected().length
+        ? selected()
+        : current()
+          ? [current()!.id]
+          : [];
+      const next = seed.includes(x.id)
+        ? seed.filter((sid) => sid !== x.id)
+        : [...seed, x.id];
+      setSelected(next);
+      setAnchor(x.id);
+      return;
+    }
+    setSelected([]);
+    setAnchor(x.id);
+    go(x.id);
+  }
+  function onSessionContextMenu(e: MouseEvent, x: Session) {
+    e.preventDefault();
+    const cur = selected();
+    const targetIds =
+      cur.length > 0 && cur.includes(x.id) ? cur : [x.id];
+    if (!cur.includes(x.id)) {
+      setSelected([x.id]);
+      setAnchor(x.id);
+    }
+    setCtxMenu({
+      x: Math.max(8, Math.min(e.clientX, innerWidth - 220)),
+      y: Math.max(8, Math.min(e.clientY, innerHeight - 100)),
+      ids: targetIds,
+    });
   }
   function go(next: string) {
     let prev = current()?.id;
@@ -334,14 +485,28 @@ export function Shell(p: {
   function key(e: KeyboardEvent) {
     if (e.isComposing || e.defaultPrevented) return;
     if (e.key === "Escape") {
-      if (confirm() || modal() || alert()) {
+      if (ctxMenu()) {
+        e.preventDefault();
+        setCtxMenu(null);
+        return;
+      }
+      if (confirm() || confirmBatch() || modal() || alert()) {
+        e.preventDefault();
         dialog();
         return;
       }
-      (
+      const paneBtn =
         document.querySelector<HTMLButtonElement>('[title="Close overview"]') ??
-        document.querySelector<HTMLButtonElement>('[title="Restore panes"]')
-      )?.click();
+        document.querySelector<HTMLButtonElement>('[title="Restore panes"]');
+      if (paneBtn) {
+        e.preventDefault();
+        paneBtn.click();
+        return;
+      }
+      if (selected().length > 0) {
+        e.preventDefault();
+        setSelected([]);
+      }
       return;
     }
     const a = record();
@@ -380,16 +545,27 @@ export function Shell(p: {
     act(action);
   }
   const blur = () => {
-    if (confirm()) clear();
+    if (confirm() || confirmBatch()) clear();
+    setCtxMenu(null);
+  };
+  const closeMenu = (e: PointerEvent) => {
+    if (
+      ctxMenu() &&
+      !(e.target instanceof Element && e.target.closest(".context-menu"))
+    ) {
+      setCtxMenu(null);
+    }
   };
   onMount(() => {
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
+    window.addEventListener("pointerdown", closeMenu);
   });
   onCleanup(() => {
     clear();
     window.removeEventListener("keydown", key);
     window.removeEventListener("blur", blur);
+    window.removeEventListener("pointerdown", closeMenu);
   });
   return (
     <div
@@ -465,9 +641,16 @@ export function Shell(p: {
                         {(x) => (
                           <div
                             class="session row"
-                            classList={{ chosen: current()?.id === x.id }}
+                            classList={{
+                              chosen: current()?.id === x.id,
+                              selected: selected().includes(x.id),
+                            }}
+                            onContextMenu={(e) => onSessionContextMenu(e, x)}
                           >
-                            <button class="fill" onClick={() => go(x.id)}>
+                            <button
+                              class="fill"
+                              onClick={(e) => onSessionClick(e, x)}
+                            >
                               <span class="state">
                                 {x.waiting ? (
                                   <CircleHelp class="gold" />
@@ -548,6 +731,21 @@ export function Shell(p: {
               {(x) => (
                 <button class="danger" onClick={() => archive(x())}>
                   Stop &amp; archive　{pretty(binding("archive"))}
+                </button>
+              )}
+            </Show>
+            <Show when={confirmBatch()}>
+              {(batch) => (
+                <button
+                  class="danger"
+                  onClick={() =>
+                    void archiveBatch(
+                      batch().map((s) => s.id),
+                      true,
+                    )
+                  }
+                >
+                  Stop &amp; archive {batch().length} sessions
                 </button>
               )}
             </Show>
@@ -788,6 +986,38 @@ export function Shell(p: {
             </Show>
           </div>
         </div>
+      </Show>
+      <Show when={ctxMenu()}>
+        {(menu) => (
+          <div
+            class="context-menu"
+            role="menu"
+            style={{ left: menu().x + "px", top: menu().y + "px" }}
+          >
+            <button
+              role="menuitem"
+              disabled={!!pending()}
+              onClick={() => void archiveBatch(menu().ids)}
+            >
+              <Archive />
+              {menu().ids.length > 1
+                ? "Archive " + menu().ids.length + " sessions"
+                : "Archive session"}
+            </button>
+            <Show when={menu().ids.length > 1}>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setSelected([]);
+                  setCtxMenu(null);
+                }}
+              >
+                <X />
+                Clear selection
+              </button>
+            </Show>
+          </div>
+        )}
       </Show>
     </div>
   );

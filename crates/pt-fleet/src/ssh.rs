@@ -269,6 +269,7 @@ struct MockHostState {
     tunnel_map: HashMap<u16, u16>,
     fail_next_tunnels: usize,
     fail_next_commands: usize,
+    command_delay_ms: u64,
 }
 
 /// Deterministic `SshRunner` that keeps remote sessions and credentials in memory and
@@ -312,6 +313,10 @@ impl MockSshRunner {
 
     pub fn fail_next_commands(&self, alias: &str, count: usize) {
         self.with_host(alias, |host| host.fail_next_commands = count);
+    }
+
+    pub fn set_command_delay_ms(&self, alias: &str, delay_ms: u64) {
+        self.with_host(alias, |host| host.command_delay_ms = delay_ms);
     }
 
     pub fn remove_session(&self, alias: &str, session_id: &str) {
@@ -404,6 +409,16 @@ impl SshRunner for MockSshRunner {
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
         Box::pin(async move {
             validate_ssh_alias(alias)?;
+            let cmd_delay = {
+                let hosts = self
+                    .hosts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                hosts.get(alias).map(|h| h.command_delay_ms).unwrap_or(0)
+            };
+            if cmd_delay > 0 {
+                tokio::time::sleep(Duration::from_millis(cmd_delay)).await;
+            }
             let mut hosts = self
                 .hosts
                 .lock()

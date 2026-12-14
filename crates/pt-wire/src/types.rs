@@ -100,7 +100,7 @@ impl WireStrict for DaemonEventEnvelope {
     }
 }
 
-/// Ordered cursor-replayed SSE frame delivered on `GET /events?after=<cursor>`.
+/// Ordered cursor-replayed payload carried inside `SyncEventEnvelope.event` on `GET /events?after=<cursor>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncRecordV1 {
     pub revision: String,
@@ -122,6 +122,33 @@ impl WireStrict for SyncRecordV1 {
         collector.record_unknown_fields(prefix, &self.unknown_fields);
         let record_path = join_field_path(prefix, "record");
         self.record.collect_issues(&record_path, collector);
+    }
+}
+
+/// SSE outer envelope delivered on `GET /events?after=<cursor>`.
+/// Top-level carries `seq` (typically `null` on sync stream), `emitted_at`, `session_id`, and `event` (`SyncRecordV1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncEventEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    pub emitted_at: String,
+    pub session_id: String,
+    pub event: SyncRecordV1,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl WireStrict for SyncEventEnvelope {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        if collector.primary_emitted_at.is_none() {
+            collector.primary_emitted_at = Some(self.emitted_at.clone());
+        }
+        if collector.primary_wire_type.is_none() {
+            collector.primary_wire_type = self.event.record.wire_type().map(ToOwned::to_owned);
+        }
+        collector.record_unknown_fields(prefix, &self.unknown_fields);
+        let event_path = join_field_path(prefix, "event");
+        self.event.collect_issues(&event_path, collector);
     }
 }
 
