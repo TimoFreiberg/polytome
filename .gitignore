@@ -1,0 +1,8 @@
+.workspaces/
+node_modules/
+target/
+dist/
+src-tauri/gen/
+test-results/
+playwright-report/
+.DS_Store
