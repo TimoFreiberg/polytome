@@ -759,6 +759,7 @@ struct SimState {
     turn_generation: u64,
     active_blocks: Vec<PublicBlockV1>,
     queue_items: Vec<PublicQueuedInputV1>,
+    queue_full_payloads: HashMap<String, (String, Vec<Value>)>,
     queue_revision: u64,
     pending_interrogatives: BTreeMap<String, PendingInterrogative>,
     last_interrogative_response: Option<(String, Value)>,
@@ -2062,6 +2063,7 @@ impl SimDaemon {
             turn_generation: 0,
             active_blocks: Vec::new(),
             queue_items: Vec::new(),
+            queue_full_payloads: HashMap::new(),
             queue_revision: 0,
             pending_interrogatives: BTreeMap::new(),
             last_interrogative_response: None,
@@ -3127,6 +3129,15 @@ async fn post_prompt(
                 image_count,
                 unknown_fields: BTreeMap::new(),
             };
+            let serialized_images: Vec<Value> = request
+                .images
+                .iter()
+                .filter_map(|img| serde_json::to_value(img).ok())
+                .collect();
+            st.queue_full_payloads.insert(
+                item_id.clone(),
+                (request.content.clone(), serialized_images),
+            );
             st.queue_items.push(queued_input.clone());
             st.queue_revision += 1;
             let queue_revision = st.queue_revision.to_string();
@@ -4227,9 +4238,35 @@ async fn post_turn_background_current_tool(State(shared): State<Arc<SimShared>>)
     )
 }
 
-async fn delete_turn_input_newest(State(shared): State<Arc<SimShared>>) -> Response {
+async fn delete_turn_input_newest(
+    State(shared): State<Arc<SimShared>>,
+    body: Option<Json<Value>>,
+) -> Response {
     let mut st = shared.state();
+    if let Some(expected_rev) = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("expected_queue_revision"))
+        .and_then(Value::as_u64)
+    {
+        if expected_rev != st.queue_revision {
+            return json_response(
+                StatusCode::CONFLICT,
+                &json!({
+                    "code": "queue_revision_conflict",
+                    "message": format!(
+                        "stale queue revision: expected {expected_rev}, current {}",
+                        st.queue_revision
+                    ),
+                    "expected_revision": expected_rev,
+                    "current_revision": st.queue_revision,
+                }),
+            );
+        }
+    }
     let dequeued = st.queue_items.pop();
+    let full_payload = dequeued
+        .as_ref()
+        .and_then(|item| st.queue_full_payloads.remove(&item.queue_item_id));
     let mut cursor = None;
     if let Some(item) = &dequeued {
         st.queue_revision += 1;
@@ -4260,11 +4297,17 @@ async fn delete_turn_input_newest(State(shared): State<Arc<SimShared>>) -> Respo
         &json!({
             "queue_revision": st.queue_revision,
             "items": st.queue_items,
-            "dequeued_item": dequeued.map(|item| json!({
-                "id": item.queue_item_id,
-                "content": item.content_preview,
-                "image_count": item.image_count,
-            })),
+            "dequeued_item": dequeued.map(|item| {
+                let (content, images) = full_payload
+                    .unwrap_or_else(|| (item.content_preview.clone(), Vec::new()));
+                json!({
+                    "id": item.queue_item_id,
+                    "admission_prompt_id": item.queue_item_id,
+                    "content": content,
+                    "images": images,
+                    "image_count": item.image_count,
+                })
+            }),
             "resulting_cursor": cursor,
         }),
     )

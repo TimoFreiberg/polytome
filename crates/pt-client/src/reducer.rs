@@ -2209,12 +2209,15 @@ impl SessionReducer {
         self.sync
             .as_ref()
             .map(|sync| {
+                let rev = sync.queue.revision.parse::<u64>().ok();
                 sync.queue
                     .items
                     .iter()
                     .map(|item| QueuedInputPreview {
                         id: item.queue_item_id.clone(),
                         preview: item.content_preview.clone(),
+                        image_count: item.image_count,
+                        queue_revision: rev,
                     })
                     .collect()
             })
@@ -2964,6 +2967,12 @@ impl SessionReducer {
                     if body.size == 0 {
                         sync.queue.items.clear();
                     }
+                }
+                if let Some(turn_id) = self.slots.iter().rev().find_map(|slot| match slot {
+                    TranscriptSlot::Turn(id) => Some(id.clone()),
+                    _ => None,
+                }) {
+                    events.extend(self.turn_delta_events(&turn_id));
                 }
             }
             SyncRecordKindV1::QueueItemRemoved(body) => {

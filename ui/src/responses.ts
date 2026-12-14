@@ -92,6 +92,15 @@ export interface SendPromptResponse {
   queue_item_id?: string | null;
 }
 
+export interface DequeueNewestPromptResponse {
+  applied: true;
+  dequeued_item?: {
+    id: string;
+    content: string;
+    images: Array<{ media_type: string; data_base64: string }>;
+  } | null;
+}
+
 export interface AckResponse {
   applied: true;
   queued_for_turn_boundary?: boolean;
@@ -223,7 +232,7 @@ export interface BridgeResponseMap {
   unsubscribe_session: { unsubscribed: true };
   load_older_history: LoadOlderHistoryResponse;
   send_prompt: SendPromptResponse;
-  dequeue_newest_prompt: AckResponse;
+  dequeue_newest_prompt: DequeueNewestPromptResponse;
   cancel_turn: AckResponse;
   open_external_url: AckResponse;
   background_current_tool: { promoted_job_handle?: string | null };

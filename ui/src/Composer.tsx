@@ -15,19 +15,29 @@ import {
   ImagePlus,
 } from "lucide-solid";
 import type { Live } from "./live";
-import type { SessionViewSnapshot } from "./bridge-contract";
+import type {
+  QueuedInputPreview,
+  SessionViewSnapshot,
+} from "./bridge-contract";
 import { local, persist } from "./model";
 import { binding, pretty } from "./keys";
 import type { StripActions } from "./Strip";
 import { Point, type Reference, serialize } from "./point";
 import {
   cancelDraftSubmission,
+  cloneDraftBasePayload,
+  getQueuedItemPayload,
+  isBaseDraftPayloadNonEmpty,
   isDraftPayloadNonEmpty,
   isPasteBlock,
+  pruneQueuedItemPayloads,
   reconcileAcceptedDraft,
   recordDraftEdit,
   recordDraftSubmission,
   registerMountedDraftEditor,
+  removeQueuedItemPayload,
+  saveQueuedItemPayload,
+  type DraftBasePayload,
   type DraftImage,
   type DraftPart,
   type DraftPayload,
@@ -36,10 +46,6 @@ import {
 
 const LARGE_PASTE_LINE_THRESHOLD = 12;
 const LARGE_PASTE_CHAR_THRESHOLD = 900;
-const queuedTextLedger = new Map<
-  string,
-  Array<{ preview: string; fullText: string }>
->();
 
 function shouldFoldPaste(text: string): boolean {
   if (text.length >= LARGE_PASTE_CHAR_THRESHOLD) return true;
@@ -71,13 +77,14 @@ export function Composer(p: {
     histKey = "prompt-history:" + id,
     initial = local<DraftPayload>(key, { parts: [], images: [] }),
     call = p.client.call,
-    writeDraftStore = (sessionKey: string, value: DraftPayload | null) =>
+    writeDraftStore = (sessionKey: string, value: unknown | null) =>
       p.client.putStore("prompt_drafts", sessionKey, value);
   let el!: HTMLDivElement,
     file!: HTMLInputElement,
     range: Range | undefined,
     peekTimer: number | undefined,
     historyIdx = -1,
+    isMounted = true,
     stashedDraft: DraftPayload | null = null,
     applyingHistory = false;
   const [images, setImages] = createSignal<DraftImage[]>(initial.images),
@@ -93,9 +100,12 @@ export function Composer(p: {
     [caretTick, bumpCaret] = createSignal(0),
     [dropping, setDropping] = createSignal(false),
     [recallingQueue, setRecallingQueue] = createSignal(false),
-    [stashedForRecall, setStashedForRecall] = createSignal<DraftPayload | null>(
-      null,
-    ),
+    [stashedForRecall, setStashedForRecall] =
+      createSignal<DraftBasePayload | null>(
+        initial.recall_stash
+          ? cloneDraftBasePayload(initial.recall_stash)
+          : null,
+      ),
     [preview, peek] = createSignal(""),
     [content, update] = createSignal("");
   let pasteUndoStack: DraftPayload[] = [];
@@ -530,7 +540,12 @@ export function Composer(p: {
     return true;
   }
   function syncContent(): DraftPayload {
-    const value: DraftPayload = { parts: parts(), images: images() };
+    const stash = stashedForRecall();
+    const value: DraftPayload = {
+      parts: parts(),
+      images: images(),
+      ...(stash ? { recall_stash: cloneDraftBasePayload(stash) } : { recall_stash: null }),
+    };
     update(
       value.parts
         .map((i) =>
@@ -599,11 +614,33 @@ export function Composer(p: {
     range = r.cloneRange();
   }
   onMount(() => {
-    const unregister = registerMountedDraftEditor(id, clearMounted);
-    onCleanup(unregister);
+    const restoreMounted = (next: DraftPayload) => {
+      if (!isMounted || !el) return;
+      historyIdx = -1;
+      stashedDraft = null;
+      pasteUndoStack = [];
+      setSuppressSuggest(false);
+      setStashedForRecall(
+        next.recall_stash ? cloneDraftBasePayload(next.recall_stash) : null,
+      );
+      applyDraftToDom(next, false);
+      syncContent();
+    };
+    const unregister = registerMountedDraftEditor(
+      id,
+      clearMounted,
+      restoreMounted,
+    );
+    onCleanup(() => {
+      isMounted = false;
+      unregister();
+    });
     const current = local<DraftPayload>(key, { parts: [], images: [] });
-    setImages(current.images);
-    for (let part of current.parts) el.append(domNodeForPart(part));
+    setImages(current.images ?? []);
+    setStashedForRecall(
+      current.recall_stash ? cloneDraftBasePayload(current.recall_stash) : null,
+    );
+    for (let part of current.parts ?? []) el.append(domNodeForPart(part));
     syncContent();
     if (p.client.isDraft(id)) {
       requestAnimationFrame(() => {
@@ -841,11 +878,107 @@ export function Composer(p: {
       info("Unsupported dropped file: " + unsupported.join(", "));
     }
   }
-  async function recallNewestQueued(item: { id: string; preview: string }) {
+  createEffect(() => {
+    const activeIds = p.view.queued_inputs.map((q) => q.id);
+    pruneQueuedItemPayloads(id, activeIds, writeDraftStore);
+  });
+  async function recallNewestQueued(item: QueuedInputPreview) {
     if (recallingQueue() || sending()) return;
     const newest = p.view.queued_inputs[p.view.queued_inputs.length - 1];
     if (!newest || newest.id !== item.id) {
       info("Queue changed before recall. Check the updated queue.");
+      return;
+    }
+    if (typeof item.queue_revision !== "number") {
+      info("Queue revision is unavailable; refresh before editing.");
+      return;
+    }
+    const existingBefore = syncContent();
+    if (stashedForRecall() && isBaseDraftPayloadNonEmpty(existingBefore)) {
+      info(
+        "Send or restore your stashed draft before editing another queued prompt.",
+      );
+      return;
+    }
+    const authPayload = getQueuedItemPayload(id, item.id);
+    if (!authPayload) {
+      info(
+        "Full content for this queued prompt is unavailable to edit; use Withdraw to remove it.",
+      );
+      return;
+    }
+    setRecallingQueue(true);
+    info("");
+    try {
+      const res = await call({
+        type: "dequeue_newest_prompt",
+        session_key: id,
+        expected_item_id: item.id,
+        expected_queue_revision: item.queue_revision,
+      });
+      removeQueuedItemPayload(id, item.id, writeDraftStore);
+      const latestExisting: DraftPayload = isMounted
+        ? syncContent()
+        : (local<DraftPayload | null>(key, null) ?? {
+            parts: [],
+            images: [],
+            recall_stash: stashedForRecall(),
+          });
+      const currentStash =
+        stashedForRecall() ?? latestExisting.recall_stash ?? null;
+      let nextStash: DraftBasePayload | null = currentStash
+        ? cloneDraftBasePayload(currentStash)
+        : null;
+      const restored: DraftBasePayload =
+        cloneDraftBasePayload(authPayload) ??
+        (res.dequeued_item
+          ? {
+              parts: res.dequeued_item.content
+                ? [res.dequeued_item.content]
+                : [],
+              images: res.dequeued_item.images ?? [],
+            }
+          : { parts: [], images: [] });
+      if (!nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
+        nextStash = cloneDraftBasePayload(latestExisting);
+      } else if (nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
+        // User typed during a second recall while a stash already existed; keep their typed text instead of dropping it.
+        const extra = cloneDraftBasePayload(latestExisting);
+        if (extra.parts.length) {
+          if (restored.parts.length) restored.parts.push("\n");
+          restored.parts.push(...extra.parts);
+        }
+        if (extra.images.length) {
+          restored.images.push(...extra.images);
+        }
+      }
+      if (isMounted) {
+        setStashedForRecall(nextStash);
+        applyDraftToDom(restored, false);
+        save();
+        el.focus();
+      } else {
+        recordDraftEdit(
+          id,
+          { ...restored, recall_stash: nextStash },
+          writeDraftStore,
+        );
+      }
+    } catch (err) {
+      if (isMounted) info("Could not recall queued prompt: " + String(err));
+    } finally {
+      if (isMounted) setRecallingQueue(false);
+    }
+  }
+  async function withdrawNewestQueued(item: QueuedInputPreview) {
+    if (recallingQueue()) return;
+    const newest = p.view.queued_inputs[p.view.queued_inputs.length - 1];
+    if (!newest || newest.id !== item.id) {
+      info("Queue changed before withdraw. Check the updated queue.");
+      return;
+    }
+    if (typeof item.queue_revision !== "number") {
+      info("Queue revision is unavailable; refresh before withdrawing.");
       return;
     }
     setRecallingQueue(true);
@@ -854,39 +987,14 @@ export function Composer(p: {
       await call({
         type: "dequeue_newest_prompt",
         session_key: id,
+        expected_item_id: item.id,
+        expected_queue_revision: item.queue_revision,
       });
-      const ledger = queuedTextLedger.get(id) ?? [];
-      let fullText = item.preview;
-      for (let i = ledger.length - 1; i >= 0; i -= 1) {
-        if (
-          ledger[i].preview === item.preview ||
-          ledger[i].fullText.startsWith(item.preview.replace(/…$/, ""))
-        ) {
-          fullText = ledger[i].fullText;
-          ledger.splice(i, 1);
-          break;
-        }
-      }
-      const existing = syncContent();
-      if (isDraftPayloadNonEmpty(existing)) {
-        setStashedForRecall({
-          parts: existing.parts.map((pt) =>
-            isPasteBlock(pt)
-              ? { ...pt }
-              : typeof pt === "string"
-                ? pt
-                : { ...pt },
-          ),
-          images: [...existing.images],
-        });
-      }
-      applyDraftToDom({ parts: [fullText], images: [] }, false);
-      save();
-      el.focus();
+      removeQueuedItemPayload(id, item.id, writeDraftStore);
     } catch (err) {
-      info("Could not recall queued prompt (it may have already started): " + String(err));
+      if (isMounted) info("Could not withdraw queued prompt: " + String(err));
     } finally {
-      setRecallingQueue(false);
+      if (isMounted) setRecallingQueue(false);
     }
   }
   function restoreStashedRecallDraft() {
@@ -1350,6 +1458,10 @@ export function Composer(p: {
         });
         info(result.stdout + result.stderr);
       } else {
+        const submittedBasePayload = cloneDraftBasePayload({
+          parts: parts(),
+          images: images(),
+        });
         const ack = await call({
           type: "send_prompt",
           session_key: id,
@@ -1364,11 +1476,13 @@ export function Composer(p: {
           cancelDraftSubmission(id, draft);
           throw Error("Unconfirmed prompt. Check the session before retrying.");
         }
-        if (ack.disposition === "queued") {
-          const list = queuedTextLedger.get(id) ?? [];
-          list.push({ preview: text.slice(0, 120), fullText: text });
-          if (list.length > 30) list.shift();
-          queuedTextLedger.set(id, list);
+        if (ack.disposition === "queued" && ack.queue_item_id) {
+          saveQueuedItemPayload(
+            id,
+            ack.queue_item_id,
+            submittedBasePayload,
+            writeDraftStore,
+          );
         }
       }
       if (text && !/^\/gui-feedback(?:\s|$)/.test(text)) {
@@ -1386,15 +1500,7 @@ export function Composer(p: {
       historyIdx = -1;
       stashedDraft = null;
       pasteUndoStack = [];
-      const pendingRestore = stashedForRecall();
-      if (pendingRestore) {
-        setStashedForRecall(null);
-        cancelDraftSubmission(id, draft);
-        applyDraftToDom(pendingRestore, false);
-        save();
-      } else {
-        reconcileAcceptedDraft(id, draft, writeDraftStore);
-      }
+      reconcileAcceptedDraft(id, draft, writeDraftStore);
     } catch (e) {
       cancelDraftSubmission(id, draft);
       info(String(e));
@@ -1488,13 +1594,9 @@ export function Composer(p: {
               </button>
               <button
                 type="button"
+                data-withdraw-queued
                 disabled={recallingQueue()}
-                onClick={() =>
-                  call({
-                    type: "dequeue_newest_prompt",
-                    session_key: id,
-                  }).catch((e) => info(String(e)))
-                }
+                onClick={() => void withdrawNewestQueued(item)}
               >
                 Withdraw
               </button>

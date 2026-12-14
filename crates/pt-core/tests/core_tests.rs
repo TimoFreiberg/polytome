@@ -1936,3 +1936,248 @@ async fn req009_project_discovery_dedup_roots_folder_picker_and_inaccessible_pro
         assert_eq!(expect_err(&missing_reveal)["code"], "inaccessible_project");
     }
 }
+
+#[tokio::test]
+async fn req012_targeted_dequeue_rejects_stale_id_or_revision_and_returns_full_payload_with_images() {
+    let temp = TempDir::new("req012-queue");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simqueue12")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Queue Target Test"),
+    )
+    .await
+    .expect("start simulator");
+    handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let _boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    let mut events = core.subscribe();
+    let _view = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0simqueue12"
+            }))
+            .await,
+    )
+    .clone();
+
+    // Start an open turn so subsequent prompts are queued.
+    handle.controller().enqueue_scripted_turn(
+        ScriptedTurn::default()
+            .with_user_prompt("Initial long turn")
+            .with_prose_chunks(vec!["Working...".to_string()])
+            .with_prose("Working...")
+            .leave_open(),
+    );
+    let first = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "send_prompt",
+                "session_key": "local:0simqueue12",
+                "client_draft_id": "draft-start",
+                "text": "Initial long turn",
+                "images": []
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(first["disposition"], "accepted");
+
+    let long_a = format!(
+        "Shared prefix for queued task {} — full body A with details.",
+        "padding ".repeat(20)
+    );
+    let img_a = json!({ "media_type": "image/png", "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" });
+    let ack_a = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "send_prompt",
+                "session_key": "local:0simqueue12",
+                "client_draft_id": "draft-a",
+                "text": long_a,
+                "images": [img_a]
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(ack_a["disposition"], "queued");
+    let item_a_id = ack_a["queue_item_id"]
+        .as_str()
+        .expect("queue_item_id for A")
+        .to_string();
+
+    let delta_a = recv_until(&mut events, |ev| {
+        ev["type"] == "session_turn_delta"
+            && ev["queued_inputs"]
+                .as_array()
+                .map(|arr| {
+                    arr.len() == 1
+                        && arr[0]["id"] == item_a_id
+                        && arr[0]["queue_revision"].as_u64().is_some()
+                })
+                .unwrap_or(false)
+    })
+    .await;
+    let queued_a = delta_a["queued_inputs"].as_array().expect("queued_inputs");
+    assert_eq!(queued_a.len(), 1);
+    assert_eq!(queued_a[0]["id"], item_a_id);
+    assert_eq!(queued_a[0]["image_count"], 1);
+    let rev_a = queued_a[0]["queue_revision"]
+        .as_u64()
+        .expect("queue_revision for A");
+
+    // 1. Missing revision or empty target ID must be rejected without dequeuing.
+    let err_missing_rev = core
+        .rpc(json!({
+            "type": "dequeue_newest_prompt",
+            "session_key": "local:0simqueue12",
+            "expected_item_id": item_a_id
+        }))
+        .await;
+    assert_eq!(expect_err(&err_missing_rev)["code"], "missing_queue_revision");
+
+    let err_missing_id = core
+        .rpc(json!({
+            "type": "dequeue_newest_prompt",
+            "session_key": "local:0simqueue12",
+            "expected_item_id": "   ",
+            "expected_queue_revision": rev_a
+        }))
+        .await;
+    assert_eq!(expect_err(&err_missing_id)["code"], "missing_dequeue_target");
+
+    // 2. Another client queues item B with the same prefix after GUI displayed A.
+    let long_b = format!(
+        "Shared prefix for queued task {} — full body B from other client.",
+        "padding ".repeat(20)
+    );
+    let ack_b = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "send_prompt",
+                "session_key": "local:0simqueue12",
+                "client_draft_id": "draft-b",
+                "text": long_b,
+                "images": []
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(ack_b["disposition"], "queued");
+    let item_b_id = ack_b["queue_item_id"]
+        .as_str()
+        .expect("queue_item_id for B")
+        .to_string();
+
+    // Stale action targeting A (old ID + old revision) must fail closed, leaving BOTH A and B queued!
+    let err_stale_target = core
+        .rpc(json!({
+            "type": "dequeue_newest_prompt",
+            "session_key": "local:0simqueue12",
+            "expected_item_id": item_a_id,
+            "expected_queue_revision": rev_a
+        }))
+        .await;
+    assert_eq!(expect_err(&err_stale_target)["code"], "queue_target_mismatch");
+
+    // Stale revision targeting B with rev_a must also fail closed!
+    let err_stale_rev = core
+        .rpc(json!({
+            "type": "dequeue_newest_prompt",
+            "session_key": "local:0simqueue12",
+            "expected_item_id": item_b_id,
+            "expected_queue_revision": rev_a
+        }))
+        .await;
+    assert_eq!(expect_err(&err_stale_rev)["code"], "queue_revision_conflict");
+
+    // Both A and B must still be present in the queue!
+    let delta_ab = recv_until(&mut events, |ev| {
+        ev["type"] == "session_turn_delta"
+            && ev["queued_inputs"]
+                .as_array()
+                .map(|arr| {
+                    arr.len() == 2
+                        && arr[1]["id"] == item_b_id
+                        && arr[1]["queue_revision"]
+                            .as_u64()
+                            .map(|r| r > rev_a)
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false)
+    })
+    .await;
+    let queued_ab = delta_ab["queued_inputs"].as_array().expect("queued_inputs");
+    assert_eq!(queued_ab.len(), 2);
+    let rev_b = queued_ab[1]["queue_revision"]
+        .as_u64()
+        .expect("queue_revision for B");
+    assert!(rev_b > rev_a);
+
+    // 3. Valid targeted dequeue of B succeeds and returns full content B.
+    let deq_b = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "dequeue_newest_prompt",
+                "session_key": "local:0simqueue12",
+                "expected_item_id": item_b_id,
+                "expected_queue_revision": rev_b
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(deq_b["applied"], true);
+    assert_eq!(deq_b["dequeued_item"]["id"], item_b_id);
+    assert_eq!(deq_b["dequeued_item"]["content"], long_b);
+
+    // 4. Valid targeted dequeue of A with updated revision returns full content A AND its image!
+    let delta_after_b = recv_until(&mut events, |ev| {
+        ev["type"] == "session_turn_delta"
+            && ev["queued_inputs"]
+                .as_array()
+                .map(|arr| {
+                    arr.len() == 1
+                        && arr[0]["id"] == item_a_id
+                        && arr[0]["queue_revision"]
+                            .as_u64()
+                            .map(|r| r > rev_b)
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false)
+    })
+    .await;
+    let rev_a_after = delta_after_b["queued_inputs"][0]["queue_revision"]
+        .as_u64()
+        .expect("updated revision");
+    let deq_a = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "dequeue_newest_prompt",
+                "session_key": "local:0simqueue12",
+                "expected_item_id": item_a_id,
+                "expected_queue_revision": rev_a_after
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(deq_a["applied"], true);
+    assert_eq!(deq_a["dequeued_item"]["id"], item_a_id);
+    assert_eq!(deq_a["dequeued_item"]["content"], long_a);
+    assert_eq!(
+        deq_a["dequeued_item"]["images"][0]["media_type"],
+        "image/png"
+    );
+}

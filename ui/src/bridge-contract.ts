@@ -420,6 +420,13 @@ export interface TodoEntry {
   depends_on: string[];
 }
 
+export interface QueuedInputPreview {
+  id: string;
+  preview: string;
+  image_count?: number;
+  queue_revision?: number | null;
+}
+
 export interface SessionViewSnapshot {
   session_key: SessionKey;
   daemon_epoch: string;
@@ -429,7 +436,7 @@ export interface SessionViewSnapshot {
   header: SessionHeaderState;
   catalog: SessionCatalogState;
   fyi_updates: string[];
-  queued_inputs: Array<{ id: string; preview: string }>;
+  queued_inputs: QueuedInputPreview[];
   interrogatives: PendingInterrogative[];
   transcript: TranscriptItem[];
   attached: {
@@ -566,7 +573,9 @@ export type BridgeRequest =
       host_id: HostId;
       project_path: string;
       model?: string;
+      reasoning_effort?: string | null;
       facet?: string;
+      title?: string | null;
       initial_prompt?: string;
     }
   | { type: "resume_session"; host_id: HostId; session_id: string }
@@ -607,7 +616,12 @@ export type BridgeRequest =
       text: string;
       images?: Array<{ media_type: string; data_base64: string }>;
     }
-  | { type: "dequeue_newest_prompt"; session_key: SessionKey }
+  | {
+      type: "dequeue_newest_prompt";
+      session_key: SessionKey;
+      expected_item_id: string;
+      expected_queue_revision?: number | null;
+    }
   | {
       type: "cancel_turn";
       session_key: SessionKey;
@@ -780,7 +794,7 @@ export type BridgeEvent =
       session_key: SessionKey;
       turn: Extract<TranscriptItem, { kind: "turn" }>;
       fyi_updates: string[];
-      queued_inputs: Array<{ id: string; preview: string }>;
+      queued_inputs: QueuedInputPreview[];
     }
   | {
       type: "session_transcript_appended";

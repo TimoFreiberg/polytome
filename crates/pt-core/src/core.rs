@@ -12,7 +12,8 @@ use pt_bridge::{
     ArchiveStopOutcome, ArchivedSessionEntry, ArtifactEntry, ArtifactSandboxTicket,
     ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
     BridgeRequest, CheckLocalPathResponse, CompactContextResponse, ConfigureSshHostsResponse,
-    CreateOrResumeSessionResponse, ExportSessionHtmlResponse, GoalControlAction,
+    CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
+    ExportSessionHtmlResponse, GoalControlAction,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
     ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
@@ -1832,7 +1833,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             host_id,
             project_path,
             model,
+            reasoning_effort,
             facet,
+            title,
             initial_prompt,
         } => {
             let trimmed_path = project_path.trim();
@@ -1842,7 +1845,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     "Project path must not be empty",
                 ));
             }
-            let runtime = if host_id == "local" {
+            let mut runtime = if host_id == "local" {
                 let expanded = expand_tilde_local(trimmed_path);
                 if !expanded.is_dir() {
                     return Err(rpc_error(
@@ -1889,6 +1892,54 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     format!("unknown host_id: {host_id}"),
                 ));
             };
+            let cleaned_effort = reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cleaned_title = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if runtime.summary.lifecycle == SessionLifecycleState::Live
+                && (cleaned_effort.is_some() || cleaned_title.is_some())
+            {
+                let connection = connect_runtime(inner, &runtime).await?;
+                if let Some(effort) = cleaned_effort {
+                    let target_model = match model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(m) => m.to_string(),
+                        None => connection
+                            .client
+                            .get_state()
+                            .await
+                            .map_err(client_error_to_rpc)?
+                            .value
+                            .active_model
+                            .ok_or_else(|| {
+                                rpc_error(
+                                    "missing_active_model",
+                                    "daemon has no active model to apply reasoning effort",
+                                )
+                            })?,
+                    };
+                    connection
+                        .client
+                        .set_model(&target_model, Some(effort))
+                        .await
+                        .map_err(client_error_to_rpc)?;
+                }
+                if let Some(explicit_title) = cleaned_title {
+                    connection
+                        .client
+                        .set_title(Some(explicit_title))
+                        .await
+                        .map_err(client_error_to_rpc)?;
+                    runtime.summary.title = explicit_title.to_string();
+                }
+            }
             let session = register_session(inner, runtime).await?;
             if !is_scratch_project(&session.project_path, &session.project_name) {
                 if let Ok(mut store) = inner.store.lock() {
@@ -2160,27 +2211,105 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             });
             encode(response)
         }
-        BridgeRequest::DequeueNewestPrompt { session_key } => {
+        BridgeRequest::DequeueNewestPrompt {
+            session_key,
+            expected_item_id,
+            expected_queue_revision,
+        } => {
+            let target_id = expected_item_id.trim();
+            if target_id.is_empty() {
+                return Err(rpc_error(
+                    "missing_dequeue_target",
+                    "dequeue_newest_prompt requires expected_item_id",
+                ));
+            }
+            let Some(expected_rev) = expected_queue_revision else {
+                return Err(rpc_error(
+                    "missing_queue_revision",
+                    "dequeue_newest_prompt requires expected_queue_revision",
+                ));
+            };
             let connection = connect_session(inner, &session_key).await?;
-            let preview = match connection.client.get_sync().await {
-                Ok(sync) => sync.value.queue.items.last().map(|item| {
-                    (
-                        item.content_preview.clone(),
-                        sync.value.queue.revision.parse::<u64>().ok(),
-                    )
-                }),
-                Err(_) => None,
-            };
-            let (content, revision) = match preview {
-                Some((content, revision)) => (content, revision),
-                None => (String::new(), None),
-            };
-            connection
+            let sync = connection
                 .client
-                .dequeue_newest_prompt(&content, revision)
+                .get_sync()
                 .await
                 .map_err(client_error_to_rpc)?;
-            encode(AckResponse::default())
+            let live_revision = sync
+                .value
+                .queue
+                .revision
+                .parse::<u64>()
+                .map_err(|_| {
+                    rpc_error(
+                        "invalid_queue_revision",
+                        format!(
+                            "daemon returned invalid queue revision: {}",
+                            sync.value.queue.revision
+                        ),
+                    )
+                })?;
+            let Some(newest) = sync.value.queue.items.last() else {
+                return Err(rpc_error(
+                    "queue_empty",
+                    "queued prompt is no longer waiting in the queue",
+                ));
+            };
+            if newest.queue_item_id != target_id {
+                return Err(rpc_error(
+                    "queue_target_mismatch",
+                    "newest queued prompt changed in another client; check the updated queue",
+                ));
+            }
+            if live_revision != expected_rev {
+                return Err(rpc_error(
+                    "queue_revision_conflict",
+                    format!(
+                        "queue revision changed before dequeue (expected {expected_rev}, current {live_revision})"
+                    ),
+                ));
+            }
+            let raw = connection
+                .client
+                .dequeue_newest_prompt(&newest.content_preview, Some(live_revision))
+                .await
+                .map_err(client_error_to_rpc)?;
+            let dequeued_item = raw.get("dequeued_item").and_then(|item| {
+                if item.is_null() {
+                    return None;
+                }
+                let id = item.get("id")?.as_str()?.to_string();
+                let content = item.get("content")?.as_str()?.to_string();
+                let images = item
+                    .get("images")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|img| {
+                                let media_type = img.get("media_type")?.as_str()?.to_string();
+                                let data_base64 = img
+                                    .get("data")
+                                    .or_else(|| img.get("data_base64"))
+                                    .and_then(Value::as_str)?
+                                    .to_string();
+                                Some(pt_bridge::Base64ImageInput {
+                                    media_type,
+                                    data_base64,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(DequeuedInputPayload {
+                    id,
+                    content,
+                    images,
+                })
+            });
+            encode(DequeueNewestPromptResponse {
+                applied: true,
+                dequeued_item,
+            })
         }
         BridgeRequest::CancelTurn {
             session_key,

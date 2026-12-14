@@ -38,6 +38,7 @@ export function SessionPane(p: {
         });
         return { applied: true };
       }
+      throw Error("Send a first prompt to start this session before changing runtime daemon settings.");
     }
     return c.call(req as never);
   }) as Rpc;

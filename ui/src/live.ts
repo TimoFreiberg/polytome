@@ -16,8 +16,10 @@ import { applyKeyOverrides, setKeySync } from "./keys";
 import {
   hasUnsentDraft,
   isPasteBlock,
+  QUEUED_PAYLOADS_STORE_PREFIX,
   reconcileAcceptedDraft,
   refreshUnsentDraftFlags,
+  restoreDraftIfEmpty,
   setUnsentDraftFlag,
   type DraftImage,
   type DraftPayload,
@@ -47,8 +49,10 @@ type StoredDraftSession = {
   projectPath: string;
   projectName: string;
   title: string;
+  explicitTitle?: string | null;
   model?: string;
   reasoningEffort?: string | null;
+  explicitEffort?: boolean;
   facet?: string;
 };
 type RuntimeDraftSession = StoredDraftSession & {
@@ -197,6 +201,11 @@ function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
   for (const [key, value] of Object.entries(store.prompt_drafts ?? {})) {
     if (key === DRAFT_SESSIONS_STORE_KEY) {
       writeIfAbsent("pt:" + DRAFT_SESSIONS_KEY, value);
+      continue;
+    }
+    if (key.startsWith(QUEUED_PAYLOADS_STORE_PREFIX)) {
+      const sessionKey = key.slice(QUEUED_PAYLOADS_STORE_PREFIX.length);
+      writeIfAbsent("pt:queued-payloads:" + sessionKey, value);
       continue;
     }
     writeIfAbsent("pt:draft:" + key, value);
@@ -383,7 +392,7 @@ export async function live(): Promise<Live> {
       });
     }
   }
-  const writeDraftStore = async (key: string, value: DraftPayload | null) => {
+  const writeDraftStore = async (key: string, value: unknown | null) => {
     if (!rpcRef) return;
     await rpcRef({
       type: "put_client_store_entry",
@@ -392,47 +401,32 @@ export async function live(): Promise<Live> {
       value,
     });
   };
-  const events = (e: BridgeEvent) => {
-    if (e.type === "bridge_lagged") {
-      const cur = active();
-      void call({ type: "get_bootstrap" })
-        .then((res) => {
-          update("sessions", reconcile(res.sessions ?? [], { key: "session_key" }));
-          update("archive", res.archived_recent ?? []);
-          update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
-        })
-        .catch(() => {});
-      if (cur && !cur.startsWith("new:")) {
-        void call({ type: "subscribe_session", session_key: cur })
-          .then((v) => {
-            if (active() === cur && v?.session_key === cur) replace(cur, v);
-          })
-          .catch(() => {});
-      }
+  let fleetEventEpoch = 0;
+  let hostsEventEpoch = 0;
+  const inFlightSnapshotBuffers = new Map<
+    string,
+    Set<BridgeEvent[]>
+  >();
+
+  function isTerminalTurnState(state: string): boolean {
+    return state !== "in_progress";
+  }
+
+  function transcriptItemIdentity(item: TranscriptItem): string {
+    if (item.kind === "turn") return "turn:" + item.turn_id;
+    if (item.kind === "lifecycle_marker") return "marker:" + item.id;
+    return "unknown:" + item.diagnostic.id;
+  }
+
+  function applySessionEvent(
+    id: string,
+    e: Extract<BridgeEvent, { session_key: string }>,
+    isReplayAfterSnapshot = false,
+  ) {
+    if (e.type === "session_snapshot_replaced") {
+      replace(id, e.snapshot);
       return;
     }
-    if (e.type === "hosts_updated") {
-      update("hosts", reconcile(e.hosts ?? [], { key: "host_id" }));
-      return;
-    }
-    if (e.type === "sessions_updated") {
-      observeSessionNotifications(e.sessions ?? [], false);
-      update("sessions", reconcile(e.sessions, { key: "session_key" }));
-      update("archive", e.archived_recent ?? []);
-      return;
-    }
-    if (e.type === "prompt_acknowledged") {
-      if (e.disposition === "accepted" || e.disposition === "queued")
-        reconcileAcceptedDraft(
-          e.session_key,
-          e.client_draft_id,
-          writeDraftStore,
-        );
-      return;
-    }
-    if (!("session_key" in e) || active() !== e.session_key) return;
-    const id = e.session_key;
-    if (e.type === "session_snapshot_replaced") return replace(id, e.snapshot);
     if (!views[id]) return;
     switch (e.type) {
       case "session_header_updated":
@@ -445,6 +439,18 @@ export async function live(): Promise<Live> {
         const idx = views[id].transcript.findIndex(
           (t) => t.kind === "turn" && t.turn_id === e.turn.turn_id,
         );
+        if (isReplayAfterSnapshot && idx >= 0) {
+          const curItem = views[id].transcript[idx];
+          if (
+            curItem?.kind === "turn" &&
+            isTerminalTurnState(curItem.completion.state) &&
+            !isTerminalTurnState(e.turn.completion.state)
+          ) {
+            set(id, "fyi_updates", e.fyi_updates);
+            set(id, "queued_inputs", e.queued_inputs);
+            break;
+          }
+        }
         batch(() => {
           set(
             id,
@@ -457,9 +463,17 @@ export async function live(): Promise<Live> {
         });
         break;
       }
-      case "session_transcript_appended":
-        set(id, "transcript", (t) => [...t, ...e.items]);
+      case "session_transcript_appended": {
+        set(id, "transcript", (t) => {
+          if (!isReplayAfterSnapshot) return [...t, ...e.items];
+          const seen = new Set(t.map(transcriptItemIdentity));
+          const fresh = e.items.filter(
+            (item) => !seen.has(transcriptItemIdentity(item)),
+          );
+          return fresh.length ? [...t, ...fresh] : t;
+        });
         break;
+      }
       case "session_interrogatives_updated": {
         const prev = views[id].interrogatives;
         set(
@@ -489,14 +503,179 @@ export async function live(): Promise<Live> {
         set(id, "attached", reconcile(e.attached, { key: null, merge: true }));
         break;
       case "session_unknown_wire":
-        set(id, "transcript", (t) => [
-          ...t,
-          { kind: "unknown_wire", diagnostic: e.diagnostic },
-        ]);
+        set(id, "transcript", (t) => {
+          const nextItem: TranscriptItem = {
+            kind: "unknown_wire",
+            diagnostic: e.diagnostic,
+          };
+          if (
+            isReplayAfterSnapshot &&
+            t.some(
+              (x) =>
+                x.kind === "unknown_wire" &&
+                x.diagnostic.id === e.diagnostic.id,
+            )
+          ) {
+            return t;
+          }
+          return [...t, nextItem];
+        });
         break;
-      default:
-        fail("Unknown bridge message · " + JSON.stringify(e));
     }
+  }
+
+  async function subscribeWithEventReplay(
+    targetId: string,
+    shouldApply: () => boolean,
+  ): Promise<void> {
+    if (!rpcRef || !targetId || targetId.startsWith("new:")) return;
+    const buffer: BridgeEvent[] = [];
+    let setForId = inFlightSnapshotBuffers.get(targetId);
+    if (!setForId) {
+      setForId = new Set();
+      inFlightSnapshotBuffers.set(targetId, setForId);
+    }
+    setForId.add(buffer);
+    try {
+      const snap = await rpcRef({
+        type: "subscribe_session",
+        session_key: targetId,
+      });
+      if (!shouldApply() || snap?.session_key !== targetId) return;
+      batch(() => {
+        replace(targetId, snap);
+        for (const ev of buffer) {
+          if ("session_key" in ev && ev.session_key === targetId) {
+            applySessionEvent(targetId, ev, true);
+          }
+        }
+      });
+    } finally {
+      setForId.delete(buffer);
+      if (setForId.size === 0) {
+        inFlightSnapshotBuffers.delete(targetId);
+      }
+    }
+  }
+
+  let lagRecoveryInFlight = false;
+  let lagNeedsRerun = false;
+  let lagRetryTimer: number | undefined;
+  let lagRetryDelayMs = 200;
+
+  function triggerLagRecovery() {
+    clearTimeout(lagRetryTimer);
+    lagRetryTimer = undefined;
+    if (lagRecoveryInFlight) {
+      lagNeedsRerun = true;
+      return;
+    }
+    void runLagRecoveryLoop();
+  }
+
+  async function runLagRecoveryLoop() {
+    if (!rpcRef) return;
+    lagRecoveryInFlight = true;
+    try {
+      do {
+        lagNeedsRerun = false;
+        const fleetStart = fleetEventEpoch;
+        const hostsStart = hostsEventEpoch;
+        const target = active();
+        const targetGen = generation;
+
+        const bootPromise = rpcRef({ type: "get_bootstrap" }).then((res) => {
+          if (lagNeedsRerun) return;
+          batch(() => {
+            if (fleetEventEpoch === fleetStart) {
+              observeSessionNotifications(res.sessions ?? [], false);
+              update(
+                "sessions",
+                reconcile(res.sessions ?? [], { key: "session_key" }),
+              );
+              update("archive", res.archived_recent ?? []);
+            }
+            if (hostsEventEpoch === hostsStart) {
+              update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+            }
+          });
+        });
+
+        const subPromise =
+          target && !target.startsWith("new:")
+            ? subscribeWithEventReplay(
+                target,
+                () => active() === target && generation === targetGen && !lagNeedsRerun,
+              )
+            : Promise.resolve();
+
+        await Promise.all([bootPromise, subPromise]);
+        if (
+          !lagNeedsRerun &&
+          active() !== target &&
+          active() &&
+          !active().startsWith("new:")
+        ) {
+          // Session switched mid-recovery: verify the newly active session also has an up-to-date snapshot.
+          const switched = active();
+          const switchedGen = generation;
+          await subscribeWithEventReplay(
+            switched,
+            () => active() === switched && generation === switchedGen && !lagNeedsRerun,
+          );
+        }
+        lagRetryDelayMs = 200;
+        if (failure().startsWith("Bridge lagged")) {
+          fail("");
+        }
+      } while (lagNeedsRerun);
+    } catch (err) {
+      fail("Bridge lagged; retrying sync… " + String(err));
+      const delay = lagRetryDelayMs;
+      lagRetryDelayMs = Math.min(4000, lagRetryDelayMs * 2);
+      clearTimeout(lagRetryTimer);
+      lagRetryTimer = window.setTimeout(() => {
+        lagRetryTimer = undefined;
+        triggerLagRecovery();
+      }, delay);
+    } finally {
+      lagRecoveryInFlight = false;
+    }
+  }
+
+  const events = (e: BridgeEvent) => {
+    if (e.type === "bridge_lagged") {
+      triggerLagRecovery();
+      return;
+    }
+    if (e.type === "hosts_updated") {
+      hostsEventEpoch += 1;
+      update("hosts", reconcile(e.hosts ?? [], { key: "host_id" }));
+      return;
+    }
+    if (e.type === "sessions_updated") {
+      fleetEventEpoch += 1;
+      observeSessionNotifications(e.sessions ?? [], false);
+      update("sessions", reconcile(e.sessions, { key: "session_key" }));
+      update("archive", e.archived_recent ?? []);
+      return;
+    }
+    if (e.type === "prompt_acknowledged") {
+      if (e.disposition === "accepted" || e.disposition === "queued")
+        reconcileAcceptedDraft(
+          e.session_key,
+          e.client_draft_id,
+          writeDraftStore,
+        );
+      return;
+    }
+    if (!("session_key" in e)) return;
+    const buffers = inFlightSnapshotBuffers.get(e.session_key);
+    if (buffers) {
+      for (const buf of buffers) buf.push(e);
+    }
+    if (active() !== e.session_key) return;
+    applySessionEvent(e.session_key, e, false);
   };
   const call = await connect(events, fail);
   rpcRef = call;
@@ -530,21 +709,27 @@ export async function live(): Promise<Live> {
   let generation = 0;
   let promotedCb: ((draftId: string, realId: string) => void) | undefined;
   const initialDrafts = local<StoredDraftSession[]>(DRAFT_SESSIONS_KEY, []).filter(
-    (d) => d && typeof d.id === "string" && d.id.startsWith("new:") && draftPayloadHasContent(d.id).nonEmpty,
+    (d) =>
+      d &&
+      typeof d.id === "string" &&
+      d.id.startsWith("new:") &&
+      (draftPayloadHasContent(d.id).nonEmpty || !!d.explicitTitle),
   );
   const [drafts, setDrafts] = createSignal<RuntimeDraftSession[]>(initialDrafts);
-  function persistDraftSessions(list: RuntimeDraftSession[]) {
+  function persistDraftSessions(list: RuntimeDraftSession[] = drafts()) {
     const clean: StoredDraftSession[] = list
-      .filter((d) => draftPayloadHasContent(d.id).nonEmpty)
+      .filter((d) => draftPayloadHasContent(d.id).nonEmpty || !!d.explicitTitle)
       .map((d) => ({
         id: d.id,
         hostId: d.hostId,
         hostLabel: d.hostLabel,
         projectPath: d.projectPath,
         projectName: d.projectName,
-        title: draftPayloadHasContent(d.id).snippet || d.title,
+        title: d.explicitTitle || draftPayloadHasContent(d.id).snippet || "New conversation",
+        explicitTitle: d.explicitTitle ?? null,
         model: d.model,
         reasoningEffort: d.reasoningEffort ?? null,
+        explicitEffort: !!d.explicitEffort,
         facet: d.facet,
       }));
     persist(DRAFT_SESSIONS_KEY, clean);
@@ -581,7 +766,7 @@ export async function live(): Promise<Live> {
       session_id: d.id,
       project_path: d.projectPath,
       project_name: d.projectName,
-      title: d.title || "New conversation",
+      title: d.explicitTitle || d.title || "New conversation",
       starred: false,
       lifecycle: "live",
       activity: {
@@ -613,7 +798,7 @@ export async function live(): Promise<Live> {
       has_older_history: false,
       oldest_history_token: null,
       header: {
-        title: d.title || "New conversation",
+        title: d.explicitTitle || d.title || "New conversation",
         title_is_manual: false,
         starred: false,
         cwd: d.projectPath,
@@ -665,7 +850,9 @@ export async function live(): Promise<Live> {
     return {
       id: d.id,
       sessionId: "",
-      title: info.nonEmpty ? info.snippet : d.title || "New conversation",
+      title:
+        d.explicitTitle ||
+        (info.nonEmpty ? info.snippet : d.title || "New conversation"),
       project: d.projectName,
       projectPath: d.projectPath,
       host: d.hostLabel || (d.hostId === "local" ? "local" : d.hostId.replace(/^ssh:/, "")),
@@ -742,7 +929,9 @@ export async function live(): Promise<Live> {
       if (!cleaned) throw Error("Title must not be empty.");
       if (sessionKey.startsWith("new:")) {
         const next = drafts().map((d) =>
-          d.id === sessionKey ? { ...d, title: cleaned } : d,
+          d.id === sessionKey
+            ? { ...d, title: cleaned, explicitTitle: cleaned }
+            : d,
         );
         setDrafts(next);
         persistDraftSessions(next);
@@ -781,8 +970,10 @@ export async function live(): Promise<Live> {
           dest.projectPath.split("/").filter(Boolean).at(-1) ||
           dest.projectPath,
         title: "New conversation",
+        explicitTitle: null,
         model: seed?.header.active_model,
         reasoningEffort: seed?.header.reasoning_effort ?? null,
+        explicitEffort: false,
         facet: seed?.header.active_facet,
         launching: false,
       };
@@ -816,21 +1007,28 @@ export async function live(): Promise<Live> {
     },
     pruneEmptyDraft,
     setDraftControl(draftId, patch) {
-      const next = drafts().map((d) =>
-        d.id === draftId
-          ? {
-              ...d,
-              ...(patch.model !== undefined ? { model: patch.model } : {}),
-              ...(patch.reasoning_effort !== undefined
-                ? { reasoningEffort: patch.reasoning_effort }
-                : {}),
-              ...(patch.facet !== undefined ? { facet: patch.facet } : {}),
-              ...(patch.title !== undefined
-                ? { title: patch.title || "New conversation" }
-                : {}),
-            }
-          : d,
-      );
+      const next = drafts().map((d) => {
+        if (d.id !== draftId) return d;
+        const cleanedExplicitTitle =
+          patch.title !== undefined ? (patch.title ?? "").trim() || null : undefined;
+        return {
+          ...d,
+          ...(patch.model !== undefined ? { model: patch.model } : {}),
+          ...(patch.reasoning_effort !== undefined
+            ? {
+                reasoningEffort: patch.reasoning_effort,
+                explicitEffort: true,
+              }
+            : {}),
+          ...(patch.facet !== undefined ? { facet: patch.facet } : {}),
+          ...(cleanedExplicitTitle !== undefined
+            ? {
+                explicitTitle: cleanedExplicitTitle,
+                title: cleanedExplicitTitle || "New conversation",
+              }
+            : {}),
+        };
+      });
       setDrafts(next);
       persistDraftSessions(next);
     },
@@ -838,12 +1036,17 @@ export async function live(): Promise<Live> {
       const cur = drafts().find((d) => d.id === draftId);
       if (!cur) throw Error("Draft conversation no longer exists.");
       if (cur.launching) throw Error("Session is already starting.");
-      // Lock destination at the moment of send so rapid picker changes never send to a mismatched host.
+      // Lock destination & explicit settings at the moment of send so rapid picker changes never send to a mismatched host.
       const lockedHostId = cur.hostId;
       const lockedPath = cur.projectPath;
       const lockedModel =
         cur.model && cur.model !== "default" ? cur.model : undefined;
+      const lockedEffort =
+        cur.explicitEffort && cur.reasoningEffort
+          ? cur.reasoningEffort
+          : undefined;
       const lockedFacet = cur.facet || undefined;
+      const lockedTitle = cur.explicitTitle?.trim() || undefined;
       setDrafts((prev) =>
         prev.map((d) => (d.id === draftId ? { ...d, launching: true } : d)),
       );
@@ -854,7 +1057,9 @@ export async function live(): Promise<Live> {
           host_id: lockedHostId,
           project_path: lockedPath,
           model: lockedModel,
+          reasoning_effort: lockedEffort,
           facet: lockedFacet,
+          title: lockedTitle,
         });
         realKey = created.session.session_key;
         if (!rows.sessions.some((x) => x.session_key === realKey)) {
@@ -867,13 +1072,16 @@ export async function live(): Promise<Live> {
         throw e;
       }
 
-      // Remove the lazy draft row and notify Shell (only transitions active view if still viewing draftId!).
-      const nextDrafts = drafts().filter((d) => d.id !== draftId);
-      setDrafts(nextDrafts);
+      // Remove the lazy draft row from live drafts() and notify Shell (only transitions active view if still viewing draftId!).
+      setDrafts((prev) => prev.filter((d) => d.id !== draftId));
       promotedCb?.(draftId, realKey);
 
+      let ack: {
+        client_draft_id: string;
+        disposition: "accepted" | "queued";
+      };
       try {
-        const ack = await call({
+        const res = await call({
           type: "send_prompt",
           session_key: realKey,
           client_draft_id: payload.client_draft_id,
@@ -881,37 +1089,44 @@ export async function live(): Promise<Live> {
           images: payload.images,
         });
         if (
-          ack.client_draft_id !== payload.client_draft_id ||
-          !["accepted", "queued"].includes(ack.disposition)
+          res.client_draft_id !== payload.client_draft_id ||
+          !["accepted", "queued"].includes(res.disposition)
         ) {
           throw Error("Unconfirmed prompt. Check the session before retrying.");
         }
-        removeDraftStorage(draftId);
-        persistDraftSessions(nextDrafts);
-        if (active() === realKey) {
-          const v = await call({
-            type: "subscribe_session",
-            session_key: realKey,
-          });
-          if (active() === realKey) replace(realKey, v);
-        }
-        return {
-          session_key: realKey,
-          client_draft_id: ack.client_draft_id,
-          disposition: ack.disposition,
-        };
+        ack = res;
       } catch (e) {
-        // Daemon was created, so migrate the unsent draft onto realKey so nothing is lost and retry won't spawn a second daemon.
+        // Genuine submission failure: only restore fallbackDraft onto realKey if operator has NOT already started typing a newer draft in realKey!
         const fallbackDraft: DraftPayload = {
           parts: payload.text ? [payload.text] : [],
           images: payload.images,
+          recall_stash: null,
         };
-        persist("draft:" + realKey, fallbackDraft);
-        void putStore("prompt_drafts", realKey, fallbackDraft).catch(() => {});
+        restoreDraftIfEmpty(realKey, fallbackDraft, writeDraftStore);
         removeDraftStorage(draftId);
-        persistDraftSessions(nextDrafts);
+        persistDraftSessions(drafts());
         throw e;
       }
+
+      // Prompt is authoritatively accepted/queued — NEVER resurrect it even if post-ack subscribe_session fails!
+      removeDraftStorage(draftId);
+      persistDraftSessions(drafts());
+      if (active() === realKey) {
+        const curGen = generation;
+        try {
+          await subscribeWithEventReplay(
+            realKey,
+            () => active() === realKey && generation === curGen,
+          );
+        } catch (subErr) {
+          fail(String(subErr));
+        }
+      }
+      return {
+        session_key: realKey,
+        client_draft_id: ack.client_draft_id,
+        disposition: ack.disposition,
+      };
     },
     projects: async () => {
       const res = await call({ type: "list_projects" });
@@ -943,8 +1158,11 @@ export async function live(): Promise<Live> {
     },
     async refresh(id) {
       if (id.startsWith("new:")) return;
-      const v = await call({ type: "subscribe_session", session_key: id });
-      if (id === active()) replace(id, v);
+      const curGen = generation;
+      await subscribeWithEventReplay(
+        id,
+        () => id === active() && curGen === generation,
+      );
     },
     async older(id) {
       if (id.startsWith("new:")) return;
@@ -976,13 +1194,12 @@ export async function live(): Promise<Live> {
       }
       let rev = ++generation;
       select(id);
-      void call({ type: "subscribe_session", session_key: id })
-        .then((v) => {
-          if (rev === generation && v?.session_key === id) replace(id, v);
-        })
-        .catch((e) => {
-          if (rev === generation) fail(String(e));
-        });
+      void subscribeWithEventReplay(
+        id,
+        () => rev === generation && active() === id,
+      ).catch((e) => {
+        if (rev === generation) fail(String(e));
+      });
       return () => {
         ++generation;
         select("");

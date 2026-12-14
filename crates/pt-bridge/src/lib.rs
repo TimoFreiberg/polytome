@@ -831,10 +831,18 @@ pub struct SessionAttachedState {
     pub active_plan: Option<ActivePlanSnapshot>,
 }
 
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedInputPreview {
     pub id: String,
     pub preview: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub image_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1129,7 +1137,11 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         facet: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_prompt: Option<String>,
     },
@@ -1186,6 +1198,9 @@ pub enum BridgeRequest {
     },
     DequeueNewestPrompt {
         session_key: SessionKey,
+        expected_item_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_queue_revision: Option<u64>,
     },
     CancelTurn {
         session_key: SessionKey,
@@ -1625,6 +1640,22 @@ pub struct SendPromptResponse {
     pub queue_item_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DequeuedInputPayload {
+    pub id: String,
+    pub content: String,
+    #[serde(default)]
+    pub images: Vec<Base64ImageInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DequeueNewestPromptResponse {
+    #[serde(default = "bool_true")]
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dequeued_item: Option<DequeuedInputPayload>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AckResponse {
     #[serde(default = "bool_true")]
@@ -1953,7 +1984,15 @@ mod tests {
                 "host_id": "ssh:mac-mini",
                 "project_path": "/srv/repo",
                 "model": "openai/gpt-5.4",
-                "facet": "plan"
+                "reasoning_effort": "high",
+                "facet": "plan",
+                "title": "Design Plan"
+            }),
+            json!({
+                "type": "dequeue_newest_prompt",
+                "session_key": "local:0ge5z3-crate",
+                "expected_item_id": "q-item-1",
+                "expected_queue_revision": 3
             }),
             json!({
                 "type": "rewind_session",

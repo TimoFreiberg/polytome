@@ -2709,9 +2709,17 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
 
   const calls: Record<string, unknown>[] = [];
   let emit = (_ev: unknown) => {};
-  let queuedInputs = [
-    { id: "q-1", preview: "Queued follow-up task to refine" },
-  ];
+  let queuedInputs: Array<{
+    id: string;
+    preview: string;
+    image_count?: number;
+    queue_revision?: number | null;
+  }> = [{ id: "q-1", preview: "Queued follow-up task to refine" }];
+  let queueRev = 1;
+  let nextQueueSend = false;
+  let holdDequeue = false;
+  let releaseDequeue = () => {};
+  const mirroredStore: Record<string, unknown> = {};
   const tallCode = [
     "```rust",
     ...Array.from({ length: 45 }, (_, i) => `fn step_${i + 1}() -> usize { ${i + 1} }`),
@@ -2767,19 +2775,37 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
               project_path: "/work/atlas",
               project_name: "atlas",
             },
+            {
+              ...session,
+              session_key: "local:other",
+              session_id: "other",
+              title: "Other Session",
+              project_path: "/work/atlas",
+              project_name: "atlas",
+            },
           ],
           archived_recent: [],
           slash_commands: [],
           hosts: [],
+          client_store: { prompt_drafts: mirroredStore },
           dev_ui_feedback_enabled: true,
         });
+        return;
+      }
+      if (req.type === "put_client_store_entry") {
+        if (req.namespace === "prompt_drafts") {
+          if (req.value == null) delete mirroredStore[String(req.key)];
+          else mirroredStore[String(req.key)] = req.value;
+        }
+        reply({ applied: true });
         return;
       }
       if (req.type === "subscribe_session") {
         reply({
           ...view,
+          session_key: req.session_key,
           transcript: initialTurns,
-          queued_inputs: queuedInputs,
+          queued_inputs: req.session_key === "local:a" ? queuedInputs : [],
         });
         return;
       }
@@ -2790,20 +2816,69 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
         return;
       }
       if (req.type === "dequeue_newest_prompt") {
-        queuedInputs = queuedInputs.slice(0, -1);
-        reply({ applied: true });
-        queueMicrotask(() =>
-          emit({
-            type: "session_turn_delta",
-            session_key: "local:a",
-            turn: initialTurns[1],
-            fyi_updates: [],
-            queued_inputs: queuedInputs,
-          }),
-        );
+        const finishDequeue = () => {
+          const popped = queuedInputs[queuedInputs.length - 1];
+          queuedInputs = queuedInputs.slice(0, -1);
+          queueRev += 1;
+          queuedInputs = queuedInputs.map((q) => ({
+            ...q,
+            queue_revision: queueRev,
+          }));
+          reply({
+            applied: true,
+            dequeued_item: popped
+              ? { id: popped.id, content: popped.preview, images: [] }
+              : null,
+          });
+          queueMicrotask(() =>
+            emit({
+              type: "session_turn_delta",
+              session_key: "local:a",
+              turn: initialTurns[1],
+              fyi_updates: [],
+              queued_inputs: queuedInputs,
+            }),
+          );
+        };
+        if (holdDequeue) {
+          releaseDequeue = finishDequeue;
+          return;
+        }
+        finishDequeue();
         return;
       }
       if (req.type === "send_prompt") {
+        if (nextQueueSend) {
+          nextQueueSend = false;
+          queueRev += 1;
+          const qid = `q-real-${queueRev}`;
+          const preview = String(req.text || "").slice(0, 32) + "…";
+          const imgs = Array.isArray(req.images) ? req.images : [];
+          queuedInputs = [
+            ...queuedInputs.map((q) => ({ ...q, queue_revision: queueRev })),
+            {
+              id: qid,
+              preview,
+              image_count: imgs.length,
+              queue_revision: queueRev,
+            },
+          ];
+          reply({
+            client_draft_id: req.client_draft_id,
+            disposition: "queued",
+            queue_item_id: qid,
+          });
+          queueMicrotask(() =>
+            emit({
+              type: "session_turn_delta",
+              session_key: "local:a",
+              turn: initialTurns[1],
+              fyi_updates: [],
+              queued_inputs: queuedInputs,
+            }),
+          );
+          return;
+        }
         reply({
           client_draft_id: req.client_draft_id,
           disposition: "accepted",
@@ -2955,10 +3030,118 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
     "Final flushed sentence after completion 🚀.",
   );
 
-  // 4. Queued prompt recall: recalls queued prompt for editing while stashing "Keep my local note", then restores stashed draft after resubmit!
+  // 4. Queued prompt recall:
+  // 4a. Refusal without a dequeue when queue_revision is missing or full payload is unavailable (preview-only item).
+  const dequeuesBefore = calls.filter(
+    (c) => c.type === "dequeue_newest_prompt",
+  ).length;
   await p.locator("[data-recall-queued]").click();
+  await expect(p.locator("[data-stashed-draft]")).toHaveCount(0);
+  expect(
+    calls.filter((c) => c.type === "dequeue_newest_prompt").length,
+  ).toBe(dequeuesBefore);
+  await expect(composer).toHaveText("Keep my local note");
+
+  // Also test refusal when revision is present but full payload is unavailable (e.g. queued from another client).
+  queuedInputs = [
+    {
+      id: "q-foreign",
+      preview: "Queued from TUI…",
+      queue_revision: ++queueRev,
+    },
+  ];
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    turn: initialTurns[1],
+    fyi_updates: [],
+    queued_inputs: queuedInputs,
+  });
+  await expect(p.locator("[data-queued-row]")).toContainText("Queued from TUI…");
+  await p.locator("[data-recall-queued]").click();
+  expect(
+    calls.filter((c) => c.type === "dequeue_newest_prompt").length,
+  ).toBe(dequeuesBefore);
+  await expect(p.locator(".compose .notice")).toContainText(
+    "Full content for this queued prompt is unavailable",
+  );
+
+  // 4b. Seed a real queued acknowledgement with full text (> preview) + image attachment!
+  await composer.fill(
+    "Queued follow-up task to refine with full untruncated payload details",
+  );
+  await p.locator('.compose input[type="file"]').setInputFiles({
+    name: "diagram.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  });
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+  nextQueueSend = true;
+  await composer.focus();
+  await p.keyboard.press("Enter");
+  await expect(p.locator("[data-queued-row]")).toHaveCount(2);
+  await expect(composer).toHaveText("");
+
+  // Compose a prior draft, click Edit while holding dequeue RPC, and type extra text DURING the RPC!
+  await composer.fill("Keep my local note");
+  holdDequeue = true;
+  await p.locator("[data-recall-queued]").click();
+  await composer.click();
+  await p.keyboard.type(" + typed mid-rpc");
+  holdDequeue = false;
+  releaseDequeue();
+  releaseDequeue = () => {};
+
   await expect(p.locator("[data-stashed-draft]")).toBeVisible();
-  await expect(composer).toHaveText("Queued follow-up task to refine");
+  await expect(composer).toHaveText(
+    "Queued follow-up task to refine with full untruncated payload details",
+  );
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+  const deqCall = calls
+    .filter((c) => c.type === "dequeue_newest_prompt")
+    .at(-1);
+  expect(deqCall?.expected_item_id).toMatch(/^q-real-/);
+  expect(typeof deqCall?.expected_queue_revision).toBe("number");
+
+  // Second recall while stashed draft + non-empty composer exist must refuse without dequeuing!
+  const deqCountAfterFirst = calls.filter(
+    (c) => c.type === "dequeue_newest_prompt",
+  ).length;
+  await p.locator("[data-recall-queued]").click();
+  expect(
+    calls.filter((c) => c.type === "dequeue_newest_prompt").length,
+  ).toBe(deqCountAfterFirst);
+
+  // Switch away and back, then reload page -> BOTH recalled full text + image AND stashed prior draft survive!
+  await p.locator(".session", { hasText: "Other Session" }).click();
+  await p.locator(".session", { hasText: "Reader" }).click();
+  await expect(composer).toHaveText(
+    "Queued follow-up task to refine with full untruncated payload details",
+  );
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+  await expect(p.locator("[data-stashed-draft]")).toBeVisible();
+
+  await p.reload();
+  await expect(composer).toHaveText(
+    "Queued follow-up task to refine with full untruncated payload details",
+  );
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+  await expect(p.locator("[data-stashed-draft]")).toBeVisible();
+
+  // Edit recalled prompt and resubmit -> prior draft (including text typed mid-RPC!) is automatically restored!
+  await composer.click();
+  await p.keyboard.press("End");
   await p.keyboard.type(" + refined");
   await p.keyboard.press("Enter");
   await expect
@@ -2966,12 +3149,13 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
       calls.find(
         (c) =>
           c.type === "send_prompt" &&
-          c.text === "Queued follow-up task to refine + refined",
+          c.text ===
+            "Queued follow-up task to refine with full untruncated payload details + refined",
       ),
     )
     .toBeTruthy();
-  // Existing draft automatically restored!
-  await expect(composer).toHaveText("Keep my local note");
+  await expect(composer).toHaveText("Keep my local note + typed mid-rpc");
+  await expect(p.locator("[data-stashed-draft]")).toHaveCount(0);
 
   // 5. Large-paste folding ("Pasted text · 20 lines"), preview edit, Undo, reload restore, and send!
   await composer.fill("Prefix: ");
@@ -3626,4 +3810,367 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
   await expect
     .poll(() => calls.filter((c) => c.type === "cancel_turn").length)
     .toBe(cancelsBefore + 1);
+});
+
+test("REQ-012: delayed first-send ack, explicit effort/title on create, and send failure draft preservation", async ({
+  page: p,
+}) => {
+  const calls: Record<string, unknown>[] = [];
+  const mirroredDrafts: Record<string, unknown> = {};
+  let failPostAckRefresh = true;
+  let holdFirstSend = true;
+  let releaseFirstSend = () => {};
+  let createdCount = 0;
+  const bootSessions: Array<Record<string, unknown>> = [
+    {
+      ...session,
+      project_path: "/work/atlas",
+      project_name: "atlas",
+    },
+  ];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: bootSessions,
+          archived_recent: [],
+          slash_commands: [{ canonical: "/model", aliases: [] }],
+          hosts: [],
+          client_store: { prompt_drafts: mirroredDrafts },
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "put_client_store_entry") {
+        if (req.namespace === "prompt_drafts") {
+          if (req.value == null) delete mirroredDrafts[String(req.key)];
+          else mirroredDrafts[String(req.key)] = req.value;
+        }
+        reply({ applied: true });
+        return;
+      }
+      if (req.type === "create_session") {
+        createdCount += 1;
+        const realKey = `local:real-${createdCount}`;
+        const createdSession = {
+          ...session,
+          session_key: realKey,
+          session_id: `real-${createdCount}`,
+          title: req.title || "Real",
+          project_path: req.project_path,
+          project_name: "atlas",
+        };
+        bootSessions.push(createdSession);
+        reply({ session: createdSession });
+        return;
+      }
+      if (req.type === "send_prompt") {
+        if (req.session_key === "local:real-1" && holdFirstSend) {
+          releaseFirstSend = () =>
+            reply({
+              client_draft_id: req.client_draft_id,
+              disposition: "accepted",
+            });
+          return;
+        }
+        if (req.session_key === "local:real-2") {
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: { code: "send_failed", message: "daemon offline" },
+              },
+            }),
+          );
+          return;
+        }
+        reply({
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        if (
+          req.session_key === "local:real-1" &&
+          failPostAckRefresh &&
+          calls.some(
+            (c) => c.type === "send_prompt" && c.session_key === "local:real-1",
+          )
+        ) {
+          failPostAckRefresh = false;
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: { code: "offline", message: "refresh failed" },
+              },
+            }),
+          );
+          return;
+        }
+        reply({
+          ...view,
+          session_key: req.session_key,
+          catalog: {
+            models: [
+              {
+                locator: "openai/gpt-5.4",
+                provider: "openai",
+                reasoning_efforts: ["low", "medium", "high"],
+                default_reasoning_effort: "medium",
+              },
+            ],
+            facets: [{ name: "execute", description: "Execute" }],
+            mcp_servers: [],
+          },
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  // 1. Create a lazy draft, rename it explicitly, and pick an explicit reasoning effort!
+  await composer.click();
+  await p.keyboard.press("Alt+KeyN");
+  await expect(p.locator("[data-composer-project]")).toBeVisible();
+
+  // Rename draft title via double-click in sidebar
+  const draftTitle = p
+    .locator(".session", { hasText: "New conversation" })
+    .locator(".session-title")
+    .first();
+  await draftTitle.dblclick();
+  const titleInput = p.locator("[data-rename-session]");
+  await expect(titleInput).toBeVisible();
+  await titleInput.fill("Explicit Draft Title");
+  await titleInput.press("Enter");
+
+  // Pick explicit model and reasoning effort via model footer popup
+  await p.locator('[data-popup-trigger="model"]').click();
+  await p.locator(".pop-item", { hasText: "openai/gpt-5.4" }).click();
+  await p.locator('[data-popup-trigger="model"]').click();
+  await p.locator(".effort-pills button", { hasText: "high" }).click();
+  await p.keyboard.press("Escape");
+
+  // Send first prompt (delayed ack), then type a second draft on promoted real-1!
+  await composer.click();
+  await composer.fill("Already accepted first prompt");
+  await composer.press("Enter");
+  await expect
+    .poll(() => calls.find((c) => c.type === "create_session"))
+    .toBeTruthy();
+  const createReq = calls.find((c) => c.type === "create_session");
+  expect(createReq?.title).toBe("Explicit Draft Title");
+  expect(createReq?.reasoning_effort).toBe("high");
+
+  await expect
+    .poll(() =>
+      calls.some(
+        (c) => c.type === "send_prompt" && c.session_key === "local:real-1",
+      ),
+    )
+    .toBe(true);
+  await composer.fill("Write this next");
+  // Wait for 160ms mirror debounce
+  await p.waitForTimeout(240);
+  // Release first-send acceptance; post-ack subscribe_session fails!
+  holdFirstSend = false;
+  releaseFirstSend();
+  await expect
+    .poll(() =>
+      calls.filter(
+        (c) =>
+          c.type === "subscribe_session" && c.session_key === "local:real-1",
+      ).length,
+    )
+    .toBeGreaterThanOrEqual(2);
+
+  // Second draft must survive in composer, localStorage, mirrored store, and after reload!
+  await expect(composer).toHaveText("Write this next");
+  const stored = await p.evaluate(() =>
+    localStorage.getItem("pt:draft:local:real-1"),
+  );
+  expect(stored).toContain("Write this next");
+  expect(JSON.stringify(mirroredDrafts["local:real-1"] ?? "")).toContain(
+    "Write this next",
+  );
+  await p.reload();
+  await p.locator(".session", { hasText: "Explicit Draft Title" }).first().click();
+  await expect(composer).toHaveText("Write this next");
+
+  // 2. When first send fails with empty promoted composer, failed prompt is restored directly into mounted composer!
+  await composer.click();
+  await p.keyboard.press("Alt+KeyN");
+  await expect(p.locator("[data-composer-project]")).toBeVisible();
+  await composer.fill("Recover me on failure");
+  await composer.press("Enter");
+  await expect(composer).toHaveText("Recover me on failure");
+});
+
+test("REQ-012: lag recovery preserves terminal delta, handles repeated lag, stale bootstrap, session switch, and retry", async ({
+  page: p,
+}) => {
+  const calls: Record<string, unknown>[] = [];
+  let emit = (_ev: unknown) => {};
+  let holdSub = false;
+  const heldSubs: Array<() => void> = [];
+  let holdBoot = false;
+  const heldBoots: Array<() => void> = [];
+  let failNextSub = false;
+  let writerBootTitle = "Writer";
+
+  const runningTurn = {
+    ...turn,
+    turn_id: "t-lag",
+    user_prompt: { text: "Run lag test" },
+    completion: { state: "in_progress", started_at_ms: Date.now() },
+    final_answer_markdown: null,
+  };
+  const doneTurn = {
+    ...runningTurn,
+    completion: { state: "completed_collapsed", duration_ms: 1200 },
+    final_answer_markdown: "Final lag-safe answer.",
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        const sendBoot = () =>
+          reply({
+            sessions: [
+              session,
+              {
+                ...session,
+                session_key: "local:b",
+                session_id: "b",
+                title: writerBootTitle,
+              },
+            ],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        if (holdBoot) {
+          heldBoots.push(sendBoot);
+          return;
+        }
+        sendBoot();
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        if (failNextSub) {
+          failNextSub = false;
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: false,
+                error: { code: "temp_error", message: "transient lag fail" },
+              },
+            }),
+          );
+          return;
+        }
+        const sendSub = () =>
+          reply({
+            ...view,
+            session_key: req.session_key,
+            transcript:
+              req.session_key === "local:a" ? [turn, runningTurn] : [turn],
+          });
+        if (holdSub && req.session_key === "local:a") {
+          heldSubs.push(sendSub);
+          return;
+        }
+        sendSub();
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator("[data-composer]")).toBeVisible();
+
+  // 1. Hold lag recovery snapshot + bootstrap, deliver terminal delta + newer sessions_updated, then release stale snapshot & bootstrap!
+  holdSub = true;
+  holdBoot = true;
+  emit({ type: "bridge_lagged" });
+  await expect.poll(() => heldSubs.length).toBe(1);
+  await expect.poll(() => heldBoots.length).toBe(1);
+
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    turn: doneTurn,
+    queued_inputs: [],
+    fyi_updates: [],
+  });
+  await expect(p.getByText("Final lag-safe answer.")).toBeVisible();
+
+  emit({
+    type: "sessions_updated",
+    sessions: [
+      session,
+      {
+        ...session,
+        session_key: "local:b",
+        session_id: "b",
+        title: "Writer Updated",
+      },
+    ],
+    archived_recent: [],
+  });
+  await expect(p.locator(".session", { hasText: "Writer Updated" })).toBeVisible();
+
+  // Release stale snapshot & stale bootstrap -> neither final answer nor updated sidebar title may disappear!
+  holdSub = false;
+  holdBoot = false;
+  heldSubs.shift()?.();
+  heldBoots.shift()?.();
+  await p.waitForTimeout(200);
+  await expect(p.getByText("Final lag-safe answer.")).toBeVisible();
+  await expect(p.locator(".session", { hasText: "Writer Updated" })).toBeVisible();
+
+  // 2. Repeated lag while first recovery is in flight + session switch mid-recovery!
+  writerBootTitle = "Writer Updated";
+  holdSub = true;
+  emit({ type: "bridge_lagged" });
+  await expect.poll(() => heldSubs.length).toBe(1);
+  emit({ type: "bridge_lagged" });
+  holdSub = false;
+  // Switch to local:b while first recovery is releasing!
+  await p.locator(".session", { hasText: "Writer Updated" }).click();
+  heldSubs.shift()?.();
+  await expect
+    .poll(() =>
+      calls.filter(
+        (c) => c.type === "subscribe_session" && c.session_key === "local:b",
+      ).length,
+    )
+    .toBeGreaterThanOrEqual(1);
+
+  // 3. Retry after failed lag recovery clears failure toast!
+  failNextSub = true;
+  emit({ type: "bridge_lagged" });
+  await expect(p.locator(".toast.error")).toContainText("Bridge lagged; retrying sync");
+  await expect(p.locator(".toast.error")).toHaveCount(0, { timeout: 5000 });
 });
