@@ -689,13 +689,38 @@ test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/Ar
   await expect(p.locator("[data-composer] .chip")).toHaveCount(1);
   await expect(p.locator("[data-composer]")).toContainText("Unfinished draft");
 
-  // ArrowUp -> ArrowDown back to bottom also restores chip + text in-place.
+  // ArrowUp -> ArrowDown back to bottom also restores chip + image + text in-place, while Up -> Enter sends text without unrelated draft images.
+  const png1x1 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await p.locator('input[type="file"]').setInputFiles({
+    name: "draft-shot.png",
+    mimeType: "image/png",
+    buffer: png1x1,
+  });
+  await expect(p.getByTitle("Remove image")).toHaveCount(1);
+
   await p.locator("[data-composer]").focus();
   await p.keyboard.press("ArrowUp");
   await expect(p.locator("[data-composer]")).toHaveText("Follow-up prompt");
+  await expect(p.getByTitle("Remove image")).toHaveCount(0);
   await p.keyboard.press("ArrowDown");
   await expect(p.locator("[data-composer] .chip")).toHaveCount(1);
+  await expect(p.getByTitle("Remove image")).toHaveCount(1);
   await expect(p.locator("[data-composer]")).toContainText("Unfinished draft");
+
+  // Up -> Enter sends ONLY the recalled text with images: [].
+  await p.keyboard.press("ArrowUp");
+  await p.keyboard.press("Enter");
+  const lastSend = [...calls]
+    .reverse()
+    .find((c) => c.type === "send_prompt") as {
+    text: string;
+    images: unknown[];
+  };
+  expect(lastSend.text).toBe("Follow-up prompt");
+  expect(lastSend.images).toEqual([]);
 });
 
 test("sidebar shift-click range selection, cooldown, per-row busy confirmation, and mass-archive", async ({

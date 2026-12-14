@@ -217,16 +217,16 @@ export function Composer(p: {
       } else {
         return true;
       }
-      applyDraftToDom({ parts: [entries[historyIdx]], images: images() });
+      applyDraftToDom({ parts: [entries[historyIdx]], images: [] });
       return true;
     }
     if (historyIdx < 0) return false;
     if (historyIdx < entries.length - 1) {
       historyIdx += 1;
-      applyDraftToDom({ parts: [entries[historyIdx]], images: images() });
+      applyDraftToDom({ parts: [entries[historyIdx]], images: [] });
       return true;
     }
-    const restorePayload = stashedDraft ?? { parts: [], images: images() };
+    const restorePayload = stashedDraft ?? { parts: [], images: [] };
     historyIdx = -1;
     stashedDraft = null;
     applyDraftToDom(restorePayload);

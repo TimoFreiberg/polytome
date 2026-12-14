@@ -1024,3 +1024,44 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
         other => panic!("expected Turn, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn sync_event_stream_reader_surfaces_bare_record_as_decode_error_diagnostic() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock sse server");
+    let addr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut req_buf = [0u8; 1024];
+        let _ = socket.read(&mut req_buf).await;
+        let bare_frame = r#"{"revision":"108","lineage":"z2hKaeMQguQdUQZBYRBZoQ","emitted_at":"2026-12-14T13:52:51.301750Z","record":{"type":"stream_block_delta","block_id":"b1","delta":" need"}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\ndata: {bare_frame}\n\n"
+        );
+        socket
+            .write_all(response.as_bytes())
+            .await
+            .expect("write sse frame");
+        let _ = socket.shutdown().await;
+    });
+
+    let client = DaemonClient::new(
+        format!("http://{addr}"),
+        ZeroizingToken::new("test-token"),
+    );
+    let mut stream = client
+        .open_sync_event_stream("0")
+        .await
+        .expect("open sync stream");
+    match stream.next_frame().await.expect("next frame") {
+        Some(pt_client::WireFrame::Diagnostic(diag)) => {
+            assert_eq!(diag.reason, pt_wire::UnknownWireReason::DecodeError);
+            assert_eq!(diag.stream, pt_wire::WireStreamKind::Sync);
+        }
+        other => panic!("expected WireFrame::Diagnostic(DecodeError), got {other:?}"),
+    }
+    server.await.expect("server task");
+}
