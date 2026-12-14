@@ -1,0 +1,26 @@
+{
+  "productName": "Polytoken GUI",
+  "version": "0.1.0",
+  "identifier": "dev.timo.polytoken-gui",
+  "build": {
+    "frontendDist": "../../ui/dist",
+    "beforeBuildCommand": "pnpm --dir ../../ui build"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "Polytoken",
+      "width": 1340, "height": 870, "minWidth": 760, "minHeight": 520,
+      "backgroundColor": "#202022"
+    }],
+    "security": {
+      "capabilities": [{
+        "identifier": "main-local",
+        "windows": ["main"],
+        "permissions": ["allow-pt-rpc", "core:event:allow-listen", "core:event:allow-unlisten"]
+      }],
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-src http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {"active":true,"targets":["app"],"icon":["icons/icon.png"]}
+}
