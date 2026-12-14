@@ -1429,6 +1429,11 @@ export function Composer(p: {
     if (!text && !images().length) return;
     const draft = crypto.randomUUID();
     recordDraftSubmission(id, draft);
+    if (!text.startsWith("/")) {
+      window.dispatchEvent(
+        new CustomEvent("pt-resume-follow", { detail: { session_key: id } }),
+      );
+    }
     wait(true);
     info("");
     try {

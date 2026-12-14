@@ -1069,7 +1069,6 @@ export function Transcript(p: {
     content!: HTMLDivElement,
     findInputEl: HTMLInputElement | undefined,
     follow = true,
-    suppressFollowUntil = 0,
     lastScrollTop = 0,
     lastClientHeight = 0,
     lockedRestoreTop: number | null = null,
@@ -1213,7 +1212,7 @@ export function Transcript(p: {
 
   function restoreReadingAnchor() {
     if (
-      (follow && performance.now() > suppressFollowUntil) ||
+      follow ||
       !readingAnchor ||
       !el ||
       !content ||
@@ -1242,15 +1241,20 @@ export function Transcript(p: {
     savedScrollState.set(p.sessionKey, { top: el.scrollTop, follow });
   }
 
+  function pinToBottom() {
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTop = el.scrollTop;
+    setAtBottom(true);
+    captureReadingAnchor();
+    persistScroll();
+  }
+
   function jumpToLatest() {
     if (!el) return;
     lockedRestoreTop = null;
     follow = true;
-    setAtBottom(true);
-    el.scrollTop = el.scrollHeight;
-    lastScrollTop = el.scrollTop;
-    captureReadingAnchor();
-    persistScroll();
+    pinToBottom();
     updateActiveMinimapTurn();
   }
 
@@ -1413,7 +1417,6 @@ export function Transcript(p: {
     const rect = r.getBoundingClientRect();
     const box = el.getBoundingClientRect();
     if (rect.height === 0 && rect.width === 0) return;
-    suppressFollowUntil = performance.now() + 350;
     follow = false;
     lockedRestoreTop = null;
     if (rect.top < box.top + 36 || rect.bottom > box.bottom - 36) {
@@ -1571,14 +1574,15 @@ export function Transcript(p: {
     const saved = savedBeforeFind;
     savedBeforeFind = null;
     clearFindHighlights();
-    suppressFollowUntil = performance.now() + 400;
     setFindOpen(false);
     queueMicrotask(() => {
       if (saved && el) {
         follow = saved.follow;
         el.scrollTop = saved.follow ? el.scrollHeight : saved.scrollTop;
         lastScrollTop = el.scrollTop;
-        setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+        setAtBottom(
+          saved.follow || el.scrollHeight - el.scrollTop - el.clientHeight < 45,
+        );
         captureReadingAnchor();
         persistScroll();
         updateActiveMinimapTurn();
@@ -1629,15 +1633,14 @@ export function Transcript(p: {
         updateActiveMinimapTurn();
         return;
       }
-      if (follow && performance.now() > suppressFollowUntil) {
-        el.scrollTop = el.scrollHeight;
-        lastScrollTop = el.scrollTop;
-        setAtBottom(true);
-        captureReadingAnchor();
-        persistScroll();
+      if (follow) {
+        pinToBottom();
       } else {
         restoreReadingAnchor();
-        setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+        const isBottom =
+          el.scrollHeight - el.scrollTop - el.clientHeight < 45;
+        if (isBottom) follow = true;
+        setAtBottom(isBottom);
       }
       updateActiveMinimapTurn();
     });
@@ -1645,13 +1648,24 @@ export function Transcript(p: {
     observer.observe(el);
     const onImgLoad = () => {
       if (!follow) restoreReadingAnchor();
-      else if (performance.now() > suppressFollowUntil) {
-        el.scrollTop = el.scrollHeight;
-        lastScrollTop = el.scrollTop;
-        captureReadingAnchor();
-      }
+      else pinToBottom();
     };
     el.addEventListener("load", onImgLoad, true);
+    const onDetailsToggle = () => {
+      if (follow) {
+        pinToBottom();
+        updateActiveMinimapTurn();
+      } else {
+        restoreReadingAnchor();
+      }
+    };
+    content.addEventListener("toggle", onDetailsToggle, true);
+    const onResumeFollow = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ session_key?: string }>).detail;
+      if (detail?.session_key && detail.session_key !== p.sessionKey) return;
+      jumpToLatest();
+    };
+    window.addEventListener("pt-resume-follow", onResumeFollow);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.defaultPrevented) return;
@@ -1692,6 +1706,8 @@ export function Transcript(p: {
     onCleanup(() => {
       observer.disconnect();
       el.removeEventListener("load", onImgLoad, true);
+      content.removeEventListener("toggle", onDetailsToggle, true);
+      window.removeEventListener("pt-resume-follow", onResumeFollow);
       window.removeEventListener("keydown", onWindowKey, true);
     });
   });
@@ -1800,7 +1816,6 @@ export function Transcript(p: {
           onPointerMove={onSummaryHover}
           onPointerLeave={clearTip}
           onClick={() => {
-            suppressFollowUntil = performance.now() + 300;
             clearTip();
           }}
         >
@@ -1832,6 +1847,11 @@ export function Transcript(p: {
                             : !!terminalExpanded()[turn.turn_id];
                         }}
                         setExpanded={(v) => {
+                          const wasAtBottom =
+                            follow ||
+                            (!!el &&
+                              el.scrollHeight - el.scrollTop - el.clientHeight <
+                                45);
                           const turn = (
                             e() as Extract<DisplayEntry, { kind: "turn" }>
                           ).turn;
@@ -1847,6 +1867,16 @@ export function Transcript(p: {
                                 savedTerminalExpanded.set(p.sessionKey, next);
                               return next;
                             });
+                          }
+                          if (el) {
+                            const nowAtBottom =
+                              el.scrollHeight - el.scrollTop - el.clientHeight <
+                              45;
+                            if (wasAtBottom || nowAtBottom) {
+                              follow = true;
+                              pinToBottom();
+                              updateActiveMinimapTurn();
+                            }
                           }
                         }}
                         findRevealActivity={() =>
@@ -1972,12 +2002,19 @@ export function Transcript(p: {
                   onBlur={() => setMinimapPreview(null)}
                   onClick={() => {
                     lockedRestoreTop = null;
-                    suppressFollowUntil = performance.now() + 400;
-                    content
-                      .querySelector(
-                        '[data-turn="' + CSS.escape(t.turn_id) + '"]',
-                      )
-                      ?.scrollIntoView({ block: "start" });
+                    const target = content.querySelector(
+                      '[data-turn="' + CSS.escape(t.turn_id) + '"]',
+                    );
+                    if (target) {
+                      target.scrollIntoView({ block: "start" });
+                      const isBottom =
+                        el.scrollHeight - el.scrollTop - el.clientHeight < 45;
+                      follow = isBottom;
+                      setAtBottom(isBottom);
+                      lastScrollTop = el.scrollTop;
+                      captureReadingAnchor();
+                      persistScroll();
+                    }
                     setActiveTurnId(t.turn_id);
                   }}
                 />

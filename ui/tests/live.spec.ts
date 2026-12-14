@@ -4174,3 +4174,344 @@ test("REQ-012: lag recovery preserves terminal delta, handles repeated lag, stal
   await expect(p.locator(".toast.error")).toContainText("Bridge lagged; retrying sync");
   await expect(p.locator(".toast.error")).toHaveCount(0, { timeout: 5000 });
 });
+
+test("REQ-013: bottom-follow pinning, reading stability, delayed send scroll, and live/completed/reopened parity", async ({
+  page: p,
+}) => {
+  const calls: Record<string, unknown>[] = [];
+  let emit = (_ev: unknown) => {};
+  let holdSend = false;
+  let releaseSend = () => {};
+
+  const tallProse = Array.from(
+    { length: 36 },
+    (_, i) => `History paragraph ${i + 1}: steady anchor text for reading tests.`,
+  ).join("\n\n");
+
+  const historyTurn = {
+    ...turn,
+    turn_id: "t-hist",
+    user_prompt: { text: "Earlier long history turn" },
+    final_answer_markdown: tallProse,
+  };
+
+  const cancelledTurn = {
+    ...turn,
+    turn_id: "t-cancel",
+    user_prompt: { text: "Cancelled task" },
+    pre_answer_prose: ["Starting work before cancel"],
+    completion: {
+      state: "cancelled",
+      reason: "Operator pressed Escape",
+      duration_ms: 4200,
+    },
+    final_answer_markdown: null,
+  };
+
+  const failedTurn = {
+    ...turn,
+    turn_id: "t-fail",
+    user_prompt: { text: "Failing task" },
+    pre_answer_prose: ["Trying upstream API"],
+    completion: {
+      state: "failed",
+      error_message: "upstream rate limit",
+      duration_ms: 3100,
+    },
+    final_answer_markdown: null,
+  };
+
+  const noProseTurn = {
+    ...turn,
+    turn_id: "t-nopro",
+    user_prompt: { text: "Silent tool-only turn" },
+    activity_groups: [
+      {
+        group_id: "g-silent",
+        kind: "read",
+        label: "Read 1 file",
+        items: [
+          {
+            tool_name: "file_read",
+            tool_use_id: "tu-silent-1",
+            input_json: { path: "README.md" },
+            summary_label: "Read README.md",
+            output_text: "ok",
+            status: "ok",
+          },
+        ],
+      },
+    ],
+    completion: { state: "completed_collapsed", duration_ms: 1800 },
+    final_answer_markdown: null,
+  };
+
+  const tallActivityProse = Array.from(
+    { length: 42 },
+    (_, i) => `Expanded live step ${i + 1}: detailed progress output line.`,
+  ).join("\n\n");
+
+  const liveTurn: Record<string, unknown> = {
+    ...turn,
+    turn_id: "t-live",
+    user_prompt: { text: "Run tall live turn" },
+    pre_answer_prose: [tallActivityProse],
+    activity_groups: [
+      {
+        group_id: "g-live",
+        kind: "read",
+        label: "Read 3 files",
+        items: [
+          {
+            tool_name: "file_read",
+            tool_use_id: "tu-live-1",
+            input_json: { path: "src/lib.rs" },
+            summary_label: "Read src/lib.rs",
+            output_text: Array.from(
+              { length: 24 },
+              (_, i) => `line ${i + 1}: fn main() {}`,
+            ).join("\n"),
+            status: "ok",
+          },
+        ],
+      },
+    ],
+    content_order: [{ prose_index: 0 }, { group_id: "g-live" }],
+    completion: { state: "in_progress", started_at_ms: Date.now() - 2000 },
+    final_answer_markdown: null,
+  };
+
+  let currentTranscript: unknown[] = [
+    historyTurn,
+    cancelledTurn,
+    failedTurn,
+    noProseTurn,
+    liveTurn,
+  ];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [
+            session,
+            {
+              ...session,
+              session_key: "local:b",
+              session_id: "b",
+              title: "Other Session",
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          session_key: req.session_key,
+          transcript:
+            req.session_key === "local:a" ? currentTranscript : [historyTurn],
+        });
+        return;
+      }
+      if (req.type === "send_prompt") {
+        const done = () =>
+          reply({
+            client_draft_id: req.client_draft_id,
+            disposition: "accepted",
+          });
+        if (holdSend && req.session_key === "local:a") {
+          releaseSend = done;
+          return;
+        }
+        done();
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const thread = p.locator('[data-pane="chat"] .thread');
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  const bottomGap = () =>
+    thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+
+  // 1. At bottom before action: mouse-expanding tall live disclosure stays pinned at bottom (gap ~ 0, no jump button)!
+  await expect.poll(bottomGap).toBeLessThan(3);
+  const liveDuration = p.locator('[data-turn="t-live"] .duration');
+  await liveDuration.click();
+  await expect(p.locator('[data-turn="t-live"] .activity')).toBeVisible();
+  await expect.poll(bottomGap).toBeLessThan(3);
+  await expect(p.locator("[data-jump-latest]")).toHaveCount(0);
+
+  // 2. Collapse & re-expand via keyboard Enter -> still pinned at bottom!
+  await liveDuration.focus();
+  await p.keyboard.press("Enter");
+  await expect(p.locator('[data-turn="t-live"] .activity')).toHaveCount(0);
+  await p.keyboard.press("Enter");
+  await expect(p.locator('[data-turn="t-live"] .activity')).toBeVisible();
+  await expect.poll(bottomGap).toBeLessThan(3);
+  await expect(p.locator("[data-jump-latest]")).toHaveCount(0);
+
+  // 3. Expand nested <details> inside live activity -> stays pinned at bottom!
+  const nestedSummary = p
+    .locator('[data-turn="t-live"] .activity details summary')
+    .first();
+  await nestedSummary.click();
+  await expect.poll(bottomGap).toBeLessThan(3);
+  await expect(p.locator("[data-jump-latest]")).toHaveCount(0);
+
+  // 4. Incoming streaming prose + viewport resize + async image load -> stays pinned at bottom!
+  const streamingTurn = {
+    ...liveTurn,
+    final_answer_markdown:
+      "Live answer line 1.\n\n" +
+      Array.from({ length: 12 }, (_, i) => `Streaming paragraph ${i + 1}.`).join(
+        "\n\n",
+      ),
+  };
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    turn: streamingTurn,
+    queued_inputs: [],
+    fyi_updates: [],
+  });
+  await expect(
+    p.locator('[data-turn="t-live"] .answer-wrap .markdown'),
+  ).toContainText("Streaming paragraph 12.");
+  await expect.poll(bottomGap).toBeLessThan(3);
+
+  // Simulate an async image load inside the live turn growing content height by 260px
+  await p.locator('[data-turn="t-live"]').evaluate((art) => {
+    const img = document.createElement("img");
+    img.style.display = "block";
+    img.style.width = "320px";
+    img.style.height = "260px";
+    art.appendChild(img);
+    img.dispatchEvent(new Event("load", { bubbles: false }));
+  });
+  await expect.poll(bottomGap).toBeLessThan(3);
+  await expect(p.locator("[data-jump-latest]")).toHaveCount(0);
+
+  await p.setViewportSize({ width: 920, height: 680 });
+  await expect.poll(bottomGap).toBeLessThan(3);
+  await p.setViewportSize({ width: 1280, height: 800 });
+  await expect.poll(bottomGap).toBeLessThan(3);
+
+  // 5. Final collapse -> collapses activity, shows final answer, stays pinned at bottom!
+  const completedTurn = {
+    ...liveTurn,
+    completion: { state: "completed_collapsed", duration_ms: 5400 },
+    final_answer_markdown: "Final confirmed answer after collapse.",
+  };
+  currentTranscript = [
+    historyTurn,
+    cancelledTurn,
+    failedTurn,
+    noProseTurn,
+    completedTurn,
+  ];
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    turn: completedTurn,
+    queued_inputs: [],
+    fyi_updates: [],
+  });
+  await expect(
+    p.locator('[data-turn="t-live"] .markdown'),
+  ).toContainText("Final confirmed answer after collapse.");
+  await expect(p.locator('[data-turn="t-live"] .activity')).toHaveCount(0);
+  await expect.poll(bottomGap).toBeLessThan(3);
+
+  // Verify cancelled, failed, and no-prose turns are legible in live state and match reopened state!
+  const checkEdgeTurns = async () => {
+    await expect(p.locator('[data-turn="t-cancel"] .duration')).toContainText(
+      "Turn cancelled · Operator pressed Escape",
+    );
+    await expect(p.locator('[data-turn="t-fail"] .duration')).toContainText(
+      "Turn failed · upstream rate limit",
+    );
+    await expect(p.locator('[data-turn="t-nopro"] .duration')).toBeVisible();
+    await expect(p.locator('[data-turn="t-nopro"] .answer-wrap')).toHaveCount(0);
+    await expect(p.locator('[data-turn="t-live"] .activity')).toHaveCount(0);
+    await expect(p.locator('[data-turn="t-live"] .markdown')).toContainText(
+      "Final confirmed answer after collapse.",
+    );
+  };
+  await checkEdgeTurns();
+  await p.reload();
+  await checkEdgeTurns();
+
+  // 6. Scroll up to read earlier history -> passive updates keep anchor stable!
+  const anchorPara = p.locator('[data-turn="t-hist"] .markdown p', {
+    hasText: "History paragraph 10:",
+  });
+  await anchorPara.scrollIntoViewIfNeeded();
+  await thread.evaluate((el) => {
+    el.scrollTop = Math.max(120, el.scrollTop - 60);
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(p.locator("[data-jump-latest]")).toBeVisible();
+  const anchorTopBefore = await anchorPara.evaluate(
+    (el) => el.getBoundingClientRect().top,
+  );
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    turn: {
+      ...completedTurn,
+      final_answer_markdown:
+        "Final confirmed answer after collapse.\n\nAppended passive update.",
+    },
+    queued_inputs: [],
+    fyi_updates: [],
+  });
+  await p.waitForTimeout(180);
+  const anchorTopAfter = await anchorPara.evaluate(
+    (el) => el.getBoundingClientRect().top,
+  );
+  expect(Math.abs(anchorTopAfter - anchorTopBefore)).toBeLessThan(8);
+
+  // 7. Send from earlier history via Enter resumes follow immediately, even with delayed ack!
+  holdSend = true;
+  await composer.fill("Resume follow via Enter");
+  await composer.press("Enter");
+  await expect.poll(bottomGap).toBeLessThan(3);
+  await expect(p.locator("[data-jump-latest]")).toHaveCount(0);
+
+  // Intentional scroll up while delayed send_prompt is still in flight must NOT be overridden when ack resolves!
+  await thread.evaluate((el) => {
+    el.scrollTop = 180;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(p.locator("[data-jump-latest]")).toBeVisible();
+  const scrolledTopBeforeAck = await thread.evaluate((el) => el.scrollTop);
+  holdSend = false;
+  releaseSend();
+  await p.waitForTimeout(200);
+  const scrolledTopAfterAck = await thread.evaluate((el) => el.scrollTop);
+  expect(Math.abs(scrolledTopAfterAck - scrolledTopBeforeAck)).toBeLessThan(8);
+  await expect(p.locator("[data-jump-latest]")).toBeVisible();
+
+  // 8. Sending in another session (local:b) must NOT move local:a's saved scroll position!
+  await p.locator(".session", { hasText: "Other Session" }).click();
+  await composer.fill("Send in other session");
+  await p.locator('.compose button[title="Send"], .compose button[aria-label="Send"]').first().click();
+  await p.locator(".session", { hasText: "Reader" }).click();
+  await expect(p.locator("[data-jump-latest]")).toBeVisible();
+  const returnedTop = await thread.evaluate((el) => el.scrollTop);
+  expect(Math.abs(returnedTop - scrolledTopBeforeAck)).toBeLessThan(12);
+});
