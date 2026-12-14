@@ -11,8 +11,13 @@ export type PasteBlock = {
 };
 export type DraftPart = string | Reference | PasteBlock;
 export type DraftBasePayload = { parts: DraftPart[]; images: DraftImage[] };
+export type RejectedFirstPrompt = {
+  payload: DraftBasePayload;
+  error: string;
+};
 export type DraftPayload = DraftBasePayload & {
   recall_stash?: DraftBasePayload | null;
+  failed_prompt?: RejectedFirstPrompt | null;
 };
 export type DraftStoreWriter = (
   key: string,
@@ -70,7 +75,8 @@ export function isDraftPayloadNonEmpty(
   if (!value) return false;
   return (
     isBaseDraftPayloadNonEmpty(value) ||
-    isBaseDraftPayloadNonEmpty(value.recall_stash)
+    isBaseDraftPayloadNonEmpty(value.recall_stash) ||
+    isBaseDraftPayloadNonEmpty(value.failed_prompt?.payload)
   );
 }
 
@@ -225,8 +231,12 @@ interface SessionDraftState {
   revision: number;
   mirrorTimer?: number;
   submissions: Map<string, number>;
+  pendingNotice?: string;
   clearMounted?: () => void;
-  restoreMounted?: (value: DraftPayload) => void;
+  restoreMounted?: (
+    value: DraftPayload,
+    opts?: { notice?: string; preserveDom?: boolean },
+  ) => void;
 }
 
 const registry = new Map<string, SessionDraftState>();
@@ -246,11 +256,23 @@ function stateFor(sessionKey: string): SessionDraftState {
 export function registerMountedDraftEditor(
   sessionKey: string,
   clearFn: () => void,
-  restoreFn?: (value: DraftPayload) => void,
+  restoreFn?: (
+    value: DraftPayload,
+    opts?: { notice?: string; preserveDom?: boolean },
+  ) => void,
 ): () => void {
   const state = stateFor(sessionKey);
   state.clearMounted = clearFn;
   state.restoreMounted = restoreFn;
+  if (state.pendingNotice && restoreFn) {
+    const notice = state.pendingNotice;
+    state.pendingNotice = undefined;
+    const current = local<DraftPayload>("draft:" + sessionKey, {
+      parts: [],
+      images: [],
+    });
+    restoreFn(current, { notice, preserveDom: true });
+  }
   return () => {
     if (state.clearMounted === clearFn) {
       state.clearMounted = undefined;
@@ -261,18 +283,53 @@ export function registerMountedDraftEditor(
   };
 }
 
-export function restoreDraftIfEmpty(
+export function recordRejectedFirstPrompt(
   sessionKey: string,
-  fallback: DraftPayload,
+  fallbackBase: DraftBasePayload,
+  errorMsg: string,
   writeStore: DraftStoreWriter,
-): boolean {
+): void {
   const existing = local<DraftPayload | null>("draft:" + sessionKey, null);
-  if (hasUnsentDraft(sessionKey) || isDraftPayloadNonEmpty(existing)) {
-    return false;
+  const hasExisting =
+    hasUnsentDraft(sessionKey) || isDraftPayloadNonEmpty(existing);
+  const clonedFallback = cloneDraftBasePayload(fallbackBase);
+  const state = stateFor(sessionKey);
+  if (!hasExisting) {
+    const next: DraftPayload = {
+      ...clonedFallback,
+      recall_stash: null,
+      failed_prompt: null,
+    };
+    recordDraftEdit(sessionKey, next, writeStore);
+    void writeStore(sessionKey, next).catch(() => {});
+    if (state.restoreMounted) {
+      state.restoreMounted(next, { notice: errorMsg });
+    } else {
+      state.pendingNotice = errorMsg;
+    }
+    return;
   }
-  recordDraftEdit(sessionKey, fallback, writeStore);
-  stateFor(sessionKey).restoreMounted?.(fallback);
-  return true;
+  const next: DraftPayload = {
+    parts: existing?.parts ? cloneDraftBasePayload(existing).parts : [],
+    images: existing?.images ? cloneDraftBasePayload(existing).images : [],
+    recall_stash: existing?.recall_stash
+      ? cloneDraftBasePayload(existing.recall_stash)
+      : null,
+    failed_prompt: {
+      payload: clonedFallback,
+      error: errorMsg,
+    },
+  };
+  recordDraftEdit(sessionKey, next, writeStore);
+  void writeStore(sessionKey, next).catch(() => {});
+  if (state.restoreMounted) {
+    state.restoreMounted(next, {
+      notice: errorMsg,
+      preserveDom: true,
+    });
+  } else {
+    state.pendingNotice = errorMsg;
+  }
 }
 
 export function recordDraftEdit(
@@ -325,10 +382,17 @@ export function reconcileAcceptedDraft(
   clearTimeout(state.mirrorTimer);
   state.mirrorTimer = undefined;
   const current = local<DraftPayload | null>("draft:" + sessionKey, null);
+  const preservedFailed = current?.failed_prompt
+    ? {
+        payload: cloneDraftBasePayload(current.failed_prompt.payload),
+        error: current.failed_prompt.error,
+      }
+    : null;
   if (current?.recall_stash && isBaseDraftPayloadNonEmpty(current.recall_stash)) {
     const promoted: DraftPayload = {
       ...cloneDraftBasePayload(current.recall_stash),
       recall_stash: null,
+      failed_prompt: preservedFailed,
     };
     state.revision += 1;
     setUnsentDraftFlag(sessionKey, true);
@@ -339,8 +403,29 @@ export function reconcileAcceptedDraft(
     state.restoreMounted?.(promoted);
     return true;
   }
+  if (preservedFailed) {
+    const kept: DraftPayload = {
+      parts: [],
+      images: [],
+      recall_stash: null,
+      failed_prompt: preservedFailed,
+    };
+    state.revision += 1;
+    setUnsentDraftFlag(sessionKey, true);
+    persist("draft:" + sessionKey, kept);
+    if (writeStore) {
+      void writeStore(sessionKey, kept).catch(() => {});
+    }
+    state.restoreMounted?.(kept);
+    return true;
+  }
   setUnsentDraftFlag(sessionKey, false);
-  persist("draft:" + sessionKey, { parts: [], images: [], recall_stash: null });
+  persist("draft:" + sessionKey, {
+    parts: [],
+    images: [],
+    recall_stash: null,
+    failed_prompt: null,
+  });
   if (writeStore) {
     void writeStore(sessionKey, null).catch(() => {});
   }

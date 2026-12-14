@@ -1900,46 +1900,65 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let mut config_errors: Vec<String> = Vec::new();
             if runtime.summary.lifecycle == SessionLifecycleState::Live
                 && (cleaned_effort.is_some() || cleaned_title.is_some())
             {
-                let connection = connect_runtime(inner, &runtime).await?;
-                if let Some(effort) = cleaned_effort {
-                    let target_model = match model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(m) => m.to_string(),
-                        None => connection
-                            .client
-                            .get_state()
-                            .await
-                            .map_err(client_error_to_rpc)?
-                            .value
-                            .active_model
-                            .ok_or_else(|| {
-                                rpc_error(
-                                    "missing_active_model",
-                                    "daemon has no active model to apply reasoning effort",
-                                )
-                            })?,
-                    };
-                    connection
-                        .client
-                        .set_model(&target_model, Some(effort))
-                        .await
-                        .map_err(client_error_to_rpc)?;
-                }
-                if let Some(explicit_title) = cleaned_title {
-                    connection
-                        .client
-                        .set_title(Some(explicit_title))
-                        .await
-                        .map_err(client_error_to_rpc)?;
-                    runtime.summary.title = explicit_title.to_string();
+                match connect_runtime(inner, &runtime).await {
+                    Ok(connection) => {
+                        if let Some(effort) = cleaned_effort {
+                            let target_model = match model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(m) => Ok(m.to_string()),
+                                None => match connection.client.get_state().await {
+                                    Ok(st) => st.value.active_model.ok_or_else(|| {
+                                        "daemon has no active model to apply reasoning effort"
+                                            .to_string()
+                                    }),
+                                    Err(err) => Err(format!("failed to read daemon state: {err}")),
+                                },
+                            };
+                            match target_model {
+                                Ok(m) => {
+                                    if let Err(err) =
+                                        connection.client.set_model(&m, Some(effort)).await
+                                    {
+                                        config_errors.push(format!(
+                                            "failed to set reasoning effort: {err}"
+                                        ));
+                                    }
+                                }
+                                Err(msg) => config_errors.push(msg),
+                            }
+                        }
+                        if let Some(explicit_title) = cleaned_title {
+                            match connection.client.set_title(Some(explicit_title)).await {
+                                Ok(_) => {
+                                    runtime.summary.title = explicit_title.to_string();
+                                }
+                                Err(err) => {
+                                    config_errors
+                                        .push(format!("failed to set session title: {err}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        config_errors.push(format!(
+                            "failed to connect to new session for initial settings: {}",
+                            err.message
+                        ));
+                    }
                 }
             }
+            let config_error = if config_errors.is_empty() {
+                None
+            } else {
+                Some(config_errors.join("; "))
+            };
             let session = register_session(inner, runtime).await?;
             if !is_scratch_project(&session.project_path, &session.project_name) {
                 if let Ok(mut store) = inner.store.lock() {
@@ -1951,7 +1970,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     );
                 }
             }
-            encode(CreateOrResumeSessionResponse { session })
+            encode(CreateOrResumeSessionResponse {
+                session,
+                config_error,
+            })
         }
         BridgeRequest::ResumeSession {
             host_id,
@@ -1987,7 +2009,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 ));
             };
             let session = register_session(inner, runtime).await?;
-            encode(CreateOrResumeSessionResponse { session })
+            encode(CreateOrResumeSessionResponse {
+                session,
+                config_error: None,
+            })
         }
         BridgeRequest::ArchiveSession {
             session_key,

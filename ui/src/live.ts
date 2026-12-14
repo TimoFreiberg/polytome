@@ -14,13 +14,16 @@ import type {
 import { connect, setExternalOpener, type Rpc } from "./transport";
 import { applyKeyOverrides, setKeySync } from "./keys";
 import {
+  cloneDraftBasePayload,
   hasUnsentDraft,
+  isBaseDraftPayloadNonEmpty,
   isPasteBlock,
   QUEUED_PAYLOADS_STORE_PREFIX,
   reconcileAcceptedDraft,
+  recordRejectedFirstPrompt,
   refreshUnsentDraftFlags,
-  restoreDraftIfEmpty,
   setUnsentDraftFlag,
+  type DraftBasePayload,
   type DraftImage,
   type DraftPayload,
 } from "./drafts";
@@ -1050,7 +1053,20 @@ export async function live(): Promise<Live> {
       setDrafts((prev) =>
         prev.map((d) => (d.id === draftId ? { ...d, launching: true } : d)),
       );
+      const storedFirstDraft = local<DraftPayload | null>(
+        "draft:" + draftId,
+        null,
+      );
+      const intactFirstPayload: DraftBasePayload = isBaseDraftPayloadNonEmpty(
+        storedFirstDraft,
+      )
+        ? cloneDraftBasePayload(storedFirstDraft!)
+        : {
+            parts: payload.text ? [payload.text] : [],
+            images: payload.images,
+          };
       let realKey = "";
+      let configError: string | null = null;
       try {
         const created = await call({
           type: "create_session",
@@ -1062,6 +1078,7 @@ export async function live(): Promise<Live> {
           title: lockedTitle,
         });
         realKey = created.session.session_key;
+        configError = created.config_error ?? null;
         if (!rows.sessions.some((x) => x.session_key === realKey)) {
           update("sessions", (xs) => [...xs, created.session]);
         }
@@ -1075,6 +1092,21 @@ export async function live(): Promise<Live> {
       // Remove the lazy draft row from live drafts() and notify Shell (only transitions active view if still viewing draftId!).
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
       promotedCb?.(draftId, realKey);
+
+      if (configError) {
+        const msg =
+          "Session started, but initial settings failed before sending: " +
+          configError;
+        recordRejectedFirstPrompt(
+          realKey,
+          intactFirstPayload,
+          msg,
+          writeDraftStore,
+        );
+        removeDraftStorage(draftId);
+        persistDraftSessions(drafts());
+        throw Error(msg);
+      }
 
       let ack: {
         client_draft_id: string;
@@ -1096,13 +1128,14 @@ export async function live(): Promise<Live> {
         }
         ack = res;
       } catch (e) {
-        // Genuine submission failure: only restore fallbackDraft onto realKey if operator has NOT already started typing a newer draft in realKey!
-        const fallbackDraft: DraftPayload = {
-          parts: payload.text ? [payload.text] : [],
-          images: payload.images,
-          recall_stash: null,
-        };
-        restoreDraftIfEmpty(realKey, fallbackDraft, writeDraftStore);
+        // Genuine submission failure: preserve intact first payload (directly if empty, or alongside newer draft if user already started typing).
+        const msg = "First prompt was not sent: " + String(e);
+        recordRejectedFirstPrompt(
+          realKey,
+          intactFirstPayload,
+          msg,
+          writeDraftStore,
+        );
         removeDraftStorage(draftId);
         persistDraftSessions(drafts());
         throw e;

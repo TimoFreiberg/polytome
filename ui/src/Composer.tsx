@@ -42,6 +42,7 @@ import {
   type DraftPart,
   type DraftPayload,
   type PasteBlock,
+  type RejectedFirstPrompt,
 } from "./drafts";
 
 const LARGE_PASTE_LINE_THRESHOLD = 12;
@@ -104,6 +105,15 @@ export function Composer(p: {
       createSignal<DraftBasePayload | null>(
         initial.recall_stash
           ? cloneDraftBasePayload(initial.recall_stash)
+          : null,
+      ),
+    [rejectedFirstPrompt, setRejectedFirstPrompt] =
+      createSignal<RejectedFirstPrompt | null>(
+        initial.failed_prompt
+          ? {
+              payload: cloneDraftBasePayload(initial.failed_prompt.payload),
+              error: initial.failed_prompt.error,
+            }
           : null,
       ),
     [preview, peek] = createSignal(""),
@@ -541,10 +551,17 @@ export function Composer(p: {
   }
   function syncContent(): DraftPayload {
     const stash = stashedForRecall();
+    const failed = rejectedFirstPrompt();
     const value: DraftPayload = {
       parts: parts(),
       images: images(),
-      ...(stash ? { recall_stash: cloneDraftBasePayload(stash) } : { recall_stash: null }),
+      recall_stash: stash ? cloneDraftBasePayload(stash) : null,
+      failed_prompt: failed
+        ? {
+            payload: cloneDraftBasePayload(failed.payload),
+            error: failed.error,
+          }
+        : null,
     };
     update(
       value.parts
@@ -614,17 +631,33 @@ export function Composer(p: {
     range = r.cloneRange();
   }
   onMount(() => {
-    const restoreMounted = (next: DraftPayload) => {
+    const restoreMounted = (
+      next: DraftPayload,
+      opts?: { notice?: string; preserveDom?: boolean },
+    ) => {
       if (!isMounted || !el) return;
-      historyIdx = -1;
-      stashedDraft = null;
-      pasteUndoStack = [];
-      setSuppressSuggest(false);
-      setStashedForRecall(
-        next.recall_stash ? cloneDraftBasePayload(next.recall_stash) : null,
+      setRejectedFirstPrompt(
+        next.failed_prompt
+          ? {
+              payload: cloneDraftBasePayload(next.failed_prompt.payload),
+              error: next.failed_prompt.error,
+            }
+          : null,
       );
-      applyDraftToDom(next, false);
-      syncContent();
+      if (opts?.notice) {
+        info(opts.notice);
+      }
+      if (!opts?.preserveDom) {
+        historyIdx = -1;
+        stashedDraft = null;
+        pasteUndoStack = [];
+        setSuppressSuggest(false);
+        setStashedForRecall(
+          next.recall_stash ? cloneDraftBasePayload(next.recall_stash) : null,
+        );
+        applyDraftToDom(next, false);
+        syncContent();
+      }
     };
     const unregister = registerMountedDraftEditor(
       id,
@@ -639,6 +672,14 @@ export function Composer(p: {
     setImages(current.images ?? []);
     setStashedForRecall(
       current.recall_stash ? cloneDraftBasePayload(current.recall_stash) : null,
+    );
+    setRejectedFirstPrompt(
+      current.failed_prompt
+        ? {
+            payload: cloneDraftBasePayload(current.failed_prompt.payload),
+            error: current.failed_prompt.error,
+          }
+        : null,
     );
     for (let part of current.parts ?? []) el.append(domNodeForPart(part));
     syncContent();
@@ -910,7 +951,7 @@ export function Composer(p: {
     setRecallingQueue(true);
     info("");
     try {
-      const res = await call({
+      await call({
         type: "dequeue_newest_prompt",
         session_key: id,
         expected_item_id: item.id,
@@ -929,16 +970,7 @@ export function Composer(p: {
       let nextStash: DraftBasePayload | null = currentStash
         ? cloneDraftBasePayload(currentStash)
         : null;
-      const restored: DraftBasePayload =
-        cloneDraftBasePayload(authPayload) ??
-        (res.dequeued_item
-          ? {
-              parts: res.dequeued_item.content
-                ? [res.dequeued_item.content]
-                : [],
-              images: res.dequeued_item.images ?? [],
-            }
-          : { parts: [], images: [] });
+      const restored: DraftBasePayload = cloneDraftBasePayload(authPayload);
       if (!nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
         nextStash = cloneDraftBasePayload(latestExisting);
       } else if (nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
@@ -1569,6 +1601,43 @@ export function Composer(p: {
           </button>
           {status()}
         </div>
+      </Show>
+      <Show when={rejectedFirstPrompt()}>
+        {(rej) => (
+          <div class="row stashed-draft-bar" data-rejected-first-prompt>
+            <span class="fill truncate">{rej().error}</span>
+            <button
+              type="button"
+              data-restore-rejected-prompt
+              onClick={() => {
+                const current = syncContent();
+                if (
+                  !stashedForRecall() &&
+                  isBaseDraftPayloadNonEmpty(current)
+                ) {
+                  setStashedForRecall(cloneDraftBasePayload(current));
+                }
+                const targetPayload = cloneDraftBasePayload(rej().payload);
+                setRejectedFirstPrompt(null);
+                applyDraftToDom(targetPayload, false);
+                save();
+                el.focus();
+              }}
+            >
+              Restore rejected prompt
+            </button>
+            <button
+              type="button"
+              data-dismiss-rejected-prompt
+              onClick={() => {
+                setRejectedFirstPrompt(null);
+                save();
+              }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
       </Show>
       <Show when={stashedForRecall()}>
         <div class="row stashed-draft-bar" data-stashed-draft>

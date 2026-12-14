@@ -4515,3 +4515,193 @@ test("REQ-013: bottom-follow pinning, reading stability, delayed send scroll, an
   const returnedTop = await thread.evaluate((el) => el.scrollTop);
   expect(Math.abs(returnedTop - scrolledTopBeforeAck)).toBeLessThan(12);
 });
+
+test("REQ-014: rejected first prompt preserved alongside second draft and partial creation config error yields one session", async ({
+  page: p,
+}) => {
+  const calls: Record<string, unknown>[] = [];
+  const mirroredDrafts: Record<string, unknown> = {};
+  let releaseReject = () => {};
+  let createdCount = 0;
+  const bootSessions: Array<Record<string, unknown>> = [
+    {
+      ...session,
+      project_path: "/work/atlas",
+      project_name: "atlas",
+    },
+  ];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: bootSessions,
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          client_store: { prompt_drafts: mirroredDrafts },
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "put_client_store_entry") {
+        if (req.namespace === "prompt_drafts") {
+          if (req.value == null) delete mirroredDrafts[String(req.key)];
+          else mirroredDrafts[String(req.key)] = req.value;
+        }
+        reply({ applied: true });
+        return;
+      }
+      if (req.type === "create_session") {
+        createdCount += 1;
+        const realKey = `local:rej-${createdCount}`;
+        const createdSession = {
+          ...session,
+          session_key: realKey,
+          session_id: `rej-${createdCount}`,
+          title: `Created ${createdCount}`,
+          project_path: req.project_path,
+          project_name: "atlas",
+        };
+        bootSessions.push(createdSession);
+        if (createdCount === 2) {
+          reply({
+            session: createdSession,
+            config_error: "failed to set reasoning effort: unsupported level",
+          });
+          return;
+        }
+        reply({ session: createdSession });
+        return;
+      }
+      if (req.type === "send_prompt") {
+        if (req.session_key === "local:rej-1") {
+          releaseReject = () =>
+            ws.send(
+              JSON.stringify({
+                id,
+                res: {
+                  ok: false,
+                  error: { code: "rejected", message: "daemon rejected prompt" },
+                },
+              }),
+            );
+          return;
+        }
+        reply({
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  // 1. P1: Promote draft, type a second draft while first send is in flight, then reject first send!
+  await composer.click();
+  await p.keyboard.press("Alt+KeyN");
+  await expect(p.locator("[data-composer-project]")).toBeVisible();
+  await composer.fill("FIRST_REJECTED");
+  await p.locator('.compose input[type="file"]').setInputFiles({
+    name: "first.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  });
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+  await composer.focus();
+  await p.keyboard.press("Enter");
+  await expect
+    .poll(() =>
+      calls.some(
+        (c) => c.type === "send_prompt" && c.session_key === "local:rej-1",
+      ),
+    )
+    .toBe(true);
+
+  await composer.fill("Write this next");
+  releaseReject();
+
+  // Both the second draft AND the rejected-first-prompt recovery bar with error must be visible!
+  await expect(composer).toHaveText("Write this next");
+  await expect(p.locator("[data-rejected-first-prompt]")).toContainText(
+    "daemon rejected prompt",
+  );
+  // Must NEVER auto-resend!
+  expect(
+    calls.filter(
+      (c) => c.type === "send_prompt" && c.session_key === "local:rej-1",
+    ),
+  ).toHaveLength(1);
+
+  // Switch away and back, then reload -> both drafts and error survive!
+  await p.locator(".session", { hasText: "Reader" }).first().click();
+  await p.locator(".session", { hasText: "Created 1" }).first().click();
+  await expect(composer).toHaveText("Write this next");
+  await expect(p.locator("[data-rejected-first-prompt]")).toBeVisible();
+
+  await p.reload();
+  await p.locator(".session", { hasText: "Created 1" }).first().click();
+  await expect(composer).toHaveText("Write this next");
+  await expect(p.locator("[data-rejected-first-prompt]")).toBeVisible();
+
+  // Clicking Restore rejected prompt loads FIRST_REJECTED + image without auto-resending, and stashes "Write this next"!
+  await p.locator("[data-restore-rejected-prompt]").click();
+  await expect(composer).toHaveText("FIRST_REJECTED");
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+  await expect(p.locator("[data-stashed-draft]")).toBeVisible();
+  expect(
+    calls.filter(
+      (c) => c.type === "send_prompt" && c.session_key === "local:rej-1",
+    ),
+  ).toHaveLength(1);
+
+  // 2. P2: Partial creation config_error returns created identity, does NOT send prematurely, and retry creates zero extra sessions!
+  await composer.click();
+  await p.keyboard.press("Alt+KeyN");
+  await expect(p.locator("[data-composer-project]")).toBeVisible();
+  await composer.fill("Hold until config ok");
+  await composer.press("Enter");
+
+  await expect(p.locator(".compose .notice")).toContainText(
+    "failed to set reasoning effort: unsupported level",
+  );
+  await expect(composer).toHaveText("Hold until config ok");
+  expect(
+    calls.filter(
+      (c) => c.type === "send_prompt" && c.session_key === "local:rej-2",
+    ),
+  ).toHaveLength(0);
+  expect(calls.filter((c) => c.type === "create_session")).toHaveLength(2);
+
+  // Retry sends on the SAME single created session without spawning another daemon!
+  await composer.focus();
+  await p.keyboard.press("Enter");
+  await expect
+    .poll(() =>
+      calls.filter(
+        (c) => c.type === "send_prompt" && c.session_key === "local:rej-2",
+      ).length,
+    )
+    .toBe(1);
+  expect(calls.filter((c) => c.type === "create_session")).toHaveLength(2);
+});

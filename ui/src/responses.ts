@@ -32,6 +32,7 @@ export interface InterleavedTurnExtension {
 
 export interface CreateOrResumeSessionResponse {
   session: SessionSummary;
+  config_error?: string | null;
 }
 
 export type ArchiveSessionResponse =
