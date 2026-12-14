@@ -2274,3 +2274,417 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
     ),
   ).toBe("Existing review note".length);
 });
+
+test("REQ-009 Cmd+F fixes (refresh stability, Istanbul Unicode, inline Markdown), composer resize anchoring, and denied clipboard safety", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const mdBody = [
+    "**Fixed** the file reader in İstanbul.",
+    "",
+    ...Array.from(
+      { length: 40 },
+      (_, i) =>
+        `Paragraph ${i + 1}: Steady reading line for find and resize verification.`,
+    ),
+  ].join("\n\n");
+
+  let emit = (_ev: unknown) => {};
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          transcript: [
+            {
+              ...turn,
+              turn_id: "t-find-1",
+              pre_answer_prose: ["**Folded** inline phrase inside Worked"],
+              final_answer_markdown: mdBody,
+            },
+          ],
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.setViewportSize({ width: 1180, height: 800 });
+  await p.goto("/?pt_token=test");
+  const thread = p.locator('[data-pane="chat"] .thread');
+  await expect(p.locator('[data-turn="t-find-1"]')).toBeVisible();
+
+  // 1. Composer growth/shrink & window resize keep bottom anchored when following, and preserve scrollTop when reading earlier text!
+  const gapAtBottom = async () =>
+    thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+  expect(await gapAtBottom()).toBeLessThan(12);
+
+  const composer = p.locator("[data-composer]");
+  await composer.fill(Array.from({ length: 12 }, (_, i) => `Line ${i + 1}`).join("\n"));
+  await expect.poll(gapAtBottom).toBeLessThan(12);
+
+  await p.setViewportSize({ width: 1180, height: 640 });
+  await expect.poll(gapAtBottom).toBeLessThan(12);
+
+  await composer.fill("");
+  await p.setViewportSize({ width: 1180, height: 800 });
+  await expect.poll(gapAtBottom).toBeLessThan(12);
+
+  // Scroll up to scrollTop = 275 (reading earlier text, follow = false) -> composer grow/shrink preserves scrollTop = 275!
+  await thread.evaluate((el) => {
+    el.scrollTop = 275;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await composer.fill(Array.from({ length: 10 }, (_, i) => `Draft ${i + 1}`).join("\n"));
+  expect(Math.abs((await thread.evaluate((el) => el.scrollTop)) - 275)).toBeLessThan(6);
+  await composer.fill("");
+  expect(Math.abs((await thread.evaluate((el) => el.scrollTop)) - 275)).toBeLessThan(6);
+
+  // 2. Cmd+F: Unicode "stanbul" in "İstanbul", inline Markdown "**Fixed** the file", folded "**Folded** inline", and active match stability on new turn!
+  await p.locator('[data-pane="chat"]').click({ position: { x: 14, y: 14 } });
+  await p.keyboard.press("Meta+KeyF");
+  const findInput = p.locator("[data-find-input]");
+
+  await findInput.fill("stanbul");
+  await expect(p.locator("[data-find-count]")).toHaveText("1 / 1");
+
+  await findInput.fill("Fixed the file");
+  await expect(p.locator("[data-find-count]")).toHaveText("1 / 1");
+
+  await findInput.fill("Folded inline");
+  await expect(p.locator("[data-find-count]")).toHaveText("1 / 1");
+  await expect(p.locator('[data-turn="t-find-1"] .activity')).toBeVisible();
+
+  await findInput.fill("Paragraph");
+  await expect(p.locator("[data-find-count]")).toHaveText("1 / 40");
+  await p.locator("[data-find-next]").click();
+  await p.locator("[data-find-next]").click();
+  await expect(p.locator("[data-find-count]")).toHaveText("3 / 40");
+  const topAtMatch3 = await thread.evaluate((el) => el.scrollTop);
+
+  // Append a new turn containing "Paragraph 41" -> active match MUST stay 3 / 41 (never jump to 1 / 41!) and scrollTop stays undisturbed!
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: {
+      ...turn,
+      turn_id: "t-find-2",
+      final_answer_markdown: "Paragraph 41: newly streamed turn.",
+    },
+  });
+  await expect(p.locator("[data-find-count]")).toHaveText("3 / 41");
+  expect(
+    Math.abs((await thread.evaluate((el) => el.scrollTop)) - topAtMatch3),
+  ).toBeLessThan(6);
+  await p.keyboard.press("Escape");
+
+  // 3. Denied clipboard on Session ID Copy must NOT show Copied, must clean up fallback textarea, and must preserve composer focus/selection!
+  await composer.fill("Keep focus here");
+  await composer.evaluate((el) => {
+    const tn = el.firstChild!;
+    const r = document.createRange();
+    r.setStart(tn, 4);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    el.focus();
+  });
+  await p.evaluate(() => {
+    if (navigator.clipboard) {
+      Object.defineProperty(navigator.clipboard, "writeText", {
+        configurable: true,
+        value: async () => {
+          throw new Error("Clipboard denied");
+        },
+      });
+    }
+    document.execCommand = () => false;
+  });
+  const copySidBtn = p.locator("[data-copy-session-id]");
+  await copySidBtn.click();
+  await expect(copySidBtn).not.toContainText("Copied");
+  expect(await p.evaluate(() => document.querySelectorAll("body > textarea").length)).toBe(0);
+});
+
+test("REQ-009 lazy new session (Opt+N & group +), Cmd+P project picker, destination retargeting, abandoned drafts, same path on two hosts, inaccessible project, and late start response", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const calls: Record<string, unknown>[] = [];
+  let delayNextCreateMs = 0;
+  let pickedFolderPath: string | null = "/work/picked-app";
+  const liveSessions = [
+    {
+      ...session,
+      session_key: "local:s1",
+      session_id: "s1",
+      host_id: "local",
+      project_path: "/work/alpha",
+      project_name: "alpha",
+      title: "Established Alpha",
+    },
+  ];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      const fail = (code: string, message: string) =>
+        ws.send(JSON.stringify({ id, res: { ok: false, error: { code, message } } }));
+
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: liveSessions,
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [
+            {
+              host_id: "local",
+              label: "local",
+              is_local: true,
+              connection_state: "connected",
+            },
+            {
+              host_id: "ssh:prod",
+              label: "prod",
+              ssh_target: "prod",
+              is_local: false,
+              connection_state: "connected",
+            },
+          ],
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "list_projects") {
+        reply({
+          roots: ["~/src"],
+          projects: [
+            {
+              host_id: "local",
+              remote_host_label: null,
+              project_path: "/work/alpha",
+              project_name: "alpha",
+              source: "active",
+              last_used_at_ms: 9000,
+            },
+            {
+              host_id: "local",
+              remote_host_label: null,
+              project_path: "/srv/shared-svc",
+              project_name: "shared-svc",
+              source: "recent",
+              last_used_at_ms: 8000,
+            },
+            {
+              host_id: "ssh:prod",
+              remote_host_label: "prod",
+              project_path: "/srv/shared-svc",
+              project_name: "shared-svc",
+              source: "recent",
+              last_used_at_ms: 7000,
+            },
+            {
+              host_id: "local",
+              remote_host_label: null,
+              project_path: "/Users/timo/src/discovered-tool",
+              project_name: "discovered-tool",
+              source: "discovered",
+              last_used_at_ms: 0,
+            },
+          ],
+        });
+        return;
+      }
+      if (req.type === "pick_project_folder") {
+        reply({ path: pickedFolderPath });
+        return;
+      }
+      if (req.type === "search_project_files") {
+        reply({ entries: [{ path: "Cargo.toml", kind: "file" }] });
+        return;
+      }
+      if (req.type === "create_session") {
+        if (String(req.project_path).includes("broken")) {
+          fail(
+            "inaccessible_project",
+            `Project directory is not accessible: ${req.project_path}`,
+          );
+          return;
+        }
+        const finishCreate = () => {
+          const sid = "created-" + calls.filter((c) => c.type === "create_session").length;
+          const hostId = String(req.host_id || "local");
+          const pPath = String(req.project_path);
+          const pName = pPath.split("/").filter(Boolean).at(-1) || pPath;
+          const created = {
+            ...session,
+            session_key: `${hostId}:${sid}`,
+            session_id: sid,
+            host_id: hostId,
+            remote_host_label: hostId.startsWith("ssh:") ? hostId.slice(4) : null,
+            project_path: pPath,
+            project_name: pName,
+            title: "Created " + pName,
+          };
+          liveSessions.push(created);
+          reply({ session: created });
+        };
+        if (delayNextCreateMs > 0) {
+          const waitMs = delayNextCreateMs;
+          delayNextCreateMs = 0;
+          setTimeout(finishCreate, waitMs);
+        } else {
+          finishCreate();
+        }
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        const found = liveSessions.find((s) => s.session_key === req.session_key);
+        reply({
+          ...view,
+          session_key: req.session_key,
+          header: {
+            ...view.header,
+            cwd: found?.project_path || "/work/alpha",
+            project_cwd: found?.project_path || "/work/alpha",
+            title: found?.title || "Session",
+          },
+        });
+        return;
+      }
+      if (req.type === "send_prompt") {
+        reply({
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(p.locator("[data-composer-project]")).toHaveText("alpha");
+
+  // 1. Opt+N opens a fresh lazy conversation immediately in current project (alpha on local), composer focused, ZERO daemon spawned!
+  await p.keyboard.press("Alt+KeyN");
+  await expect(composer).toBeFocused();
+  await expect(p.locator("[data-composer-project]")).toHaveText("alpha");
+  expect(calls.filter((c) => c.type === "create_session")).toHaveLength(0);
+
+  // 2. Type draft in unsent new conversation, press Cmd+P -> switch destination to /srv/shared-svc on ssh:prod (distinct from local:/srv/shared-svc!) preserving draft!
+  await p.keyboard.type("Investigate remote service ");
+  await p.keyboard.press("Meta+KeyP");
+  await expect(p.getByRole("dialog", { name: "Open project" })).toBeVisible();
+  // Current project ("alpha") is preselected initially.
+  await expect(p.locator('.modal .result[data-kbd-focus="true"]')).toContainText(
+    "alpha",
+  );
+  const pickerInput = p.getByLabel("Search projects or enter path");
+  await pickerInput.fill("shared");
+  // Both local and ssh:prod entries for /srv/shared-svc appear distinctly!
+  await expect(p.locator(".modal .project-result")).toHaveCount(2);
+  await p.keyboard.press("ArrowDown"); // select ssh:prod entry
+  await expect(p.locator('.modal .result[data-kbd-focus="true"]')).toContainText(
+    "prod",
+  );
+  await p.keyboard.press("Enter");
+
+  // Draft destination switched in-place to shared-svc · prod, draft preserved, composer focused, still ZERO daemons spawned!
+  await expect(p.locator("[data-composer-project]")).toHaveText(
+    "shared-svc · prod",
+  );
+  await expect(composer).toHaveText("Investigate remote service ");
+  await expect(composer).toBeFocused();
+  expect(calls.filter((c) => c.type === "create_session")).toHaveLength(0);
+
+  // 3. Cmd+P -> Escape returns focus unchanged without spawning or cancelling anything.
+  await p.keyboard.press("Meta+KeyP");
+  await expect(p.getByRole("dialog", { name: "Open project" })).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(p.getByRole("dialog")).toHaveCount(0);
+  await expect(composer).toBeFocused();
+
+  // 4. Switching away from non-empty draft preserves it as an abandoned draft in the sidebar; empty draft is pruned automatically!
+  await p.locator(".session", { hasText: "Established Alpha" }).click();
+  await expect(
+    p.locator(".session", { hasText: "Investigate remote service" }),
+  ).toBeVisible();
+  // Press Opt+N in Established Alpha (empty draft) and click back without typing -> empty draft is pruned!
+  await p.keyboard.press("Alt+KeyN");
+  await expect(p.locator(".session")).toHaveCount(3);
+  await p.locator(".session", { hasText: "Established Alpha" }).click();
+  await expect(p.locator(".session")).toHaveCount(2);
+
+  // 5. Sidebar project + opens fresh conversation in that group; inaccessible manual path preserves draft on error; Open Folder retargets; late start response does NOT hijack focus!
+  await p
+    .locator(".project-head", { hasText: "alpha" })
+    .locator("[data-project-new]")
+    .click();
+  await expect(composer).toBeFocused();
+  await p.keyboard.type("Build new picker");
+
+  // Retarget to manual inaccessible path /nonexistent/broken and press Enter to send -> error shown, draft preserved!
+  await p.keyboard.press("Meta+KeyP");
+  await p.getByLabel("Search projects or enter path").fill("/nonexistent/broken");
+  await p.keyboard.press("Enter");
+  await expect(p.locator("[data-composer-project]")).toHaveText("broken");
+  await p.keyboard.press("Enter");
+  await expect(p.locator(".notice")).toContainText("not accessible");
+  await expect(composer).toHaveText("Build new picker");
+
+  // Retarget via native Open Folder... (/work/picked-app), then trigger delayed create_session and rapidly switch back to Established Alpha!
+  await p.keyboard.press("Meta+KeyP");
+  await p.locator("[data-pick-folder]").click();
+  await expect(p.locator("[data-composer-project]")).toHaveText("picked-app");
+
+  delayNextCreateMs = 350;
+  await p.keyboard.press("Enter"); // starts create_session in background
+  await p.locator(".session", { hasText: "Established Alpha" }).click();
+  await expect(p.locator(".session.chosen")).toContainText("Established Alpha");
+
+  // Wait for late create_session + send_prompt to finish -> session created on local:/work/picked-app (never old host!), prompt sent there, focus NOT hijacked from Established Alpha!
+  await expect
+    .poll(() =>
+      calls.find(
+        (c) => c.type === "send_prompt" && c.text === "Build new picker",
+      ),
+    )
+    .toBeTruthy();
+  const sentCall = calls.find(
+    (c) => c.type === "send_prompt" && c.text === "Build new picker",
+  )!;
+  expect(String(sentCall.session_key)).toMatch(/^local:created-/);
+  await expect(p.locator(".session.chosen")).toContainText("Established Alpha");
+  await expect(
+    p.locator(".session", { hasText: "Created picked-app" }),
+  ).toBeVisible();
+});

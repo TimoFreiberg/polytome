@@ -21,12 +21,18 @@ import {
   CircleAlert,
   Keyboard,
   Palette,
+  Plus,
   Zap,
   X,
   ArchiveRestore,
   Server,
+  SlidersHorizontal,
 } from "lucide-solid";
-import type { HistoricalSessionEntry, HostSummary } from "./bridge-contract";
+import type {
+  HistoricalSessionEntry,
+  HostSummary,
+  ProjectCandidateEntry,
+} from "./bridge-contract";
 import {
   binding,
   pretty,
@@ -39,13 +45,16 @@ import {
 } from "./keys";
 import {
   type Client,
+  type DraftDestination,
   type Session,
   type Pane,
   type SshHostInput,
   busy,
+  isScratchProject,
   persist,
   local,
 } from "./model";
+import type { DraftPayload } from "./drafts";
 import { Strip, type StripActions } from "./Strip";
 type ThemeOption = { id: string; title: string; tokens: Record<string, string> };
 const fallbackThemes: ThemeOption[] = ["alloy", "copper", "paper"].map((id) => ({
@@ -105,19 +114,43 @@ export function Shell(p: {
     [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>([]),
     [historyNote, setHistoryNote] = createSignal(""),
     [hostAlias, setHostAlias] = createSignal(""),
-    [hostNote, setHostNote] = createSignal("");
-  let historySeq = 0;
+    [hostNote, setHostNote] = createSignal(""),
+    [modalKbdIdx, setModalKbdIdx] = createSignal(0),
+    [projectRows, setProjectRows] = createSignal<ProjectCandidateEntry[]>([]),
+    [projectRoots, setProjectRoots] = createSignal<string[]>(["~/src"]),
+    [rootsOpen, setRootsOpen] = createSignal(false),
+    [rootsDraft, setRootsDraft] = createSignal("~/src"),
+    [pickerHost, setPickerHost] = createSignal("local");
+  let historySeq = 0,
+    projectSeq = 0;
+  function hostIdOfSession(x: Session): string {
+    if (x.hostId) return x.hostId;
+    return !x.host || x.host === "local"
+      ? "local"
+      : x.host.startsWith("ssh:")
+        ? x.host
+        : "ssh:" + x.host;
+  }
+  function hostLabelOf(hostId: string, fallback?: string): string {
+    if (fallback && fallback !== hostId) return fallback.replace(/^ssh:/, "");
+    return hostId === "local" ? "local" : hostId.replace(/^ssh:/, "");
+  }
+  function groupKeyOf(x: Session): string {
+    const h = hostIdOfSession(x);
+    const pth = (x.projectPath || x.project || "").replace(/\/+$/, "") || x.project;
+    return h + "\0" + pth;
+  }
   const current = createMemo(
       () => c.sessions().find((x) => x.id === id()) ?? c.sessions()[0],
     ),
     groups = createMemo(() => [
-      ...new Set(c.sessions().map((x) => x.host + " / " + x.project)),
+      ...new Set(c.sessions().map((x) => groupKeyOf(x))),
     ]),
     visibleSessions = createMemo(() =>
       groups()
         .filter((g) => !fold().includes(g))
         .flatMap((g) =>
-          c.sessions().filter((x) => x.host + " / " + x.project === g),
+          c.sessions().filter((x) => groupKeyOf(x) === g),
         ),
     ),
     themes = createMemo<ThemeOption[]>(() => {
@@ -257,12 +290,17 @@ export function Shell(p: {
     setModal(t);
     setRecord(undefined);
     search("");
+    setModalKbdIdx(0);
     setHostNote("");
+    setRootsOpen(false);
     clear();
     if (t === "Archive") fetchHistory("");
+    if (t === "Open project") loadProjectsForPicker();
     if (t) {
       requestAnimationFrame(() =>
-        document.querySelector<HTMLInputElement>(".modal input")?.focus(),
+        document
+          .querySelector<HTMLInputElement>(".modal input[data-modal-primary], .modal input")
+          ?.focus(),
       );
       return;
     }
@@ -492,6 +530,259 @@ export function Shell(p: {
       note(String(e));
     }
   }
+  function focusActiveComposer() {
+    const applyFocus = () => {
+      const target =
+        document.querySelector<HTMLElement>(
+          '.pane.floating [data-composer], [data-pane="chat"]:not([hidden]) [data-composer], [data-composer]',
+        ) ?? null;
+      if (!target) return false;
+      target.focus();
+      if (target.isContentEditable) {
+        const r = document.createRange();
+        r.selectNodeContents(target);
+        r.collapse(false);
+        const sel = getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+      }
+      return document.activeElement === target;
+    };
+    if (!applyFocus()) {
+      requestAnimationFrame(() => {
+        applyFocus();
+      });
+    }
+  }
+  function destinationFromSession(s?: Session): DraftDestination | null {
+    if (!s || isScratchProject(s.projectPath, s.project)) return null;
+    const hostId = hostIdOfSession(s);
+    const projectPath = s.projectPath || s.project;
+    if (!projectPath) return null;
+    return {
+      hostId,
+      hostLabel: hostLabelOf(hostId, s.host),
+      projectPath,
+      projectName:
+        s.project ||
+        projectPath.split("/").filter(Boolean).at(-1) ||
+        projectPath,
+    };
+  }
+  function draftIsCompletelyEmpty(draftId: string): boolean {
+    const payload = local<DraftPayload>("draft:" + draftId, {
+      parts: [],
+      images: [],
+    });
+    return (
+      payload.images.length === 0 &&
+      !payload.parts.some((pt) =>
+        typeof pt === "string" ? pt.trim().length > 0 : true,
+      )
+    );
+  }
+  function ensureGroupUnfolded(dest: DraftDestination) {
+    const gKey =
+      dest.hostId +
+      "\0" +
+      (dest.projectPath.replace(/\/+$/, "") || dest.projectName);
+    if (fold().includes(gKey)) {
+      const next = fold().filter((x) => x !== gKey);
+      setFold(next);
+      persist("fold", next);
+    }
+  }
+  function startConversationInProject(dest: DraftDestination) {
+    ensureGroupUnfolded(dest);
+    const cur = current();
+    if (
+      cur?.isDraft &&
+      !cur.launching &&
+      hostIdOfSession(cur) === dest.hostId &&
+      (cur.projectPath || cur.project) === dest.projectPath &&
+      draftIsCompletelyEmpty(cur.id)
+    ) {
+      dialog("", false);
+      focusActiveComposer();
+      return;
+    }
+    if (c.createDraft) {
+      const draftId = c.createDraft(dest);
+      go(draftId);
+      focusActiveComposer();
+      return;
+    }
+    void c
+      .start(dest.projectPath, dest.hostId === "local" ? "local" : dest.hostLabel)
+      .then((newId) => {
+        go(newId);
+        focusActiveComposer();
+      })
+      .catch((e) => {
+        dialog("", false);
+        note(String(e));
+      });
+  }
+  function pickProjectFromModal(dest: DraftDestination) {
+    const cur = current();
+    if (cur?.isDraft && !cur.launching && c.retargetDraft?.(cur.id, dest)) {
+      ensureGroupUnfolded(dest);
+      dialog("", false);
+      focusActiveComposer();
+      return;
+    }
+    startConversationInProject(dest);
+  }
+  function seedProjectsFromSessions(): ProjectCandidateEntry[] {
+    const seen = new Set<string>();
+    const seeded: ProjectCandidateEntry[] = [];
+    for (const s of c.sessions()) {
+      const dest = destinationFromSession(s);
+      if (!dest) continue;
+      const key = dest.hostId + "\0" + dest.projectPath.replace(/\/+$/, "");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      seeded.push({
+        host_id: dest.hostId,
+        remote_host_label: dest.hostId === "local" ? null : dest.hostLabel,
+        project_path: dest.projectPath,
+        project_name: dest.projectName,
+        source: "active",
+        last_used_at_ms: 1,
+      });
+    }
+    return seeded;
+  }
+  function selectCurrentProjectIndex(items: ProjectCandidateEntry[]) {
+    const cur = destinationFromSession(current());
+    if (!cur) {
+      setModalKbdIdx(0);
+      return;
+    }
+    const cleanCur = cur.projectPath.replace(/\/+$/, "");
+    const idx = items.findIndex(
+      (p) =>
+        p.host_id === cur.hostId &&
+        p.project_path.replace(/\/+$/, "") === cleanCur,
+    );
+    setModalKbdIdx(idx >= 0 ? idx : 0);
+  }
+  function loadProjectsForPicker() {
+    const cur = current();
+    setPickerHost(cur ? hostIdOfSession(cur) : "local");
+    const seeded = seedProjectsFromSessions();
+    setProjectRows(seeded);
+    selectCurrentProjectIndex(seeded);
+    if (!c.projects) return;
+    const seq = ++projectSeq;
+    void c
+      .projects()
+      .then((res) => {
+        if (seq !== projectSeq) return;
+        setProjectRows(res.projects);
+        setProjectRoots(res.roots);
+        setRootsDraft(res.roots.join(", "));
+        if (!query().trim()) {
+          selectCurrentProjectIndex(res.projects);
+        } else {
+          setModalKbdIdx(0);
+        }
+      })
+      .catch((e) => {
+        if (seq === projectSeq) note(String(e));
+      });
+  }
+  type PickerOption = {
+    dest: DraftDestination;
+    source: string;
+    isManual?: boolean;
+  };
+  const projectMatches = createMemo<PickerOption[]>(() => {
+    const rawQ = query().trim();
+    const q = rawQ.toLowerCase();
+    const subseq = (needle: string, hay: string): boolean => {
+      let pos = 0;
+      for (const ch of needle) {
+        const i = hay.indexOf(ch, pos);
+        if (i < 0) return false;
+        pos = i + 1;
+      }
+      return true;
+    };
+    const scored: Array<{ opt: PickerOption; score: number; idx: number }> = [];
+    projectRows().forEach((item, idx) => {
+      const hostLabel = hostLabelOf(
+        item.host_id,
+        item.remote_host_label ?? undefined,
+      );
+      const opt: PickerOption = {
+        dest: {
+          hostId: item.host_id,
+          hostLabel,
+          projectPath: item.project_path,
+          projectName: item.project_name,
+        },
+        source: item.source,
+      };
+      if (!q) {
+        scored.push({ opt, score: 0, idx });
+        return;
+      }
+      const nameL = item.project_name.toLowerCase();
+      const pathL = item.project_path.toLowerCase();
+      const hostL = hostLabel.toLowerCase();
+      const combined = `${nameL} ${pathL} ${hostL}`;
+      let score = -1;
+      if (nameL === q || pathL === q) score = 100;
+      else if (nameL.startsWith(q)) score = 85;
+      else if (nameL.includes(q)) score = 70;
+      else if (pathL.includes(q)) score = 55;
+      else if (combined.includes(q)) score = 45;
+      else if (subseq(q, combined)) score = 25;
+      if (score >= 0) scored.push({ opt, score, idx });
+    });
+    if (q) {
+      scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    }
+    const list = scored.map((s) => s.opt);
+    const looksLikePath =
+      rawQ.startsWith("/") ||
+      rawQ.startsWith("~/") ||
+      rawQ.startsWith("./") ||
+      rawQ.startsWith("../") ||
+      /^ssh:[^:\s]+:\/.+/.test(rawQ);
+    if (looksLikePath) {
+      let manualHost = pickerHost();
+      let manualPath = rawQ;
+      const sshMatch = rawQ.match(/^ssh:([^:\s]+):(\/.*)$/);
+      if (sshMatch) {
+        manualHost = "ssh:" + sshMatch[1];
+        manualPath = sshMatch[2];
+      }
+      const cleanManual = manualPath.replace(/\/+$/, "") || "/";
+      const dup = list.some(
+        (x) =>
+          x.dest.hostId === manualHost &&
+          x.dest.projectPath.replace(/\/+$/, "") === cleanManual,
+      );
+      if (!dup) {
+        const manualOpt: PickerOption = {
+          dest: {
+            hostId: manualHost,
+            hostLabel: hostLabelOf(manualHost),
+            projectPath: cleanManual,
+            projectName:
+              cleanManual.split("/").filter(Boolean).at(-1) || cleanManual,
+          },
+          source: "manual",
+          isManual: true,
+        };
+        if (list.length === 0) list.unshift(manualOpt);
+        else list.push(manualOpt);
+      }
+    }
+    return list;
+  });
   const matches = createMemo(() => {
     let list =
       modal() === "Archive"
@@ -520,8 +811,13 @@ export function Shell(p: {
   });
   function act(a: Action) {
     if (a === "search") return dialog("Search sessions");
+    if (a === "projectPicker") return dialog("Open project");
     if (a === "shortcuts") return dialog("Shortcuts");
-    if (a === "newSession") return dialog("New session");
+    if (a === "newSession") {
+      const dest = destinationFromSession(current());
+      if (!dest) return dialog("Open project");
+      return startConversationInProject(dest);
+    }
     if (a === "toggleSidebar") return toggle(!side());
     const x = current();
     if (!x) return;
@@ -621,16 +917,21 @@ export function Shell(p: {
       return;
     }
     if (modal()) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        let opts = Array.from(
-          document.querySelectorAll<HTMLButtonElement>(".result"),
+      const inSecondaryInput =
+        e.target instanceof HTMLElement &&
+        !!e.target.closest("[data-roots-editor], [data-host-select]");
+      if (!inSecondaryInput && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const opts = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(".modal .result"),
         );
         if (opts.length) {
           e.preventDefault();
-          let i = opts.indexOf(document.activeElement as HTMLButtonElement);
-          opts[
-            (i + (e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length
-          ]?.focus();
+          const curIdx = Math.max(0, Math.min(modalKbdIdx(), opts.length - 1));
+          const nextIdx =
+            (curIdx + (e.key === "ArrowDown" ? 1 : -1) + opts.length) %
+            opts.length;
+          setModalKbdIdx(nextIdx);
+          opts[nextIdx]?.scrollIntoView({ block: "nearest" });
         }
       }
       return;
@@ -684,9 +985,37 @@ export function Shell(p: {
     }
   };
   onMount(() => {
+    const openPickerEvent = () => dialog("Open project");
+    c.onDraftPromoted?.((draftId, realId) => {
+      const rewritten: string[] = [];
+      let newNavIdx = navIndex;
+      navStack.forEach((entry, i) => {
+        const mapped = entry === draftId ? realId : entry;
+        if (rewritten.length > 0 && rewritten[rewritten.length - 1] === mapped) {
+          if (i <= navIndex) newNavIdx = Math.max(0, newNavIdx - 1);
+          return;
+        }
+        rewritten.push(mapped);
+      });
+      navStack = rewritten;
+      navIndex = Math.min(newNavIdx, Math.max(0, navStack.length - 1));
+      setSelected((prev) =>
+        prev.map((sid) => (sid === draftId ? realId : sid)),
+      );
+      if (anchor() === draftId) setAnchor(realId);
+      // Only switch active session if operator is STILL viewing draftId!
+      if (id() === draftId) {
+        choose(realId);
+        persist("last", realId);
+      }
+    });
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
     window.addEventListener("pointerdown", closeMenu);
+    window.addEventListener("pt-open-project-picker", openPickerEvent);
+    onCleanup(() => {
+      window.removeEventListener("pt-open-project-picker", openPickerEvent);
+    });
   });
   onCleanup(() => {
     clear();
@@ -738,33 +1067,54 @@ export function Shell(p: {
             <For each={groups()}>
               {(g) => {
                 const closed = () => fold().includes(g);
+                const groupSessions = () =>
+                  c.sessions().filter((x) => groupKeyOf(x) === g);
+                const firstSession = () => groupSessions()[0];
+                const projName = () =>
+                  firstSession()?.project ||
+                  g.split("\0")[1]?.split("/").filter(Boolean).at(-1) ||
+                  g;
+                const hostBadge = () => {
+                  const s = firstSession();
+                  if (!s) return "";
+                  return hostIdOfSession(s) === "local" ? "" : s.host;
+                };
                 return (
                   <>
-                    <button
-                      class="project"
-                      onClick={() => {
-                        let f = closed()
-                          ? fold().filter((x) => x !== g)
-                          : [...fold(), g];
-                        setFold(f);
-                        persist("fold", f);
-                      }}
-                    >
-                      {closed() ? <Folder /> : <FolderOpen />}
-                      <span class="fill truncate">
-                        {g.slice(g.indexOf(" / ") + 3)}
-                      </span>
-                      {!g.startsWith("local / ") && (
-                        <small>{g.split(" / ")[0]}</small>
-                      )}
-                      {closed() ? <ChevronRight /> : <ChevronDown />}
-                    </button>
-                    <Show when={!closed()}>
-                      <For
-                        each={c
-                          .sessions()
-                          .filter((x) => x.host + " / " + x.project === g)}
+                    <div class="project-head row">
+                      <button
+                        class="project fill"
+                        onClick={() => {
+                          let f = closed()
+                            ? fold().filter((x) => x !== g)
+                            : [...fold(), g];
+                          setFold(f);
+                          persist("fold", f);
+                        }}
                       >
+                        {closed() ? <Folder /> : <FolderOpen />}
+                        <span class="fill truncate">{projName()}</span>
+                        {hostBadge() && <small>{hostBadge()}</small>}
+                        {closed() ? <ChevronRight /> : <ChevronDown />}
+                      </button>
+                      <button
+                        type="button"
+                        class="project-add"
+                        data-project-new
+                        title={"New conversation in " + projName()}
+                        aria-label={"New conversation in " + projName()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const dest = destinationFromSession(firstSession());
+                          if (dest) startConversationInProject(dest);
+                          else dialog("Open project");
+                        }}
+                      >
+                        <Plus />
+                      </button>
+                    </div>
+                    <Show when={!closed()}>
+                      <For each={groupSessions()}>
                         {(x) => (
                           <div
                             class="session row"
@@ -992,65 +1342,181 @@ export function Shell(p: {
                 Reset shortcuts
               </button>
             </Show>
-            <Show when={modal() === "New session"}>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  let f = new FormData(e.currentTarget);
-                  try {
-                    go(
-                      await c.start(
-                        String(f.get("path")),
-                        String(f.get("host") || "").trim() || "local",
-                      ),
-                    );
-                  } catch (e) {
-                    dialog();
-                    note(String(e));
-                  }
-                }}
-              >
+            <Show when={modal() === "Open project" || modal() === "New session"}>
+              <div class="row picker-toolbar">
                 <input
-                  name="path"
-                  placeholder="Absolute project path"
-                  required
+                  class="fill"
+                  data-modal-primary
+                  aria-label="Search projects or enter path"
+                  placeholder="Project name or path…"
+                  value={query()}
+                  onInput={(e) => {
+                    search(e.currentTarget.value);
+                    setModalKbdIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const opts = Array.from(
+                        document.querySelectorAll<HTMLButtonElement>(
+                          ".modal .result",
+                        ),
+                      );
+                      const target = opts[modalKbdIdx()] ?? opts[0];
+                      target?.click();
+                    }
+                  }}
                 />
-                <input
-                  name="host"
-                  list="pt-ssh-hosts"
-                  placeholder="SSH alias (optional)"
-                />
-                <datalist id="pt-ssh-hosts">
-                  <For each={sshAliases()}>
-                    {(alias) => <option value={alias} />}
-                  </For>
-                </datalist>
-                <div class="row">
+                <Show when={sshAliases().length > 0}>
+                  <select
+                    data-host-select
+                    aria-label="Target host"
+                    value={pickerHost()}
+                    onChange={(e) => setPickerHost(e.currentTarget.value)}
+                  >
+                    <option value="local">local</option>
+                    <For each={sshAliases()}>
+                      {(alias) => (
+                        <option value={"ssh:" + alias}>{alias}</option>
+                      )}
+                    </For>
+                  </select>
+                </Show>
+                <Show when={c.pickFolder}>
                   <button
                     type="button"
-                    onClick={() => dialog("Hosts")}
+                    data-pick-folder
+                    onClick={() => {
+                      void c
+                        .pickFolder!()
+                        .then((picked) => {
+                          if (!picked) return;
+                          pickProjectFromModal({
+                            hostId: "local",
+                            hostLabel: "local",
+                            projectPath: picked,
+                            projectName:
+                              picked.split("/").filter(Boolean).at(-1) ||
+                              picked,
+                          });
+                        })
+                        .catch((err) => note(String(err)));
+                    }}
                   >
-                    Configure hosts
+                    <FolderOpen />
+                    Open Folder…
                   </button>
-                  <span class="fill" />
-                  <button type="submit">Start session</button>
-                </div>
-              </form>
+                </Show>
+              </div>
+              <div class="picker-list scroll">
+                <For
+                  each={projectMatches()}
+                  fallback={<p class="muted">Type a project path to open</p>}
+                >
+                  {(item, i) => (
+                    <button
+                      type="button"
+                      class="result project-result"
+                      data-project-option={
+                        item.dest.hostId + ":" + item.dest.projectPath
+                      }
+                      data-manual-project={item.isManual ? "true" : undefined}
+                      data-kbd-focus={
+                        i() === modalKbdIdx() ? "true" : undefined
+                      }
+                      classList={{ chosen: i() === modalKbdIdx() }}
+                      onMouseEnter={() => setModalKbdIdx(i())}
+                      onClick={() => pickProjectFromModal(item.dest)}
+                    >
+                      <Folder />
+                      <span class="project-col fill truncate">
+                        <span class="project-title truncate">
+                          {item.isManual
+                            ? `Open "${item.dest.projectPath}"`
+                            : item.dest.projectName}
+                        </span>
+                        <small class="project-path truncate">
+                          {item.dest.projectPath}
+                        </small>
+                      </span>
+                      <Show when={item.dest.hostId !== "local"}>
+                        <small class="host-pill">{item.dest.hostLabel}</small>
+                      </Show>
+                    </button>
+                  )}
+                </For>
+              </div>
+              <div class="row picker-foot">
+                <button
+                  type="button"
+                  data-toggle-roots
+                  onClick={() => {
+                    setRootsDraft(projectRoots().join(", "));
+                    setRootsOpen(!rootsOpen());
+                  }}
+                >
+                  <SlidersHorizontal />
+                  Roots ({projectRoots().join(", ") || "~/src"})
+                </button>
+                <span class="fill" />
+                <button type="button" onClick={() => dialog("Hosts")}>
+                  Configure hosts
+                </button>
+              </div>
+              <Show when={rootsOpen()}>
+                <form
+                  class="row"
+                  data-roots-editor
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const parsed = rootsDraft()
+                      .split(/[,\n]+/)
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    const next = parsed.length ? parsed : ["~/src"];
+                    setProjectRoots(next);
+                    setRootsOpen(false);
+                    void c
+                      .saveProjectRoots?.(next)
+                      .then(() => loadProjectsForPicker())
+                      .catch((err) => note(String(err)));
+                  }}
+                >
+                  <input
+                    class="fill"
+                    data-project-roots-input
+                    aria-label="Project discovery roots"
+                    placeholder="~/src"
+                    value={rootsDraft()}
+                    onInput={(e) => setRootsDraft(e.currentTarget.value)}
+                  />
+                  <button type="submit" data-save-roots>
+                    Save roots
+                  </button>
+                </form>
+              </Show>
             </Show>
             <Show when={modal() === "Search sessions" || modal() === "Archive"}>
               <input
+                data-modal-primary
                 aria-label="Search"
                 placeholder="Search…"
                 onInput={(e) => {
                   search(e.currentTarget.value);
+                  setModalKbdIdx(0);
                   if (modal() === "Archive")
                     fetchHistory(e.currentTarget.value);
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter")
-                    document
-                      .querySelector<HTMLButtonElement>(".result")
-                      ?.click();
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    const opts = Array.from(
+                      document.querySelectorAll<HTMLButtonElement>(
+                        ".modal .result",
+                      ),
+                    );
+                    (opts[modalKbdIdx()] ?? opts[0])?.click();
+                  }
                 }}
               />
               <Show when={modal() === "Archive"}>
@@ -1062,9 +1528,14 @@ export function Shell(p: {
                   <h3 class="modal-section">Stopped history</h3>
                 </Show>
                 <For each={historicalMatches()}>
-                  {(entry) => (
+                  {(entry, i) => (
                     <button
                       class="result"
+                      data-kbd-focus={
+                        i() === modalKbdIdx() ? "true" : undefined
+                      }
+                      classList={{ chosen: i() === modalKbdIdx() }}
+                      onMouseEnter={() => setModalKbdIdx(i())}
                       onClick={() => void resumeHistory(entry)}
                     >
                       <span class="fill truncate">{entry.title}</span>
@@ -1092,18 +1563,28 @@ export function Shell(p: {
                   </Show>
                 }
               >
-                {(x) => (
-                  <button
-                    class="result"
-                    onClick={() =>
-                      modal() === "Archive" ? restore(x.id) : go(x.id)
-                    }
-                  >
-                    {modal() === "Archive" ? <ArchiveRestore /> : null}
-                    <span class="fill truncate">{x.title}</span>
-                    <small>{x.project}</small>
-                  </button>
-                )}
+                {(x, i) => {
+                  const rowIdx = () =>
+                    (modal() === "Archive" ? historicalMatches().length : 0) +
+                    i();
+                  return (
+                    <button
+                      class="result"
+                      data-kbd-focus={
+                        rowIdx() === modalKbdIdx() ? "true" : undefined
+                      }
+                      classList={{ chosen: rowIdx() === modalKbdIdx() }}
+                      onMouseEnter={() => setModalKbdIdx(rowIdx())}
+                      onClick={() =>
+                        modal() === "Archive" ? restore(x.id) : go(x.id)
+                      }
+                    >
+                      {modal() === "Archive" ? <ArchiveRestore /> : null}
+                      <span class="fill truncate">{x.title}</span>
+                      <small>{x.project}</small>
+                    </button>
+                  );
+                }}
               </For>
             </Show>
           </div>

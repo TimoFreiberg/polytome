@@ -312,7 +312,11 @@ export function SessionFooter(p: {
     requestAnimationFrame(() => {
       if (popupInstanceSeq !== seq) return;
       const popEl = rootEl?.querySelector(".foot-pop");
-      if (popEl && !popEl.contains(document.activeElement)) {
+      if (
+        popEl &&
+        !popEl.contains(document.activeElement) &&
+        !popEl.querySelector("[data-kbd-focus]")
+      ) {
         focusPopupInitial(next);
       }
     });

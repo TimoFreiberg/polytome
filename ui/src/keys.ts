@@ -2,6 +2,7 @@ import { createSignal } from "solid-js";
 
 export const defaults = {
   search: "Meta+KeyK",
+  projectPicker: "Meta+KeyP",
   newSession: "Alt+KeyN",
   archive: "Alt+KeyA",
   nextWaiting: "Alt+KeyW",

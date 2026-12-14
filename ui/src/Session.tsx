@@ -2,6 +2,7 @@ import { createSignal, onCleanup, Show, ErrorBoundary } from "solid-js";
 import type { Live } from "./live";
 import type { StripActions } from "./Strip";
 import type { Pane } from "./model";
+import type { Rpc } from "./transport";
 import { Composer } from "./Composer";
 import { SessionFooter } from "./Controls";
 import { Transcript } from "./Transcript";
@@ -15,6 +16,31 @@ export function SessionPane(p: {
 }) {
   const c = p.client,
     session_key = p.id;
+  const footerCall: Rpc = (async (req: Record<string, unknown>) => {
+    if (session_key.startsWith("new:")) {
+      if (req.type === "set_model") {
+        c.setDraftControl(session_key, {
+          model: String(req.model ?? ""),
+          reasoning_effort:
+            req.reasoning_effort === undefined
+              ? undefined
+              : (req.reasoning_effort as string | null),
+        });
+        return { applied: true };
+      }
+      if (req.type === "set_facet") {
+        c.setDraftControl(session_key, { facet: String(req.facet ?? "") });
+        return { applied: true };
+      }
+      if (req.type === "set_title") {
+        c.setDraftControl(session_key, {
+          title: (req.title as string | null) ?? null,
+        });
+        return { applied: true };
+      }
+    }
+    return c.call(req as never);
+  }) as Rpc;
   if (p.pane.id === "chat") onCleanup(c.subscribe(session_key));
   const [browse, toggle] = createSignal(false),
     [resuming, setResuming] = createSignal(false),
@@ -108,7 +134,7 @@ export function SessionPane(p: {
                       </Show>
                     </Transcript>
                     <Composer view={v()} client={c} api={p.api} />
-                    <SessionFooter view={v()} call={c.call} />
+                    <SessionFooter view={v()} call={footerCall} />
                   </>
                 }
               >

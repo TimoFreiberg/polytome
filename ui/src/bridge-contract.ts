@@ -482,6 +482,22 @@ export interface ArtifactSandboxTicket {
   raw_text?: string | null;
 }
 
+export interface RecentProjectEntry {
+  host_id: HostId;
+  project_path: string;
+  project_name: string;
+  last_used_at_ms?: number;
+}
+
+export interface ProjectCandidateEntry {
+  host_id: HostId;
+  remote_host_label?: string | null;
+  project_path: string;
+  project_name: string;
+  source: "active" | "recent" | "archived" | "discovered" | string;
+  last_used_at_ms: number;
+}
+
 export interface ClientStoreSnapshot {
   /** Keyed by session_key -> serialized composer text + ReferencePill snapshots */
   prompt_drafts: Record<string, unknown>;
@@ -497,6 +513,8 @@ export interface ClientStoreSnapshot {
       polytoken_bin?: string;
       data_path?: string;
     }>;
+    project_roots?: string[];
+    recent_projects?: RecentProjectEntry[];
   };
 }
 
@@ -562,6 +580,15 @@ export type BridgeRequest =
       type: "list_historical_sessions";
       host_id?: HostId;
       query?: string;
+      limit?: number;
+    }
+  | { type: "list_projects" }
+  | { type: "pick_project_folder" }
+  | {
+      type: "search_project_files";
+      host_id: HostId;
+      project_path: string;
+      query: string;
       limit?: number;
     }
   | { type: "subscribe_session"; session_key: SessionKey }

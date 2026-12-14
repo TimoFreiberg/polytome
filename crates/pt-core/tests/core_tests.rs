@@ -1720,3 +1720,151 @@ async fn req006_cross_client_targeted_cancel_turn_fails_closed_leaving_newer_tui
     drop(core);
     sim.shutdown().await;
 }
+
+#[tokio::test]
+async fn req009_project_discovery_dedup_roots_folder_picker_and_inaccessible_project() {
+    let temp = TempDir::new("req009_projects");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let src_root = temp.path().join("src_root");
+    let alpha_repo = src_root.join("alpha-repo");
+    let zeta_repo = src_root.join("zeta-repo");
+    let hidden_repo = src_root.join(".hidden-repo");
+    let nested_sub = alpha_repo.join("nested-subpkg");
+    let scratch_dir = src_root.join(".gemini/antigravity/scratch");
+
+    std::fs::create_dir_all(alpha_repo.join("src")).expect("alpha src");
+    std::fs::write(alpha_repo.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+    std::fs::create_dir_all(&zeta_repo).expect("zeta");
+    std::fs::create_dir_all(&hidden_repo).expect("hidden");
+    std::fs::create_dir_all(&nested_sub).expect("nested");
+    std::fs::create_dir_all(&scratch_dir).expect("scratch");
+
+    let alpha_canon = std::fs::canonicalize(&alpha_repo).expect("canon alpha");
+    #[cfg(unix)]
+    let alpha_link = {
+        let link = temp.path().join("alpha-symlink");
+        std::os::unix::fs::symlink(&alpha_repo, &link).expect("symlink alpha");
+        link
+    };
+    #[cfg(not(unix))]
+    let alpha_link = alpha_repo.clone();
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core");
+
+    // Save configurable project_roots + recent_projects (symlinked local path + same canonical path on ssh:devbox + Scratch).
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "save_preferences",
+                "preferences": {
+                    "project_roots": [src_root.to_string_lossy()],
+                    "recent_projects": [
+                        {
+                            "host_id": "local",
+                            "project_path": alpha_link.to_string_lossy(),
+                            "project_name": "alpha-symlink",
+                            "last_used_at_ms": 5000
+                        },
+                        {
+                            "host_id": "ssh:devbox",
+                            "project_path": alpha_canon.to_string_lossy(),
+                            "project_name": "alpha-repo",
+                            "last_used_at_ms": 4000
+                        },
+                        {
+                            "host_id": "local",
+                            "project_path": scratch_dir.to_string_lossy(),
+                            "project_name": "scratch",
+                            "last_used_at_ms": 9000
+                        }
+                    ]
+                }
+            }))
+            .await,
+    );
+
+    let listed = expect_ok(&core.rpc(json!({ "type": "list_projects" })).await).clone();
+    let projects = listed["projects"].as_array().expect("projects array");
+
+    // 1. Symlinked local alpha-link and discovered alpha-repo deduplicate to ONE local entry,
+    //    while ssh:devbox at the exact same path stays a DISTINCT entry!
+    // 2. Recents come ahead of untouched shallow-discovered zeta-repo.
+    // 3. .hidden-repo, scratch, and nested-subpkg (no recursive indexing!) are excluded.
+    let pairs: Vec<(String, String, String)> = projects
+        .iter()
+        .map(|p| {
+            (
+                p["host_id"].as_str().unwrap_or_default().to_string(),
+                p["project_name"].as_str().unwrap_or_default().to_string(),
+                p["source"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("local".to_string(), "alpha-repo".to_string(), "recent".to_string()),
+            ("ssh:devbox".to_string(), "alpha-repo".to_string(), "recent".to_string()),
+            ("local".to_string(), "zeta-repo".to_string(), "discovered".to_string()),
+        ]
+    );
+    assert_eq!(projects[1]["remote_host_label"], "devbox");
+
+    // 4. search_project_files works locally before any daemon exists.
+    let searched = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "local",
+                "project_path": alpha_repo.to_string_lossy(),
+                "query": "main",
+                "limit": 8
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(searched["entries"][0]["path"], "src/main.rs");
+
+    // 5. pick_project_folder uses native/custom picker and handles cancel (exit 1 -> null).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pick_ok = temp.path().join("pick-ok.sh");
+        std::fs::write(
+            &pick_ok,
+            format!("#!/bin/sh\nprintf '%s/\n' \"{}\"\n", zeta_repo.display()),
+        )
+        .expect("write pick_ok");
+        std::fs::set_permissions(&pick_ok, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod pick_ok");
+        core.set_folder_picker_script(pick_ok);
+        let picked = expect_ok(&core.rpc(json!({ "type": "pick_project_folder" })).await).clone();
+        assert_eq!(
+            picked["path"].as_str(),
+            Some(zeta_repo.to_string_lossy().as_ref())
+        );
+
+        let pick_cancel = temp.path().join("pick-cancel.sh");
+        std::fs::write(&pick_cancel, "#!/bin/sh\nexit 1\n").expect("write pick_cancel");
+        std::fs::set_permissions(&pick_cancel, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod pick_cancel");
+        core.set_folder_picker_script(pick_cancel);
+        let cancelled =
+            expect_ok(&core.rpc(json!({ "type": "pick_project_folder" })).await).clone();
+        assert!(cancelled["path"].is_null());
+    }
+
+    // 6. create_session on an inaccessible/missing local directory fails immediately with inaccessible_project.
+    let missing_dir = temp.path().join("does-not-exist");
+    let bad_create = core
+        .rpc(json!({
+            "type": "create_session",
+            "host_id": "local",
+            "project_path": missing_dir.to_string_lossy()
+        }))
+        .await;
+    assert_eq!(expect_err(&bad_create)["code"], "inaccessible_project");
+}

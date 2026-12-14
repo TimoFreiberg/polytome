@@ -27,6 +27,8 @@ import type {
   ToolInvocationDetail,
 } from "./bridge-contract";
 import { openExternalUrl } from "./transport";
+import { writeClipboard } from "./model";
+export { writeClipboard };
 
 const [relClock, setRelClock] = createSignal(Date.now());
 if (typeof window !== "undefined") {
@@ -38,29 +40,14 @@ const savedScrollState = new Map<
   { top: number; follow: boolean }
 >();
 
-export async function writeClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to execCommand fallback below.
-  }
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    ta.style.pointerEvents = "none";
-    document.body.append(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripInlineMarkdown(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|~~|`|\*|_)/g, "");
 }
 
 function CopyActionButton(p: {
@@ -910,6 +897,7 @@ export function Transcript(p: {
   const [findIdx, setFindIdx] = createSignal(0);
   const [findTotal, setFindTotal] = createSignal(0);
   let findRanges: Range[] = [];
+  let lastFindQuery = "";
   let savedBeforeFind: {
     el: HTMLElement | null;
     range: Range | null;
@@ -1072,17 +1060,20 @@ export function Transcript(p: {
   });
 
   const findReveals = createMemo(() => {
-    const q = findOpen() ? findQuery().trim().toLowerCase() : "";
+    const rawQ = findOpen() ? findQuery().trim() : "";
     const activityTurns = new Set<string>();
     const promptTurns = new Set<string>();
     const openIds = new Set<string>();
-    if (!q) return { activityTurns, promptTurns, openIds };
+    if (!rawQ) return { activityTurns, promptTurns, openIds };
+    const re = new RegExp(escapeRegExp(rawQ), "i");
 
     const has = (val: unknown): boolean => {
-      if (typeof val === "string") return val.toLowerCase().includes(q);
+      if (typeof val === "string") {
+        return re.test(val) || re.test(stripInlineMarkdown(val));
+      }
       if (val && typeof val === "object") {
         try {
-          return JSON.stringify(val).toLowerCase().includes(q);
+          return re.test(JSON.stringify(val));
         } catch {
           return false;
         }
@@ -1140,9 +1131,9 @@ export function Transcript(p: {
     return { activityTurns, promptTurns, openIds };
   });
 
-  function scrollFindRangeIntoView(idx: number) {
+  function paintFindHighlights(idx: number) {
     const r = findRanges[idx];
-    if (!r || !el) return;
+    if (!r) return;
     try {
       const hlCtor = (
         window as unknown as { Highlight?: new (...r: Range[]) => unknown }
@@ -1156,6 +1147,12 @@ export function Transcript(p: {
     } catch {
       // Optional CSS Custom Highlight API.
     }
+  }
+
+  function scrollFindRangeIntoView(idx: number) {
+    const r = findRanges[idx];
+    if (!r || !el) return;
+    paintFindHighlights(idx);
     const rect = r.getBoundingClientRect();
     const box = el.getBoundingClientRect();
     if (rect.height === 0 && rect.width === 0) return;
@@ -1170,15 +1167,19 @@ export function Transcript(p: {
     }
   }
 
-  function recomputeFindMatches(preserveIndex = false) {
+  function recomputeFindMatches(scrollToMatch: boolean) {
     clearFindHighlights();
     findRanges = [];
-    const q = findOpen() ? findQuery().trim().toLowerCase() : "";
-    if (!q || !content) {
+    const rawQ = findOpen() ? findQuery().trim() : "";
+    if (!rawQ || !content) {
+      lastFindQuery = "";
       setFindTotal(0);
       setFindIdx(0);
       return;
     }
+    const queryChanged = rawQ !== lastFindQuery;
+    lastFindQuery = rawQ;
+    const re = new RegExp(escapeRegExp(rawQ), "gi");
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const parent = node.parentElement;
@@ -1193,18 +1194,45 @@ export function Transcript(p: {
         return NodeFilter.FILTER_ACCEPT;
       },
     });
+    const BLOCK_SELECTOR =
+      "p, li, pre, td, th, h1, h2, h3, h4, h5, h6, blockquote, .operator, .summary-text, .duration, summary, article";
+    const blocks: Array<{ block: Element; nodes: Text[] }> = [];
     while (walker.nextNode()) {
       const textNode = walker.currentNode as Text;
-      const hay = textNode.data.toLowerCase();
-      let from = 0;
-      while (from <= hay.length - q.length) {
-        const hit = hay.indexOf(q, from);
-        if (hit < 0) break;
-        const range = document.createRange();
-        range.setStart(textNode, hit);
-        range.setEnd(textNode, hit + q.length);
-        findRanges.push(range);
-        from = hit + q.length;
+      if (!textNode.data.length) continue;
+      const block = textNode.parentElement?.closest(BLOCK_SELECTOR) ?? content;
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.block === block) {
+        prev.nodes.push(textNode);
+      } else {
+        blocks.push({ block, nodes: [textNode] });
+      }
+    }
+    for (const group of blocks) {
+      const segs: Array<{ node: Text; start: number; end: number }> = [];
+      let acc = "";
+      for (const n of group.nodes) {
+        const start = acc.length;
+        acc += n.data;
+        segs.push({ node: n, start, end: acc.length });
+      }
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(acc)) !== null) {
+        if (!m[0].length) {
+          re.lastIndex += 1;
+          continue;
+        }
+        const mStart = m.index;
+        const mEnd = mStart + m[0].length;
+        const sSeg = segs.find((s) => mStart >= s.start && mStart < s.end);
+        const eSeg = segs.find((s) => mEnd > s.start && mEnd <= s.end);
+        if (sSeg && eSeg) {
+          const range = document.createRange();
+          range.setStart(sSeg.node, mStart - sSeg.start);
+          range.setEnd(eSeg.node, mEnd - eSeg.start);
+          findRanges.push(range);
+        }
       }
     }
     setFindTotal(findRanges.length);
@@ -1212,19 +1240,30 @@ export function Transcript(p: {
       setFindIdx(0);
       return;
     }
-    const nextIdx = preserveIndex
-      ? Math.min(findIdx(), findRanges.length - 1)
-      : 0;
+    const nextIdx = queryChanged
+      ? 0
+      : Math.min(findIdx(), findRanges.length - 1);
     setFindIdx(nextIdx);
-    scrollFindRangeIntoView(nextIdx);
+    if (queryChanged || scrollToMatch) {
+      scrollFindRangeIntoView(nextIdx);
+    } else {
+      paintFindHighlights(nextIdx);
+    }
   }
 
   createEffect(() => {
     const open = findOpen();
     const q = findQuery();
     p.items.length;
+    for (const item of p.items) {
+      if (item.kind === "turn") {
+        void item.final_answer_markdown;
+        void item.activity_groups.length;
+      }
+    }
     findReveals();
     if (!open) {
+      lastFindQuery = "";
       clearFindHighlights();
       return;
     }
@@ -1329,12 +1368,14 @@ export function Transcript(p: {
         el.scrollTop = el.scrollHeight;
         lastScrollTop = el.scrollTop;
         setAtBottom(true);
+        persistScroll();
       } else {
         setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
       }
       updateActiveMinimapTurn();
     });
     observer.observe(content);
+    observer.observe(el);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.defaultPrevented) return;

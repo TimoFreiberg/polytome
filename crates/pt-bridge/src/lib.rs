@@ -945,7 +945,44 @@ pub struct SshHostConfig {
     pub data_path: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn default_project_roots() -> Vec<String> {
+    vec!["~/src".to_string()]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProjectEntry {
+    pub host_id: HostId,
+    pub project_path: String,
+    pub project_name: String,
+    #[serde(default)]
+    pub last_used_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCandidateEntry {
+    pub host_id: HostId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host_label: Option<String>,
+    pub project_path: String,
+    pub project_name: String,
+    pub source: String,
+    #[serde(default)]
+    pub last_used_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListProjectsResponse {
+    pub projects: Vec<ProjectCandidateEntry>,
+    pub roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickProjectFolderResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_id: Option<String>,
@@ -953,6 +990,22 @@ pub struct ClientPreferences {
     pub keymap_overrides: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub ssh_hosts: Vec<SshHostConfig>,
+    #[serde(default = "default_project_roots")]
+    pub project_roots: Vec<String>,
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProjectEntry>,
+}
+
+impl Default for ClientPreferences {
+    fn default() -> Self {
+        Self {
+            theme_id: None,
+            keymap_overrides: BTreeMap::new(),
+            ssh_hosts: Vec::new(),
+            project_roots: default_project_roots(),
+            recent_projects: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -963,6 +1016,10 @@ pub struct PartialClientPreferences {
     pub keymap_overrides: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_hosts: Option<Vec<SshHostConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_roots: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_projects: Option<Vec<RecentProjectEntry>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1084,6 +1141,15 @@ pub enum BridgeRequest {
         host_id: Option<HostId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ListProjects,
+    PickProjectFolder,
+    SearchProjectFiles {
+        host_id: HostId,
+        project_path: String,
+        query: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },

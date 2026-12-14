@@ -8,6 +8,7 @@ import {
 } from "solid-js";
 import {
   ArrowUp,
+  Folder,
   MousePointer2,
   SendToBack,
   X,
@@ -67,6 +68,24 @@ export function Composer(p: {
       }
     }
     return undefined;
+  };
+  const projectMeta = () => {
+    const sum = p.client.summary(id);
+    const path =
+      sum?.project_path ||
+      p.view.header.project_cwd ||
+      p.view.header.cwd ||
+      "";
+    const name =
+      sum?.project_name ||
+      path.split("/").filter(Boolean).at(-1) ||
+      path ||
+      "Project";
+    const hostId = sum?.host_id || "local";
+    const hostLabel =
+      sum?.remote_host_label ||
+      (hostId.startsWith("ssh:") ? hostId.slice(4) : "");
+    return { path, name, hostId, hostLabel };
   };
   const refs = new Map<string, Reference>();
   function jump(r: Reference) {
@@ -439,6 +458,13 @@ export function Composer(p: {
         typeof part === "string" ? document.createTextNode(part) : chip(part),
       );
     syncContent();
+    if (p.client.isDraft(id)) {
+      requestAnimationFrame(() => {
+        if (el && el.isConnected && !document.querySelector(".overlay")) {
+          el.focus();
+        }
+      });
+    }
     document.addEventListener("selectionchange", remember);
     const onWindowKey = (e: KeyboardEvent) => {
       if (
@@ -580,14 +606,24 @@ export function Composer(p: {
     if (word.startsWith("@")) {
       const seq = ++searchSeq;
       const query = word.slice(1);
+      const pm = projectMeta();
       const timer = setTimeout(
         () =>
-          void call({
-            type: "search_session_files",
-            session_key: id,
-            query,
-            limit: 8,
-          })
+          void (p.client.isDraft(id)
+            ? call({
+                type: "search_project_files",
+                host_id: pm.hostId,
+                project_path: pm.path,
+                query,
+                limit: 8,
+              })
+            : call({
+                type: "search_session_files",
+                session_key: id,
+                query,
+                limit: 8,
+              })
+          )
             .then((r) => {
               if (seq === searchSeq)
                 updateSuggestions(r.entries.map((e) => "@" + e.path));
@@ -679,6 +715,35 @@ export function Composer(p: {
           (s) => s.canonical === raw || s.aliases.includes(raw),
         )?.canonical || raw;
     const session_key = id;
+    if (p.client.isDraft(id)) {
+      if (cmd === "/facet" && arg) {
+        p.client.setDraftControl(id, { facet: arg });
+        return true;
+      }
+      if (cmd === "/model" && arg) {
+        p.client.setDraftControl(id, { model: arg });
+        return true;
+      }
+      if (cmd === "/title") {
+        p.client.setDraftControl(id, { title: arg || null });
+        return true;
+      }
+      if (
+        ![
+          "/help",
+          "/version",
+          "/theme",
+          "/quit",
+          "/inputdebug",
+          "/gui-feedback",
+          "/facet",
+          "/model",
+        ].includes(cmd)
+      ) {
+        info("Send a message to start this session first.");
+        return false;
+      }
+    }
     switch (cmd) {
       case "/clear":
         if (!confirm("Clear the working context?")) return false;
@@ -886,11 +951,24 @@ export function Composer(p: {
     wait(true);
     info("");
     try {
+      let targetHistKey = histKey;
       if (text.startsWith("/")) {
         if (!(await command(raw))) {
           cancelDraftSubmission(id, draft);
           return;
         }
+      } else if (p.client.isDraft(id)) {
+        if (text.startsWith("!")) {
+          cancelDraftSubmission(id, draft);
+          info("Send a message to start this session before running shell commands.");
+          return;
+        }
+        const launched = await p.client.launchDraft(id, {
+          text,
+          images: images(),
+          client_draft_id: draft,
+        });
+        targetHistKey = "prompt-history:" + launched.session_key;
       } else if (text.startsWith("!")) {
         let result = await call({
           type: "run_local_shell",
@@ -915,12 +993,16 @@ export function Composer(p: {
         }
       }
       if (text && !/^\/gui-feedback(?:\s|$)/.test(text)) {
+        const prevHist =
+          targetHistKey === histKey
+            ? localSent()
+            : local<string[]>(targetHistKey, []);
         const nextHistory = [
-          ...localSent().filter((_, i, a) => i < a.length - 1 || a[i] !== text),
+          ...prevHist.filter((_, i, a) => i < a.length - 1 || a[i] !== text),
           text,
         ].slice(-100);
-        setLocalSent(nextHistory);
-        persist(histKey, nextHistory);
+        if (targetHistKey === histKey) setLocalSent(nextHistory);
+        persist(targetHistKey, nextHistory);
       }
       historyIdx = -1;
       stashedDraft = null;
@@ -1152,6 +1234,27 @@ export function Composer(p: {
         <button title="Attach image" onClick={() => file.click()}>
           <ImagePlus />
         </button>
+        <Show when={projectMeta().path || projectMeta().name}>
+          <button
+            type="button"
+            class="composer-project"
+            data-composer-project
+            title={
+              (projectMeta().hostLabel
+                ? projectMeta().hostLabel + ":"
+                : "") + (projectMeta().path || projectMeta().name)
+            }
+            onClick={() =>
+              window.dispatchEvent(new Event("pt-open-project-picker"))
+            }
+          >
+            <Folder />
+            <span class="truncate">
+              {projectMeta().name}
+              {projectMeta().hostLabel ? " · " + projectMeta().hostLabel : ""}
+            </span>
+          </button>
+        </Show>
         <span class="fill" />
         <button
           class="primary"

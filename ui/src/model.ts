@@ -2,6 +2,7 @@ import type {
   ClientStoreSnapshot,
   HistoricalSessionEntry,
   HostSummary,
+  ProjectCandidateEntry,
   ThemeCatalogEntry,
 } from "./bridge-contract";
 
@@ -22,12 +23,22 @@ export const conversation: Pane = {
   kind: "conversation",
   title: "Conversation",
 };
+export type DraftDestination = {
+  hostId: string;
+  hostLabel: string;
+  projectPath: string;
+  projectName: string;
+};
 export type Session = {
   id: string;
   sessionId?: string;
   title: string;
   project: string;
+  projectPath?: string;
   host: string;
+  hostId?: string;
+  isDraft?: boolean;
+  launching?: boolean;
   running: boolean;
   waiting?: boolean;
   busy?: boolean;
@@ -56,6 +67,16 @@ export interface Client {
   restore: (id: string) => Promise<void>;
   archived: () => Session[];
   start: (path: string, host: string) => Promise<string>;
+  createDraft?: (dest: DraftDestination) => string;
+  retargetDraft?: (draftId: string, dest: DraftDestination) => boolean;
+  pruneEmptyDraft?: (draftId: string) => void;
+  onDraftPromoted?: (cb: (draftId: string, realId: string) => void) => void;
+  projects?: () => Promise<{
+    projects: ProjectCandidateEntry[];
+    roots: string[];
+  }>;
+  pickFolder?: () => Promise<string | null>;
+  saveProjectRoots?: (roots: string[]) => Promise<void>;
   history?: (query: string) => Promise<HistoricalSessionEntry[]>;
   resume?: (host_id: string, session_id: string) => Promise<string>;
   hosts?: () => HostSummary[];
@@ -69,6 +90,60 @@ export interface Client {
   savePrefs?: (
     preferences: Partial<ClientStoreSnapshot["preferences"]>,
   ) => Promise<void>;
+}
+export function isScratchProject(path?: string, name?: string): boolean {
+  const clean = (path ?? "").trim().replace(/\/+$/, "");
+  const lowerPath = clean.toLowerCase();
+  const lowerName = (name ?? "").trim().toLowerCase();
+  if (!clean && (!lowerName || lowerName === "scratch")) return true;
+  return (
+    lowerPath.endsWith("/.gemini/antigravity/scratch") ||
+    lowerPath.endsWith("/antigravity/scratch") ||
+    (lowerName === "scratch" &&
+      (!clean ||
+        lowerPath.includes("/.gemini/") ||
+        lowerPath.startsWith("/tmp/") ||
+        lowerPath.startsWith("/private/tmp/")))
+  );
+}
+export async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback below.
+  }
+  const prevActive =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  const sel = typeof getSelection === "function" ? getSelection() : null;
+  const prevRange =
+    sel && sel.rangeCount > 0 ? sel.getRangeAt(0).cloneRange() : null;
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  ta.style.pointerEvents = "none";
+  try {
+    document.body.append(ta);
+    ta.select();
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    ta.remove();
+    if (prevActive && prevActive.isConnected) {
+      prevActive.focus();
+      if (prevRange && prevActive.contains(prevRange.startContainer)) {
+        const curSel = getSelection();
+        curSel?.removeAllRanges();
+        curSel?.addRange(prevRange);
+      }
+    }
+  }
 }
 export function local<T>(key: string, fallback: T): T {
   try {

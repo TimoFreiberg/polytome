@@ -1,6 +1,6 @@
 # Operator Status
 
-- **State:** `REQ-008` reading/navigation/copy/`⌘F` UX suite + all `REQ-007` fixes verified (`REQ-008` queued).
+- **State:** `REQ-009` lazy new-session (`⌥N` / `+`), `⌘P` project picker, and `REQ-008` fixes verified.
 - **Launch App:** `open "/Users/timo/src/polytoken-gui/target/release/bundle/macos/Polytoken GUI.app"`
 - **Fast Rebuild (`~4s` warm) / Full Release:** `./scripts/build-macos-app.sh --fast` · `./scripts/build-macos-app.sh`
 - **Live Native HMR (`<200ms`):** `./scripts/dev-macos-app.sh` (strict port `:5173` guard + native Tauri IPC)
@@ -8,9 +8,9 @@
 - **Clean-Checkout Lint:** `PT_GUI_FEEDBACK=1 pnpm --dir ui build && cargo clippy --workspace --all-targets -- -D warnings`
 
 ## Latest Polish & Hardening
-- **`REQ-008` Desktop UX Suite:** Assistant-message boundary & shared-prefix prose protection; folded `failed`/`cancelled` turns with `Diagnostics`; stable DOM across streaming; `@file` & `/slash` token replacement + keyboard nav; visual-line-aware prompt history; granular Point & Refer jumps; per-session scroll + open-turn persistence + `Jump to latest`; Markdown/code/prompt copy + relative timestamps + long-prompt folding; minimap active highlight/preview; `⌘F` Find-in-conversation; `⌘[`/`⌘]` Back/Forward, `⌘⇧[`/`⌘⇧]`, `⌘1`–`⌘9`, `⌘K` caret restore, and maximized `Compose` focus.
-- **`REQ-007` Fixes:** Same-epoch failed settings hydration falls back to `"unknown"` / indeterminate autodrain; `open_external_url` preserves `?query` + `#fragment`; `O(N)` baseline replay + `inferred_outcome` reopen on `TurnStarted`.
+- **`REQ-009` New Session & Project Picker:** `⌥N` + sidebar group `+` open instant lazy conversations in the target project (skipping Scratch; zero unwanted daemons); project pill near composer; configurable `⌘P` Project Picker (recents, archived, shallow `~/src` roots, canonical host+path dedup, SSH host badges, manual path, native `Open Folder…`, in-place draft destination switching, abandoned draft preservation, background late-start promotion); custom macOS menu without `⌘P` Print.
+- **`REQ-008` & Polish Fixes:** `⌘F` match/scroll stability across turn deltas, Unicode (`İstanbul`) & inline Markdown (`**Fixed** the file`) matching; `.thread` bottom-anchoring on composer/window resize; shared boolean `writeClipboard` + WebKit popup focus guard.
 
 ## Latest Gate Results
-- **Rust & Compat:** `47/47` workspace tests pass, strict `clippy -D warnings` clean, `pt-check-compat` `0` drifts on `0.10.3`.
-- **Browser E2E & Bundle:** `44/44` Playwright tests pass (Chromium + WebKit) + `codesign --verify --deep --strict` clean.
+- **Rust & Compat:** `48/48` workspace tests pass, strict `clippy -D warnings` clean, `pt-check-compat` `0` drifts on `0.10.3`.
+- **Browser E2E & Bundle:** `48/48` Playwright tests pass (Chromium + WebKit) + `codesign --verify --deep --strict` clean.

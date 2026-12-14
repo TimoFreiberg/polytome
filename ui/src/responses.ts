@@ -10,6 +10,7 @@ import type {
   HostSummary,
   JjDiffDocument,
   JobSummary,
+  ProjectCandidateEntry,
   SessionCatalogState,
   SessionHeaderState,
   SessionKey,
@@ -60,6 +61,15 @@ export interface UndoArchiveSessionResponse {
 
 export interface ListHistoricalSessionsResponse {
   entries: HistoricalSessionEntry[];
+}
+
+export interface ListProjectsResponse {
+  projects: ProjectCandidateEntry[];
+  roots: string[];
+}
+
+export interface PickProjectFolderResponse {
+  path?: string | null;
 }
 
 export interface LoadOlderHistoryResponse {
@@ -198,6 +208,9 @@ export interface BridgeResponseMap {
   archive_session: ArchiveSessionResponse;
   undo_archive_session: UndoArchiveSessionResponse;
   list_historical_sessions: ListHistoricalSessionsResponse;
+  list_projects: ListProjectsResponse;
+  pick_project_folder: PickProjectFolderResponse;
+  search_project_files: SearchSessionFilesResponse;
   subscribe_session: SessionViewSnapshot;
   unsubscribe_session: { unsubscribed: true };
   load_older_history: LoadOlderHistoryResponse;

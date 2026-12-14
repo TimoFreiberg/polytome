@@ -4,6 +4,7 @@ import type {
   BootstrapSnapshot,
   BridgeEvent,
   ClientStoreSnapshot,
+  ProjectCandidateEntry,
   SessionViewSnapshot,
   SessionSummary,
   HostSummary,
@@ -12,19 +13,91 @@ import type {
 } from "./bridge-contract";
 import { connect, setExternalOpener, type Rpc } from "./transport";
 import { applyKeyOverrides, setKeySync } from "./keys";
-import { reconcileAcceptedDraft, type DraftPayload } from "./drafts";
-import type {
-  Client,
-  ClientStoreNamespace,
-  Pane,
-  Session,
-  SshHostInput,
+import {
+  reconcileAcceptedDraft,
+  type DraftImage,
+  type DraftPayload,
+} from "./drafts";
+import {
+  type Client,
+  type ClientStoreNamespace,
+  type DraftDestination,
+  type Pane,
+  type Session,
+  type SshHostInput,
+  local,
+  persist,
 } from "./model";
+type StoredDraftSession = {
+  id: string;
+  hostId: string;
+  hostLabel: string;
+  projectPath: string;
+  projectName: string;
+  title: string;
+  model?: string;
+  reasoningEffort?: string | null;
+  facet?: string;
+};
+type RuntimeDraftSession = StoredDraftSession & {
+  launching?: boolean;
+};
+const DRAFT_SESSIONS_KEY = "draft-sessions";
+const DRAFT_SESSIONS_STORE_KEY = "__draft_sessions__";
+
+function draftPayloadHasContent(draftId: string): {
+  nonEmpty: boolean;
+  snippet: string;
+} {
+  const payload = local<DraftPayload>("draft:" + draftId, {
+    parts: [],
+    images: [],
+  });
+  const text = payload.parts
+    .map((p) => (typeof p === "string" ? p : "[" + p.title + "]"))
+    .join("")
+    .trim();
+  const nonEmpty =
+    payload.images.length > 0 ||
+    payload.parts.some((p) =>
+      typeof p === "string" ? p.trim().length > 0 : true,
+    );
+  const firstLine = text.split(/\r?\n/)[0]?.trim() || "";
+  const snippet = firstLine
+    ? firstLine.length > 44
+      ? firstLine.slice(0, 43) + "…"
+      : firstLine
+    : "New conversation";
+  return { nonEmpty, snippet };
+}
+
 export interface Live extends Client {
   call: Rpc;
   boot: BootstrapSnapshot;
   view: (id: string) => SessionViewSnapshot | undefined;
   summary: (id: string) => SessionSummary | undefined;
+  isDraft: (id: string) => boolean;
+  launchDraft: (
+    draftId: string,
+    payload: {
+      text: string;
+      images: DraftImage[];
+      client_draft_id: string;
+    },
+  ) => Promise<{
+    session_key: string;
+    client_draft_id: string;
+    disposition: "accepted" | "queued";
+  }>;
+  setDraftControl: (
+    draftId: string,
+    patch: {
+      model?: string;
+      reasoning_effort?: string | null;
+      facet?: string;
+      title?: string | null;
+    },
+  ) => void;
   refresh: (id: string) => Promise<void>;
   older: (id: string) => Promise<void>;
   subscribe: (id: string) => () => void;
@@ -77,7 +150,9 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     sessionId: x.session_id,
     title: x.title || x.session_id,
     project: x.project_name,
-    host: x.remote_host_label || "local",
+    projectPath: x.project_path,
+    host: x.remote_host_label || x.host_id.replace(/^ssh:/, "") || "local",
+    hostId: x.host_id,
     running: x.lifecycle === "live",
     waiting: !!x.activity?.waiting_interrogative,
     risk: x.archive_risk?.at_risk_items,
@@ -101,8 +176,13 @@ function writeIfAbsent(storageKey: string, value: unknown) {
 }
 function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
   if (!store) return;
-  for (const [key, value] of Object.entries(store.prompt_drafts ?? {}))
+  for (const [key, value] of Object.entries(store.prompt_drafts ?? {})) {
+    if (key === DRAFT_SESSIONS_STORE_KEY) {
+      writeIfAbsent("pt:" + DRAFT_SESSIONS_KEY, value);
+      continue;
+    }
     writeIfAbsent("pt:draft:" + key, value);
+  }
   for (const [key, value] of Object.entries(store.interview_drafts ?? {})) {
     if (key.startsWith("[")) {
       writeIfAbsent("pt:interview:" + key, value);
@@ -254,6 +334,152 @@ export async function live(): Promise<Live> {
     await call({ type: "save_preferences", preferences });
   };
   let generation = 0;
+  let promotedCb: ((draftId: string, realId: string) => void) | undefined;
+  const initialDrafts = local<StoredDraftSession[]>(DRAFT_SESSIONS_KEY, []).filter(
+    (d) => d && typeof d.id === "string" && d.id.startsWith("new:") && draftPayloadHasContent(d.id).nonEmpty,
+  );
+  const [drafts, setDrafts] = createSignal<RuntimeDraftSession[]>(initialDrafts);
+  function persistDraftSessions(list: RuntimeDraftSession[]) {
+    const clean: StoredDraftSession[] = list
+      .filter((d) => draftPayloadHasContent(d.id).nonEmpty)
+      .map((d) => ({
+        id: d.id,
+        hostId: d.hostId,
+        hostLabel: d.hostLabel,
+        projectPath: d.projectPath,
+        projectName: d.projectName,
+        title: draftPayloadHasContent(d.id).snippet || d.title,
+        model: d.model,
+        reasoningEffort: d.reasoningEffort ?? null,
+        facet: d.facet,
+      }));
+    persist(DRAFT_SESSIONS_KEY, clean);
+    void putStore("prompt_drafts", DRAFT_SESSIONS_STORE_KEY, clean).catch(
+      () => {},
+    );
+  }
+  function removeDraftStorage(draftId: string) {
+    try {
+      localStorage.removeItem("pt:draft:" + draftId);
+    } catch {
+      // Ignore storage errors.
+    }
+    void putStore("prompt_drafts", draftId, null).catch(() => {});
+  }
+  function findSeedView(dest: DraftDestination): SessionViewSnapshot | undefined {
+    const matching = rows.sessions.find(
+      (s) =>
+        s.host_id === dest.hostId &&
+        (s.project_path === dest.projectPath || s.project_name === dest.projectName),
+    );
+    if (matching && views[matching.session_key]) {
+      return views[matching.session_key];
+    }
+    const firstKey = Object.keys(views)[0];
+    return firstKey ? views[firstKey] : undefined;
+  }
+  function draftSummary(d: RuntimeDraftSession): SessionSummary {
+    return {
+      session_key: d.id,
+      host_id: d.hostId,
+      remote_host_label: d.hostId === "local" ? null : d.hostLabel,
+      session_id: d.id,
+      project_path: d.projectPath,
+      project_name: d.projectName,
+      title: d.title || "New conversation",
+      starred: false,
+      lifecycle: "live",
+      activity: {
+        turn_in_flight: !!d.launching,
+        active_job_count: 0,
+        active_service_count: 0,
+        waiting_interrogative: null,
+        unread_completion: false,
+        discreet_error: null,
+      },
+      warm_cache: { state: "unknown_or_cold" },
+      archive_risk: {
+        requires_double_confirm: false,
+        at_risk_items: [],
+      },
+    };
+  }
+  function draftView(d: RuntimeDraftSession): SessionViewSnapshot {
+    const seed = findSeedView({
+      hostId: d.hostId,
+      hostLabel: d.hostLabel,
+      projectPath: d.projectPath,
+      projectName: d.projectName,
+    });
+    return {
+      session_key: d.id,
+      daemon_epoch: "draft",
+      cursor: "0",
+      has_older_history: false,
+      oldest_history_token: null,
+      header: {
+        title: d.title || "New conversation",
+        title_is_manual: false,
+        starred: false,
+        cwd: d.projectPath,
+        project_cwd: d.projectPath,
+        source_control: null,
+        active_facet: d.facet || seed?.header.active_facet || "execute",
+        active_model: d.model || seed?.header.active_model || "default",
+        reasoning_effort:
+          d.reasoningEffort !== undefined
+            ? d.reasoningEffort
+            : (seed?.header.reasoning_effort ?? null),
+        model_options: {},
+        permission_monitor: "standard",
+        context_usage: null,
+        current_goal: null,
+        notification_autodrain: false,
+        notification_autodrain_known: true,
+        systemic_failure: null,
+      },
+      catalog: seed?.catalog ?? {
+        catalog_revision: "0",
+        context_clear_disabled: false,
+        facets: [],
+        models: [],
+        model_groups: [],
+        mcp_servers: [],
+        plugins: [],
+        skills: [],
+        subagents: [],
+      },
+      fyi_updates: [],
+      queued_inputs: [],
+      interrogatives: [],
+      transcript: [],
+      attached: {
+        active_plan: null,
+        todos: [],
+        jobs: [],
+        artifacts: [],
+        surfaces: [],
+        flags: [],
+      },
+    };
+  }
+  function draftSessionRow(d: RuntimeDraftSession): Session {
+    const info = draftPayloadHasContent(d.id);
+    return {
+      id: d.id,
+      sessionId: "",
+      title: info.nonEmpty ? info.snippet : d.title || "New conversation",
+      project: d.projectName,
+      projectPath: d.projectPath,
+      host: d.hostLabel || (d.hostId === "local" ? "local" : d.hostId.replace(/^ssh:/, "")),
+      hostId: d.hostId,
+      isDraft: true,
+      launching: !!d.launching,
+      running: !!d.launching,
+      busy: !!d.launching,
+      attachments: [],
+    };
+  }
   const stable = new Map<string, Session>();
   function session(x: SessionSummary) {
     if (!stable.has(x.session_key)) {
@@ -272,21 +498,217 @@ export async function live(): Promise<Live> {
     }
     return stable.get(x.session_key)!;
   }
+  function pruneEmptyDraft(draftId: string) {
+    const cur = drafts().find((d) => d.id === draftId);
+    if (!cur || cur.launching) return;
+    const info = draftPayloadHasContent(draftId);
+    if (!info.nonEmpty) {
+      const next = drafts().filter((d) => d.id !== draftId);
+      setDrafts(next);
+      removeDraftStorage(draftId);
+      persistDraftSessions(next);
+    } else {
+      const next = drafts().map((d) =>
+        d.id === draftId ? { ...d, title: info.snippet } : d,
+      );
+      setDrafts(next);
+      persistDraftSessions(next);
+    }
+  }
   return {
     boot,
     call,
     failure,
     putStore,
     savePrefs,
-    view: (id) => views[id],
-    summary: (id) => rows.sessions.find((x) => x.session_key === id),
+    isDraft: (id) => id.startsWith("new:"),
+    onDraftPromoted: (cb) => {
+      promotedCb = cb;
+    },
+    createDraft(dest) {
+      const seed = findSeedView(dest);
+      const id = "new:" + crypto.randomUUID();
+      const entry: RuntimeDraftSession = {
+        id,
+        hostId: dest.hostId,
+        hostLabel:
+          dest.hostLabel ||
+          (dest.hostId === "local" ? "local" : dest.hostId.replace(/^ssh:/, "")),
+        projectPath: dest.projectPath,
+        projectName:
+          dest.projectName ||
+          dest.projectPath.split("/").filter(Boolean).at(-1) ||
+          dest.projectPath,
+        title: "New conversation",
+        model: seed?.header.active_model,
+        reasoningEffort: seed?.header.reasoning_effort ?? null,
+        facet: seed?.header.active_facet,
+        launching: false,
+      };
+      setDrafts((prev) => [...prev, entry]);
+      return id;
+    },
+    retargetDraft(draftId, dest) {
+      const cur = drafts().find((d) => d.id === draftId);
+      if (!cur || cur.launching) return false;
+      const next = drafts().map((d) =>
+        d.id === draftId
+          ? {
+              ...d,
+              hostId: dest.hostId,
+              hostLabel:
+                dest.hostLabel ||
+                (dest.hostId === "local"
+                  ? "local"
+                  : dest.hostId.replace(/^ssh:/, "")),
+              projectPath: dest.projectPath,
+              projectName:
+                dest.projectName ||
+                dest.projectPath.split("/").filter(Boolean).at(-1) ||
+                dest.projectPath,
+            }
+          : d,
+      );
+      setDrafts(next);
+      persistDraftSessions(next);
+      return true;
+    },
+    pruneEmptyDraft,
+    setDraftControl(draftId, patch) {
+      const next = drafts().map((d) =>
+        d.id === draftId
+          ? {
+              ...d,
+              ...(patch.model !== undefined ? { model: patch.model } : {}),
+              ...(patch.reasoning_effort !== undefined
+                ? { reasoningEffort: patch.reasoning_effort }
+                : {}),
+              ...(patch.facet !== undefined ? { facet: patch.facet } : {}),
+              ...(patch.title !== undefined
+                ? { title: patch.title || "New conversation" }
+                : {}),
+            }
+          : d,
+      );
+      setDrafts(next);
+      persistDraftSessions(next);
+    },
+    async launchDraft(draftId, payload) {
+      const cur = drafts().find((d) => d.id === draftId);
+      if (!cur) throw Error("Draft conversation no longer exists.");
+      if (cur.launching) throw Error("Session is already starting.");
+      // Lock destination at the moment of send so rapid picker changes never send to a mismatched host.
+      const lockedHostId = cur.hostId;
+      const lockedPath = cur.projectPath;
+      const lockedModel =
+        cur.model && cur.model !== "default" ? cur.model : undefined;
+      const lockedFacet = cur.facet || undefined;
+      setDrafts((prev) =>
+        prev.map((d) => (d.id === draftId ? { ...d, launching: true } : d)),
+      );
+      let realKey = "";
+      try {
+        const created = await call({
+          type: "create_session",
+          host_id: lockedHostId,
+          project_path: lockedPath,
+          model: lockedModel,
+          facet: lockedFacet,
+        });
+        realKey = created.session.session_key;
+        if (!rows.sessions.some((x) => x.session_key === realKey)) {
+          update("sessions", (xs) => [...xs, created.session]);
+        }
+      } catch (e) {
+        setDrafts((prev) =>
+          prev.map((d) => (d.id === draftId ? { ...d, launching: false } : d)),
+        );
+        throw e;
+      }
+
+      // Remove the lazy draft row and notify Shell (only transitions active view if still viewing draftId!).
+      const nextDrafts = drafts().filter((d) => d.id !== draftId);
+      setDrafts(nextDrafts);
+      promotedCb?.(draftId, realKey);
+
+      try {
+        const ack = await call({
+          type: "send_prompt",
+          session_key: realKey,
+          client_draft_id: payload.client_draft_id,
+          text: payload.text,
+          images: payload.images,
+        });
+        if (
+          ack.client_draft_id !== payload.client_draft_id ||
+          !["accepted", "queued"].includes(ack.disposition)
+        ) {
+          throw Error("Unconfirmed prompt. Check the session before retrying.");
+        }
+        removeDraftStorage(draftId);
+        persistDraftSessions(nextDrafts);
+        if (active() === realKey) {
+          const v = await call({
+            type: "subscribe_session",
+            session_key: realKey,
+          });
+          if (active() === realKey) replace(realKey, v);
+        }
+        return {
+          session_key: realKey,
+          client_draft_id: ack.client_draft_id,
+          disposition: ack.disposition,
+        };
+      } catch (e) {
+        // Daemon was created, so migrate the unsent draft onto realKey so nothing is lost and retry won't spawn a second daemon.
+        const fallbackDraft: DraftPayload = {
+          parts: payload.text ? [payload.text] : [],
+          images: payload.images,
+        };
+        persist("draft:" + realKey, fallbackDraft);
+        void putStore("prompt_drafts", realKey, fallbackDraft).catch(() => {});
+        removeDraftStorage(draftId);
+        persistDraftSessions(nextDrafts);
+        throw e;
+      }
+    },
+    projects: async () => {
+      const res = await call({ type: "list_projects" });
+      return {
+        projects: (res.projects ?? []) as ProjectCandidateEntry[],
+        roots: res.roots ?? ["~/src"],
+      };
+    },
+    pickFolder: async () => {
+      const res = await call({ type: "pick_project_folder" });
+      return res.path ?? null;
+    },
+    saveProjectRoots: async (roots) => {
+      await savePrefs({ project_roots: roots });
+    },
+    view: (id) => {
+      if (id.startsWith("new:")) {
+        const d = drafts().find((x) => x.id === id);
+        return d ? draftView(d) : undefined;
+      }
+      return views[id];
+    },
+    summary: (id) => {
+      if (id.startsWith("new:")) {
+        const d = drafts().find((x) => x.id === id);
+        return d ? draftSummary(d) : undefined;
+      }
+      return rows.sessions.find((x) => x.session_key === id);
+    },
     async refresh(id) {
+      if (id.startsWith("new:")) return;
       const v = await call({ type: "subscribe_session", session_key: id });
       if (id === active()) replace(id, v);
     },
     async older(id) {
+      if (id.startsWith("new:")) return;
       const v = views[id],
-        before_token = v.oldest_history_token;
+        before_token = v?.oldest_history_token;
       if (!before_token) return;
       try {
         const res = await call({
@@ -303,6 +725,14 @@ export async function live(): Promise<Live> {
       }
     },
     subscribe(id) {
+      if (id.startsWith("new:")) {
+        ++generation;
+        select(id);
+        return () => {
+          if (active() === id) select("");
+          pruneEmptyDraft(id);
+        };
+      }
       let rev = ++generation;
       select(id);
       void call({ type: "subscribe_session", session_key: id })
@@ -320,7 +750,10 @@ export async function live(): Promise<Live> {
         );
       };
     },
-    sessions: () => rows.sessions.map(session),
+    sessions: () => [
+      ...rows.sessions.map(session),
+      ...drafts().map(draftSessionRow),
+    ],
     archived: () =>
       rows.archive.map((x) => ({
         id: x.session_key,
@@ -352,6 +785,13 @@ export async function live(): Promise<Live> {
       update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
     },
     archive: async (id, confirmed) => {
+      if (id.startsWith("new:")) {
+        const next = drafts().filter((d) => d.id !== id);
+        setDrafts(next);
+        removeDraftStorage(id);
+        persistDraftSessions(next);
+        return;
+      }
       const entry = await call({
         type: "archive_session",
         session_key: id,

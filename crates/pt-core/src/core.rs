@@ -14,13 +14,14 @@ use pt_bridge::{
     BridgeRequest, CompactContextResponse, ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, ExportSessionHtmlResponse, GoalControlAction,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
-    ListHistoricalSessionsResponse, LoadOlderHistoryResponse, McpControlAction,
-    PartialClientPreferences, PromptDisposition, RpcEnvelopeResult, RpcError, SandboxContentKind,
-    SavedAckResponse, SendPromptResponse, SessionActivitySummary, SessionAttachedState,
-    SessionCatalogState, SessionHeaderState, SessionLifecycleState, SessionSummary,
-    SessionViewSnapshot, SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse,
-    UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
-    WarmCacheStatus,
+    ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
+    McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
+    ProjectCandidateEntry, PromptDisposition, RpcEnvelopeResult, RpcError, SandboxContentKind,
+    SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse, SessionActivitySummary,
+    SessionAttachedState, SessionCatalogState, SessionHeaderState, SessionLifecycleState,
+    SessionSearchEntry, SessionSearchEntryKind, SessionSummary, SessionViewSnapshot,
+    SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse, UndoArchiveSessionResponse,
+    UnsubscribeSessionResponse, WaitingInterrogativeSummary, WarmCacheStatus,
 };
 use pt_client::{
     now_ms, project_subagent_history, scan_scratch_artifacts, start_subscription, ClientError,
@@ -161,6 +162,7 @@ impl Core {
             subscriptions: StdMutex::new(HashMap::new()),
             sandbox: SandboxState::new(sandbox_port),
             external_url_opener: StdMutex::new(None),
+            folder_picker_override: StdMutex::new(None),
         });
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
@@ -191,6 +193,12 @@ impl Core {
     pub fn set_external_url_opener(&self, opener: PathBuf) {
         if let Ok(mut slot) = self.inner.external_url_opener.lock() {
             *slot = Some(opener);
+        }
+    }
+
+    pub fn set_folder_picker_script(&self, script: PathBuf) {
+        if let Ok(mut slot) = self.inner.folder_picker_override.lock() {
+            *slot = Some(script);
         }
     }
 
@@ -227,6 +235,7 @@ pub(crate) struct Inner {
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
+    folder_picker_override: StdMutex<Option<PathBuf>>,
 }
 
 impl Inner {
@@ -1835,12 +1844,26 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             facet,
             initial_prompt,
         } => {
+            let trimmed_path = project_path.trim();
+            if trimmed_path.is_empty() {
+                return Err(rpc_error(
+                    "invalid_project_path",
+                    "Project path must not be empty",
+                ));
+            }
             let runtime = if host_id == "local" {
-                let expanded = expand_tilde_local(&project_path);
+                let expanded = expand_tilde_local(trimmed_path);
+                if !expanded.is_dir() {
+                    return Err(rpc_error(
+                        "inaccessible_project",
+                        format!("Project directory is not accessible: {}", expanded.display()),
+                    ));
+                }
+                let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
                 let summary = inner
                     .local
                     .create_session(
-                        &expanded,
+                        &canonical,
                         model.as_deref(),
                         facet.as_deref(),
                         initial_prompt.as_deref(),
@@ -1861,7 +1884,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
                 let discovered = provider
                     .create_session(
-                        &project_path,
+                        trimmed_path,
                         model.as_deref(),
                         facet.as_deref(),
                         initial_prompt.as_deref(),
@@ -1876,6 +1899,16 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 ));
             };
             let session = register_session(inner, runtime).await?;
+            if !is_scratch_project(&session.project_path, &session.project_name) {
+                if let Ok(mut store) = inner.store.lock() {
+                    let _ = store.record_recent_project(
+                        &session.host_id,
+                        &session.project_path,
+                        &session.project_name,
+                        now_ms(),
+                    );
+                }
+            }
             encode(CreateOrResumeSessionResponse { session })
         }
         BridgeRequest::ResumeSession {
@@ -1932,6 +1965,24 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         } => {
             let entries = list_historical_sessions(inner, host_id, query, limit).await?;
             encode(ListHistoricalSessionsResponse { entries })
+        }
+        BridgeRequest::ListProjects => {
+            let response = list_projects(inner).await?;
+            encode(response)
+        }
+        BridgeRequest::PickProjectFolder => {
+            let path = pick_project_folder(inner).await?;
+            encode(PickProjectFolderResponse { path })
+        }
+        BridgeRequest::SearchProjectFiles {
+            host_id,
+            project_path,
+            query,
+            limit,
+        } => {
+            let response =
+                search_project_files(inner, &host_id, &project_path, &query, limit).await?;
+            encode(response)
         }
         BridgeRequest::SubscribeSession { session_key } => {
             {
@@ -3623,4 +3674,429 @@ fn matches_query(query: &str, fields: &[&str]) -> bool {
         .collect::<Vec<_>>()
         .join(" ");
     haystack.contains(&needle) || is_subsequence(&needle, &haystack)
+}
+
+fn is_scratch_project(project_path: &str, project_name: &str) -> bool {
+    let clean = project_path.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return true;
+    }
+    let lower_path = clean.to_ascii_lowercase();
+    let lower_name = project_name.trim().to_ascii_lowercase();
+    lower_path.ends_with("/.gemini/antigravity/scratch")
+        || lower_path.ends_with("/antigravity/scratch")
+        || (lower_name == "scratch"
+            && (lower_path.contains("/.gemini/")
+                || lower_path.starts_with("/tmp/")
+                || lower_path.starts_with("/private/tmp/")))
+}
+
+fn clean_remote_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_slash = false;
+    for ch in trimmed.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+fn canonicalize_project_for_host(host_id: &str, raw_path: &str) -> (String, String, String) {
+    if host_id == "local" {
+        let expanded = expand_tilde_local(raw_path.trim());
+        let canon = std::fs::canonicalize(&expanded).unwrap_or_else(|_| {
+            let mut normalized = PathBuf::new();
+            for comp in expanded.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            if normalized.as_os_str().is_empty() {
+                expanded
+            } else {
+                normalized
+            }
+        });
+        let path_str = canon.to_string_lossy().to_string();
+        let name = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&path_str)
+            .to_string();
+        let key = format!("local\0{path_str}");
+        (key, path_str, name)
+    } else {
+        let cleaned = clean_remote_path(raw_path);
+        let name = cleaned
+            .rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .unwrap_or(&cleaned)
+            .to_string();
+        let key = format!("{host_id}\0{cleaned}");
+        (key, cleaned, name)
+    }
+}
+
+fn remote_label_for_host(host_id: &str) -> Option<String> {
+    host_id.strip_prefix("ssh:").map(str::to_string)
+}
+
+async fn list_projects(inner: &Arc<Inner>) -> Result<ListProjectsResponse, RpcError> {
+    let (roots, recent_projects) = {
+        let store = inner
+            .store
+            .lock()
+            .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?;
+        let prefs = store.snapshot().preferences;
+        (prefs.project_roots, prefs.recent_projects)
+    };
+
+    let (active_sessions, archived_recent) = {
+        let fleet = inner.fleet.lock().await;
+        let active: Vec<SessionSummary> = fleet
+            .order
+            .iter()
+            .filter_map(|k| fleet.sessions.get(k).map(|rt| rt.summary.clone()))
+            .collect();
+        (active, fleet.archived_recent.clone())
+    };
+
+    let local_history = inner
+        .local
+        .list_historical_sessions(None, Some(60))
+        .await
+        .unwrap_or_default();
+
+    let mut by_key: HashMap<String, ProjectCandidateEntry> = HashMap::new();
+    let mut upsert = |host_id: &str,
+                      remote_label: Option<String>,
+                      raw_path: &str,
+                      fallback_name: &str,
+                      source: &str,
+                      ts_ms: i64| {
+        if raw_path.trim().is_empty() {
+            return;
+        }
+        let (dedup_key, canon_path, derived_name) = canonicalize_project_for_host(host_id, raw_path);
+        let name = if derived_name.is_empty() && !fallback_name.trim().is_empty() {
+            fallback_name.trim().to_string()
+        } else {
+            derived_name
+        };
+        if is_scratch_project(&canon_path, &name) {
+            return;
+        }
+        let label = remote_label.or_else(|| remote_label_for_host(host_id));
+        match by_key.get_mut(&dedup_key) {
+            Some(existing) => {
+                if ts_ms > existing.last_used_at_ms {
+                    existing.last_used_at_ms = ts_ms;
+                }
+                let promote_source = (existing.source == "discovered" && source != "discovered")
+                    || (existing.source == "archived"
+                        && (source == "active" || source == "recent"));
+                if promote_source {
+                    existing.source = source.to_string();
+                }
+            }
+            None => {
+                by_key.insert(
+                    dedup_key,
+                    ProjectCandidateEntry {
+                        host_id: host_id.to_string(),
+                        remote_host_label: label,
+                        project_path: canon_path,
+                        project_name: name,
+                        source: source.to_string(),
+                        last_used_at_ms: ts_ms,
+                    },
+                );
+            }
+        }
+    };
+
+    for (idx, r) in recent_projects.iter().enumerate() {
+        let fallback_ts = if r.last_used_at_ms > 0 {
+            r.last_used_at_ms
+        } else {
+            1_000_000 - (idx as i64)
+        };
+        upsert(
+            &r.host_id,
+            None,
+            &r.project_path,
+            &r.project_name,
+            "recent",
+            fallback_ts,
+        );
+    }
+
+    for (idx, s) in active_sessions.iter().enumerate() {
+        let parsed_ts = s
+            .started_at
+            .as_deref()
+            .and_then(pt_client::parse_rfc3339_ms)
+            .unwrap_or_else(|| now_ms() - (idx as i64));
+        upsert(
+            &s.host_id,
+            s.remote_host_label.clone(),
+            &s.project_path,
+            &s.project_name,
+            "active",
+            parsed_ts,
+        );
+    }
+
+    for entry in &archived_recent {
+        upsert(
+            &entry.host_id,
+            None,
+            &entry.project_path,
+            &entry.project_name,
+            "archived",
+            entry.archived_at_ms.max(1),
+        );
+    }
+
+    for (idx, h) in local_history.iter().enumerate() {
+        let parsed_ts = h
+            .last_active_at
+            .as_deref()
+            .and_then(pt_client::parse_rfc3339_ms)
+            .unwrap_or_else(|| 500_000 - (idx as i64));
+        upsert(
+            &h.host_id,
+            None,
+            &h.project_path,
+            &h.project_name,
+            "archived",
+            parsed_ts.max(1),
+        );
+    }
+
+    for root in &roots {
+        let root_dir = expand_tilde_local(root.trim());
+        let Ok(entries) = std::fs::read_dir(&root_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                let raw = path.to_string_lossy();
+                upsert("local", None, &raw, name_str, "discovered", 0);
+            }
+        }
+    }
+
+    let mut projects: Vec<ProjectCandidateEntry> = by_key.into_values().collect();
+    projects.sort_by(|a, b| {
+        let a_recent = a.last_used_at_ms > 0;
+        let b_recent = b.last_used_at_ms > 0;
+        b_recent
+            .cmp(&a_recent)
+            .then_with(|| b.last_used_at_ms.cmp(&a.last_used_at_ms))
+            .then_with(|| {
+                a.project_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.project_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.host_id.cmp(&b.host_id))
+            .then_with(|| a.project_path.cmp(&b.project_path))
+    });
+
+    Ok(ListProjectsResponse { projects, roots })
+}
+
+async fn pick_project_folder(inner: &Arc<Inner>) -> Result<Option<String>, RpcError> {
+    let custom = inner
+        .folder_picker_override
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(script) = custom {
+        let out = tokio::process::Command::new(script)
+            .output()
+            .await
+            .map_err(|e| rpc_error("picker_failed", format!("folder picker failed: {e}")))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        return Ok(if chosen.is_empty() { None } else { Some(chosen) });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = tokio::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg("POSIX path of (choose folder with prompt \"Select Project Folder\")")
+            .output()
+            .await
+            .map_err(|e| rpc_error("picker_failed", format!("osascript failed: {e}")))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let trimmed = if raw.len() > 1 {
+            raw.trim_end_matches('/').to_string()
+        } else {
+            raw
+        };
+        Ok(Some(trimmed))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+async fn search_project_files(
+    inner: &Arc<Inner>,
+    host_id: &str,
+    project_path: &str,
+    query: &str,
+    limit: Option<u32>,
+) -> Result<SearchSessionFilesResponse, RpcError> {
+    let max_results = limit.unwrap_or(8).clamp(1, 50) as usize;
+    let (_, canon_path, _) = canonicalize_project_for_host(host_id, project_path);
+
+    // If a live session already exists for this host + project, reuse its daemon search.
+    let existing_live_key = {
+        let fleet = inner.fleet.lock().await;
+        fleet.sessions.values().find_map(|rt| {
+            let (_, rt_canon, _) =
+                canonicalize_project_for_host(&rt.summary.host_id, &rt.summary.project_path);
+            if rt.summary.lifecycle == SessionLifecycleState::Live
+                && rt.summary.host_id == host_id
+                && rt_canon == canon_path
+            {
+                Some(rt.summary.session_key.clone())
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(session_key) = existing_live_key {
+        if let Ok(conn) = connect_session(inner, &session_key).await {
+            if let Ok(resp) = conn.client.search_files(query, None, None, limit).await {
+                return Ok(resp);
+            }
+        }
+    }
+
+    if host_id != "local" {
+        return Ok(SearchSessionFilesResponse {
+            entries: Vec::new(),
+        });
+    }
+
+    let root = PathBuf::from(&canon_path);
+    if !root.is_dir() {
+        return Ok(SearchSessionFilesResponse {
+            entries: Vec::new(),
+        });
+    }
+
+    let needle = query.trim().to_ascii_lowercase();
+    let mut entries = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(root.clone());
+    let mut visited = 0usize;
+    const IGNORED_DIRS: &[&str] = &[
+        ".git",
+        ".jj",
+        "node_modules",
+        "target",
+        "dist",
+        ".next",
+        ".turbo",
+        ".workspaces",
+    ];
+
+    while let Some(dir) = queue.pop_front() {
+        if visited >= 2500 || entries.len() >= max_results * 4 {
+            break;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = read_dir.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            visited += 1;
+            if visited >= 2500 {
+                break;
+            }
+            let fname = child.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = child.path();
+            let is_dir = path.is_dir();
+            if is_dir && IGNORED_DIRS.contains(&name_str) {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(&root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if needle.is_empty() || matches_query(&needle, &[&rel_str]) {
+                    entries.push(SessionSearchEntry {
+                        path: rel_str,
+                        kind: if is_dir {
+                            SessionSearchEntryKind::Dir
+                        } else {
+                            SessionSearchEntryKind::File
+                        },
+                    });
+                }
+            }
+            if is_dir {
+                queue.push_back(path);
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        let a_exact = a.path.to_ascii_lowercase().contains(&needle);
+        let b_exact = b.path.to_ascii_lowercase().contains(&needle);
+        b_exact
+            .cmp(&a_exact)
+            .then_with(|| a.path.len().cmp(&b.path.len()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    entries.truncate(max_results);
+    Ok(SearchSessionFilesResponse { entries })
 }

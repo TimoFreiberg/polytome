@@ -35,6 +35,7 @@ import {
   conversation,
   local,
   persist,
+  writeClipboard,
 } from "./model";
 import type { Action } from "./keys";
 export type StripActions = {
@@ -71,18 +72,8 @@ export function Strip(p: {
     p.session.sessionId || p.session.id.split(":").at(-1) || "";
   async function copySessionId(sid: string) {
     if (!sid) return;
-    try {
-      await navigator.clipboard.writeText(sid);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = sid;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.append(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
-    }
+    const ok = await writeClipboard(sid);
+    if (!ok) return;
     clearTimeout(copyTimer);
     setCopiedId(true);
     copyTimer = window.setTimeout(() => setCopiedId(false), 1400);

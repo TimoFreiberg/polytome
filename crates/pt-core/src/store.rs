@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use pt_bridge::{
-    ClientStoreNamespace, ClientStoreSnapshot, PartialClientPreferences, SshHostConfig,
+    ClientStoreNamespace, ClientStoreSnapshot, PartialClientPreferences, RecentProjectEntry,
+    SshHostConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -113,6 +114,41 @@ impl ClientStore {
         }
         if let Some(ssh_hosts) = partial.ssh_hosts {
             preferences.ssh_hosts = ssh_hosts;
+        }
+        if let Some(project_roots) = partial.project_roots {
+            let cleaned: Vec<String> = project_roots
+                .into_iter()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .collect();
+            preferences.project_roots = cleaned;
+        }
+        if let Some(recent_projects) = partial.recent_projects {
+            preferences.recent_projects = recent_projects;
+        }
+        self.save()
+    }
+
+    pub fn record_recent_project(
+        &mut self,
+        host_id: &str,
+        project_path: &str,
+        project_name: &str,
+        at_ms: i64,
+    ) -> Result<()> {
+        let recents = &mut self.snapshot.preferences.recent_projects;
+        recents.retain(|r| !(r.host_id == host_id && r.project_path == project_path));
+        recents.insert(
+            0,
+            RecentProjectEntry {
+                host_id: host_id.to_string(),
+                project_path: project_path.to_string(),
+                project_name: project_name.to_string(),
+                last_used_at_ms: at_ms,
+            },
+        );
+        if recents.len() > 60 {
+            recents.truncate(60);
         }
         self.save()
     }

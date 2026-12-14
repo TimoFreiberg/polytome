@@ -3,7 +3,10 @@
 use pt_core::Core;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tauri::{Emitter, Manager, State};
+use tauri::{
+    menu::{Menu, PredefinedMenuItem, Submenu},
+    Emitter, Manager, State,
+};
 use tokio::sync::broadcast::error::RecvError;
 
 #[tauri::command]
@@ -11,8 +14,55 @@ async fn pt_rpc(core: State<'_, Arc<Core>>, req: Value) -> Result<Value, String>
     Ok(core.rpc(req).await)
 }
 
+fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
+    // Explicit macOS application menu omitting File -> Print (Cmd+P) so Cmd+P stays free for Project Picker.
+    let app_menu = Submenu::with_items(
+        app,
+        "Polytoken",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some("About Polytoken GUI"), None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+    let window_menu = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+    Menu::with_items(app, &[&app_menu, &edit_menu, &window_menu])
+}
+
 fn main() {
     tauri::Builder::default()
+        .menu(build_app_menu)
         .invoke_handler(tauri::generate_handler![pt_rpc])
         .setup(|app| {
             let core = Arc::new(tauri::async_runtime::block_on(Core::new())?);
