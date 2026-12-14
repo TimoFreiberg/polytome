@@ -198,11 +198,14 @@ export function Strip(p: {
     if (!visible().includes(focus())) select("chat");
     if (max() && !visible().includes(max())) zoom("");
   });
-  function show(id: string) {
+  function show(id: string, keepDrawerState = false) {
     if (!pane(id)) return;
     if (!visible().includes(id)) {
+      if (keepDrawerState && drawer() === undefined) {
+        expand(full());
+      }
       set([...visible(), id]);
-      expand(undefined);
+      if (!keepDrawerState) expand(undefined);
     }
     if (max()) zoom(id);
     select(id);
@@ -221,12 +224,22 @@ export function Strip(p: {
     list.splice(n + delta, 0, id);
     set(list);
   }
-  function close(id: string) {
+  function close(id: string, keepDrawerState = false) {
     let idx = visible().indexOf(id);
+    if (keepDrawerState && drawer() === undefined) {
+      expand(full());
+    }
     set(visible().filter((x) => x !== id));
     zoom("");
-    expand(undefined);
-    show(visible()[Math.max(0, idx - 1)]);
+    if (!keepDrawerState) expand(undefined);
+    show(visible()[Math.max(0, idx - 1)], keepDrawerState);
+  }
+  function toggleDrawerPane(id: string) {
+    if (id !== "chat" && visible().includes(id)) {
+      close(id, true);
+    } else {
+      show(id, true);
+    }
   }
   function toggle(id: string) {
     zoom(max() ? "" : id);
@@ -432,45 +445,63 @@ export function Strip(p: {
       </div>
       <div class="drawer" classList={{ full: full() }}>
         <div class="bar">
-          <button title="Toggle session drawer" onClick={() => expand(!full())}>
+          <button
+            title={full() ? "Collapse session drawer" : "Expand session drawer"}
+            aria-expanded={full()}
+            data-toggle-drawer
+            onClick={() => expand(!full())}
+          >
             <PanelRight />
           </button>
           <Show when={full()}>Session</Show>
         </div>
         <Show when={rawSessionId()}>
           {(sid) => (
-            <button
-              type="button"
-              class="drawer-session-id"
-              data-copy-session-id
-              title={`Copy session ID (${sid()})`}
-              onClick={() => void copySessionId(sid())}
-            >
-              <Show when={copiedId()} fallback={<Copy />}>
-                <Check />
-              </Show>
-              <Show when={full()}>
-                <code class="truncate">{copiedId() ? "Copied" : sid()}</code>
-              </Show>
-            </button>
+            <div class="drawer-section" data-drawer-section="session">
+              <button
+                type="button"
+                class="drawer-session-id"
+                data-copy-session-id
+                title={`Copy session ID (${sid()})`}
+                onClick={() => void copySessionId(sid())}
+              >
+                <Show when={copiedId()} fallback={<Copy />}>
+                  <Check />
+                </Show>
+                <Show when={full()}>
+                  <code class="truncate">
+                    {copiedId() ? "Copied" : sid()}
+                  </code>
+                </Show>
+              </button>
+            </div>
           )}
         </Show>
-        <For each={views()}>
-          {(x) => {
-            const Icon =
-              (
-                {
-                  conversation: MessageSquare,
-                  job: Terminal,
-                  diff: GitCompare,
-                  todos: ListChecks,
-                } as Partial<Record<string, typeof FileText>>
-              )[x.kind] || FileText;
+        {(() => {
+          const iconFor = (kind: string) =>
+            (
+              {
+                conversation: MessageSquare,
+                job: Terminal,
+                diff: GitCompare,
+                todos: ListChecks,
+              } as Partial<Record<string, typeof FileText>>
+            )[kind] || FileText;
+          const renderItem = (x: Pane) => {
+            const Icon = iconFor(x.kind);
+            const isOpen = () => visible().includes(x.id);
             return (
               <button
-                title={"Open " + x.title}
-                classList={{ chosen: focus() === x.id }}
-                onClick={() => show(x.id)}
+                type="button"
+                data-drawer-item={x.id}
+                title={
+                  x.id !== "chat" && isOpen()
+                    ? "Close " + x.title
+                    : "Open " + x.title
+                }
+                aria-pressed={x.id !== "chat" ? isOpen() : undefined}
+                classList={{ chosen: focus() === x.id, open: isOpen() }}
+                onClick={() => toggleDrawerPane(x.id)}
               >
                 <Icon />
                 <Show when={full()}>
@@ -478,8 +509,56 @@ export function Strip(p: {
                 </Show>
               </button>
             );
-          }}
-        </For>
+          };
+          const sections = createMemo(() => {
+            const all = views();
+            const conv = all.filter((x) => x.kind === "conversation");
+            const files = all.filter((x) =>
+              ["file", "artifact", "plan", "surface"].includes(x.kind),
+            );
+            const jobs = all.filter((x) =>
+              ["job", "agent", "subagent"].includes(x.kind),
+            );
+            const todos = all.filter((x) => x.kind === "todos");
+            const diffs = all.filter((x) => x.kind === "diff");
+            const other = all.filter(
+              (x) =>
+                ![
+                  "conversation",
+                  "file",
+                  "artifact",
+                  "plan",
+                  "surface",
+                  "job",
+                  "agent",
+                  "subagent",
+                  "todos",
+                  "diff",
+                ].includes(x.kind),
+            );
+            return [
+              { id: "conversation", items: conv },
+              { id: "files", items: [...files, ...other] },
+              { id: "jobs", items: jobs },
+              { id: "todos", items: todos },
+              { id: "diff", items: diffs },
+            ].filter((s) => s.items.length > 0);
+          });
+          return (
+            <For each={sections()}>
+              {(sec, idx) => (
+                <>
+                  <Show when={idx() > 0 || !!rawSessionId()}>
+                    <div class="drawer-sep" role="separator" />
+                  </Show>
+                  <div class="drawer-section" data-drawer-section={sec.id}>
+                    <For each={sec.items}>{(x) => renderItem(x)}</For>
+                  </div>
+                </>
+              )}
+            </For>
+          );
+        })()}
       </div>
       <Show when={over()}>
         <div class="overlay" onClick={() => overview(false)}>

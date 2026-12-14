@@ -397,6 +397,18 @@ function parseTimestampMs(
   return null;
 }
 
+function formatFullTimestamp(atMs: number | null): string {
+  if (atMs === null) return "";
+  try {
+    return new Date(atMs).toLocaleString(undefined, {
+      dateStyle: "medium",
+      timeStyle: "medium",
+    });
+  } catch {
+    return new Date(atMs).toISOString();
+  }
+}
+
 function formatRelativeTime(atMs: number | null, nowMs: number): string {
   if (atMs === null) return "";
   const diff = Math.max(0, nowMs - atMs);
@@ -805,14 +817,18 @@ function TurnView(p: {
       p.t().user_prompt?.submitted_at,
       p.t().started_at_ms,
     );
-    return formatRelativeTime(ms, relClock());
+    const rel = formatRelativeTime(ms, relClock());
+    if (!rel || ms === null) return null;
+    return { rel, full: formatFullTimestamp(ms), iso: new Date(ms).toISOString() };
   });
 
   const answerTimestamp = createMemo(() => {
     const ms =
       parseTimestampMs(null, p.t().ended_at_ms) ??
       parseTimestampMs(p.t().user_prompt?.submitted_at, p.t().started_at_ms);
-    return formatRelativeTime(ms, relClock());
+    const rel = formatRelativeTime(ms, relClock());
+    if (!rel || ms === null) return null;
+    return { rel, full: formatFullTimestamp(ms), iso: new Date(ms).toISOString() };
   });
 
   const showActivity = () => p.expanded() || p.findRevealActivity();
@@ -838,7 +854,15 @@ function TurnView(p: {
               </div>
               <div class="msg-meta operator-meta" data-ui-control>
                 <Show when={promptTimestamp()}>
-                  {(ts) => <time class="msg-time">{ts()}</time>}
+                  {(ts) => (
+                    <time
+                      class="msg-time"
+                      dateTime={ts().iso}
+                      title={ts().full}
+                    >
+                      {ts().rel}
+                    </time>
+                  )}
                 </Show>
                 <Show when={isLong()}>
                   <button
@@ -1022,7 +1046,15 @@ function TurnView(p: {
             </div>
             <div class="msg-meta answer-meta" data-ui-control>
               <Show when={answerTimestamp()}>
-                {(ts) => <time class="msg-time">{ts()}</time>}
+                {(ts) => (
+                  <time
+                    class="msg-time"
+                    dateTime={ts().iso}
+                    title={ts().full}
+                  >
+                    {ts().rel}
+                  </time>
+                )}
               </Show>
               <CopyActionButton
                 label="Copy answer"

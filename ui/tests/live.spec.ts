@@ -4705,3 +4705,186 @@ test("REQ-014: rejected first prompt preserved alongside second draft and partia
     .toBe(1);
   expect(calls.filter((c) => c.type === "create_session")).toHaveLength(2);
 });
+
+test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/toggle, monospace jj diff + line comments, and model effort picker", async ({
+  page: p,
+}) => {
+  const calls: Record<string, unknown>[] = [];
+  const now = Date.now();
+  const warmExpires = now + 210_000;
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [
+            {
+              ...session,
+              warm_cache: {
+                state: "warm",
+                expires_at_ms: warmExpires,
+                model: "openai/gpt-5.4",
+              },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          header: {
+            ...view.header,
+            active_model: "gpt-5.4",
+            reasoning_effort: "medium",
+          },
+          catalog: {
+            models: [
+              {
+                locator: "openai/gpt-5.4",
+                provider: "openai",
+                reasoning_efforts: ["low", "medium", "high"],
+                default_reasoning_effort: "medium",
+              },
+              {
+                locator: "anthropic/claude-4",
+                provider: "anthropic",
+                reasoning_efforts: ["medium", "high"],
+              },
+            ],
+            facets: [{ name: "execute", description: "Execute" }],
+            mcp_servers: [],
+          },
+          transcript: [
+            {
+              ...turn,
+              started_at_ms: now - 180_000,
+              ended_at_ms: now - 120_000,
+              user_prompt: {
+                text: "Check timestamps",
+                submitted_at: new Date(now - 180_000).toISOString(),
+              },
+            },
+          ],
+          attached: {
+            jobs: [
+              {
+                handle: "j-1",
+                status: "running",
+                command: "cargo test",
+              },
+            ],
+            todos: [{ id: "td-1", content: "Ship polish", status: "in_progress" }],
+            surfaces: [],
+            flags: [],
+            artifacts: [
+              { artifact_key: "a1", path: "src/main.rs", title: "src/main.rs" },
+            ],
+          },
+        });
+        return;
+      }
+      if (req.type === "get_jj_diff") {
+        reply({
+          spec_label: "Working copy (@)",
+          files: [
+            {
+              path: "src/main.rs",
+              additions: 1,
+              deletions: 0,
+              hunks: [
+                {
+                  header: "@@ -1,2 +1,3 @@",
+                  lines: [
+                    { kind: "ctx", old_line: 1, new_line: 1, text: "fn main() {" },
+                    { kind: "add", old_line: null, new_line: 2, text: '  println!("hi");' },
+                    { kind: "ctx", old_line: 2, new_line: 3, text: "}" },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  // 1. Relative timestamp hover tooltip shows exact full date/time!
+  const msgTime = p.locator("time.msg-time").first();
+  await expect(msgTime).toContainText("3m ago");
+  const fullTitle = await msgTime.getAttribute("title");
+  expect(fullTitle && fullTitle.length > 8).toBe(true);
+  expect(await msgTime.getAttribute("datetime")).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+
+  // 2. Prompt cache estimation next to context info in composer lower-right!
+  const cachePill = p.locator('[data-cache-status="warm"]');
+  await expect(cachePill).toBeVisible();
+  await expect(cachePill).toContainText(/\d+:\d{2}/);
+  expect(await cachePill.getAttribute("title")).toContain("Prompt cache warm");
+
+  // 3. Right sidebar grouping with dividers, toggle behavior, and drawer stays expanded under cursor!
+  const drawer = p.locator(".drawer");
+  await expect(drawer).toHaveClass(/full/);
+  await expect(drawer.locator(".drawer-sep")).toHaveCount(5);
+  await expect(drawer.locator('[data-drawer-section="session"]')).toBeVisible();
+  await expect(drawer.locator('[data-drawer-section="files"]')).toBeVisible();
+  await expect(drawer.locator('[data-drawer-section="jobs"]')).toBeVisible();
+  await expect(drawer.locator('[data-drawer-section="todos"]')).toBeVisible();
+  await expect(drawer.locator('[data-drawer-section="diff"]')).toBeVisible();
+
+  const todosBtn = drawer.locator('[data-drawer-item="todos"]');
+  await todosBtn.click();
+  await expect(p.locator('[data-pane="todos"]')).toBeVisible();
+  // Drawer stays expanded so cursor stays over the clicked button!
+  await expect(drawer).toHaveClass(/full/);
+  await expect(todosBtn).toHaveAttribute("aria-pressed", "true");
+  // Clicking Todos a second time toggles it closed!
+  await todosBtn.click();
+  await expect(p.locator('[data-pane="todos"]')).toHaveCount(0);
+  await expect(todosBtn).toHaveAttribute("aria-pressed", "false");
+
+  // 4. Diff viewer: monospace jj revset input + inline line comment adds reference to composer!
+  await drawer.locator('[data-drawer-item="jj"]').click();
+  const revInput = p.locator(".jj-rev-input");
+  await expect(revInput).toBeVisible();
+  const fontFamily = await revInput.evaluate(
+    (el) => getComputedStyle(el).fontFamily,
+  );
+  expect(fontFamily.toLowerCase()).toMatch(/mono|jetbrains|menlo|consolas/);
+
+  const commentBtn = p.locator("[data-diff-comment-btn]").nth(1);
+  await commentBtn.click({ force: true });
+  const commentForm = p.locator("[data-diff-comment-form]");
+  await expect(commentForm).toBeVisible();
+  await commentForm.locator("input").fill("Use tracing instead of println");
+  await commentForm.locator('button[type="submit"]').click();
+  await expect(commentForm).toHaveCount(0);
+  await expect(composer.locator(".chip")).toHaveCount(1);
+  await expect(composer.locator(".chip")).toContainText("src/main.rs L2");
+
+  // 5. Model picker exposes reasoning effort cleanly even when active_model is short name ("gpt-5.4")!
+  await p.locator('[data-popup-trigger="model"]').click();
+  await expect(p.locator("[data-effort-bar]")).toBeVisible();
+  await expect(
+    p.locator('[data-effort-bar] [role="radio"][aria-checked="true"]'),
+  ).toHaveText("medium");
+  await expect(p.locator(".effort-badge")).toHaveCount(2);
+  // Switching to claude-4 (which also supports "medium") preserves "medium" effort!
+  await p.locator(".pop-item", { hasText: "anthropic/claude-4" }).click();
+  const setModelCall = calls.filter((c) => c.type === "set_model").at(-1);
+  expect(setModelCall?.model).toBe("anthropic/claude-4");
+  expect(setModelCall?.reasoning_effort).toBe("medium");
+});

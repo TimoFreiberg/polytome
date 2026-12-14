@@ -135,7 +135,11 @@ export function SessionPane(p: {
                       </Show>
                     </Transcript>
                     <Composer view={v()} client={c} api={p.api} />
-                    <SessionFooter view={v()} call={footerCall} />
+                    <SessionFooter
+                      view={v()}
+                      call={footerCall}
+                      warmCache={() => c.summary(session_key)?.warm_cache}
+                    />
                   </>
                 }
               >

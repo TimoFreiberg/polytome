@@ -14,11 +14,13 @@ import {
   SlidersHorizontal,
   Target,
   X,
+  Zap,
 } from "lucide-solid";
 import type {
   BridgeRequest,
   ContextUsageGauge,
   SessionViewSnapshot,
+  WarmCacheStatus,
 } from "./bridge-contract";
 import { binding, pretty } from "./keys";
 
@@ -130,10 +132,56 @@ function ContextRingSvg(p: { pctUsed: number }) {
 export function SessionFooter(p: {
   view: SessionViewSnapshot;
   call: (req: BridgeRequest) => Promise<unknown>;
+  warmCache?: () => WarmCacheStatus | undefined;
 }) {
   const key = () => p.view.session_key;
   const h = () => p.view.header;
   const c = () => p.view.catalog;
+  const [cacheNow, setCacheNow] = createSignal(Date.now());
+  createEffect(() => {
+    const wc = p.warmCache?.();
+    if (wc?.state !== "warm") return;
+    setCacheNow(Date.now());
+    const t = window.setInterval(() => setCacheNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(t));
+  });
+  const cacheInfo = createMemo(() => {
+    const wc = p.warmCache?.();
+    if (!wc) return null;
+    if (wc.state === "warm") {
+      const left = Math.ceil((wc.expires_at_ms - cacheNow()) / 1000);
+      if (left > 0) {
+        const label =
+          left > 599
+            ? `${Math.ceil(left / 60)}m`
+            : `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+        let exact = "";
+        try {
+          exact = new Date(wc.expires_at_ms).toLocaleString(undefined, {
+            dateStyle: "medium",
+            timeStyle: "medium",
+          });
+        } catch {
+          exact = new Date(wc.expires_at_ms).toISOString();
+        }
+        return {
+          state: "warm" as const,
+          label,
+          title: `Prompt cache warm · expires ${exact}${wc.model ? ` (${wc.model})` : ""}`,
+        };
+      }
+      return {
+        state: "cold" as const,
+        label: "Cold",
+        title: "Prompt cache expired (cold)",
+      };
+    }
+    return {
+      state: "cold" as const,
+      label: "Cold",
+      title: "Prompt cache status: cold or unknown",
+    };
+  });
 
   let rootEl!: HTMLDivElement,
     goalArea: HTMLTextAreaElement | undefined,
@@ -592,10 +640,21 @@ export function SessionFooter(p: {
       }
     }
   };
+  const activeModelEntry = createMemo(() => {
+    const cur = (h().active_model || "").trim();
+    if (!cur) return undefined;
+    return (
+      c().models.find((m) => m.locator === cur) ??
+      c().models.find((m) => m.locator.split("/").at(-1) === cur) ??
+      c().models.find(
+        (m) =>
+          m.locator.toLowerCase() === cur.toLowerCase() ||
+          (m.family && m.family.toLowerCase() === cur.toLowerCase()),
+      )
+    );
+  });
   const efforts = createMemo(
-    () =>
-      c().models.find((m) => m.locator === h().active_model)
-        ?.reasoning_efforts ?? [],
+    () => activeModelEntry()?.reasoning_efforts ?? [],
   );
   const filteredModels = createMemo(() => {
     const q = modelQuery().trim().toLowerCase();
@@ -773,11 +832,17 @@ export function SessionFooter(p: {
             </button>
           </div>
           <Show when={efforts().length > 0}>
-            <div class="effort-bar row">
+            <div class="effort-bar row" data-effort-bar>
               <small class="muted">Effort</small>
-              <div class="effort-pills row">
+              <div
+                class="effort-pills row"
+                role="radiogroup"
+                aria-label="Reasoning effort"
+              >
                 <button
                   type="button"
+                  role="radio"
+                  aria-checked={!h().reasoning_effort}
                   classList={{ chosen: !h().reasoning_effort }}
                   disabled={off()}
                   onClick={() =>
@@ -795,6 +860,8 @@ export function SessionFooter(p: {
                   {(level) => (
                     <button
                       type="button"
+                      role="radio"
+                      aria-checked={h().reasoning_effort === level}
                       classList={{ chosen: h().reasoning_effort === level }}
                       disabled={off()}
                       onClick={() =>
@@ -841,20 +908,33 @@ export function SessionFooter(p: {
                   disabled={off()}
                   onFocus={() => setActiveModelIdx(idx())}
                   onMouseEnter={() => setActiveModelIdx(idx())}
-                  onClick={() =>
+                  onClick={() => {
+                    const curEffort = h().reasoning_effort ?? null;
+                    const keptEffort =
+                      curEffort && m.reasoning_efforts?.includes(curEffort)
+                        ? curEffort
+                        : null;
                     void run(
                       "model",
                       {
                         type: "set_model",
                         session_key: key(),
                         model: m.locator,
-                        reasoning_effort: null,
+                        reasoning_effort: keptEffort,
                       },
                       true,
-                    )
-                  }
+                    );
+                  }}
                 >
                   <span class="fill truncate">{m.locator}</span>
+                  <Show when={(m.reasoning_efforts?.length ?? 0) > 0}>
+                    <small
+                      class="effort-badge"
+                      title={`Reasoning efforts: ${m.reasoning_efforts!.join(", ")}`}
+                    >
+                      effort
+                    </small>
+                  </Show>
                   <Show when={m.provider}>
                     <small class="muted">{m.provider}</small>
                   </Show>
@@ -1589,6 +1669,23 @@ export function SessionFooter(p: {
           <span>MCP</span>
         </Show>
       </button>
+
+      <Show when={cacheInfo()}>
+        {(ci) => (
+          <span
+            class="foot-pill cache-pill"
+            classList={{
+              gold: ci().state === "warm",
+              muted: ci().state !== "warm",
+            }}
+            data-cache-status={ci().state}
+            title={ci().title}
+          >
+            <Zap />
+            <span>{ci().label}</span>
+          </span>
+        )}
+      </Show>
 
       <button
         type="button"

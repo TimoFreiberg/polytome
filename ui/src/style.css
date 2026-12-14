@@ -1403,3 +1403,76 @@ article img {
 
 
 
+
+/* Right sidebar grouping & toggle polish (REQ-015) */
+.drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.drawer-sep {
+  height: 1px;
+  background: var(--line);
+  margin: 6px 4px;
+  flex-shrink: 0;
+}
+.drawer button.open:not(.chosen) {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+/* Diff viewer monospace revset & inline line comments (REQ-015) */
+input.jj-rev-input,
+.jj-rev-input,
+.mono {
+  font-family: "JetBrains Mono Variable", ui-monospace, monospace;
+  font-size: 12.5px;
+}
+.diff-line {
+  position: relative;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding-left: 20px;
+}
+.diff-comment-btn {
+  position: absolute;
+  left: 2px;
+  top: 0;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 3px;
+  font-size: 12px;
+  line-height: 14px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.diff-line:hover .diff-comment-btn,
+.diff-line:focus-within .diff-comment-btn,
+.diff-comment-btn:focus-visible {
+  opacity: 1;
+}
+.diff-comment-form {
+  margin: 4px 0 6px 20px;
+  padding: 6px;
+  background: var(--box);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  gap: 6px;
+  font-family: var(--sans);
+}
+
+/* Composer footer prompt cache & model effort polish (REQ-015) */
+.cache-pill {
+  cursor: default;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.effort-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--gold) 40%, transparent);
+  color: var(--gold);
+  opacity: 0.85;
+}

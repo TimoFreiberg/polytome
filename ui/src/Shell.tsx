@@ -69,9 +69,19 @@ function Cache(p: { until: number }) {
     left = () => Math.ceil((p.until - now()) / 1000);
   const t = setInterval(() => set(Date.now()), 1000);
   onCleanup(() => clearInterval(t));
+  const exactExpiry = () => {
+    try {
+      return new Date(p.until).toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "medium",
+      });
+    } catch {
+      return new Date(p.until).toISOString();
+    }
+  };
   return (
     <Show when={left() > 0}>
-      <small title="Estimated prompt cache lifetime">
+      <small title={`Estimated prompt cache warm until ${exactExpiry()}`}>
         <Zap />
         {left() > 599
           ? Math.ceil(left() / 60) + "m"

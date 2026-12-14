@@ -91,7 +91,9 @@ function usePaneScrollMemory(
 function Diff(p: DocumentProps) {
   let scroller: HTMLDivElement | undefined;
   const [revision, edit] = createSignal("@"),
-    [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" });
+    [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" }),
+    [commentingKey, setCommentingKey] = createSignal<string | null>(null),
+    [commentText, setCommentText] = createSignal("");
   const [data] = createResource(spec, (spec) =>
     p.client.call({
       type: "get_jj_diff",
@@ -120,6 +122,7 @@ function Diff(p: DocumentProps) {
     <div class="scroll document" ref={scroller}>
       <form class="row" onSubmit={submit}>
         <input
+          class="mono jj-rev-input"
           aria-label="JJ revision or range"
           value={revision()}
           onInput={(e) => edit(e.currentTarget.value)}
@@ -149,26 +152,116 @@ function Diff(p: DocumentProps) {
                         <pre data-origin={f.path + " " + h.header}>
                           <span class="muted">{h.header}</span>
                           <For each={h.lines}>
-                            {(l) => (
-                              <div
-                                class={l.kind}
-                                data-origin={
-                                  f.path + " L" + (l.new_line ?? l.old_line)
-                                }
-                              >
-                                <span class="ln">
-                                  {l.new_line ?? l.old_line ?? ""}
-                                </span>
-                                <span class="sign">
-                                  {l.kind === "add"
-                                    ? "+"
-                                    : l.kind === "del"
-                                      ? "-"
-                                      : " "}
-                                </span>
-                                {l.text}
-                              </div>
-                            )}
+                            {(l, li) => {
+                              const lineNum = l.new_line ?? l.old_line;
+                              const origin =
+                                f.path + (lineNum != null ? " L" + lineNum : "");
+                              const lineKey = `${f.path}:${h.header}:${li()}`;
+                              const isCommenting = () =>
+                                commentingKey() === lineKey;
+                              return (
+                                <>
+                                  <div
+                                    class={`diff-line ${l.kind}`}
+                                    data-origin={origin}
+                                  >
+                                    <button
+                                      type="button"
+                                      class="diff-comment-btn"
+                                      data-diff-comment-btn
+                                      title={`Comment on ${origin}`}
+                                      aria-label={`Comment on ${origin}`}
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        if (isCommenting()) {
+                                          setCommentingKey(null);
+                                          setCommentText("");
+                                        } else {
+                                          setCommentingKey(lineKey);
+                                          setCommentText("");
+                                        }
+                                      }}
+                                    >
+                                      +
+                                    </button>
+                                    <span class="ln">
+                                      {lineNum ?? ""}
+                                    </span>
+                                    <span class="sign">
+                                      {l.kind === "add"
+                                        ? "+"
+                                        : l.kind === "del"
+                                          ? "-"
+                                          : " "}
+                                    </span>
+                                    <span class="diff-text">{l.text}</span>
+                                  </div>
+                                  <Show when={isCommenting()}>
+                                    <form
+                                      class="diff-comment-form row"
+                                      data-diff-comment-form
+                                      onSubmit={(ev) => {
+                                        ev.preventDefault();
+                                        const note = commentText().trim();
+                                        if (!note) return;
+                                        window.dispatchEvent(
+                                          new CustomEvent(
+                                            "pt-insert-reference",
+                                            {
+                                              detail: {
+                                                session_key: p.view.session_key,
+                                                reference: {
+                                                  uid: crypto.randomUUID(),
+                                                  title: origin,
+                                                  text: l.text.trim(),
+                                                  note,
+                                                  pane: p.pane.id,
+                                                  anchor: origin,
+                                                },
+                                              },
+                                            },
+                                          ),
+                                        );
+                                        setCommentingKey(null);
+                                        setCommentText("");
+                                      }}
+                                    >
+                                      <input
+                                        type="text"
+                                        class="fill"
+                                        aria-label={`Line comment for ${origin}`}
+                                        placeholder={`Comment on ${origin}…`}
+                                        value={commentText()}
+                                        onInput={(ev) =>
+                                          setCommentText(ev.currentTarget.value)
+                                        }
+                                        onKeyDown={(ev) => {
+                                          if (ev.key === "Escape") {
+                                            ev.preventDefault();
+                                            ev.stopPropagation();
+                                            setCommentingKey(null);
+                                            setCommentText("");
+                                          }
+                                        }}
+                                        autofocus
+                                      />
+                                      <button type="submit" class="primary">
+                                        Add to prompt
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setCommentingKey(null);
+                                          setCommentText("");
+                                        }}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </form>
+                                  </Show>
+                                </>
+                              );
+                            }}
                           </For>
                         </pre>
                       )}

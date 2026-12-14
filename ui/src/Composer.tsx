@@ -691,6 +691,15 @@ export function Composer(p: {
       });
     }
     document.addEventListener("selectionchange", remember);
+    const onInsertReference = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ session_key?: string; reference?: Reference }>
+      ).detail;
+      if (!detail?.reference) return;
+      if (detail.session_key && detail.session_key !== id) return;
+      insert(detail.reference);
+    };
+    window.addEventListener("pt-insert-reference", onInsertReference);
     const onWindowKey = (e: KeyboardEvent) => {
       if (
         e.isComposing ||
@@ -733,6 +742,7 @@ export function Composer(p: {
     window.addEventListener("keydown", onWindowKey);
     onCleanup(() => {
       document.removeEventListener("selectionchange", remember);
+      window.removeEventListener("pt-insert-reference", onInsertReference);
       window.removeEventListener("keydown", onWindowKey);
     });
   });
