@@ -214,3 +214,164 @@ test("concurrent fleet updates preserve composer and avoid resubscription", asyn
   await expect(field).toHaveText("Keep this draft");
   expect(requests.filter((x) => x.type === "subscribe_session").length).toBe(1);
 });
+test("accepted prompt clears persisted draft after leaving session while preserving newer edits", async ({
+  page: p,
+}) => {
+  const requests: Record<string, unknown>[] = [];
+  let promptDelayMs = 600;
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage(async (m) => {
+      const { req, id } = JSON.parse(String(m));
+      requests.push(req);
+      let data: unknown = { applied: true, saved: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: [
+            session,
+            {
+              ...session,
+              title: "Writer",
+              session_id: "b",
+              session_key: "local:b",
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: true,
+        };
+      if (req.type === "subscribe_session")
+        data = { ...view, session_key: req.session_key };
+      if (req.type === "send_prompt") {
+        await new Promise((r) => setTimeout(r, promptDelayMs));
+        data = {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+        ws.send(
+          JSON.stringify({
+            event: {
+              type: "prompt_acknowledged",
+              session_key: req.session_key,
+              client_draft_id: req.client_draft_id,
+              disposition: "accepted",
+            },
+          }),
+        );
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+  await p.goto("/?pt_token=test");
+  const edit = p.locator("[data-composer]");
+
+  // Case 1: send in Reader, immediately switch to Writer, wait for ack, return -> draft is cleared.
+  await edit.fill("Already sent");
+  await p.getByTitle("Send", { exact: true }).click();
+  await p.getByText("Writer", { exact: true }).first().click();
+  await p.waitForTimeout(800);
+  await p.getByText("Reader", { exact: true }).first().click();
+  await expect(edit).toHaveText("");
+
+  // Case 2: send in Reader, leave and return BEFORE ack arrives, type a newer draft -> newer draft is kept.
+  promptDelayMs = 700;
+  await edit.fill("First outgoing prompt");
+  await p.getByTitle("Send", { exact: true }).click();
+  await p.getByText("Writer", { exact: true }).first().click();
+  await p.waitForTimeout(100);
+  await p.getByText("Reader", { exact: true }).first().click();
+  await edit.fill("Newer follow-up draft");
+  await p.waitForTimeout(800);
+  await expect(edit).toHaveText("Newer follow-up draft");
+  expect(requests.filter((r) => r.type === "send_prompt").length).toBe(2);
+});
+test("job stream switch, refresh, and annotation bind strictly to displayed stream", async ({
+  page: p,
+}) => {
+  const requests: Record<string, unknown>[] = [];
+  let stdoutRev = 1;
+  let stderrRev = 1;
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage(async (m) => {
+      const { req, id } = JSON.parse(String(m));
+      requests.push(req);
+      let data: unknown = { applied: true, saved: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [
+            {
+              canonical: "/jobs",
+              aliases: [],
+              description: "Inspect jobs",
+            },
+          ],
+          hosts: [],
+          dev_ui_feedback_enabled: true,
+        };
+      if (req.type === "subscribe_session")
+        data = {
+          ...view,
+          attached: {
+            ...view.attached,
+            jobs: [
+              {
+                handle: "a1",
+                label: "Build",
+                status: "running",
+                job_kind: "shell",
+              },
+            ],
+          },
+        };
+      if (req.type === "get_job_output") {
+        if (req.stream === "stderr") {
+          await new Promise((r) => setTimeout(r, 120));
+          data = { content: "OUTPUT-stderr-v" + stderrRev };
+        } else {
+          data = { content: "OUTPUT-stdout-v" + stdoutRev };
+        }
+      }
+      if (req.type === "send_prompt")
+        data = {
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        };
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+  await p.goto("/?pt_token=test");
+  await p.locator("[data-composer]").fill("/jobs a1");
+  await p.getByTitle("Send", { exact: true }).click();
+  await expect(p.getByText("OUTPUT-stdout-v1")).toBeVisible();
+
+  // Manual refresh updates reactive stdout in place.
+  stdoutRev = 2;
+  await p.getByTitle("Refresh job").click();
+  await expect(p.getByText("OUTPUT-stdout-v2")).toBeVisible();
+
+  // Switch stdout -> stderr: renders OUTPUT-stderr-v1 and attributes annotations to stderr.
+  await p.getByRole("button", { name: "stdout", exact: true }).click();
+  await expect(p.getByText("OUTPUT-stderr-v1")).toBeVisible();
+  await expect(p.getByText("OUTPUT-stdout-v2")).toHaveCount(0);
+
+  await p.locator("[data-point]").click();
+  await p.getByText("OUTPUT-stderr-v1").click();
+  await p.getByLabel("Reference comment").fill("check stderr line");
+  await p.getByRole("button", { name: "Add to draft" }).click();
+  await p.getByTitle("Send", { exact: true }).click();
+
+  const sent = requests.find((r) => r.type === "send_prompt") as {
+    text: string;
+  };
+  expect(sent.text).toContain("[Job a1 stderr L1]");
+  expect(sent.text).toContain("> OUTPUT-stderr-v1");
+  expect(sent.text).not.toContain("stdout");
+});

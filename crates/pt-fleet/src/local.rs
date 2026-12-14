@@ -11,6 +11,8 @@ use pt_client::{scan_scratch_artifacts, DaemonClient, ZeroizingToken};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::archive::{inspect_local_daemon_presence, process_alive, HostDaemonPresence};
+use crate::env::{apply_augmented_path, resolve_executable};
 use crate::error::FleetError;
 
 pub const DEFAULT_POLYTOKEN_BIN: &str = "/Users/timo/.nix-profile/bin/polytoken";
@@ -290,7 +292,12 @@ impl LocalHostProvider {
         self.polytoken_data_dir.join("sessions-v1")
     }
 
+    fn resolved_polytoken_bin(&self) -> PathBuf {
+        resolve_executable(&self.polytoken_bin, "polytoken")
+    }
+
     fn apply_env(&self, command: &mut tokio::process::Command) {
+        apply_augmented_path(command);
         command.env("POLYTOKEN_DATA_PATH", &self.polytoken_data_dir);
     }
 
@@ -318,7 +325,7 @@ impl LocalHostProvider {
             })
             .and_then(|path| read_credential_token(&path).ok());
 
-        let live = if let (Some(port), Some(token)) = (
+        let healthy_http = if let (Some(port), Some(token)) = (
             record.as_ref().and_then(|record| record.port),
             token.as_ref(),
         ) {
@@ -330,7 +337,26 @@ impl LocalHostProvider {
         } else {
             false
         };
-        let summary = build_session_summary(
+
+        let (live, inaccessible_error) = if healthy_http {
+            (true, None)
+        } else if record.is_some() {
+            match inspect_local_daemon_presence(Some(session_dir), record.as_ref()).await {
+                HostDaemonPresence::ConfirmedAbsent => (false, None),
+                HostDaemonPresence::Present { detail } | HostDaemonPresence::Unknown { detail } => {
+                    let msg = if token.is_none() {
+                        format!("session credential unavailable ({detail})")
+                    } else {
+                        format!("daemon unreachable ({detail})")
+                    };
+                    (true, Some(msg))
+                }
+            }
+        } else {
+            (false, None)
+        };
+
+        let mut summary = build_session_summary(
             "local",
             None,
             Some(session_dir),
@@ -338,6 +364,15 @@ impl LocalHostProvider {
             record.as_ref(),
             live,
         );
+        if let Some(err) = inaccessible_error {
+            summary.activity.discreet_error = Some(err);
+            summary.archive_risk = ArchiveRiskSummary {
+                requires_double_confirm: true,
+                at_risk_items: vec![
+                    "inaccessible running daemon (active work unverified)".to_string()
+                ],
+            };
+        }
         let scratch_dir = session_dir.join("scratch");
         let artifacts = scan_scratch_artifacts(&scratch_dir);
         Some(DiscoveredSession {
@@ -371,6 +406,29 @@ impl LocalHostProvider {
             return Ok(None);
         }
         Ok(self.inspect_session_dir(&session_dir).await)
+    }
+
+    /// Fast working-set discovery: inspects only directories that currently have a `record.json`
+    /// OR belong to `tracked_session_ids`, avoiding O(N) JSON/scratch scans over hundreds of
+    /// historical stopped directories.
+    pub async fn discover_active_and_tracked(
+        &self,
+        tracked_session_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<DiscoveredSession>, FleetError> {
+        let mut sessions = Vec::new();
+        for session_dir in self.session_dirs().await {
+            let dir_id = session_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !tracked_session_ids.contains(dir_id) && !session_dir.join("record.json").is_file() {
+                continue;
+            }
+            if let Some(session) = self.inspect_session_dir(&session_dir).await {
+                sessions.push(session);
+            }
+        }
+        Ok(sessions)
     }
 
     pub async fn discover_sessions(&self) -> Result<Vec<DiscoveredSession>, FleetError> {
@@ -411,15 +469,36 @@ impl LocalHostProvider {
                     fallback.is_file().then_some(fallback)
                 })
                 .and_then(|path| read_credential_token(&path).ok());
-            let is_live = if let (Some(port), Some(token)) = (
-                record.as_ref().and_then(|record| record.port),
-                token.as_ref(),
-            ) {
-                let client = DaemonClient::new(format!("http://127.0.0.1:{port}"), token.clone());
-                tokio::time::timeout(Duration::from_millis(1500), client.get_health())
-                    .await
-                    .map(|result| result.is_ok())
-                    .unwrap_or(false)
+            let is_live = if record.is_some() {
+                if let Some(pid) = record.as_ref().and_then(|r| r.pid) {
+                    if process_alive(pid) {
+                        true
+                    } else if let (Some(port), Some(token)) = (
+                        record.as_ref().and_then(|record| record.port),
+                        token.as_ref(),
+                    ) {
+                        let client =
+                            DaemonClient::new(format!("http://127.0.0.1:{port}"), token.clone());
+                        tokio::time::timeout(Duration::from_millis(500), client.get_health())
+                            .await
+                            .map(|result| result.is_ok())
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                } else if let (Some(port), Some(token)) = (
+                    record.as_ref().and_then(|record| record.port),
+                    token.as_ref(),
+                ) {
+                    let client =
+                        DaemonClient::new(format!("http://127.0.0.1:{port}"), token.clone());
+                    tokio::time::timeout(Duration::from_millis(1500), client.get_health())
+                        .await
+                        .map(|result| result.is_ok())
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -505,7 +584,8 @@ impl LocalHostProvider {
             .into_iter()
             .filter_map(|dir| dir.file_name().and_then(|name| name.to_str()).map(str::to_string))
             .collect::<std::collections::HashSet<_>>();
-        let mut command = tokio::process::Command::new(&self.polytoken_bin);
+        let bin = self.resolved_polytoken_bin();
+        let mut command = tokio::process::Command::new(&bin);
         self.apply_env(&mut command);
         command
             .arg("--working-dir")
@@ -522,11 +602,11 @@ impl LocalHostProvider {
             command.arg("--prompt").arg(prompt);
         }
         let output = command.output().await.map_err(|error| {
-            FleetError::Spawn(format!("{} new: {error}", self.polytoken_bin.display()))
+            FleetError::Spawn(format!("{} new: {error}", bin.display()))
         })?;
         if !output.status.success() {
             return Err(FleetError::CommandFailed {
-                command: format!("{} new --no-attach", self.polytoken_bin.display()),
+                command: format!("{} new --no-attach", bin.display()),
                 status: output.status.code(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
@@ -561,18 +641,19 @@ impl LocalHostProvider {
     }
 
     pub async fn resume_session(&self, session_id: &str) -> Result<SessionSummary, FleetError> {
-        let mut command = tokio::process::Command::new(&self.polytoken_bin);
+        let bin = self.resolved_polytoken_bin();
+        let mut command = tokio::process::Command::new(&bin);
         self.apply_env(&mut command);
         command
             .arg("continue")
             .arg(session_id)
             .arg("--no-attach");
         let output = command.output().await.map_err(|error| {
-            FleetError::Spawn(format!("{} continue: {error}", self.polytoken_bin.display()))
+            FleetError::Spawn(format!("{} continue: {error}", bin.display()))
         })?;
         if !output.status.success() {
             return Err(FleetError::CommandFailed {
-                command: format!("{} continue {session_id} --no-attach", self.polytoken_bin.display()),
+                command: format!("{} continue {session_id} --no-attach", bin.display()),
                 status: output.status.code(),
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
@@ -590,7 +671,8 @@ impl LocalHostProvider {
     ) -> Result<PathBuf, FleetError> {
         std::fs::create_dir_all(out_dir)?;
         let output_path = out_dir.join(format!("{session_id}.html"));
-        let mut command = tokio::process::Command::new(&self.polytoken_bin);
+        let bin = self.resolved_polytoken_bin();
+        let mut command = tokio::process::Command::new(&bin);
         self.apply_env(&mut command);
         command
             .arg("export-session")
@@ -601,14 +683,14 @@ impl LocalHostProvider {
         let output = command.output().await.map_err(|error| {
             FleetError::Spawn(format!(
                 "{} export-session: {error}",
-                self.polytoken_bin.display()
+                bin.display()
             ))
         })?;
         if !output.status.success() {
             return Err(FleetError::CommandFailed {
                 command: format!(
                     "{} export-session {session_id} --output-file {}",
-                    self.polytoken_bin.display(),
+                    bin.display(),
                     output_path.display()
                 ),
                 status: output.status.code(),

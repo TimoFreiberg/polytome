@@ -138,7 +138,7 @@ async fn main() -> anyhow::Result<()> {
     let core = Arc::new(
         Core::with_options(CoreOptions {
             app_mode: AppMode::HeadlessDev,
-            dev_ui_feedback_enabled: true,
+            dev_ui_feedback_enabled: CoreOptions::default().dev_ui_feedback_enabled,
             state_dir_override: Some(args.state_dir),
             polytoken_data_dir_override: Some(args.data_dir),
             polytoken_bin_override: args.polytoken,

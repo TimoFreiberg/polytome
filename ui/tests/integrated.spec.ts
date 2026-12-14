@@ -385,6 +385,17 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await appearance.getByTitle("Close").click();
     await expect(appearance).toHaveCount(0);
 
+    // Dev UI pointing on sidebar chrome produces a data-pt-source reference chip.
+    await page.locator("[data-point]").click();
+    await page.locator(".sidebar .session").first().click();
+    await page.getByLabel("Reference comment").fill("polish sidebar row");
+    await page.getByRole("button", { name: "Add to draft" }).click();
+    const lastChip = page.locator("[data-composer] .chip").last();
+    await expect(lastChip).toContainText("polish sidebar row");
+    await lastChip.locator("button").first().hover();
+    await expect(page.locator("pre.preview")).toContainText("Shell.tsx:");
+    await lastChip.locator('button[title="Remove reference"]').click();
+
     expect(pageErrors).toEqual([]);
   } finally {
     stopChild(fixture);

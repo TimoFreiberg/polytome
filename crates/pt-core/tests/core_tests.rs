@@ -66,6 +66,31 @@ fn parse_sandbox_port(url: &str) -> (u16, String) {
     (port, path.to_string())
 }
 
+async fn recv_until(
+    rx: &mut tokio::sync::broadcast::Receiver<Value>,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut last_seen = Value::Null;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for expected bridge event; last_seen={last_seen}"
+        );
+        let event = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("timed out waiting for bridge event; last_seen={last_seen}")
+            })
+            .expect("bridge event channel closed");
+        if predicate(&event) {
+            return event;
+        }
+        last_seen = event;
+    }
+}
+
 #[tokio::test]
 async fn bootstrap_streaming_and_durable_client_store() {
     let temp = TempDir::new("stream");
@@ -710,8 +735,6 @@ async fn archive_rejection_undo_and_stopped_subscribe() {
         .iter()
         .any(|session| session["session_key"] == "local:0simarchive"));
 
-    handle.shutdown().await;
-
     let accepted = core
         .rpc(json!({
             "type": "archive_session",
@@ -795,4 +818,479 @@ async fn archive_rejection_undo_and_stopped_subscribe() {
             && session["lifecycle"] == "stopped"));
 
     drop(core);
+}
+
+#[tokio::test]
+async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate_and_dropped_ssh() {
+    let temp = TempDir::new("archive-integrity");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simguard")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Guarded active daemon"),
+    )
+    .await
+    .expect("start simulator");
+    let session_dir = handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    let ctl = handle.controller();
+    ctl.run_scripted_turn(ScriptedTurn::default().with_prose("Working").leave_open());
+    ctl.register_interrogative(pt_sim::ScriptedInterrogative::ask_user_question("Which?"));
+
+    // 1. Missing credential.json on a running daemon must NOT hide it or claim stopped.
+    let cred_path = session_dir.join("credential.json");
+    let saved_cred = std::fs::read(&cred_path).expect("read cred");
+    std::fs::remove_file(&cred_path).expect("remove cred");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core with missing credential");
+    let unconfirmed_missing_cred = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simguard",
+                "confirmed_active_work": false
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(unconfirmed_missing_cred["accepted"], false);
+    assert_eq!(
+        unconfirmed_missing_cred["archive_risk"]["requires_double_confirm"],
+        true
+    );
+    assert_eq!(ctl.pending_interrogative_ids().len(), 1);
+
+    let confirmed_missing_cred = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simguard",
+                "confirmed_active_work": true
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(confirmed_missing_cred["accepted"], true);
+    assert_eq!(
+        confirmed_missing_cred["archived"]["stop_outcome"],
+        "stop_failed"
+    );
+    assert_eq!(
+        confirmed_missing_cred["sessions"]
+            .as_array()
+            .expect("sessions")
+            .len(),
+        1,
+        "failed stop must keep session visible and retryable"
+    );
+    assert!(confirmed_missing_cred["archived_recent"]
+        .as_array()
+        .expect("archived_recent")
+        .is_empty());
+    drop(core);
+
+    // 2. Restore credential, point record.json at an unreachable closed port while daemon PID lives.
+    std::fs::write(&cred_path, &saved_cred).expect("restore cred");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod cred");
+    }
+    let record_path = session_dir.join("record.json");
+    let orig_record = std::fs::read(&record_path).expect("read record");
+    let mut broken_record: Value = serde_json::from_slice(&orig_record).expect("parse record");
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind closed port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    broken_record["port"] = json!(closed_port);
+    std::fs::write(&record_path, broken_record.to_string()).expect("write broken record");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core with unreachable port");
+    let unconfirmed_bad_port = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simguard",
+                "confirmed_active_work": false
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(unconfirmed_bad_port["accepted"], false);
+    assert_eq!(ctl.pending_interrogative_ids().len(), 1);
+    drop(core);
+
+    // 3. Restore real port, test a wedged daemon that ignores /terminate.
+    std::fs::write(&record_path, &orig_record).expect("restore record");
+    ctl.set_terminate_behavior(pt_sim::SimTerminateBehavior::Ignore);
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core with wedged daemon");
+    let wedged = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simguard",
+                "confirmed_active_work": true
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(wedged["archived"]["stop_outcome"], "stop_failed");
+    assert_eq!(wedged["sessions"].as_array().expect("sessions").len(), 1);
+    assert!(wedged["archived_recent"]
+        .as_array()
+        .expect("archived_recent")
+        .is_empty());
+
+    // 4. Dropped SSH host must NOT allow loss of tunnel with no local PID to count as shutdown.
+    let remote_sim = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simssh")
+            .with_title("Remote SSH session"),
+    )
+    .await
+    .expect("remote sim");
+    let mock_ssh = std::sync::Arc::new(pt_fleet::MockSshRunner::new());
+    mock_ssh.add_session(
+        "box1",
+        pt_fleet::MockRemoteSession::new(
+            "0simssh",
+            "/remote/work",
+            4100,
+            remote_sim.token().to_string(),
+        ),
+    );
+    mock_ssh.set_tunnel_port("box1", 4100, remote_sim.addr().port());
+    drop(core);
+
+    let ssh_core = Core::with_ssh_runner(core_options(&state_dir, &data_dir), mock_ssh.clone())
+        .await
+        .expect("ssh core");
+    expect_ok(
+        &ssh_core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [{ "alias": "box1" }]
+            }))
+            .await,
+    );
+    // Drop both tunnels and SSH liveness commands for box1.
+    mock_ssh.fail_next_tunnels("box1", 1000);
+    mock_ssh.fail_next_commands("box1", 1000);
+    let dropped_unconfirmed = expect_ok(
+        &ssh_core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "ssh:box1:0simssh",
+                "confirmed_active_work": false
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(dropped_unconfirmed["accepted"], false);
+
+    let dropped_confirmed = expect_ok(
+        &ssh_core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "ssh:box1:0simssh",
+                "confirmed_active_work": true
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(
+        dropped_confirmed["archived"]["stop_outcome"],
+        "stop_uncertain"
+    );
+    assert!(dropped_confirmed["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|s| s["session_key"] == "ssh:box1:0simssh"));
+
+    // Re-enable clean terminate on local 0simguard and verify real shutdown succeeds.
+    ctl.set_terminate_behavior(pt_sim::SimTerminateBehavior::Shutdown);
+    let clean_stop = expect_ok(
+        &ssh_core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simguard",
+                "confirmed_active_work": true
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(clean_stop["archived"]["stop_outcome"], "stopped");
+    assert!(!clean_stop["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|s| s["session_key"] == "local:0simguard"));
+
+    drop(ssh_core);
+    remote_sim.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn unattended_inactive_session_updates_interrogative_completion_and_error_without_reordering() {
+    let temp = TempDir::new("unattended");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let sim_a = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0sima")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Session A"),
+    )
+    .await
+    .expect("sim A");
+    let sim_b = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simb")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Session B"),
+    )
+    .await
+    .expect("sim B");
+    sim_a.write_session_files(&sessions_v1).expect("files A");
+    sim_b.write_session_files(&sessions_v1).expect("files B");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core");
+    let mut rx = core.subscribe();
+
+    // Open A, then switch to B (unsubscribing A).
+    expect_ok(&core.rpc(json!({ "type": "subscribe_session", "session_key": "local:0sima" })).await);
+    expect_ok(&core.rpc(json!({ "type": "unsubscribe_session", "session_key": "local:0sima" })).await);
+    expect_ok(&core.rpc(json!({ "type": "subscribe_session", "session_key": "local:0simb" })).await);
+
+    let ctl_a = sim_a.controller();
+    ctl_a.run_scripted_turn(ScriptedTurn::default().with_prose("Thinking").leave_open());
+    let q_id = ctl_a.register_interrogative(pt_sim::ScriptedInterrogative::ask_user_question("Which path?"));
+
+    // Wait for background watcher to push sessions_updated with A's waiting question (without opening A!).
+    let waiting_sessions = recv_until(&mut rx, |ev| {
+        ev["type"] == "sessions_updated"
+            && ev["sessions"][0]["activity"]["waiting_interrogative"]["kind"] == "ask_user_question"
+    })
+    .await;
+    assert_eq!(waiting_sessions["sessions"][0]["session_key"], "local:0sima");
+    assert_eq!(waiting_sessions["sessions"][1]["session_key"], "local:0simb");
+    assert_eq!(waiting_sessions["sessions"][0]["activity"]["turn_in_flight"], true);
+    assert_eq!(
+        waiting_sessions["sessions"][0]["activity"]["waiting_interrogative"]["summary"],
+        "Which path?"
+    );
+
+    // Withdraw question and complete turn in A while still viewing B.
+    assert!(ctl_a.withdraw_interrogative(&q_id, "answered"));
+    ctl_a.run_scripted_turn(ScriptedTurn::default().with_prose("All done"));
+
+    let completed_sessions = recv_until(&mut rx, |ev| {
+        ev["type"] == "sessions_updated"
+            && ev["sessions"][0]["activity"]["waiting_interrogative"].is_null()
+            && ev["sessions"][0]["activity"]["turn_in_flight"] == false
+            && ev["sessions"][0]["activity"]["unread_completion"] == true
+    })
+    .await;
+    assert_eq!(completed_sessions["sessions"][0]["session_key"], "local:0sima");
+    assert_eq!(completed_sessions["sessions"][1]["session_key"], "local:0simb");
+
+    // Emit a failed turn in A while unattended -> discreet_error appears without moving rows.
+    ctl_a.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose("Boom")
+            .with_outcome("failed"),
+    );
+    let errored_sessions = recv_until(&mut rx, |ev| {
+        ev["type"] == "sessions_updated"
+            && ev["sessions"][0]["activity"]["discreet_error"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("failed"))
+    })
+    .await;
+    assert_eq!(errored_sessions["sessions"][0]["session_key"], "local:0sima");
+    assert_eq!(errored_sessions["sessions"][1]["session_key"], "local:0simb");
+
+    // Subsequent clean completion in A clears discreet_error.
+    ctl_a.run_scripted_turn(ScriptedTurn::default().with_prose("Recovered"));
+    let cleared_error_sessions = recv_until(&mut rx, |ev| {
+        ev["type"] == "sessions_updated"
+            && ev["sessions"][0]["activity"]["discreet_error"].is_null()
+    })
+    .await;
+    assert_eq!(cleared_error_sessions["sessions"][0]["session_key"], "local:0sima");
+
+    // Opening A clears unread_completion.
+    expect_ok(&core.rpc(json!({ "type": "subscribe_session", "session_key": "local:0sima" })).await);
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert_eq!(boot["sessions"][0]["activity"]["unread_completion"], false);
+
+    drop(core);
+    sim_a.shutdown().await;
+    sim_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn durable_archive_membership_across_restart_historical_search_and_external_relaunch() {
+    let temp = TempDir::new("durable-membership");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    // Populate 30 historical stopped session directories on disk.
+    for idx in 0..30 {
+        let id = format!("00hist-{idx:03}");
+        let dir = sessions_v1.join(&id);
+        std::fs::create_dir_all(&dir).expect("hist dir");
+        std::fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "version": 2,
+                "session_id": id,
+                "project_path": project_dir.to_string_lossy(),
+                "created_at": "2026-12-10T10:00:00Z",
+                "last_activity_at": "2026-12-10T10:00:00Z",
+                "inferred_title": format!("Historical {idx}"),
+            }))
+            .expect("hist json"),
+        )
+        .expect("write hist");
+    }
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simpersist")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Persistent working session"),
+    )
+    .await
+    .expect("start simulator");
+    handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+
+    // 1. Fresh Core admits only the live session (not the 30 historical dirs), while keeping history searchable.
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core 1");
+    let boot1 = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    let sessions1 = boot1["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions1.len(), 1);
+    assert_eq!(sessions1[0]["session_key"], "local:0simpersist");
+
+    let hist_all = expect_ok(
+        &core
+            .rpc(json!({ "type": "list_historical_sessions", "limit": 100 }))
+            .await,
+    )
+    .clone();
+    assert_eq!(hist_all["entries"].as_array().expect("entries").len(), 31);
+
+    // 2. Archive the live session cleanly.
+    let archived = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simpersist",
+                "confirmed_active_work": false
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(archived["accepted"], true);
+    assert_eq!(archived["archived"]["stop_outcome"], "stopped");
+    assert!(archived["sessions"].as_array().expect("sessions").is_empty());
+    drop(core);
+    handle.shutdown().await;
+
+    // 3. Reopen Core with the same state_dir & data_dir: archived session stays out of sidebar, Undo is empty, history still finds it.
+    let core2 = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core 2");
+    let boot2 = expect_ok(&core2.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(
+        boot2["sessions"].as_array().expect("sessions").is_empty(),
+        "archived session must not reappear on restart"
+    );
+    assert!(boot2["archived_recent"]
+        .as_array()
+        .expect("archived_recent")
+        .is_empty());
+    let hist_search = expect_ok(
+        &core2
+            .rpc(json!({
+                "type": "list_historical_sessions",
+                "query": "Persistent working"
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(
+        hist_search["entries"][0]["session_id"],
+        "0simpersist"
+    );
+    drop(core2);
+
+    // 4. External daemon relaunch (`polytoken continue 0simpersist` in a terminal) writes a fresh live record.json -> re-admitted!
+    let relaunched = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simpersist")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Persistent working session"),
+    )
+    .await
+    .expect("relaunched sim");
+    relaunched
+        .write_session_files(&sessions_v1)
+        .expect("write relaunched files");
+
+    let core3 = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core 3");
+    let boot3 = expect_ok(&core3.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    let sessions3 = boot3["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions3.len(), 1);
+    assert_eq!(sessions3[0]["session_key"], "local:0simpersist");
+    assert_eq!(sessions3[0]["lifecycle"], "live");
+
+    drop(core3);
+    relaunched.shutdown().await;
+}
+
+#[test]
+fn default_core_options_enables_ui_feedback_by_default() {
+    if std::env::var("PT_GUI_FEEDBACK")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+    {
+        assert!(CoreOptions::default().dev_ui_feedback_enabled);
+    }
 }

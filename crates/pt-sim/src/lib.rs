@@ -658,9 +658,52 @@ struct SimJob {
     is_error: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SimTerminateBehavior {
+    /// Cleanly reaps the companion PID, removes written `record.json`, and stops HTTP listener.
+    #[default]
+    Shutdown,
+    /// Responds to `/terminate` without stopping the HTTP server or companion process.
+    Ignore,
+    /// Stops the HTTP listener on `/terminate` while leaving the companion OS process alive.
+    CloseHttpKeepProcess,
+}
+
 #[derive(Debug, Clone)]
 struct HistoryCheckpoint {
     expires_at: String,
+}
+
+struct CompanionProcess {
+    child: std::process::Child,
+}
+
+impl CompanionProcess {
+    fn spawn() -> Option<Self> {
+        std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+            .map(|child| Self { child })
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn terminate_and_reap(&mut self) {
+        let _ = self.child.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for CompanionProcess {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
 }
 
 struct SimState {
@@ -743,6 +786,9 @@ struct SimState {
     last_assistant_text: Option<String>,
     last_rewind: Option<Value>,
     terminated: bool,
+    terminate_behavior: SimTerminateBehavior,
+    written_record_path: Option<PathBuf>,
+    companion: Option<CompanionProcess>,
 }
 
 struct SimShared {
@@ -750,6 +796,7 @@ struct SimShared {
     session_id: String,
     state: Mutex<SimState>,
     live_tx: broadcast::Sender<LiveFrame>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl SimShared {
@@ -823,25 +870,24 @@ impl SimDaemonHandle {
             )?;
         }
 
-        let (project_path, model, title, started_at, active_facet) = {
-            let st = self.shared.state();
+        let (project_path, model, title, started_at, active_facet, pid, start_token) = {
+            let mut st = self.shared.state();
+            st.written_record_path = Some(session_dir.join("record.json"));
             (
                 st.project_path.clone(),
                 st.active_model.clone(),
                 st.session_title.clone(),
                 st.started_at.clone(),
                 st.active_facet.clone(),
+                st.pid,
+                st.process_start_token,
             )
         };
         let now = now_rfc3339();
-        let start_token = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
 
         let record = json!({
             "session_id": self.session_id,
-            "pid": std::process::id(),
+            "pid": pid,
             "process_start_token": start_token,
             "port": self.addr.port(),
             "project_path": project_path,
@@ -893,6 +939,12 @@ impl SimDaemonHandle {
     }
 
     pub async fn shutdown(mut self) {
+        {
+            let mut st = self.shared.state();
+            if let Some(mut companion) = st.companion.take() {
+                companion.terminate_and_reap();
+            }
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -904,6 +956,11 @@ impl SimDaemonHandle {
 
 impl Drop for SimDaemonHandle {
     fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            if let Some(mut companion) = st.companion.take() {
+                companion.terminate_and_reap();
+            }
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -960,6 +1017,14 @@ impl SimController {
 
     pub fn last_rewind(&self) -> Option<Value> {
         self.shared.state().last_rewind.clone()
+    }
+
+    pub fn set_terminate_behavior(&self, behavior: SimTerminateBehavior) {
+        self.shared.state().terminate_behavior = behavior;
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.shared.state().pid
     }
 
     /// Emits a typed sync record into the durable replay journal and live stream.
@@ -1903,13 +1968,18 @@ impl SimDaemon {
         };
 
         let history_len = config.history.len() as u64;
+        let companion = CompanionProcess::spawn();
+        let pid = companion
+            .as_ref()
+            .map(CompanionProcess::pid)
+            .unwrap_or_else(std::process::id);
         let mut state = SimState {
             session_id: session_id.clone(),
             version,
             project_path: project_path.clone(),
             session_dir: config.session_dir.clone(),
             parent_session_id: None,
-            pid: std::process::id(),
+            pid,
             port: addr.port(),
             process_start_token: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2001,6 +2071,9 @@ impl SimDaemon {
             last_assistant_text: None,
             last_rewind: None,
             terminated: false,
+            terminate_behavior: SimTerminateBehavior::Shutdown,
+            written_record_path: None,
+            companion,
         };
         for plugin in &config.plugins {
             let name = plugin.name.clone();
@@ -2012,15 +2085,16 @@ impl SimDaemon {
         new_operation_window_locked(&mut state, 600);
 
         let (live_tx, _) = broadcast::channel(4096);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(SimShared {
             token: token.clone(),
             session_id: session_id.clone(),
             state: Mutex::new(state),
             live_tx,
+            shutdown_tx: shutdown_tx.clone(),
         });
 
         let router = build_router(shared.clone());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let join = tokio::spawn(async move {
             let mut rx = shutdown_rx;
             let _ = axum::serve(listener, router)
@@ -4071,8 +4145,30 @@ async fn delete_turn_input_newest(State(shared): State<Arc<SimShared>>) -> Respo
 }
 
 async fn post_terminate(State(shared): State<Arc<SimShared>>) -> Response {
-    let mut st = shared.state();
-    st.terminated = true;
+    let behavior = {
+        let mut st = shared.state();
+        st.terminated = true;
+        let behavior = st.terminate_behavior;
+        if matches!(behavior, SimTerminateBehavior::Shutdown) {
+            if let Some(mut companion) = st.companion.take() {
+                companion.terminate_and_reap();
+            }
+            if let Some(record_path) = st.written_record_path.take() {
+                let _ = std::fs::remove_file(record_path);
+            }
+        }
+        behavior
+    };
+    if matches!(
+        behavior,
+        SimTerminateBehavior::Shutdown | SimTerminateBehavior::CloseHttpKeepProcess
+    ) {
+        let tx = shared.shutdown_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = tx.send(true);
+        });
+    }
     json_response(
         StatusCode::OK,
         &json!({

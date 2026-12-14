@@ -1,11 +1,21 @@
 //! Local and SSH Polytoken session fleet management (`pt-fleet`).
 
+pub mod archive;
+pub mod env;
 pub mod error;
 pub mod fleet;
 pub mod jj;
 pub mod local;
 pub mod ssh;
 
+pub use archive::{
+    execute_archive_decision, inspect_local_daemon_presence, job_is_active, plural, process_alive,
+    query_live_archive_risk, tcp_port_accepting, ArchiveDecision, HostDaemonPresence,
+};
+pub use env::{
+    apply_augmented_path, augmented_path_os, expand_tilde_local, home_dir, resolve_executable,
+    REMOTE_PATH_EXPORT_PREFIX,
+};
 pub use error::FleetError;
 pub use fleet::FleetManager;
 pub use jj::{get_jj_diff, get_jj_diff_remote, parse_git_unified_diff};

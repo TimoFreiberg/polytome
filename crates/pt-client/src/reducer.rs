@@ -1498,11 +1498,22 @@ impl SessionReducer {
         );
         let systemic_failure = state.and_then(|state| {
             let value = &state.systemic_failure;
-            if value.is_null() || value.as_object().map(|map| map.is_empty()).unwrap_or(false) {
-                None
-            } else {
-                Some(value.clone())
+            if value.is_null() {
+                return None;
             }
+            if let Some(map) = value.as_object() {
+                if map.is_empty() {
+                    return None;
+                }
+                if map.contains_key("revision")
+                    && map
+                        .get("reason")
+                        .is_none_or(serde_json::Value::is_null)
+                {
+                    return None;
+                }
+            }
+            Some(value.clone())
         });
         SessionHeaderState {
             title,

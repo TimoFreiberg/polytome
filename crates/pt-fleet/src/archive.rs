@@ -1,0 +1,390 @@
+//! Shared two-stage archive risk evaluation and host-verified daemon shutdown.
+//!
+//! Both [`crate::FleetManager`] and `pt-core::Core` route through [`execute_archive_decision`]
+//! so tests against `pt-fleet` and live RPC calls through `pt-core` exercise the exact same
+//! state machine.
+
+use std::future::Future;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use pt_bridge::{ArchiveRiskSummary, ArchiveStopOutcome};
+use pt_client::{ClientError, DaemonClient};
+use serde_json::Value;
+use tokio::net::TcpStream;
+
+use crate::local::{parse_record_value, SessionRecord};
+
+pub fn job_is_active(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "running"
+            | "queued"
+            | "reserved"
+            | "pending"
+            | "starting"
+            | "reconnecting"
+            | "in_progress"
+            | "stopping"
+    )
+}
+
+pub fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+#[cfg(unix)]
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if result == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+pub fn process_alive(pid: u32) -> bool {
+    let _ = pid;
+    true
+}
+
+/// Fast local loopback TCP probe that detects a listening daemon port even when credentials are missing.
+pub async fn tcp_port_accepting(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// Result of checking whether a daemon process or runtime record still exists on its host
+/// independently of authenticated HTTP endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostDaemonPresence {
+    /// Positively verified stopped: no live process, no listening port, and no unverified record.
+    ConfirmedAbsent,
+    /// Daemon process, listening socket, or active runtime record is still present on the host.
+    Present { detail: String },
+    /// Host check itself could not complete (e.g. SSH transport down or record lacks PID).
+    Unknown { detail: String },
+}
+
+/// Inspect local filesystem, kernel PID table, and loopback port to determine whether a local
+/// daemon is still present independently of bearer-token HTTP auth.
+pub async fn inspect_local_daemon_presence(
+    session_dir: Option<&Path>,
+    fallback_record: Option<&SessionRecord>,
+) -> HostDaemonPresence {
+    let disk_record = session_dir.and_then(|dir| {
+        std::fs::read_to_string(dir.join("record.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .map(|value| parse_record_value(&value))
+    });
+
+    let effective_record = if session_dir.is_some() {
+        disk_record.as_ref().or(fallback_record)
+    } else {
+        fallback_record
+    };
+
+    let pid = disk_record
+        .as_ref()
+        .and_then(|r| r.pid)
+        .or_else(|| effective_record.and_then(|r| r.pid));
+    let port = disk_record
+        .as_ref()
+        .and_then(|r| r.port)
+        .or_else(|| effective_record.and_then(|r| r.port));
+
+    if let Some(pid) = pid {
+        if process_alive(pid) {
+            return HostDaemonPresence::Present {
+                detail: format!("local daemon process {pid} is still running"),
+            };
+        }
+    }
+
+    if let Some(port) = port {
+        if tcp_port_accepting(port).await {
+            return HostDaemonPresence::Present {
+                detail: format!("local daemon port {port} is still accepting connections"),
+            };
+        }
+    }
+
+    let record_still_on_disk = session_dir
+        .map(|dir| dir.join("record.json").is_file())
+        .unwrap_or_else(|| fallback_record.is_some());
+
+    if record_still_on_disk && pid.is_none() {
+        return HostDaemonPresence::Unknown {
+            detail: "session record.json exists without a verifiable PID".to_string(),
+        };
+    }
+
+    HostDaemonPresence::ConfirmedAbsent
+}
+
+/// Query `/state` and `/jobs` on an authenticated client to compute live active-work risk.
+pub async fn query_live_archive_risk(
+    client: &DaemonClient,
+) -> Result<ArchiveRiskSummary, String> {
+    let state = tokio::time::timeout(Duration::from_secs(3), client.get_state())
+        .await
+        .map_err(|_| "daemon /state query timed out".to_string())?
+        .map_err(|err| err.to_string())?;
+    let jobs = tokio::time::timeout(Duration::from_secs(3), client.get_jobs())
+        .await
+        .map_err(|_| "daemon /jobs query timed out".to_string())?
+        .map_err(|err| err.to_string())?;
+
+    let mut at_risk_items = Vec::new();
+    if state.value.turn_in_flight {
+        at_risk_items.push("active turn".to_string());
+    }
+    let pending = state.value.pending_interrogatives.len();
+    if pending > 0 {
+        at_risk_items.push(format!(
+            "{pending} pending interrogative{}",
+            plural(pending)
+        ));
+    }
+    let active_jobs = jobs
+        .iter()
+        .filter(|job| job_is_active(&job.status) && job.job_kind != "service")
+        .count();
+    if active_jobs > 0 {
+        at_risk_items.push(format!("{active_jobs} running job{}", plural(active_jobs)));
+    }
+    let active_services = jobs
+        .iter()
+        .filter(|job| job_is_active(&job.status) && job.job_kind == "service")
+        .count();
+    if active_services > 0 {
+        at_risk_items.push(format!(
+            "{active_services} active service{}",
+            plural(active_services)
+        ));
+    }
+
+    Ok(ArchiveRiskSummary {
+        requires_double_confirm: !at_risk_items.is_empty(),
+        at_risk_items,
+    })
+}
+
+/// Unified outcome of [`execute_archive_decision`].
+#[derive(Debug, Clone)]
+pub enum ArchiveDecision {
+    /// Session has unconfirmed active work OR is inaccessible while still present/unknown on host.
+    /// Must NOT remove the session from the working set.
+    RejectUnconfirmed {
+        risk: ArchiveRiskSummary,
+        discreet_error: Option<String>,
+    },
+    /// Archive was confirmed, `/terminate` was attempted (if possible), and shutdown could NOT be
+    /// verified. Must keep the session visible and retryable in the working set!
+    StopNotConfirmed {
+        outcome: ArchiveStopOutcome,
+        detail: String,
+    },
+    /// Daemon is positively verified stopped on its host; safe to remove from working set.
+    ArchivedStopped,
+}
+
+fn inaccessible_risk(reason: &str) -> ArchiveRiskSummary {
+    ArchiveRiskSummary {
+        requires_double_confirm: true,
+        at_risk_items: vec![format!("inaccessible daemon ({reason})")],
+    }
+}
+
+async fn http_endpoint_alive(client: &DaemonClient) -> bool {
+    match tokio::time::timeout(Duration::from_millis(400), client.get_health()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(ClientError::Transport(_))) => false,
+        // 401/500 or timeout means something is still bound or hung on that endpoint.
+        Ok(Err(_)) | Err(_) => true,
+    }
+}
+
+/// Shared archive evaluation and verified termination state machine.
+pub async fn execute_archive_decision<F, Fut>(
+    client: Result<Option<&DaemonClient>, String>,
+    confirmed_active_work: bool,
+    verify_timeout: Duration,
+    mut probe_presence: F,
+) -> ArchiveDecision
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = HostDaemonPresence>,
+{
+    let usable_client: Option<&DaemonClient> = match client {
+        Ok(Some(client)) => match query_live_archive_risk(client).await {
+            Ok(risk) => {
+                if !confirmed_active_work && risk.requires_double_confirm {
+                    return ArchiveDecision::RejectUnconfirmed {
+                        risk,
+                        discreet_error: None,
+                    };
+                }
+                Some(client)
+            }
+            Err(risk_err) => match probe_presence().await {
+                HostDaemonPresence::ConfirmedAbsent => return ArchiveDecision::ArchivedStopped,
+                HostDaemonPresence::Present { detail } => {
+                    let msg = format!("{detail}; {risk_err}");
+                    if !confirmed_active_work {
+                        return ArchiveDecision::RejectUnconfirmed {
+                            risk: inaccessible_risk(&msg),
+                            discreet_error: Some(msg),
+                        };
+                    }
+                    Some(client)
+                }
+                HostDaemonPresence::Unknown { detail } => {
+                    let msg = format!("{detail}; {risk_err}");
+                    if !confirmed_active_work {
+                        return ArchiveDecision::RejectUnconfirmed {
+                            risk: inaccessible_risk(&msg),
+                            discreet_error: Some(msg),
+                        };
+                    }
+                    Some(client)
+                }
+            },
+        },
+        Ok(None) => match probe_presence().await {
+            HostDaemonPresence::ConfirmedAbsent => return ArchiveDecision::ArchivedStopped,
+            HostDaemonPresence::Present { detail } => {
+                if !confirmed_active_work {
+                    return ArchiveDecision::RejectUnconfirmed {
+                        risk: inaccessible_risk(&detail),
+                        discreet_error: Some(detail),
+                    };
+                }
+                return ArchiveDecision::StopNotConfirmed {
+                    outcome: ArchiveStopOutcome::StopFailed,
+                    detail: format!("cannot terminate without daemon credentials/port ({detail})"),
+                };
+            }
+            HostDaemonPresence::Unknown { detail } => {
+                if !confirmed_active_work {
+                    return ArchiveDecision::RejectUnconfirmed {
+                        risk: inaccessible_risk(&detail),
+                        discreet_error: Some(detail),
+                    };
+                }
+                return ArchiveDecision::StopNotConfirmed {
+                    outcome: ArchiveStopOutcome::StopUncertain,
+                    detail,
+                };
+            }
+        },
+        Err(connect_err) => match probe_presence().await {
+            HostDaemonPresence::ConfirmedAbsent => return ArchiveDecision::ArchivedStopped,
+            HostDaemonPresence::Present { detail } => {
+                let msg = format!("{detail}; {connect_err}");
+                if !confirmed_active_work {
+                    return ArchiveDecision::RejectUnconfirmed {
+                        risk: inaccessible_risk(&msg),
+                        discreet_error: Some(msg),
+                    };
+                }
+                return ArchiveDecision::StopNotConfirmed {
+                    outcome: ArchiveStopOutcome::StopFailed,
+                    detail: msg,
+                };
+            }
+            HostDaemonPresence::Unknown { detail } => {
+                let msg = format!("{detail}; {connect_err}");
+                if !confirmed_active_work {
+                    return ArchiveDecision::RejectUnconfirmed {
+                        risk: inaccessible_risk(&msg),
+                        discreet_error: Some(msg),
+                    };
+                }
+                return ArchiveDecision::StopNotConfirmed {
+                    outcome: ArchiveStopOutcome::StopUncertain,
+                    detail: msg,
+                };
+            }
+        },
+    };
+
+    let Some(client) = usable_client else {
+        return ArchiveDecision::ArchivedStopped;
+    };
+
+    let terminate_error = match tokio::time::timeout(Duration::from_secs(3), client.terminate()).await
+    {
+        Ok(Ok(_)) => None,
+        Ok(Err(err)) => Some(err.to_string()),
+        Err(_) => Some("terminate request timed out".to_string()),
+    };
+
+    let deadline = Instant::now() + verify_timeout;
+    let (last_http_alive, last_presence) = loop {
+        let http_alive = http_endpoint_alive(client).await;
+        if !http_alive {
+            let presence = probe_presence().await;
+            if presence == HostDaemonPresence::ConfirmedAbsent {
+                return ArchiveDecision::ArchivedStopped;
+            }
+            if Instant::now() >= deadline {
+                break (false, presence);
+            }
+        } else if Instant::now() >= deadline {
+            let presence = probe_presence().await;
+            break (true, presence);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    };
+
+    let outcome = if last_http_alive {
+        ArchiveStopOutcome::StopFailed
+    } else {
+        ArchiveStopOutcome::StopUncertain
+    };
+
+    let base_detail = match last_presence {
+        HostDaemonPresence::Present { detail } => {
+            if last_http_alive {
+                format!("daemon still responds to /health after terminate ({detail})")
+            } else {
+                format!("daemon /health stopped responding but {detail}")
+            }
+        }
+        HostDaemonPresence::Unknown { detail } => {
+            if last_http_alive {
+                format!("daemon still responds to /health after terminate ({detail})")
+            } else {
+                format!("daemon shutdown could not be verified ({detail})")
+            }
+        }
+        HostDaemonPresence::ConfirmedAbsent => {
+            "daemon still responds to /health after terminate".to_string()
+        }
+    };
+
+    let detail = match terminate_error {
+        Some(err) => format!("{base_detail}; terminate error: {err}"),
+        None => base_detail,
+    };
+
+    ArchiveDecision::StopNotConfirmed { outcome, detail }
+}

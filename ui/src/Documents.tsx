@@ -116,11 +116,35 @@ function Job(p: DocumentProps) {
   const [stream, select] = createSignal<"stdout" | "stderr">("stdout"),
     [error, fail] = createSignal(""),
     [sure, ask] = createSignal(false);
-  const [data, { refetch }] = createResource(stream, async (stream) => {
-    if (p.pane.kind === "agent")
-      return call({ type: "get_subagent_history", session_key, handle });
-    return call({ type: "get_job_output", session_key, handle, stream });
-  });
+  const [data, { refetch }] = createResource(
+    () => (p.pane.kind === "agent" ? ("agent" as const) : stream()),
+    async (source) => {
+      if (source === "agent") {
+        const res = await call({
+          type: "get_subagent_history",
+          session_key,
+          handle,
+        });
+        return { kind: "agent" as const, items: res.items };
+      }
+      const res = await call({
+        type: "get_job_output",
+        session_key,
+        handle,
+        stream: source,
+      });
+      return {
+        kind: "job" as const,
+        stream: res.stream ?? source,
+        content: res.content,
+      };
+    },
+  );
+  const pendingStreamSwitch = () => {
+    if (p.pane.kind !== "job") return false;
+    const cur = data();
+    return !!cur && cur.kind === "job" && cur.stream !== stream();
+  };
   const job = () => p.view.attached.jobs.find((j) => j.handle === handle);
   const running = () => ["running", "queued"].includes(job()?.status ?? "");
   onMount(() => {
@@ -173,27 +197,60 @@ function Job(p: DocumentProps) {
         when={!data.error}
         fallback={<p class="error">{String(data.error)}</p>}
       >
-        <Show when={data()}>
-          {(d) => {
-            const value = d();
-            return "items" in value ? (
-              <Transcript items={value.items} />
-            ) : (
-              <pre class="scroll">
-                <For each={value.content.split("\n")}>
-                  {(line, i) => (
-                    <div
-                      data-origin={
-                        "Job " + handle + " " + stream() + " L" + (i() + 1)
-                      }
-                    >
-                      {line || " "}
-                    </div>
-                  )}
-                </For>
-              </pre>
-            );
-          }}
+        <Show
+          when={!pendingStreamSwitch()}
+          fallback={<p class="muted">Loading {stream()}…</p>}
+        >
+          <Show when={data()}>
+            {(d) => (
+              <Show
+                when={d().kind === "job"}
+                fallback={
+                  <Transcript
+                    items={
+                      (
+                        d() as Extract<
+                          NonNullable<ReturnType<typeof data>>,
+                          { kind: "agent" }
+                        >
+                      ).items
+                    }
+                  />
+                }
+              >
+                <pre class="scroll" aria-busy={data.loading}>
+                  <For
+                    each={(
+                      d() as Extract<
+                        NonNullable<ReturnType<typeof data>>,
+                        { kind: "job" }
+                      >
+                    ).content.split("\n")}
+                  >
+                    {(line, i) => (
+                      <div
+                        data-origin={
+                          "Job " +
+                          handle +
+                          " " +
+                          (
+                            d() as Extract<
+                              NonNullable<ReturnType<typeof data>>,
+                              { kind: "job" }
+                            >
+                          ).stream +
+                          " L" +
+                          (i() + 1)
+                        }
+                      >
+                        {line || " "}
+                      </div>
+                    )}
+                  </For>
+                </pre>
+              </Show>
+            )}
+          </Show>
         </Show>
       </Show>
     </>

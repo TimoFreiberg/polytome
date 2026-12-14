@@ -1,69 +1,30 @@
 //! Working-set session management, verified two-stage archive shutdown and undo.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use pt_bridge::{
     ArchiveRejectReason, ArchiveRiskSummary, ArchiveSessionResponse, ArchiveStopOutcome,
     ArchivedSessionEntry, SessionActivitySummary, SessionLifecycleState, SessionSummary,
     UndoArchiveSessionResponse, WarmCacheStatus,
 };
-use pt_client::{now_ms, ClientError, DaemonClient, ZeroizingToken};
+use pt_client::{now_ms, DaemonClient, ZeroizingToken};
 use uuid::Uuid;
 
+use crate::archive::{
+    execute_archive_decision, inspect_local_daemon_presence, query_live_archive_risk,
+    ArchiveDecision, HostDaemonPresence,
+};
 use crate::error::FleetError;
 use crate::local::{DiscoveredSession, LocalHostProvider, SessionRecord};
 
 #[derive(Debug, Clone)]
 struct ManagedSession {
     summary: SessionSummary,
+    session_dir: Option<PathBuf>,
     record: Option<SessionRecord>,
     token: Option<ZeroizingToken>,
-}
-
-fn job_is_active(status: &str) -> bool {
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "running"
-            | "queued"
-            | "reserved"
-            | "pending"
-            | "starting"
-            | "reconnecting"
-            | "in_progress"
-            | "stopping"
-    )
-}
-
-fn plural(count: usize) -> &'static str {
-    if count == 1 {
-        ""
-    } else {
-        "s"
-    }
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if result == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_alive(pid: u32) -> bool {
-    let _ = pid;
-    true
-}
-
-struct ShutdownVerification {
-    outcome: ArchiveStopOutcome,
-    detail: Option<String>,
 }
 
 fn empty_risk() -> ArchiveRiskSummary {
@@ -112,6 +73,7 @@ impl FleetManager {
     fn managed_from_discovered(discovered: DiscoveredSession) -> ManagedSession {
         ManagedSession {
             summary: discovered.summary,
+            session_dir: Some(discovered.session_dir),
             record: discovered.record,
             token: discovered.token,
         }
@@ -130,9 +92,16 @@ impl FleetManager {
 
     /// Rediscover live local sessions and merge them into the working set.
     pub async fn refresh_from_local(&mut self) -> Result<Vec<SessionSummary>, FleetError> {
-        let discovered = self.local.discover_sessions().await?;
+        let tracked: std::collections::HashSet<String> = self
+            .managed
+            .values()
+            .map(|m| m.summary.session_id.clone())
+            .collect();
+        let discovered = self.local.discover_active_and_tracked(&tracked).await?;
         for session in discovered {
-            if session.summary.lifecycle == SessionLifecycleState::Live {
+            if session.summary.lifecycle == SessionLifecycleState::Live
+                || self.managed.contains_key(&session.summary.session_key)
+            {
                 self.upsert_discovered(session);
             }
         }
@@ -160,59 +129,6 @@ impl FleetManager {
         Some(DaemonClient::new(format!("http://127.0.0.1:{port}"), token))
     }
 
-    async fn live_risk_for(
-        client: &DaemonClient,
-    ) -> Result<Option<ArchiveRiskSummary>, FleetError> {
-        let alive = match tokio::time::timeout(Duration::from_secs(2), client.get_health()).await {
-            Ok(Ok(_)) => true,
-            Ok(Err(ClientError::Transport(_))) => false,
-            Ok(Err(_)) => true,
-            Err(_) => true,
-        };
-        if !alive {
-            return Ok(None);
-        }
-        let state = tokio::time::timeout(Duration::from_secs(3), client.get_state())
-            .await
-            .map_err(|_| FleetError::Timeout("state query timed out".to_string()))??;
-        let jobs = tokio::time::timeout(Duration::from_secs(3), client.get_jobs())
-            .await
-            .map_err(|_| FleetError::Timeout("jobs query timed out".to_string()))??;
-
-        let mut at_risk_items = Vec::new();
-        if state.value.turn_in_flight {
-            at_risk_items.push("active turn".to_string());
-        }
-        let pending = state.value.pending_interrogatives.len();
-        if pending > 0 {
-            at_risk_items.push(format!(
-                "{pending} pending interrogative{}",
-                plural(pending)
-            ));
-        }
-        let active_jobs = jobs
-            .iter()
-            .filter(|job| job_is_active(&job.status) && job.job_kind != "service")
-            .count();
-        if active_jobs > 0 {
-            at_risk_items.push(format!("{active_jobs} running job{}", plural(active_jobs)));
-        }
-        let active_services = jobs
-            .iter()
-            .filter(|job| job_is_active(&job.status) && job.job_kind == "service")
-            .count();
-        if active_services > 0 {
-            at_risk_items.push(format!(
-                "{active_services} active service{}",
-                plural(active_services)
-            ));
-        }
-        Ok(Some(ArchiveRiskSummary {
-            requires_double_confirm: !at_risk_items.is_empty(),
-            at_risk_items,
-        }))
-    }
-
     pub async fn compute_archive_risk(
         &self,
         session_key: &str,
@@ -221,62 +137,23 @@ impl FleetManager {
             .managed
             .get(session_key)
             .ok_or_else(|| FleetError::UnknownSession(session_key.to_string()))?;
-        let Some(client) = self.client_for(managed) else {
-            return Ok(empty_risk());
-        };
-        match Self::live_risk_for(&client).await? {
-            Some(risk) => Ok(risk),
-            None => Ok(empty_risk()),
+        if let Some(client) = self.client_for(managed) {
+            if let Ok(risk) = query_live_archive_risk(&client).await {
+                return Ok(risk);
+            }
         }
-    }
-
-    async fn verify_shutdown(
-        client: &DaemonClient,
-        pid: Option<u32>,
-        timeout: Duration,
-    ) -> ShutdownVerification {
-        let deadline = Instant::now() + timeout;
-        let (last_health_alive, last_pid_alive) = loop {
-            let health_alive =
-                match tokio::time::timeout(Duration::from_millis(400), client.get_health()).await {
-                    Ok(Ok(_)) => true,
-                    Ok(Err(ClientError::Transport(_))) => false,
-                    Ok(Err(_)) => true,
-                    Err(_) => true,
-                };
-            let pid_alive = pid.map(process_alive).unwrap_or(false);
-            if !health_alive && !pid_alive {
-                return ShutdownVerification {
-                    outcome: ArchiveStopOutcome::Stopped,
-                    detail: None,
-                };
-            }
-            if Instant::now() >= deadline {
-                break (health_alive, pid_alive);
-            }
-            tokio::time::sleep(Duration::from_millis(60)).await;
-        };
-        if last_health_alive {
-            let detail = match pid {
-                Some(pid) => {
-                    format!("daemon still responds to /health after terminate (pid {pid})")
-                }
-                None => "daemon still responds to /health after terminate".to_string(),
-            };
-            ShutdownVerification {
-                outcome: ArchiveStopOutcome::StopFailed,
-                detail: Some(detail),
-            }
-        } else {
-            let detail = match pid {
-                Some(pid) if last_pid_alive => {
-                    format!("daemon /health stopped responding but process {pid} is still alive")
-                }
-                _ => "daemon shutdown could not be verified".to_string(),
-            };
-            ShutdownVerification {
-                outcome: ArchiveStopOutcome::StopUncertain,
-                detail: Some(detail),
+        match inspect_local_daemon_presence(
+            managed.session_dir.as_deref(),
+            managed.record.as_ref(),
+        )
+        .await
+        {
+            HostDaemonPresence::ConfirmedAbsent => Ok(empty_risk()),
+            HostDaemonPresence::Present { detail } | HostDaemonPresence::Unknown { detail } => {
+                Ok(ArchiveRiskSummary {
+                    requires_double_confirm: true,
+                    at_risk_items: vec![format!("inaccessible daemon ({detail})")],
+                })
             }
         }
     }
@@ -292,83 +169,98 @@ impl FleetManager {
             .cloned()
             .ok_or_else(|| FleetError::UnknownSession(session_key.to_string()))?;
         let client = self.client_for(&managed);
+        let session_dir = managed.session_dir.clone();
+        let fallback_record = managed.record.clone();
 
-        let (stop_outcome, stop_detail) = if let Some(client) = client {
-            match Self::live_risk_for(&client).await? {
-                None => (ArchiveStopOutcome::Stopped, None),
-                Some(risk) => {
-                    if !confirmed_active_work && risk.requires_double_confirm {
-                        if let Some(entry) = self.managed.get_mut(session_key) {
-                            entry.summary.archive_risk = risk.clone();
-                        }
-                        let session = self
-                            .managed
-                            .get(session_key)
-                            .map(|entry| entry.summary.clone())
-                            .ok_or_else(|| FleetError::UnknownSession(session_key.to_string()))?;
-                        return Ok(ArchiveSessionResponse::ActiveWorkUnconfirmed {
-                            reason: ArchiveRejectReason::ActiveWorkUnconfirmed,
-                            archive_risk: risk,
-                            session,
-                        });
-                    }
-                    let terminate_error = match tokio::time::timeout(
-                        Duration::from_secs(3),
-                        client.terminate(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => None,
-                        Ok(Err(error)) => Some(error.to_string()),
-                        Err(_) => Some("terminate request timed out".to_string()),
-                    };
-                    let verification = Self::verify_shutdown(
-                        &client,
-                        managed.record.as_ref().and_then(|record| record.pid),
-                        Duration::from_secs(5),
-                    )
-                    .await;
-                    let detail = match verification.outcome {
-                        ArchiveStopOutcome::Stopped => None,
-                        _ => match (verification.detail, terminate_error) {
-                            (Some(detail), Some(error)) => {
-                                Some(format!("{detail}; terminate error: {error}"))
-                            }
-                            (Some(detail), None) => Some(detail),
-                            (None, Some(error)) => Some(error),
-                            (None, None) => None,
-                        },
-                    };
-                    (verification.outcome, detail)
+        let decision = execute_archive_decision(
+            Ok(client.as_ref()),
+            confirmed_active_work,
+            Duration::from_secs(5),
+            || {
+                let dir = session_dir.clone();
+                let rec = fallback_record.clone();
+                async move {
+                    inspect_local_daemon_presence(dir.as_deref(), rec.as_ref()).await
                 }
-            }
-        } else {
-            (ArchiveStopOutcome::Stopped, None)
-        };
+            },
+        )
+        .await;
 
-        let undo_token = Uuid::new_v4().to_string();
-        let summary = managed.summary.clone();
-        let archived = ArchivedSessionEntry {
-            undo_token: undo_token.clone(),
-            session_key: summary.session_key.clone(),
-            host_id: summary.host_id.clone(),
-            session_id: summary.session_id.clone(),
-            project_path: summary.project_path.clone(),
-            project_name: summary.project_name.clone(),
-            title: summary.title.clone(),
-            archived_at_ms: now_ms(),
-            stop_outcome,
-            stop_detail,
-        };
-        self.archived_recent.insert(0, archived.clone());
-        self.archived_managed.insert(undo_token, managed);
-        self.managed.remove(session_key);
-        self.order.retain(|key| key != session_key);
-        Ok(ArchiveSessionResponse::Accepted {
-            archived,
-            sessions: self.sessions(),
-            archived_recent: self.archived_recent(),
-        })
+        match decision {
+            ArchiveDecision::RejectUnconfirmed {
+                risk,
+                discreet_error,
+            } => {
+                if let Some(entry) = self.managed.get_mut(session_key) {
+                    entry.summary.archive_risk = risk.clone();
+                    if let Some(err) = discreet_error {
+                        entry.summary.activity.discreet_error = Some(err);
+                    }
+                }
+                let session = self
+                    .managed
+                    .get(session_key)
+                    .map(|entry| entry.summary.clone())
+                    .ok_or_else(|| FleetError::UnknownSession(session_key.to_string()))?;
+                Ok(ArchiveSessionResponse::ActiveWorkUnconfirmed {
+                    reason: ArchiveRejectReason::ActiveWorkUnconfirmed,
+                    archive_risk: risk,
+                    session,
+                })
+            }
+            ArchiveDecision::StopNotConfirmed { outcome, detail } => {
+                if let Some(entry) = self.managed.get_mut(session_key) {
+                    entry.summary.activity.discreet_error = Some(detail.clone());
+                    entry.summary.archive_risk = ArchiveRiskSummary {
+                        requires_double_confirm: true,
+                        at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
+                    };
+                }
+                let summary = managed.summary;
+                let archived = ArchivedSessionEntry {
+                    undo_token: String::new(),
+                    session_key: summary.session_key,
+                    host_id: summary.host_id,
+                    session_id: summary.session_id,
+                    project_path: summary.project_path,
+                    project_name: summary.project_name,
+                    title: summary.title,
+                    archived_at_ms: now_ms(),
+                    stop_outcome: outcome,
+                    stop_detail: Some(detail),
+                };
+                Ok(ArchiveSessionResponse::Accepted {
+                    archived,
+                    sessions: self.sessions(),
+                    archived_recent: self.archived_recent(),
+                })
+            }
+            ArchiveDecision::ArchivedStopped => {
+                let undo_token = Uuid::new_v4().to_string();
+                let summary = managed.summary.clone();
+                let archived = ArchivedSessionEntry {
+                    undo_token: undo_token.clone(),
+                    session_key: summary.session_key.clone(),
+                    host_id: summary.host_id.clone(),
+                    session_id: summary.session_id.clone(),
+                    project_path: summary.project_path.clone(),
+                    project_name: summary.project_name.clone(),
+                    title: summary.title.clone(),
+                    archived_at_ms: now_ms(),
+                    stop_outcome: ArchiveStopOutcome::Stopped,
+                    stop_detail: None,
+                };
+                self.archived_recent.insert(0, archived.clone());
+                self.archived_managed.insert(undo_token, managed);
+                self.managed.remove(session_key);
+                self.order.retain(|key| key != session_key);
+                Ok(ArchiveSessionResponse::Accepted {
+                    archived,
+                    sessions: self.sessions(),
+                    archived_recent: self.archived_recent(),
+                })
+            }
+        }
     }
 
     pub async fn undo_archive_session(
@@ -402,6 +294,7 @@ impl FleetManager {
                     warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
                     archive_risk: empty_risk(),
                 },
+                session_dir: None,
                 record: None,
                 token: None,
             });

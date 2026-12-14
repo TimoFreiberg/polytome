@@ -6,6 +6,7 @@ use pt_bridge::{
     DiffFileStatus, DiffLineKind, JjDiffDocument, JjDiffFile, JjDiffHunk, JjDiffLine, JjDiffSpec,
 };
 
+use crate::env::{apply_augmented_path, resolve_executable, REMOTE_PATH_EXPORT_PREFIX};
 use crate::error::FleetError;
 use crate::ssh::SshRunner;
 
@@ -414,7 +415,10 @@ pub async fn get_jj_diff(
         .to_str()
         .ok_or_else(|| FleetError::InvalidArgument("repository path is not UTF-8".to_string()))?;
     let args = build_diff_args(repo_str, spec, paths)?;
-    let output = tokio::process::Command::new("jj")
+    let jj_bin = resolve_executable(Path::new("jj"), "jj");
+    let mut command = tokio::process::Command::new(&jj_bin);
+    apply_augmented_path(&mut command);
+    let output = command
         .args(&args)
         .current_dir(repo_path)
         .output()
@@ -440,7 +444,8 @@ pub async fn get_jj_diff_remote(
     paths: Option<&[String]>,
 ) -> Result<JjDiffDocument, FleetError> {
     let args = build_diff_args(repo_cwd, spec, paths)?;
-    let mut command = String::from("jj");
+    let mut command = String::from(REMOTE_PATH_EXPORT_PREFIX);
+    command.push_str("jj");
     for arg in &args {
         command.push(' ');
         command.push_str(&shell_quote(arg));

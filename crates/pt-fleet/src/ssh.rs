@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use pt_bridge::{JjDiffDocument, JjDiffSpec, SessionSummary, SshHostConfig};
+use pt_bridge::{ArchiveRiskSummary, JjDiffDocument, JjDiffSpec, SessionSummary, SshHostConfig};
 use pt_client::{DaemonClient, ZeroizingToken};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -18,6 +18,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::archive::HostDaemonPresence;
+use crate::env::{apply_augmented_path, REMOTE_PATH_EXPORT_PREFIX};
 use crate::error::FleetError;
 use crate::jj::{get_jj_diff_remote, shell_quote};
 use crate::local::{
@@ -149,7 +151,9 @@ impl SshRunner for SystemSshRunner {
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
         Box::pin(async move {
             validate_ssh_alias(alias)?;
-            let output = tokio::process::Command::new("ssh")
+            let mut cmd = tokio::process::Command::new("ssh");
+            apply_augmented_path(&mut cmd);
+            let output = cmd
                 .args(["-o", "BatchMode=yes", alias, command])
                 .output()
                 .await
@@ -169,7 +173,9 @@ impl SshRunner for SystemSshRunner {
     ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
         Box::pin(async move {
             validate_ssh_alias(alias)?;
-            let mut child = tokio::process::Command::new("ssh")
+            let mut cmd = tokio::process::Command::new("ssh");
+            apply_augmented_path(&mut cmd);
+            let mut child = cmd
                 .args([
                     "-o",
                     "BatchMode=yes",
@@ -214,6 +220,8 @@ pub struct MockRemoteSession {
     pub port: u16,
     pub pid: u32,
     pub token: String,
+    pub include_credential: bool,
+    pub pid_alive: bool,
     pub credential_path: String,
     pub data_path: String,
 }
@@ -236,6 +244,8 @@ impl MockRemoteSession {
             port,
             pid: 4242,
             token: token.into(),
+            include_credential: true,
+            pid_alive: true,
             credential_path: format!("/remote/cred/{session_id}.json"),
             data_path: "~/.local/share/polytoken".to_string(),
         }
@@ -258,6 +268,7 @@ struct MockHostState {
     jj_diff: Option<String>,
     tunnel_map: HashMap<u16, u16>,
     fail_next_tunnels: usize,
+    fail_next_commands: usize,
 }
 
 /// Deterministic `SshRunner` that keeps remote sessions and credentials in memory and
@@ -297,6 +308,33 @@ impl MockSshRunner {
 
     pub fn fail_next_tunnels(&self, alias: &str, count: usize) {
         self.with_host(alias, |host| host.fail_next_tunnels = count);
+    }
+
+    pub fn fail_next_commands(&self, alias: &str, count: usize) {
+        self.with_host(alias, |host| host.fail_next_commands = count);
+    }
+
+    pub fn remove_session(&self, alias: &str, session_id: &str) {
+        self.with_host(alias, |host| {
+            host.sessions.retain(|session| session.session_id != session_id);
+        });
+    }
+
+    pub fn set_session_credential_available(
+        &self,
+        alias: &str,
+        session_id: &str,
+        available: bool,
+    ) {
+        self.with_host(alias, |host| {
+            if let Some(session) = host
+                .sessions
+                .iter_mut()
+                .find(|session| session.session_id == session_id)
+            {
+                session.include_credential = available;
+            }
+        });
     }
 }
 
@@ -345,9 +383,14 @@ fn render_mock_discovery(sessions: &[MockRemoteSession]) -> String {
         out.push_str("\n===RECORD_JSON\n");
         out.push_str(&serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_string()));
         out.push_str("\n===CREDENTIAL_JSON\n");
-        out.push_str(
-            &serde_json::to_string(&credential).unwrap_or_else(|_| "{}".to_string()),
-        );
+        if session.include_credential {
+            out.push_str(
+                &serde_json::to_string(&credential).unwrap_or_else(|_| "{}".to_string()),
+            );
+        }
+        if !session.pid_alive {
+            out.push_str("\n===PID_DEAD");
+        }
         out.push_str("\n===END\n");
     }
     out
@@ -361,17 +404,46 @@ impl SshRunner for MockSshRunner {
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
         Box::pin(async move {
             validate_ssh_alias(alias)?;
-            let hosts = self
+            let mut hosts = self
                 .hosts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(host) = hosts.get(alias) else {
+            let Some(host) = hosts.get_mut(alias) else {
                 return Ok(SshOutput {
                     status: Some(1),
                     stdout: String::new(),
                     stderr: format!("unknown mock ssh host: {alias}"),
                 });
             };
+            if host.fail_next_commands > 0 {
+                host.fail_next_commands -= 1;
+                return Err(FleetError::Ssh(format!(
+                    "simulated ssh command failure for {alias}"
+                )));
+            }
+            if let Some(marker) = command.split("PT_CHECK_SESSION=").nth(1) {
+                let target_id = marker
+                    .trim_start_matches('\'')
+                    .split(['\'', ';', ' '])
+                    .next()
+                    .unwrap_or("");
+                let stdout = match host
+                    .sessions
+                    .iter()
+                    .find(|session| session.session_id == target_id)
+                {
+                    Some(session) => format!(
+                        "PT_CHECK rec=1 pid_known=1 alive={}\n",
+                        if session.pid_alive { 1 } else { 0 }
+                    ),
+                    None => "PT_CHECK rec=0 pid_known=1 alive=0\n".to_string(),
+                };
+                return Ok(SshOutput {
+                    status: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                });
+            }
             if command.contains("===SESSION") {
                 return Ok(SshOutput {
                     status: Some(0),
@@ -465,6 +537,7 @@ struct RemoteBlock {
     session_json: String,
     record_json: String,
     credential_json: String,
+    pid_dead: bool,
 }
 
 fn parse_discovery_blocks(stdout: &str) -> Result<Vec<RemoteBlock>, FleetError> {
@@ -494,6 +567,7 @@ fn parse_discovery_blocks(stdout: &str) -> Result<Vec<RemoteBlock>, FleetError> 
                 session_json: String::new(),
                 record_json: String::new(),
                 credential_json: String::new(),
+                pid_dead: false,
             });
             section = Section::Other;
         } else if line == "===SESSION_JSON" {
@@ -502,6 +576,11 @@ fn parse_discovery_blocks(stdout: &str) -> Result<Vec<RemoteBlock>, FleetError> 
             section = Section::RecordJson;
         } else if line == "===CREDENTIAL_JSON" {
             section = Section::CredentialJson;
+        } else if line == "===PID_DEAD" {
+            if let Some(block) = current.as_mut() {
+                block.pid_dead = true;
+            }
+            section = Section::Other;
         } else if line == "===END" {
             flush(&mut current, &mut blocks);
             section = Section::Other;
@@ -635,9 +714,70 @@ impl SshHostProvider {
         script.push_str("sessions_root=");
         script.push_str(&shell_quote(&sessions_root));
         script.push_str(
-            "; for d in \"$sessions_root\"/*; do [ -d \"$d\" ] || continue; printf '===SESSION %s\\n' \"$(basename \"$d\")\"; printf '===SESSION_JSON\\n'; [ -f \"$d/session.json\" ] && cat \"$d/session.json\"; printf '\\n===RECORD_JSON\\n'; [ -f \"$d/record.json\" ] && cat \"$d/record.json\"; printf '\\n===CREDENTIAL_JSON\\n'; cred=\"\"; if [ -f \"$d/record.json\" ]; then cred=$(sed -n 's/.*\"credential_file_path\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$d/record.json\" | head -n 1); fi; if [ -z \"$cred\" ]; then cred=\"$d/credential.json\"; fi; if [ -f \"$cred\" ]; then cat \"$cred\"; fi; printf '\\n===END\\n'; done",
+            "; for d in \"$sessions_root\"/*; do [ -d \"$d\" ] || continue; printf '===SESSION %s\\n' \"$(basename \"$d\")\"; printf '===SESSION_JSON\\n'; [ -f \"$d/session.json\" ] && cat \"$d/session.json\"; printf '\\n===RECORD_JSON\\n'; [ -f \"$d/record.json\" ] && cat \"$d/record.json\"; printf '\\n===CREDENTIAL_JSON\\n'; cred=\"\"; rpid=\"\"; if [ -f \"$d/record.json\" ]; then cred=$(sed -n 's/.*\"credential_file_path\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$d/record.json\" | head -n 1); rpid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$d/record.json\" | head -n 1); fi; if [ -z \"$cred\" ]; then cred=\"$d/credential.json\"; fi; if [ -f \"$cred\" ]; then cat \"$cred\"; fi; if [ -n \"$rpid\" ] && [ \"$rpid\" -gt 0 ] 2>/dev/null && ! kill -0 \"$rpid\" 2>/dev/null; then printf '\\n===PID_DEAD'; fi; printf '\\n===END\\n'; done",
         );
         script
+    }
+
+    pub async fn check_remote_daemon_presence(
+        &self,
+        session_id: &str,
+        known_pid: Option<u32>,
+    ) -> HostDaemonPresence {
+        let sessions_root = format!("{}/sessions-v1", self.data_path().trim_end_matches('/'));
+        let record_file = format!("{sessions_root}/{session_id}/record.json");
+        let pid_seed = known_pid.map(|p| p.to_string()).unwrap_or_default();
+        let command = format!(
+            "PT_CHECK_SESSION={}; rec_file={}; rec=0; [ -f \"$rec_file\" ] && rec=1; pid={}; if [ -z \"$pid\" ] && [ \"$rec\" = 1 ]; then pid=$(sed -n 's/.*\"pid\"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' \"$rec_file\" | head -n 1); fi; pk=0; alive=0; if [ -n \"$pid\" ] && [ \"$pid\" -gt 0 ] 2>/dev/null; then pk=1; kill -0 \"$pid\" 2>/dev/null && alive=1; fi; printf 'PT_CHECK rec=%s pid_known=%s alive=%s\\n' \"$rec\" \"$pk\" \"$alive\"",
+            shell_quote(session_id),
+            shell_quote(&record_file),
+            shell_quote(&pid_seed),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.runner.run_command(&self.config.alias, &command),
+        )
+        .await;
+        let Ok(Ok(output)) = result else {
+            return HostDaemonPresence::Unknown {
+                detail: format!(
+                    "SSH host {} unreachable; cannot verify remote daemon stopped",
+                    self.config.alias
+                ),
+            };
+        };
+        if output.status != Some(0) {
+            return HostDaemonPresence::Unknown {
+                detail: format!(
+                    "remote liveness check on {} failed: {}",
+                    self.config.alias,
+                    output.stderr.trim()
+                ),
+            };
+        }
+        let Some(line) = output
+            .stdout
+            .lines()
+            .find(|line| line.starts_with("PT_CHECK "))
+        else {
+            return HostDaemonPresence::Unknown {
+                detail: format!("unexpected liveness response from {}", self.config.alias),
+            };
+        };
+        let rec = line.contains("rec=1");
+        let pid_known = line.contains("pid_known=1");
+        let alive = line.contains("alive=1");
+        if alive {
+            HostDaemonPresence::Present {
+                detail: format!("remote daemon process on {} is still running", self.config.alias),
+            }
+        } else if rec && !pid_known {
+            HostDaemonPresence::Present {
+                detail: format!("remote record.json on {} is still present", self.config.alias),
+            }
+        } else {
+            HostDaemonPresence::ConfirmedAbsent
+        }
     }
 
     pub async fn discover_sessions(&self) -> Result<Vec<SshDiscoveredSession>, FleetError> {
@@ -678,10 +818,12 @@ impl SshHostProvider {
                 )
                 .ok()
             };
-            let live = record.as_ref().and_then(|record| record.port).is_some()
-                && credential.is_some();
+            let has_active_record = record.is_some() && !block.pid_dead;
+            let has_usable_endpoint =
+                record.as_ref().and_then(|record| record.port).is_some() && credential.is_some();
+            let live = has_active_record;
             let session_dir = PathBuf::from(&block.session_id);
-            let summary = build_session_summary(
+            let mut summary = build_session_summary(
                 self.host_id(),
                 Some(self.host_id()),
                 Some(&session_dir),
@@ -689,6 +831,16 @@ impl SshHostProvider {
                 record.as_ref(),
                 live,
             );
+            if has_active_record && !has_usable_endpoint {
+                summary.activity.discreet_error =
+                    Some("remote session credential or port unavailable".to_string());
+                summary.archive_risk = ArchiveRiskSummary {
+                    requires_double_confirm: true,
+                    at_risk_items: vec![
+                        "inaccessible remote daemon (active work unverified)".to_string()
+                    ],
+                };
+            }
             sessions.push(SshDiscoveredSession {
                 host_id: self.host_id().to_string(),
                 config: self.config.clone(),
@@ -770,12 +922,15 @@ impl SshHostProvider {
         facet: Option<&str>,
         initial_prompt: Option<&str>,
     ) -> Result<SshDiscoveredSession, FleetError> {
+        let quoted_project = quote_remote_tilde_path(project_path);
+        let quoted_data = quote_remote_tilde_path(self.data_path());
         let mut command = format!(
-            "cd {} && POLYTOKEN_DATA_PATH={} {} --working-dir {} new --no-attach",
-            shell_quote(project_path),
-            shell_quote(self.data_path()),
+            "{}cd {} && POLYTOKEN_DATA_PATH={} {} --working-dir {} new --no-attach",
+            REMOTE_PATH_EXPORT_PREFIX,
+            quoted_project,
+            quoted_data,
             shell_quote(self.polytoken_bin()),
-            shell_quote(project_path),
+            quoted_project,
         );
         if let Some(model) = model {
             command.push_str(" --model ");
@@ -824,8 +979,9 @@ impl SshHostProvider {
         session_id: &str,
     ) -> Result<SshDiscoveredSession, FleetError> {
         let command = format!(
-            "POLYTOKEN_DATA_PATH={} {} continue {} --no-attach",
-            shell_quote(self.data_path()),
+            "{}POLYTOKEN_DATA_PATH={} {} continue {} --no-attach",
+            REMOTE_PATH_EXPORT_PREFIX,
+            quote_remote_tilde_path(self.data_path()),
             shell_quote(self.polytoken_bin()),
             shell_quote(session_id),
         );
@@ -865,5 +1021,16 @@ impl SshHostProvider {
             paths,
         )
         .await
+    }
+}
+
+fn quote_remote_tilde_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", shell_quote(rest))
+    } else {
+        shell_quote(trimmed)
     }
 }

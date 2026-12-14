@@ -12,6 +12,7 @@ import type {
 } from "./bridge-contract";
 import { connect, type Rpc } from "./transport";
 import { applyKeyOverrides, setKeySync } from "./keys";
+import { reconcileAcceptedDraft, type DraftPayload } from "./drafts";
 import type {
   Client,
   ClientStoreNamespace,
@@ -144,6 +145,16 @@ export async function live(): Promise<Live> {
   const [active, select] = createSignal("");
   const replace = (id: string, v: SessionViewSnapshot) =>
     set(id, reconcile(v, { key: null, merge: true }));
+  let rpcRef: Rpc | undefined;
+  const writeDraftStore = async (key: string, value: DraftPayload | null) => {
+    if (!rpcRef) return;
+    await rpcRef({
+      type: "put_client_store_entry",
+      namespace: "prompt_drafts",
+      key,
+      value,
+    });
+  };
   const events = (e: BridgeEvent) => {
     if (e.type === "hosts_updated") {
       update("hosts", reconcile(e.hosts ?? [], { key: "host_id" }));
@@ -152,6 +163,15 @@ export async function live(): Promise<Live> {
     if (e.type === "sessions_updated") {
       update("sessions", reconcile(e.sessions, { key: "session_key" }));
       update("archive", e.archived_recent ?? []);
+      return;
+    }
+    if (e.type === "prompt_acknowledged") {
+      if (e.disposition === "accepted" || e.disposition === "queued")
+        reconcileAcceptedDraft(
+          e.session_key,
+          e.client_draft_id,
+          writeDraftStore,
+        );
       return;
     }
     if (!("session_key" in e) || active() !== e.session_key) return;
@@ -204,13 +224,12 @@ export async function live(): Promise<Live> {
           { kind: "unknown_wire", diagnostic: e.diagnostic },
         ]);
         break;
-      case "prompt_acknowledged":
-        break;
       default:
         fail("Unknown bridge message · " + JSON.stringify(e));
     }
   };
   const call = await connect(events, fail);
+  rpcRef = call;
   const boot = await call({ type: "get_bootstrap" });
   update("sessions", boot.sessions ?? []);
   update("archive", boot.archived_recent ?? []);

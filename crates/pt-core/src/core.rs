@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::http::Method;
 use pt_bridge::{
@@ -13,12 +13,13 @@ use pt_bridge::{
     ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
     BridgeRequest, CompactContextResponse, ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, ExportSessionHtmlResponse, GoalControlAction,
-    HistoricalSessionEntry, HostConnectionState, HostSummary, ListHistoricalSessionsResponse,
-    LoadOlderHistoryResponse, McpControlAction, PartialClientPreferences, PromptDisposition,
-    RpcEnvelopeResult, RpcError, SandboxContentKind, SavedAckResponse, SendPromptResponse,
-    SessionActivitySummary, SessionAttachedState, SessionCatalogState, SessionHeaderState,
-    SessionLifecycleState, SessionSummary, SessionViewSnapshot, SnapshotReplaceReason,
-    SshHostConfig, UndoArchiveSessionResponse, UnsubscribeSessionResponse, WarmCacheStatus,
+    HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
+    ListHistoricalSessionsResponse, LoadOlderHistoryResponse, McpControlAction,
+    PartialClientPreferences, PromptDisposition, RpcEnvelopeResult, RpcError, SandboxContentKind,
+    SavedAckResponse, SendPromptResponse, SessionActivitySummary, SessionAttachedState,
+    SessionCatalogState, SessionHeaderState, SessionLifecycleState, SessionSummary,
+    SessionViewSnapshot, SnapshotReplaceReason, SshHostConfig, UndoArchiveSessionResponse,
+    UnsubscribeSessionResponse, WaitingInterrogativeSummary, WarmCacheStatus,
 };
 use pt_client::{
     now_ms, project_subagent_history, scan_scratch_artifacts, start_subscription, ClientError,
@@ -26,18 +27,36 @@ use pt_client::{
     ZeroizingToken,
 };
 use pt_fleet::{
-    get_jj_diff, DiscoveredSession, FleetError, LocalHostProvider, LocalTunnel, SessionRecord,
-    SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
+    execute_archive_decision, expand_tilde_local, get_jj_diff, inspect_local_daemon_presence,
+    job_is_active, plural, ArchiveDecision, DiscoveredSession, FleetError, HostDaemonPresence,
+    LocalHostProvider, LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider,
+    SshRunner, SystemSshRunner,
 };
-use pt_wire::PromptImagePart;
+use pt_wire::{DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
-use crate::store::ClientStore;
+use crate::store::{ClientStore, SidebarMembershipStore};
 use crate::themes;
+
+fn default_dev_ui_feedback_enabled() -> bool {
+    if let Ok(value) = std::env::var("PT_GUI_FEEDBACK") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed != "0" && !trimmed.eq_ignore_ascii_case("false");
+        }
+    }
+    if let Some(value) = option_env!("PT_GUI_FEEDBACK") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed != "0" && !trimmed.eq_ignore_ascii_case("false");
+        }
+    }
+    true
+}
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Debug, Clone)]
@@ -53,7 +72,7 @@ impl Default for CoreOptions {
     fn default() -> Self {
         Self {
             app_mode: AppMode::Desktop,
-            dev_ui_feedback_enabled: cfg!(debug_assertions),
+            dev_ui_feedback_enabled: default_dev_ui_feedback_enabled(),
             state_dir_override: None,
             polytoken_data_dir_override: None,
             polytoken_bin_override: None,
@@ -109,6 +128,8 @@ impl Core {
             .unwrap_or_else(|| PathBuf::from(pt_fleet::DEFAULT_POLYTOKEN_BIN));
         let local = LocalHostProvider::new(&data_dir, &polytoken_bin);
         let store = ClientStore::load(&state_dir)?;
+        let membership = SidebarMembershipStore::load(&state_dir)?;
+        let initial_order = membership.snapshot().working_order.clone();
         let ssh_hosts = store.ssh_hosts();
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let sandbox_port = listener.local_addr()?.port();
@@ -122,10 +143,12 @@ impl Core {
             local,
             ssh_runner,
             store: StdMutex::new(store),
+            membership: StdMutex::new(membership),
             events,
             fleet: AsyncMutex::new(FleetState {
-                order: Vec::new(),
+                order: initial_order,
                 sessions: HashMap::new(),
+                bg_trackers: HashMap::new(),
                 archived_recent: Vec::new(),
                 archived_runtimes: HashMap::new(),
                 ssh_hosts,
@@ -185,6 +208,7 @@ pub(crate) struct Inner {
     local: LocalHostProvider,
     ssh_runner: Arc<dyn SshRunner>,
     store: StdMutex<ClientStore>,
+    membership: StdMutex<SidebarMembershipStore>,
     events: broadcast::Sender<Value>,
     fleet: AsyncMutex<FleetState>,
     snapshots: StdMutex<HashMap<String, SessionViewSnapshot>>,
@@ -226,9 +250,20 @@ struct SessionRuntime {
     artifacts: Vec<ArtifactEntry>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct BackgroundTracker {
+    initialized: bool,
+    last_cursor: String,
+    last_raw_index: Option<u64>,
+    was_turn_in_flight: bool,
+    unread_completion: bool,
+    last_turn_error: Option<String>,
+}
+
 struct FleetState {
     order: Vec<String>,
     sessions: HashMap<String, SessionRuntime>,
+    bg_trackers: HashMap<String, BackgroundTracker>,
     archived_recent: Vec<ArchivedSessionEntry>,
     archived_runtimes: HashMap<String, SessionRuntime>,
     ssh_hosts: Vec<SshHostConfig>,
@@ -249,6 +284,7 @@ impl FleetState {
 
     fn remove_session(&mut self, key: &str) {
         self.sessions.remove(key);
+        self.bg_trackers.remove(key);
         self.order.retain(|existing| existing != key);
     }
 }
@@ -261,11 +297,6 @@ struct SubscriptionEntry {
 struct SessionConnection {
     client: Arc<DaemonClient>,
     tunnel: Option<LocalTunnel>,
-}
-
-struct ShutdownVerification {
-    outcome: ArchiveStopOutcome,
-    detail: Option<String>,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -506,6 +537,19 @@ fn runtime_from_archived(entry: &ArchivedSessionEntry) -> SessionRuntime {
     }
 }
 
+fn daemon_signature(runtime: &SessionRuntime) -> Option<String> {
+    if runtime.summary.lifecycle != SessionLifecycleState::Live {
+        return None;
+    }
+    match &runtime.record {
+        Some(record) => Some(format!(
+            "pid={:?};tok={:?};port={:?};start={:?}",
+            record.pid, record.process_start_token, record.port, record.started_at
+        )),
+        None => Some("live:no-record".to_string()),
+    }
+}
+
 fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
     let was_live = existing.summary.lifecycle == SessionLifecycleState::Live;
     let now_live = discovered.summary.lifecycle == SessionLifecycleState::Live;
@@ -524,6 +568,17 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             }
             if existing.summary.title.is_empty() {
                 existing.summary.title = discovered.summary.title;
+            }
+            if discovered.summary.activity.discreet_error.is_some() {
+                existing.summary.activity.discreet_error =
+                    discovered.summary.activity.discreet_error;
+                existing.summary.archive_risk = discovered.summary.archive_risk;
+            }
+            if let WarmCacheStatus::Warm { expires_at_ms, .. } = &existing.summary.warm_cache {
+                if *expires_at_ms <= now_ms() {
+                    existing.summary.warm_cache =
+                        WarmCacheStatus::UnknownOrCold { pause_reason: None };
+                }
             }
         }
         (false, false) => {
@@ -546,8 +601,299 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
     }
 }
 
+fn kind_tag_for_wire(kind: &InterrogativeType) -> InterrogativeKindTag {
+    match kind {
+        InterrogativeType::AskUserQuestion => InterrogativeKindTag::AskUserQuestion,
+        InterrogativeType::Permission => InterrogativeKindTag::Permission,
+        InterrogativeType::PlanHandoff => InterrogativeKindTag::PlanHandoff,
+        InterrogativeType::GoalProposal => InterrogativeKindTag::GoalProposal,
+        InterrogativeType::Confirmation => InterrogativeKindTag::Confirmation,
+        InterrogativeType::Clarification => InterrogativeKindTag::Clarification,
+        InterrogativeType::Capability => InterrogativeKindTag::Capability,
+        InterrogativeType::Unknown(_) => InterrogativeKindTag::Unknown,
+    }
+}
+
+fn summarize_systemic_failure(value: &Value) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let map = value.as_object()?;
+    if map.is_empty() {
+        return None;
+    }
+    if map.contains_key("revision") && !map.contains_key("message") && !map.contains_key("error") {
+        return map
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    for key in ["reason", "message", "summary", "error", "kind"] {
+        if let Some(s) = map.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+struct BackgroundPollOutcome {
+    session_key: String,
+    title: Option<String>,
+    starred: Option<bool>,
+    activity: SessionActivitySummary,
+    archive_risk: ArchiveRiskSummary,
+    tracker: BackgroundTracker,
+}
+
+async fn poll_single_unsubscribed_session(
+    inner: Arc<Inner>,
+    runtime: SessionRuntime,
+    mut tracker: BackgroundTracker,
+) -> Option<BackgroundPollOutcome> {
+    let session_key = runtime.summary.session_key.clone();
+    if runtime.record.as_ref().and_then(|r| r.port).is_none() || runtime.token.is_none() {
+        return None;
+    }
+    let connection = match tokio::time::timeout(
+        Duration::from_millis(1200),
+        connect_runtime(&inner, &runtime),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            let mut activity = runtime.summary.activity.clone();
+            activity.discreet_error = Some(err.message);
+            return Some(BackgroundPollOutcome {
+                session_key,
+                title: None,
+                starred: None,
+                activity,
+                archive_risk: ArchiveRiskSummary {
+                    requires_double_confirm: true,
+                    at_risk_items: vec!["inaccessible daemon (active work unverified)".to_string()],
+                },
+                tracker,
+            });
+        }
+        Err(_) => return None,
+    };
+
+    let client = connection.client.clone();
+    let _tunnel = connection.tunnel;
+    let fetched = tokio::time::timeout(Duration::from_millis(1500), async {
+        tokio::join!(client.get_sync(), client.get_state(), client.get_jobs())
+    })
+    .await;
+
+    let Ok((sync_res, state_res, jobs_res)) = fetched else {
+        return None;
+    };
+
+    let (Ok(sync), Ok(state)) = (sync_res, state_res) else {
+        return None;
+    };
+
+    let turn_in_flight = state.value.turn_in_flight || sync.value.turn.is_some();
+
+    let waiting_interrogative = sync
+        .value
+        .interrogatives
+        .first()
+        .map(|item| WaitingInterrogativeSummary {
+            id: item.interrogative_id.clone(),
+            kind: kind_tag_for_wire(&item.preview.kind),
+            summary: Some(item.preview.display.clone()).filter(|s| !s.is_empty()),
+        })
+        .or_else(|| {
+            state
+                .value
+                .pending_interrogatives
+                .first()
+                .and_then(|event| match event {
+                    DaemonEvent::AskUserQuestion(ev) => Some(WaitingInterrogativeSummary {
+                        id: ev.interrogative_id.clone(),
+                        kind: InterrogativeKindTag::AskUserQuestion,
+                        summary: ev
+                            .payload
+                            .questions
+                            .first()
+                            .map(|q| q.question.clone())
+                            .filter(|s| !s.is_empty()),
+                    }),
+                    DaemonEvent::Interrogative(ev) => Some(WaitingInterrogativeSummary {
+                        id: ev.interrogative_id.clone(),
+                        kind: kind_tag_for_wire(&ev.interrogative_type),
+                        summary: Some(ev.question.clone()).filter(|s| !s.is_empty()),
+                    }),
+                    _ => None,
+                })
+        });
+
+    let (active_job_count, active_service_count) = match &jobs_res {
+        Ok(jobs) => {
+            let mut j_count = 0u32;
+            let mut s_count = 0u32;
+            for job in jobs {
+                if job_is_active(&job.status) {
+                    if job.job_kind == "service" {
+                        s_count += 1;
+                    } else {
+                        j_count += 1;
+                    }
+                }
+            }
+            (j_count, s_count)
+        }
+        Err(_) => {
+            let mut j_count = 0u32;
+            let mut s_count = 0u32;
+            for job in &sync.value.jobs {
+                if job_is_active(&job.status) {
+                    if job.kind == "service" {
+                        s_count += 1;
+                    } else {
+                        j_count += 1;
+                    }
+                }
+            }
+            (j_count, s_count)
+        }
+    };
+
+    if !tracker.initialized {
+        let mut max_raw: Option<u64> = None;
+        if let Ok(Ok(page)) = tokio::time::timeout(
+            Duration::from_millis(800),
+            client.get_history(Some("fresh"), None, Some(200)),
+        )
+        .await
+        {
+            for item in &page.value.items {
+                max_raw = Some(max_raw.map_or(item.raw_index, |cur| cur.max(item.raw_index)));
+            }
+        }
+        tracker.initialized = true;
+        tracker.last_cursor = sync.value.cursor.clone();
+        tracker.last_raw_index = max_raw;
+        tracker.was_turn_in_flight = turn_in_flight;
+        tracker.unread_completion = sync.value.notification_count > 0;
+    } else if sync.value.cursor != tracker.last_cursor
+        || (tracker.was_turn_in_flight && !turn_in_flight)
+    {
+        let start_offset = tracker.last_raw_index.map(|idx| idx + 1);
+        let mut saw_outcome = false;
+        if let Ok(Ok(page)) = tokio::time::timeout(
+            Duration::from_millis(800),
+            client.get_history(Some("fresh"), start_offset, Some(100)),
+        )
+        .await
+        {
+            for item in &page.value.items {
+                if tracker
+                    .last_raw_index
+                    .is_some_and(|prev| item.raw_index <= prev)
+                {
+                    continue;
+                }
+                tracker.last_raw_index = Some(item.raw_index);
+                if let PublicHistoryBodyV1::TurnOutcomeV1(outcome) = &item.body {
+                    saw_outcome = true;
+                    let kind = outcome.outcome.to_ascii_lowercase();
+                    if kind == "failed" || kind == "error" {
+                        tracker.last_turn_error = Some(format!("Turn {}", outcome.outcome));
+                    } else if kind == "completed" {
+                        tracker.unread_completion = true;
+                        tracker.last_turn_error = None;
+                    } else if kind == "cancelled" {
+                        tracker.last_turn_error = None;
+                    }
+                }
+            }
+        }
+        if tracker.was_turn_in_flight && !turn_in_flight && !saw_outcome {
+            tracker.unread_completion = true;
+        }
+        tracker.last_cursor = sync.value.cursor.clone();
+        tracker.was_turn_in_flight = turn_in_flight;
+    } else {
+        tracker.was_turn_in_flight = turn_in_flight;
+    }
+
+    if turn_in_flight {
+        tracker.unread_completion = false;
+    }
+    let systemic = summarize_systemic_failure(&state.value.systemic_failure);
+    let discreet_error = systemic.or_else(|| tracker.last_turn_error.clone());
+    let unread_completion =
+        !turn_in_flight && (tracker.unread_completion || sync.value.notification_count > 0);
+
+    let mut at_risk_items = Vec::new();
+    if turn_in_flight {
+        at_risk_items.push("active turn".to_string());
+    }
+    let pending_count = sync
+        .value
+        .interrogatives
+        .len()
+        .max(state.value.pending_interrogatives.len());
+    if pending_count > 0 {
+        at_risk_items.push(format!(
+            "{pending_count} pending interrogative{}",
+            plural(pending_count)
+        ));
+    }
+    if active_job_count > 0 {
+        at_risk_items.push(format!(
+            "{active_job_count} running job{}",
+            plural(active_job_count as usize)
+        ));
+    }
+    if active_service_count > 0 {
+        at_risk_items.push(format!(
+            "{active_service_count} active service{}",
+            plural(active_service_count as usize)
+        ));
+    }
+    let archive_risk = ArchiveRiskSummary {
+        requires_double_confirm: !at_risk_items.is_empty(),
+        at_risk_items,
+    };
+
+    let title = if !state.value.session_title.trim().is_empty() {
+        Some(state.value.session_title)
+    } else {
+        sync.value.title.filter(|t| !t.trim().is_empty())
+    };
+
+    Some(BackgroundPollOutcome {
+        session_key,
+        title,
+        starred: Some(state.value.session_starred),
+        activity: SessionActivitySummary {
+            turn_in_flight,
+            active_job_count,
+            active_service_count,
+            waiting_interrogative,
+            unread_completion,
+            discreet_error,
+        },
+        archive_risk,
+        tracker,
+    })
+}
+
 async fn watch_fleet(weak: Weak<Inner>) {
-    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut interval = tokio::time::interval(Duration::from_millis(1000));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
     loop {
@@ -560,8 +906,26 @@ async fn watch_fleet(weak: Weak<Inner>) {
 }
 
 async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), RpcError> {
-    let ssh_configs = inner.fleet.lock().await.ssh_hosts.clone();
-    let local_result = inner.local.discover_sessions().await;
+    let membership_snap = inner
+        .membership
+        .lock()
+        .map(|m| m.snapshot().clone())
+        .unwrap_or_default();
+    let (ssh_configs, tracked_local_ids) = {
+        let fleet = inner.fleet.lock().await;
+        let mut tracked: HashSet<String> = membership_snap
+            .working_set
+            .iter()
+            .filter_map(|key| key.strip_prefix("local:").map(str::to_string))
+            .collect();
+        for key in fleet.sessions.keys() {
+            if let Some(id) = key.strip_prefix("local:") {
+                tracked.insert(id.to_string());
+            }
+        }
+        (fleet.ssh_hosts.clone(), tracked)
+    };
+    let local_result = inner.local.discover_active_and_tracked(&tracked_local_ids).await;
     let mut discovered: Vec<SessionRuntime> = Vec::new();
     let mut host_summaries = vec![local_host_summary()];
     let local_ok = match local_result {
@@ -605,8 +969,10 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
             }
         }
     }
+
     let mut removed_keys: Vec<String> = Vec::new();
-    let (changed_sessions, changed_hosts) = {
+    let mut admitted_keys: Vec<String> = Vec::new();
+    let (poll_targets, old_sessions, old_hosts) = {
         let mut fleet = inner.fleet.lock().await;
         let old_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
         let old_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
@@ -633,7 +999,7 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
             .iter()
             .map(|runtime| runtime.summary.session_key.clone())
             .collect();
-        let archived_keys: HashSet<String> = fleet
+        let recent_archived_keys: HashSet<String> = fleet
             .archived_recent
             .iter()
             .map(|entry| entry.session_key.clone())
@@ -645,7 +1011,7 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
                 .filter(|(key, runtime)| {
                     runtime.ssh_alias.is_none()
                         && !discovered_keys.contains(*key)
-                        && !archived_keys.contains(*key)
+                        && !recent_archived_keys.contains(*key)
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -661,7 +1027,7 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
                 .filter(|(key, runtime)| {
                     runtime.ssh_alias.as_deref() == Some(alias.as_str())
                         && !discovered_keys.contains(*key)
-                        && !archived_keys.contains(*key)
+                        && !recent_archived_keys.contains(*key)
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -670,25 +1036,124 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
                 removed_keys.push(key);
             }
         }
+
         for runtime in discovered {
             let key = runtime.summary.session_key.clone();
-            if archived_keys.contains(&key) {
+            let is_live = runtime.summary.lifecycle == SessionLifecycleState::Live;
+            let sig = daemon_signature(&runtime);
+
+            if let Some(arch) = membership_snap.archived.get(&key) {
+                let externally_relaunched =
+                    is_live && sig.is_some() && sig != arch.archived_daemon_signature;
+                if !externally_relaunched {
+                    continue;
+                }
+            } else if recent_archived_keys.contains(&key) {
                 continue;
             }
+
+            let in_working_set =
+                membership_snap.working_set.contains(&key) || fleet.sessions.contains_key(&key);
+            if !is_live && !in_working_set {
+                continue;
+            }
+
+            admitted_keys.push(key.clone());
             if let Some(existing) = fleet.sessions.get_mut(&key) {
                 merge_runtime(existing, runtime);
             } else {
-                fleet.order.push(key.clone());
+                if !fleet.order.contains(&key) {
+                    fleet.order.push(key.clone());
+                }
                 fleet.sessions.insert(key, runtime);
             }
         }
+
         let existing_keys: HashSet<String> = fleet.sessions.keys().cloned().collect();
         fleet.order.retain(|key| existing_keys.contains(key));
         fleet.hosts = host_summaries;
+
+        let subscribed_keys: HashSet<String> = inner
+            .subscriptions
+            .lock()
+            .map(|subs| subs.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let poll_targets: Vec<(SessionRuntime, BackgroundTracker)> = fleet
+            .order
+            .iter()
+            .filter(|key| !subscribed_keys.contains(*key))
+            .filter_map(|key| {
+                let rt = fleet.sessions.get(key)?;
+                if rt.summary.lifecycle != SessionLifecycleState::Live {
+                    return None;
+                }
+                let tracker = fleet.bg_trackers.get(key).cloned().unwrap_or_default();
+                Some((rt.clone(), tracker))
+            })
+            .collect();
+
+        (poll_targets, old_sessions, old_hosts)
+    };
+
+    let mut poll_outcomes = Vec::new();
+    if !poll_targets.is_empty() {
+        let mut join_set = JoinSet::new();
+        for (runtime, tracker) in poll_targets {
+            let inner_clone = inner.clone();
+            join_set.spawn(async move {
+                poll_single_unsubscribed_session(inner_clone, runtime, tracker).await
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(outcome)) = res {
+                poll_outcomes.push(outcome);
+            }
+        }
+    }
+
+    let (changed_sessions, changed_hosts, final_order) = {
+        let mut fleet = inner.fleet.lock().await;
+        let subscribed_now: HashSet<String> = inner
+            .subscriptions
+            .lock()
+            .map(|subs| subs.keys().cloned().collect())
+            .unwrap_or_default();
+
+        for outcome in poll_outcomes {
+            if subscribed_now.contains(&outcome.session_key) {
+                continue;
+            }
+            fleet
+                .bg_trackers
+                .insert(outcome.session_key.clone(), outcome.tracker);
+            if let Some(rt) = fleet.sessions.get_mut(&outcome.session_key) {
+                if rt.summary.lifecycle == SessionLifecycleState::Live {
+                    if let Some(title) = outcome.title {
+                        rt.summary.title = title;
+                    }
+                    if let Some(starred) = outcome.starred {
+                        rt.summary.starred = starred;
+                    }
+                    rt.summary.activity = outcome.activity;
+                    rt.summary.archive_risk = outcome.archive_risk;
+                }
+            }
+        }
+
         let new_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
         let new_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
-        (new_sessions != old_sessions, new_hosts != old_hosts)
+        (
+            new_sessions != old_sessions,
+            new_hosts != old_hosts,
+            fleet.order.clone(),
+        )
     };
+
+    if let Ok(mut membership) = inner.membership.lock() {
+        let _ = membership.apply_batch_updates(&admitted_keys, &removed_keys, &final_order);
+    }
+
     for key in removed_keys {
         stop_subscription(inner, &key);
         if let Ok(mut snapshots) = inner.snapshots.lock() {
@@ -706,14 +1171,30 @@ async fn refresh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(), Rpc
     Ok(())
 }
 
-fn stop_subscription(inner: &Inner, session_key: &str) {
+fn stop_subscription_returning_seed(
+    inner: &Inner,
+    session_key: &str,
+) -> Option<BackgroundTracker> {
     let entry = match inner.subscriptions.lock() {
         Ok(mut subscriptions) => subscriptions.remove(session_key),
         Err(_) => None,
-    };
-    if let Some(entry) = entry {
-        entry.task.abort();
-    }
+    }?;
+    let cursor = entry.subscriber.cursor();
+    let known = entry.subscriber.known_history_count();
+    let summary = entry.subscriber.summary();
+    entry.task.abort();
+    Some(BackgroundTracker {
+        initialized: true,
+        last_cursor: cursor,
+        last_raw_index: known.checked_sub(1).map(|n| n as u64),
+        was_turn_in_flight: summary.activity.turn_in_flight,
+        unread_completion: false,
+        last_turn_error: summary.activity.discreet_error,
+    })
+}
+
+fn stop_subscription(inner: &Inner, session_key: &str) {
+    let _ = stop_subscription_returning_seed(inner, session_key);
 }
 
 fn store_snapshot(inner: &Inner, session_key: &str, snapshot: &SessionViewSnapshot) {
@@ -1014,7 +1495,12 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
             context_usage: None,
             current_goal: None,
             notification_autodrain: false,
-            systemic_failure: None,
+            systemic_failure: runtime
+                .summary
+                .activity
+                .discreet_error
+                .as_ref()
+                .map(|msg| Value::String(msg.clone())),
         },
         catalog: SessionCatalogState {
             catalog_revision: String::new(),
@@ -1076,10 +1562,11 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             initial_prompt,
         } => {
             let runtime = if host_id == "local" {
+                let expanded = expand_tilde_local(&project_path);
                 let summary = inner
                     .local
                     .create_session(
-                        Path::new(&project_path),
+                        &expanded,
                         model.as_deref(),
                         facet.as_deref(),
                         initial_prompt.as_deref(),
@@ -1173,6 +1660,24 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             encode(ListHistoricalSessionsResponse { entries })
         }
         BridgeRequest::SubscribeSession { session_key } => {
+            {
+                let mut cleared_unread = false;
+                {
+                    let mut fleet = inner.fleet.lock().await;
+                    if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
+                        tracker.unread_completion = false;
+                    }
+                    if let Some(rt) = fleet.sessions.get_mut(&session_key) {
+                        if rt.summary.activity.unread_completion {
+                            rt.summary.activity.unread_completion = false;
+                            cleared_unread = true;
+                        }
+                    }
+                }
+                if cleared_unread {
+                    inner.emit_sessions_updated().await;
+                }
+            }
             let runtime = current_runtime(inner, &session_key).await?;
             if runtime.summary.lifecycle == SessionLifecycleState::Live {
                 let existing_snapshot = inner.subscriptions.lock().ok().and_then(|subscriptions| {
@@ -1205,7 +1710,9 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
         }
         BridgeRequest::UnsubscribeSession { session_key } => {
-            stop_subscription(inner, &session_key);
+            if let Some(seed) = stop_subscription_returning_seed(inner, &session_key) {
+                inner.fleet.lock().await.bg_trackers.insert(session_key.clone(), seed);
+            }
             if let Ok(mut snapshots) = inner.snapshots.lock() {
                 snapshots.remove(&session_key);
             }
@@ -1875,11 +2382,10 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
 
 async fn polytoken_binary_version(bin: &Path) -> String {
     let fallback = || pt_wire::TARGET_POLYTOKEN_VERSION.to_string();
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new(bin).arg("--version").output(),
-    )
-    .await;
+    let resolved = pt_fleet::resolve_executable(bin, "polytoken");
+    let mut cmd = tokio::process::Command::new(resolved);
+    pt_fleet::apply_augmented_path(&mut cmd);
+    let result = tokio::time::timeout(Duration::from_secs(2), cmd.arg("--version").output()).await;
     let Ok(Ok(output)) = result else {
         return fallback();
     };
@@ -1945,114 +2451,40 @@ async fn register_session(inner: &Arc<Inner>, runtime: SessionRuntime) -> Sessio
             fleet.archived_runtimes.remove(&token);
         }
         if fleet.sessions.contains_key(&key) {
-            fleet.sessions.insert(key, runtime);
+            fleet.sessions.insert(key.clone(), runtime);
         } else {
             fleet.order.push(key.clone());
-            fleet.sessions.insert(key, runtime);
+            fleet.sessions.insert(key.clone(), runtime);
         }
+    }
+    if let Ok(mut membership) = inner.membership.lock() {
+        let _ = membership.admit_working(&key);
     }
     inner.emit_sessions_updated().await;
     summary
 }
 
-async fn live_risk_for(client: &DaemonClient) -> Result<Option<ArchiveRiskSummary>, RpcError> {
-    let alive = match tokio::time::timeout(Duration::from_secs(2), client.get_health()).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(ClientError::Transport(_))) => false,
-        Ok(Err(_)) => true,
-        Err(_) => true,
-    };
-    if !alive {
-        return Ok(None);
-    }
-    let state = tokio::time::timeout(Duration::from_secs(3), client.get_state())
-        .await
-        .map_err(|_| rpc_error("timeout", "state query timed out"))?
-        .map_err(client_error_to_rpc)?;
-    let jobs = tokio::time::timeout(Duration::from_secs(3), client.get_jobs())
-        .await
-        .map_err(|_| rpc_error("timeout", "jobs query timed out"))?
-        .map_err(client_error_to_rpc)?;
-    let mut at_risk_items = Vec::new();
-    if state.value.turn_in_flight {
-        at_risk_items.push("active turn".to_string());
-    }
-    let pending = state.value.pending_interrogatives.len();
-    if pending > 0 {
-        at_risk_items.push(format!(
-            "{pending} pending interrogative{}",
-            plural(pending)
-        ));
-    }
-    let active_jobs = jobs
-        .iter()
-        .filter(|job| job_is_active(&job.status) && job.job_kind != "service")
-        .count();
-    if active_jobs > 0 {
-        at_risk_items.push(format!("{active_jobs} running job{}", plural(active_jobs)));
-    }
-    let active_services = jobs
-        .iter()
-        .filter(|job| job_is_active(&job.status) && job.job_kind == "service")
-        .count();
-    if active_services > 0 {
-        at_risk_items.push(format!(
-            "{active_services} active service{}",
-            plural(active_services)
-        ));
-    }
-    Ok(Some(ArchiveRiskSummary {
-        requires_double_confirm: !at_risk_items.is_empty(),
-        at_risk_items,
-    }))
-}
-
-async fn verify_shutdown(
-    client: &DaemonClient,
-    pid: Option<u32>,
-    timeout_duration: Duration,
-) -> ShutdownVerification {
-    let deadline = Instant::now() + timeout_duration;
-    let (last_health_alive, last_pid_alive) = loop {
-        let health_alive =
-            match tokio::time::timeout(Duration::from_millis(400), client.get_health()).await {
-                Ok(Ok(_)) => true,
-                Ok(Err(ClientError::Transport(_))) => false,
-                Ok(Err(_)) => true,
-                Err(_) => true,
+async fn probe_runtime_presence(
+    inner: &Arc<Inner>,
+    runtime: &SessionRuntime,
+) -> HostDaemonPresence {
+    if let Some(alias) = &runtime.ssh_alias {
+        let Ok(config) = ssh_config(inner, alias).await else {
+            return HostDaemonPresence::Unknown {
+                detail: format!("unknown SSH host configuration for {alias}"),
             };
-        let pid_alive = pid.map(process_alive).unwrap_or(false);
-        if !health_alive && !pid_alive {
-            return ShutdownVerification {
-                outcome: ArchiveStopOutcome::Stopped,
-                detail: None,
-            };
-        }
-        if Instant::now() >= deadline {
-            break (health_alive, pid_alive);
-        }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-    };
-    if last_health_alive {
-        let detail = match pid {
-            Some(pid) => format!("daemon still responds to /health after terminate (pid {pid})"),
-            None => "daemon still responds to /health after terminate".to_string(),
         };
-        ShutdownVerification {
-            outcome: ArchiveStopOutcome::StopFailed,
-            detail: Some(detail),
-        }
+        let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+        let known_pid = runtime.record.as_ref().and_then(|r| r.pid);
+        provider
+            .check_remote_daemon_presence(&runtime.summary.session_id, known_pid)
+            .await
     } else {
-        let detail = match pid {
-            Some(pid) if last_pid_alive => {
-                format!("daemon /health stopped responding but process {pid} is still alive")
-            }
-            _ => "daemon shutdown could not be verified".to_string(),
-        };
-        ShutdownVerification {
-            outcome: ArchiveStopOutcome::StopUncertain,
-            detail: Some(detail),
-        }
+        inspect_local_daemon_presence(
+            runtime.session_dir.as_deref(),
+            runtime.record.as_ref(),
+        )
+        .await
     }
 }
 
@@ -2062,102 +2494,135 @@ async fn archive_session(
     confirmed_active_work: bool,
 ) -> Result<ArchiveSessionResponse, RpcError> {
     let runtime = current_runtime(inner, session_key).await?;
-    let connection = match connect_runtime(inner, &runtime).await {
-        Ok(connection) => Some(connection),
-        Err(error) if error.code == "session_not_live" => None,
-        Err(error) => return Err(error),
+    let archived_sig = daemon_signature(&runtime);
+    let connection_res = match connect_runtime(inner, &runtime).await {
+        Ok(connection) => Ok(Some(connection)),
+        Err(error) if error.code == "session_not_live" => Ok(None),
+        Err(error) => Err(error.message),
     };
-    let (stop_outcome, stop_detail) = match &connection {
-        Some(connection) => match live_risk_for(&connection.client).await? {
-            None => (ArchiveStopOutcome::Stopped, None),
-            Some(risk) => {
-                if !confirmed_active_work && risk.requires_double_confirm {
-                    let session = {
-                        let mut fleet = inner.fleet.lock().await;
-                        if let Some(entry) = fleet.sessions.get_mut(session_key) {
-                            entry.summary.archive_risk = risk.clone();
-                            entry.summary.clone()
-                        } else {
-                            let mut summary = runtime.summary.clone();
-                            summary.archive_risk = risk.clone();
-                            summary
-                        }
-                    };
-                    inner.emit_sessions_updated().await;
-                    return Ok(ArchiveSessionResponse::ActiveWorkUnconfirmed {
-                        reason: ArchiveRejectReason::ActiveWorkUnconfirmed,
-                        archive_risk: risk,
-                        session,
-                    });
-                }
-                let terminate_error = match tokio::time::timeout(
-                    Duration::from_secs(3),
-                    connection.client.terminate(),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => None,
-                    Ok(Err(error)) => Some(error.to_string()),
-                    Err(_) => Some("terminate request timed out".to_string()),
-                };
-                let pid = if runtime.ssh_alias.is_some() {
-                    None
-                } else {
-                    runtime.record.as_ref().and_then(|record| record.pid)
-                };
-                let verification =
-                    verify_shutdown(&connection.client, pid, Duration::from_secs(5)).await;
-                let detail = match verification.outcome {
-                    ArchiveStopOutcome::Stopped => None,
-                    _ => match (verification.detail, terminate_error) {
-                        (Some(detail), Some(error)) => {
-                            Some(format!("{detail}; terminate error: {error}"))
-                        }
-                        (Some(detail), None) => Some(detail),
-                        (None, Some(error)) => Some(error),
-                        (None, None) => None,
-                    },
-                };
-                (verification.outcome, detail)
-            }
+    let client_arg: Result<Option<&DaemonClient>, String> = match &connection_res {
+        Ok(Some(conn)) => Ok(Some(conn.client.as_ref())),
+        Ok(None) => Ok(None),
+        Err(msg) => Err(msg.clone()),
+    };
+
+    let decision = execute_archive_decision(
+        client_arg,
+        confirmed_active_work,
+        Duration::from_secs(5),
+        || {
+            let inner_ref = inner.clone();
+            let runtime_ref = runtime.clone();
+            async move { probe_runtime_presence(&inner_ref, &runtime_ref).await }
         },
-        None => (ArchiveStopOutcome::Stopped, None),
-    };
-    drop(connection);
-    let undo_token = uuid::Uuid::new_v4().to_string();
-    let summary = runtime.summary.clone();
-    let archived = ArchivedSessionEntry {
-        undo_token: undo_token.clone(),
-        session_key: summary.session_key.clone(),
-        host_id: summary.host_id.clone(),
-        session_id: summary.session_id.clone(),
-        project_path: summary.project_path.clone(),
-        project_name: summary.project_name.clone(),
-        title: summary.title.clone(),
-        archived_at_ms: now_ms(),
-        stop_outcome,
-        stop_detail,
-    };
-    let response = {
-        let mut fleet = inner.fleet.lock().await;
-        let removed = fleet.sessions.remove(session_key);
-        fleet.order.retain(|key| key != session_key);
-        fleet.archived_recent.insert(0, archived.clone());
-        fleet
-            .archived_runtimes
-            .insert(undo_token, removed.unwrap_or(runtime));
-        ArchiveSessionResponse::Accepted {
-            archived,
-            sessions: fleet.sessions_vec(),
-            archived_recent: fleet.archived_recent.clone(),
+    )
+    .await;
+
+    drop(connection_res);
+
+    match decision {
+        ArchiveDecision::RejectUnconfirmed {
+            risk,
+            discreet_error,
+        } => {
+            let session = {
+                let mut fleet = inner.fleet.lock().await;
+                if let Some(entry) = fleet.sessions.get_mut(session_key) {
+                    entry.summary.archive_risk = risk.clone();
+                    if let Some(err) = discreet_error {
+                        entry.summary.activity.discreet_error = Some(err);
+                    }
+                    entry.summary.clone()
+                } else {
+                    let mut summary = runtime.summary.clone();
+                    summary.archive_risk = risk.clone();
+                    if let Some(err) = discreet_error {
+                        summary.activity.discreet_error = Some(err);
+                    }
+                    summary
+                }
+            };
+            inner.emit_sessions_updated().await;
+            Ok(ArchiveSessionResponse::ActiveWorkUnconfirmed {
+                reason: ArchiveRejectReason::ActiveWorkUnconfirmed,
+                archive_risk: risk,
+                session,
+            })
         }
-    };
-    stop_subscription(inner, session_key);
-    if let Ok(mut snapshots) = inner.snapshots.lock() {
-        snapshots.remove(session_key);
+        ArchiveDecision::StopNotConfirmed { outcome, detail } => {
+            let response = {
+                let mut fleet = inner.fleet.lock().await;
+                if let Some(entry) = fleet.sessions.get_mut(session_key) {
+                    entry.summary.activity.discreet_error = Some(detail.clone());
+                    entry.summary.archive_risk = ArchiveRiskSummary {
+                        requires_double_confirm: true,
+                        at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
+                    };
+                }
+                let summary = runtime.summary.clone();
+                let archived = ArchivedSessionEntry {
+                    undo_token: String::new(),
+                    session_key: summary.session_key,
+                    host_id: summary.host_id,
+                    session_id: summary.session_id,
+                    project_path: summary.project_path,
+                    project_name: summary.project_name,
+                    title: summary.title,
+                    archived_at_ms: now_ms(),
+                    stop_outcome: outcome,
+                    stop_detail: Some(detail),
+                };
+                ArchiveSessionResponse::Accepted {
+                    archived,
+                    sessions: fleet.sessions_vec(),
+                    archived_recent: fleet.archived_recent.clone(),
+                }
+            };
+            inner.emit_sessions_updated().await;
+            Ok(response)
+        }
+        ArchiveDecision::ArchivedStopped => {
+            let undo_token = uuid::Uuid::new_v4().to_string();
+            let archived_at_ms = now_ms();
+            let summary = runtime.summary.clone();
+            let archived = ArchivedSessionEntry {
+                undo_token: undo_token.clone(),
+                session_key: summary.session_key.clone(),
+                host_id: summary.host_id.clone(),
+                session_id: summary.session_id.clone(),
+                project_path: summary.project_path.clone(),
+                project_name: summary.project_name.clone(),
+                title: summary.title.clone(),
+                archived_at_ms,
+                stop_outcome: ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            };
+            if let Ok(mut membership) = inner.membership.lock() {
+                let _ = membership.record_archived(session_key, archived_sig, archived_at_ms);
+            }
+            let response = {
+                let mut fleet = inner.fleet.lock().await;
+                let removed = fleet.sessions.remove(session_key);
+                fleet.bg_trackers.remove(session_key);
+                fleet.order.retain(|key| key != session_key);
+                fleet.archived_recent.insert(0, archived.clone());
+                fleet
+                    .archived_runtimes
+                    .insert(undo_token, removed.unwrap_or(runtime));
+                ArchiveSessionResponse::Accepted {
+                    archived,
+                    sessions: fleet.sessions_vec(),
+                    archived_recent: fleet.archived_recent.clone(),
+                }
+            };
+            stop_subscription(inner, session_key);
+            if let Ok(mut snapshots) = inner.snapshots.lock() {
+                snapshots.remove(session_key);
+            }
+            inner.emit_sessions_updated().await;
+            Ok(response)
+        }
     }
-    inner.emit_sessions_updated().await;
-    Ok(response)
 }
 
 async fn undo_archive_session(
@@ -2203,6 +2668,9 @@ async fn undo_archive_session(
             archived_recent: fleet.archived_recent.clone(),
         }
     };
+    if let Ok(mut membership) = inner.membership.lock() {
+        let _ = membership.admit_working(&response.restored_session.session_key);
+    }
     stop_subscription(inner, &response.restored_session.session_key);
     if let Ok(mut snapshots) = inner.snapshots.lock() {
         snapshots.remove(&response.restored_session.session_key);
@@ -2695,46 +3163,6 @@ fn absolute_path(path: &Path) -> PathBuf {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     }
-}
-
-fn plural(count: usize) -> &'static str {
-    if count == 1 {
-        ""
-    } else {
-        "s"
-    }
-}
-
-fn job_is_active(status: &str) -> bool {
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "running"
-            | "queued"
-            | "reserved"
-            | "pending"
-            | "starting"
-            | "reconnecting"
-            | "in_progress"
-            | "stopping"
-    )
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if result == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_alive(pid: u32) -> bool {
-    let _ = pid;
-    true
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {

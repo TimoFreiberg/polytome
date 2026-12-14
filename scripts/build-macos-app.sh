@@ -4,11 +4,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 
-echo "==> Building SolidJS frontend bundle (PT_GUI_FEEDBACK=${PT_GUI_FEEDBACK:-1})..."
-PT_GUI_FEEDBACK="${PT_GUI_FEEDBACK:-1}" pnpm --dir "$ROOT/ui" build
+FEEDBACK_FLAG="${PT_GUI_FEEDBACK:-1}"
+echo "==> Building SolidJS frontend bundle (PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
+PT_GUI_FEEDBACK="$FEEDBACK_FLAG" pnpm --dir "$ROOT/ui" build
 
-echo "==> Building release Rust binaries (pt-tauri, pt-headless-host, pt-check-compat)..."
-CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p pt-tauri -p pt-headless-host -p pt-wire
+echo "==> Building release Rust binaries (pt-tauri, pt-headless-host, pt-check-compat; PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
+PT_GUI_FEEDBACK="$FEEDBACK_FLAG" CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p pt-tauri -p pt-headless-host -p pt-wire
 
 APP_NAME="Polytoken GUI.app"
 BUNDLE_DIR="$TARGET_DIR/release/bundle/macos/$APP_NAME"

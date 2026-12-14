@@ -15,12 +15,19 @@ import {
   CornerDownLeft,
 } from "lucide-solid";
 import type { Live } from "./live";
-import type { SessionViewSnapshot, BridgeRequest } from "./bridge-contract";
-import { local, persist } from "./model";
+import type { SessionViewSnapshot } from "./bridge-contract";
+import { local } from "./model";
 import type { StripActions } from "./Strip";
 import { Point, type Reference, serialize } from "./point";
-type Image = { media_type: string; data_base64: string };
-type Draft = { parts: (string | Reference)[]; images: Image[] };
+import {
+  cancelDraftSubmission,
+  reconcileAcceptedDraft,
+  recordDraftEdit,
+  recordDraftSubmission,
+  registerMountedDraftEditor,
+  type DraftImage,
+  type DraftPayload,
+} from "./drafts";
 export function Composer(p: {
   client: Live;
   view: SessionViewSnapshot;
@@ -28,14 +35,14 @@ export function Composer(p: {
 }) {
   const id = p.view.session_key,
     key = "draft:" + id,
-    initial = local<Draft>(key, { parts: [], images: [] }),
-    call = p.client.call;
+    initial = local<DraftPayload>(key, { parts: [], images: [] }),
+    call = p.client.call,
+    writeDraftStore = (sessionKey: string, value: DraftPayload | null) =>
+      p.client.putStore("prompt_drafts", sessionKey, value);
   let el!: HTMLDivElement,
     file!: HTMLInputElement,
-    range: Range | undefined,
-    revision = 0,
-    mirror: number | undefined;
-  const [images, setImages] = createSignal(initial.images),
+    range: Range | undefined;
+  const [images, setImages] = createSignal<DraftImage[]>(initial.images),
     [status, info] = createSignal(""),
     [sending, wait] = createSignal(false),
     [suggestions, suggest] = createSignal<string[]>([]),
@@ -90,7 +97,7 @@ export function Composer(p: {
     return e;
   }
   function parts() {
-    const list: Draft["parts"] = [];
+    const list: DraftPayload["parts"] = [];
     function read(n: Node) {
       if (n.nodeType === 3) list.push(n.textContent || "");
       else if (
@@ -107,23 +114,26 @@ export function Composer(p: {
     el.childNodes.forEach(read);
     return list;
   }
-  function save() {
-    revision++;
-    let value = { parts: parts(), images: images() };
+  function syncContent(): DraftPayload {
+    const value: DraftPayload = { parts: parts(), images: images() };
     update(
       value.parts
         .map((i) => (typeof i === "string" ? i : serialize(i)))
         .join(""),
     );
-    if (!persist(key, value))
+    return value;
+  }
+  function save() {
+    const value = syncContent();
+    if (!recordDraftEdit(id, value, writeDraftStore))
       info("Could not save this draft locally. Keep this view open.");
-    clearTimeout(mirror);
-    mirror = window.setTimeout(() => {
-      const empty = !value.parts.length && !value.images.length;
-      void p.client
-        .putStore("prompt_drafts", id, empty ? null : value)
-        .catch(() => {});
-    }, 160);
+  }
+  function clearMounted() {
+    if (el) el.replaceChildren();
+    range = undefined;
+    refs.clear();
+    setImages([]);
+    update("");
   }
   function remember() {
     let sel = getSelection();
@@ -158,12 +168,15 @@ export function Composer(p: {
     range = r.cloneRange();
   }
   onMount(() => {
-    onCleanup(() => clearTimeout(mirror));
-    for (let part of initial.parts)
+    const unregister = registerMountedDraftEditor(id, clearMounted);
+    onCleanup(unregister);
+    const current = local<DraftPayload>(key, { parts: [], images: [] });
+    setImages(current.images);
+    for (let part of current.parts)
       el.append(
         typeof part === "string" ? document.createTextNode(part) : chip(part),
       );
-    save();
+    syncContent();
     document.addEventListener("selectionchange", remember);
     onCleanup(() => document.removeEventListener("selectionchange", remember));
   });
@@ -368,15 +381,19 @@ export function Composer(p: {
   }
   async function send() {
     if (sending()) return;
-    save();
-    const text = content().trim(),
-      at = revision;
+    syncContent();
+    const text = content().trim();
     if (!text && !images().length) return;
+    const draft = crypto.randomUUID();
+    recordDraftSubmission(id, draft);
     wait(true);
     info("");
     try {
       if (text.startsWith("/")) {
-        if (!(await command(text))) return;
+        if (!(await command(text))) {
+          cancelDraftSubmission(id, draft);
+          return;
+        }
       } else if (text.startsWith("!")) {
         let result = await call({
           type: "run_local_shell",
@@ -385,28 +402,24 @@ export function Composer(p: {
         });
         info(result.stdout + result.stderr);
       } else {
-        const draft = crypto.randomUUID(),
-          ack = await call({
-            type: "send_prompt",
-            session_key: id,
-            client_draft_id: draft,
-            text,
-            images: images(),
-          });
+        const ack = await call({
+          type: "send_prompt",
+          session_key: id,
+          client_draft_id: draft,
+          text,
+          images: images(),
+        });
         if (
           ack.client_draft_id !== draft ||
           !["accepted", "queued"].includes(ack.disposition)
-        )
+        ) {
+          cancelDraftSubmission(id, draft);
           throw Error("Unconfirmed prompt. Check the session before retrying.");
+        }
       }
-      if (revision === at && el.isConnected) {
-        el.replaceChildren();
-        range = undefined;
-        refs.clear();
-        setImages([]);
-        save();
-      }
+      reconcileAcceptedDraft(id, draft, writeDraftStore);
     } catch (e) {
+      cancelDraftSubmission(id, draft);
       info(String(e));
     } finally {
       wait(false);

@@ -1,12 +1,52 @@
-//! Durable client store persisted under the application state directory.
+//! Durable client store and sidebar membership store persisted under the state directory.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use pt_bridge::{
     ClientStoreNamespace, ClientStoreSnapshot, PartialClientPreferences, SshHostConfig,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+fn atomic_write_0600(target_path: &Path, label: &str, bytes: &[u8]) -> Result<()> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{label} path has no parent directory"))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create state directory {}", parent.display()))?;
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("store.json");
+    let temp_path = parent.join(format!(
+        "{file_name}.tmp-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&temp_path, bytes)
+        .with_context(|| format!("write temporary {label} {}", temp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) =
+            std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error)
+                .with_context(|| format!("chmod {label} {}", temp_path.display()));
+        }
+    }
+    if let Ok(file) = std::fs::File::open(&temp_path) {
+        let _ = file.sync_all();
+    }
+    if let Err(error) = std::fs::rename(&temp_path, target_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error)
+            .with_context(|| format!("replace {label} {}", target_path.display()));
+    }
+    Ok(())
+}
 
 /// Loads and atomically persists `client-store.json` in the state directory.
 pub struct ClientStore {
@@ -78,39 +118,132 @@ impl ClientStore {
     }
 
     fn save(&self) -> Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("client store path has no parent directory"))?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create state directory {}", parent.display()))?;
         let bytes =
             serde_json::to_vec_pretty(&self.snapshot).context("serialize client store snapshot")?;
-        let temp_path = parent.join(format!(
-            "client-store.json.tmp-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::write(&temp_path, &bytes)
-            .with_context(|| format!("write temporary client store {}", temp_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(error) =
-                std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
-            {
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(error)
-                    .with_context(|| format!("chmod client store {}", temp_path.display()));
+        atomic_write_0600(&self.path, "client store", &bytes)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchivedMembershipEntry {
+    #[serde(default)]
+    pub archived_daemon_signature: Option<String>,
+    #[serde(default)]
+    pub archived_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidebarMembershipSnapshot {
+    #[serde(default)]
+    pub working_order: Vec<String>,
+    #[serde(default)]
+    pub working_set: BTreeSet<String>,
+    #[serde(default)]
+    pub archived: BTreeMap<String, ArchivedMembershipEntry>,
+}
+
+/// Durable sidebar working-set and archive membership persisted separately from short-lived Undo.
+pub struct SidebarMembershipStore {
+    path: PathBuf,
+    snapshot: SidebarMembershipSnapshot,
+}
+
+impl SidebarMembershipStore {
+    pub fn load(state_dir: &Path) -> Result<Self> {
+        let path = state_dir.join("sidebar-membership.json");
+        let snapshot = match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .with_context(|| format!("parse sidebar membership {}", path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                SidebarMembershipSnapshot::default()
             }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read sidebar membership {}", path.display()));
+            }
+        };
+        Ok(Self { path, snapshot })
+    }
+
+    pub fn snapshot(&self) -> &SidebarMembershipSnapshot {
+        &self.snapshot
+    }
+
+    pub fn admit_working(&mut self, session_key: &str) -> Result<()> {
+        let before = self.snapshot.clone();
+        self.snapshot.archived.remove(session_key);
+        self.snapshot.working_set.insert(session_key.to_string());
+        if !self.snapshot.working_order.iter().any(|k| k == session_key) {
+            self.snapshot.working_order.push(session_key.to_string());
         }
-        if let Ok(file) = std::fs::File::open(&temp_path) {
-            let _ = file.sync_all();
-        }
-        if let Err(error) = std::fs::rename(&temp_path, &self.path) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error)
-                .with_context(|| format!("replace client store {}", self.path.display()));
+        if self.snapshot != before {
+            self.save()?;
         }
         Ok(())
+    }
+
+    pub fn record_archived(
+        &mut self,
+        session_key: &str,
+        daemon_signature: Option<String>,
+        archived_at_ms: i64,
+    ) -> Result<()> {
+        let before = self.snapshot.clone();
+        self.snapshot.working_set.remove(session_key);
+        self.snapshot.working_order.retain(|k| k != session_key);
+        self.snapshot.archived.insert(
+            session_key.to_string(),
+            ArchivedMembershipEntry {
+                archived_daemon_signature: daemon_signature,
+                archived_at_ms,
+            },
+        );
+        if self.snapshot != before {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn apply_batch_updates(
+        &mut self,
+        admitted: &[String],
+        removed_missing: &[String],
+        current_order: &[String],
+    ) -> Result<()> {
+        let before = self.snapshot.clone();
+        for key in removed_missing {
+            self.snapshot.working_set.remove(key);
+            self.snapshot.working_order.retain(|k| k != key);
+        }
+        for key in admitted {
+            self.snapshot.archived.remove(key);
+            self.snapshot.working_set.insert(key.clone());
+            if !self.snapshot.working_order.contains(key) {
+                self.snapshot.working_order.push(key.clone());
+            }
+        }
+        if !current_order.is_empty() || self.snapshot.working_set.is_empty() {
+            let mut next_order: Vec<String> = current_order
+                .iter()
+                .filter(|k| self.snapshot.working_set.contains(*k))
+                .cloned()
+                .collect();
+            for key in &self.snapshot.working_order {
+                if self.snapshot.working_set.contains(key) && !next_order.contains(key) {
+                    next_order.push(key.clone());
+                }
+            }
+            self.snapshot.working_order = next_order;
+        }
+        if self.snapshot != before {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.snapshot)
+            .context("serialize sidebar membership snapshot")?;
+        atomic_write_0600(&self.path, "sidebar membership", &bytes)
     }
 }
