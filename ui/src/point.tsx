@@ -1,0 +1,260 @@
+import { createSignal, onMount, onCleanup, Show } from "solid-js";
+import { keyAction } from "./keys";
+import type { Live } from "./live";
+export type Reference = {
+  title: string;
+  text: string;
+  note: string;
+  pane: string;
+  anchor?: string;
+  turn?: string;
+  selector?: string;
+  uid: string;
+};
+export function serialize(r: Reference) {
+  return (
+    "[" +
+    r.title +
+    (r.selector ? " · " + r.selector : "") +
+    "]\n" +
+    r.text
+      .split("\n")
+      .map((l) => "> " + l)
+      .join("\n") +
+    (r.note ? "\n" + r.note : "") +
+    "\n"
+  );
+}
+type Hit = { r: Reference; x: number; y: number; editing: boolean };
+export function Point(p: { client: Live; insert: (r: Reference) => void }) {
+  const [enabled, enable] = createSignal(false),
+    [hit, set] = createSignal<Hit>(),
+    [note, edit] = createSignal("");
+  let hovered: HTMLElement | undefined, ta: HTMLTextAreaElement | undefined;
+  function mode(on: boolean) {
+    enable(on);
+    document.body.classList.toggle("pointing", on);
+    hovered?.classList.remove("target");
+    document
+      .querySelectorAll<HTMLIFrameElement>("iframe[data-nonce]")
+      .forEach((f) =>
+        f.contentWindow?.postMessage(
+          { kind: "pt_point_mode", enabled: on, frame_nonce: f.dataset.nonce },
+          "*",
+        ),
+      );
+  }
+  function element(t: EventTarget | null) {
+    if (
+      !(t instanceof HTMLElement || t instanceof SVGElement) ||
+      t.closest(
+        ".pin,.compose,.overlay,[data-point],input,textarea,[contenteditable]",
+      )
+    )
+      return;
+    return (
+      t.closest<HTMLElement>(
+        "[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3",
+      ) ??
+      (p.client.boot.dev_ui_feedback_enabled
+        ? t.closest<HTMLElement>(
+            "button,.bar,.session,.drawer,.sidebar,.thread",
+          )
+        : null)
+    );
+  }
+  function inspect(el: HTMLElement, text?: string): Reference {
+    const parent = el.closest<HTMLElement>("[data-origin]"),
+      pane = el.closest<HTMLElement>("[data-pane]")?.dataset.pane || "chat";
+    const ui = !parent && p.client.boot.dev_ui_feedback_enabled;
+    const rect = el.getBoundingClientRect();
+    return {
+      uid: crypto.randomUUID(),
+      title: parent?.dataset.origin || el.title || el.tagName.toLowerCase(),
+      text: text || el.innerText || el.title,
+      pane,
+      turn: el.closest<HTMLElement>("[data-turn]")?.dataset.turn,
+      anchor: parent?.dataset.origin,
+      selector: ui
+        ? [
+            el.dataset.ptSource,
+            el.tagName.toLowerCase() +
+              "." +
+              [...el.classList].filter((x) => x !== "target").join("."),
+            [rect.x, rect.y, rect.width, rect.height].map(Math.round).join(","),
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : undefined,
+      note: "",
+    };
+  }
+  function pop(r: Reference, x: number, y: number, editing: boolean) {
+    edit("");
+    set({
+      r,
+      x: Math.max(8, Math.min(x, innerWidth - 340)),
+      y: Math.max(8, Math.min(y + 10, innerHeight - 245)),
+      editing,
+    });
+    if (editing) requestAnimationFrame(() => ta?.focus());
+  }
+  function add() {
+    const h = hit();
+    if (!h) return;
+    p.insert({ ...h.r, note: note() });
+    set();
+    mode(false);
+  }
+  function hover(e: PointerEvent) {
+    if (!enabled() || hit()) return;
+    hovered?.classList.remove("target");
+    hovered = element(e.target) ?? undefined;
+    hovered?.classList.add("target");
+  }
+  function click(e: MouseEvent) {
+    if ((e.target as Element).closest(".pin,[data-point]")) return;
+    if (hit()?.editing) {
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      ta?.focus();
+      return;
+    }
+    if (enabled()) {
+      const el = element(e.target);
+      if (!el) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      pop(inspect(el), e.clientX, e.clientY, true);
+    }
+  }
+  function select(e: MouseEvent) {
+    if (enabled() || (e.target as Element).closest(".pin")) return;
+    set();
+    const sel = getSelection(),
+      el = element(e.target);
+    if (!el || !sel?.toString().trim() || !el.closest(".pane")) return;
+    pop(inspect(el, sel.toString()), e.clientX, e.clientY, false);
+  }
+  function key(e: KeyboardEvent) {
+    const a = keyAction(e);
+    if (e.key === "Escape" && (hit() || enabled())) {
+      set();
+      mode(false);
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    if (a === "annotate") {
+      e.preventDefault();
+      mode(!enabled());
+    }
+    if (a === "refer") {
+      if (!hit()) {
+        const sel = getSelection(),
+          el = element(sel?.anchorNode?.parentElement || null);
+        if (el && sel?.toString())
+          pop(inspect(el, sel.toString()), 20, 20, false);
+      }
+      if (hit()) {
+        e.preventDefault();
+        add();
+      }
+    }
+  }
+  function msg(e: MessageEvent) {
+    if (!enabled() || e.data?.kind !== "pt_sandbox_point" || hit()) return;
+    const frame = Array.from(
+      document.querySelectorAll<HTMLIFrameElement>("iframe[data-nonce]"),
+    ).find(
+      (f) =>
+        f.contentWindow === e.source &&
+        f.dataset.nonce &&
+        f.dataset.nonce === e.data.frame_nonce,
+    );
+    if (!frame) return;
+    const b = frame.getBoundingClientRect(),
+      data = e.data;
+    pop(
+      {
+        ...inspect(frame),
+        title: frame.title,
+        text: String(data.text_quote ?? "").slice(0, 20000),
+        selector: String(data.selector ?? data.tag).slice(0, 500),
+      },
+      b.x + (Number(data.rect?.x) || 0),
+      b.y + (Number(data.rect?.y) || 0),
+      true,
+    );
+  }
+  const toggle = () => mode(!enabled());
+  onMount(() => {
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("message", msg);
+    window.addEventListener("click", click, true);
+    window.addEventListener("pointerover", hover);
+    window.addEventListener("mouseup", select);
+    window.addEventListener("pt-point", toggle);
+    onCleanup(() => {
+      mode(false);
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("message", msg);
+      window.removeEventListener("click", click, true);
+      window.removeEventListener("pointerover", hover);
+      window.removeEventListener("mouseup", select);
+      window.removeEventListener("pt-point", toggle);
+    });
+  });
+  return (
+    <Show when={hit()}>
+      {(h) => (
+        <div class="pin" style={{ left: h().x + "px", top: h().y + "px" }}>
+          <Show
+            when={h().editing}
+            fallback={
+              <div class="row">
+                <button onClick={add}>Add to prompt</button>
+                <button onClick={() => pop(h().r, h().x, h().y, true)}>
+                  Comment
+                </button>
+              </div>
+            }
+          >
+            <div class="truncate">{h().r.title}</div>
+            <textarea
+              aria-label="Reference comment"
+              ref={ta}
+              placeholder="Add a comment…"
+              value={note()}
+              onInput={(e) => edit(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  !e.isComposing &&
+                  !e.repeat
+                ) {
+                  e.preventDefault();
+                  add();
+                }
+              }}
+            />
+            <div class="row">
+              <button
+                onClick={() => {
+                  mode(false);
+                  set();
+                }}
+              >
+                Cancel
+              </button>
+              <span class="fill" />
+              <button class="primary" onClick={add}>
+                Add to draft
+              </button>
+            </div>
+          </Show>
+        </div>
+      )}
+    </Show>
+  );
+}

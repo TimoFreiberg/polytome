@@ -18,7 +18,9 @@
     "solid-js": "^1.9.21"
   },
   "devDependencies": {
+    "@babel/core": "^7.29.19",
     "@playwright/test": "^1.66.0",
+    "@types/babel__core": "^7.20.5",
     "@types/node": "^26.6.12",
     "prettier": "^3.10.2",
     "typescript": "^7.0.2",

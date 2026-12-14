@@ -1,0 +1,247 @@
+// Exact Response Type Map for BridgeRequest (`artifacts/responses.ts`)
+// Maps every `BridgeRequest["type"]` to its `RpcEnvelopeResult<T>` data payload `T`.
+
+import type {
+  ArchivedSessionEntry,
+  ArchiveRiskSummary,
+  ArtifactSandboxTicket,
+  BootstrapSnapshot,
+  HistoricalSessionEntry,
+  HostSummary,
+  JjDiffDocument,
+  JobSummary,
+  SessionCatalogState,
+  SessionHeaderState,
+  SessionKey,
+  SessionSummary,
+  SessionViewSnapshot,
+  TranscriptItem,
+} from "./bridge-contract";
+
+export type TurnContentOrderItem =
+  { prose_index: number } | { group_id: string };
+
+/**
+ * Addendum to `Extract<TranscriptItem, { kind: "turn" }>`:
+ * Preserves exact interleaved order of `pre_answer_prose[prose_index]` and `activity_groups` (`group_id`).
+ */
+export interface InterleavedTurnExtension {
+  content_order?: TurnContentOrderItem[];
+}
+
+export interface CreateOrResumeSessionResponse {
+  session: SessionSummary;
+}
+
+export type ArchiveSessionResponse =
+  | {
+      accepted: true;
+      archived: ArchivedSessionEntry;
+      /** Current full working-set sessions after removal. */
+      sessions: SessionSummary[];
+      archived_recent: ArchivedSessionEntry[];
+    }
+  | {
+      /**
+       * Returned (or surfaced via RpcError code="archive_active_work_unconfirmed")
+       * when `confirmed_active_work: false` and live daemon recheck finds active turn/interrogative/job/service.
+       */
+      accepted: false;
+      reason: "active_work_unconfirmed";
+      archive_risk: ArchiveRiskSummary;
+      session: SessionSummary;
+    };
+
+export interface UndoArchiveSessionResponse {
+  restored_session: SessionSummary;
+  sessions: SessionSummary[];
+  archived_recent: ArchivedSessionEntry[];
+}
+
+export interface ListHistoricalSessionsResponse {
+  entries: HistoricalSessionEntry[];
+}
+
+export interface LoadOlderHistoryResponse {
+  session_key: SessionKey;
+  prepended_items: TranscriptItem[];
+  has_older_history: boolean;
+  oldest_history_token: string | null;
+}
+
+export interface SendPromptResponse {
+  client_draft_id: string;
+  disposition: "accepted" | "queued";
+  prompt_id?: string | null;
+  queue_item_id?: string | null;
+}
+
+export interface AckResponse {
+  applied: true;
+  queued_for_turn_boundary?: boolean;
+  header?: SessionHeaderState;
+}
+
+export interface LocalShellResponse {
+  command: string;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  timed_out?: boolean;
+}
+
+export interface McpControlResponse {
+  server_name: string;
+  state: string;
+  enabled: boolean;
+  /** Present on `oauth_start` when user needs to open or paste an OAuth URL. */
+  authorization_url?: string | null;
+  requires_manual_callback_paste?: boolean;
+  catalog?: SessionCatalogState;
+}
+
+export interface ExportSessionHtmlResponse {
+  saved_path: string;
+}
+
+export interface JobDetailResponse {
+  job: JobSummary;
+  cwd?: string | null;
+  exit_code?: number | null;
+  outcome?: string | null;
+  error?: string | null;
+  children: JobSummary[];
+  raw?: unknown;
+}
+
+export interface JobOutputResponse {
+  handle: string;
+  stream: "stdout" | "stderr";
+  content: string;
+  next_page_token?: string | null;
+  prev_page_token?: string | null;
+  is_complete: boolean;
+}
+
+export interface JobResultResponse {
+  handle: string;
+  status: string;
+  output_text?: string | null;
+  structured_result?: unknown;
+}
+
+export interface SubagentHistoryResponse {
+  handle: string;
+  model?: string | null;
+  subagent_type?: string | null;
+  status: string;
+  items: TranscriptItem[];
+}
+
+export interface SearchSessionFilesResponse {
+  entries: Array<{
+    path: string;
+    kind: "file" | "dir" | "skill" | "subagent";
+  }>;
+}
+
+export interface ReadVfsResponse {
+  path: string;
+  kind: "directory" | "file";
+  entries?: Array<{ name: string; path: string; is_dir: boolean }>;
+  content?: string | null;
+}
+
+export interface ReadLocalImageResponse {
+  path: string;
+  media_type: string;
+  data_base64: string;
+}
+
+export interface ReadAttachmentResponse {
+  artifact_id: string;
+  offset: number;
+  total_bytes?: number | null;
+  media_type?: string | null;
+  data_base64: string;
+}
+
+export interface FeedbackArtifactListResponse {
+  catalog_version: string;
+  artifacts: Array<{
+    id: string;
+    label: string;
+    size_bytes?: number | null;
+    available: boolean;
+  }>;
+}
+
+export interface LspStatusBridgeResponse {
+  active: unknown[];
+  installed: unknown[];
+  missing: unknown[];
+  failure_history?: unknown[];
+}
+
+export interface EffectiveToolsBridgeResponse {
+  facet: string;
+  model: string;
+  model_selection?: string | null;
+  plan: unknown;
+}
+
+export interface BridgeResponseMap {
+  get_bootstrap: BootstrapSnapshot;
+  configure_ssh_hosts: { hosts: HostSummary[] };
+  create_session: CreateOrResumeSessionResponse;
+  resume_session: CreateOrResumeSessionResponse;
+  archive_session: ArchiveSessionResponse;
+  undo_archive_session: UndoArchiveSessionResponse;
+  list_historical_sessions: ListHistoricalSessionsResponse;
+  subscribe_session: SessionViewSnapshot;
+  unsubscribe_session: { unsubscribed: true };
+  load_older_history: LoadOlderHistoryResponse;
+  send_prompt: SendPromptResponse;
+  dequeue_newest_prompt: AckResponse;
+  cancel_turn: AckResponse;
+  background_current_tool: { promoted_job_handle?: string | null };
+  respond_interrogative: AckResponse;
+  set_facet: AckResponse;
+  set_model: AckResponse;
+  set_model_option: AckResponse;
+  set_permission_monitor: AckResponse;
+  set_title: AckResponse;
+  toggle_star: { starred: boolean };
+  clear_context: AckResponse;
+  compact_context: { compaction_id?: string | null };
+  cancel_compact: AckResponse;
+  rewind_session: SessionViewSnapshot;
+  lsp_status: LspStatusBridgeResponse;
+  get_effective_tools: EffectiveToolsBridgeResponse;
+  goal_control: AckResponse;
+  set_autodrain: { notification_autodrain: boolean };
+  reload_daemon: { reloaded: true; warnings?: string[] };
+  reset_shell: AckResponse;
+  run_local_shell: LocalShellResponse;
+  mcp_control: McpControlResponse;
+  delete_todo: AckResponse;
+  export_session_html: ExportSessionHtmlResponse;
+  get_job_detail: JobDetailResponse;
+  get_job_output: JobOutputResponse;
+  get_job_result: JobResultResponse;
+  cancel_job: AckResponse;
+  get_subagent_history: SubagentHistoryResponse;
+  search_session_files: SearchSessionFilesResponse;
+  read_vfs: ReadVfsResponse;
+  read_local_image: ReadLocalImageResponse;
+  read_attachment: ReadAttachmentResponse;
+  open_artifact_ticket: ArtifactSandboxTicket;
+  get_jj_diff: JjDiffDocument;
+  list_feedback_artifacts: FeedbackArtifactListResponse;
+  submit_feedback_report: { submitted: true };
+  put_client_store_entry: { saved: true };
+  save_preferences: { saved: true };
+}
+
+export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =
+  BridgeResponseMap[R["type"]];

@@ -48,6 +48,9 @@ export type InterrogativeKindTag =
   | "permission"
   | "plan_handoff"
   | "goal_proposal"
+  | "confirmation"
+  | "clarification"
+  | "capability"
   | "unknown";
 
 export type WarmCacheStatus =
@@ -271,6 +274,7 @@ export type TranscriptItem =
         images_count?: number;
       } | null;
       pre_answer_prose: string[];
+      content_order?: Array<{ prose_index: number } | { group_id: string }>;
       activity_groups: DeterministicActivityGroup[];
       final_answer_markdown: string | null;
       completion: TurnCompletionState;
@@ -295,11 +299,70 @@ export type TranscriptItem =
       diagnostic: UnknownWireDiagnostic;
     };
 
+export interface AskUserQuestionOptionWire {
+  id: string;
+  label: string;
+  description: string;
+  justification?: string | null;
+}
+
+export interface AskUserQuestionItemWire {
+  id: string;
+  question: string;
+  mode: "single_select" | "multi_select" | "text";
+  allow_free_text?: boolean;
+  context?: string | null;
+  options?: AskUserQuestionOptionWire[];
+}
+
+export interface PlanHandoffContextWire {
+  plan_path: string;
+  display_path: string;
+  plan_text: string;
+  target_facet: string;
+  title: string;
+  action_labels: {
+    implement_new_context: string;
+    implement_current_context: string;
+    cancel: string;
+    refuse?: string;
+  };
+}
+
+export interface GoalProposalContextWire {
+  title: string;
+  proposed_summary: string;
+  proposed_file_path?: string | null;
+  action_labels: { accept: string; reject: string };
+}
+
+/**
+ * Exact Polytoken 0.10.3 `InterrogativeResponse` body for `respond_interrogative.response`:
+ * - `{ kind: "ask_user_question_answers", answers: Array<{ question_id: string; selected_option_ids?: string[]; free_text?: string | null }> }`
+ * - `{ kind: "plan_handoff_answer", decision: "implement_new_context" | "implement_current_context" | "cancel" | { refuse: { feedback: string } } }`
+ * - `{ kind: "permission_answer", granted: boolean, persistence_target?: "session" | "project_local" | "project" | "user_local" | "user" | null }`
+ * - `{ kind: "goal_proposal_answer", accepted: boolean }`
+ * - `{ kind: "confirmation_answer", confirmed: boolean }`
+ * - `{ kind: "clarification_choice", choice: string }` | `{ kind: "clarification_text", text: string }`
+ * - `{ kind: "capability_answer", granted: boolean }`
+ * - `{ kind: "cancel" }`
+ */
 export interface PendingInterrogative {
   id: string;
   kind: InterrogativeKindTag;
+  prompt_id?: string | null;
+  subagent_handle?: string | null;
   registered_at?: string | null;
-  /** Full typed payload straight from Polytoken's AskUserQuestionPayload / Permission / PlanHandoff / GoalProposal */
+  /** Human-readable prompt text on non-ask_user_question interrogatives (`DaemonEvent.interrogative.question`). */
+  question?: string | null;
+  /**
+   * Typed payload straight from Polytoken 0.10.3:
+   * - when `kind === "ask_user_question"`: `{ questions: AskUserQuestionItemWire[] }`
+   * - when `kind === "plan_handoff"`: `PlanHandoffContextWire`
+   * - when `kind === "goal_proposal"`: `GoalProposalContextWire`
+   * - when `kind === "permission"`: `{ question: string, permission_tool_call?: unknown, permission_candidate_rule?: unknown, permission_classifier_unsure_report?: unknown }`
+   * - when `kind === "clarification" | "confirmation" | "capability"`: `{ question: string, clarification_options?: unknown, extension_context?: unknown }`
+   */
   payload: unknown;
 }
 
@@ -541,7 +604,16 @@ export type BridgeRequest =
       instructions?: string | null;
     }
   | { type: "cancel_compact"; session_key: SessionKey; compaction_id: string }
-  | { type: "rewind_session"; session_key: SessionKey; target_id: string }
+  | {
+      type: "rewind_session";
+      session_key: SessionKey;
+      target_id?: string;
+      to_message_index?: number;
+      domains?: string[];
+      reask_question_call_id?: string;
+    }
+  | { type: "lsp_status"; session_key: SessionKey }
+  | { type: "get_effective_tools"; session_key: SessionKey; facet?: string }
   | {
       type: "goal_control";
       session_key: SessionKey;

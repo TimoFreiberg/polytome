@@ -1,3 +1,4 @@
+import { untrack } from "solid-js";
 import {
   For,
   Show,
@@ -53,6 +54,11 @@ export function Strip(p: {
     Array.from(new Set([...ids(), "chat"])).filter(pane),
   );
   const full = () => drawer() ?? (visible().length === 1 && !max());
+  const [floating, float] = createSignal(false);
+  createEffect(() => {
+    max();
+    float(false);
+  });
   let strip!: HTMLDivElement,
     drag = "",
     cleanup: (() => void) | undefined;
@@ -128,7 +134,8 @@ export function Strip(p: {
         if (a === "nextPane" || a === "prevPane")
           show(visible()[index + (a === "nextPane" ? 1 : -1)]);
         if (a === "composer") {
-          show("chat");
+          if (max() && max() !== "chat") float(!floating());
+          else show("chat");
           requestAnimationFrame(() =>
             strip.querySelector<HTMLElement>("[data-composer]")?.focus(),
           );
@@ -144,7 +151,8 @@ export function Strip(p: {
             <section
               class="pane"
               data-pane={id}
-              hidden={!!max() && max() !== id}
+              classList={{ floating: id === "chat" && floating() }}
+              hidden={!!max() && max() !== id && !(id === "chat" && floating())}
               style={{
                 "flex-basis":
                   max() || visible().length === 1
@@ -155,6 +163,15 @@ export function Strip(p: {
               }}
               onPointerDown={() => select(id)}
             >
+              <Show when={id === max() && id !== "chat"}>
+                <button
+                  class="float-button"
+                  title="Compose"
+                  onClick={() => float(!floating())}
+                >
+                  <MessageSquare />
+                </button>
+              </Show>
               <Show when={i() && !max()}>
                 <div class="resize" onPointerDown={(e) => resize(e, i())} />
               </Show>
@@ -179,7 +196,7 @@ export function Strip(p: {
                   </Show>
                 </Show>
               </div>
-              {p.renderPane(pane(id)!)}
+              {untrack(() => p.renderPane(pane(id)!))}
             </section>
           )}
         </For>

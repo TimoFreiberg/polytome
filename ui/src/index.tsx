@@ -4,6 +4,8 @@ import "./style.css";
 import { Show } from "solid-js";
 import { ArrowUp, ChevronRight, MousePointer2 } from "lucide-solid";
 const root = document.getElementById("app")!;
+import { live } from "./live";
+import { SessionPane } from "./Session";
 async function start() {
   if (import.meta.env.DEV && location.search === "?demo") {
     const { demo } = await import("./demo");
@@ -50,6 +52,34 @@ async function start() {
       ),
       root,
     );
-  } else root.textContent = "Connect to the desktop or headless host.";
+  } else {
+    const client = await live();
+    render(
+      () => (
+        <>
+          <Shell
+            client={client}
+            render={(session, pane, api) => (
+              <SessionPane
+                client={client}
+                id={session.id}
+                pane={pane}
+                api={api}
+              />
+            )}
+          />
+          <Show when={client.failure()}>
+            <div role="alert" class="toast error">
+              {client.failure()}
+              <button onClick={() => location.reload()}>Reconnect</button>
+            </div>
+          </Show>
+        </>
+      ),
+      root,
+    );
+  }
 }
-void start();
+void start().catch((e) => {
+  root.textContent = String(e);
+});

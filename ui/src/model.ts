@@ -23,6 +23,7 @@ export type Session = {
   running: boolean;
   waiting?: boolean;
   busy?: boolean;
+  risk?: string[];
   unread?: boolean;
   error?: string;
   warmUntil?: number;

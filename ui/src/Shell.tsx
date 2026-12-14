@@ -127,7 +127,9 @@ export function Shell(p: {
         note(
           "Stop and archive “" +
             x.title +
-            "”? Active work will be interrupted.",
+            "”? This stops " +
+            (x.risk?.join(", ") || "active work") +
+            ".",
           4000,
         );
         arm(x);
@@ -224,17 +226,16 @@ export function Shell(p: {
     api?.action(a);
   }
   function key(e: KeyboardEvent) {
-    if (e.isComposing) return;
+    if (e.isComposing || e.defaultPrevented) return;
     if (e.key === "Escape") {
       if (confirm() || modal() || alert()) {
         dialog();
         return;
       }
-      document
-        .querySelector<HTMLButtonElement>(
-          '[title="Close overview"],[title="Restore panes"]',
-        )
-        ?.click();
+      (
+        document.querySelector<HTMLButtonElement>('[title="Close overview"]') ??
+        document.querySelector<HTMLButtonElement>('[title="Restore panes"]')
+      )?.click();
       return;
     }
     const a = record();
@@ -504,7 +505,7 @@ export function Shell(p: {
                     go(
                       await c.start(
                         String(f.get("path")),
-                        String(f.get("host")),
+                        String(f.get("host") || "").trim() || "local",
                       ),
                     );
                   } catch (e) {
