@@ -17,6 +17,7 @@ import {
 import type { Live } from "./live";
 import type { SessionViewSnapshot } from "./bridge-contract";
 import { local, persist } from "./model";
+import { binding, pretty } from "./keys";
 import type { StripActions } from "./Strip";
 import { Point, type Reference, serialize } from "./point";
 import {
@@ -1062,7 +1063,9 @@ export function Composer(p: {
     }
     const preserved = rawBody.replace(/^\n+|\s+$/g, "");
     if (!preserved) {
-      info("Point at UI elements (⌘⇧C) or type notes first, then press ⌘⇧↵.");
+      info(
+        `Point at UI elements (${pretty(binding("annotate"))}) or type notes first, then press ⌘⇧↵.`,
+      );
       return false;
     }
     const saved = await call({
@@ -1250,14 +1253,16 @@ export function Composer(p: {
         break;
       }
       case "/theme":
-        document
-          .querySelector<HTMLButtonElement>('[title="Appearance"]')
-          ?.click();
+        window.dispatchEvent(
+          new CustomEvent("pt-ui-command", { detail: { cmd: "theme" } }),
+        );
         break;
       case "/quit":
-        document
-          .querySelector<HTMLButtonElement>(".session.chosen .archive")
-          ?.click();
+        window.dispatchEvent(
+          new CustomEvent("pt-ui-command", {
+            detail: { cmd: "archive-active" },
+          }),
+        );
         return false;
       case "/detach":
         info("Switch sessions to detach. Archive stops the daemon.");

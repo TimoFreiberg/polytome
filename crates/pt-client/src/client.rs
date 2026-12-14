@@ -335,17 +335,24 @@ fn project_job_detail(value: &Value, handle: &str) -> JobDetailResponse {
     }
 }
 
+fn shared_http_client() -> reqwest::Client {
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+    .clone()
+}
+
 impl DaemonClient {
     pub fn new(base_url: impl Into<String>, token: ZeroizingToken) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_url,
             token,
-            http,
+            http: shared_http_client(),
             correlation: Arc::new(Mutex::new(CorrelationState::default())),
         }
     }

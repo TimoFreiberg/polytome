@@ -26,7 +26,6 @@ import {
   FileText,
   GitCompare,
   ListChecks,
-  Settings2,
 } from "lucide-solid";
 import {
   type Client,
@@ -465,7 +464,6 @@ export function Strip(p: {
                   job: Terminal,
                   diff: GitCompare,
                   todos: ListChecks,
-                  tools: Settings2,
                 } as Partial<Record<string, typeof FileText>>
               )[x.kind] || FileText;
             return (

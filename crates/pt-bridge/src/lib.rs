@@ -1444,6 +1444,7 @@ pub enum BridgeEvent {
         client_draft_id: String,
         disposition: PromptDisposition,
     },
+    BridgeLagged,
 }
 
 // ============================================================================

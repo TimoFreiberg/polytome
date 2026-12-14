@@ -14,7 +14,6 @@ import type {
   JjDiffSpec,
 } from "./bridge-contract";
 import { Transcript, Markdown, Json } from "./Transcript";
-import { Controls } from "./Controls";
 import { RefreshCw, Square } from "lucide-solid";
 
 export type DocumentProps = {
@@ -524,8 +523,6 @@ function TodosDoc(p: DocumentProps) {
 
 export function Document(p: DocumentProps) {
   switch (p.pane.kind) {
-    case "tools":
-      return <Controls view={p.view} call={p.client.call} />;
     case "plan":
       return <PlanDoc {...p} />;
     case "todos":

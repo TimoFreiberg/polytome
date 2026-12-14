@@ -15,7 +15,6 @@ export type PaneKind =
   | "plan"
   | "surface"
   | "todos"
-  | "tools"
   | "details";
 export type Pane = { id: string; kind: PaneKind; title: string; body?: string };
 export const conversation: Pane = {

@@ -73,7 +73,10 @@ fn main() {
                 loop {
                     let event = match rx.recv().await {
                         Ok(v) => v,
-                        Err(RecvError::Lagged(_)) => json!({"type":"bridge_lagged"}),
+                        Err(RecvError::Lagged(_)) => {
+                            serde_json::to_value(pt_core::BridgeEvent::BridgeLagged)
+                                .unwrap_or_else(|_| json!({"type":"bridge_lagged"}))
+                        }
                         Err(RecvError::Closed) => break,
                     };
                     if window.emit("pt_event", event).is_err() {

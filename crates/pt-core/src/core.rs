@@ -158,7 +158,6 @@ impl Core {
                 ssh_hosts,
                 hosts: vec![local_host_summary()],
             }),
-            snapshots: StdMutex::new(HashMap::new()),
             subscriptions: StdMutex::new(HashMap::new()),
             sandbox: SandboxState::new(sandbox_port),
             external_url_opener: StdMutex::new(None),
@@ -238,7 +237,6 @@ pub(crate) struct Inner {
     membership: StdMutex<SidebarMembershipStore>,
     events: broadcast::Sender<Value>,
     fleet: AsyncMutex<FleetState>,
-    snapshots: StdMutex<HashMap<String, SessionViewSnapshot>>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
@@ -248,6 +246,9 @@ pub(crate) struct Inner {
 
 impl Inner {
     pub(crate) fn emit_event(&self, event: BridgeEvent) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         if let Ok(value) = serde_json::to_value(&event) {
             let _ = self.events.send(value);
         }
@@ -1046,8 +1047,8 @@ async fn commit_scope_and_collect_polls(
     ssh_host_summaries: Option<Vec<HostSummary>>,
 ) -> ScopeCommitResult {
     let mut fleet = inner.fleet.lock().await;
-    let old_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
-    let old_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
+    let old_sessions = fleet.sessions_vec();
+    let old_hosts = fleet.hosts.clone();
 
     let membership_snap = if let Ok(mut m) = inner.membership.lock() {
         let _ = m.flush_if_dirty();
@@ -1207,13 +1208,12 @@ async fn commit_scope_and_collect_polls(
         })
         .collect();
 
-    let new_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
-    let new_hosts = serde_json::to_value(&fleet.hosts).unwrap_or(Value::Null);
+    let new_sessions = fleet.sessions_vec();
     ScopeCommitResult {
         poll_targets,
         removed_keys,
         changed_sessions: new_sessions != old_sessions,
-        changed_hosts: new_hosts != old_hosts,
+        changed_hosts: fleet.hosts != old_hosts,
     }
 }
 
@@ -1241,7 +1241,7 @@ async fn run_polls_and_apply(
         return false;
     }
     let mut fleet = inner.fleet.lock().await;
-    let old_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
+    let old_sessions = fleet.sessions_vec();
     let subscribed_now: HashSet<String> = inner
         .subscriptions
         .lock()
@@ -1272,7 +1272,7 @@ async fn run_polls_and_apply(
                 .insert(outcome.session_key, outcome.tracker);
         }
     }
-    let new_sessions = serde_json::to_value(fleet.sessions_vec()).unwrap_or(Value::Null);
+    let new_sessions = fleet.sessions_vec();
     new_sessions != old_sessions
 }
 
@@ -1315,9 +1315,6 @@ async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(
     .await;
     for key in local_commit.removed_keys {
         stop_subscription(inner, &key);
-        if let Ok(mut snapshots) = inner.snapshots.lock() {
-            snapshots.remove(&key);
-        }
     }
     let local_poll_changed = run_polls_and_apply(inner, local_commit.poll_targets).await;
     if emit_changes {
@@ -1439,9 +1436,6 @@ async fn refresh_ssh_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(),
     .await;
     for key in ssh_commit.removed_keys {
         stop_subscription(inner, &key);
-        if let Ok(mut snapshots) = inner.snapshots.lock() {
-            snapshots.remove(&key);
-        }
     }
     let ssh_poll_changed = run_polls_and_apply(inner, ssh_commit.poll_targets).await;
     if emit_changes {
@@ -1485,12 +1479,6 @@ fn stop_subscription_returning_seed(
 
 fn stop_subscription(inner: &Inner, session_key: &str) {
     let _ = stop_subscription_returning_seed(inner, session_key);
-}
-
-fn store_snapshot(inner: &Inner, session_key: &str, snapshot: &SessionViewSnapshot) {
-    if let Ok(mut snapshots) = inner.snapshots.lock() {
-        snapshots.insert(session_key.to_string(), snapshot.clone());
-    }
 }
 
 async fn current_runtime(
@@ -1607,9 +1595,7 @@ async fn update_runtime_summary(
     let Some(runtime) = fleet.sessions.get_mut(session_key) else {
         return false;
     };
-    let old = serde_json::to_value(&runtime.summary).unwrap_or(Value::Null);
-    let new = serde_json::to_value(&summary).unwrap_or(Value::Null);
-    if old == new {
+    if runtime.summary == summary {
         return false;
     }
     runtime.summary = summary;
@@ -1653,7 +1639,6 @@ async fn start_live_subscription(
             }
         }
     }
-    store_snapshot(inner, session_key, &snapshot);
     let changed = update_runtime_summary(inner, session_key, summary).await;
     for event in baseline_events {
         inner.emit_event(event);
@@ -1669,9 +1654,7 @@ async fn start_live_subscription(
             let Some(inner) = weak.upgrade() else {
                 break;
             };
-            let snapshot = subscription.snapshot();
             let summary = subscription.summary();
-            store_snapshot(&inner, &key, &snapshot);
             let changed = update_runtime_summary(&inner, &key, summary).await;
             inner.emit_event(event);
             if changed {
@@ -2098,23 +2081,18 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                             .await
                             .unwrap_or(runtime);
                         let snapshot = hydrate_stopped_snapshot(&refreshed);
-                        store_snapshot(inner, &session_key, &snapshot);
                         encode(snapshot)
                     }
                     Err(error) => Err(error),
                 }
             } else {
                 let snapshot = hydrate_stopped_snapshot(&runtime);
-                store_snapshot(inner, &session_key, &snapshot);
                 encode(snapshot)
             }
         }
         BridgeRequest::UnsubscribeSession { session_key } => {
             if let Some(seed) = stop_subscription_returning_seed(inner, &session_key) {
                 inner.fleet.lock().await.bg_trackers.insert(session_key.clone(), seed);
-            }
-            if let Ok(mut snapshots) = inner.snapshots.lock() {
-                snapshots.remove(&session_key);
             }
             encode(UnsubscribeSessionResponse { unsubscribed: true })
         }
@@ -2475,7 +2453,6 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 encode(snapshot)
             } else {
                 let snapshot = hydrate_stopped_snapshot(&refreshed);
-                store_snapshot(inner, &session_key, &snapshot);
                 encode(snapshot)
             }
         }
@@ -3143,9 +3120,6 @@ async fn archive_session(
                 )
             };
             stop_subscription(inner, session_key);
-            if let Ok(mut snapshots) = inner.snapshots.lock() {
-                snapshots.remove(session_key);
-            }
             inner.emit_sessions_updated().await;
             if let Err(err) = persist_result {
                 return Err(RpcError {
@@ -3230,9 +3204,6 @@ async fn undo_archive_session(
         )
     };
     stop_subscription(inner, &response.restored_session.session_key);
-    if let Ok(mut snapshots) = inner.snapshots.lock() {
-        snapshots.remove(&response.restored_session.session_key);
-    }
     inner.emit_sessions_updated().await;
     if let Err(err) = persist_result {
         return Err(RpcError {

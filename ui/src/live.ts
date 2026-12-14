@@ -1,4 +1,4 @@
-import { createSignal } from "solid-js";
+import { batch, createMemo, createRoot, createSignal } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type {
   BootstrapSnapshot,
@@ -14,6 +14,7 @@ import type {
 import { connect, setExternalOpener, type Rpc } from "./transport";
 import { applyKeyOverrides, setKeySync } from "./keys";
 import {
+  hasUnsentDraft,
   isPasteBlock,
   reconcileAcceptedDraft,
   refreshUnsentDraftFlags,
@@ -392,6 +393,24 @@ export async function live(): Promise<Live> {
     });
   };
   const events = (e: BridgeEvent) => {
+    if (e.type === "bridge_lagged") {
+      const cur = active();
+      void call({ type: "get_bootstrap" })
+        .then((res) => {
+          update("sessions", reconcile(res.sessions ?? [], { key: "session_key" }));
+          update("archive", res.archived_recent ?? []);
+          update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+        })
+        .catch(() => {});
+      if (cur && !cur.startsWith("new:")) {
+        void call({ type: "subscribe_session", session_key: cur })
+          .then((v) => {
+            if (active() === cur && v?.session_key === cur) replace(cur, v);
+          })
+          .catch(() => {});
+      }
+      return;
+    }
     if (e.type === "hosts_updated") {
       update("hosts", reconcile(e.hosts ?? [], { key: "host_id" }));
       return;
@@ -426,32 +445,46 @@ export async function live(): Promise<Live> {
         const idx = views[id].transcript.findIndex(
           (t) => t.kind === "turn" && t.turn_id === e.turn.turn_id,
         );
-        set(
-          id,
-          "transcript",
-          idx < 0 ? views[id].transcript.length : idx,
-          reconcile(e.turn as TranscriptItem, { key: null, merge: true }),
-        );
-        set(id, "fyi_updates", e.fyi_updates);
-        set(id, "queued_inputs", e.queued_inputs);
+        batch(() => {
+          set(
+            id,
+            "transcript",
+            idx < 0 ? views[id].transcript.length : idx,
+            reconcile(e.turn as TranscriptItem, { key: null, merge: true }),
+          );
+          set(id, "fyi_updates", e.fyi_updates);
+          set(id, "queued_inputs", e.queued_inputs);
+        });
         break;
       }
       case "session_transcript_appended":
         set(id, "transcript", (t) => [...t, ...e.items]);
         break;
-      case "session_interrogatives_updated":
+      case "session_interrogatives_updated": {
+        const prev = views[id].interrogatives;
         set(
           id,
           "interrogatives",
-          e.interrogatives.map((item) => ({
-            ...item,
-            payload:
-              item.payload && typeof item.payload === "object"
-                ? { ...(item.payload as Record<string, unknown>) }
-                : item.payload,
-          })),
+          e.interrogatives.map((item) => {
+            const existing = prev.find((x) => x.id === item.id);
+            if (
+              existing &&
+              existing.kind === item.kind &&
+              JSON.stringify(existing.payload) === JSON.stringify(item.payload)
+            ) {
+              return existing;
+            }
+            return {
+              ...item,
+              payload:
+                item.payload && typeof item.payload === "object"
+                  ? { ...(item.payload as Record<string, unknown>) }
+                  : item.payload,
+            };
+          }),
         );
         break;
+      }
       case "session_attached_updated":
         set(id, "attached", reconcile(e.attached, { key: null, merge: true }));
         break;
@@ -626,7 +659,9 @@ export async function live(): Promise<Live> {
     };
   }
   function draftSessionRow(d: RuntimeDraftSession): Session {
-    const info = draftPayloadHasContent(d.id);
+    const info = hasUnsentDraft(d.id)
+      ? draftPayloadHasContent(d.id)
+      : { nonEmpty: false, snippet: "" };
     return {
       id: d.id,
       sessionId: "",
@@ -660,6 +695,18 @@ export async function live(): Promise<Live> {
     }
     return stable.get(x.session_key)!;
   }
+  const memoSessions = createRoot(() =>
+    createMemo(() => {
+      const present = new Set(rows.sessions.map((s) => s.session_key));
+      for (const k of stable.keys()) {
+        if (!present.has(k)) stable.delete(k);
+      }
+      return [
+        ...rows.sessions.map(session),
+        ...drafts().map(draftSessionRow),
+      ];
+    }),
+  );
   function pruneEmptyDraft(draftId: string) {
     const cur = drafts().find((d) => d.id === draftId);
     if (!cur || cur.launching) return;
@@ -944,10 +991,7 @@ export async function live(): Promise<Live> {
         );
       };
     },
-    sessions: () => [
-      ...rows.sessions.map(session),
-      ...drafts().map(draftSessionRow),
-    ],
+    sessions: () => memoSessions(),
     archived: () =>
       rows.archive.map((x) => ({
         id: x.session_key,

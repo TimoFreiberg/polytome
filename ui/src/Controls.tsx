@@ -1385,7 +1385,7 @@ export function SessionFooter(p: {
                 class="fill"
                 type="text"
                 aria-label="Permission monitor"
-                placeholder="standard | bypass | bypass_plus | autonomous"
+                placeholder="Monitor mode…"
                 value={monitor()}
                 onInput={(e) => setMonitor(e.currentTarget.value)}
               />
@@ -1611,11 +1611,4 @@ export function SessionFooter(p: {
       </button>
     </div>
   );
-}
-
-export function Controls(p: {
-  view: SessionViewSnapshot;
-  call: (req: BridgeRequest) => Promise<unknown>;
-}) {
-  return <SessionFooter view={p.view} call={p.call} />;
 }

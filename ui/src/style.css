@@ -588,7 +588,6 @@ pre {
   }
 }
 .document,
-.settings,
 .interview {
   padding: 22px;
   overflow: auto;
@@ -600,7 +599,6 @@ pre {
   margin: 0 auto;
 }
 .interview textarea,
-.settings textarea,
 .pin textarea {
   width: 100%;
   min-height: 84px;
@@ -860,12 +858,12 @@ article img {
   padding: 0 4px;
 }
 ::highlight(pt-find) {
-  background-color: #e5c4863d;
+  background-color: color-mix(in srgb, var(--gold) 26%, transparent);
   color: inherit;
 }
 ::highlight(pt-find-current) {
-  background-color: #e5c48699;
-  color: #181819;
+  background-color: color-mix(in srgb, var(--gold) 58%, transparent);
+  color: inherit;
 }
 .foot,
 .note {

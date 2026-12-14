@@ -807,4 +807,5 @@ export type BridgeEvent =
       session_key: SessionKey;
       client_draft_id: string;
       disposition: "accepted" | "queued";
-    };
+    }
+  | { type: "bridge_lagged" };

@@ -10,5 +10,9 @@ export default defineConfig({
     { name: "chrome", use: { channel: "chrome", browserName: "chromium" } },
     { name: "webkit", use: { browserName: "webkit" } },
   ],
-  webServer: { command: "pnpm dev --port 5187", url: "http://127.0.0.1:5187" },
+  webServer: {
+    command: "pnpm dev --port 5187",
+    url: "http://127.0.0.1:5187",
+    reuseExistingServer: !process.env.CI,
+  },
 });

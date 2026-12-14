@@ -40,5 +40,5 @@ export default defineConfig(({ command }) => ({
     }),
   ],
   server: { strictPort: true, port: 5173 },
-  build: { target: "es2022" },
+  build: { target: "es2022", emptyOutDir: true },
 }));

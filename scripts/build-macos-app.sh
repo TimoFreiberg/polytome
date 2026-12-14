@@ -24,8 +24,8 @@ else
   echo "==> Building SolidJS frontend bundle (PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
   PT_GUI_FEEDBACK="$FEEDBACK_FLAG" pnpm --dir "$ROOT/ui" build
 
-  echo "==> Building release Rust binaries (pt-tauri, pt-headless-host, pt-check-compat; PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
-  PT_GUI_FEEDBACK="$FEEDBACK_FLAG" CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p pt-tauri -p pt-headless-host -p pt-wire
+  echo "==> Building release Rust binary (pt-tauri; PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
+  PT_GUI_FEEDBACK="$FEEDBACK_FLAG" CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p pt-tauri
   TAURI_BIN="$TARGET_DIR/release/pt-tauri"
 fi
 

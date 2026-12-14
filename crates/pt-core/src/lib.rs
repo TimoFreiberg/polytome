@@ -7,4 +7,4 @@ pub mod store;
 mod themes;
 
 pub use core::{Core, CoreOptions};
-pub use pt_bridge::AppMode;
+pub use pt_bridge::{AppMode, BridgeEvent};

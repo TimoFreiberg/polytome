@@ -183,6 +183,7 @@ export function Shell(p: {
         "mut",
         "line",
         "gold",
+        "ok",
         "error",
         "sel",
         "box",
@@ -1050,6 +1051,15 @@ export function Shell(p: {
   }
   onMount(() => {
     const openPickerEvent = () => dialog("Open project");
+    const onUiCommand = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ cmd?: string }>).detail;
+      if (detail?.cmd === "theme") {
+        dialog("Appearance");
+      } else if (detail?.cmd === "archive-active") {
+        const cur = current();
+        if (cur) void archive(cur);
+      }
+    };
     c.onDraftPromoted?.((draftId, realId) => {
       const rewritten: string[] = [];
       let newNavIdx = navIndex;
@@ -1088,8 +1098,10 @@ export function Shell(p: {
     window.addEventListener("blur", blur);
     window.addEventListener("pointerdown", closeMenu);
     window.addEventListener("pt-open-project-picker", openPickerEvent);
+    window.addEventListener("pt-ui-command", onUiCommand);
     onCleanup(() => {
       window.removeEventListener("pt-open-project-picker", openPickerEvent);
+      window.removeEventListener("pt-ui-command", onUiCommand);
     });
   });
   onCleanup(() => {

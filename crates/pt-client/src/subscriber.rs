@@ -524,7 +524,12 @@ async fn do_resync(
     reason: SnapshotReplaceReason,
     delay: Duration,
 ) -> bool {
+    let mut current_delay = delay.max(Duration::from_millis(25));
+    let max_delay = Duration::from_secs(2);
     loop {
+        if events_tx.is_closed() {
+            return false;
+        }
         match subscriber.load_baseline(reason).await {
             Ok(events) => {
                 if !forward(events_tx, events) {
@@ -533,7 +538,8 @@ async fn do_resync(
                 break;
             }
             Err(_) => {
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep(current_delay).await;
+                current_delay = (current_delay * 2).min(max_delay);
             }
         }
     }

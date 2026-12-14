@@ -8,7 +8,6 @@ publish.workspace = true
 anyhow = "1"
 axum.workspace = true
 http.workspace = true
-libc = "0.2"
 pt-bridge = { path = "../pt-bridge" }
 pt-client = { path = "../pt-client" }
 pt-fleet = { path = "../pt-fleet" }
