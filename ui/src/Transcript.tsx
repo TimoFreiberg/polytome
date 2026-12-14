@@ -1825,7 +1825,8 @@ export function Transcript(p: {
         onScroll={() => {
           if (Math.abs(el.scrollTop - lastScrollTop) < 0.5) return;
           if (follow && el.clientHeight < lastClientHeight - 1) return;
-          if (Math.abs(el.scrollTop - lastScrollTop) > 2) clearTip();
+          if (Math.abs(el.scrollTop - lastScrollTop) > 2 && summaryTip())
+            clearTip();
           lastScrollTop = el.scrollTop;
           if (lockedRestoreTop !== null) {
             if (Math.abs(el.scrollTop - lockedRestoreTop) > 4) {
