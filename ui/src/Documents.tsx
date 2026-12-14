@@ -68,7 +68,9 @@ function Diff(p: DocumentProps) {
                 {(f) => (
                   <details open>
                     <summary>
-                      {f.path} +{f.additions} −{f.deletions}
+                      {f.path}{" "}
+                      <span class="diff-add">+{f.additions}</span>{" "}
+                      <span class="diff-del">−{f.deletions}</span>
                     </summary>
                     <For each={f.hunks}>
                       {(h) => (

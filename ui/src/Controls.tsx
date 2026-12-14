@@ -20,6 +20,7 @@ import type {
   ContextUsageGauge,
   SessionViewSnapshot,
 } from "./bridge-contract";
+import { binding, pretty } from "./keys";
 
 export type SessionPopupKind =
   | ""
@@ -47,6 +48,7 @@ const PERMISSION_MODES = [
 ] as const;
 
 function permissionLabel(mode: string): string {
+  if (!mode || mode === "unknown") return "Unknown";
   return PERMISSION_MODES.find((m) => m.id === mode)?.label ?? mode;
 }
 
@@ -135,13 +137,18 @@ export function SessionFooter(p: {
 
   let rootEl!: HTMLDivElement,
     goalArea: HTMLTextAreaElement | undefined,
-    modelFilterEl: HTMLInputElement | undefined;
+    modelFilterEl: HTMLInputElement | undefined,
+    compactInputEl: HTMLInputElement | undefined;
 
   const [popup, setPopup] = createSignal<SessionPopupKind>("");
+  const [popupSeq, setPopupSeq] = createSignal(0);
   const [busy, setBusy] = createSignal<string | null>(null);
+  const [busySeq, setBusySeq] = createSignal<number | null>(null);
   const [err, setErr] = createSignal<string | null>(null);
   const [out, setOut] = createSignal<string | null>(null);
   const [modelQuery, setModelQuery] = createSignal("");
+  const [activeModelIdx, setActiveModelIdx] = createSignal(0);
+  const [kbdIdx, setKbdIdx] = createSignal(0);
   const [goalDraft, setGoalDraft] = createSignal("");
   const [instr, setInstr] = createSignal("");
   const [armedCompact, setArmedCompact] = createSignal(false);
@@ -150,13 +157,74 @@ export function SessionFooter(p: {
   const [starredOverride, setStarredOverride] = createSignal<boolean | null>(
     null,
   );
-  const [monitor, setMonitor] = createSignal(h().permission_monitor);
+  const [monitor, setMonitor] = createSignal(
+    h().permission_monitor === "unknown" ? "" : h().permission_monitor,
+  );
   const [optKey, setOptKey] = createSignal("");
   const [optJson, setOptJson] = createSignal("null");
   const [vfsPath, setVfsPath] = createSignal("polytoken://themes");
   const [cbs, setCbs] = createSignal<Record<string, string>>({});
 
-  let compactTimer: number | undefined, clearTimer: number | undefined;
+  let compactTimer: number | undefined,
+    clearTimer: number | undefined,
+    popupInstanceSeq = 0;
+
+  function focusComposer() {
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>("[data-composer]")?.focus();
+    });
+  }
+
+  function getPopupControls(container: HTMLElement, selector?: string) {
+    return Array.from(
+      container.querySelectorAll<HTMLElement>(
+        selector ??
+          "button:not([disabled]), input:not([disabled]), textarea:not([disabled]), summary",
+      ),
+    ).filter((el) => el.offsetParent !== null);
+  }
+
+  function applyKbdHighlight(
+    container: HTMLElement,
+    items: HTMLElement[],
+    index: number,
+  ) {
+    container
+      .querySelectorAll("[data-kbd-focus]")
+      .forEach((n) => n.removeAttribute("data-kbd-focus"));
+    const target = items[index];
+    if (!target) return;
+    target.setAttribute("data-kbd-focus", "true");
+    target.scrollIntoView({ block: "nearest" });
+    if (
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== target &&
+      container.contains(document.activeElement)
+    ) {
+      document.activeElement.blur();
+    }
+    target.focus();
+  }
+
+  function cyclePopupFocus(
+    container: HTMLElement,
+    delta: 1 | -1,
+    selector?: string,
+  ) {
+    const items = getPopupControls(container, selector);
+    if (!items.length) return;
+    let cur = items.findIndex((el) => el.hasAttribute("data-kbd-focus"));
+    if (cur < 0) cur = items.indexOf(document.activeElement as HTMLElement);
+    if (cur < 0) cur = items.findIndex((el) => el.classList.contains("chosen"));
+    const next =
+      cur < 0
+        ? delta > 0
+          ? 0
+          : items.length - 1
+        : (cur + delta + items.length) % items.length;
+    setKbdIdx(next);
+    applyKbdHighlight(container, items, next);
+  }
 
   function disarmContext() {
     clearTimeout(compactTimer);
@@ -165,38 +233,97 @@ export function SessionFooter(p: {
     setArmedClear(false);
   }
 
-  function openPopup(next: SessionPopupKind) {
-    disarmContext();
-    setErr(null);
-    setOut(null);
+  function focusPopupInitial(next: SessionPopupKind) {
+    const popEl = rootEl?.querySelector<HTMLElement>(".foot-pop");
+    if (!popEl) return;
     if (next === "goal") {
-      setGoalDraft(h().current_goal?.text ?? "");
-      setPopup("goal");
-      requestAnimationFrame(() => goalArea?.focus());
+      goalArea?.focus();
       return;
     }
     if (next === "model") {
-      setModelQuery("");
-      setPopup("model");
-      requestAnimationFrame(() => modelFilterEl?.focus());
+      if (modelFilterEl) {
+        modelFilterEl.focus();
+      } else {
+        const items = getPopupControls(popEl, ".pop-item:not([disabled])");
+        applyKbdHighlight(popEl, items, activeModelIdx());
+      }
       return;
     }
-    if (next === "settings") {
-      setTitle(h().title);
-      setMonitor(h().permission_monitor);
+    if (next === "facet" || next === "permissions") {
+      const items = getPopupControls(popEl, ".pop-item:not([disabled])");
+      const idx = Math.max(
+        0,
+        items.findIndex((el) => el.classList.contains("chosen")),
+      );
+      setKbdIdx(idx);
+      applyKbdHighlight(popEl, items, idx);
+      return;
     }
-    if (next === "advanced") {
-      setMonitor(h().permission_monitor);
+    if (next === "context") {
+      compactInputEl?.focus();
+      return;
     }
-    setPopup(next);
+    if (next === "settings" || next === "advanced") {
+      const items = getPopupControls(popEl);
+      let idx = 0;
+      if (next === "settings") {
+        const mcpIdx = items.findIndex((el) =>
+          el.hasAttribute("data-mcp-primary"),
+        );
+        if (mcpIdx >= 0) idx = mcpIdx;
+      }
+      setKbdIdx(idx);
+      applyKbdHighlight(popEl, items, idx);
+    }
   }
 
-  function togglePopup(kind: SessionPopupKind) {
+  function openPopup(next: SessionPopupKind, returnFocusToComposer = false) {
+    popupInstanceSeq += 1;
+    setPopupSeq(popupInstanceSeq);
+    disarmContext();
+    setErr(null);
+    setOut(null);
+    if (!next) {
+      setPopup("");
+      if (returnFocusToComposer) focusComposer();
+      return;
+    }
+    if (next === "goal") {
+      setGoalDraft(h().current_goal?.text ?? "");
+    } else if (next === "model") {
+      setModelQuery("");
+      const idx = c().models.findIndex((m) => m.locator === h().active_model);
+      setActiveModelIdx(Math.max(0, idx));
+    } else if (next === "settings") {
+      setTitle(h().title);
+      setMonitor(
+        h().permission_monitor === "unknown" ? "" : h().permission_monitor,
+      );
+    } else if (next === "advanced") {
+      setMonitor(
+        h().permission_monitor === "unknown" ? "" : h().permission_monitor,
+      );
+    }
+    setPopup(next);
+    const seq = popupInstanceSeq;
+    queueMicrotask(() => {
+      if (popupInstanceSeq === seq) focusPopupInitial(next);
+    });
+    requestAnimationFrame(() => {
+      if (popupInstanceSeq !== seq) return;
+      const popEl = rootEl?.querySelector(".foot-pop");
+      if (popEl && !popEl.contains(document.activeElement)) {
+        focusPopupInitial(next);
+      }
+    });
+  }
+
+  function togglePopup(kind: SessionPopupKind, viaKeyboard = false) {
     if (
       popup() === kind ||
       (kind === "settings" && popup() === "advanced")
     ) {
-      openPopup("");
+      openPopup("", viaKeyboard);
     } else {
       openPopup(kind);
     }
@@ -205,7 +332,9 @@ export function SessionFooter(p: {
   createEffect(() => {
     key();
     setTitle(h().title);
-    setMonitor(h().permission_monitor);
+    setMonitor(
+      h().permission_monitor === "unknown" ? "" : h().permission_monitor,
+    );
     setStarredOverride(null);
   });
 
@@ -216,18 +345,206 @@ export function SessionFooter(p: {
       openPopup("");
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && popup()) {
+      const kind = popup();
+      if (!kind || e.isComposing || e.defaultPrevented) return;
+      if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        openPopup("");
+        openPopup("", true);
+        return;
+      }
+      // Allow global Meta/Ctrl app shortcuts (e.g. toggling another popup) through,
+      // except Cmd/Ctrl+Enter inside Goal textarea.
+      if ((e.metaKey || e.ctrlKey) && kind !== "goal") return;
+      const popEl = rootEl?.querySelector<HTMLElement>(".foot-pop");
+      if (!popEl) return;
+
+      if (kind === "facet" || kind === "permissions") {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          e.stopPropagation();
+          cyclePopupFocus(
+            popEl,
+            e.key === "ArrowDown" ? 1 : -1,
+            ".pop-item:not([disabled])",
+          );
+          return;
+        }
+        if (e.key === "Tab") {
+          e.preventDefault();
+          e.stopPropagation();
+          cyclePopupFocus(
+            popEl,
+            e.shiftKey ? -1 : 1,
+            ".pop-item:not([disabled])",
+          );
+          return;
+        }
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          e.stopPropagation();
+          const items = getPopupControls(
+            popEl,
+            ".pop-item:not([disabled])",
+          ) as HTMLButtonElement[];
+          const kbdBtn =
+            popEl.querySelector<HTMLButtonElement>(
+              ".pop-item[data-kbd-focus]:not([disabled])",
+            ) ??
+            items[kbdIdx()] ??
+            (document.activeElement instanceof HTMLButtonElement &&
+            popEl.contains(document.activeElement)
+              ? document.activeElement
+              : (popEl.querySelector<HTMLButtonElement>(
+                  ".pop-item.chosen:not([disabled])",
+                ) ?? items[0]));
+          kbdBtn?.click();
+          return;
+        }
+      }
+
+      if (kind === "model") {
+        const list = filteredModels();
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          if (!list.length) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const delta = e.key === "ArrowDown" ? 1 : -1;
+          const next = (activeModelIdx() + delta + list.length) % list.length;
+          setActiveModelIdx(next);
+          const row = popEl.querySelector<HTMLElement>(
+            `[data-model-idx="${next}"]`,
+          );
+          row?.scrollIntoView({ block: "nearest" });
+          if (
+            document.activeElement instanceof HTMLButtonElement &&
+            document.activeElement.classList.contains("pop-item")
+          ) {
+            row?.focus();
+          }
+          return;
+        }
+        if (
+          (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+          efforts().length > 0 &&
+          (e.altKey ||
+            document.activeElement !== modelFilterEl ||
+            modelQuery().length === 0)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          const levels: Array<string | null> = [null, ...efforts()];
+          const cur = levels.indexOf(h().reasoning_effort ?? null);
+          const delta = e.key === "ArrowRight" ? 1 : -1;
+          const nextEffort =
+            levels[(Math.max(0, cur) + delta + levels.length) % levels.length];
+          void run("effort", {
+            type: "set_model",
+            session_key: key(),
+            model: h().active_model,
+            reasoning_effort: nextEffort,
+          });
+          return;
+        }
+        if (e.key === "Enter") {
+          if (
+            document.activeElement instanceof HTMLButtonElement &&
+            popEl.contains(document.activeElement)
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            document.activeElement.click();
+            return;
+          }
+          const target = list[activeModelIdx()];
+          if (!target || off()) return;
+          e.preventDefault();
+          e.stopPropagation();
+          void run(
+            "model",
+            {
+              type: "set_model",
+              session_key: key(),
+              model: target.locator,
+              reasoning_effort:
+                target.locator === h().active_model
+                  ? (h().reasoning_effort ?? null)
+                  : null,
+            },
+            true,
+          );
+          return;
+        }
+        if (e.key === "Tab") {
+          e.preventDefault();
+          e.stopPropagation();
+          cyclePopupFocus(popEl, e.shiftKey ? -1 : 1);
+          return;
+        }
+      }
+
+      if (kind === "settings" || kind === "advanced") {
+        const inTextEntry =
+          (document.activeElement instanceof HTMLInputElement &&
+            document.activeElement.type !== "checkbox") ||
+          document.activeElement instanceof HTMLTextAreaElement;
+        const kbdTarget =
+          popEl.querySelector<HTMLElement>("[data-kbd-focus]") ??
+          (document.activeElement instanceof HTMLElement &&
+          popEl.contains(document.activeElement)
+            ? document.activeElement
+            : null);
+        if (e.key === "Tab") {
+          e.preventDefault();
+          e.stopPropagation();
+          cyclePopupFocus(popEl, e.shiftKey ? -1 : 1);
+          return;
+        }
+        if (
+          (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+          !(document.activeElement instanceof HTMLTextAreaElement)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          cyclePopupFocus(popEl, e.key === "ArrowDown" ? 1 : -1);
+          return;
+        }
+        if (
+          (e.key === "ArrowRight" || e.key === "ArrowLeft") &&
+          !inTextEntry
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          cyclePopupFocus(
+            popEl,
+            e.key === "ArrowRight" ? 1 : -1,
+            "button:not([disabled])",
+          );
+          return;
+        }
+        if (
+          (e.key === "Enter" || (e.key === " " && !inTextEntry)) &&
+          kbdTarget instanceof HTMLButtonElement
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          kbdTarget.click();
+          return;
+        }
       }
     };
     const onOpenEvent = (ev: Event) => {
       const detail = (
-        ev as CustomEvent<{ session_key?: string; kind?: SessionPopupKind }>
+        ev as CustomEvent<{
+          session_key?: string;
+          kind?: SessionPopupKind;
+          toggle?: boolean;
+        }>
       ).detail;
       if (detail?.session_key && detail.session_key !== key()) return;
-      if (detail?.kind) openPopup(detail.kind);
+      if (!detail?.kind) return;
+      if (detail.toggle) togglePopup(detail.kind, true);
+      else openPopup(detail.kind);
     };
     window.addEventListener("pointerdown", onOutside);
     window.addEventListener("keydown", onKey, true);
@@ -240,30 +557,37 @@ export function SessionFooter(p: {
     });
   });
 
+  const off = () => busy() !== null && busySeq() === popupSeq();
+
   const run = async (
     id: string,
     req: BridgeRequest,
     closeOnSuccess = false,
   ) => {
-    if (busy() !== null) return;
+    if (off()) return;
+    const seqAtStart = popupInstanceSeq;
     setBusy(id);
+    setBusySeq(seqAtStart);
     setErr(null);
     setOut(null);
     try {
       const res = await p.call(req);
+      if (popupInstanceSeq !== seqAtStart) return;
       if (closeOnSuccess) {
-        openPopup("");
+        openPopup("", true);
       } else {
         setOut(`${id}: ${res === undefined ? "ok" : JSON.stringify(res)}`);
       }
     } catch (e) {
+      if (popupInstanceSeq !== seqAtStart) return;
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(null);
+      if (busySeq() === seqAtStart) {
+        setBusy(null);
+        setBusySeq(null);
+      }
     }
   };
-
-  const off = () => busy() !== null;
   const efforts = createMemo(
     () =>
       c().models.find((m) => m.locator === h().active_model)
@@ -277,6 +601,13 @@ export function SessionFooter(p: {
         .toLowerCase()
         .includes(q),
     );
+  });
+  createEffect(() => {
+    const list = filteredModels();
+    const cur = activeModelIdx();
+    if (cur >= list.length) {
+      setActiveModelIdx(Math.max(0, list.length - 1));
+    }
   });
   const usageMetrics = createMemo(() => computeUsageMetrics(h().context_usage));
 
@@ -390,7 +721,7 @@ export function SessionFooter(p: {
                 disabled={off()}
                 onClick={() => {
                   if (f.name === h().active_facet) {
-                    openPopup("");
+                    openPopup("", true);
                     return;
                   }
                   void run(
@@ -432,7 +763,7 @@ export function SessionFooter(p: {
             <button
               type="button"
               title="Close"
-              onClick={() => openPopup("")}
+              onClick={() => openPopup("", true)}
             >
               <X />
             </button>
@@ -478,27 +809,34 @@ export function SessionFooter(p: {
               </div>
             </div>
           </Show>
-          <Show when={c().models.length > 4}>
-            <input
-              ref={modelFilterEl}
-              type="text"
-              aria-label="Filter models"
-              placeholder="Filter models…"
-              value={modelQuery()}
-              onInput={(e) => setModelQuery(e.currentTarget.value)}
-            />
-          </Show>
+          <input
+            ref={modelFilterEl}
+            type="text"
+            aria-label="Filter models"
+            placeholder="Filter models…"
+            value={modelQuery()}
+            onInput={(e) => {
+              setModelQuery(e.currentTarget.value);
+              setActiveModelIdx(0);
+            }}
+          />
           <div class="pop-list scroll">
             <For
               each={filteredModels()}
               fallback={<div class="muted">No matching models.</div>}
             >
-              {(m) => (
+              {(m, idx) => (
                 <button
                   type="button"
                   class="pop-item"
-                  classList={{ chosen: m.locator === h().active_model }}
+                  data-model-idx={idx()}
+                  classList={{
+                    chosen: m.locator === h().active_model,
+                    "kbd-active": idx() === activeModelIdx(),
+                  }}
                   disabled={off()}
+                  onFocus={() => setActiveModelIdx(idx())}
+                  onMouseEnter={() => setActiveModelIdx(idx())}
                   onClick={() =>
                     void run(
                       "model",
@@ -546,7 +884,7 @@ export function SessionFooter(p: {
                 disabled={off()}
                 onClick={() => {
                   if (h().permission_monitor === opt.id) {
-                    openPopup("");
+                    openPopup("", true);
                     return;
                   }
                   void run(
@@ -606,7 +944,7 @@ export function SessionFooter(p: {
             ref={goalArea}
             rows={5}
             aria-label="Goal description"
-            placeholder="Describe what this session should accomplish (can be a full paragraph)…"
+            placeholder="Set a goal…"
             value={goalDraft()}
             onInput={(e) => setGoalDraft(e.currentTarget.value)}
             onKeyDown={(e) => {
@@ -691,11 +1029,7 @@ export function SessionFooter(p: {
           </div>
           <Show
             when={usageMetrics()}
-            fallback={
-              <div class="muted">
-                Context size pending — computed after the first response.
-              </div>
-            }
+            fallback={<div class="muted">No context telemetry yet.</div>}
           >
             {(m) => (
               <>
@@ -740,9 +1074,10 @@ export function SessionFooter(p: {
           </Show>
           <div class="ctx-actions">
             <input
+              ref={compactInputEl}
               type="text"
               aria-label="Compact instructions"
-              placeholder="Compact instructions (optional)…"
+              placeholder="Compact instructions…"
               value={instr()}
               onInput={(e) => setInstr(e.currentTarget.value)}
             />
@@ -798,7 +1133,7 @@ export function SessionFooter(p: {
                   <button
                     type="button"
                     title="Close"
-                    onClick={() => openPopup("")}
+                    onClick={() => openPopup("", true)}
                   >
                     <X />
                   </button>
@@ -812,6 +1147,20 @@ export function SessionFooter(p: {
                       placeholder="Session title"
                       value={title()}
                       onInput={(e) => setTitle(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        if (
+                          e.key === "Enter" &&
+                          !off() &&
+                          title() !== h().title
+                        ) {
+                          e.preventDefault();
+                          void run("title", {
+                            type: "set_title",
+                            session_key: key(),
+                            title: title().trim() || null,
+                          });
+                        }
+                      }}
                     />
                   </label>
                   <button
@@ -832,18 +1181,27 @@ export function SessionFooter(p: {
                     disabled={off()}
                     onClick={async () => {
                       if (off()) return;
+                      const seqAtStart = popupInstanceSeq;
                       setBusy("star");
+                      setBusySeq(seqAtStart);
                       setErr(null);
                       try {
                         const result = (await p.call({
                           type: "toggle_star",
                           session_key: key(),
                         })) as { starred?: boolean } | undefined;
-                        setStarredOverride(!!result?.starred);
+                        if (popupInstanceSeq === seqAtStart) {
+                          setStarredOverride(!!result?.starred);
+                        }
                       } catch (e) {
-                        setErr(e instanceof Error ? e.message : String(e));
+                        if (popupInstanceSeq === seqAtStart) {
+                          setErr(e instanceof Error ? e.message : String(e));
+                        }
                       } finally {
-                        setBusy(null);
+                        if (busySeq() === seqAtStart) {
+                          setBusy(null);
+                          setBusySeq(null);
+                        }
                       }
                     }}
                   >
@@ -871,6 +1229,7 @@ export function SessionFooter(p: {
                         </span>
                         <button
                           type="button"
+                          data-mcp-primary={s.name}
                           disabled={off()}
                           onClick={() =>
                             void run(
@@ -1009,12 +1368,17 @@ export function SessionFooter(p: {
                 class="fill"
                 type="text"
                 aria-label="Permission monitor"
+                placeholder="standard | bypass | bypass_plus | autonomous"
                 value={monitor()}
                 onInput={(e) => setMonitor(e.currentTarget.value)}
               />
               <button
                 type="button"
-                disabled={off() || monitor().trim() === h().permission_monitor}
+                disabled={
+                  off() ||
+                  !monitor().trim() ||
+                  monitor().trim() === h().permission_monitor
+                }
                 onClick={() =>
                   void run("monitor", {
                     type: "set_permission_monitor",
@@ -1131,7 +1495,7 @@ export function SessionFooter(p: {
           gold: h().active_facet === "plan",
         }}
         data-popup-trigger="facet"
-        title="Switch facet"
+        title={`Switch facet (${pretty(binding("facetMenu"))})`}
         onClick={() => togglePopup("facet")}
       >
         {h().active_facet}
@@ -1143,7 +1507,7 @@ export function SessionFooter(p: {
         classList={{ chosen: popup() === "model" }}
         style={{ "max-width": "240px" }}
         data-popup-trigger="model"
-        title="Switch model & effort"
+        title={`Switch model & effort (${pretty(binding("modelMenu"))})`}
         onClick={() => togglePopup("model")}
       >
         <span class="truncate">
@@ -1157,7 +1521,9 @@ export function SessionFooter(p: {
         class="foot-pill"
         classList={{
           chosen: popup() === "permissions",
-          gold: h().permission_monitor !== "standard",
+          gold:
+            h().permission_monitor !== "standard" &&
+            h().permission_monitor !== "unknown",
         }}
         data-popup-trigger="permissions"
         title="Switch permission mode"
@@ -1198,7 +1564,7 @@ export function SessionFooter(p: {
           chosen: popup() === "settings" || popup() === "advanced",
         }}
         data-popup-trigger="settings"
-        title="Open Session settings"
+        title={`Open Session settings (${pretty(binding("mcpMenu"))})`}
         onClick={() => togglePopup("settings")}
       >
         <SlidersHorizontal />

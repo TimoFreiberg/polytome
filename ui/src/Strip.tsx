@@ -10,8 +10,10 @@ import {
   type JSX,
 } from "solid-js";
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Maximize2,
   Minimize2,
   X,
@@ -63,6 +65,29 @@ export function Strip(p: {
   );
   const full = () => drawer() ?? (visible().length === 1 && !max());
   const [floating, float] = createSignal(false);
+  const [copiedId, setCopiedId] = createSignal(false);
+  let copyTimer: number | undefined;
+  const rawSessionId = () =>
+    p.session.sessionId || p.session.id.split(":").at(-1) || "";
+  async function copySessionId(sid: string) {
+    if (!sid) return;
+    try {
+      await navigator.clipboard.writeText(sid);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = sid;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.append(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    clearTimeout(copyTimer);
+    setCopiedId(true);
+    copyTimer = window.setTimeout(() => setCopiedId(false), 1400);
+  }
+  onCleanup(() => clearTimeout(copyTimer));
   createEffect(() => {
     max();
     float(false);
@@ -227,6 +252,24 @@ export function Strip(p: {
           </button>
           <Show when={full()}>Session</Show>
         </div>
+        <Show when={rawSessionId()}>
+          {(sid) => (
+            <button
+              type="button"
+              class="drawer-session-id"
+              data-copy-session-id
+              title={`Copy session ID (${sid()})`}
+              onClick={() => void copySessionId(sid())}
+            >
+              <Show when={copiedId()} fallback={<Copy />}>
+                <Check />
+              </Show>
+              <Show when={full()}>
+                <code class="truncate">{copiedId() ? "Copied" : sid()}</code>
+              </Show>
+            </button>
+          )}
+        </Show>
         <For each={views()}>
           {(x) => {
             const Icon =

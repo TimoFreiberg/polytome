@@ -93,10 +93,29 @@ impl SessionSubscriber {
         &self,
         reason: SnapshotReplaceReason,
     ) -> Result<Vec<BridgeEvent>, ClientError> {
+        // Record reducer event sequence numbers before fetching so concurrent live
+        // monitor/autodrain events arriving mid-fetch are never overwritten.
+        let (monitor_seq_before, autodrain_seq_before) = self.lock_reducer().setting_event_seqs();
+        // Read /sync first so any MonitorChanged / autodrain mutation committed AFTER
+        // our get_permission_monitor() / get_notification_autodrain() calls is guaranteed
+        // to have revision > sync.cursor and be replayed by open_sync_event_stream(&cursor).
         let sync = self.client.get_sync().await?;
-        let state = self.client.get_state().await?;
-        let daemon_state = self.client.get_daemon_state().await?;
-        let jobs = self.client.get_jobs().await?;
+        let (state_res, daemon_state_res, jobs_res, permission_monitor, notification_autodrain) = tokio::join!(
+            self.client.get_state(),
+            self.client.get_daemon_state(),
+            self.client.get_jobs(),
+            async { self.client.get_permission_monitor().await.ok() },
+            async {
+                self.client
+                    .get_notification_autodrain()
+                    .await
+                    .ok()
+                    .map(|r| r.notification_autodrain)
+            },
+        );
+        let state = state_res?;
+        let daemon_state = daemon_state_res?;
+        let jobs = jobs_res?;
 
         let mut history_items = Vec::new();
         let mut history_diagnostics = Vec::new();
@@ -126,6 +145,10 @@ impl SessionSubscriber {
             history_items,
             history_diagnostics,
             jobs,
+            permission_monitor,
+            notification_autodrain,
+            monitor_seq_before,
+            autodrain_seq_before,
         };
         let events = self.lock_reducer().replace_baseline(input, reason);
         Ok(events)

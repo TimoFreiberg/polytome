@@ -1740,6 +1740,6 @@ pub(crate) fn permission_monitor_label(monitor: &Value) -> String {
         .get("type")
         .and_then(Value::as_str)
         .or_else(|| monitor.get("mode").and_then(Value::as_str))
-        .unwrap_or("standard")
+        .unwrap_or("unknown")
         .to_string()
 }

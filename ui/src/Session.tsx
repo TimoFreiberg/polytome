@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, Show, For, ErrorBoundary } from "solid-js";
+import { createSignal, onCleanup, Show, ErrorBoundary } from "solid-js";
 import type { Live } from "./live";
 import type { StripActions } from "./Strip";
 import type { Pane } from "./model";
@@ -81,6 +81,13 @@ export function SessionPane(p: {
                 keyed
                 fallback={
                   <>
+                    <Show when={v().fyi_updates.at(-1)}>
+                      {(f) => (
+                        <div class="fyi-banner muted note" data-fyi-banner>
+                          {f()}
+                        </div>
+                      )}
+                    </Show>
                     <Transcript
                       items={v().transcript}
                       rewind={async (target_id) => {
@@ -99,9 +106,6 @@ export function SessionPane(p: {
                         </button>
                       </Show>
                     </Transcript>
-                    <For each={v().fyi_updates}>
-                      {(f) => <div class="muted note">{f}</div>}
-                    </For>
                     <Composer view={v()} client={c} api={p.api} />
                     <SessionFooter view={v()} call={c.call} />
                   </>

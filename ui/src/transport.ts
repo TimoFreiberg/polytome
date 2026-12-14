@@ -9,6 +9,20 @@ import type { BridgeResponseFor } from "./responses";
 export type Rpc = <R extends BridgeRequest>(
   req: R,
 ) => Promise<BridgeResponseFor<R>>;
+let externalOpener: ((url: string) => Promise<void>) | null = null;
+export function setExternalOpener(
+  fn: ((url: string) => Promise<void>) | null,
+) {
+  externalOpener = fn;
+}
+export function openExternalUrl(url: string) {
+  if (!/^https?:\/\//i.test(url)) return;
+  if (externalOpener) {
+    void externalOpener(url).catch(() => {});
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
 function unwrap<T>(result: RpcEnvelopeResult<T>) {
   if (!result.ok)
     throw new Error(result.error.code + " · " + result.error.message);

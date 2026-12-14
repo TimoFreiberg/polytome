@@ -55,10 +55,15 @@ export function Composer(p: {
     [suggestions, suggest] = createSignal<string[]>([]),
     [preview, peek] = createSignal(""),
     [content, update] = createSignal("");
-  const active = () =>
-    p.view.transcript.some(
-      (t) => t.kind === "turn" && t.completion.state === "in_progress",
-    );
+  const activeTurn = () => {
+    for (let i = p.view.transcript.length - 1; i >= 0; i -= 1) {
+      const item = p.view.transcript[i];
+      if (item.kind === "turn" && item.completion.state === "in_progress") {
+        return item;
+      }
+    }
+    return undefined;
+  };
   const refs = new Map<string, Reference>();
   function jump(r: Reference) {
     p.api().open({ id: r.pane, title: r.title, kind: "details" });
@@ -338,11 +343,19 @@ export function Composer(p: {
         suggest([]);
         return;
       }
-      if (active()) {
+      const turn = activeTurn();
+      if (turn) {
+        const generation =
+          typeof turn.generation === "number" ? turn.generation : null;
+        const prompt_id = turn.prompt_id?.trim() || null;
+        if (generation === null && prompt_id === null) return;
         e.preventDefault();
-        void call({ type: "cancel_turn", session_key: id }).catch((err) =>
-          info(String(err)),
-        );
+        void call({
+          type: "cancel_turn",
+          session_key: id,
+          generation,
+          prompt_id,
+        }).catch((err) => info(String(err)));
       }
     };
     window.addEventListener("keydown", onWindowKey);

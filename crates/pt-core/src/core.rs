@@ -770,7 +770,12 @@ async fn poll_single_unsubscribed_session(
         return None;
     };
 
-    let turn_in_flight = state.value.turn_in_flight || sync.value.turn.is_some();
+    let turn_in_flight = state.value.turn_in_flight
+        || sync
+            .value
+            .turn
+            .as_ref()
+            .is_some_and(|t| t.phase != "idle");
 
     let waiting_interrogative = sync
         .value
@@ -2064,25 +2069,70 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map_err(client_error_to_rpc)?;
             encode(AckResponse::default())
         }
-        BridgeRequest::CancelTurn { session_key } => {
+        BridgeRequest::CancelTurn {
+            session_key,
+            generation,
+            prompt_id,
+        } => {
+            let cleaned_prompt = prompt_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if generation.is_none() && cleaned_prompt.is_none() {
+                return Err(rpc_error(
+                    "missing_cancel_target",
+                    "cancel_turn requires an active generation or prompt_id target",
+                ));
+            }
             let connection = connect_session(inner, &session_key).await?;
-            let (generation, prompt_id) = match connection.client.get_sync().await {
-                Ok(sync) => {
-                    let generation = sync.value.turn.as_ref().map(|turn| turn.generation);
-                    let prompt_id = sync
-                        .value
-                        .turn
-                        .as_ref()
-                        .and_then(|turn| turn.prompt_id.clone());
-                    (generation, prompt_id)
-                }
-                Err(_) => (None, None),
-            };
             connection
                 .client
-                .cancel_turn(generation, prompt_id.as_deref())
+                .cancel_turn(generation, cleaned_prompt)
                 .await
                 .map_err(client_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::OpenExternalUrl { url } => {
+            let trimmed = url.trim();
+            let uri = http::Uri::try_from(trimmed)
+                .map_err(|e| rpc_error("invalid_url", format!("invalid URL: {e}")))?;
+            let valid_scheme = matches!(uri.scheme_str(), Some("http") | Some("https"));
+            let valid_host = uri.authority().is_some_and(|auth| !auth.host().is_empty());
+            if !valid_scheme || !valid_host {
+                return Err(rpc_error(
+                    "invalid_url",
+                    "only http:// and https:// URLs may be opened externally",
+                ));
+            }
+            let normalized = uri.to_string();
+            let skip_open = std::env::var("PT_NO_BROWSER_OPEN")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !skip_open {
+                #[cfg(target_os = "macos")]
+                let status = std::process::Command::new("/usr/bin/open")
+                    .arg(&normalized)
+                    .status();
+                #[cfg(not(target_os = "macos"))]
+                let status = std::process::Command::new("xdg-open")
+                    .arg(&normalized)
+                    .status();
+                match status {
+                    Ok(s) if s.success() => {}
+                    Ok(s) => {
+                        return Err(rpc_error(
+                            "open_failed",
+                            format!("system browser opener exited with {s}"),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(rpc_error(
+                            "open_failed",
+                            format!("failed to invoke system browser opener: {e}"),
+                        ));
+                    }
+                }
+            }
             encode(AckResponse::default())
         }
         BridgeRequest::BackgroundCurrentTool { session_key } => {

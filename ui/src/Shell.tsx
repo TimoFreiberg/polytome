@@ -488,6 +488,16 @@ export function Shell(p: {
       if (y) go(y.id);
       return;
     }
+    if (a === "facetMenu" || a === "modelMenu" || a === "mcpMenu") {
+      const kind =
+        a === "facetMenu" ? "facet" : a === "modelMenu" ? "model" : "settings";
+      window.dispatchEvent(
+        new CustomEvent("pt-session-popup", {
+          detail: { session_key: x.id, kind, toggle: true },
+        }),
+      );
+      return;
+    }
     api?.action(a);
   }
   function key(e: KeyboardEvent) {
@@ -539,16 +549,27 @@ export function Shell(p: {
       }
       return;
     }
-    let action = keyAction(e);
-    if (!action || e.defaultPrevented) return;
+    const inEditable =
+      e.target instanceof Element &&
+      !!e.target.closest(
+        'textarea, input, select, [contenteditable="true"], [contenteditable=""]',
+      );
     if (
-      action === "archive" &&
-      e.target instanceof HTMLElement &&
-      e.target.closest("textarea,input,[contenteditable=true]") &&
+      inEditable &&
       !e.metaKey &&
-      !e.ctrlKey
+      !e.ctrlKey &&
+      (e.code.startsWith("Arrow") ||
+        e.code === "Backspace" ||
+        e.code === "Delete" ||
+        e.code === "Home" ||
+        e.code === "End" ||
+        e.code === "PageUp" ||
+        e.code === "PageDown")
     )
       return;
+    let action = keyAction(e);
+    if (!action || e.defaultPrevented) return;
+    if (action === "archive" && inEditable && !e.metaKey && !e.ctrlKey) return;
     e.preventDefault();
     act(action);
   }

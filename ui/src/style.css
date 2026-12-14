@@ -20,6 +20,7 @@ body {
   --line: #38383a;
   --gold: #e5c486;
   --error: #ef9a83;
+  --ok: #6cc49b;
   --sel: #323130;
   --box: #242426;
   --radius: 6px;
@@ -46,6 +47,7 @@ body {
   --mut: #766e61;
   --gold: #a0442a;
   --error: #b64332;
+  --ok: #257953;
   --sel: #e7dfd1;
   --box: #fffdf9;
   color-scheme: light;
@@ -330,6 +332,19 @@ small svg.lucide {
   padding: 0;
   border-bottom: 0;
 }
+.drawer-session-id {
+  font-size: 12px;
+  color: var(--mut);
+  margin-bottom: 4px;
+}
+.drawer-session-id svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+.drawer-session-id code {
+  font-family: "JetBrains Mono Variable", ui-monospace, monospace;
+  font-size: 11.5px;
+}
 .thread {
   padding: 32px clamp(20px, 4vw, 48px);
 }
@@ -545,6 +560,14 @@ pre {
 .del {
   background: #ca50381c;
 }
+.diff-add {
+  color: var(--ok);
+  font-variant-numeric: tabular-nums;
+}
+.diff-del {
+  color: var(--error);
+  font-variant-numeric: tabular-nums;
+}
 iframe {
   border: 0;
   width: 100%;
@@ -596,8 +619,16 @@ iframe {
   width: 100%;
   padding: 3px 0;
 }
-.duration[aria-expanded="true"] svg {
+.duration[aria-expanded="true"] > svg:first-child {
   transform: rotate(90deg);
+}
+.duration-spin {
+  width: 13px !important;
+  height: 13px !important;
+}
+.duration-time {
+  flex: none;
+  font-variant-numeric: tabular-nums;
 }
 details {
   font-size: 13px;
@@ -687,6 +718,14 @@ article img {
   padding: 0 6px 10px;
   width: min(760px, 94%);
   margin: 0 auto;
+}
+.fyi-banner {
+  flex: none;
+  padding: 7px 12px;
+  margin: 8px auto 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--fg);
+  font-size: 12.5px;
 }
 .compose {
   position: relative;
@@ -974,6 +1013,13 @@ article img {
   width: 100%;
   padding: 6px 8px;
   white-space: normal;
+}
+.pop-item.kbd-active,
+.foot-pop [data-kbd-focus] {
+  background: var(--sel);
+  color: var(--fg);
+  outline: 1px solid color-mix(in srgb, var(--gold) 65%, transparent);
+  outline-offset: -1px;
 }
 .effort-bar {
   justify-content: space-between;

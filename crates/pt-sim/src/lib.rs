@@ -1605,19 +1605,18 @@ impl SimController {
             );
         }
 
-        emit_event_locked(
-            &mut st,
-            tx,
-            DaemonEvent::SessionIdle(SessionIdleDaemonEvent {
-                prompt_id: prompt_id.clone(),
-                unknown_fields: BTreeMap::new(),
-            }),
-        );
-
         if script.leave_turn_open {
             st.turn_in_flight = true;
             st.active_blocks = assistant_blocks;
         } else {
+            emit_event_locked(
+                &mut st,
+                tx,
+                DaemonEvent::SessionIdle(SessionIdleDaemonEvent {
+                    prompt_id: prompt_id.clone(),
+                    unknown_fields: BTreeMap::new(),
+                }),
+            );
             st.turn_in_flight = false;
             st.turn = None;
             st.active_blocks.clear();
@@ -4105,10 +4104,50 @@ async fn post_notification_autodrain(
     )
 }
 
-async fn post_turn_cancel(State(shared): State<Arc<SimShared>>) -> Response {
+async fn post_turn_cancel(
+    State(shared): State<Arc<SimShared>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let req_body = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let req_gen = req_body.get("generation").and_then(Value::as_u64);
+    let req_prompt = req_body
+        .get("prompt_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let has_target = req_gen.is_some() || req_prompt.is_some();
+
     let mut st = shared.state();
     let generation = st.turn_generation;
     let prompt_id = st.turn.as_ref().and_then(|turn| turn.prompt_id.clone());
+
+    if has_target {
+        if !st.turn_in_flight {
+            return error_response(
+                StatusCode::CONFLICT,
+                "no_turn_in_flight",
+                "no turn is currently in flight",
+            );
+        }
+        if let Some(target_gen) = req_gen {
+            if target_gen != generation {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "stale_cancel_target",
+                    "turn generation no longer matches active turn",
+                );
+            }
+        }
+        if let Some(target_prompt) = req_prompt {
+            if prompt_id.as_deref() != Some(target_prompt) {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "stale_cancel_target",
+                    "prompt_id no longer matches active turn",
+                );
+            }
+        }
+    }
+
     if st.turn_in_flight {
         st.turn_in_flight = false;
         st.turn = None;

@@ -265,10 +265,11 @@ export type TurnCompletionState =
     };
 
 export type TranscriptItem =
-  | {
+    | {
       kind: "turn";
       turn_id: string;
       prompt_id?: string | null;
+      generation?: number | null;
       rewind_target_id?: string | null;
       user_prompt?: {
         text: string;
@@ -575,7 +576,13 @@ export type BridgeRequest =
       images?: Array<{ media_type: string; data_base64: string }>;
     }
   | { type: "dequeue_newest_prompt"; session_key: SessionKey }
-  | { type: "cancel_turn"; session_key: SessionKey }
+  | {
+      type: "cancel_turn";
+      session_key: SessionKey;
+      generation?: number | null;
+      prompt_id?: string | null;
+    }
+  | { type: "open_external_url"; url: string }
   | { type: "background_current_tool"; session_key: SessionKey }
   | {
       type: "respond_interrogative";

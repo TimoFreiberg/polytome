@@ -905,7 +905,9 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
     .expect_err("bare SyncRecordV1 must not silently decode as SyncEventEnvelope");
     assert_eq!(bare_err.reason, pt_wire::UnknownWireReason::DecodeError);
 
-    // 2. Multi-step turn in history preserves earlier tool calls AND thinking blocks when final AssistantMessage arrives.
+    // 2. Multi-step turn in history without public `turn_outcome_v1` (matching Polytoken 0.10.3's
+    // `non_public` turn_outcome_v1) collapses to CompletedCollapsed, hides superseded Thinking,
+    // and merges contiguous cross-category tool calls across intervening Thinking blocks.
     let raw_items = vec![
         json!({
             "raw_index": 1,
@@ -929,13 +931,19 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
                 "blocks": [
                     {
                         "type": "thinking",
-                        "text": { "text": "Let me inspect src/shell.rs first.", "truncated": false }
+                        "text": { "text": "Let me run two shell checks first.", "truncated": false }
                     },
                     {
                         "type": "tool_use",
-                        "id": "call-read-1",
-                        "name": "file_read",
-                        "input": { "value": { "path": "src/shell.rs" }, "truncated": false }
+                        "id": "call-sh-1",
+                        "name": "shell_exec",
+                        "input": { "value": { "command": "rg DEFAULT_SHELL" }, "truncated": false }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "call-sh-2",
+                        "name": "shell_exec",
+                        "input": { "value": { "command": "ls src" }, "truncated": false }
                     }
                 ]
             }
@@ -945,6 +953,41 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
             "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
             "prompt_id": "p-multi",
             "emitted_at": "2026-12-14T13:52:44Z",
+            "attribution": { "provenance": "model", "secret_coverage": "none" },
+            "body": {
+                "type": "assistant_message",
+                "blocks": [
+                    {
+                        "type": "thinking",
+                        "text": { "text": "Intervening thinking block must not split contiguous tools.", "truncated": false }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "call-read-1",
+                        "name": "file_read",
+                        "input": { "value": { "path": "src/shell.rs" }, "truncated": false }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "call-edit-1",
+                        "name": "file_edit_search_replace",
+                        "input": {
+                            "value": {
+                                "path": "src/watcher_state.json",
+                                "old_string": "a",
+                                "new_string": "b\nc\nd"
+                            },
+                            "truncated": false
+                        }
+                    }
+                ]
+            }
+        }),
+        json!({
+            "raw_index": 4,
+            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "prompt_id": "p-multi",
+            "emitted_at": "2026-12-14T13:52:45Z",
             "attribution": { "provenance": "tool", "secret_coverage": "none" },
             "body": {
                 "type": "tool_result",
@@ -964,7 +1007,7 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
             }
         }),
         json!({
-            "raw_index": 4,
+            "raw_index": 5,
             "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
             "prompt_id": "p-multi",
             "emitted_at": "2026-12-14T13:52:48Z",
@@ -983,19 +1026,6 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
                 ]
             }
         }),
-        json!({
-            "raw_index": 5,
-            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
-            "prompt_id": "p-multi",
-            "emitted_at": "2026-12-14T13:52:48Z",
-            "attribution": { "provenance": "system", "secret_coverage": "none" },
-            "body": {
-                "type": "turn_outcome_v1",
-                "prompt_id": "p-multi",
-                "ended_at": "2026-12-14T13:52:48Z",
-                "outcome": "completed"
-            }
-        }),
     ];
 
     let projected = pt_client::project_subagent_history("multi", &raw_items);
@@ -1003,26 +1033,125 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
     match &projected.items[0] {
         pt_bridge::TranscriptItem::Turn(turn) => {
             assert_eq!(
+                turn.completion,
+                TurnCompletionState::CompletedCollapsed {
+                    duration_ms: Some(8000),
+                    superseded_by: None,
+                }
+            );
+            assert_eq!(
                 turn.final_answer_markdown.as_deref(),
                 Some("Rex defaults to `zsh`.")
             );
             assert_eq!(
                 turn.activity_groups.len(),
-                3,
-                "expected Thinking 1 + Read shell.rs + Thinking 2, got: {:?}",
+                1,
+                "expected all contiguous tools across intervening thinking to merge into 1 group, got: {:?}",
                 turn.activity_groups
             );
-            assert_eq!(turn.activity_groups[0].label, "Thinking");
-            assert!(turn.activity_groups[1].label.contains("shell.rs"));
             assert_eq!(
-                turn.activity_groups[1].items[0].output_text.as_deref(),
+                turn.activity_groups[0].label,
+                "2 commands, 1 file read, 1 file edit"
+            );
+            assert_eq!(turn.activity_groups[0].metric.as_deref(), Some("+3 -1"));
+            assert_eq!(turn.activity_groups[0].items.len(), 4);
+            assert_eq!(
+                turn.activity_groups[0].items[2].output_text.as_deref(),
                 Some("pub const DEFAULT_SHELL: &str = \"zsh\";")
             );
-            assert_eq!(turn.activity_groups[2].label, "Thinking");
-            assert_eq!(turn.content_order.as_ref().map(Vec::len), Some(3));
+            assert_eq!(turn.content_order.as_ref().map(Vec::len), Some(1));
         }
         other => panic!("expected Turn, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn req006_permission_monitor_and_autodrain_hydrate_on_attach_and_reconnect_and_live_thinking_is_transient() {
+    let handle = start_sim("sess-req006-monitor").await;
+    let pre_client = client_for(&handle);
+    pre_client
+        .set_permission_monitor("bypass_plus")
+        .await
+        .expect("set bypass_plus before GUI attaches");
+    let auto = pre_client
+        .set_notification_autodrain(true)
+        .await
+        .expect("set autodrain before GUI attaches");
+    assert!(auto.notification_autodrain);
+
+    let sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    assert_eq!(sub.snapshot().header.permission_monitor, "bypass_plus");
+    assert!(sub.snapshot().header.notification_autodrain);
+
+    // Switch back to Standard while subscribed, then reconnect a fresh subscriber and confirm Standard persists.
+    pre_client
+        .set_permission_monitor("standard")
+        .await
+        .expect("switch back to standard");
+    wait_for_snapshot(
+        &sub,
+        |snap| snap.header.permission_monitor == "standard",
+        "live switch to standard",
+    )
+    .await;
+    sub.shutdown().await;
+
+    let reconnected = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    assert_eq!(reconnected.snapshot().header.permission_monitor, "standard");
+    assert!(reconnected.snapshot().header.notification_autodrain);
+
+    // Verify live streaming Thinking is visible ONLY while it is the newest active item, then disappears when superseded.
+    let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
+    let _ = reducer.apply_daemon_event(
+        &pt_wire::DaemonEventEnvelope {
+            seq: Some(1),
+            emitted_at: "2026-12-14T17:00:00Z".to_string(),
+            session_id: handle.session_id().to_string(),
+            event: DaemonEvent::ContentBlockDelta(ContentBlockDeltaDaemonEvent {
+                prompt_id: "p-live-think".to_string(),
+                block_index: 0,
+                delta: BlockDeltaPayload::Thinking(TextDeltaPayload {
+                    text: "Streaming reasoning...".to_string(),
+                    unknown_fields: BTreeMap::new(),
+                }),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    let snap_thinking = reducer.snapshot();
+    let turn_thinking = find_turn(&snap_thinking, "p-live-think").expect("live turn");
+    assert_eq!(turn_thinking.activity_groups.len(), 1);
+    assert_eq!(turn_thinking.activity_groups[0].label, "Thinking");
+
+    // Supersede thinking with a shell tool call -> thinking disappears, leaving only the shell tool group.
+    let _ = reducer.apply_daemon_event(
+        &pt_wire::DaemonEventEnvelope {
+            seq: Some(2),
+            emitted_at: "2026-12-14T17:00:01Z".to_string(),
+            session_id: handle.session_id().to_string(),
+            event: DaemonEvent::ToolCall(pt_wire::ToolCallDaemonEvent {
+                prompt_id: "p-live-think".to_string(),
+                call_id: "call-1".to_string(),
+                name: "shell_exec".to_string(),
+                input: Some(json!({ "command": "cargo check" })),
+                raw_history_index: None,
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    let snap_after_tool = reducer.snapshot();
+    let turn_after_tool = find_turn(&snap_after_tool, "p-live-think").expect("live turn");
+    assert_eq!(turn_after_tool.activity_groups.len(), 1);
+    assert_eq!(turn_after_tool.activity_groups[0].label, "cargo check");
+
+    reconnected.shutdown().await;
+    handle.shutdown().await;
 }
 
 #[tokio::test]

@@ -2,6 +2,8 @@ import { test, expect, type Page } from "@playwright/test";
 const turn = {
   kind: "turn",
   turn_id: "t1",
+  prompt_id: "p1",
+  generation: 1,
   user_prompt: { text: "What changed?" },
   pre_answer_prose: ["Checking files"],
   activity_groups: [
@@ -164,11 +166,17 @@ test("live stream collapses at completion and surfaces diagnostics", async ({
     turn: {
       ...turn,
       turn_id: "t2",
-      completion: { state: "in_progress", started_at_ms: 1 },
+      completion: { state: "in_progress", started_at_ms: Date.now() - 4000 },
       final_answer_markdown: null,
     },
   });
+  const inProgBar = p.locator('[data-turn="t2"] .duration.running');
+  await expect(inProgBar).toContainText("1 tool call · Read 2 files");
+  await expect(p.getByText("Checking files")).toHaveCount(0);
+  await inProgBar.click();
   await expect(p.getByText("Checking files")).toBeVisible();
+  await inProgBar.click();
+  await expect(p.getByText("Checking files")).toHaveCount(0);
   emit({ ...delta, turn: { ...turn, turn_id: "t2" } });
   await expect(p.locator(".duration")).toHaveCount(2);
   await expect(p.getByText("Checking files")).toHaveCount(0);
@@ -649,8 +657,15 @@ test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/Ar
   await edit.focus();
   await p.keyboard.press("Escape");
   await expect
-    .poll(() => calls.some((c) => c.type === "cancel_turn"))
-    .toBe(true);
+    .poll(() =>
+      calls.find(
+        (c) =>
+          c.type === "cancel_turn" &&
+          c.generation === 1 &&
+          c.prompt_id === "p1",
+      ),
+    )
+    .toBeTruthy();
 
   // Send a new prompt (which now exists in BOTH localSent and transcript), verifying zero duplicate history replay.
   await edit.fill("Follow-up prompt");
@@ -1199,4 +1214,355 @@ test("long shell summary clamps to one line with full hover tooltip, chip previe
   await expect(settingsPop.getByLabel("Permission monitor")).toHaveValue(
     "bypass",
   );
+});
+
+test("diff +/- colors, single pinned FYI banner, external browser links, Option+Arrow in composer, popup hotkeys + keyboard nav, and popup RPC instance isolation", async ({
+  page: p,
+}) => {
+  const calls: Array<Record<string, unknown>> = [];
+  let emit = (_event: unknown) => {};
+  let delayNextFacet: (() => void) | null = null;
+  let curHeader = {
+    ...view.header,
+    active_facet: "execute",
+    active_model: "anthropic/claude-sonnet-4-5",
+    reasoning_effort: null as string | null,
+    permission_monitor: "bypass_plus",
+    notification_autodrain: true,
+    current_goal: null as { lifecycle: string; text: string } | null,
+  };
+  let curCatalog = {
+    ...view.catalog,
+    facets: [
+      { name: "execute", description: "Implement changes" },
+      { name: "plan", description: "Plan before editing" },
+      { name: "review", description: "Audit changes" },
+    ],
+    models: [
+      {
+        locator: "anthropic/claude-sonnet-4-5",
+        provider: "anthropic",
+        reasoning_efforts: ["low", "high"],
+      },
+      {
+        locator: "openai/gpt-5.4",
+        provider: "openai",
+        reasoning_efforts: ["medium", "high"],
+      },
+    ],
+    mcp_servers: [
+      {
+        name: "github",
+        state: "connected",
+        enabled: true,
+        tool_count: 14,
+      },
+    ],
+  };
+
+  const editTurn = {
+    kind: "turn",
+    turn_id: "t-edit",
+    prompt_id: "p-edit",
+    generation: 3,
+    user_prompt: { text: "Update watcher_state.json" },
+    pre_answer_prose: [],
+    activity_groups: [
+      {
+        group_id: "g-edit",
+        kind: "edit",
+        label: "Edit watcher_state.json",
+        metric: "+19 -0",
+        in_progress: false,
+        items: [
+          {
+            tool_name: "file_edit_search_replace",
+            tool_use_id: "edit-1",
+            category: "edit",
+            summary_label: "watcher_state.json",
+            status: "ok",
+            input_json: { path: "watcher_state.json" },
+          },
+        ],
+      },
+    ],
+    completion: { state: "completed_collapsed", duration_ms: 4000 },
+    final_answer_markdown:
+      "See [Client Protocol](https://docs.polytoken.dev/reference/client-protocol/) for details.",
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true, saved: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          header: curHeader,
+          catalog: curCatalog,
+          fyi_updates: [
+            "Old update 1",
+            "Old update 2",
+            "Pinned latest update",
+          ],
+          transcript: [editTurn],
+        });
+        return;
+      }
+      if (req.type === "set_facet") {
+        const finish = () => {
+          curHeader = { ...curHeader, active_facet: req.facet };
+          reply({ applied: true, header: curHeader });
+          queueMicrotask(() =>
+            emit({
+              type: "session_header_updated",
+              session_key: "local:a",
+              header: curHeader,
+            }),
+          );
+        };
+        if (delayNextFacet) {
+          const prev = delayNextFacet;
+          delayNextFacet = () => {
+            prev();
+            finish();
+          };
+        } else {
+          finish();
+        }
+        return;
+      }
+      if (req.type === "set_model") {
+        curHeader = {
+          ...curHeader,
+          active_model: req.model,
+          reasoning_effort: req.reasoning_effort ?? null,
+        };
+        reply({ applied: true, header: curHeader });
+        queueMicrotask(() =>
+          emit({
+            type: "session_header_updated",
+            session_key: "local:a",
+            header: curHeader,
+          }),
+        );
+        return;
+      }
+      if (req.type === "set_permission_monitor") {
+        curHeader = { ...curHeader, permission_monitor: req.mode };
+        reply({ applied: true, header: curHeader });
+        queueMicrotask(() =>
+          emit({
+            type: "session_header_updated",
+            session_key: "local:a",
+            header: curHeader,
+          }),
+        );
+        return;
+      }
+      if (req.type === "mcp_control") {
+        curCatalog = {
+          ...curCatalog,
+          mcp_servers: curCatalog.mcp_servers.map((s) =>
+            s.name === req.server_name
+              ? {
+                  ...s,
+                  enabled: req.action === "enable",
+                  state: req.action === "enable" ? "connected" : "disabled",
+                }
+              : s,
+          ),
+        };
+        reply({
+          server_name: req.server_name,
+          state: req.action === "enable" ? "connected" : "disabled",
+          enabled: req.action === "enable",
+          catalog: curCatalog,
+        });
+        queueMicrotask(() =>
+          emit({
+            type: "session_catalog_updated",
+            session_key: "local:a",
+            catalog: curCatalog,
+          }),
+        );
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+
+  // 1. Single pinned FYI banner above transcript replaces previous blurbs instead of stacking.
+  const fyi = p.locator("[data-fyi-banner]");
+  await expect(fyi).toHaveCount(1);
+  await expect(fyi).toHaveText("Pinned latest update");
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    turn: editTurn,
+    fyi_updates: [
+      "Old update 1",
+      "Old update 2",
+      "Pinned latest update",
+      "Replacement FYI blurb",
+    ],
+    queued_inputs: [],
+  });
+  await expect(fyi).toHaveCount(1);
+  await expect(fyi).toHaveText("Replacement FYI blurb");
+
+  // 2. Expand turn -> diff +19 is green (.diff-add) and -0 is red (.diff-del).
+  await p.locator(".duration").click();
+  await expect(p.locator(".group .diff-add")).toHaveText("+19");
+  await expect(p.locator(".group .diff-del")).toHaveText("-0");
+
+  // 3. Clicking Markdown external link calls open_external_url instead of navigating WebView.
+  const urlBefore = p.url();
+  await p.getByRole("link", { name: "Client Protocol" }).click();
+  await expect
+    .poll(() =>
+      calls.find(
+        (c) =>
+          c.type === "open_external_url" &&
+          c.url === "https://docs.polytoken.dev/reference/client-protocol/",
+      ),
+    )
+    .toBeTruthy();
+  expect(p.url()).toBe(urlBefore);
+
+  // 4. Option+Arrow inside composer is NOT swallowed/preventDefaulted by global Shell key handlers.
+  const composer = p.locator("[data-composer]");
+  await composer.focus();
+  const altArrowPrevented = await composer.evaluate((el) => {
+    const evLeft = new KeyboardEvent("keydown", {
+      key: "ArrowLeft",
+      code: "ArrowLeft",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    const evRight = new KeyboardEvent("keydown", {
+      key: "ArrowRight",
+      code: "ArrowRight",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    el.dispatchEvent(evLeft);
+    el.dispatchEvent(evRight);
+    return evLeft.defaultPrevented || evRight.defaultPrevented;
+  });
+  expect(altArrowPrevented).toBe(false);
+
+  // 5. Hydrated bypass_plus permission mode shows Bypass+ and clicking Standard sends set_permission_monitor.
+  await expect(p.locator('[data-popup-trigger="permissions"]')).toHaveText(
+    "Bypass+",
+  );
+  await p.locator('[data-popup-trigger="permissions"]').click();
+  await p
+    .locator('[data-session-popup="permissions"] .pop-item', {
+      hasText: "Standard",
+    })
+    .click();
+  await expect
+    .poll(() =>
+      calls.some(
+        (c) => c.type === "set_permission_monitor" && c.mode === "standard",
+      ),
+    )
+    .toBe(true);
+  await expect(p.locator('[data-popup-trigger="permissions"]')).toHaveText(
+    "Standard",
+  );
+
+  // 6. Hotkeys & full keyboard navigation for Facet, Model (+ Effort), and MCP popups, returning focus to composer!
+  // Facet via Meta+Shift+F -> ArrowDown -> Enter -> selects "plan" and returns focus to [data-composer].
+  await p.keyboard.press("Meta+Shift+KeyF");
+  await expect(p.locator('[data-session-popup="facet"]')).toBeVisible();
+  await p.keyboard.press("ArrowDown");
+  await p.keyboard.press("Enter");
+  await expect(p.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
+  await expect(composer).toBeFocused();
+
+  // Model via Meta+Shift+M -> ArrowRight changes effort to "low" -> ArrowDown -> Enter selects "openai/gpt-5.4" and returns focus to [data-composer].
+  await p.keyboard.press("Meta+Shift+KeyM");
+  await expect(p.locator('[data-session-popup="model"]')).toBeVisible();
+  await p.keyboard.press("ArrowRight");
+  await expect(p.locator('[data-popup-trigger="model"]')).toContainText("low");
+  await p.keyboard.press("ArrowDown");
+  await p.keyboard.press("Enter");
+  await expect(p.locator('[data-popup-trigger="model"]')).toContainText(
+    "openai/gpt-5.4",
+  );
+  await expect(composer).toBeFocused();
+
+  // MCP popup via Meta+Shift+S -> highlights [data-mcp-primary="github"] (works in WebKit where buttons don't take activeElement!) -> Enter disables -> Escape closes and returns focus to [data-composer].
+  await p.keyboard.press("Meta+Shift+KeyS");
+  const mcpPop = p.locator("[data-settings-popover]");
+  await expect(mcpPop).toBeVisible();
+  const ghToggle = mcpPop.locator('[data-mcp-primary="github"]');
+  await expect(ghToggle).toHaveAttribute("data-kbd-focus", "true");
+  await p.keyboard.press("Enter");
+  await expect(ghToggle).toHaveText("Enable");
+  await p.keyboard.press("Escape");
+  await expect(mcpPop).toHaveCount(0);
+  await expect(composer).toBeFocused();
+
+  // Also verify mouse-click opening Facet popup supports ArrowDown + Enter keyboard navigation!
+  await p.locator('[data-popup-trigger="facet"]').click();
+  await expect(p.locator('[data-session-popup="facet"]')).toBeVisible();
+  await p.keyboard.press("ArrowDown");
+  await p.keyboard.press("Enter");
+  await expect(p.locator('[data-popup-trigger="facet"]')).toHaveText("review");
+  await expect(composer).toBeFocused();
+
+  // 7. Popup instance isolation: a delayed facet RPC resolving after opening Goal popup must NOT close the Goal draft!
+  let releaseDelayedFacet = () => {};
+  delayNextFacet = () => {};
+  const facetPromise = new Promise<void>((resolve) => {
+    releaseDelayedFacet = () => {
+      const fn = delayNextFacet;
+      delayNextFacet = null;
+      fn?.();
+      resolve();
+    };
+  });
+  await p.locator('[data-popup-trigger="facet"]').click();
+  await p
+    .locator('[data-session-popup="facet"] .pop-item', { hasText: "execute" })
+    .click();
+  // While set_facet is still in flight, open Goal popup and type a draft!
+  await p.locator('[data-popup-trigger="goal"]').click();
+  const goalArea = p.getByLabel("Goal description");
+  await goalArea.fill("Keep this goal draft open while facet RPC resolves");
+  releaseDelayedFacet();
+  await facetPromise;
+  await expect(p.locator('[data-popup-trigger="facet"]')).toHaveText("execute");
+  await expect(p.locator('[data-session-popup="goal"]')).toBeVisible();
+  await expect(goalArea).toHaveValue(
+    "Keep this goal draft open while facet RPC resolves",
+  );
+  await expect(goalArea).toHaveAttribute("placeholder", "Set a goal…");
+  await p.keyboard.press("Escape");
+
+  // 8. Right sidebar displays Polytoken session_id and copies it on click.
+  const copySidBtn = p.locator("[data-copy-session-id]");
+  await expect(copySidBtn).toContainText("a");
+  await copySidBtn.click();
+  await expect(copySidBtn).toContainText("Copied");
 });

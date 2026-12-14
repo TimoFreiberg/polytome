@@ -215,8 +215,10 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(answer).toContainText("Grouped the latency bars");
     await expect(page.getByRole("link", { name: "[jj:@]" })).toBeVisible();
     await duration.click();
-    await expect(page.locator("details.group").first()).toBeVisible();
-    expect(await page.locator("details.group").count()).toBeGreaterThanOrEqual(
+    const mergedGroup = page.locator("details.group").first();
+    await expect(mergedGroup).toBeVisible();
+    await mergedGroup.locator("summary").first().click();
+    expect(await mergedGroup.locator("details").count()).toBeGreaterThanOrEqual(
       2,
     );
     await expect(cacheBadge).toBeVisible({ timeout: 15_000 });

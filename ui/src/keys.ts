@@ -9,13 +9,16 @@ export const defaults = {
   back: "Meta+BracketLeft",
   overview: "Alt+KeyO",
   zoom: "Alt+KeyZ",
-  nextPane: "Alt+ArrowRight",
-  prevPane: "Alt+ArrowLeft",
+  nextPane: "Meta+Alt+ArrowRight",
+  prevPane: "Meta+Alt+ArrowLeft",
   toggleSidebar: "Meta+Backslash",
   toggleDrawer: "Meta+Shift+KeyD",
   annotate: "Meta+Shift+KeyA",
   refer: "Alt+KeyR",
   composer: "Alt+KeyM",
+  facetMenu: "Meta+Shift+KeyF",
+  modelMenu: "Meta+Shift+KeyM",
+  mcpMenu: "Meta+Shift+KeyS",
   shortcuts: "Meta+Slash",
 } as const;
 
@@ -275,10 +278,17 @@ function sanitizeKeys(raw: unknown): KeyMap {
   const used = new Set<string>();
 
   for (const action of ACTIONS) {
-    const value = record[action];
-    if (typeof value !== "string") return cloneDefaults();
+    const rawValue = record[action];
+    let candidate =
+      typeof rawValue === "string" ? rawValue : defaults[action];
+    if (
+      (action === "nextPane" && candidate === "Alt+ArrowRight") ||
+      (action === "prevPane" && candidate === "Alt+ArrowLeft")
+    ) {
+      candidate = defaults[action];
+    }
 
-    const normalized = normalizeChord(value);
+    const normalized = normalizeChord(candidate);
     if (normalized === null || used.has(normalized)) {
       return cloneDefaults();
     }

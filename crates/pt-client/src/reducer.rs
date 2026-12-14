@@ -71,6 +71,10 @@ pub struct BaselineInput {
     pub history_items: Vec<PublicHistoryItemV1>,
     pub history_diagnostics: Vec<UnknownWireDiagnostic>,
     pub jobs: Vec<JobSummary>,
+    pub permission_monitor: Option<String>,
+    pub notification_autodrain: Option<bool>,
+    pub monitor_seq_before: u64,
+    pub autodrain_seq_before: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +94,7 @@ enum DraftEntry {
 struct TurnTracker {
     turn_id: String,
     prompt_id: Option<String>,
+    generation: Option<u64>,
     user_prompt: Option<UserPromptSummary>,
     entries: Vec<DraftEntry>,
     prose: Vec<String>,
@@ -97,14 +102,14 @@ struct TurnTracker {
     history_prose_originals: HashMap<usize, String>,
     adopted_history_prose: HashSet<usize>,
     seen_assistant_raw_indices: HashSet<u64>,
-    history_thinking_ids: HashSet<String>,
     open_text_blocks: HashMap<u32, usize>,
-    open_thinking_blocks: HashMap<u32, String>,
-    next_thinking_seq: u32,
+    active_thinking: Option<String>,
+    active_thinking_block: Option<u32>,
     tool_locations: HashMap<String, (usize, usize)>,
     tool_results: HashMap<String, (Option<String>, bool)>,
     tool_started_ms: HashMap<String, i64>,
     started_at_ms: Option<i64>,
+    last_activity_ms: Option<i64>,
     ended_at_ms: Option<i64>,
     completion: TurnCompletionState,
     has_outcome: bool,
@@ -116,6 +121,7 @@ impl TurnTracker {
         Self {
             turn_id,
             prompt_id: None,
+            generation: None,
             user_prompt: None,
             entries: Vec::new(),
             prose: Vec::new(),
@@ -123,14 +129,14 @@ impl TurnTracker {
             history_prose_originals: HashMap::new(),
             adopted_history_prose: HashSet::new(),
             seen_assistant_raw_indices: HashSet::new(),
-            history_thinking_ids: HashSet::new(),
             open_text_blocks: HashMap::new(),
-            open_thinking_blocks: HashMap::new(),
-            next_thinking_seq: 0,
+            active_thinking: None,
+            active_thinking_block: None,
             tool_locations: HashMap::new(),
             tool_results: HashMap::new(),
             tool_started_ms: HashMap::new(),
             started_at_ms: started_ms.or(Some(started)),
+            last_activity_ms: started_ms,
             ended_at_ms: None,
             completion: TurnCompletionState::InProgress {
                 started_at_ms: started,
@@ -140,10 +146,45 @@ impl TurnTracker {
         }
     }
 
+    fn touch_activity(&mut self, at_ms: Option<i64>) {
+        if let Some(ms) = at_ms {
+            self.last_activity_ms = Some(self.last_activity_ms.map_or(ms, |prev| prev.max(ms)));
+        }
+    }
+
+    fn clear_active_thinking(&mut self) {
+        self.active_thinking = None;
+        self.active_thinking_block = None;
+    }
+
+    fn set_active_thinking(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.active_thinking = Some(text.to_string());
+            self.active_thinking_block = None;
+        }
+    }
+
+    fn finalize_inferred_completed(&mut self) -> bool {
+        if self.has_outcome {
+            return false;
+        }
+        self.clear_active_thinking();
+        let ended = self.ended_at_ms.or(self.last_activity_ms);
+        let duration_ms = self.duration_ms(ended);
+        self.ended_at_ms = ended;
+        self.completion = TurnCompletionState::CompletedCollapsed {
+            duration_ms,
+            superseded_by: None,
+        };
+        self.has_outcome = true;
+        true
+    }
+
     fn set_started(&mut self, started_ms: i64) {
         if self.started_at_ms.is_none() {
             self.started_at_ms = Some(started_ms);
         }
+        self.touch_activity(Some(started_ms));
         if let TurnCompletionState::InProgress {
             started_at_ms, ..
         } = &mut self.completion
@@ -164,6 +205,9 @@ impl TurnTracker {
     }
 
     fn append_text_delta(&mut self, block_index: u32, text: &str) -> bool {
+        if !text.is_empty() {
+            self.clear_active_thinking();
+        }
         if let Some(&prose_index) = self.open_text_blocks.get(&block_index) {
             if let Some(prose) = self.prose.get_mut(prose_index) {
                 prose.push_str(text);
@@ -217,6 +261,7 @@ impl TurnTracker {
         if text.is_empty() {
             return;
         }
+        self.clear_active_thinking();
         let prose_index = self.prose.len();
         self.prose.push(text.to_string());
         self.entries.push(DraftEntry::Prose(prose_index));
@@ -228,12 +273,14 @@ impl TurnTracker {
         if text.is_empty() {
             return;
         }
+        self.clear_active_thinking();
         let prose_index = self.prose.len();
         self.prose.push(text.to_string());
         self.entries.push(DraftEntry::Prose(prose_index));
     }
 
     fn push_tool_detail(&mut self, mut detail: ToolInvocationDetail) {
+        self.clear_active_thinking();
         if let Some((content, is_error)) = self.tool_results.get(&detail.tool_use_id).cloned() {
             apply_result_to_detail(&mut detail, content, is_error);
         }
@@ -248,18 +295,27 @@ impl TurnTracker {
         }
         let call_id = detail.tool_use_id.clone();
         let category = detail.category;
-        let is_thinking = detail.tool_name == "thinking";
-        let should_append = matches!(self.entries.last(), Some(DraftEntry::Group(index)) if self.groups.get(*index).map(|group| {
-            group.kind == category && group.items.first().map(|item| (item.tool_name == "thinking") == is_thinking).unwrap_or(false)
-        }).unwrap_or(false));
-        if should_append {
-            if let Some(DraftEntry::Group(group_index)) = self.entries.last().copied() {
-                let item_index = self.groups[group_index].items.len();
-                self.groups[group_index].items.push(detail);
-                refresh_group(&mut self.groups[group_index]);
-                self.tool_locations.insert(call_id, (group_index, item_index));
-                return;
-            }
+        let trailing_group = self
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match *entry {
+                DraftEntry::Group(group_index) => Some(Some(group_index)),
+                DraftEntry::Prose(prose_index) => {
+                    if self.prose.get(prose_index).is_some_and(|s| !s.is_empty()) {
+                        Some(None)
+                    } else {
+                        None
+                    }
+                }
+            })
+            .flatten();
+        if let Some(group_index) = trailing_group {
+            let item_index = self.groups[group_index].items.len();
+            self.groups[group_index].items.push(detail);
+            refresh_group(&mut self.groups[group_index]);
+            self.tool_locations.insert(call_id, (group_index, item_index));
+            return;
         }
         let group_index = self.groups.len();
         let mut group = DeterministicActivityGroup {
@@ -282,6 +338,7 @@ impl TurnTracker {
         content: Option<String>,
         is_error: bool,
     ) -> bool {
+        self.clear_active_thinking();
         self.tool_results
             .insert(call_id.to_string(), (content.clone(), is_error));
         if let Some(&(group_index, item_index)) = self.tool_locations.get(call_id) {
@@ -312,53 +369,23 @@ impl TurnTracker {
     }
 
     fn append_thinking_delta(&mut self, block_index: u32, text: &str) -> bool {
-        if let Some(call_id) = self.open_thinking_blocks.get(&block_index).cloned() {
-            if let Some(&(group_index, item_index)) = self.tool_locations.get(&call_id) {
-                if let Some(group) = self.groups.get_mut(group_index) {
-                    if let Some(item) = group.items.get_mut(item_index) {
-                        let out = item.output_text.get_or_insert_with(String::new);
-                        out.push_str(text);
-                    }
-                    refresh_group(group);
-                }
-            }
-            return !text.is_empty();
-        }
         if text.is_empty() {
             return false;
         }
-        let seq = self.next_thinking_seq;
-        self.next_thinking_seq += 1;
-        let call_id = format!("thinking-live-{}-{seq}", self.turn_id);
-        let detail = ToolInvocationDetail {
-            tool_use_id: call_id.clone(),
-            tool_name: "thinking".to_string(),
-            category: ActivityRowKind::Other,
-            summary_label: "Thinking".to_string(),
-            status: ToolInvocationStatus::Running,
-            duration_ms: None,
-            input_json: serde_json::Value::Null,
-            output_text: Some(text.to_string()),
-            diff_preview: None,
-            images: None,
-            promoted_job_handle: None,
-        };
-        self.push_tool_detail(detail);
-        self.open_thinking_blocks.insert(block_index, call_id);
+        if self.active_thinking_block == Some(block_index) {
+            self.active_thinking
+                .get_or_insert_with(String::new)
+                .push_str(text);
+        } else {
+            self.active_thinking = Some(text.to_string());
+            self.active_thinking_block = Some(block_index);
+        }
         true
     }
 
     fn close_thinking_block(&mut self, block_index: u32) {
-        let Some(call_id) = self.open_thinking_blocks.remove(&block_index) else {
-            return;
-        };
-        if let Some(&(group_index, item_index)) = self.tool_locations.get(&call_id) {
-            if let Some(group) = self.groups.get_mut(group_index) {
-                if let Some(item) = group.items.get_mut(item_index) {
-                    item.status = ToolInvocationStatus::Ok;
-                }
-                refresh_group(group);
-            }
+        if self.active_thinking_block == Some(block_index) {
+            self.active_thinking_block = None;
         }
     }
 
@@ -367,25 +394,18 @@ impl TurnTracker {
             return;
         }
         self.open_text_blocks.clear();
-        self.open_thinking_blocks.clear();
+        self.active_thinking_block = None;
         let mut unfinalized_prose: std::collections::VecDeque<usize> = (0..self.prose.len())
             .filter(|idx| !self.history_prose_originals.contains_key(idx))
             .collect();
-        let mut unfinalized_thinking: std::collections::VecDeque<String> = self
-            .tool_locations
-            .keys()
-            .filter(|id| {
-                id.starts_with("thinking-live-") && !self.history_thinking_ids.contains(*id)
-            })
-            .cloned()
-            .collect();
 
-        for (block_pos, block) in blocks.iter().enumerate() {
+        for block in blocks {
             match block {
                 PublicBlockV1::Text(text) => {
                     if text.text.text.is_empty() {
                         continue;
                     }
+                    self.clear_active_thinking();
                     if let Some(live_idx) = unfinalized_prose.pop_front() {
                         if let Some(slot) = self.prose.get_mut(live_idx) {
                             *slot = text.text.text.clone();
@@ -400,34 +420,7 @@ impl TurnTracker {
                     if thinking.text.text.trim().is_empty() {
                         continue;
                     }
-                    if let Some(live_id) = unfinalized_thinking.pop_front() {
-                        self.history_thinking_ids.insert(live_id.clone());
-                        if let Some(&(g_idx, i_idx)) = self.tool_locations.get(&live_id) {
-                            if let Some(group) = self.groups.get_mut(g_idx) {
-                                if let Some(item) = group.items.get_mut(i_idx) {
-                                    item.output_text = Some(thinking.text.text.clone());
-                                    item.status = ToolInvocationStatus::Ok;
-                                }
-                                refresh_group(group);
-                            }
-                        }
-                    } else {
-                        let call_id = format!("thinking-hist-{raw_index}-{block_pos}");
-                        self.history_thinking_ids.insert(call_id.clone());
-                        self.push_tool_detail(ToolInvocationDetail {
-                            tool_use_id: call_id,
-                            tool_name: "thinking".to_string(),
-                            category: ActivityRowKind::Other,
-                            summary_label: "Thinking".to_string(),
-                            status: ToolInvocationStatus::Ok,
-                            duration_ms: None,
-                            input_json: serde_json::Value::Null,
-                            output_text: Some(thinking.text.text.clone()),
-                            diff_preview: None,
-                            images: None,
-                            promoted_job_handle: None,
-                        });
-                    }
+                    self.set_active_thinking(&thinking.text.text);
                 }
                 PublicBlockV1::ToolUse(tool_use) => {
                     let detail = tool_detail_from_parts(
@@ -494,32 +487,20 @@ impl TurnTracker {
             TurnCompletionState::CompletedCollapsed { .. }
         );
         if collapsed {
-            let trailing_after = |pos: usize| -> Vec<usize> {
-                seq[pos + 1..]
-                    .iter()
-                    .filter_map(|item| match item {
-                        SeqItem::Prose(index, _) => Some(*index),
-                        SeqItem::Group(_) => None,
-                    })
-                    .collect()
-            };
-            let last_any_group = seq
+            let last_tool_group = seq
                 .iter()
                 .rposition(|item| matches!(item, SeqItem::Group(_)));
-            let last_tool_group = seq.iter().rposition(|item| match item {
-                SeqItem::Group(idx) => !self
-                    .groups
-                    .get(*idx)
-                    .map(|g| g.items.iter().all(|i| i.tool_name == "thinking"))
-                    .unwrap_or(false),
-                SeqItem::Prose(_, _) => false,
-            });
-            let mut trailing = last_any_group.map(&trailing_after).unwrap_or_default();
-            if trailing.is_empty() && last_any_group != last_tool_group {
-                if let Some(tool_pos) = last_tool_group {
-                    trailing = trailing_after(tool_pos);
-                }
-            }
+            let trailing: Vec<usize> = last_tool_group
+                .map(|pos| {
+                    seq[pos + 1..]
+                        .iter()
+                        .filter_map(|item| match item {
+                            SeqItem::Prose(index, _) => Some(*index),
+                            SeqItem::Group(_) => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             if !trailing.is_empty() {
                 let text = trailing
                     .iter()
@@ -563,14 +544,45 @@ impl TurnTracker {
             }
         }
 
+        let mut activity_groups = self.groups.clone();
+        if !self.has_outcome
+            && matches!(self.completion, TurnCompletionState::InProgress { .. })
+        {
+            if let Some(thinking_text) = &self.active_thinking {
+                let group_id = format!("grp-{}-thinking-live", self.turn_id);
+                activity_groups.push(DeterministicActivityGroup {
+                    group_id: group_id.clone(),
+                    kind: ActivityRowKind::Other,
+                    label: "Thinking".to_string(),
+                    metric: None,
+                    in_progress: true,
+                    items: vec![ToolInvocationDetail {
+                        tool_use_id: group_id.clone(),
+                        tool_name: "thinking".to_string(),
+                        category: ActivityRowKind::Other,
+                        summary_label: "Thinking".to_string(),
+                        status: ToolInvocationStatus::Running,
+                        duration_ms: None,
+                        input_json: serde_json::Value::Null,
+                        output_text: Some(thinking_text.clone()),
+                        diff_preview: None,
+                        images: None,
+                        promoted_job_handle: None,
+                    }],
+                });
+                content_order.push(TurnContentOrderItem::ActivityGroup { group_id });
+            }
+        }
+
         TranscriptTurn {
             kind: TurnKindTag,
             turn_id: self.turn_id.clone(),
             prompt_id: self.prompt_id.clone(),
+            generation: self.generation,
             rewind_target_id: self.prompt_id.clone(),
             user_prompt: self.user_prompt.clone(),
             pre_answer_prose,
-            activity_groups: self.groups.clone(),
+            activity_groups,
             content_order: if content_order.is_empty() {
                 None
             } else {
@@ -593,6 +605,8 @@ pub struct SessionReducer {
     title_override: Option<(String, bool)>,
     permission_monitor: String,
     notification_autodrain: bool,
+    monitor_event_seq: u64,
+    autodrain_event_seq: u64,
     warm_cache: WarmCacheStatus,
     cache_ttl_ms: i64,
     last_cached_tokens: Option<u64>,
@@ -862,126 +876,237 @@ fn files_label(verb: &str, items: &[ToolInvocationDetail]) -> String {
     }
 }
 
-fn refresh_group(group: &mut DeterministicActivityGroup) {
-    let count = group.items.len();
-    let mut metric = None;
-    let label = match group.kind {
-        ActivityRowKind::Read => files_label("Read", &group.items),
-        ActivityRowKind::Edit => {
-            let (mut additions, mut deletions) = (0u32, 0u32);
-            for item in &group.items {
-                let (add, del) = edit_counts(&item.input_json);
-                additions += add;
-                deletions += del;
-            }
-            metric = Some(format!("+{additions} -{deletions}"));
-            files_label("Edit", &group.items)
-        }
-        ActivityRowKind::Search => {
-            let query = group
-                .items
-                .iter()
-                .find_map(|item| input_string(&item.input_json, &["query", "pattern"]));
-            match query {
-                Some(query) => format!("Search {query}"),
-                None if count == 1 => "Search".to_string(),
-                None => format!("Search {count} searches"),
-            }
-        }
+fn category_count_segment(kind: ActivityRowKind, count: usize) -> String {
+    match kind {
         ActivityRowKind::Shell => {
             if count == 1 {
-                group
-                    .items
-                    .first()
-                    .and_then(|item| input_string(&item.input_json, &["command", "cmd", "script"]))
-                    .unwrap_or_else(|| "Shell".to_string())
+                "1 command".to_string()
             } else {
                 format!("{count} commands")
             }
         }
+        ActivityRowKind::Read => {
+            if count == 1 {
+                "1 file read".to_string()
+            } else {
+                format!("{count} file reads")
+            }
+        }
+        ActivityRowKind::Edit => {
+            if count == 1 {
+                "1 file edit".to_string()
+            } else {
+                format!("{count} file edits")
+            }
+        }
+        ActivityRowKind::Search => {
+            if count == 1 {
+                "1 search".to_string()
+            } else {
+                format!("{count} searches")
+            }
+        }
         ActivityRowKind::Subagent => {
             if count == 1 {
-                match group
-                    .items
-                    .first()
-                    .and_then(|item| input_string(&item.input_json, &["subagent_type", "name", "agent"]))
-                {
-                    Some(name) => format!("Subagent {name}"),
-                    None => "Subagent".to_string(),
-                }
+                "1 subagent".to_string()
             } else {
                 format!("{count} subagents")
             }
         }
         ActivityRowKind::Job => {
             if count == 1 {
-                match group
-                    .items
-                    .first()
-                    .and_then(|item| input_string(&item.input_json, &["handle", "job_id", "id"]))
-                {
-                    Some(handle) => format!("Job {handle}"),
-                    None => "Job".to_string(),
-                }
+                "1 job".to_string()
             } else {
                 format!("{count} jobs")
             }
         }
         ActivityRowKind::Plan => {
             if count == 1 {
-                "Plan".to_string()
+                "1 plan step".to_string()
             } else {
                 format!("{count} plan steps")
             }
         }
         ActivityRowKind::Goal => {
             if count == 1 {
-                "Goal".to_string()
+                "1 goal update".to_string()
             } else {
                 format!("{count} goal updates")
             }
         }
         ActivityRowKind::Mcp => {
             if count == 1 {
-                format!("MCP {}", group.items[0].tool_name)
+                "1 MCP call".to_string()
             } else {
                 format!("{count} MCP calls")
             }
         }
         ActivityRowKind::ToolFlow => {
             if count == 1 {
-                "Tool flow".to_string()
+                "1 tool flow".to_string()
             } else {
                 format!("{count} tool flows")
             }
         }
         ActivityRowKind::Decision => {
             if count == 1 {
-                "Decision".to_string()
+                "1 decision".to_string()
             } else {
                 format!("{count} decisions")
             }
         }
         ActivityRowKind::Other => {
-            if group
-                .items
-                .iter()
-                .all(|item| item.tool_name == "thinking")
-            {
-                if count <= 1 {
-                    "Thinking".to_string()
-                } else {
-                    format!("Thinking · {count} steps")
-                }
-            } else if count == 1 {
-                let name = group.items[0].tool_name.clone();
-                if name.is_empty() {
-                    "Tool".to_string()
-                } else {
-                    name
-                }
+            if count == 1 {
+                "1 tool call".to_string()
             } else {
                 format!("{count} tool calls")
+            }
+        }
+    }
+}
+
+fn refresh_group(group: &mut DeterministicActivityGroup) {
+    let count = group.items.len();
+    let mut categories: Vec<(ActivityRowKind, usize)> = Vec::new();
+    let (mut additions, mut deletions) = (0u32, 0u32);
+    let mut has_edit = false;
+    for item in &group.items {
+        if item.category == ActivityRowKind::Edit {
+            has_edit = true;
+            let (add, del) = edit_counts(&item.input_json);
+            additions += add;
+            deletions += del;
+        }
+        if let Some(entry) = categories.iter_mut().find(|(k, _)| *k == item.category) {
+            entry.1 += 1;
+        } else {
+            categories.push((item.category, 1));
+        }
+    }
+    let metric = if has_edit {
+        Some(format!("+{additions} -{deletions}"))
+    } else {
+        None
+    };
+    if let Some(&(primary_kind, _)) = categories.first() {
+        group.kind = primary_kind;
+    }
+    let label = if categories.len() > 1 {
+        categories
+            .iter()
+            .map(|(kind, n)| category_count_segment(*kind, *n))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        match group.kind {
+            ActivityRowKind::Read => files_label("Read", &group.items),
+            ActivityRowKind::Edit => files_label("Edit", &group.items),
+            ActivityRowKind::Search => {
+                let query = group
+                    .items
+                    .iter()
+                    .find_map(|item| input_string(&item.input_json, &["query", "pattern"]));
+                match query {
+                    Some(query) if count == 1 => format!("Search {query}"),
+                    _ if count == 1 => "Search".to_string(),
+                    _ => format!("{count} searches"),
+                }
+            }
+            ActivityRowKind::Shell => {
+                if count == 1 {
+                    group
+                        .items
+                        .first()
+                        .and_then(|item| input_string(&item.input_json, &["command", "cmd", "script"]))
+                        .unwrap_or_else(|| "Shell".to_string())
+                } else {
+                    format!("{count} commands")
+                }
+            }
+            ActivityRowKind::Subagent => {
+                if count == 1 {
+                    match group
+                        .items
+                        .first()
+                        .and_then(|item| input_string(&item.input_json, &["subagent_type", "name", "agent"]))
+                    {
+                        Some(name) => format!("Subagent {name}"),
+                        None => "Subagent".to_string(),
+                    }
+                } else {
+                    format!("{count} subagents")
+                }
+            }
+            ActivityRowKind::Job => {
+                if count == 1 {
+                    match group
+                        .items
+                        .first()
+                        .and_then(|item| input_string(&item.input_json, &["handle", "job_id", "id"]))
+                    {
+                        Some(handle) => format!("Job {handle}"),
+                        None => "Job".to_string(),
+                    }
+                } else {
+                    format!("{count} jobs")
+                }
+            }
+            ActivityRowKind::Plan => {
+                if count == 1 {
+                    "Plan".to_string()
+                } else {
+                    format!("{count} plan steps")
+                }
+            }
+            ActivityRowKind::Goal => {
+                if count == 1 {
+                    "Goal".to_string()
+                } else {
+                    format!("{count} goal updates")
+                }
+            }
+            ActivityRowKind::Mcp => {
+                if count == 1 {
+                    format!("MCP {}", group.items[0].tool_name)
+                } else {
+                    format!("{count} MCP calls")
+                }
+            }
+            ActivityRowKind::ToolFlow => {
+                if count == 1 {
+                    "Tool flow".to_string()
+                } else {
+                    format!("{count} tool flows")
+                }
+            }
+            ActivityRowKind::Decision => {
+                if count == 1 {
+                    "Decision".to_string()
+                } else {
+                    format!("{count} decisions")
+                }
+            }
+            ActivityRowKind::Other => {
+                if group
+                    .items
+                    .iter()
+                    .all(|item| item.tool_name == "thinking")
+                {
+                    if count <= 1 {
+                        "Thinking".to_string()
+                    } else {
+                        format!("Thinking · {count} steps")
+                    }
+                } else if count == 1 {
+                    let name = group.items[0].tool_name.clone();
+                    if name.is_empty() {
+                        "Tool".to_string()
+                    } else {
+                        name
+                    }
+                } else {
+                    format!("{count} tool calls")
+                }
             }
         }
     };
@@ -1428,8 +1553,10 @@ impl SessionReducer {
             catalog: None,
             jobs: Vec::new(),
             title_override: None,
-            permission_monitor: "standard".to_string(),
+            permission_monitor: "unknown".to_string(),
             notification_autodrain: false,
+            monitor_event_seq: 0,
+            autodrain_event_seq: 0,
             warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
             cache_ttl_ms: 300_000,
             last_cached_tokens: None,
@@ -1472,6 +1599,10 @@ impl SessionReducer {
 
     pub fn known_history_count(&self) -> usize {
         self.history_item_count
+    }
+
+    pub fn setting_event_seqs(&self) -> (u64, u64) {
+        (self.monitor_event_seq, self.autodrain_event_seq)
     }
 
     pub fn take_resync_request(&mut self) -> Option<(String, SnapshotReplaceReason)> {
@@ -2048,8 +2179,7 @@ impl SessionReducer {
             || self
                 .sync
                 .as_ref()
-                .map(|sync| sync.turn.is_some())
-                .unwrap_or(false);
+                .is_some_and(|sync| sync.turn.as_ref().is_some_and(|t| t.phase != "idle"));
         let waiting_interrogative = self.interrogatives.first().map(|interrogative| {
             WaitingInterrogativeSummary {
                 id: interrogative.id.clone(),
@@ -2144,6 +2274,10 @@ impl SessionReducer {
             history_items,
             history_diagnostics,
             jobs,
+            permission_monitor,
+            notification_autodrain,
+            monitor_seq_before,
+            autodrain_seq_before,
         } = input;
         let Fetched {
             value: sync_value,
@@ -2174,8 +2308,22 @@ impl SessionReducer {
         self.history_seen.clear();
         self.history_item_count = 0;
         self.title_override = None;
-        self.permission_monitor = "standard".to_string();
-        self.notification_autodrain = false;
+        if self.monitor_event_seq == monitor_seq_before {
+            self.permission_monitor = permission_monitor.unwrap_or_else(|| {
+                if !epoch_changed && self.permission_monitor != "unknown" {
+                    self.permission_monitor.clone()
+                } else {
+                    "unknown".to_string()
+                }
+            });
+        }
+        if self.autodrain_event_seq == autodrain_seq_before {
+            self.notification_autodrain = notification_autodrain.unwrap_or(if !epoch_changed {
+                self.notification_autodrain
+            } else {
+                false
+            });
+        }
         self.live_turn_in_flight = false;
         self.last_error = None;
         self.pending_resync = None;
@@ -2192,14 +2340,26 @@ impl SessionReducer {
             let _ = self.apply_history_item(item, false, false);
         }
 
-        if let Some(turn_state) = sync_value.turn.as_ref() {
-            let turn_id = turn_state
+        let active_turn_state = sync_value.turn.as_ref().filter(|t| t.phase != "idle");
+        let active_turn_id = active_turn_state.map(|turn_state| {
+            turn_state
                 .prompt_id
                 .clone()
-                .unwrap_or_else(|| format!("turn-{}", turn_state.generation));
+                .unwrap_or_else(|| format!("turn-{}", turn_state.generation))
+        });
+
+        // Public history omits `non_public` `turn_outcome_v1` records in Polytoken 0.10.3.
+        // Any historical turn that is not currently active in `/sync` is completed.
+        let _ = self.finalize_inactive_turns(active_turn_id.as_deref());
+
+        if let (Some(turn_state), Some(turn_id)) = (active_turn_state, active_turn_id) {
             let started = now_ms();
             {
                 let turn = self.ensure_turn(&turn_id, Some(started));
+                turn.generation = Some(turn_state.generation);
+                if turn.prompt_id.is_none() {
+                    turn.prompt_id = turn_state.prompt_id.clone();
+                }
                 turn.set_started(started);
                 turn.set_phase(turn_state.phase.clone());
             }
@@ -2208,6 +2368,11 @@ impl SessionReducer {
                     PublicBlockV1::Text(text) => {
                         if let Some(turn) = self.turns.get_mut(&turn_id) {
                             turn.push_static_prose(&text.text.text);
+                        }
+                    }
+                    PublicBlockV1::Thinking(thinking) => {
+                        if let Some(turn) = self.turns.get_mut(&turn_id) {
+                            turn.set_active_thinking(&thinking.text.text);
                         }
                     }
                     PublicBlockV1::ToolUse(tool_use) => {
@@ -2227,9 +2392,7 @@ impl SessionReducer {
                             turn.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
                         }
                     }
-                    PublicBlockV1::Image(_)
-                    | PublicBlockV1::Thinking(_)
-                    | PublicBlockV1::Unknown(_) => {}
+                    PublicBlockV1::Image(_) | PublicBlockV1::Unknown(_) => {}
                 }
             }
             self.live_turn_in_flight = true;
@@ -2297,6 +2460,24 @@ impl SessionReducer {
             }
         }
         ordered
+    }
+
+    pub fn finalize_inactive_turns(&mut self, active_turn_id: Option<&str>) -> Vec<String> {
+        let mut finalized = Vec::new();
+        for slot in &self.slots {
+            let TranscriptSlot::Turn(turn_id) = slot else {
+                continue;
+            };
+            if active_turn_id == Some(turn_id.as_str()) {
+                continue;
+            }
+            if let Some(turn) = self.turns.get_mut(turn_id) {
+                if turn.finalize_inferred_completed() {
+                    finalized.push(turn_id.clone());
+                }
+            }
+        }
+        finalized
     }
 
     fn ensure_turn(&mut self, turn_id: &str, started_ms: Option<i64>) -> &mut TurnTracker {
@@ -2429,6 +2610,11 @@ impl SessionReducer {
                     .prompt_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{}", item.raw_index));
+                let prior_finalized = if !self.turns.contains_key(&turn_id) {
+                    self.finalize_inactive_turns(Some(&turn_id))
+                } else {
+                    Vec::new()
+                };
                 let user_prompt = UserPromptSummary {
                     text: body.content.text.clone(),
                     submitted_at: item.emitted_at.clone(),
@@ -2442,10 +2628,16 @@ impl SessionReducer {
                 if let Some(emitted_ms) = emitted_ms {
                     turn.set_started(emitted_ms);
                 }
+                turn.touch_activity(emitted_ms);
                 turn.prompt_id = Some(turn_id.clone());
                 turn.user_prompt = Some(user_prompt);
                 if emit {
-                    self.turn_delta_events(&turn_id)
+                    let mut events = Vec::new();
+                    for id in prior_finalized {
+                        events.extend(self.turn_delta_events(&id));
+                    }
+                    events.extend(self.turn_delta_events(&turn_id));
+                    events
                 } else {
                     Vec::new()
                 }
@@ -2459,6 +2651,7 @@ impl SessionReducer {
                 if let Some(emitted_ms) = emitted_ms {
                     turn.set_started(emitted_ms);
                 }
+                turn.touch_activity(emitted_ms);
                 turn.prompt_id = Some(turn_id.clone());
                 turn.apply_history_assistant_blocks(item.raw_index, &body.blocks);
                 if emit {
@@ -2473,6 +2666,7 @@ impl SessionReducer {
                     .clone()
                     .unwrap_or_else(|| format!("turn-{}", item.raw_index));
                 let turn = self.ensure_turn(&turn_id, emitted_ms);
+                turn.touch_activity(emitted_ms);
                 turn.prompt_id = Some(turn_id.clone());
                 for block in &body.results {
                     if let PublicBlockV1::ToolResult(result) = block {
@@ -2491,6 +2685,7 @@ impl SessionReducer {
                 let ended_ms = parse_rfc3339_ms(&body.ended_at).or(emitted_ms);
                 let completed = is_completed_outcome(&body.outcome);
                 let turn = self.ensure_turn(&turn_id, ended_ms);
+                turn.clear_active_thinking();
                 turn.prompt_id = Some(turn_id.clone());
                 let duration_ms = turn.duration_ms(ended_ms);
                 turn.ended_at_ms = ended_ms;
@@ -2632,7 +2827,12 @@ impl SessionReducer {
                 }
             }
             SyncRecordKindV1::PromptAccepted(body) => {
-                self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                for id in self.finalize_inactive_turns(Some(&body.prompt_id)) {
+                    events.extend(self.turn_delta_events(&id));
+                }
+                let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                turn.prompt_id = Some(body.prompt_id.clone());
+                turn.touch_activity(Some(emitted_ms));
                 events.extend(self.turn_delta_events(&body.prompt_id));
             }
             SyncRecordKindV1::PromptQueued(body) => {
@@ -2674,11 +2874,23 @@ impl SessionReducer {
                 self.pending_resync = Some((body.reason.clone(), reason));
             }
             SyncRecordKindV1::TurnStarted(body) => {
-                let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
-                if let Some(emitted_ms) = Some(emitted_ms) {
-                    turn.set_started(emitted_ms);
+                for id in self.finalize_inactive_turns(Some(&body.prompt_id)) {
+                    events.extend(self.turn_delta_events(&id));
                 }
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.turn = Some(pt_wire::PublicTurnStateV1 {
+                        generation: body.generation,
+                        phase: "starting".to_string(),
+                        prompt_id: Some(body.prompt_id.clone()),
+                        cancel_requested: false,
+                        retry: None,
+                        unknown_fields: BTreeMap::new(),
+                    });
+                }
+                let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                turn.set_started(emitted_ms);
                 turn.prompt_id = Some(body.prompt_id.clone());
+                turn.generation = Some(body.generation);
                 if !turn.has_outcome {
                     turn.completion = TurnCompletionState::InProgress {
                         started_at_ms: turn.started_at_ms.unwrap_or(emitted_ms),
@@ -2689,8 +2901,17 @@ impl SessionReducer {
                 events.extend(self.turn_delta_events(&body.prompt_id));
             }
             SyncRecordKindV1::TurnPhaseChanged(body) => {
+                if let Some(sync) = self.sync.as_mut() {
+                    if let Some(sync_turn) = sync.turn.as_mut() {
+                        sync_turn.phase = body.phase.clone();
+                        sync_turn.generation = body.generation;
+                        sync_turn.prompt_id = Some(body.prompt_id.clone());
+                    }
+                }
                 let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
                 turn.prompt_id = Some(body.prompt_id.clone());
+                turn.generation = Some(body.generation);
+                turn.touch_activity(Some(emitted_ms));
                 if !turn.has_outcome {
                     turn.set_phase(body.phase.clone());
                 }
@@ -2718,7 +2939,9 @@ impl SessionReducer {
                 let mut completed_now = false;
                 {
                     let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                    turn.clear_active_thinking();
                     turn.prompt_id = Some(body.prompt_id.clone());
+                    turn.generation = Some(body.generation);
                     if !turn.has_outcome {
                         let duration_ms = turn.duration_ms(Some(emitted_ms));
                         turn.ended_at_ms = Some(emitted_ms);
@@ -2728,6 +2951,15 @@ impl SessionReducer {
                         };
                         turn.has_outcome = true;
                         completed_now = true;
+                    }
+                }
+                if let Some(sync) = self.sync.as_mut() {
+                    if sync
+                        .turn
+                        .as_ref()
+                        .is_some_and(|t| t.prompt_id.as_deref() == Some(body.prompt_id.as_str()))
+                    {
+                        sync.turn = None;
                     }
                 }
                 if completed_now {
@@ -2740,7 +2972,9 @@ impl SessionReducer {
                 let last_error;
                 {
                     let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                    turn.clear_active_thinking();
                     turn.prompt_id = Some(body.prompt_id.clone());
+                    turn.generation = Some(body.generation);
                     let duration_ms = turn.duration_ms(Some(emitted_ms));
                     turn.ended_at_ms = Some(emitted_ms);
                     turn.completion = TurnCompletionState::Failed {
@@ -2750,6 +2984,15 @@ impl SessionReducer {
                     };
                     turn.has_outcome = true;
                     last_error = body.reason.clone();
+                }
+                if let Some(sync) = self.sync.as_mut() {
+                    if sync
+                        .turn
+                        .as_ref()
+                        .is_some_and(|t| t.prompt_id.as_deref() == Some(body.prompt_id.as_str()))
+                    {
+                        sync.turn = None;
+                    }
                 }
                 self.last_error = Some(last_error);
                 self.live_turn_in_flight = false;
@@ -2806,6 +3049,7 @@ impl SessionReducer {
             }
             SyncRecordKindV1::MonitorChanged(body) => {
                 self.permission_monitor = body.mode.clone();
+                self.monitor_event_seq = self.monitor_event_seq.wrapping_add(1);
                 events.extend(self.header_updated_event());
             }
             SyncRecordKindV1::CwdChanged(body) => {
@@ -2973,6 +3217,7 @@ impl SessionReducer {
                 let completed = is_completed_outcome(&event.outcome);
                 {
                     let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                    turn.clear_active_thinking();
                     turn.prompt_id = Some(event.prompt_id.clone());
                     let duration_ms = turn.duration_ms(Some(ended_ms));
                     turn.ended_at_ms = Some(ended_ms);
@@ -2982,6 +3227,15 @@ impl SessionReducer {
                         duration_ms,
                     );
                     turn.has_outcome = true;
+                }
+                if let Some(sync) = self.sync.as_mut() {
+                    if sync
+                        .turn
+                        .as_ref()
+                        .is_some_and(|t| t.prompt_id.as_deref() == Some(event.prompt_id.as_str()))
+                    {
+                        sync.turn = None;
+                    }
                 }
                 if completed {
                     self.mark_warm(None, None, ended_ms);
@@ -2996,6 +3250,7 @@ impl SessionReducer {
                 if event.subagent_handle.is_none() {
                     {
                         let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                        turn.clear_active_thinking();
                         turn.prompt_id = Some(event.prompt_id.clone());
                         let duration_ms = turn.duration_ms(Some(event_ms));
                         turn.ended_at_ms = Some(event_ms);
@@ -3005,6 +3260,15 @@ impl SessionReducer {
                         };
                         turn.has_outcome = true;
                     }
+                    if let Some(sync) = self.sync.as_mut() {
+                        if sync
+                            .turn
+                            .as_ref()
+                            .is_some_and(|t| t.prompt_id.as_deref() == Some(event.prompt_id.as_str()))
+                        {
+                            sync.turn = None;
+                        }
+                    }
                     self.live_turn_in_flight = false;
                     events.extend(self.turn_delta_events(&event.prompt_id));
                 }
@@ -3013,6 +3277,7 @@ impl SessionReducer {
                 if event.subagent_handle.is_none() {
                     {
                         let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                        turn.clear_active_thinking();
                         turn.prompt_id = Some(event.prompt_id.clone());
                         let duration_ms = turn.duration_ms(Some(event_ms));
                         turn.ended_at_ms = Some(event_ms);
@@ -3022,6 +3287,15 @@ impl SessionReducer {
                             raw: serde_json::to_value(event).ok(),
                         };
                         turn.has_outcome = true;
+                    }
+                    if let Some(sync) = self.sync.as_mut() {
+                        if sync
+                            .turn
+                            .as_ref()
+                            .is_some_and(|t| t.prompt_id.as_deref() == Some(event.prompt_id.as_str()))
+                        {
+                            sync.turn = None;
+                        }
                     }
                     self.last_error = Some(event.reason.clone());
                     self.live_turn_in_flight = false;
@@ -3127,11 +3401,13 @@ impl SessionReducer {
                 if event.subagent_handle.is_none() {
                     self.permission_monitor =
                         crate::client::permission_monitor_label(&event.to_monitor);
+                    self.monitor_event_seq = self.monitor_event_seq.wrapping_add(1);
                     events.extend(self.header_updated_event());
                 }
             }
             DaemonEvent::NotificationAutodrainSwitch(event) => {
                 self.notification_autodrain = event.enabled;
+                self.autodrain_event_seq = self.autodrain_event_seq.wrapping_add(1);
                 events.extend(self.header_updated_event());
             }
             DaemonEvent::GoalDriverUpdate(event) => {
@@ -3205,6 +3481,18 @@ impl SessionReducer {
 
     fn apply_tool_call_event(&mut self, event: &ToolCallDaemonEvent, event_ms: i64) {
         let input = event.input.clone().unwrap_or(serde_json::Value::Null);
+        if event.name == "conversation_update" {
+            self.state_refresh_requested = true;
+            if let Some(text) = input_string(&input, &["text", "message", "update"]) {
+                if let Some(state) = self.state.as_mut() {
+                    state.conversation_updates.push(pt_wire::ConversationUpdateV1 {
+                        text,
+                        emitted_at: String::new(),
+                        unknown_fields: BTreeMap::new(),
+                    });
+                }
+            }
+        }
         let detail = tool_detail_from_parts(
             event.call_id.clone(),
             event.name.clone(),
@@ -3213,6 +3501,7 @@ impl SessionReducer {
         );
         let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
         turn.prompt_id = Some(event.prompt_id.clone());
+        turn.touch_activity(Some(event_ms));
         turn.tool_started_ms.insert(event.call_id.clone(), event_ms);
         turn.push_tool_detail(detail);
     }
@@ -3434,6 +3723,7 @@ pub fn project_subagent_history(
             let _ = reducer.apply_history_item(&item, false, false);
         }
     }
+    let _ = reducer.finalize_inactive_turns(None);
     let items = reducer.transcript();
     pt_bridge::SubagentHistoryResponse {
         handle: handle.to_string(),

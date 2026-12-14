@@ -24,6 +24,7 @@ export const conversation: Pane = {
 };
 export type Session = {
   id: string;
+  sessionId?: string;
   title: string;
   project: string;
   host: string;

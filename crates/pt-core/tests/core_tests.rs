@@ -1556,3 +1556,151 @@ async fn req002_interleaved_summary_fingerprint_slow_ssh_local_cadence_and_dev_s
     drop(core);
     sim.shutdown().await;
 }
+
+#[tokio::test]
+async fn req006_cross_client_targeted_cancel_turn_fails_closed_leaving_newer_tui_turn_running() {
+    let temp = TempDir::new("req006_cancel");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let sim = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0coex")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Coexistence session"),
+    )
+    .await
+    .expect("sim");
+    sim.write_session_files(&sessions_v1).expect("files");
+    let ctl = sim.controller();
+
+    // Start Turn A before GUI subscribes so snapshot immediately carries Turn A's generation + prompt_id.
+    ctl.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_user_prompt("Turn A from GUI")
+            .with_prose("Working on A...")
+            .without_turn_outcome()
+            .leave_open(),
+    );
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core");
+    let _ = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+    let snap = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0coex"
+            }))
+            .await,
+    )
+    .clone();
+
+    let turn_a = snap["transcript"]
+        .as_array()
+        .expect("transcript")
+        .iter()
+        .find(|item| item["kind"] == "turn" && item["completion"]["state"] == "in_progress")
+        .expect("in-progress Turn A");
+    let gen_a = turn_a["generation"].as_u64().expect("Turn A generation");
+    let prompt_a = turn_a["prompt_id"]
+        .as_str()
+        .expect("Turn A prompt_id")
+        .to_string();
+
+    // 1. Untargeted cancel_turn MUST fail closed rather than re-querying /sync.
+    let untargeted = core
+        .rpc(json!({
+            "type": "cancel_turn",
+            "session_key": "local:0coex"
+        }))
+        .await;
+    assert_eq!(expect_err(&untargeted)["code"], "missing_cancel_target");
+
+    // 2. Concurrent TUI client finishes/cancels Turn A and immediately starts Turn B.
+    let tui_client = pt_client::DaemonClient::new(
+        sim.base_url(),
+        pt_client::ZeroizingToken::new(sim.token()),
+    );
+    tui_client
+        .cancel_turn(Some(gen_a), Some(&prompt_a))
+        .await
+        .expect("TUI cancels Turn A");
+    ctl.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_user_prompt("Turn B from TUI")
+            .with_prose("TUI working on B...")
+            .without_turn_outcome()
+            .leave_open(),
+    );
+    let sync_b = tui_client.get_sync().await.expect("sync B").value;
+    let turn_b_state = sync_b.turn.expect("Turn B active in daemon");
+    assert_ne!(turn_b_state.generation, gen_a);
+    let prompt_b = turn_b_state.prompt_id.clone().expect("Turn B prompt_id");
+    assert_ne!(prompt_b, prompt_a);
+
+    // 3. Delayed GUI Escape targeting Turn A MUST be rejected (409 conflict) and leave Turn B untouched!
+    let delayed_escape = core
+        .rpc(json!({
+            "type": "cancel_turn",
+            "session_key": "local:0coex",
+            "generation": gen_a,
+            "prompt_id": prompt_a
+        }))
+        .await;
+    let err = expect_err(&delayed_escape);
+    assert_eq!(err["http_status"], 409);
+
+    let sync_after = tui_client.get_sync().await.expect("sync after").value;
+    let still_b = sync_after
+        .turn
+        .expect("Turn B must still be running untouched");
+    assert_eq!(still_b.generation, turn_b_state.generation);
+    assert_eq!(still_b.prompt_id.as_deref(), Some(prompt_b.as_str()));
+
+    // 4. Targeted cancel for Turn B succeeds cleanly.
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "cancel_turn",
+                "session_key": "local:0coex",
+                "generation": turn_b_state.generation,
+                "prompt_id": prompt_b
+            }))
+            .await,
+    );
+    assert!(tui_client
+        .get_sync()
+        .await
+        .expect("sync final")
+        .value
+        .turn
+        .is_none());
+
+    // 5. External URL validation rejects non-http(s) schemes and accepts valid https URLs.
+    let bad_scheme = core
+        .rpc(json!({
+            "type": "open_external_url",
+            "url": "file:///etc/passwd"
+        }))
+        .await;
+    assert_eq!(expect_err(&bad_scheme)["code"], "invalid_url");
+
+    std::env::set_var("PT_NO_BROWSER_OPEN", "1");
+    expect_ok(
+        &core
+            .rpc(json!({
+                "type": "open_external_url",
+                "url": "https://docs.polytoken.dev/reference/client-protocol/"
+            }))
+            .await,
+    );
+
+    drop(core);
+    sim.shutdown().await;
+}

@@ -10,7 +10,7 @@ import type {
   ArchivedSessionEntry,
   TranscriptItem,
 } from "./bridge-contract";
-import { connect, type Rpc } from "./transport";
+import { connect, setExternalOpener, type Rpc } from "./transport";
 import { applyKeyOverrides, setKeySync } from "./keys";
 import { reconcileAcceptedDraft, type DraftPayload } from "./drafts";
 import type {
@@ -74,6 +74,7 @@ function attachments(v?: SessionViewSnapshot): Pane[] {
 function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
   return {
     id: x.session_key,
+    sessionId: x.session_id,
     title: x.title || x.session_id,
     project: x.project_name,
     host: x.remote_host_label || "local",
@@ -227,6 +228,9 @@ export async function live(): Promise<Live> {
   };
   const call = await connect(events, fail);
   rpcRef = call;
+  setExternalOpener(async (url) => {
+    await call({ type: "open_external_url", url });
+  });
   const boot = await call({ type: "get_bootstrap" });
   update("sessions", boot.sessions ?? []);
   update("archive", boot.archived_recent ?? []);

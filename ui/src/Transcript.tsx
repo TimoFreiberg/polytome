@@ -8,7 +8,7 @@ import {
   onMount,
   type JSX,
 } from "solid-js";
-import { ChevronRight, RotateCcw } from "lucide-solid";
+import { ChevronRight, LoaderCircle, RotateCcw } from "lucide-solid";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import type {
@@ -17,6 +17,7 @@ import type {
   ToolInvocationDetail,
 } from "./bridge-contract";
 import type { Live } from "./live";
+import { openExternalUrl } from "./transport";
 
 export function Markdown(p: { text: string }) {
   const html = createMemo(() =>
@@ -66,7 +67,7 @@ export function Markdown(p: { text: string }) {
         const a = (e.target as HTMLElement).closest("a");
         if (a) {
           e.preventDefault();
-          if (a.href) window.open(a.href, "_blank", "noopener,noreferrer");
+          if (a.href) openExternalUrl(a.href);
         }
       }}
     />
@@ -75,9 +76,15 @@ export function Markdown(p: { text: string }) {
 export function Json(p: { value: unknown }) {
   return <pre>{JSON.stringify(p.value, null, 2)}</pre>;
 }
+function fmtElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  return (
+    (sec >= 60 ? Math.floor(sec / 60) + "m " : "") + (sec % 60) + "s"
+  );
+}
 function duration(n?: number | null) {
   if (n == null) return "Worked";
-  let sec = Math.max(0, Math.round(n / 1000));
+  const sec = Math.max(0, Math.round(n / 1000));
   return (
     "Worked for " +
     (sec >= 60 ? Math.floor(sec / 60) + "m " : "") +
@@ -191,6 +198,28 @@ function ContextGroup(p: { notices: Marker[] }) {
   );
 }
 
+function MetricBadge(p: { metric?: string | null; inProgress?: boolean }) {
+  const diffCounts = () => {
+    const m = p.metric?.match(/^\+(\d+)\s+[-−](\d+)$/);
+    return m ? { add: m[1], del: m[2] } : null;
+  };
+  return (
+    <Show when={p.metric || p.inProgress}>
+      <small class="summary-meta">
+        <Show when={diffCounts()} fallback={p.metric}>
+          {(d) => (
+            <>
+              <span class="diff-add">+{d().add}</span>{" "}
+              <span class="diff-del">-{d().del}</span>
+            </>
+          )}
+        </Show>
+        {p.inProgress ? (p.metric ? " …" : "…") : ""}
+      </small>
+    </Show>
+  );
+}
+
 function Group(p: { g: DeterministicActivityGroup }) {
   const isThinking = () =>
     p.g.items.length > 0 && p.g.items.every((i) => i.tool_name === "thinking");
@@ -199,11 +228,7 @@ function Group(p: { g: DeterministicActivityGroup }) {
       <summary class="tool-summary" data-full-summary={p.g.label}>
         <ChevronRight class="disclosure" />
         <span class="summary-text truncate">{singleLine(p.g.label)}</span>
-        <Show when={p.g.metric || p.g.in_progress}>
-          <small class="summary-meta">
-            {p.g.metric} {p.g.in_progress ? "…" : ""}
-          </small>
-        </Show>
+        <MetricBadge metric={p.g.metric} inProgress={p.g.in_progress} />
       </summary>
       <Show
         when={isThinking()}
@@ -241,8 +266,17 @@ function TurnView(p: {
   rewind?: (target: string) => Promise<void>;
 }) {
   const done = () => p.t.completion.state === "completed_collapsed";
+  const inProg = () => p.t.completion.state === "in_progress";
+  const collapsible = () => done() || inProg();
   const [ask, setAsk] = createSignal(false),
-    [error, fail] = createSignal("");
+    [error, fail] = createSignal(""),
+    [nowMs, setNowMs] = createSignal(Date.now());
+  createEffect(() => {
+    if (!inProg()) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
   const order = createMemo(
     () =>
       p.t.content_order?.length
@@ -254,6 +288,64 @@ function TurnView(p: {
     undefined,
     { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
   );
+  const splitOrder = createMemo(() => {
+    const items = order();
+    if (!inProg()) return { activity: items, trailingProse: [] as number[] };
+    let lastGroupIdx = -1;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if ("group_id" in items[i]) {
+        lastGroupIdx = i;
+        break;
+      }
+    }
+    const trailingProse: number[] = [];
+    for (let i = lastGroupIdx + 1; i < items.length; i += 1) {
+      const entry = items[i];
+      if ("prose_index" in entry) trailingProse.push(entry.prose_index);
+    }
+    const activity =
+      lastGroupIdx >= 0 ? items.slice(0, lastGroupIdx + 1) : [];
+    return { activity, trailingProse };
+  });
+  const inProgressSummary = createMemo(() => {
+    if (p.t.completion.state !== "in_progress")
+      return { label: "", elapsed: "" };
+    const elapsed = fmtElapsed(nowMs() - p.t.completion.started_at_ms);
+    const toolGroups = p.t.activity_groups.filter((g) =>
+      g.items.some((i) => i.tool_name !== "thinking"),
+    );
+    const totalTools = toolGroups.reduce(
+      (sum, g) =>
+        sum + g.items.filter((i) => i.tool_name !== "thinking").length,
+      0,
+    );
+    const phase = p.t.completion.phase?.trim() || "";
+    const phaseNote =
+      phase && !["started", "starting", "streaming", "tool_execution", "finalizing"].includes(phase)
+        ? phase
+        : "";
+    let label = "Working";
+    if (totalTools > 0) {
+      const latest = singleLine(toolGroups[toolGroups.length - 1].label);
+      if (toolGroups.length === 1 && totalTools > 1) {
+        label = latest;
+      } else if (totalTools === 1) {
+        label = `1 tool call · ${latest}`;
+      } else {
+        label = `${totalTools} tool calls · ${latest}`;
+      }
+      if (phaseNote) label += ` · ${phaseNote}`;
+    } else if (
+      p.t.activity_groups.some((g) =>
+        g.items.every((i) => i.tool_name === "thinking"),
+      )
+    ) {
+      label = phaseNote ? `Thinking · ${phaseNote}` : "Thinking";
+    } else if (phaseNote) {
+      label = phaseNote;
+    }
+    return { label, elapsed };
+  });
   return (
     <article data-turn={p.t.turn_id}>
       <Show when={p.t.user_prompt}>
@@ -295,24 +387,38 @@ function TurnView(p: {
       <Show when={error()}>
         <div class="error">{error()}</div>
       </Show>
-      <Show when={done()}>
+      <Show when={collapsible()}>
         <button
           class="duration"
+          classList={{ running: inProg() }}
           aria-expanded={p.expanded()}
           onClick={() => p.setExpanded(!p.expanded())}
         >
           <ChevronRight />
-          {duration(
-            (
-              p.t.completion as Extract<
-                Turn["completion"],
-                { state: "completed_collapsed" }
-              >
-            ).duration_ms,
-          )}
+          <Show
+            when={inProg()}
+            fallback={
+              <span>
+                {duration(
+                  (
+                    p.t.completion as Extract<
+                      Turn["completion"],
+                      { state: "completed_collapsed" }
+                    >
+                  ).duration_ms,
+                )}
+              </span>
+            }
+          >
+            <LoaderCircle class="spin duration-spin" />
+            <span class="summary-text truncate">
+              {inProgressSummary().label}
+            </span>
+            <span class="duration-time">{inProgressSummary().elapsed}</span>
+          </Show>
         </button>
       </Show>
-      <Show when={!done() || p.expanded()}>
+      <Show when={!collapsible() || p.expanded()}>
         <div
           class="activity"
           onClick={(e) => {
@@ -323,7 +429,7 @@ function TurnView(p: {
           <Show when={p.notices.length > 0}>
             <ContextGroup notices={p.notices} />
           </Show>
-          <For each={order()}>
+          <For each={inProg() ? splitOrder().activity : order()}>
             {(item) =>
               "prose_index" in item ? (
                 <Markdown text={p.t.pre_answer_prose[item.prose_index] || ""} />
@@ -340,9 +446,9 @@ function TurnView(p: {
           </For>
           <Show
             when={
-              done() &&
+              collapsible() &&
               p.expanded() &&
-              order().length === 0 &&
+              (inProg() ? splitOrder().activity : order()).length === 0 &&
               p.notices.length === 0
             }
           >
@@ -350,6 +456,13 @@ function TurnView(p: {
               No intermediate tool calls or context updates in this turn.
             </small>
           </Show>
+        </div>
+      </Show>
+      <Show when={inProg() && splitOrder().trailingProse.length > 0}>
+        <div data-origin="Agent answer">
+          <For each={splitOrder().trailingProse}>
+            {(idx) => <Markdown text={p.t.pre_answer_prose[idx] || ""} />}
+          </For>
         </div>
       </Show>
       <Show when={["failed", "cancelled"].includes(p.t.completion.state)}>

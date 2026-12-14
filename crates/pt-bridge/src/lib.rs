@@ -547,6 +547,8 @@ pub struct TranscriptTurn {
     pub kind: TurnKindTag,
     pub turn_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewind_target_id: Option<String>,
@@ -1096,6 +1098,13 @@ pub enum BridgeRequest {
     },
     CancelTurn {
         session_key: SessionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    OpenExternalUrl {
+        url: String,
     },
     BackgroundCurrentTool {
         session_key: SessionKey,
