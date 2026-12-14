@@ -1,0 +1,1986 @@
+//! Shared Rust <-> SolidJS Typed Bridge Contract (`v1`).
+//!
+//! Mirrors `artifacts/bridge-contract.ts` and `artifacts/responses.ts` with 100% JSON wire
+//! fidelity over both Tauri v2 IPC (`pt_rpc` / `pt_event`) and loopback WebSocket.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub use pt_wire::{
+    SlashCommandMeta, ToolMeta, TuiActionMeta, UnknownWireDiagnostic, UnknownWireReason,
+    WireStreamKind,
+};
+
+pub type SessionKey = String;
+pub type HostId = String;
+
+// ============================================================================
+// RPC Envelope & Error
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
+/// Discriminated `{ "ok": true, "data": T } | { "ok": false, "error": RpcError }` envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RpcEnvelopeResult<T> {
+    Ok { data: T },
+    Err { error: RpcError },
+}
+
+impl<T> RpcEnvelopeResult<T> {
+    pub fn ok(data: T) -> Self {
+        Self::Ok { data }
+    }
+
+    pub fn err(error: RpcError) -> Self {
+        Self::Err { error }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
+}
+
+impl<T: Serialize> Serialize for RpcEnvelopeResult<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct OkWire<'a, T> {
+            ok: bool,
+            data: &'a T,
+        }
+        #[derive(Serialize)]
+        struct ErrWire<'a> {
+            ok: bool,
+            error: &'a RpcError,
+        }
+
+        match self {
+            Self::Ok { data } => OkWire { ok: true, data }.serialize(serializer),
+            Self::Err { error } => ErrWire { ok: false, error }.serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for RpcEnvelopeResult<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let ok = obj
+            .get("ok")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| serde::de::Error::missing_field("ok"))?;
+        if ok {
+            let data_val = obj.remove("data").unwrap_or(Value::Null);
+            let data = serde_json::from_value(data_val).map_err(serde::de::Error::custom)?;
+            Ok(Self::Ok { data })
+        } else {
+            let err_val = obj
+                .remove("error")
+                .ok_or_else(|| serde::de::Error::missing_field("error"))?;
+            let error = serde_json::from_value(err_val).map_err(serde::de::Error::custom)?;
+            Ok(Self::Err { error })
+        }
+    }
+}
+
+// ============================================================================
+// 1. BOOTSTRAP, FLEET & SIDEBAR SUMMARIES
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMode {
+    Desktop,
+    HeadlessDev,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BootstrapSnapshot {
+    pub app_mode: AppMode,
+    pub dev_ui_feedback_enabled: bool,
+    pub polytoken_binary_version: String,
+    pub hosts: Vec<HostSummary>,
+    pub sessions: Vec<SessionSummary>,
+    pub archived_recent: Vec<ArchivedSessionEntry>,
+    pub themes: Vec<ThemeCatalogEntry>,
+    pub slash_commands: Vec<SlashCommandMeta>,
+    pub tui_actions: Vec<TuiActionMeta>,
+    pub tools: Vec<ToolMeta>,
+    pub client_store: ClientStoreSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostConnectionState {
+    Connected,
+    Connecting,
+    Reconnecting,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSummary {
+    pub host_id: HostId,
+    pub label: String,
+    pub is_local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
+    pub connection_state: HostConnectionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterrogativeKindTag {
+    AskUserQuestion,
+    Permission,
+    PlanHandoff,
+    GoalProposal,
+    Confirmation,
+    Clarification,
+    Capability,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WarmCacheStatus {
+    Warm {
+        expires_at_ms: i64,
+        last_refreshed_at_ms: i64,
+        cached_tokens: Option<u64>,
+        model: String,
+    },
+    UnknownOrCold {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveRiskSummary {
+    pub requires_double_confirm: bool,
+    pub at_risk_items: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycleState {
+    Live,
+    Stopping,
+    Stopped,
+    Disconnected,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingInterrogativeSummary {
+    pub id: String,
+    pub kind: InterrogativeKindTag,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionActivitySummary {
+    pub turn_in_flight: bool,
+    pub active_job_count: u32,
+    pub active_service_count: u32,
+    pub waiting_interrogative: Option<WaitingInterrogativeSummary>,
+    pub unread_completion: bool,
+    pub discreet_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_key: SessionKey,
+    pub host_id: HostId,
+    pub remote_host_label: Option<String>,
+    pub session_id: String,
+    pub project_path: String,
+    pub project_name: String,
+    pub title: String,
+    pub starred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    pub lifecycle: SessionLifecycleState,
+    pub activity: SessionActivitySummary,
+    pub warm_cache: WarmCacheStatus,
+    pub archive_risk: ArchiveRiskSummary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveStopOutcome {
+    Stopped,
+    StopUncertain,
+    StopFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedSessionEntry {
+    pub undo_token: String,
+    pub session_key: SessionKey,
+    pub host_id: HostId,
+    pub session_id: String,
+    pub project_path: String,
+    pub project_name: String,
+    pub title: String,
+    pub archived_at_ms: i64,
+    pub stop_outcome: ArchiveStopOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoricalSessionEntry {
+    pub host_id: HostId,
+    pub session_id: String,
+    pub project_path: String,
+    pub project_name: String,
+    pub title: String,
+    pub starred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_at: Option<String>,
+    pub is_live: bool,
+}
+
+// ============================================================================
+// 2. SUBSCRIBED SESSION VIEW, TRANSCRIPT & PROTOCOL STRICTNESS
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsageGauge {
+    pub used_tokens: u32,
+    pub limit_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_limit_tokens: Option<u32>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedGoalControl {
+    Resume,
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderGoalSummary {
+    pub lifecycle: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuations_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuations_max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_control: Option<QueuedGoalControl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionHeaderState {
+    pub title: String,
+    pub title_is_manual: bool,
+    pub starred: bool,
+    pub cwd: String,
+    pub project_cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_control: Option<String>,
+    pub active_facet: String,
+    pub active_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub model_options: BTreeMap<String, Value>,
+    pub permission_monitor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsageGauge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_goal: Option<HeaderGoalSummary>,
+    pub notification_autodrain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub systemic_failure: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogFacetEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogModelEntry {
+    pub locator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_options: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogModelGroupEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogNamedEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogMcpServerEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    pub state: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_required: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogPluginEntry {
+    pub name: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCatalogState {
+    pub catalog_revision: String,
+    pub context_clear_disabled: bool,
+    pub facets: Vec<CatalogFacetEntry>,
+    pub models: Vec<CatalogModelEntry>,
+    pub model_groups: Vec<CatalogModelGroupEntry>,
+    pub skills: Vec<CatalogNamedEntry>,
+    pub subagents: Vec<CatalogNamedEntry>,
+    pub mcp_servers: Vec<CatalogMcpServerEntry>,
+    pub plugins: Vec<CatalogPluginEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityRowKind {
+    Read,
+    Search,
+    Edit,
+    Shell,
+    Subagent,
+    Job,
+    Plan,
+    Goal,
+    Mcp,
+    ToolFlow,
+    Decision,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolInvocationStatus {
+    Running,
+    Ok,
+    Error,
+    Interrupted,
+    Backgrounded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolImageAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolInvocationDetail {
+    pub tool_use_id: String,
+    pub tool_name: String,
+    pub category: ActivityRowKind,
+    pub status: ToolInvocationStatus,
+    pub summary_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub input_json: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<ToolImageAttachment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_job_handle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeterministicActivityGroup {
+    pub group_id: String,
+    pub kind: ActivityRowKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<String>,
+    pub in_progress: bool,
+    pub items: Vec<ToolInvocationDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TurnCompletionState {
+    InProgress {
+        started_at_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
+    },
+    CompletedCollapsed {
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        superseded_by: Option<String>,
+    },
+    Cancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        error_message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<Value>,
+    },
+}
+
+/// Preserves interleaved chronological ordering of `pre_answer_prose[prose_index]`
+/// and `activity_groups` (`group_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TurnContentOrderItem {
+    Prose { prose_index: usize },
+    ActivityGroup { group_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPromptSummary {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TurnKindTag;
+
+impl Serialize for TurnKindTag {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str("turn")
+    }
+}
+
+impl<'de> Deserialize<'de> for TurnKindTag {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = Option::<String>::deserialize(deserializer)?;
+        match s.as_deref() {
+            None | Some("turn") => Ok(Self),
+            Some(other) => Err(serde::de::Error::custom(format!(
+                "expected kind=\"turn\", got {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Matches `Extract<TranscriptItem, { kind: "turn" }>` (including `"kind": "turn"` when serialized
+/// standalone inside `BridgeEvent::SessionTurnDelta` as well as inside `TranscriptItem::Turn`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptTurn {
+    #[serde(default)]
+    pub kind: TurnKindTag,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_prompt: Option<UserPromptSummary>,
+    pub pre_answer_prose: Vec<String>,
+    pub activity_groups: Vec<DeterministicActivityGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_order: Option<Vec<TurnContentOrderItem>>,
+    pub final_answer_markdown: Option<String>,
+    pub completion: TurnCompletionState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleMarkerType {
+    FacetSwitch,
+    ModelSwitch,
+    Compaction,
+    ContextCleared,
+    SessionRewound,
+    GoalUpdate,
+    SystemNotice,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleMarkerItem {
+    pub id: String,
+    pub marker_type: LifecycleMarkerType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_target_id: Option<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TranscriptItem {
+    Turn(TranscriptTurn),
+    LifecycleMarker(LifecycleMarkerItem),
+    UnknownWire { diagnostic: UnknownWireDiagnostic },
+}
+
+impl Serialize for TranscriptItem {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct UnknownWireEnvelope<'a> {
+            kind: &'static str,
+            diagnostic: &'a UnknownWireDiagnostic,
+        }
+
+        match self {
+            Self::Turn(turn) => turn.serialize(serializer),
+            Self::LifecycleMarker(marker) => {
+                let mut val = serde_json::to_value(marker).map_err(serde::ser::Error::custom)?;
+                if let Value::Object(ref mut map) = val {
+                    map.insert(
+                        "kind".to_string(),
+                        Value::String("lifecycle_marker".to_string()),
+                    );
+                }
+                val.serialize(serializer)
+            }
+            Self::UnknownWire { diagnostic } => UnknownWireEnvelope {
+                kind: "unknown_wire",
+                diagnostic,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TranscriptItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let kind = raw
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+        match kind {
+            "turn" => serde_json::from_value(raw)
+                .map(Self::Turn)
+                .map_err(serde::de::Error::custom),
+            "lifecycle_marker" => serde_json::from_value(raw)
+                .map(Self::LifecycleMarker)
+                .map_err(serde::de::Error::custom),
+            "unknown_wire" => {
+                let diag_val = raw
+                    .get("diagnostic")
+                    .cloned()
+                    .ok_or_else(|| serde::de::Error::missing_field("diagnostic"))?;
+                let diagnostic =
+                    serde_json::from_value(diag_val).map_err(serde::de::Error::custom)?;
+                Ok(Self::UnknownWire { diagnostic })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["turn", "lifecycle_marker", "unknown_wire"],
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskUserQuestionOptionWire {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskUserQuestionItemWire {
+    pub id: String,
+    pub question: String,
+    pub mode: pt_wire::AskUserQuestionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_free_text: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<AskUserQuestionOptionWire>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanHandoffActionLabelsWire {
+    pub implement_new_context: String,
+    pub implement_current_context: String,
+    pub cancel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refuse: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanHandoffContextWire {
+    pub plan_path: String,
+    pub display_path: String,
+    pub plan_text: String,
+    pub target_facet: String,
+    pub title: String,
+    pub action_labels: PlanHandoffActionLabelsWire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalProposalActionLabelsWire {
+    pub accept: String,
+    pub reject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalProposalContextWire {
+    pub title: String,
+    pub proposed_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_file_path: Option<String>,
+    pub action_labels: GoalProposalActionLabelsWire,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingInterrogative {
+    pub id: String,
+    pub kind: InterrogativeKindTag,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_handle: Option<String>,
+    pub job_kind: String,
+    pub status: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_or_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlaggedFileEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Html,
+    Markdown,
+    Mermaid,
+    Plan,
+    Image,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactSource {
+    Scratch,
+    Flagged,
+    Plan,
+    ToolOutput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactEntry {
+    pub artifact_key: String,
+    pub kind: ArtifactKind,
+    pub title: String,
+    pub path: String,
+    pub source: ArtifactSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSurfaceEntry {
+    pub plugin: String,
+    pub surface_id: String,
+    pub generation: String,
+    pub revision: String,
+    pub http_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoEntry {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePlanSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttachedState {
+    pub jobs: Vec<JobSummary>,
+    pub flags: Vec<FlaggedFileEntry>,
+    pub artifacts: Vec<ArtifactEntry>,
+    pub surfaces: Vec<PluginSurfaceEntry>,
+    pub todos: Vec<TodoEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_plan: Option<ActivePlanSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedInputPreview {
+    pub id: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionViewSnapshot {
+    pub session_key: SessionKey,
+    pub daemon_epoch: String,
+    pub cursor: String,
+    pub has_older_history: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_history_token: Option<String>,
+    pub header: SessionHeaderState,
+    pub catalog: SessionCatalogState,
+    pub fyi_updates: Vec<String>,
+    pub queued_inputs: Vec<QueuedInputPreview>,
+    pub interrogatives: Vec<PendingInterrogative>,
+    pub transcript: Vec<TranscriptItem>,
+    pub attached: SessionAttachedState,
+}
+
+// ============================================================================
+// 3. JJ DIFFS, ISOLATED ARTIFACT SANDBOX & DURABLE CLIENT STORE
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JjDiffSpec {
+    WorkingCopy,
+    Revision { rev: String },
+    Range { from: String, to: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Del,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JjDiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JjDiffHunk {
+    pub header: String,
+    pub lines: Vec<JjDiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JjDiffFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: DiffFileStatus,
+    pub additions: u32,
+    pub deletions: u32,
+    pub hunks: Vec<JjDiffHunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JjDiffDocument {
+    pub spec_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_from_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_to_commit: Option<String>,
+    pub files: Vec<JjDiffFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxContentKind {
+    Html,
+    PluginSurface,
+    Markdown,
+    Image,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactSandboxTicket {
+    pub sandbox_url: String,
+    pub frame_nonce: String,
+    pub content_kind: SandboxContentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshHostConfig {
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polytoken_bin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClientPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_id: Option<String>,
+    #[serde(default)]
+    pub keymap_overrides: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub ssh_hosts: Vec<SshHostConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PartialClientPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keymap_overrides: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_hosts: Option<Vec<SshHostConfig>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClientStoreSnapshot {
+    #[serde(default)]
+    pub prompt_drafts: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub interview_drafts: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub view_strips: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub preferences: ClientPreferences,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSource {
+    GuiPreset,
+    PolytokenBuiltin,
+    PolytokenUser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeCatalogEntry {
+    pub id: String,
+    pub title: String,
+    pub source: ThemeSource,
+    pub tokens: BTreeMap<String, String>,
+}
+
+// ============================================================================
+// 4. TAGGED BRIDGE REQUESTS & SERVER-PUSH EVENTS
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Base64ImageInput {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GoalControlAction {
+    Set { text: String },
+    Pause,
+    Resume,
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpControlAction {
+    Enable,
+    Disable,
+    Reconnect,
+    Disconnect,
+    OauthStart,
+    OauthCallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArtifactTicketTarget {
+    File {
+        path: String,
+    },
+    PluginSurface {
+        plugin: String,
+        surface_id: String,
+        http_path: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientStoreNamespace {
+    PromptDrafts,
+    InterviewDrafts,
+    ViewStrips,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BridgeRequest {
+    GetBootstrap,
+    ConfigureSshHosts {
+        hosts: Vec<SshHostConfig>,
+    },
+    CreateSession {
+        host_id: HostId,
+        project_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facet: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_prompt: Option<String>,
+    },
+    ResumeSession {
+        host_id: HostId,
+        session_id: String,
+    },
+    ArchiveSession {
+        session_key: SessionKey,
+        confirmed_active_work: bool,
+    },
+    UndoArchiveSession {
+        undo_token: String,
+    },
+    ListHistoricalSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<HostId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    SubscribeSession {
+        session_key: SessionKey,
+    },
+    UnsubscribeSession {
+        session_key: SessionKey,
+    },
+    LoadOlderHistory {
+        session_key: SessionKey,
+        before_token: String,
+    },
+    SendPrompt {
+        session_key: SessionKey,
+        client_draft_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<Base64ImageInput>>,
+    },
+    DequeueNewestPrompt {
+        session_key: SessionKey,
+    },
+    CancelTurn {
+        session_key: SessionKey,
+    },
+    BackgroundCurrentTool {
+        session_key: SessionKey,
+    },
+    RespondInterrogative {
+        session_key: SessionKey,
+        interrogative_id: String,
+        response: Value,
+    },
+    SetFacet {
+        session_key: SessionKey,
+        facet: String,
+    },
+    SetModel {
+        session_key: SessionKey,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
+    },
+    SetModelOption {
+        session_key: SessionKey,
+        key: String,
+        value: Value,
+    },
+    SetPermissionMonitor {
+        session_key: SessionKey,
+        mode: String,
+    },
+    SetTitle {
+        session_key: SessionKey,
+        title: Option<String>,
+    },
+    ToggleStar {
+        session_key: SessionKey,
+    },
+    ClearContext {
+        session_key: SessionKey,
+    },
+    CompactContext {
+        session_key: SessionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    CancelCompact {
+        session_key: SessionKey,
+        compaction_id: String,
+    },
+    RewindSession {
+        session_key: SessionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_message_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domains: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reask_question_call_id: Option<String>,
+    },
+    LspStatus {
+        session_key: SessionKey,
+    },
+    GetEffectiveTools {
+        session_key: SessionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facet: Option<String>,
+    },
+    GoalControl {
+        session_key: SessionKey,
+        action: GoalControlAction,
+    },
+    SetAutodrain {
+        session_key: SessionKey,
+        enabled: bool,
+    },
+    ReloadDaemon {
+        session_key: SessionKey,
+    },
+    ResetShell {
+        session_key: SessionKey,
+    },
+    RunLocalShell {
+        session_key: SessionKey,
+        command: String,
+    },
+    McpControl {
+        session_key: SessionKey,
+        server_name: String,
+        action: McpControlAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        callback_url: Option<String>,
+    },
+    DeleteTodo {
+        session_key: SessionKey,
+        todo_id: String,
+    },
+    ExportSessionHtml {
+        session_key: SessionKey,
+    },
+    GetJobDetail {
+        session_key: SessionKey,
+        handle: String,
+    },
+    GetJobOutput {
+        session_key: SessionKey,
+        handle: String,
+        stream: JobOutputStream,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_token: Option<String>,
+    },
+    GetJobResult {
+        session_key: SessionKey,
+        handle: String,
+    },
+    CancelJob {
+        session_key: SessionKey,
+        handle: String,
+    },
+    GetSubagentHistory {
+        session_key: SessionKey,
+        handle: String,
+    },
+    SearchSessionFiles {
+        session_key: SessionKey,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_ignored: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ReadVfs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_key: Option<SessionKey>,
+        path: String,
+    },
+    ReadLocalImage {
+        session_key: SessionKey,
+        path: String,
+    },
+    ReadAttachment {
+        session_key: SessionKey,
+        artifact_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+    },
+    OpenArtifactTicket {
+        session_key: SessionKey,
+        target: ArtifactTicketTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enable_pointing_overlay: Option<bool>,
+    },
+    GetJjDiff {
+        session_key: SessionKey,
+        spec: JjDiffSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+    },
+    ListFeedbackArtifacts {
+        session_key: SessionKey,
+    },
+    SubmitFeedbackReport {
+        session_key: SessionKey,
+        message: String,
+        artifact_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<Base64ImageInput>>,
+    },
+    PutClientStoreEntry {
+        namespace: ClientStoreNamespace,
+        key: String,
+        value: Option<Value>,
+    },
+    SavePreferences {
+        preferences: PartialClientPreferences,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotReplaceReason {
+    Initial,
+    Resync,
+    Rewind,
+    Clear,
+    Compaction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDisposition {
+    Accepted,
+    Queued,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BridgeEvent {
+    HostsUpdated {
+        hosts: Vec<HostSummary>,
+    },
+    SessionsUpdated {
+        sessions: Vec<SessionSummary>,
+        archived_recent: Vec<ArchivedSessionEntry>,
+    },
+    SessionSnapshotReplaced {
+        session_key: SessionKey,
+        snapshot: Box<SessionViewSnapshot>,
+        reason: SnapshotReplaceReason,
+    },
+    SessionHeaderUpdated {
+        session_key: SessionKey,
+        header: SessionHeaderState,
+    },
+    SessionCatalogUpdated {
+        session_key: SessionKey,
+        catalog: SessionCatalogState,
+    },
+    SessionTurnDelta {
+        session_key: SessionKey,
+        turn: TranscriptTurn,
+        fyi_updates: Vec<String>,
+        queued_inputs: Vec<QueuedInputPreview>,
+    },
+    SessionTranscriptAppended {
+        session_key: SessionKey,
+        items: Vec<TranscriptItem>,
+    },
+    SessionInterrogativesUpdated {
+        session_key: SessionKey,
+        interrogatives: Vec<PendingInterrogative>,
+    },
+    SessionAttachedUpdated {
+        session_key: SessionKey,
+        attached: SessionAttachedState,
+    },
+    SessionUnknownWire {
+        session_key: SessionKey,
+        diagnostic: UnknownWireDiagnostic,
+    },
+    PromptAcknowledged {
+        session_key: SessionKey,
+        client_draft_id: String,
+        disposition: PromptDisposition,
+    },
+}
+
+// ============================================================================
+// 5. TYPED RPC RESPONSES (`artifacts/responses.ts`)
+// ============================================================================
+
+const fn bool_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigureSshHostsResponse {
+    pub hosts: Vec<HostSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateOrResumeSessionResponse {
+    pub session: SessionSummary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveRejectReason {
+    ActiveWorkUnconfirmed,
+}
+
+/// Discriminated `{ "accepted": true, ... } | { "accepted": false, ... }` archive response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveSessionResponse {
+    Accepted {
+        archived: ArchivedSessionEntry,
+        sessions: Vec<SessionSummary>,
+        archived_recent: Vec<ArchivedSessionEntry>,
+    },
+    ActiveWorkUnconfirmed {
+        reason: ArchiveRejectReason,
+        archive_risk: ArchiveRiskSummary,
+        session: SessionSummary,
+    },
+}
+
+impl Serialize for ArchiveSessionResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct AcceptedWire<'a> {
+            accepted: bool,
+            archived: &'a ArchivedSessionEntry,
+            sessions: &'a [SessionSummary],
+            archived_recent: &'a [ArchivedSessionEntry],
+        }
+        #[derive(Serialize)]
+        struct RejectedWire<'a> {
+            accepted: bool,
+            reason: &'a ArchiveRejectReason,
+            archive_risk: &'a ArchiveRiskSummary,
+            session: &'a SessionSummary,
+        }
+
+        match self {
+            Self::Accepted {
+                archived,
+                sessions,
+                archived_recent,
+            } => AcceptedWire {
+                accepted: true,
+                archived,
+                sessions,
+                archived_recent,
+            }
+            .serialize(serializer),
+            Self::ActiveWorkUnconfirmed {
+                reason,
+                archive_risk,
+                session,
+            } => RejectedWire {
+                accepted: false,
+                reason,
+                archive_risk,
+                session,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ArchiveSessionResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let accepted = obj
+            .get("accepted")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| serde::de::Error::missing_field("accepted"))?;
+        if accepted {
+            let archived = serde_json::from_value(
+                obj.remove("archived")
+                    .ok_or_else(|| serde::de::Error::missing_field("archived"))?,
+            )
+            .map_err(serde::de::Error::custom)?;
+            let sessions = serde_json::from_value(
+                obj.remove("sessions")
+                    .ok_or_else(|| serde::de::Error::missing_field("sessions"))?,
+            )
+            .map_err(serde::de::Error::custom)?;
+            let archived_recent = serde_json::from_value(
+                obj.remove("archived_recent")
+                    .ok_or_else(|| serde::de::Error::missing_field("archived_recent"))?,
+            )
+            .map_err(serde::de::Error::custom)?;
+            Ok(Self::Accepted {
+                archived,
+                sessions,
+                archived_recent,
+            })
+        } else {
+            let reason = serde_json::from_value(
+                obj.remove("reason")
+                    .ok_or_else(|| serde::de::Error::missing_field("reason"))?,
+            )
+            .map_err(serde::de::Error::custom)?;
+            let archive_risk = serde_json::from_value(
+                obj.remove("archive_risk")
+                    .ok_or_else(|| serde::de::Error::missing_field("archive_risk"))?,
+            )
+            .map_err(serde::de::Error::custom)?;
+            let session = serde_json::from_value(
+                obj.remove("session")
+                    .ok_or_else(|| serde::de::Error::missing_field("session"))?,
+            )
+            .map_err(serde::de::Error::custom)?;
+            Ok(Self::ActiveWorkUnconfirmed {
+                reason,
+                archive_risk,
+                session,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoArchiveSessionResponse {
+    pub restored_session: SessionSummary,
+    pub sessions: Vec<SessionSummary>,
+    pub archived_recent: Vec<ArchivedSessionEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListHistoricalSessionsResponse {
+    pub entries: Vec<HistoricalSessionEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsubscribeSessionResponse {
+    #[serde(default = "bool_true")]
+    pub unsubscribed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadOlderHistoryResponse {
+    pub session_key: SessionKey,
+    pub prepended_items: Vec<TranscriptItem>,
+    pub has_older_history: bool,
+    pub oldest_history_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPromptResponse {
+    pub client_draft_id: String,
+    pub disposition: PromptDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AckResponse {
+    #[serde(default = "bool_true")]
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_for_turn_boundary: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<SessionHeaderState>,
+}
+
+impl Default for AckResponse {
+    fn default() -> Self {
+        Self {
+            applied: true,
+            queued_for_turn_boundary: None,
+            header: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundCurrentToolResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_job_handle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToggleStarResponse {
+    pub starred: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactContextResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAutodrainResponse {
+    pub notification_autodrain: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadDaemonResponse {
+    #[serde(default = "bool_true")]
+    pub reloaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalShellResponse {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpControlResponse {
+    pub server_name: String,
+    pub state: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_manual_callback_paste: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<SessionCatalogState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportSessionHtmlResponse {
+    pub saved_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobDetailResponse {
+    pub job: JobSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub children: Vec<JobSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutputResponse {
+    pub handle: String,
+    pub stream: JobOutputStream,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_page_token: Option<String>,
+    pub is_complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobResultResponse {
+    pub handle: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_result: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubagentHistoryResponse {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_type: Option<String>,
+    pub status: String,
+    pub items: Vec<TranscriptItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSearchEntryKind {
+    File,
+    Dir,
+    Skill,
+    Subagent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSearchEntry {
+    pub path: String,
+    pub kind: SessionSearchEntryKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchSessionFilesResponse {
+    pub entries: Vec<SessionSearchEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VfsNodeKind {
+    Directory,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsDirectoryEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadVfsResponse {
+    pub path: String,
+    pub kind: VfsNodeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<VfsDirectoryEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadLocalImageResponse {
+    pub path: String,
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadAttachmentResponse {
+    pub artifact_id: String,
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackArtifactEntry {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackArtifactListResponse {
+    pub catalog_version: String,
+    pub artifacts: Vec<FeedbackArtifactEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LspStatusBridgeResponse {
+    pub active: Vec<Value>,
+    pub installed: Vec<Value>,
+    pub missing: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_history: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectiveToolsBridgeResponse {
+    pub facet: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<String>,
+    pub plan: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitFeedbackReportResponse {
+    #[serde(default = "bool_true")]
+    pub submitted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAckResponse {
+    #[serde(default = "bool_true")]
+    pub saved: bool,
+}
+
+// ============================================================================
+// Unit Tests: Exact Wire Compatibility with `bridge-contract.ts` & `responses.ts`
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn sample_session_summary() -> SessionSummary {
+        SessionSummary {
+            session_key: "local:0ge5z3-crate".to_string(),
+            host_id: "local".to_string(),
+            remote_host_label: None,
+            session_id: "0ge5z3-crate".to_string(),
+            project_path: "/Users/timo/src/polytoken-gui".to_string(),
+            project_name: "polytoken-gui".to_string(),
+            title: "Wave 1 wire contract".to_string(),
+            starred: true,
+            started_at: Some("2026-12-14T10:45:00Z".to_string()),
+            lifecycle: SessionLifecycleState::Live,
+            activity: SessionActivitySummary {
+                turn_in_flight: true,
+                active_job_count: 2,
+                active_service_count: 1,
+                waiting_interrogative: Some(WaitingInterrogativeSummary {
+                    id: "int-1".to_string(),
+                    kind: InterrogativeKindTag::Confirmation,
+                    summary: Some("Confirm destructive rewind".to_string()),
+                }),
+                unread_completion: false,
+                discreet_error: None,
+            },
+            warm_cache: WarmCacheStatus::Warm {
+                expires_at_ms: 1_765_709_500_000,
+                last_refreshed_at_ms: 1_765_709_200_000,
+                cached_tokens: Some(48_512),
+                model: "anthropic/claude-opus-4-6".to_string(),
+            },
+            archive_risk: ArchiveRiskSummary {
+                requires_double_confirm: true,
+                at_risk_items: vec!["active turn".to_string(), "2 running jobs".to_string()],
+            },
+        }
+    }
+
+    #[test]
+    fn rpc_envelope_result_ok_and_err_roundtrip_exact_ts_shape() {
+        let ok_json = json!({
+            "ok": true,
+            "data": {
+                "applied": true,
+                "queued_for_turn_boundary": true
+            }
+        });
+        let parsed_ok: RpcEnvelopeResult<AckResponse> =
+            serde_json::from_value(ok_json.clone()).expect("parses ok envelope");
+        assert_eq!(
+            serde_json::to_value(&parsed_ok).expect("serializes"),
+            ok_json
+        );
+
+        let err_json = json!({
+            "ok": false,
+            "error": {
+                "code": "operation_payload_conflict",
+                "message": "mutated payload on retry",
+                "http_status": 409,
+                "retryable": false
+            }
+        });
+        let parsed_err: RpcEnvelopeResult<AckResponse> =
+            serde_json::from_value(err_json.clone()).expect("parses err envelope");
+        assert_eq!(
+            serde_json::to_value(&parsed_err).expect("serializes"),
+            err_json
+        );
+    }
+
+    #[test]
+    fn bridge_requests_roundtrip_all_tagged_variants_including_addenda() {
+        let cases = vec![
+            json!({ "type": "get_bootstrap" }),
+            json!({
+                "type": "create_session",
+                "host_id": "ssh:mac-mini",
+                "project_path": "/srv/repo",
+                "model": "openai/gpt-5.4",
+                "facet": "plan"
+            }),
+            json!({
+                "type": "rewind_session",
+                "session_key": "local:0ge5z3-crate",
+                "target_id": "prompt-42",
+                "to_message_index": 7,
+                "domains": ["conversation", "todos"],
+                "reask_question_call_id": "toolu_01"
+            }),
+            json!({
+                "type": "lsp_status",
+                "session_key": "local:0ge5z3-crate"
+            }),
+            json!({
+                "type": "get_effective_tools",
+                "session_key": "local:0ge5z3-crate",
+                "facet": "execute"
+            }),
+            json!({
+                "type": "goal_control",
+                "session_key": "local:0ge5z3-crate",
+                "action": { "kind": "set", "text": "Finish Wave 1 cleanly" }
+            }),
+            json!({
+                "type": "open_artifact_ticket",
+                "session_key": "local:0ge5z3-crate",
+                "target": {
+                    "kind": "plugin_surface",
+                    "plugin": "metrics-dash",
+                    "surface_id": "main",
+                    "http_path": "index.html"
+                },
+                "enable_pointing_overlay": true
+            }),
+            json!({
+                "type": "get_jj_diff",
+                "session_key": "local:0ge5z3-crate",
+                "spec": { "kind": "range", "from": "1a3f55e2", "to": "@" },
+                "paths": ["crates/pt-wire/src/lib.rs"]
+            }),
+            json!({
+                "type": "put_client_store_entry",
+                "namespace": "interview_drafts",
+                "key": "local:0ge5z3-crate:int-1",
+                "value": null
+            }),
+        ];
+
+        for raw in cases {
+            let req: BridgeRequest = serde_json::from_value(raw.clone()).expect("decodes request");
+            let round = serde_json::to_value(&req).expect("encodes request");
+            assert_eq!(round, raw);
+        }
+    }
+
+    #[test]
+    fn transcript_turn_interleaved_order_and_bridge_event_roundtrip() {
+        let turn_json = json!({
+            "kind": "turn",
+            "turn_id": "turn-1",
+            "prompt_id": "55555555-5555-5555-5555-555555555555",
+            "user_prompt": {
+                "text": "Inspect the schemas",
+                "submitted_at": "2026-12-14T10:48:00Z",
+                "images_count": 0
+            },
+            "pre_answer_prose": ["Let me read the OpenAPI file."],
+            "activity_groups": [
+                {
+                    "group_id": "grp-1",
+                    "kind": "read",
+                    "label": "Read openapi.json",
+                    "metric": "383 KB",
+                    "in_progress": false,
+                    "items": []
+                }
+            ],
+            "content_order": [
+                { "prose_index": 0 },
+                { "group_id": "grp-1" }
+            ],
+            "final_answer_markdown": null,
+            "completion": {
+                "state": "completed_collapsed",
+                "duration_ms": 1840,
+                "superseded_by": "66666666-6666-6666-6666-666666666666"
+            }
+        });
+
+        // Roundtrips as TranscriptItem
+        let item: TranscriptItem =
+            serde_json::from_value(turn_json.clone()).expect("decodes TranscriptItem::Turn");
+        assert_eq!(serde_json::to_value(&item).expect("encodes"), turn_json);
+
+        // Also roundtrips inside BridgeEvent::SessionTurnDelta WITH `"kind": "turn"` intact!
+        let ev_json = json!({
+            "type": "session_turn_delta",
+            "session_key": "local:0ge5z3-crate",
+            "turn": turn_json,
+            "fyi_updates": ["Reading schemas"],
+            "queued_inputs": [{ "id": "q-1", "preview": "Next task" }]
+        });
+        let ev: BridgeEvent =
+            serde_json::from_value(ev_json.clone()).expect("decodes BridgeEvent");
+        assert_eq!(serde_json::to_value(&ev).expect("encodes"), ev_json);
+    }
+
+    #[test]
+    fn archive_session_response_boolean_discriminator_roundtrips() {
+        let session = sample_session_summary();
+        let rejected = ArchiveSessionResponse::ActiveWorkUnconfirmed {
+            reason: ArchiveRejectReason::ActiveWorkUnconfirmed,
+            archive_risk: session.archive_risk.clone(),
+            session: session.clone(),
+        };
+        let rej_val = serde_json::to_value(&rejected).expect("serializes rejected");
+        assert_eq!(rej_val["accepted"], false);
+        assert_eq!(rej_val["reason"], "active_work_unconfirmed");
+        let parsed_rej: ArchiveSessionResponse =
+            serde_json::from_value(rej_val).expect("deserializes rejected");
+        assert_eq!(parsed_rej, rejected);
+
+        let accepted = ArchiveSessionResponse::Accepted {
+            archived: ArchivedSessionEntry {
+                undo_token: "undo-123".to_string(),
+                session_key: session.session_key.clone(),
+                host_id: session.host_id.clone(),
+                session_id: session.session_id.clone(),
+                project_path: session.project_path.clone(),
+                project_name: session.project_name.clone(),
+                title: session.title.clone(),
+                archived_at_ms: 1_765_709_600_000,
+                stop_outcome: ArchiveStopOutcome::Stopped,
+                stop_detail: None,
+            },
+            sessions: vec![],
+            archived_recent: vec![],
+        };
+        let acc_val = serde_json::to_value(&accepted).expect("serializes accepted");
+        assert_eq!(acc_val["accepted"], true);
+        let parsed_acc: ArchiveSessionResponse =
+            serde_json::from_value(acc_val).expect("deserializes accepted");
+        assert_eq!(parsed_acc, accepted);
+    }
+}

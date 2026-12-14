@@ -1,0 +1,15 @@
+[package]
+name = "pt-wire"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pt-check-compat"
+path = "src/bin/pt-check-compat.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
