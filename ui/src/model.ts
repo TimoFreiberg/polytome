@@ -63,7 +63,8 @@ export type ClientStoreNamespace =
 export type ArchiveOutcome = "stopping" | "stopped";
 export type ArchiveSettledEvent =
   | { id: string; status: "stopped"; undoToken: string }
-  | { id: string; status: "failed"; detail: string };
+  | { id: string; status: "failed"; detail: string }
+  | { id: string; status: "restored" };
 export interface Client {
   sessions: () => Session[];
   archive: (id: string, confirmed: boolean) => Promise<ArchiveOutcome>;

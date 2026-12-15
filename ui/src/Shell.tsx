@@ -1265,6 +1265,17 @@ export function Shell(p: {
         }
         return;
       }
+      if (event.status === "restored") {
+        asyncArchiveFailures.delete(event.id);
+        const title = c.sessions().find((s) => s.id === event.id)?.title;
+        const message = alert();
+        const staleStopping =
+          message.startsWith("Stopping and archiving") &&
+          (undo() === event.id ||
+            (!!title && message.includes("“" + title + "”")));
+        if (undo() === event.id || staleStopping) clear();
+        return;
+      }
       asyncArchiveFailures.set(event.id, event.detail);
       const title =
         c.sessions().find((s) => s.id === event.id)?.title || "session";

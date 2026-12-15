@@ -258,11 +258,17 @@ export async function live(): Promise<Live> {
   }>({ sessions: [], archive: [], hosts: [] });
   // Sessions whose archive RPC is still in flight: fleet updates must not resurrect
   // them as rows while the backend is shutting the daemon down, unless the backend
-  // already restored the row with a shutdown failure.
+  // already restored the row with a new shutdown failure. The baseline captures what
+  // was already on the target row/archive before this operation so stale replays of
+  // unrelated errors or prior archive entries are not mistaken for a new failure.
   type PendingArchive = {
     opId: number;
     failedDetail?: string;
     restoredSession?: SessionSummary;
+    priorShutdownKey: string;
+    priorArchiveTokens: Set<string>;
+    earlyStoppedToken?: string;
+    earlyStoppedEntry?: ArchivedSessionEntry;
   };
   type StoppingArchive = { undoToken: string; title: string };
   const pendingArchives = new Map<string, PendingArchive>();
@@ -270,17 +276,26 @@ export async function live(): Promise<Live> {
   let nextArchiveOpId = 1;
   let archiveSettledCb: ((event: ArchiveSettledEvent) => void) | undefined;
 
-  const isShutdownFailureSession = (s: SessionSummary): boolean =>
-    !!s.archive_risk?.at_risk_items?.some((item) =>
+  const shutdownUnconfirmedItem = (s: SessionSummary): string | undefined =>
+    s.archive_risk?.at_risk_items?.find((item) =>
       item.toLowerCase().includes("shutdown unconfirmed"),
-    ) || !!s.activity?.discreet_error;
+    );
+
+  const hasShutdownUnconfirmedRisk = (s: SessionSummary): boolean =>
+    shutdownUnconfirmedItem(s) !== undefined;
+
+  const shutdownFailureSignature = (s: SessionSummary): string => {
+    const item = shutdownUnconfirmedItem(s) ?? "";
+    const error = s.activity?.discreet_error ?? "";
+    if (!item && !error) return "";
+    return item + "\u0000" + error;
+  };
 
   const shutdownFailureDetail = (s: SessionSummary): string => {
     if (s.activity?.discreet_error) return s.activity.discreet_error;
-    const item = s.archive_risk?.at_risk_items?.find((entry) =>
-      entry.toLowerCase().includes("shutdown unconfirmed"),
+    return (
+      shutdownUnconfirmedItem(s) ?? "Session shutdown could not be verified."
     );
-    return item ?? "Session shutdown could not be verified.";
   };
 
   const reconcileFleetUpdate = (
@@ -288,59 +303,84 @@ export async function live(): Promise<Live> {
     rawArchive: ArchivedSessionEntry[],
   ) => {
     const archive = rawArchive ?? [];
-    const archiveByToken = new Map(archive.map((x) => [x.undo_token, x]));
-    const stoppingOrStoppedKeys = new Set(
-      archive
-        .filter(
-          (x) =>
-            x.stop_outcome === "stopping" || x.stop_outcome === "stopped",
-        )
-        .map((x) => x.session_key),
+    const incomingSessions = rawSessions ?? [];
+    const rawById = new Map(
+      incomingSessions.map((s) => [s.session_key, s]),
+    );
+    const archiveByToken = new Map(
+      archive.map((x) => [x.undo_token, x]),
     );
 
-    const sessions: SessionSummary[] = [];
-    for (const s of rawSessions ?? []) {
-      const pending = pendingArchives.get(s.session_key);
-      if (pending) {
-        if (
-          isShutdownFailureSession(s) &&
-          !stoppingOrStoppedKeys.has(s.session_key)
-        ) {
-          pending.failedDetail = shutdownFailureDetail(s);
-          pending.restoredSession = s;
-          sessions.push(s);
-        }
-        continue;
+    // A verified stopped entry can arrive before the delayed archive RPC reply.
+    for (const [id, pending] of pendingArchives) {
+      if (pending.earlyStoppedToken || rawById.has(id)) continue;
+      const stoppedEntry = archive.find(
+        (entry) =>
+          entry.session_key === id &&
+          entry.stop_outcome === "stopped" &&
+          !pending.priorArchiveTokens.has(entry.undo_token),
+      );
+      if (stoppedEntry) {
+        pending.earlyStoppedToken = stoppedEntry.undo_token;
+        pending.earlyStoppedEntry = stoppedEntry;
       }
-      const stopping = stoppingArchives.get(s.session_key);
-      if (stopping) {
-        const entry = archiveByToken.get(stopping.undoToken);
-        if (entry) continue;
-        if (!isShutdownFailureSession(s)) continue;
-      }
-      sessions.push(s);
     }
 
     const settled: ArchiveSettledEvent[] = [];
+    const stillStopping = new Set<string>();
     for (const [id, stopping] of [...stoppingArchives.entries()]) {
       const entry = archiveByToken.get(stopping.undoToken);
-      if (entry && entry.stop_outcome === "stopped") {
+      if (entry?.stop_outcome === "stopped") {
         stoppingArchives.delete(id);
         settled.push({ id, status: "stopped", undoToken: stopping.undoToken });
         continue;
       }
-      if (!entry) {
-        const failed = (rawSessions ?? []).find((s) => s.session_key === id);
-        if (failed && isShutdownFailureSession(failed)) {
-          stoppingArchives.delete(id);
-          settled.push({
-            id,
-            status: "failed",
-            detail: shutdownFailureDetail(failed),
-          });
-        }
+      if (entry) {
+        stillStopping.add(id);
+        continue;
+      }
+      // The backend superseded/removed our stopping token: stop filtering the row.
+      stoppingArchives.delete(id);
+      const restored = rawById.get(id);
+      if (restored && hasShutdownUnconfirmedRisk(restored)) {
+        settled.push({
+          id,
+          status: "failed",
+          detail: shutdownFailureDetail(restored),
+        });
+      } else {
+        settled.push({ id, status: "restored" });
       }
     }
+
+    const sessions: SessionSummary[] = [];
+    for (const s of incomingSessions) {
+      const pending = pendingArchives.get(s.session_key);
+      if (pending) {
+        const newArchiveEntry = archive.find(
+          (entry) =>
+            entry.session_key === s.session_key &&
+            (entry.stop_outcome === "stopping" ||
+              entry.stop_outcome === "stopped") &&
+            !pending.priorArchiveTokens.has(entry.undo_token),
+        );
+        if (!newArchiveEntry && hasShutdownUnconfirmedRisk(s)) {
+          const key = shutdownFailureSignature(s);
+          if (
+            pending.priorShutdownKey === "" ||
+            key !== pending.priorShutdownKey
+          ) {
+            pending.failedDetail = shutdownFailureDetail(s);
+            pending.restoredSession = s;
+            sessions.push(s);
+          }
+        }
+        continue;
+      }
+      if (stillStopping.has(s.session_key)) continue;
+      sessions.push(s);
+    }
+
     return { sessions, archive, settled };
   };
   const notifyArchiveSettled = (settled: ArchiveSettledEvent[]) => {
@@ -1421,9 +1461,17 @@ export async function live(): Promise<Live> {
       // even when the daemon takes a while to shut down. Keep the op pending so in-flight
       // fleet updates cannot resurrect the row before the RPC settles.
       const opId = nextArchiveOpId++;
-      pendingArchives.set(id, { opId });
       const removedIndex = rows.sessions.findIndex((x) => x.session_key === id);
       const removed = removedIndex >= 0 ? rows.sessions[removedIndex] : undefined;
+      pendingArchives.set(id, {
+        opId,
+        priorShutdownKey: removed ? shutdownFailureSignature(removed) : "",
+        priorArchiveTokens: new Set(
+          rows.archive
+            .filter((x) => x.session_key === id)
+            .map((x) => x.undo_token),
+        ),
+      });
       if (removedIndex >= 0)
         update("sessions", (sessions) =>
           sessions.filter((x) => x.session_key !== id),
@@ -1442,34 +1490,7 @@ export async function live(): Promise<Live> {
           return [...sessions.slice(0, at), summary, ...sessions.slice(at)];
         });
       };
-      let entry: ArchiveSessionResponse;
-      try {
-        entry = await call({
-          type: "archive_session",
-          session_key: id,
-          confirmed_active_work: confirmed,
-        });
-      } catch (err) {
-        const pending = pendingArchives.get(id);
-        if (pending?.opId === opId && pending.failedDetail) {
-          pendingArchives.delete(id);
-          if (
-            pending.restoredSession &&
-            !rows.sessions.some((x) => x.session_key === id)
-          )
-            update("sessions", (sessions) => [
-              ...sessions,
-              pending.restoredSession!,
-            ]);
-          throw Error(pending.failedDetail);
-        }
-        restore();
-        throw err;
-      }
-      const pending = pendingArchives.get(id);
-      if (pending?.opId === opId && pending.failedDetail) {
-        // A failure fleet update arrived before the archive reply: keep the restored
-        // row and never insert the stale `stopping` archive entry.
+      const throwArchiveFailure = (pending: PendingArchive): never => {
         pendingArchives.delete(id);
         if (
           pending.restoredSession &&
@@ -1479,11 +1500,58 @@ export async function live(): Promise<Live> {
             ...sessions,
             pending.restoredSession!,
           ]);
-        throw Error(pending.failedDetail);
+        throw Error(
+          pending.failedDetail ?? "Session shutdown could not be verified.",
+        );
+      };
+      let entry: ArchiveSessionResponse;
+      try {
+        entry = await call({
+          type: "archive_session",
+          session_key: id,
+          confirmed_active_work: confirmed,
+        });
+      } catch (err) {
+        const pending = pendingArchives.get(id);
+        if (pending?.opId === opId && pending.failedDetail)
+          throwArchiveFailure(pending);
+        restore();
+        throw err;
+      }
+      const pending = pendingArchives.get(id);
+      if (pending?.opId === opId && pending.failedDetail) {
+        // A failure fleet update arrived before the archive reply: keep the restored
+        // row and never insert the stale `stopping` archive entry.
+        throwArchiveFailure(pending);
       }
       if (!entry.accepted) {
         restore(entry.session);
         throw Error("Session became active. Retry to confirm.");
+      }
+      if (pending?.opId === opId) {
+        if (
+          pending.earlyStoppedToken &&
+          (pending.earlyStoppedToken === entry.archived.undo_token ||
+            entry.archived.stop_outcome === "stopping")
+        ) {
+          // A verified `stopped` event arrived before this delayed `stopping` reply:
+          // keep the settled state and never regress to Stopping or retain the token.
+          pendingArchives.delete(id);
+          update("sessions", (sessions) =>
+            sessions.filter((x) => x.session_key !== id),
+          );
+          const stoppedEntry = pending.earlyStoppedEntry;
+          if (stoppedEntry)
+            update("archive", (archive) =>
+              archive.some((x) => x.undo_token === stoppedEntry.undo_token)
+                ? archive
+                : [
+                    ...archive.filter((x) => x.session_key !== id),
+                    stoppedEntry,
+                  ],
+            );
+          return "stopped";
+        }
       }
       if (pendingArchives.get(id)?.opId === opId) pendingArchives.delete(id);
       // Keep concurrent archives from resurrecting each other's rows: remove only this
