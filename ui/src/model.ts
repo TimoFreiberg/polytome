@@ -60,7 +60,7 @@ export type ClientStoreNamespace =
   | "prompt_drafts"
   | "interview_drafts"
   | "view_strips";
-export type ArchiveOutcome = "stopping" | "stopped";
+export type ArchiveOutcome = "stopping" | "stopped" | "restored";
 export type ArchiveSettledEvent =
   | { id: string; status: "stopped"; undoToken: string }
   | { id: string; status: "failed"; detail: string }

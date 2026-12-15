@@ -363,12 +363,14 @@ export function Shell(p: {
     typeof window !== "undefined" &&
     "__TAURI_INTERNALS__" in window &&
     /Mac/i.test(navigator.platform || navigator.userAgent);
+  let toastOwnerId = "";
   function clear() {
     clearTimeout(timer);
     arm(undefined);
     armBatch(undefined);
     notify("");
     allow("");
+    toastOwnerId = "";
   }
   function note(t: string, ms = 5000) {
     clear();
@@ -667,12 +669,17 @@ export function Shell(p: {
     if (was) go(next ?? "");
     try {
       const outcome = await archival;
-      if (outcome === "stopping") {
+      if (outcome === "restored") {
+        clear();
+      } else if (outcome === "stopping") {
         note("Stopping and archiving “" + x.title + "”...");
+        toastOwnerId = x.id;
+        allow(x.id);
       } else {
         note("Archived “" + x.title + "”");
+        toastOwnerId = x.id;
+        allow(x.id);
       }
-      allow(x.id);
     } catch (e) {
       note("Could not archive “" + x.title + "”. " + String(e), 10000);
     } finally {
@@ -1257,23 +1264,18 @@ export function Shell(p: {
     c.onArchiveSettled?.((event) => {
       if (event.status === "stopped") {
         asyncArchiveFailures.delete(event.id);
-        if (undo() === event.id) {
+        if (toastOwnerId === event.id || undo() === event.id) {
           const title =
             c.archived().find((a) => a.id === event.id)?.title || "session";
           note("Archived “" + title + "”");
+          toastOwnerId = event.id;
           allow(event.id);
         }
         return;
       }
       if (event.status === "restored") {
         asyncArchiveFailures.delete(event.id);
-        const title = c.sessions().find((s) => s.id === event.id)?.title;
-        const message = alert();
-        const staleStopping =
-          message.startsWith("Stopping and archiving") &&
-          (undo() === event.id ||
-            (!!title && message.includes("“" + title + "”")));
-        if (undo() === event.id || staleStopping) clear();
+        if (toastOwnerId === event.id || undo() === event.id) clear();
         return;
       }
       asyncArchiveFailures.set(event.id, event.detail);

@@ -261,14 +261,17 @@ export async function live(): Promise<Live> {
   // already restored the row with a new shutdown failure. The baseline captures what
   // was already on the target row/archive before this operation so stale replays of
   // unrelated errors or prior archive entries are not mistaken for a new failure.
+  type ObservedTokenState =
+    | { state: "stopping"; entry: ArchivedSessionEntry }
+    | { state: "stopped"; entry: ArchivedSessionEntry }
+    | { state: "disappeared"; restoredSession?: SessionSummary };
   type PendingArchive = {
     opId: number;
     failedDetail?: string;
     restoredSession?: SessionSummary;
     priorShutdownKey: string;
     priorArchiveTokens: Set<string>;
-    earlyStoppedToken?: string;
-    earlyStoppedEntry?: ArchivedSessionEntry;
+    observedTokens: Map<string, ObservedTokenState>;
   };
   type StoppingArchive = { undoToken: string; title: string };
   const pendingArchives = new Map<string, PendingArchive>();
@@ -310,19 +313,48 @@ export async function live(): Promise<Live> {
     const archiveByToken = new Map(
       archive.map((x) => [x.undo_token, x]),
     );
+    const archiveBySession = new Map<string, ArchivedSessionEntry[]>();
+    for (const x of archive) {
+      const list = archiveBySession.get(x.session_key);
+      if (list) list.push(x);
+      else archiveBySession.set(x.session_key, [x]);
+    }
 
-    // A verified stopped entry can arrive before the delayed archive RPC reply.
+    // Track per-token lifecycle transitions observed while an archive RPC is in flight.
+    // Once a new token is observed for this session, any subsequent disappearance supersedes
+    // its earlier stopping/stopped state (including repeated identical failure details or
+    // re-admission by another client).
     for (const [id, pending] of pendingArchives) {
-      if (pending.earlyStoppedToken || rawById.has(id)) continue;
-      const stoppedEntry = archive.find(
-        (entry) =>
-          entry.session_key === id &&
-          entry.stop_outcome === "stopped" &&
-          !pending.priorArchiveTokens.has(entry.undo_token),
-      );
-      if (stoppedEntry) {
-        pending.earlyStoppedToken = stoppedEntry.undo_token;
-        pending.earlyStoppedEntry = stoppedEntry;
+      for (const [tok] of [...pending.observedTokens.entries()]) {
+        const arc = archiveByToken.get(tok);
+        if (arc?.stop_outcome === "stopped") {
+          pending.observedTokens.set(tok, { state: "stopped", entry: arc });
+        } else if (arc?.stop_outcome === "stopping") {
+          pending.observedTokens.set(tok, { state: "stopping", entry: arc });
+        } else {
+          pending.observedTokens.set(tok, {
+            state: "disappeared",
+            restoredSession: rawById.get(id),
+          });
+        }
+      }
+      for (const arc of archiveBySession.get(id) ?? []) {
+        if (
+          pending.priorArchiveTokens.has(arc.undo_token) ||
+          pending.observedTokens.has(arc.undo_token)
+        )
+          continue;
+        if (arc.stop_outcome === "stopped") {
+          pending.observedTokens.set(arc.undo_token, {
+            state: "stopped",
+            entry: arc,
+          });
+        } else if (arc.stop_outcome === "stopping") {
+          pending.observedTokens.set(arc.undo_token, {
+            state: "stopping",
+            entry: arc,
+          });
+        }
       }
     }
 
@@ -357,14 +389,22 @@ export async function live(): Promise<Live> {
     for (const s of incomingSessions) {
       const pending = pendingArchives.get(s.session_key);
       if (pending) {
-        const newArchiveEntry = archive.find(
-          (entry) =>
-            entry.session_key === s.session_key &&
-            (entry.stop_outcome === "stopping" ||
-              entry.stop_outcome === "stopped") &&
-            !pending.priorArchiveTokens.has(entry.undo_token),
-        );
-        if (!newArchiveEntry && hasShutdownUnconfirmedRisk(s)) {
+        let hasActiveObserved = false;
+        let hasDisappearedObserved = false;
+        for (const obs of pending.observedTokens.values()) {
+          if (obs.state === "stopping" || obs.state === "stopped")
+            hasActiveObserved = true;
+          else if (obs.state === "disappeared") hasDisappearedObserved = true;
+        }
+        if (hasDisappearedObserved && !hasActiveObserved) {
+          // An observed new token for this session disappeared: authoritative state
+          // supersedes the in-flight RPC regardless of whether the failure text matches.
+          sessions.push(s);
+        } else if (
+          !hasActiveObserved &&
+          !hasDisappearedObserved &&
+          hasShutdownUnconfirmedRisk(s)
+        ) {
           const key = shutdownFailureSignature(s);
           if (
             pending.priorShutdownKey === "" ||
@@ -1471,6 +1511,7 @@ export async function live(): Promise<Live> {
             .filter((x) => x.session_key === id)
             .map((x) => x.undo_token),
         ),
+        observedTokens: new Map(),
       });
       if (removedIndex >= 0)
         update("sessions", (sessions) =>
@@ -1519,39 +1560,48 @@ export async function live(): Promise<Live> {
         throw err;
       }
       const pending = pendingArchives.get(id);
-      if (pending?.opId === opId && pending.failedDetail) {
-        // A failure fleet update arrived before the archive reply: keep the restored
-        // row and never insert the stale `stopping` archive entry.
-        throwArchiveFailure(pending);
-      }
       if (!entry.accepted) {
         restore(entry.session);
         throw Error("Session became active. Retry to confirm.");
       }
-      if (pending?.opId === opId) {
-        if (
-          pending.earlyStoppedToken &&
-          (pending.earlyStoppedToken === entry.archived.undo_token ||
-            entry.archived.stop_outcome === "stopping")
-        ) {
-          // A verified `stopped` event arrived before this delayed `stopping` reply:
-          // keep the settled state and never regress to Stopping or retain the token.
-          pendingArchives.delete(id);
+      const token = entry.archived.undo_token;
+      const obs =
+        pending?.opId === opId ? pending.observedTokens.get(token) : undefined;
+      if (obs) {
+        pendingArchives.delete(id);
+        if (obs.state === "disappeared") {
+          // Authoritative state superseded this exact token before its RPC reply landed.
+          if (
+            obs.restoredSession &&
+            !rows.sessions.some((x) => x.session_key === id)
+          )
+            update("sessions", (sessions) => [
+              ...sessions,
+              obs.restoredSession!,
+            ]);
+          if (
+            obs.restoredSession &&
+            hasShutdownUnconfirmedRisk(obs.restoredSession)
+          )
+            throw Error(shutdownFailureDetail(obs.restoredSession));
+          return "restored";
+        }
+        if (obs.state === "stopped") {
+          // Exact token already settled to `stopped` before this delayed reply landed.
           update("sessions", (sessions) =>
             sessions.filter((x) => x.session_key !== id),
           );
-          const stoppedEntry = pending.earlyStoppedEntry;
-          if (stoppedEntry)
-            update("archive", (archive) =>
-              archive.some((x) => x.undo_token === stoppedEntry.undo_token)
-                ? archive
-                : [
-                    ...archive.filter((x) => x.session_key !== id),
-                    stoppedEntry,
-                  ],
-            );
+          update("archive", (archive) =>
+            archive.some((x) => x.undo_token === obs.entry.undo_token)
+              ? archive
+              : [...archive.filter((x) => x.session_key !== id), obs.entry],
+          );
           return "stopped";
         }
+        // obs.state === "stopping": fall through to register this exact token in stoppingArchives.
+      } else if (pending?.opId === opId && pending.failedDetail) {
+        // An uncorrelated new shutdown failure arrived before the archive reply.
+        throwArchiveFailure(pending);
       }
       if (pendingArchives.get(id)?.opId === opId) pendingArchives.delete(id);
       // Keep concurrent archives from resurrecting each other's rows: remove only this

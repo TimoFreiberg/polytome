@@ -6636,3 +6636,289 @@ test("REQ-032: authoritative re-admission clears stale stopping toast and shows 
   await expect(p.locator(".session", { hasText: "Restored Shell" })).toHaveCount(1);
   await expect(p.locator(".toast")).toHaveCount(0);
 });
+
+
+test("REQ-033: retry with identical shutdown-unconfirmed failure surfaces failure after stopping token disappears", async ({
+  page: p,
+}) => {
+  const detail = "missing credentials";
+  const failedRow = {
+    ...session,
+    session_key: "local:early",
+    session_id: "early",
+    title: "Early Shell",
+    lifecycle: "live",
+    activity: { discreet_error: detail },
+    archive_risk: {
+      requires_double_confirm: true,
+      at_risk_items: ["shutdown unconfirmed (" + detail + ")"],
+    },
+  };
+  const other = {
+    ...session,
+    session_key: "local:other",
+    session_id: "other",
+    title: "Other Work",
+    lifecycle: "live",
+  };
+  let emit = (_event: unknown) => {};
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [failedRow, other],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      if (req.type === "archive_session") {
+        const stoppingEntry = {
+          undo_token: "u-retry",
+          session_key: failedRow.session_key,
+          host_id: "local",
+          session_id: failedRow.session_id,
+          project_path: "/work/atlas",
+          project_name: "atlas",
+          title: failedRow.title,
+          archived_at_ms: Date.now(),
+          stop_outcome: "stopping",
+        };
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [other],
+            archived_recent: [stoppingEntry],
+          });
+        }, 400);
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [failedRow, other],
+            archived_recent: [],
+          });
+        }, 900);
+        setTimeout(() => {
+          reply({
+            accepted: true,
+            archived: stoppingEntry,
+            sessions: [other],
+            archived_recent: [stoppingEntry],
+          });
+        }, 1500);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.locator(".session button.fill", { hasText: "Early Shell" }).click();
+  await expect(p.locator(".session.chosen")).toContainText("Early Shell");
+  // Live session with risk requires two presses (400ms cooldown).
+  await p.keyboard.press("Alt+KeyA");
+  await p.waitForTimeout(450);
+  await p.keyboard.press("Alt+KeyA");
+
+  // Wait past the 1500ms stopping reply: identical failure row must remain visible,
+  // error toast shown, and NO Stopping/Undo toast.
+  await expect(p.locator(".toast")).toContainText(detail, { timeout: 3000 });
+  await expect(p.locator(".toast")).not.toContainText("Stopping and archiving");
+  await expect(p.locator(".toast").getByRole("button", { name: "Undo" })).toHaveCount(0);
+  await expect(p.locator(".session", { hasText: "Early Shell" })).toHaveCount(1);
+});
+
+test("REQ-033: healthy restore superseding early stopped before delayed reply keeps row visible without Archived+Undo", async ({
+  page: p,
+}) => {
+  const target = {
+    ...session,
+    session_key: "local:early",
+    session_id: "early",
+    title: "Early Shell",
+    lifecycle: "live",
+  };
+  const other = {
+    ...session,
+    session_key: "local:other",
+    session_id: "other",
+    title: "Other Work",
+    lifecycle: "live",
+  };
+  let emit = (_event: unknown) => {};
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [target, other],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      if (req.type === "archive_session") {
+        const stoppedEntry = {
+          undo_token: "u-superseded",
+          session_key: target.session_key,
+          host_id: "local",
+          session_id: target.session_id,
+          project_path: "/work/atlas",
+          project_name: "atlas",
+          title: target.title,
+          archived_at_ms: Date.now(),
+          stop_outcome: "stopped",
+        };
+        const stoppingEntry = { ...stoppedEntry, stop_outcome: "stopping" };
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [other],
+            archived_recent: [stoppedEntry],
+          });
+        }, 700);
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [target, other],
+            archived_recent: [],
+          });
+        }, 1000);
+        setTimeout(() => {
+          reply({
+            accepted: true,
+            archived: stoppingEntry,
+            sessions: [other],
+            archived_recent: [stoppingEntry],
+          });
+        }, 1400);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.locator(".session button.fill", { hasText: "Early Shell" }).click();
+  await p.keyboard.press("Alt+KeyA");
+  await p.waitForTimeout(450);
+  await p.keyboard.press("Alt+KeyA");
+
+  await p.waitForTimeout(1700);
+  await expect(p.locator(".session", { hasText: "Early Shell" })).toHaveCount(1);
+  await expect(p.locator(".toast")).toHaveCount(0);
+});
+
+test("REQ-033: stopped token A does not complete newer stopping token B", async ({
+  page: p,
+}) => {
+  const target = {
+    ...session,
+    session_key: "local:early",
+    session_id: "early",
+    title: "Early Shell",
+    lifecycle: "live",
+  };
+  const other = {
+    ...session,
+    session_key: "local:other",
+    session_id: "other",
+    title: "Other Work",
+    lifecycle: "live",
+  };
+  let emit = (_event: unknown) => {};
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [target, other],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      if (req.type === "archive_session") {
+        const tokenA = {
+          undo_token: "u-token-A",
+          session_key: target.session_key,
+          host_id: "local",
+          session_id: target.session_id,
+          project_path: "/work/atlas",
+          project_name: "atlas",
+          title: target.title,
+          archived_at_ms: Date.now() - 100,
+          stop_outcome: "stopped",
+        };
+        const tokenB = {
+          ...tokenA,
+          undo_token: "u-token-B",
+          archived_at_ms: Date.now(),
+          stop_outcome: "stopping",
+        };
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [other],
+            archived_recent: [tokenA],
+          });
+        }, 600);
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [other],
+            archived_recent: [tokenB],
+          });
+        }, 900);
+        setTimeout(() => {
+          reply({
+            accepted: true,
+            archived: tokenB,
+            sessions: [other],
+            archived_recent: [tokenB],
+          });
+        }, 1300);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.locator(".session button.fill", { hasText: "Early Shell" }).click();
+  await p.keyboard.press("Alt+KeyA");
+  await p.waitForTimeout(450);
+  await p.keyboard.press("Alt+KeyA");
+
+  // Token A must NOT prematurely complete token B: UI must show Stopping and archiving.
+  await expect(p.locator(".toast")).toContainText(
+    "Stopping and archiving “Early Shell”...",
+    { timeout: 3000 },
+  );
+  await expect(p.locator(".session", { hasText: "Early Shell" })).toHaveCount(0);
+});
