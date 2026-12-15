@@ -393,12 +393,14 @@ export function SessionFooter(p: {
   onMount(() => {
     const onOutside = (e: PointerEvent) => {
       if (!popup()) return;
+      if (e.target instanceof Element && e.target.closest(".pin")) return;
       if (e.target instanceof Node && rootEl?.contains(e.target)) return;
       openPopup("");
     };
     const onKey = (e: KeyboardEvent) => {
       const kind = popup();
       if (!kind || e.isComposing || e.defaultPrevented) return;
+      if (e.target instanceof Element && e.target.closest(".pin")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

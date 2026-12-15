@@ -169,6 +169,7 @@ export function Strip(p: {
     window.addEventListener("pointercancel", onCancel);
   }
   let strip!: HTMLDivElement,
+    drawerEl!: HTMLDivElement,
     drag = "",
     draggingResize = false,
     cleanup: (() => void) | undefined,
@@ -443,7 +444,7 @@ export function Strip(p: {
           )}
         </For>
       </div>
-      <div class="drawer" classList={{ full: full() }}>
+      <div class="drawer" ref={drawerEl} classList={{ full: full() }}>
         <div class="bar">
           <button
             title={full() ? "Collapse session drawer" : "Expand session drawer"}
@@ -537,13 +538,82 @@ export function Strip(p: {
                 ].includes(x.kind),
             );
             return [
-              { id: "conversation", items: conv },
-              { id: "files", items: [...files, ...other] },
-              { id: "jobs", items: jobs },
-              { id: "todos", items: todos },
-              { id: "diff", items: diffs },
+              { id: "conversation", items: conv, scrollable: false },
+              { id: "files", items: [...files, ...other], scrollable: true },
+              { id: "jobs", items: jobs, scrollable: true },
+              { id: "todos", items: todos, scrollable: true },
+              { id: "diff", items: diffs, scrollable: false },
             ].filter((s) => s.items.length > 0);
           });
+
+          const layoutDrawerSections = () => {
+            if (!drawerEl) return;
+            const totalH = drawerEl.clientHeight;
+            if (totalH <= 0) return;
+            const lists = Array.from(
+              drawerEl.querySelectorAll<HTMLElement>("[data-drawer-list]"),
+            );
+            if (!lists.length) return;
+            const cs = getComputedStyle(drawerEl);
+            const padY =
+              (parseFloat(cs.paddingTop) || 0) +
+              (parseFloat(cs.paddingBottom) || 0);
+            let fixedH = padY;
+            for (const child of Array.from(drawerEl.children) as HTMLElement[]) {
+              if (child.hasAttribute("data-drawer-list")) continue;
+              const mcs = getComputedStyle(child);
+              fixedH +=
+                child.offsetHeight +
+                (parseFloat(mcs.marginTop) || 0) +
+                (parseFloat(mcs.marginBottom) || 0);
+            }
+            let remaining = Math.max(lists.length * 52, totalH - fixedH - 8);
+            const pending = lists.map((el) => ({
+              el,
+              wasAtBottom: el.dataset.drawerBottom !== "0",
+              natural: el.scrollHeight,
+              cap: 0,
+            }));
+            // Water-filling distribution: short sections take natural height and donate leftover space to taller sections.
+            let unresolved = pending.slice();
+            while (unresolved.length > 0) {
+              const share = remaining / unresolved.length;
+              const small = unresolved.filter((x) => x.natural <= share);
+              if (small.length === 0) {
+                for (const x of unresolved) {
+                  x.cap = Math.max(52, Math.floor(share));
+                }
+                break;
+              }
+              for (const x of small) {
+                x.cap = Math.max(28, x.natural);
+                remaining = Math.max(0, remaining - x.cap);
+              }
+              unresolved = unresolved.filter((x) => x.natural > share);
+            }
+            for (const x of pending) {
+              x.el.style.maxHeight = `${x.cap}px`;
+              if (x.wasAtBottom) {
+                x.el.scrollTop = x.el.scrollHeight;
+                x.el.dataset.drawerBottom = "1";
+              }
+            }
+          };
+
+          onMount(() => {
+            if (!drawerEl) return;
+            const ro = new ResizeObserver(() => layoutDrawerSections());
+            ro.observe(drawerEl);
+            requestAnimationFrame(layoutDrawerSections);
+            onCleanup(() => ro.disconnect());
+          });
+
+          createEffect(() => {
+            sections().forEach((s) => void s.items.length);
+            void full();
+            requestAnimationFrame(layoutDrawerSections);
+          });
+
           return (
             <For each={sections()}>
               {(sec, idx) => (
@@ -551,7 +621,27 @@ export function Strip(p: {
                   <Show when={idx() > 0 || !!rawSessionId()}>
                     <div class="drawer-sep" role="separator" />
                   </Show>
-                  <div class="drawer-section" data-drawer-section={sec.id}>
+                  <div
+                    class={
+                      sec.scrollable
+                        ? "drawer-section drawer-list scroll"
+                        : "drawer-section"
+                    }
+                    data-drawer-section={sec.id}
+                    data-drawer-list={sec.scrollable ? sec.id : undefined}
+                    onScroll={
+                      sec.scrollable
+                        ? (ev) => {
+                            const el = ev.currentTarget;
+                            el.dataset.drawerBottom =
+                              el.scrollHeight - el.scrollTop - el.clientHeight <
+                              24
+                                ? "1"
+                                : "0";
+                          }
+                        : undefined
+                    }
+                  >
                     <For each={sec.items}>{(x) => renderItem(x)}</For>
                   </div>
                 </>

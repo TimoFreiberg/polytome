@@ -1831,7 +1831,7 @@ export function Composer(p: {
       />
       <div class="row">
         <button
-          title="Point and comment"
+          title="Point and comment (⌘⌥⇧P)"
           data-point
           onClick={() => window.dispatchEvent(new Event("pt-point"))}
         >

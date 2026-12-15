@@ -1609,3 +1609,20 @@ input.jj-rev-input,
   border-color: var(--line);
   color: var(--mut);
 }
+
+/* Responsive scrollable right-sidebar sections (REQ-024) */
+.drawer {
+  overflow: hidden;
+}
+.drawer-section {
+  flex: 0 0 auto;
+}
+.drawer-list {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.drawer-list > button {
+  flex: 0 0 auto;
+}

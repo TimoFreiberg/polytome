@@ -5259,3 +5259,120 @@ test("REQ-023: Polytoken themes follow config/variant, support user YAML + sessi
   await expect(shell).toHaveAttribute("data-theme", "quiet-alloy");
   await expect(shell).toHaveAttribute("data-variant", "light");
 });
+
+test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, and right sidebar sections scroll internally from bottom with responsive height", async ({
+  page: p,
+}) => {
+  const calls: Record<string, unknown>[] = [];
+  const artifacts = Array.from({ length: 20 }, (_, i) => ({
+    artifact_key: `art-${i + 1}`,
+    path: `src/file_${i + 1}.rs`,
+    title: `file_${i + 1}.rs`,
+  }));
+  const jobs = Array.from({ length: 20 }, (_, i) => ({
+    handle: `job-${i + 1}`,
+    status: "completed",
+    command: `task ${i + 1}`,
+    label: `Job ${i + 1}`,
+  }));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: true,
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          attached: {
+            jobs,
+            todos: [{ id: "t1", content: "Check sidebar", status: "pending" }],
+            surfaces: [],
+            flags: [],
+            artifacts,
+          },
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.setViewportSize({ width: 1280, height: 1000 });
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  // 1. Open permissions popup, activate point-and-comment via dedicated hotkey Cmd+Opt+Shift+P, click a button inside popup -> intercepts instead of executing!
+  await p.locator('[data-popup-trigger="permissions"]').click();
+  const bypassBtn = p.locator(".pop-item", { hasText: "Bypass" }).first();
+  await expect(bypassBtn).toBeVisible();
+
+  await p.keyboard.press("Meta+Alt+Shift+KeyP");
+  await expect(p.locator("body")).toHaveClass(/pointing/);
+  await expect(bypassBtn).toBeVisible();
+
+  await bypassBtn.click();
+  await expect(p.locator(".pin textarea")).toBeVisible();
+  // Normal button action MUST NOT have fired!
+  expect(
+    calls.filter((c) => c.type === "set_permission_monitor"),
+  ).toHaveLength(0);
+  await p.locator(".pin textarea").fill("Annotate Bypass button");
+  await p.locator(".pin textarea").press("Enter");
+  await expect(composer.locator(".chip")).toHaveCount(1);
+
+  // 2. Right sidebar sections (20 files + 20 jobs): internally scrollable, default scrolled to bottom, responsive to window height, Diff stays visible!
+  const filesList = p.locator('[data-drawer-list="files"]');
+  const jobsList = p.locator('[data-drawer-list="jobs"]');
+  const diffBtn = p.locator('[data-drawer-item="jj"]');
+  await expect(filesList).toBeVisible();
+  await expect(jobsList).toBeVisible();
+  await expect(diffBtn).toBeVisible();
+
+  await expect
+    .poll(() =>
+      filesList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThan(4);
+  await expect
+    .poll(() =>
+      jobsList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThan(4);
+
+  const tallFilesH = await filesList.evaluate((el) => el.clientHeight);
+  const tallJobsH = await jobsList.evaluate((el) => el.clientHeight);
+  const tallDiffBottom = await diffBtn.evaluate(
+    (el) => el.getBoundingClientRect().bottom,
+  );
+  expect(tallDiffBottom).toBeLessThanOrEqual(1000);
+
+  // Shrink window to compact laptop height (520px) -> sections shrink proportionally, remain scrolled to bottom, Diff still fits in viewport!
+  await p.setViewportSize({ width: 1100, height: 520 });
+  await expect
+    .poll(() => filesList.evaluate((el) => el.clientHeight))
+    .toBeLessThan(tallFilesH);
+  await expect
+    .poll(() => jobsList.evaluate((el) => el.clientHeight))
+    .toBeLessThan(tallJobsH);
+  const shortDiffBottom = await diffBtn.evaluate(
+    (el) => el.getBoundingClientRect().bottom,
+  );
+  expect(shortDiffBottom).toBeLessThanOrEqual(520);
+  const shortFilesGap = await filesList.evaluate(
+    (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
+  );
+  expect(shortFilesGap).toBeLessThan(4);
+});

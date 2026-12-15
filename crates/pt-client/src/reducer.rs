@@ -2824,7 +2824,6 @@ impl SessionReducer {
                 if emitted_ms.is_some() {
                     turn.touch_activity(emitted_ms);
                 }
-                turn.last_assistant_emitted_ms = emitted_ms;
                 turn.prompt_id = Some(turn_id.clone());
                 for block in &body.results {
                     if let PublicBlockV1::ToolResult(result) = block {

@@ -46,9 +46,17 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
         ),
       );
   }
-  function element(t: EventTarget | null) {
+  function element(t: EventTarget | null, allowInteractive = false) {
+    if (!(t instanceof HTMLElement || t instanceof SVGElement)) return;
+    if (allowInteractive) {
+      if (t.closest(".pin,[data-point]")) return;
+      return (
+        t.closest<HTMLElement>(
+          'button,a,[role="button"],[role="option"],[role="radio"],summary,.foot-pill,.pop-item,[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3,.bar,.session,.drawer,.sidebar,.thread,.modal,.foot-pop',
+        ) ?? (t instanceof HTMLElement ? t : t.parentElement) ?? undefined
+      );
+    }
     if (
-      !(t instanceof HTMLElement || t instanceof SVGElement) ||
       t.closest(
         ".pin,.compose,.overlay,[data-point],[data-ui-control],[data-find-bar],[data-jump-latest],input,textarea,[contenteditable]",
       )
@@ -131,11 +139,17 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   function hover(e: PointerEvent) {
     if (!enabled() || hit()) return;
     hovered?.classList.remove("target");
-    hovered = element(e.target) ?? undefined;
+    hovered = element(e.target, true) ?? undefined;
     hovered?.classList.add("target");
   }
+  function blockPointerWhilePointing(e: Event) {
+    if (!enabled() && !hit()?.editing) return;
+    if ((e.target as Element | null)?.closest(".pin,[data-point]")) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
   function click(e: MouseEvent) {
-    if ((e.target as Element).closest(".pin,[data-point]")) return;
+    if ((e.target as Element | null)?.closest(".pin,[data-point]")) return;
     if (hit()?.editing) {
       e.stopImmediatePropagation();
       e.preventDefault();
@@ -143,10 +157,10 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       return;
     }
     if (enabled()) {
-      const el = element(e.target);
-      if (!el) return;
       e.preventDefault();
       e.stopImmediatePropagation();
+      const el = element(e.target, true);
+      if (!el) return;
       pop(inspect(el), e.clientX, e.clientY, true);
     }
   }
@@ -160,15 +174,23 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   }
   function key(e: KeyboardEvent) {
     const a = keyAction(e);
+    const isDedicatedPointHotkey =
+      (e.metaKey || e.ctrlKey) &&
+      e.altKey &&
+      e.shiftKey &&
+      e.code === "KeyP";
     if (e.key === "Escape" && (hit() || enabled())) {
       set();
       mode(false);
       e.preventDefault();
       e.stopImmediatePropagation();
+      return;
     }
-    if (a === "annotate") {
+    if (a === "annotate" || isDedicatedPointHotkey) {
       e.preventDefault();
+      e.stopImmediatePropagation();
       mode(!enabled());
+      return;
     }
     if (a === "refer") {
       if (!hit()) {
@@ -212,6 +234,8 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   onMount(() => {
     window.addEventListener("keydown", key, true);
     window.addEventListener("message", msg);
+    window.addEventListener("pointerdown", blockPointerWhilePointing, true);
+    window.addEventListener("mousedown", blockPointerWhilePointing, true);
     window.addEventListener("click", click, true);
     window.addEventListener("pointerover", hover);
     window.addEventListener("mouseup", select);
@@ -220,6 +244,8 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       mode(false);
       window.removeEventListener("keydown", key, true);
       window.removeEventListener("message", msg);
+      window.removeEventListener("pointerdown", blockPointerWhilePointing, true);
+      window.removeEventListener("mousedown", blockPointerWhilePointing, true);
       window.removeEventListener("click", click, true);
       window.removeEventListener("pointerover", hover);
       window.removeEventListener("mouseup", select);
