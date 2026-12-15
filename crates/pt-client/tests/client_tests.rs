@@ -1500,9 +1500,13 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
         pt_client::parse_uuid_v7_ms("01a27549-cd60-7e92-8724-f2deb9cc794f"),
         Some(expected_v7_ms)
     );
-    // Non-v7 UUID (v4) and arbitrary strings return None.
+    // Non-v7 UUID (v4), malformed tail, and arbitrary strings return None.
     assert_eq!(
         pt_client::parse_uuid_v7_ms("550e8400-e29b-41d4-a716-446655440000"),
+        None
+    );
+    assert_eq!(
+        pt_client::parse_uuid_v7_ms("01a27549-cd60-7e92-8724-f2deb9cc794Z"),
         None
     );
     assert_eq!(pt_client::parse_uuid_v7_ms("turn-42"), None);
@@ -1516,7 +1520,8 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
     let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
     let (m_seq, a_seq) = reducer.setting_event_seqs();
 
-    // Turn 1: user + assistant replayed WITHOUT emitted_at, with UUIDv7 prompt_id (no TurnOutcomeV1).
+    // Turn 1: user + dated intermediate assistant + undated final assistant (no TurnOutcomeV1)
+    // -> must NOT inherit the intermediate assistant's timestamp as ended_at_ms!
     let user_v7: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
         "raw_index": 34,
         "lineage": "abc",
@@ -1529,8 +1534,23 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
         }
     }))
     .expect("deserialize user_v7");
-    let asst_v7: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
+    let asst_v7_mid: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
         "raw_index": 35,
+        "lineage": "abc",
+        "prompt_id": "01a27549-cd60-7e92-8724-f2deb9cc794f",
+        "emitted_at": "2026-12-14T16:01:50.704Z",
+        "attribution": { "provenance": "assistant", "secret_coverage": "none" },
+        "body": {
+            "type": "assistant_message",
+            "blocks": [{
+                "type": "text",
+                "text": { "text": "Intermediate dated message.", "truncated": false }
+            }]
+        }
+    }))
+    .expect("deserialize asst_v7_mid");
+    let asst_v7_final: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
+        "raw_index": 36,
         "lineage": "abc",
         "prompt_id": "01a27549-cd60-7e92-8724-f2deb9cc794f",
         "attribution": { "provenance": "assistant", "secret_coverage": "none" },
@@ -1542,11 +1562,11 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
             }]
         }
     }))
-    .expect("deserialize asst_v7");
+    .expect("deserialize asst_v7_final");
 
     // Turn 2: non-UUID prompt_id with NO emitted_at -> neither started_at_ms nor ended_at_ms may be stamped with now_ms().
     let user_no_ts: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
-        "raw_index": 36,
+        "raw_index": 37,
         "lineage": "abc",
         "prompt_id": "legacy-prompt-no-ts",
         "attribution": { "provenance": "user", "secret_coverage": "none" },
@@ -1558,12 +1578,49 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
     }))
     .expect("deserialize user_no_ts");
 
+    // Turn 3: dated final assistant message -> ended_at_ms matches the actual final assistant timestamp!
+    let final_ts_ms = pt_client::parse_rfc3339_ms("2026-12-14T16:02:10.000Z").expect("final ts");
+    let user_dated_final: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
+        "raw_index": 38,
+        "lineage": "abc",
+        "prompt_id": "01a27549-cd60-7e92-8724-f2deb9cc794e",
+        "attribution": { "provenance": "user", "secret_coverage": "none" },
+        "body": {
+            "type": "user_message",
+            "content": { "text": "Prompt with dated final answer", "truncated": false },
+            "attachments": []
+        }
+    }))
+    .expect("deserialize user_dated_final");
+    let asst_dated_final: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
+        "raw_index": 39,
+        "lineage": "abc",
+        "prompt_id": "01a27549-cd60-7e92-8724-f2deb9cc794e",
+        "emitted_at": "2026-12-14T16:02:10.000Z",
+        "attribution": { "provenance": "assistant", "secret_coverage": "none" },
+        "body": {
+            "type": "assistant_message",
+            "blocks": [{
+                "type": "text",
+                "text": { "text": "Dated final answer.", "truncated": false }
+            }]
+        }
+    }))
+    .expect("deserialize asst_dated_final");
+
     let _ = reducer.replace_baseline(
         pt_client::BaselineInput {
             sync,
             state,
             daemon_state,
-            history_items: vec![user_v7, asst_v7, user_no_ts],
+            history_items: vec![
+                user_v7,
+                asst_v7_mid,
+                asst_v7_final,
+                user_no_ts,
+                user_dated_final,
+                asst_dated_final,
+            ],
             history_diagnostics: Vec::new(),
             jobs: Vec::new(),
             permission_monitor: Some("standard".to_string()),
@@ -1582,4 +1639,8 @@ async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmissi
     let t2 = find_turn(&snap, "legacy-prompt-no-ts").expect("turn 2");
     assert_eq!(t2.started_at_ms, None);
     assert_eq!(t2.ended_at_ms, None);
+
+    let t3 = find_turn(&snap, "01a27549-cd60-7e92-8724-f2deb9cc794e").expect("turn 3");
+    assert_eq!(t3.started_at_ms, Some(expected_v7_ms));
+    assert_eq!(t3.ended_at_ms, Some(final_ts_ms));
 }

@@ -115,6 +115,7 @@ struct TurnTracker {
     tool_started_ms: HashMap<String, i64>,
     started_at_ms: Option<i64>,
     last_activity_ms: Option<i64>,
+    last_assistant_emitted_ms: Option<i64>,
     ended_at_ms: Option<i64>,
     completion: TurnCompletionState,
     has_outcome: bool,
@@ -148,6 +149,7 @@ impl TurnTracker {
             tool_started_ms: HashMap::new(),
             started_at_ms: started_ms,
             last_activity_ms: None,
+            last_assistant_emitted_ms: None,
             ended_at_ms: None,
             completion: TurnCompletionState::InProgress {
                 started_at_ms: started,
@@ -225,9 +227,9 @@ impl TurnTracker {
         }
         self.flush_all_open_text_blocks();
         self.clear_active_thinking();
-        let ended = self.ended_at_ms.or(self.last_activity_ms);
-        let duration_ms = self.duration_ms(ended);
-        self.ended_at_ms = ended;
+        let elapsed_end = self.ended_at_ms.or(self.last_activity_ms);
+        let duration_ms = self.duration_ms(elapsed_end);
+        self.ended_at_ms = self.ended_at_ms.or(self.last_assistant_emitted_ms);
         self.completion = TurnCompletionState::CompletedCollapsed {
             duration_ms,
             superseded_by: None,
@@ -751,20 +753,19 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 pub fn parse_uuid_v7_ms(input: &str) -> Option<i64> {
-    let trimmed = input.trim();
-    let hex: String = trimmed.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
+    let parsed = uuid::Uuid::parse_str(input.trim()).ok()?;
+    if parsed.get_version() != Some(uuid::Version::SortRand)
+        || parsed.get_variant() != uuid::Variant::RFC4122
+    {
         return None;
     }
-    let bytes = hex.as_bytes();
-    // RFC 9562 UUIDv7: version nibble (index 12) == '7', variant nibble (index 16) in 8..=b.
-    if bytes[12] != b'7' {
-        return None;
-    }
-    if !matches!(bytes[16], b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
-        return None;
-    }
-    let ms = u64::from_str_radix(&hex[0..12], 16).ok()?;
+    let b = parsed.as_bytes();
+    let ms = ((b[0] as u64) << 40)
+        | ((b[1] as u64) << 32)
+        | ((b[2] as u64) << 24)
+        | ((b[3] as u64) << 16)
+        | ((b[4] as u64) << 8)
+        | (b[5] as u64);
     // Reject implausible pre-2020 values.
     if ms < 1_577_836_800_000 {
         return None;
@@ -2800,6 +2801,7 @@ impl SessionReducer {
                 if emitted_ms.is_some() {
                     turn.touch_activity(emitted_ms);
                 }
+                turn.last_assistant_emitted_ms = emitted_ms;
                 turn.prompt_id = Some(turn_id.clone());
                 turn.apply_history_assistant_blocks(item.raw_index, &body.blocks);
                 if emit {
@@ -2822,6 +2824,7 @@ impl SessionReducer {
                 if emitted_ms.is_some() {
                     turn.touch_activity(emitted_ms);
                 }
+                turn.last_assistant_emitted_ms = emitted_ms;
                 turn.prompt_id = Some(turn_id.clone());
                 for block in &body.results {
                     if let PublicBlockV1::ToolResult(result) = block {
