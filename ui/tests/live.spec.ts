@@ -6922,3 +6922,129 @@ test("REQ-033: stopped token A does not complete newer stopping token B", async 
   );
   await expect(p.locator(".session", { hasText: "Early Shell" })).toHaveCount(0);
 });
+
+
+test("REQ-034: mixed batch archive counts restored session separately and does not claim Archived 2 sessions", async ({
+  page: p,
+}) => {
+  const good = {
+    ...session,
+    session_key: "local:good",
+    session_id: "good",
+    title: "Good Shell",
+    lifecycle: "stopped",
+  };
+  const bad = {
+    ...session,
+    session_key: "local:bad",
+    session_id: "bad",
+    title: "Bad Shell",
+    lifecycle: "stopped",
+  };
+  const other = {
+    ...session,
+    session_key: "local:other",
+    session_id: "other",
+    title: "Other Work",
+    lifecycle: "live",
+  };
+  let emit = (_event: unknown) => {};
+  const goodArchived = {
+    undo_token: "u-good",
+    session_key: good.session_key,
+    host_id: "local",
+    session_id: good.session_id,
+    project_path: "/work/atlas",
+    project_name: "atlas",
+    title: good.title,
+    archived_at_ms: Date.now(),
+    stop_outcome: "stopped",
+  };
+  const badStopping = {
+    undo_token: "u-bad-restored",
+    session_key: bad.session_key,
+    host_id: "local",
+    session_id: bad.session_id,
+    project_path: "/work/atlas",
+    project_name: "atlas",
+    title: bad.title,
+    archived_at_ms: Date.now(),
+    stop_outcome: "stopping",
+  };
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [good, bad, other],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      if (req.type === "archive_session") {
+        if (req.session_key === good.session_key) {
+          reply({
+            accepted: true,
+            archived: goodArchived,
+            sessions: [bad, other],
+            archived_recent: [goodArchived],
+          });
+          return;
+        }
+        if (req.session_key === bad.session_key) {
+          setTimeout(() => {
+            emit({
+              type: "sessions_updated",
+              sessions: [other],
+              archived_recent: [badStopping, goodArchived],
+            });
+          }, 400);
+          setTimeout(() => {
+            emit({
+              type: "sessions_updated",
+              sessions: [{ ...bad, lifecycle: "live" }, other],
+              archived_recent: [goodArchived],
+            });
+          }, 900);
+          setTimeout(() => {
+            reply({
+              accepted: true,
+              archived: badStopping,
+              sessions: [other],
+              archived_recent: [badStopping, goodArchived],
+            });
+          }, 1200);
+          return;
+        }
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p.locator(".session button.fill", { hasText: "Good Shell" }).click();
+  await p
+    .locator(".session button.fill", { hasText: "Bad Shell" })
+    .click({ modifiers: ["Shift"] });
+  await expect(p.locator(".session.selected")).toHaveCount(2);
+  await p.locator(".session", { hasText: "Bad Shell" }).click({ button: "right" });
+  await p.getByRole("menuitem", { name: "Archive 2 sessions" }).click();
+
+  // Good Shell archived; Bad Shell restored healthy -> must NOT say "Archived 2 sessions".
+  await expect(p.locator(".toast")).toContainText("Archived “Good Shell”", {
+    timeout: 3000,
+  });
+  await expect(p.locator(".toast")).toContainText("1 restored");
+  await expect(p.locator(".toast")).not.toContainText("Archived 2 sessions");
+  await expect(p.locator(".session", { hasText: "Good Shell" })).toHaveCount(0);
+  await expect(p.locator(".session", { hasText: "Bad Shell" })).toHaveCount(1);
+});

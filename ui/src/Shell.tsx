@@ -489,17 +489,22 @@ export function Shell(p: {
       c.archive(target.id, authorizedIds.has(target.id)),
     );
     if (wasCurrentRemoved) go(fallbackNext);
-    let acceptedCount = 0;
+    let stoppedCount = 0;
     let stoppingCount = 0;
-    let lastAcceptedId = "";
+    let restoredCount = 0;
+    let lastArchivedId = "";
     let firstError = "";
     try {
       const results = await Promise.allSettled(archival);
       results.forEach((result, index) => {
         if (result.status === "fulfilled") {
-          acceptedCount += 1;
-          lastAcceptedId = targets[index].id;
-          if (result.value === "stopping") stoppingCount += 1;
+          if (result.value === "restored") {
+            restoredCount += 1;
+          } else {
+            lastArchivedId = targets[index].id;
+            if (result.value === "stopping") stoppingCount += 1;
+            else stoppedCount += 1;
+          }
         } else if (!firstError) {
           firstError = String(result.reason);
         }
@@ -518,16 +523,21 @@ export function Shell(p: {
       const failedTarget = targets.find((t) =>
         asyncArchiveFailures.has(t.id),
       );
+      const archivedCount = stoppedCount + stoppingCount;
+      const restoredSuffix =
+        restoredCount > 0 ? " (" + restoredCount + " restored)" : "";
       if (firstError) {
-        note(
-          "Archived " +
-            acceptedCount +
-            "/" +
-            targets.length +
-            " sessions. " +
-            firstError,
-          10000,
-        );
+        const progress =
+          stoppingCount > 0
+            ? "Archived " +
+              stoppedCount +
+              "/" +
+              targets.length +
+              " (" +
+              stoppingCount +
+              " stopping)"
+            : "Archived " + stoppedCount + "/" + targets.length + " sessions";
+        note(progress + restoredSuffix + ". " + firstError, 10000);
       } else if (failedTarget) {
         note(
           "Could not stop “" +
@@ -536,19 +546,27 @@ export function Shell(p: {
             asyncArchiveFailures.get(failedTarget.id),
           10000,
         );
-      } else if (acceptedCount === 1) {
-        const only = targets.find((t) => t.id === lastAcceptedId);
+      } else if (archivedCount === 0) {
+        clear();
+      } else if (archivedCount === 1) {
+        const only = targets.find((t) => t.id === lastArchivedId);
         if (stoppingCount === 1) {
-          note("Stopping and archiving “" + (only?.title || "session") + "”...");
+          note(
+            "Stopping and archiving “" +
+              (only?.title || "session") +
+              "”..." +
+              restoredSuffix,
+          );
         } else {
-          note("Archived “" + (only?.title || "session") + "”");
+          note("Archived “" + (only?.title || "session") + "”" + restoredSuffix);
         }
-        allow(lastAcceptedId);
-      } else if (acceptedCount > 1) {
+        toastOwnerId = lastArchivedId;
+        allow(lastArchivedId);
+      } else {
         note(
-          stoppingCount > 0
-            ? "Stopping and archiving " + acceptedCount + " sessions..."
-            : "Archived " + acceptedCount + " sessions",
+          (stoppingCount > 0
+            ? "Stopping and archiving " + archivedCount + " sessions..."
+            : "Archived " + stoppedCount + " sessions") + restoredSuffix,
         );
       }
     } finally {

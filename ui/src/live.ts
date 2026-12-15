@@ -273,7 +273,7 @@ export async function live(): Promise<Live> {
     priorArchiveTokens: Set<string>;
     observedTokens: Map<string, ObservedTokenState>;
   };
-  type StoppingArchive = { undoToken: string; title: string };
+  type StoppingArchive = { undoToken: string };
   const pendingArchives = new Map<string, PendingArchive>();
   const stoppingArchives = new Map<string, StoppingArchive>();
   let nextArchiveOpId = 1;
@@ -1626,7 +1626,6 @@ export async function live(): Promise<Live> {
       if (entry.archived.stop_outcome === "stopping") {
         stoppingArchives.set(id, {
           undoToken: entry.archived.undo_token,
-          title: entry.archived.title || removed?.title || id,
         });
         return "stopping";
       }
