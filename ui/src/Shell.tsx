@@ -426,7 +426,17 @@ export function Shell(p: {
   async function archiveBatch(targetIds: string[]) {
     setCtxMenu(null);
     if (pending()) return;
-    const targets = c.sessions().filter((s) => targetIds.includes(s.id));
+    const allTargets = c.sessions().filter((s) => targetIds.includes(s.id));
+    const launchingDrafts = allTargets.filter((s) => s.isDraft && s.launching);
+    if (launchingDrafts.length > 0) {
+      note(
+        launchingDrafts.length === 1
+          ? "1 session is still starting — skipped."
+          : launchingDrafts.length + " sessions are still starting — skipped.",
+        4000,
+      );
+    }
+    const targets = allTargets.filter((s) => !(s.isDraft && s.launching));
     if (!targets.length) return;
     if (targets.length === 1) {
       setSelected([]);
@@ -598,6 +608,10 @@ export function Shell(p: {
   }
   async function archive(x: Session) {
     if (pending()) return;
+    if (x.isDraft && x.launching) {
+      note("Session is still starting — wait a moment before archiving.", 4000);
+      return;
+    }
     if (needsArchiveConfirm(x)) {
       if (confirm()?.id !== x.id) {
         note(

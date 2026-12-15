@@ -5707,3 +5707,243 @@ test("REQ-027: chrome bar keeps sidebar toggle, session history and quick naviga
   expect(Math.abs(dAfterExpand!.x - dBox!.x)).toBeLessThanOrEqual(1);
   expect(Math.abs(dAfterExpand!.y - dBox!.y)).toBeLessThanOrEqual(1);
 });
+
+test("REQ-030: archiving a launching draft is rejected and preserves the edited draft plus pending image through promotion", async ({
+  page: p,
+}) => {
+  const calls: Array<Record<string, unknown>> = [];
+  let releaseCreate: (() => void) | undefined;
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [
+            {
+              ...session,
+              project_path: "/work/atlas",
+              project_name: "atlas",
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "create_session") {
+        releaseCreate = () =>
+          reply({
+            session: {
+              ...session,
+              session_key: "local:slow-1",
+              session_id: "slow-1",
+              title: "Slow 1",
+              project_path: req.project_path,
+              project_name: "atlas",
+            },
+          });
+        return;
+      }
+      if (req.type === "send_prompt") {
+        reply({
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+
+  await composer.click();
+  await p.keyboard.press("Alt+KeyN");
+  await expect(p.locator("[data-composer-project]")).toBeVisible();
+  await composer.fill("First while create pending");
+  await composer.press("Enter");
+  await expect
+    .poll(() => calls.filter((c) => c.type === "create_session").length)
+    .toBe(1);
+
+  // Edit the draft and attach an image while create_session is still pending.
+  await composer.fill("Stored second draft");
+  await expect(composer).toHaveText("Stored second draft");
+  await p.locator('.compose input[type="file"]').setInputFiles({
+    name: "pending.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  });
+  await expect(composer).toHaveText("Stored second draft");
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+
+  // Click Archive on the launching draft row: it must not delete the draft or its stored payload.
+  const launchingRow = p.locator(".session", {
+    has: p.locator("[data-draft-indicator]"),
+  });
+  await expect(launchingRow).toBeVisible();
+  await launchingRow.hover();
+  await launchingRow.locator("button.archive").click();
+  await expect(p.locator(".toast")).toContainText(
+    "Session is still starting — wait a moment before archiving.",
+  );
+  await expect(p.locator(".toast")).not.toContainText("Archived");
+  await expect(launchingRow).toHaveCount(1);
+  expect(calls.filter((c) => c.type === "archive_session")).toHaveLength(0);
+  await expect(composer).toHaveText("Stored second draft");
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+  const draftStorage = await p.evaluate(() =>
+    Object.keys(localStorage).filter((k) => k.startsWith("pt:draft:new:")),
+  );
+  expect(draftStorage.length).toBeGreaterThan(0);
+
+  // Promotion must carry the newer draft text and image onto the real session.
+  releaseCreate?.();
+  await expect
+    .poll(() =>
+      calls.some(
+        (c) => c.type === "send_prompt" && c.session_key === "local:slow-1",
+      ),
+    )
+    .toBe(true);
+  await expect(composer).toHaveText("Stored second draft");
+  await expect(p.locator('.compose button[title="Remove image"]')).toHaveCount(
+    1,
+  );
+  await expect(p.locator(".session", { hasText: "Slow 1" })).toBeVisible();
+  await expect(p.locator(".toast")).not.toContainText("Archived");
+  const promoted = await p.evaluate(() =>
+    JSON.parse(localStorage.getItem("pt:draft:local:slow-1") || "null"),
+  );
+  expect(promoted.parts.join("")).toContain("Stored second draft");
+  expect(promoted.images).toHaveLength(1);
+});
+
+test("REQ-030: pending archive id is not resurrected by in-flight sessions_updated", async ({
+  page: p,
+}) => {
+  const archiveCalls: string[] = [];
+  let staleEvents = 0;
+  let emit = (_event: unknown) => {};
+  const initialSessions = [
+    {
+      ...session,
+      session_key: "local:stopped",
+      session_id: "stopped",
+      title: "Stopped Shell",
+      lifecycle: "stopped",
+    },
+    {
+      ...session,
+      session_key: "local:other",
+      session_id: "other",
+      title: "Other Work",
+      lifecycle: "live",
+    },
+  ];
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: initialSessions,
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      if (req.type === "subscribe_session")
+        data = { ...view, session_key: req.session_key };
+      if (req.type === "archive_session") {
+        archiveCalls.push(req.session_key);
+        // Stale fleet update with the old session list lands mid-RPC.
+        setTimeout(() => {
+          staleEvents += 1;
+          emit({
+            type: "sessions_updated",
+            sessions: initialSessions,
+            archived_recent: [],
+          });
+        }, 300);
+        setTimeout(() => {
+          const target = initialSessions.find(
+            (s) => s.session_key === req.session_key,
+          );
+          const archivedEntry = {
+            undo_token: "u-" + req.session_key,
+            session_key: req.session_key,
+            host_id: "local",
+            session_id: target?.session_id ?? req.session_key,
+            project_path: "/work/atlas",
+            project_name: "atlas",
+            title: target?.title ?? "",
+            archived_at_ms: Date.now(),
+            stop_outcome: "stopping",
+          };
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: true,
+                data: {
+                  accepted: true,
+                  archived: archivedEntry,
+                  sessions: initialSessions.filter(
+                    (s) => s.session_key !== req.session_key,
+                  ),
+                  archived_recent: [archivedEntry],
+                },
+              },
+            }),
+          );
+        }, 1500);
+        return;
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p
+    .locator(".session button.fill", { hasText: "Stopped Shell" })
+    .click();
+  await expect(p.locator(".session.chosen")).toContainText("Stopped Shell");
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator(".session", { hasText: "Stopped Shell" })).toHaveCount(
+    0,
+  );
+  await expect.poll(() => archiveCalls.length).toBe(1);
+  await expect.poll(() => staleEvents).toBe(1);
+
+  // The stale sessions_updated arrived while the archive RPC is still pending:
+  // the archived row must not reappear.
+  await expect(p.locator(".session")).toHaveCount(1);
+  await expect(p.locator(".session")).toContainText("Other Work");
+  await expect(p.locator(".session")).not.toContainText("Stopped Shell");
+
+  // `stopping` is an immediate UI success (no error toast).
+  await expect(p.locator(".toast")).toContainText("Archived “Stopped Shell”", {
+    timeout: 4000,
+  });
+  await expect(p.locator(".toast")).not.toContainText("Could not archive");
+  await expect(p.locator(".session")).toHaveCount(1);
+  await expect(p.locator(".session")).toContainText("Other Work");
+});

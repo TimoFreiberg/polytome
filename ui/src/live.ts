@@ -254,6 +254,11 @@ export async function live(): Promise<Live> {
     archive: ArchivedSessionEntry[];
     hosts: HostSummary[];
   }>({ sessions: [], archive: [], hosts: [] });
+  // Sessions whose archive RPC is still in flight: fleet updates must not resurrect
+  // them as rows while the backend is shutting the daemon down.
+  const pendingArchiveIds = new Set<string>();
+  const withoutPendingArchives = (sessions: SessionSummary[]) =>
+    sessions.filter((s) => !pendingArchiveIds.has(s.session_key));
   const [active, select] = createSignal("");
   const replace = (id: string, v: SessionViewSnapshot) =>
     set(id, reconcile(v, { key: null, merge: true }));
@@ -595,10 +600,11 @@ export async function live(): Promise<Live> {
           if (lagNeedsRerun) return;
           batch(() => {
             if (fleetEventEpoch === fleetStart) {
-              observeSessionNotifications(res.sessions ?? [], false);
+              const sessions = withoutPendingArchives(res.sessions ?? []);
+              observeSessionNotifications(sessions, false);
               update(
                 "sessions",
-                reconcile(res.sessions ?? [], { key: "session_key" }),
+                reconcile(sessions, { key: "session_key" }),
               );
               update("archive", res.archived_recent ?? []);
             }
@@ -662,8 +668,9 @@ export async function live(): Promise<Live> {
     }
     if (e.type === "sessions_updated") {
       fleetEventEpoch += 1;
-      observeSessionNotifications(e.sessions ?? [], false);
-      update("sessions", reconcile(e.sessions, { key: "session_key" }));
+      const sessions = withoutPendingArchives(e.sessions ?? []);
+      observeSessionNotifications(sessions, false);
+      update("sessions", reconcile(sessions, { key: "session_key" }));
       update("archive", e.archived_recent ?? []);
       return;
     }
@@ -690,8 +697,9 @@ export async function live(): Promise<Live> {
     await call({ type: "open_external_url", url });
   });
   const boot = await call({ type: "get_bootstrap" });
-  observeSessionNotifications(boot.sessions ?? [], true);
-  update("sessions", boot.sessions ?? []);
+  const bootSessions = withoutPendingArchives(boot.sessions ?? []);
+  observeSessionNotifications(bootSessions, true);
+  update("sessions", bootSessions);
   update("archive", boot.archived_recent ?? []);
   update("hosts", boot.hosts ?? []);
   hydrateClientStore(boot.client_store);
@@ -1298,6 +1306,8 @@ export async function live(): Promise<Live> {
     },
     archive: async (id, confirmed) => {
       if (id.startsWith("new:")) {
+        const draft = drafts().find((d) => d.id === id);
+        if (draft && draft.launching) throw Error("Session is still starting.");
         const next = drafts().filter((d) => d.id !== id);
         setDrafts(next);
         removeDraftStorage(id);
@@ -1305,7 +1315,9 @@ export async function live(): Promise<Live> {
         return;
       }
       // Drop the row before the RPC so archived sessions leave the sidebar immediately,
-      // even when the daemon takes a while to shut down.
+      // even when the daemon takes a while to shut down. Keep the id pending so in-flight
+      // fleet updates cannot resurrect the row before the RPC settles.
+      pendingArchiveIds.add(id);
       const removedIndex = rows.sessions.findIndex((x) => x.session_key === id);
       const removed = removedIndex >= 0 ? rows.sessions[removedIndex] : undefined;
       if (removedIndex >= 0)
@@ -1313,6 +1325,7 @@ export async function live(): Promise<Live> {
           sessions.filter((x) => x.session_key !== id),
         );
       const restore = (fallback?: SessionSummary) => {
+        pendingArchiveIds.delete(id);
         const summary = fallback ?? removed;
         if (!summary) return;
         update("sessions", (sessions) =>
@@ -1340,13 +1353,26 @@ export async function live(): Promise<Live> {
         restore(entry.session);
         throw Error("Session became active. Retry to confirm.");
       }
+      pendingArchiveIds.delete(id);
       // Keep concurrent archives from resurrecting each other's rows: remove only this
       // session and let `sessions_updated` reconcile the authoritative list.
       update("sessions", (sessions) =>
         sessions.filter((x) => x.session_key !== id),
       );
-      update("archive", entry.archived_recent);
-      if (entry.archived.stop_outcome !== "stopped")
+      // Preserve archive entries for other still-pending archives that a stale response
+      // may not include yet.
+      const incoming = entry.archived_recent;
+      const incomingKeys = new Set(incoming.map((x) => x.session_key));
+      const keptPending = rows.archive.filter(
+        (x) =>
+          pendingArchiveIds.has(x.session_key) &&
+          !incomingKeys.has(x.session_key),
+      );
+      update("archive", [...keptPending, ...incoming]);
+      if (
+        entry.archived.stop_outcome !== "stopped" &&
+        entry.archived.stop_outcome !== "stopping"
+      )
         throw Error(entry.archived.stop_detail || entry.archived.stop_outcome);
     },
     restore: async (id) => {
@@ -1356,7 +1382,12 @@ export async function live(): Promise<Live> {
         type: "undo_archive_session",
         undo_token: x.undo_token,
       });
-      update({ sessions: r.sessions, archive: r.archived_recent });
+      update({
+        sessions: r.sessions.filter(
+          (s) => !pendingArchiveIds.has(s.session_key),
+        ),
+        archive: r.archived_recent,
+      });
     },
     start: async (path, host) => {
       const result = await call({

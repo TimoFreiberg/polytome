@@ -234,7 +234,10 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveStopOutcome {
+    /// Shutdown verified on the host (or daemon already confirmed absent).
     Stopped,
+    /// Archive accepted; daemon termination is still being verified in the background.
+    Stopping,
     StopUncertain,
     StopFailed,
 }

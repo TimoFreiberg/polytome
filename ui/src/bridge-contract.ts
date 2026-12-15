@@ -113,7 +113,11 @@ export interface ArchivedSessionEntry {
   project_name: string;
   title: string;
   archived_at_ms: number;
-  stop_outcome: "stopped" | "stop_uncertain" | "stop_failed";
+  stop_outcome:
+    | "stopped"
+    | "stopping"
+    | "stop_uncertain"
+    | "stop_failed";
   stop_detail?: string | null;
 }
 

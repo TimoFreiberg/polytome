@@ -10,7 +10,8 @@ pub mod ssh;
 
 pub use archive::{
     execute_archive_decision, inspect_local_daemon_presence, job_is_active, plural, process_alive,
-    query_live_archive_risk, tcp_port_accepting, ArchiveDecision, HostDaemonPresence,
+    query_live_archive_risk, tcp_port_accepting, terminate_and_verify_daemon, ArchiveDecision,
+    HostDaemonPresence,
 };
 pub use env::{
     apply_augmented_path, augmented_path_os, expand_tilde_local, home_dir, resolve_executable,

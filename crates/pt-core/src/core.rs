@@ -31,9 +31,9 @@ use pt_client::{
 };
 use pt_fleet::{
     expand_tilde_local, get_jj_diff, inspect_local_daemon_presence, job_is_active, plural,
-    query_live_archive_risk, DiscoveredSession, FleetError, HostDaemonPresence, LocalHostProvider,
-    LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider, SshRunner,
-    SystemSshRunner,
+    query_live_archive_risk, terminate_and_verify_daemon, ArchiveDecision, DiscoveredSession,
+    FleetError, HostDaemonPresence, LocalHostProvider, LocalTunnel, SessionRecord,
+    SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
 };
 use pt_wire::{DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1, SyncSummaryV1};
 use serde::Serialize;
@@ -158,6 +158,7 @@ impl Core {
                 order: initial_order,
                 sessions: HashMap::new(),
                 bg_trackers: HashMap::new(),
+                stopping_sessions: HashSet::new(),
                 archived_recent: Vec::new(),
                 archived_runtimes: HashMap::new(),
                 ssh_hosts,
@@ -327,6 +328,9 @@ struct FleetState {
     order: Vec<String>,
     sessions: HashMap<String, SessionRuntime>,
     bg_trackers: HashMap<String, BackgroundTracker>,
+    /// Sessions whose archive was accepted optimistically and whose daemon shutdown is
+    /// still being verified in the background. Fleet discovery must not resurrect them.
+    stopping_sessions: HashSet<String>,
     archived_recent: Vec<ArchivedSessionEntry>,
     archived_runtimes: HashMap<String, SessionRuntime>,
     ssh_hosts: Vec<SshHostConfig>,
@@ -1142,6 +1146,10 @@ async fn commit_scope_and_collect_polls(
         let is_live = runtime.summary.lifecycle == SessionLifecycleState::Live;
         let sig = daemon_signature(&runtime);
 
+        if fleet.stopping_sessions.contains(&key) {
+            continue;
+        }
+
         let mut re_admitting_archived = false;
         if let Some(arch) = membership_snap.archived.get(&key) {
             let externally_relaunched =
@@ -1268,8 +1276,30 @@ async fn run_polls_and_apply(
                 if let Some(starred) = outcome.starred {
                     rt.summary.starred = starred;
                 }
+                // Keep the archive failure actionable until the operator retries, even when
+                // background summary polls succeed against the still-running daemon.
+                let unconfirmed_items: Vec<String> = rt
+                    .summary
+                    .archive_risk
+                    .at_risk_items
+                    .iter()
+                    .filter(|item| item.starts_with("shutdown unconfirmed ("))
+                    .cloned()
+                    .collect();
+                let previous_error = rt.summary.activity.discreet_error.clone();
                 rt.summary.activity = outcome.activity;
                 rt.summary.archive_risk = outcome.archive_risk;
+                if !unconfirmed_items.is_empty() {
+                    if rt.summary.activity.discreet_error.is_none() {
+                        rt.summary.activity.discreet_error = previous_error;
+                    }
+                    rt.summary.archive_risk.requires_double_confirm = true;
+                    for item in unconfirmed_items {
+                        if !rt.summary.archive_risk.at_risk_items.contains(&item) {
+                            rt.summary.archive_risk.at_risk_items.push(item);
+                        }
+                    }
+                }
             }
         }
         if updated {
@@ -3105,6 +3135,7 @@ async fn register_session(
     let summary = runtime.summary.clone();
     let persist_result = {
         let mut fleet = inner.fleet.lock().await;
+        fleet.stopping_sessions.remove(&key);
         fleet.purge_archived_recent_for_key(&key);
         if fleet.sessions.contains_key(&key) {
             fleet.sessions.insert(key.clone(), runtime);
@@ -3223,21 +3254,123 @@ async fn archive_risk_now(inner: &Arc<Inner>, runtime: &SessionRuntime) -> Archi
 
 /// Stop an archived session's daemon without blocking the archive RPC.
 ///
-/// The session leaves the working set immediately; the daemon gets a bounded `/terminate`
-/// attempt in the background so a wedged or slow process cannot stall the sidebar.
-fn spawn_archive_terminate(inner: &Arc<Inner>, runtime: SessionRuntime) {
+/// The session leaves the working set immediately with `stop_outcome = "stopping"`;
+/// background verification runs the shared terminate-and-verify state machine. A verified
+/// stop persists archive membership, while a wedged or unconfirmable stop restores the
+/// session with an actionable error so the operator can retry.
+fn spawn_archive_terminate(
+    inner: &Arc<Inner>,
+    runtime: SessionRuntime,
+    session_key: String,
+    undo_token: String,
+    archived_sig: Option<String>,
+    archived_at_ms: i64,
+) {
     let inner = inner.clone();
     tokio::spawn(async move {
-        let Ok(Ok(connection)) = tokio::time::timeout(
+        let (connection, connect_error) = match tokio::time::timeout(
             Duration::from_secs(3),
             connect_runtime(&inner, &runtime),
         )
         .await
-        else {
-            return;
+        {
+            Ok(Ok(connection)) => (Some(connection), None),
+            Ok(Err(err)) => (None, Some(err.message)),
+            Err(_) => (None, Some("daemon connect timed out".to_string())),
         };
-        let _ =
-            tokio::time::timeout(Duration::from_secs(3), connection.client.terminate()).await;
+        let client_result = match &connection {
+            Some(connection) => Ok(Some(connection.client.as_ref())),
+            None => Err(connect_error.unwrap_or_else(|| "daemon connect failed".to_string())),
+        };
+        let probe_inner = inner.clone();
+        let probe_runtime = runtime.clone();
+        let decision = terminate_and_verify_daemon(
+            client_result,
+            true,
+            Duration::from_secs(5),
+            move || {
+                let inner = probe_inner.clone();
+                let runtime = probe_runtime.clone();
+                async move { probe_runtime_presence(&inner, &runtime).await }
+            },
+        )
+        .await;
+        drop(connection);
+
+        match decision {
+            ArchiveDecision::ArchivedStopped => {
+                let updated = {
+                    let mut fleet = inner.fleet.lock().await;
+                    fleet.stopping_sessions.remove(&session_key);
+                    if let Some(entry) = fleet
+                        .archived_recent
+                        .iter_mut()
+                        .find(|entry| entry.undo_token == undo_token)
+                    {
+                        entry.stop_outcome = ArchiveStopOutcome::Stopped;
+                        entry.stop_detail = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    if let Ok(mut membership) = inner.membership.lock() {
+                        let _ = membership.record_archived(
+                            &session_key,
+                            archived_sig,
+                            archived_at_ms,
+                        );
+                    }
+                }
+                inner.emit_sessions_updated().await;
+            }
+            ArchiveDecision::StopNotConfirmed {
+                outcome: _,
+                detail,
+            } => {
+                let mut fleet = inner.fleet.lock().await;
+                fleet.stopping_sessions.remove(&session_key);
+                let Some(position) = fleet
+                    .archived_recent
+                    .iter()
+                    .position(|entry| entry.undo_token == undo_token)
+                else {
+                    drop(fleet);
+                    inner.emit_sessions_updated().await;
+                    return;
+                };
+                let entry = fleet.archived_recent.remove(position);
+                let mut restored = fleet
+                    .archived_runtimes
+                    .remove(&undo_token)
+                    .unwrap_or_else(|| runtime_from_archived(&entry));
+                restored.summary.session_key = entry.session_key.clone();
+                restored.summary.host_id = entry.host_id.clone();
+                restored.summary.session_id = entry.session_id.clone();
+                restored.summary.project_path = entry.project_path.clone();
+                restored.summary.project_name = entry.project_name.clone();
+                restored.summary.title = entry.title.clone();
+                restored.summary.activity.discreet_error = Some(detail.clone());
+                restored.summary.archive_risk = ArchiveRiskSummary {
+                    requires_double_confirm: true,
+                    at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
+                };
+                let key = restored.summary.session_key.clone();
+                if !fleet.order.contains(&key) {
+                    fleet.order.push(key.clone());
+                }
+                fleet.sessions.insert(key, restored);
+                drop(fleet);
+                inner.emit_sessions_updated().await;
+            }
+            ArchiveDecision::RejectUnconfirmed { .. } => {
+                let mut fleet = inner.fleet.lock().await;
+                fleet.stopping_sessions.remove(&session_key);
+                drop(fleet);
+                inner.emit_sessions_updated().await;
+            }
+        }
     });
 }
 
@@ -3306,6 +3439,11 @@ async fn archive_session(
     let undo_token = uuid::Uuid::new_v4().to_string();
     let archived_at_ms = now_ms();
     let summary = runtime.summary.clone();
+    let stop_outcome = if daemon_present {
+        ArchiveStopOutcome::Stopping
+    } else {
+        ArchiveStopOutcome::Stopped
+    };
     let archived = ArchivedSessionEntry {
         undo_token: undo_token.clone(),
         session_key: summary.session_key.clone(),
@@ -3315,51 +3453,79 @@ async fn archive_session(
         project_name: summary.project_name.clone(),
         title: summary.title.clone(),
         archived_at_ms,
-        stop_outcome: ArchiveStopOutcome::Stopped,
+        stop_outcome,
         stop_detail: None,
     };
-    let (response, persist_result) = {
+
+    if !daemon_present {
+        let (response, persist_result) = {
+            let mut fleet = inner.fleet.lock().await;
+            let removed = fleet.sessions.remove(session_key);
+            fleet.bg_trackers.remove(session_key);
+            fleet.order.retain(|key| key != session_key);
+            fleet.archived_recent.insert(0, archived.clone());
+            fleet
+                .archived_runtimes
+                .insert(undo_token, removed.unwrap_or(runtime.clone()));
+            let persist_res = inner
+                .membership
+                .lock()
+                .map_err(|_| anyhow::anyhow!("membership store lock poisoned"))
+                .and_then(|mut m| m.record_archived(session_key, archived_sig, archived_at_ms));
+            (
+                ArchiveSessionResponse::Accepted {
+                    archived,
+                    sessions: fleet.sessions_vec(),
+                    archived_recent: fleet.archived_recent.clone(),
+                },
+                persist_res,
+            )
+        };
+        stop_subscription(inner, session_key);
+        inner.emit_sessions_updated().await;
+        if let Err(err) = persist_result {
+            return Err(RpcError {
+                code: "membership_persistence_failed".to_string(),
+                message: format!(
+                    "session archived, but failed to persist sidebar archive membership: {err}"
+                ),
+                http_status: None,
+                retryable: Some(true),
+                raw: Some(json!({
+                    "stop_outcome": "stopped",
+                    "session_key": session_key,
+                })),
+            });
+        }
+        return Ok(response);
+    }
+
+    let response = {
         let mut fleet = inner.fleet.lock().await;
         let removed = fleet.sessions.remove(session_key);
         fleet.bg_trackers.remove(session_key);
         fleet.order.retain(|key| key != session_key);
+        fleet.stopping_sessions.insert(session_key.to_string());
         fleet.archived_recent.insert(0, archived.clone());
         fleet
             .archived_runtimes
-            .insert(undo_token, removed.unwrap_or(runtime.clone()));
-        let persist_res = inner
-            .membership
-            .lock()
-            .map_err(|_| anyhow::anyhow!("membership store lock poisoned"))
-            .and_then(|mut m| m.record_archived(session_key, archived_sig, archived_at_ms));
-        (
-            ArchiveSessionResponse::Accepted {
-                archived,
-                sessions: fleet.sessions_vec(),
-                archived_recent: fleet.archived_recent.clone(),
-            },
-            persist_res,
-        )
+            .insert(undo_token.clone(), removed.unwrap_or(runtime.clone()));
+        ArchiveSessionResponse::Accepted {
+            archived,
+            sessions: fleet.sessions_vec(),
+            archived_recent: fleet.archived_recent.clone(),
+        }
     };
     stop_subscription(inner, session_key);
     inner.emit_sessions_updated().await;
-    if daemon_present {
-        spawn_archive_terminate(inner, runtime);
-    }
-    if let Err(err) = persist_result {
-        return Err(RpcError {
-            code: "membership_persistence_failed".to_string(),
-            message: format!(
-                "session archived, but failed to persist sidebar archive membership: {err}"
-            ),
-            http_status: None,
-            retryable: Some(true),
-            raw: Some(json!({
-                "stop_outcome": "stopped",
-                "session_key": session_key,
-            })),
-        });
-    }
+    spawn_archive_terminate(
+        inner,
+        runtime,
+        session_key.to_string(),
+        undo_token,
+        archived_sig,
+        archived_at_ms,
+    );
     Ok(response)
 }
 
@@ -3392,6 +3558,7 @@ async fn undo_archive_session(
             ));
         }
         let entry = fleet.archived_recent.remove(position);
+        fleet.stopping_sessions.remove(&target_key);
         let mut runtime = fleet
             .archived_runtimes
             .remove(undo_token)

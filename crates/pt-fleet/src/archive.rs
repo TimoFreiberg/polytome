@@ -1,8 +1,8 @@
 //! Shared two-stage archive risk evaluation and host-verified daemon shutdown.
 //!
-//! Both [`crate::FleetManager`] and `pt-core::Core` route through [`execute_archive_decision`]
-//! so tests against `pt-fleet` and live RPC calls through `pt-core` exercise the exact same
-//! state machine.
+//! Both [`crate::FleetManager`] and `pt-core::Core` route through
+//! [`execute_archive_decision`] and [`terminate_and_verify_daemon`] so tests against
+//! `pt-fleet` and live RPC calls through `pt-core` exercise the exact same state machine.
 
 use std::future::Future;
 use std::path::Path;
@@ -233,7 +233,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = HostDaemonPresence>,
 {
-    let usable_client: Option<&DaemonClient> = match client {
+    let usable_client: Result<Option<&DaemonClient>, String> = match client {
         Ok(Some(client)) => match query_live_archive_risk(client).await {
             Ok(risk) => {
                 if !confirmed_active_work && risk.requires_double_confirm {
@@ -242,7 +242,7 @@ where
                         discreet_error: None,
                     };
                 }
-                Some(client)
+                Ok(Some(client))
             }
             Err(risk_err) => match probe_presence().await {
                 HostDaemonPresence::ConfirmedAbsent => return ArchiveDecision::ArchivedStopped,
@@ -254,7 +254,7 @@ where
                             discreet_error: Some(msg),
                         };
                     }
-                    Some(client)
+                    Ok(Some(client))
                 }
                 HostDaemonPresence::Unknown { detail } => {
                     let msg = format!("{detail}; {risk_err}");
@@ -264,10 +264,40 @@ where
                             discreet_error: Some(msg),
                         };
                     }
-                    Some(client)
+                    Ok(Some(client))
                 }
             },
         },
+        Ok(None) => Ok(None),
+        Err(connect_err) => Err(connect_err),
+    };
+
+    terminate_and_verify_daemon(
+        usable_client,
+        confirmed_active_work,
+        verify_timeout,
+        probe_presence,
+    )
+    .await
+}
+
+/// Attempt `/terminate` on an available daemon client and verify on-host shutdown.
+///
+/// Used directly by `pt-core` after an archive has already been accepted optimistically,
+/// and by [`execute_archive_decision`] after risk evaluation so both paths agree on what
+/// counts as a verified stop.
+pub async fn terminate_and_verify_daemon<F, Fut>(
+    client: Result<Option<&DaemonClient>, String>,
+    confirmed_active_work: bool,
+    verify_timeout: Duration,
+    mut probe_presence: F,
+) -> ArchiveDecision
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = HostDaemonPresence>,
+{
+    let client = match client {
+        Ok(Some(client)) => client,
         Ok(None) => match probe_presence().await {
             HostDaemonPresence::ConfirmedAbsent => return ArchiveDecision::ArchivedStopped,
             HostDaemonPresence::Present { detail } => {
@@ -324,10 +354,6 @@ where
                 };
             }
         },
-    };
-
-    let Some(client) = usable_client else {
-        return ArchiveDecision::ArchivedStopped;
     };
 
     let terminate_error = match tokio::time::timeout(Duration::from_secs(3), client.terminate()).await
