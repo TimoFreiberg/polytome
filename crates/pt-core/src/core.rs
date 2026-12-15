@@ -123,6 +123,9 @@ impl Core {
             .state_dir_override
             .clone()
             .unwrap_or_else(default_state_dir);
+        let config_dir = themes::default_polytoken_config_dir(
+            options.polytoken_data_dir_override.as_deref(),
+        );
         let data_dir = options
             .polytoken_data_dir_override
             .clone()
@@ -144,6 +147,7 @@ impl Core {
             dev_ui_feedback_enabled: options.dev_ui_feedback_enabled,
             state_dir,
             polytoken_data_dir: data_dir,
+            polytoken_config_dir: config_dir,
             polytoken_bin,
             local,
             ssh_runner,
@@ -231,6 +235,7 @@ pub(crate) struct Inner {
     dev_ui_feedback_enabled: bool,
     state_dir: PathBuf,
     polytoken_data_dir: PathBuf,
+    polytoken_config_dir: Option<PathBuf>,
     polytoken_bin: PathBuf,
     local: LocalHostProvider,
     ssh_runner: Arc<dyn SshRunner>,
@@ -3014,6 +3019,9 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
         .lock()
         .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?
         .snapshot();
+    let resolved_bin = pt_fleet::resolve_executable(&inner.polytoken_bin, "polytoken");
+    let resolved_themes =
+        themes::load_themes(Some(&resolved_bin), inner.polytoken_config_dir.as_deref());
     let polytoken_binary_version = polytoken_binary_version(&inner.polytoken_bin).await;
     Ok(BootstrapSnapshot {
         app_mode: inner.app_mode,
@@ -3022,7 +3030,9 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
         hosts,
         sessions,
         archived_recent,
-        themes: themes::catalog_themes(),
+        themes: resolved_themes.themes,
+        configured_theme_id: resolved_themes.configured_theme_id,
+        configured_theme_variant: resolved_themes.configured_theme_variant,
         slash_commands: pt_wire::builtin_slash_commands(),
         tui_actions: pt_wire::builtin_tui_actions(),
         tools: pt_wire::builtin_tools(),

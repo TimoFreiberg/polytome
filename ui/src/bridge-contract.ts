@@ -28,6 +28,8 @@ export interface BootstrapSnapshot {
   sessions: SessionSummary[];
   archived_recent: ArchivedSessionEntry[];
   themes: ThemeCatalogEntry[];
+  configured_theme_id?: string | null;
+  configured_theme_variant?: string | null;
   slash_commands: SlashCommandMeta[];
   tui_actions: TuiActionMeta[];
   tools: ToolMeta[];
@@ -514,6 +516,7 @@ export interface ClientStoreSnapshot {
   view_strips: Record<string, unknown>;
   preferences: {
     theme_id?: string;
+    theme_variant?: string;
     keymap_overrides: Record<string, string[]>;
     ssh_hosts: Array<{
       alias: string;
@@ -530,6 +533,8 @@ export interface ThemeCatalogEntry {
   title: string;
   source: "gui_preset" | "polytoken_builtin" | "polytoken_user";
   tokens: Record<string, string>;
+  dark_tokens?: Record<string, string>;
+  light_tokens?: Record<string, string>;
 }
 
 export interface SlashCommandMeta {

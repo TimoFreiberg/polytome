@@ -120,6 +120,10 @@ pub struct BootstrapSnapshot {
     pub sessions: Vec<SessionSummary>,
     pub archived_recent: Vec<ArchivedSessionEntry>,
     pub themes: Vec<ThemeCatalogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_theme_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_theme_variant: Option<String>,
     pub slash_commands: Vec<SlashCommandMeta>,
     pub tui_actions: Vec<TuiActionMeta>,
     pub tools: Vec<ToolMeta>,
@@ -1002,6 +1006,8 @@ pub struct CheckLocalPathResponse {
 pub struct ClientPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_variant: Option<String>,
     #[serde(default)]
     pub keymap_overrides: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -1016,6 +1022,7 @@ impl Default for ClientPreferences {
     fn default() -> Self {
         Self {
             theme_id: None,
+            theme_variant: None,
             keymap_overrides: BTreeMap::new(),
             ssh_hosts: Vec::new(),
             project_roots: default_project_roots(),
@@ -1028,6 +1035,8 @@ impl Default for ClientPreferences {
 pub struct PartialClientPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_variant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keymap_overrides: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1064,6 +1073,10 @@ pub struct ThemeCatalogEntry {
     pub title: String,
     pub source: ThemeSource,
     pub tokens: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dark_tokens: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub light_tokens: BTreeMap<String, String>,
 }
 
 // ============================================================================

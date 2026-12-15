@@ -5128,3 +5128,134 @@ test("REQ-016: edits and attachments typed while create_session is pending survi
     "rejected after slow create",
   );
 });
+
+test("REQ-023: Polytoken themes follow config/variant, support user YAML + session switching, syntax highlighting, and diff roles", async ({
+  page: p,
+}) => {
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [{ canonical: "/theme", aliases: [] }],
+          hosts: [],
+          configured_theme_id: "quiet-alloy",
+          configured_theme_variant: "light",
+          themes: [
+            {
+              id: "default",
+              title: "Polytoken Default",
+              source: "polytoken_builtin",
+              tokens: { bg: "#0e0f12", fg: "#dcdcdc", accent: "#78c8ff", "syn-keyword": "#78a0ff" },
+              dark_tokens: { bg: "#0e0f12", fg: "#dcdcdc", accent: "#78c8ff", "syn-keyword": "#78a0ff" },
+              light_tokens: { bg: "#ffffff", fg: "#1e1e1e", accent: "#0064dc", "syn-keyword": "#0000b4" },
+            },
+            {
+              id: "rose-pine",
+              title: "Rose Pine",
+              source: "polytoken_builtin",
+              tokens: { bg: "#191724", fg: "#e0def4", accent: "#c4a7e7", "syn-keyword": "#3e8fb0" },
+              dark_tokens: { bg: "#191724", fg: "#e0def4", accent: "#c4a7e7", "syn-keyword": "#3e8fb0" },
+              light_tokens: { bg: "#faf4ed", fg: "#575279", accent: "#907aa9", "syn-keyword": "#286983" },
+            },
+            {
+              id: "quiet-alloy",
+              title: "Quiet Alloy",
+              source: "polytoken_user",
+              tokens: { bg: "#202022", fg: "#efede9", accent: "#e5c486", "syn-keyword": "#78a0ff" },
+              dark_tokens: { bg: "#202022", fg: "#efede9", accent: "#e5c486", "syn-keyword": "#78a0ff" },
+              light_tokens: {
+                bg: "#fcfaf5",
+                fg: "#302f2a",
+                accent: "#a0442a",
+                link: "#0050c8",
+                "code-inline": "#820050",
+                "syn-keyword": "#0000b4",
+                "diff-add": "#007800",
+                "diff-del": "#b40000",
+              },
+            },
+          ],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          transcript: [
+            {
+              ...turn,
+              turn_id: "t-theme",
+              final_answer_markdown:
+                'See [Polytoken docs](https://example.com) and run `cargo test`.\n\n```rust\n// verify syntax\npub fn answer() -> usize {\n    let msg = "ok";\n    42\n}\n```',
+            },
+          ],
+        });
+        return;
+      }
+      if (req.type === "get_jj_diff") {
+        reply({
+          spec_label: "Working copy (@)",
+          files: [
+            {
+              path: "src/lib.rs",
+              additions: 1,
+              deletions: 1,
+              hunks: [
+                {
+                  header: "@@ -1,2 +1,2 @@",
+                  lines: [
+                    { kind: "del", old_line: 1, new_line: null, text: "let a = 1;" },
+                    { kind: "add", old_line: null, new_line: 1, text: "let a = 2;" },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const shell = p.locator(".shell");
+  await expect(shell).toHaveAttribute("data-theme", "quiet-alloy");
+  await expect(shell).toHaveAttribute("data-variant", "light");
+  const lightBg = await shell.evaluate((el) =>
+    getComputedStyle(el).getPropertyValue("--bg").trim(),
+  );
+  expect(lightBg).toBe("#fcfaf5");
+
+  // Syntax highlighting spans rendered inside fenced Rust code block while preserving exact plain text!
+  const codeBlock = p.locator('[data-turn="t-theme"] pre code');
+  await expect(codeBlock.locator(".tok-keyword")).toHaveCount(3);
+  await expect(codeBlock.locator(".tok-comment")).toContainText("// verify syntax");
+  await expect(codeBlock.locator(".tok-string")).toContainText('"ok"');
+  await expect(codeBlock.locator(".tok-number")).toContainText("42");
+
+  // Session theme switching via /theme command (theme + variant) and reset via Appearance modal!
+  const composer = p.locator("[data-composer]");
+  await composer.fill("/theme rose-pine");
+  await composer.press("Enter");
+  await expect(shell).toHaveAttribute("data-theme", "rose-pine");
+
+  await composer.fill("/theme dark");
+  await composer.press("Enter");
+  await expect(shell).toHaveAttribute("data-variant", "dark");
+  const roseDarkBg = await shell.evaluate((el) =>
+    getComputedStyle(el).getPropertyValue("--bg").trim(),
+  );
+  expect(roseDarkBg).toBe("#191724");
+
+  await p.getByRole("button", { name: "Appearance" }).click();
+  await expect(p.locator("[data-theme-reset]")).toBeVisible();
+  await p.locator("[data-theme-reset]").click();
+  await expect(shell).toHaveAttribute("data-theme", "quiet-alloy");
+  await expect(shell).toHaveAttribute("data-variant", "light");
+});

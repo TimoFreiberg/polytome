@@ -1404,7 +1404,9 @@ export function Composer(p: {
       }
       case "/theme":
         window.dispatchEvent(
-          new CustomEvent("pt-ui-command", { detail: { cmd: "theme" } }),
+          new CustomEvent("pt-ui-command", {
+            detail: { cmd: "theme", arg },
+          }),
         );
         break;
       case "/quit":

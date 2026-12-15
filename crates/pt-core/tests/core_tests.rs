@@ -140,16 +140,16 @@ async fn bootstrap_streaming_and_durable_client_store() {
         .iter()
         .filter_map(|theme| theme["id"].as_str())
         .collect::<Vec<_>>();
-    for expected in [
-        "alloy",
-        "copper",
-        "paper",
-        "default",
-        "boringcyberpunk",
-        "rose-pine",
-    ] {
+    for expected in ["default", "boringcyberpunk", "rose-pine"] {
         assert!(theme_ids.contains(&expected), "missing theme {expected}");
     }
+    for gui_preset in ["alloy", "copper", "paper"] {
+        assert!(
+            !theme_ids.contains(&gui_preset),
+            "GUI-specific preset {gui_preset} should not be injected"
+        );
+    }
+    assert_eq!(boot["configured_theme_id"], "default");
     assert!(!boot["tools"].as_array().expect("tools").is_empty());
     assert!(!boot["slash_commands"]
         .as_array()
@@ -2180,4 +2180,63 @@ async fn req012_targeted_dequeue_rejects_stale_id_or_revision_and_returns_full_p
         deq_a["dequeued_item"]["images"][0]["media_type"],
         "image/png"
     );
+}
+
+#[tokio::test]
+async fn polytoken_user_yaml_theme_and_config_variant_load_in_bootstrap() {
+    let temp = TempDir::new("user-theme");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let config_dir = temp.path().join("config");
+    let themes_dir = config_dir.join("themes");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    std::fs::create_dir_all(&themes_dir).expect("themes dir");
+
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        "tui:\n  theme-file: quiet-alloy\n  theme: light\n",
+    )
+    .expect("write config.yaml");
+    std::fs::write(
+        themes_dir.join("quiet-alloy.yaml"),
+        r##"
+version: 1
+title: Quiet Alloy
+palette:
+  dark:
+    bg: { rgb: "#202022" }
+    fg: { rgb: "#efede9" }
+    accent: { rgb: "#e5c486" }
+  light:
+    bg: { rgb: "#fcfaf5" }
+    fg: { rgb: "#302f2a" }
+    accent: { rgb: "#a0442a" }
+dark:
+  app_background: { bg: { $ref: "#/palette/dark/bg" } }
+  body: { fg: { $ref: "#/palette/dark/fg" } }
+  accent: { fg: { $ref: "#/palette/dark/accent" } }
+light:
+  app_background: { bg: { $ref: "#/palette/light/bg" } }
+  body: { fg: { $ref: "#/palette/light/fg" } }
+  accent: { fg: { $ref: "#/palette/light/accent" } }
+"##,
+    )
+    .expect("write quiet-alloy.yaml");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert_eq!(boot["configured_theme_id"], "quiet-alloy");
+    assert_eq!(boot["configured_theme_variant"], "light");
+    let themes = boot["themes"].as_array().expect("themes");
+    let qa = themes
+        .iter()
+        .find(|t| t["id"] == "quiet-alloy")
+        .expect("quiet-alloy discovered");
+    assert_eq!(qa["title"], "Quiet Alloy");
+    assert_eq!(qa["source"], "polytoken_user");
+    assert_eq!(qa["dark_tokens"]["bg"], "#202022");
+    assert_eq!(qa["light_tokens"]["bg"], "#fcfaf5");
+    assert_eq!(qa["light_tokens"]["accent"], "#a0442a");
 }

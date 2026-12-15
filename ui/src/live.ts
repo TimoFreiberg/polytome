@@ -1268,6 +1268,14 @@ export async function live(): Promise<Live> {
       })),
     hosts: () => rows.hosts,
     themes: () => boot.themes ?? [],
+    configuredTheme: () => {
+      const v = (boot.configured_theme_variant || "auto").toLowerCase();
+      return {
+        id: boot.configured_theme_id || "default",
+        variant:
+          v === "dark" || v === "light" || v === "auto" ? v : "auto",
+      };
+    },
     history: async (query) => {
       const res = await call({
         type: "list_historical_sessions",

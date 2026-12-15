@@ -58,12 +58,18 @@ import {
 } from "./model";
 import { hasUnsentDraft, type DraftPayload } from "./drafts";
 import { Strip, type StripActions } from "./Strip";
-type ThemeOption = { id: string; title: string; tokens: Record<string, string> };
-const fallbackThemes: ThemeOption[] = ["alloy", "copper", "paper"].map((id) => ({
-  id,
-  title: id,
-  tokens: {},
-}));
+type ThemeVariantPref = "auto" | "dark" | "light";
+type ThemeOption = {
+  id: string;
+  title: string;
+  source?: string;
+  tokens: Record<string, string>;
+  dark_tokens?: Record<string, string>;
+  light_tokens?: Record<string, string>;
+};
+const fallbackThemes: ThemeOption[] = [
+  { id: "default", title: "Polytoken Default", source: "polytoken_builtin", tokens: {} },
+];
 function Cache(p: { until: number }) {
   const [now, set] = createSignal(Date.now()),
     left = () => Math.ceil((p.until - now()) / 1000);
@@ -104,7 +110,39 @@ export function Shell(p: {
     [id, choose] = createSignal(local("last", "")),
     [fold, setFold] = createSignal(local<string[]>("fold", [])),
     [side, toggle] = createSignal(true),
-    [theme, setTheme] = createSignal(local("theme", "alloy"));
+    [sessionThemeOverride, setSessionThemeOverride] = createSignal<string | null>(
+      null,
+    ),
+    [sessionVariantOverride, setSessionVariantOverride] =
+      createSignal<ThemeVariantPref | null>(null),
+    [systemLight, setSystemLight] = createSignal(
+      typeof window !== "undefined" &&
+        !!window.matchMedia?.("(prefers-color-scheme: light)").matches,
+    );
+  onMount(() => {
+    const mq = window.matchMedia?.("(prefers-color-scheme: light)");
+    if (!mq) return;
+    const onChange = (ev: MediaQueryListEvent) => setSystemLight(ev.matches);
+    mq.addEventListener?.("change", onChange);
+    onCleanup(() => mq.removeEventListener?.("change", onChange));
+  });
+  const theme = createMemo(
+    () =>
+      sessionThemeOverride() ??
+      c.configuredTheme?.().id ??
+      "default",
+  );
+  const themeVariantPref = createMemo<ThemeVariantPref>(
+    () =>
+      sessionVariantOverride() ??
+      c.configuredTheme?.().variant ??
+      "auto",
+  );
+  const resolvedVariant = createMemo<"dark" | "light">(() => {
+    const pref = themeVariantPref();
+    if (pref === "dark" || pref === "light") return pref;
+    return systemLight() ? "light" : "dark";
+  });
   const [modal, setModal] = createSignal(""),
     [query, search] = createSignal(""),
     [record, setRecord] = createSignal<Action>(),
@@ -179,27 +217,31 @@ export function Shell(p: {
         ? list.map((t) => ({
             id: t.id,
             title: t.title || t.id,
+            source: t.source,
             tokens: t.tokens ?? {},
+            dark_tokens: t.dark_tokens,
+            light_tokens: t.light_tokens,
           }))
         : fallbackThemes;
     }),
     themeStyle = createMemo(() => {
-      const tokens = themes().find((t) => t.id === theme())?.tokens ?? {};
+      const entry =
+        themes().find((t) => t.id === theme()) ??
+        themes().find((t) => t.id === "default") ??
+        themes()[0];
+      const variant = resolvedVariant();
+      const tokens =
+        (variant === "light" ? entry?.light_tokens : entry?.dark_tokens) ??
+        entry?.tokens ??
+        {};
       const style: Record<string, string> = {};
-      for (const key of [
-        "bg",
-        "rail",
-        "fg",
-        "mut",
-        "line",
-        "gold",
-        "ok",
-        "error",
-        "sel",
-        "box",
-      ]) {
-        const value = tokens[key];
-        if (value) style["--" + key] = value;
+      for (const [key, value] of Object.entries(tokens)) {
+        if (value && /^[a-z0-9-]+$/i.test(key)) {
+          style["--" + key] = value;
+        }
+      }
+      if (style["--accent"] && !style["--gold"]) {
+        style["--gold"] = style["--accent"];
       }
       return style;
     }),
@@ -1064,6 +1106,26 @@ export function Shell(p: {
     const onUiCommand = (ev: Event) => {
       const detail = (ev as CustomEvent<{ cmd?: string }>).detail;
       if (detail?.cmd === "theme") {
+        const arg = String(
+          (detail as { cmd?: string; arg?: string }).arg || "",
+        )
+          .trim()
+          .toLowerCase();
+        if (arg === "dark" || arg === "light" || arg === "auto") {
+          setSessionVariantOverride(arg);
+          return;
+        }
+        if (arg) {
+          const hit = themes().find(
+            (t) =>
+              t.id.toLowerCase() === arg ||
+              t.title.toLowerCase() === arg,
+          );
+          if (hit) {
+            setSessionThemeOverride(hit.id);
+            return;
+          }
+        }
         dialog("Appearance");
       } else if (detail?.cmd === "archive-active") {
         const cur = current();
@@ -1124,6 +1186,7 @@ export function Shell(p: {
     <div
       class="shell"
       data-theme={theme()}
+      data-variant={resolvedVariant()}
       style={themeStyle() as JSX.CSSProperties}
     >
       <Show
@@ -1404,23 +1467,58 @@ export function Shell(p: {
               </button>
             </div>
             <Show when={modal() === "Appearance"}>
+              <div class="row theme-variant-bar" role="radiogroup" aria-label="Theme variant">
+                <small class="muted fill">Variant</small>
+                <For each={["auto", "dark", "light"] as const}>
+                  {(v) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={themeVariantPref() === v}
+                      classList={{ chosen: themeVariantPref() === v }}
+                      data-theme-variant={v}
+                      onClick={() => setSessionVariantOverride(v)}
+                    >
+                      {v === "auto" ? "Auto" : v === "dark" ? "Dark" : "Light"}
+                    </button>
+                  )}
+                </For>
+              </div>
               <For each={themes()}>
                 {(t) => (
                   <button
+                    type="button"
+                    data-theme-choice={t.id}
                     classList={{ chosen: t.id === theme() }}
                     onClick={() => {
-                      setTheme(t.id);
-                      persist("theme", t.id);
-                      void c
-                        .savePrefs?.({ theme_id: t.id })
-                        .catch(() => {});
+                      setSessionThemeOverride(t.id);
                     }}
                   >
                     <span class="fill truncate">{t.title}</span>
-                    <small>{t.id}</small>
+                    <small class="muted">
+                      {t.source === "polytoken_user" ? "User · " : ""}
+                      {t.id}
+                    </small>
                   </button>
                 )}
               </For>
+              <Show
+                when={
+                  sessionThemeOverride() !== null ||
+                  sessionVariantOverride() !== null
+                }
+              >
+                <button
+                  type="button"
+                  data-theme-reset
+                  onClick={() => {
+                    setSessionThemeOverride(null);
+                    setSessionVariantOverride(null);
+                  }}
+                >
+                  Follow Polytoken config
+                </button>
+              </Show>
             </Show>
             <Show when={modal() === "Hosts"}>
               <p class="muted">

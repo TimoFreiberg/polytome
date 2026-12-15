@@ -85,6 +85,10 @@ export interface Client {
   hosts?: () => HostSummary[];
   configure?: (hosts: SshHostInput[]) => Promise<void>;
   themes?: () => ThemeCatalogEntry[];
+  configuredTheme?: () => {
+    id: string;
+    variant: "auto" | "dark" | "light";
+  };
   putStore?: (
     namespace: ClientStoreNamespace,
     key: string,

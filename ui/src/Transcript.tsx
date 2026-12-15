@@ -86,6 +86,72 @@ const COPY_SVG =
 const CHECK_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><path d="M20 6 9 17l-5-5"/></svg>';
 
+const SYN_KEYWORDS = new Set([
+  "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
+  "crate", "def", "default", "defer", "del", "do", "dyn", "elif", "else", "enum",
+  "export", "extends", "extern", "finally", "fn", "for", "from", "func", "function",
+  "go", "if", "impl", "import", "in", "interface", "is", "lambda", "let", "loop",
+  "match", "mod", "move", "mut", "new", "not", "or", "package", "pass", "pub",
+  "raise", "ref", "return", "select", "self", "Self", "static", "struct", "super",
+  "switch", "throw", "trait", "try", "type", "typeof", "unsafe", "use", "var",
+  "void", "where", "while", "with", "yield",
+]);
+const SYN_LITERALS = new Set([
+  "true", "false", "null", "undefined", "None", "True", "False", "nil", "Some", "Ok", "Err",
+]);
+
+function highlightCodeElement(codeEl: HTMLElement, lang: string) {
+  const src = codeEl.textContent ?? "";
+  if (!src || src.length > 40_000) return;
+  const lowerLang = lang.toLowerCase();
+  const hashComments = new Set([
+    "py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "ruby", "rb", "makefile",
+  ]).has(lowerLang);
+  const re = hashComments
+    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[+\-*/%=!<>&|^~?:]+|[()[\]{}.,;])/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[+\-*/%=!<>&|^~?:]+|[()[\]{}.,;])/g;
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    if (m.index > last) {
+      frag.append(document.createTextNode(src.slice(last, m.index)));
+    }
+    const tok = m[0];
+    let cls = "";
+    if (tok.startsWith("//") || tok.startsWith("/*") || (hashComments && tok.startsWith("#"))) {
+      cls = "tok-comment";
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith("`")) {
+      cls = "tok-string";
+    } else if (/^\d|^0x/i.test(tok)) {
+      cls = "tok-number";
+    } else if (/^[A-Za-z_]/.test(tok)) {
+      if (SYN_KEYWORDS.has(tok)) cls = "tok-keyword";
+      else if (SYN_LITERALS.has(tok)) cls = "tok-literal";
+      else if (/^[A-Z][A-Za-z0-9_]*$/.test(tok)) cls = "tok-type";
+      else if (src[m.index + tok.length] === "(") cls = "tok-function";
+    } else if (/^[()[\]{}.,;]$/.test(tok)) {
+      cls = "tok-punctuation";
+    } else {
+      cls = "tok-operator";
+    }
+    if (cls) {
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = tok;
+      frag.append(span);
+    } else {
+      frag.append(document.createTextNode(tok));
+    }
+    last = m.index + tok.length;
+  }
+  if (last < src.length) {
+    frag.append(document.createTextNode(src.slice(last)));
+  }
+  codeEl.textContent = "";
+  codeEl.append(frag);
+}
+
 export function Markdown(p: { text: string }) {
   let root!: HTMLDivElement;
   let lastHtml = "__uninitialized__";
@@ -198,6 +264,9 @@ export function Markdown(p: { text: string }) {
       const codeEl = pre.querySelector("code");
       const langMatch = codeEl?.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
       const langLabel = langMatch?.[1] || "";
+      if (codeEl && langLabel) {
+        highlightCodeElement(codeEl, langLabel);
+      }
       const wrap = document.createElement("div");
       wrap.className = "code-block";
       pre.replaceWith(wrap);

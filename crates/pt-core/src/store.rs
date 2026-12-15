@@ -109,6 +109,9 @@ impl ClientStore {
         if let Some(theme_id) = partial.theme_id {
             preferences.theme_id = Some(theme_id);
         }
+        if let Some(theme_variant) = partial.theme_variant {
+            preferences.theme_variant = Some(theme_variant);
+        }
         if let Some(keymap_overrides) = partial.keymap_overrides {
             preferences.keymap_overrides = keymap_overrides;
         }
