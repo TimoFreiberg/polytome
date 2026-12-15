@@ -3020,8 +3020,12 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
         .map_err(|_| rpc_error("store_error", "client store lock poisoned"))?
         .snapshot();
     let resolved_bin = pt_fleet::resolve_executable(&inner.polytoken_bin, "polytoken");
-    let resolved_themes =
-        themes::load_themes(Some(&resolved_bin), inner.polytoken_config_dir.as_deref());
+    let config_dir = inner.polytoken_config_dir.clone();
+    let resolved_themes = tokio::task::spawn_blocking(move || {
+        themes::load_themes(Some(&resolved_bin), config_dir.as_deref())
+    })
+    .await
+    .map_err(|err| rpc_error("theme_load_failed", format!("theme loader failed: {err}")))?;
     let polytoken_binary_version = polytoken_binary_version(&inner.polytoken_bin).await;
     Ok(BootstrapSnapshot {
         app_mode: inner.app_mode,

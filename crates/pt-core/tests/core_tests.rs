@@ -140,9 +140,7 @@ async fn bootstrap_streaming_and_durable_client_store() {
         .iter()
         .filter_map(|theme| theme["id"].as_str())
         .collect::<Vec<_>>();
-    for expected in ["default", "boringcyberpunk", "rose-pine"] {
-        assert!(theme_ids.contains(&expected), "missing theme {expected}");
-    }
+    assert!(theme_ids.contains(&"default"), "missing default theme");
     for gui_preset in ["alloy", "copper", "paper"] {
         assert!(
             !theme_ids.contains(&gui_preset),

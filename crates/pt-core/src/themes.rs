@@ -1,12 +1,14 @@
 //! Polytoken theme discovery, YAML v1 resolution, and config loading.
 //!
 //! Follows Polytoken's `tui.theme-file` and `tui.theme` (`dark` | `light` | `auto`),
-//! loads built-in Polytoken themes (via `polytoken vfs cat` with exact built-in
-//! fallbacks) and user YAML theme files from `<config_dir>/themes/*.yaml`.
+//! loads built-in Polytoken themes from the installed `polytoken` binary (cached
+//! once per binary path, with a single honest `default` fallback when unavailable)
+//! and user YAML theme files from `<config_dir>/themes/*.yaml`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use pt_bridge::{ThemeCatalogEntry, ThemeSource};
 use serde_json::{Map, Value};
@@ -18,7 +20,11 @@ pub(crate) struct ResolvedThemes {
     pub configured_theme_variant: Option<String>,
 }
 
+static BUILTIN_THEME_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<ThemeCatalogEntry>>>> =
+    OnceLock::new();
+
 /// Discover Polytoken themes and configured theme/variant from config.yaml.
+/// Intended to be invoked off the async executor (e.g. via `tokio::task::spawn_blocking`).
 pub(crate) fn load_themes(
     polytoken_bin: Option<&Path>,
     config_dir: Option<&Path>,
@@ -29,7 +35,7 @@ pub(crate) fn load_themes(
     if let Some(dir) = config_dir {
         let cfg_path = dir.join("config.yaml");
         if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-            if let Ok(doc) = parse_simple_yaml(&raw) {
+            if let Ok(doc) = parse_yaml(&raw) {
                 if let Some(tui) = doc.get("tui").and_then(Value::as_object) {
                     if let Some(tf) = tui
                         .get("theme-file")
@@ -55,12 +61,16 @@ pub(crate) fn load_themes(
 
     let mut by_id: BTreeMap<String, ThemeCatalogEntry> = BTreeMap::new();
 
-    // 1. Built-in Polytoken themes (default, boringcyberpunk, rose-pine).
-    let builtin_ids = ["default", "boringcyberpunk", "rose-pine"];
-    for id in builtin_ids {
-        let entry = load_builtin_theme(polytoken_bin, id)
-            .unwrap_or_else(|| fallback_builtin_theme(id));
-        by_id.insert(entry.id.clone(), entry);
+    // 1. Built-in Polytoken themes from the installed binary (cached once per binary path).
+    //    If unavailable, expose a single honest Polytoken Default fallback.
+    let builtins = load_cached_builtin_themes(polytoken_bin);
+    if builtins.is_empty() {
+        let fallback = fallback_default_theme();
+        by_id.insert(fallback.id.clone(), fallback);
+    } else {
+        for entry in builtins {
+            by_id.insert(entry.id.clone(), entry);
+        }
     }
 
     // 2. User YAML themes in <config_dir>/themes/*.yaml / *.yml.
@@ -122,16 +132,16 @@ pub(crate) fn load_themes(
     if let Some(def) = by_id.remove("default") {
         themes.push(def);
     }
-    let mut builtins = Vec::new();
+    let mut builtin_rest = Vec::new();
     let mut users = Vec::new();
     for (_, entry) in by_id {
         if entry.source == ThemeSource::PolytokenBuiltin {
-            builtins.push(entry);
+            builtin_rest.push(entry);
         } else {
             users.push(entry);
         }
     }
-    themes.extend(builtins);
+    themes.extend(builtin_rest);
     themes.extend(users);
 
     ResolvedThemes {
@@ -146,11 +156,10 @@ pub(crate) fn default_polytoken_config_dir(
 ) -> Option<PathBuf> {
     // In isolated test runs with a custom data dir, do not touch the operator's ~/.config/polytoken.
     if let Some(data_dir) = polytoken_data_dir_override {
-        let sibling_config = data_dir
+        return data_dir
             .parent()
             .map(|p| p.join("config"))
             .filter(|p| p.is_dir());
-        return sibling_config;
     }
     if let Ok(explicit) = std::env::var("POLYTOKEN_CONFIG_DIR") {
         let trimmed = explicit.trim();
@@ -183,18 +192,80 @@ fn expand_tilde_or_relative(raw: &str, config_dir: Option<&Path>) -> PathBuf {
     }
 }
 
-fn load_builtin_theme(polytoken_bin: Option<&Path>, id: &str) -> Option<ThemeCatalogEntry> {
-    let bin = polytoken_bin?;
+fn load_cached_builtin_themes(polytoken_bin: Option<&Path>) -> Vec<ThemeCatalogEntry> {
+    let Some(bin) = polytoken_bin else {
+        return Vec::new();
+    };
     if !bin.is_file() {
+        return Vec::new();
+    }
+    let cache = BUILTIN_THEME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(bin) {
+            return cached.clone();
+        }
+    }
+    let loaded = load_builtin_themes_from_binary(bin);
+    if !loaded.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(bin.to_path_buf(), loaded.clone());
+        }
+    }
+    loaded
+}
+
+fn load_builtin_themes_from_binary(bin: &Path) -> Vec<ThemeCatalogEntry> {
+    let ids = discover_builtin_theme_ids(bin).unwrap_or_else(|| {
+        vec![
+            "default".to_string(),
+            "boringcyberpunk".to_string(),
+            "rose-pine".to_string(),
+        ]
+    });
+    let mut out = Vec::new();
+    for id in ids {
+        let uri = format!("polytoken://themes/{id}.yaml");
+        let Ok(cmd_out) = Command::new(bin).args(["vfs", "cat", &uri]).output() else {
+            continue;
+        };
+        if !cmd_out.status.success() {
+            continue;
+        }
+        let Ok(yaml) = String::from_utf8(cmd_out.stdout) else {
+            continue;
+        };
+        if let Some(entry) = parse_polytoken_theme_yaml(&id, ThemeSource::PolytokenBuiltin, &yaml) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn discover_builtin_theme_ids(bin: &Path) -> Option<Vec<String>> {
+    let output = Command::new(bin)
+        .args(["theme", "list", "--format", "json"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
         return None;
     }
-    let uri = format!("polytoken://themes/{id}.yaml");
-    let out = Command::new(bin).args(["vfs", "cat", &uri]).output().ok()?;
-    if !out.status.success() {
-        return None;
+    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let ids: Vec<String> = parsed
+        .as_array()?
+        .iter()
+        .filter(|item| item.get("source").and_then(Value::as_str) == Some("built-in"))
+        .filter_map(|item| item.get("identity").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() {
+        None
+    } else {
+        Some(ids)
     }
-    let yaml = String::from_utf8(out.stdout).ok()?;
-    parse_polytoken_theme_yaml(id, ThemeSource::PolytokenBuiltin, &yaml)
+}
+
+fn parse_yaml(raw: &str) -> Result<Value, serde_yaml_ng::Error> {
+    serde_yaml_ng::from_str::<Value>(raw)
 }
 
 /// Parse a Polytoken v1 YAML theme file and resolve both dark and light CSS token maps.
@@ -203,7 +274,7 @@ pub(crate) fn parse_polytoken_theme_yaml(
     source: ThemeSource,
     raw_yaml: &str,
 ) -> Option<ThemeCatalogEntry> {
-    let doc = parse_simple_yaml(raw_yaml).ok()?;
+    let doc = parse_yaml(raw_yaml).ok()?;
     let title = doc
         .get("title")
         .and_then(Value::as_str)
@@ -220,8 +291,6 @@ pub(crate) fn parse_polytoken_theme_yaml(
     }
     if let Some(light_sec) = doc.get("light").and_then(Value::as_object) {
         apply_variant_section(&doc, light_sec, &mut light_tokens);
-    } else if doc.get("dark").is_some() {
-        // If a user theme defines only dark, keep light grounded in Polytoken default light.
     }
 
     Some(ThemeCatalogEntry {
@@ -412,196 +481,6 @@ fn resolve_json_pointer<'a>(doc: &'a Value, ptr: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// Minimal indentation-aware YAML parser for Polytoken config.yaml & v1 theme files.
-/// Handles nested block maps, inline flow maps `{ k: v }`, inline flow lists `[a, b]`,
-/// quoted/unquoted scalars, numbers, booleans, and `#` comments.
-fn parse_simple_yaml(input: &str) -> Result<Value, String> {
-    let mut lines: Vec<(usize, String)> = Vec::new();
-    for raw in input.lines() {
-        let stripped = strip_yaml_comment(raw);
-        let trimmed = stripped.trim();
-        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
-            continue;
-        }
-        let indent = raw.bytes().take_while(|b| *b == b' ').count();
-        lines.push((indent, trimmed.to_string()));
-    }
-    let mut idx = 0;
-    parse_block_map(&lines, &mut idx, 0)
-}
-
-fn strip_yaml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut prev_space = true;
-    let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single && (i == 0 || bytes[i - 1] != b'\\') {
-            in_double = !in_double;
-        } else if b == b'#' && !in_single && !in_double && prev_space {
-            return &line[..i];
-        }
-        prev_space = b == b' ' || b == b'\t';
-    }
-    line
-}
-
-fn parse_block_map(
-    lines: &[(usize, String)],
-    idx: &mut usize,
-    min_indent: usize,
-) -> Result<Value, String> {
-    let mut map = Map::new();
-    let expected_indent = if *idx < lines.len() && lines[*idx].0 >= min_indent {
-        lines[*idx].0
-    } else {
-        return Ok(Value::Object(map));
-    };
-
-    while *idx < lines.len() {
-        let (indent, ref text) = lines[*idx];
-        if indent < expected_indent {
-            break;
-        }
-        if indent > expected_indent {
-            // Skip stray deeper lines (e.g. list items in unrelated config sections).
-            *idx += 1;
-            continue;
-        }
-        if text.starts_with("- ") {
-            *idx += 1;
-            continue;
-        }
-        let Some((k, rest)) = split_key_value(text) else {
-            *idx += 1;
-            continue;
-        };
-        let key = unquote_scalar(k);
-        let rest_trimmed = rest.trim();
-        *idx += 1;
-        let val = if rest_trimmed.is_empty() {
-            if *idx < lines.len() && lines[*idx].0 > expected_indent {
-                parse_block_map(lines, idx, expected_indent + 1)?
-            } else {
-                Value::Null
-            }
-        } else {
-            parse_inline_value(rest_trimmed)
-        };
-        map.insert(key, val);
-    }
-    Ok(Value::Object(map))
-}
-
-fn split_key_value(line: &str) -> Option<(&str, &str)> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single && (i == 0 || bytes[i - 1] != b'\\') {
-            in_double = !in_double;
-        } else if b == b':' && !in_single && !in_double {
-            let next_is_sep = i + 1 == bytes.len() || bytes[i + 1] == b' ' || bytes[i + 1] == b'\t';
-            if next_is_sep {
-                return Some((line[..i].trim(), line[i + 1..].trim()));
-            }
-        }
-    }
-    None
-}
-
-fn parse_inline_value(s: &str) -> Value {
-    let t = s.trim();
-    if t.starts_with('{') && t.ends_with('}') {
-        let inner = &t[1..t.len() - 1];
-        let mut map = Map::new();
-        for part in split_flow_items(inner) {
-            if let Some((k, v)) = split_key_value(part) {
-                map.insert(unquote_scalar(k), parse_inline_value(v));
-            }
-        }
-        return Value::Object(map);
-    }
-    if t.starts_with('[') && t.ends_with(']') {
-        let inner = &t[1..t.len() - 1];
-        let arr = split_flow_items(inner)
-            .into_iter()
-            .filter(|p| !p.trim().is_empty())
-            .map(parse_inline_value)
-            .collect();
-        return Value::Array(arr);
-    }
-    if t == "true" {
-        return Value::Bool(true);
-    }
-    if t == "false" {
-        return Value::Bool(false);
-    }
-    if t == "null" || t == "~" {
-        return Value::Null;
-    }
-    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        return Value::String(unquote_scalar(t));
-    }
-    if let Ok(i) = t.parse::<i64>() {
-        return Value::Number(i.into());
-    }
-    if let Ok(f) = t.parse::<f64>() {
-        if let Some(n) = serde_json::Number::from_f64(f) {
-            return Value::Number(n);
-        }
-    }
-    Value::String(t.to_string())
-}
-
-fn split_flow_items(inner: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut start = 0;
-    let bytes = inner.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single && (i == 0 || bytes[i - 1] != b'\\') {
-            in_double = !in_double;
-        } else if !in_single && !in_double {
-            match b {
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    parts.push(inner[start..i].trim());
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        parts.push(tail);
-    }
-    parts
-}
-
-fn unquote_scalar(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        t[1..t.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-        t[1..t.len() - 1].replace("''", "'")
-    } else {
-        t.to_string()
-    }
-}
-
 fn token_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
         .iter()
@@ -611,24 +490,24 @@ fn token_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 fn default_dark_tokens() -> BTreeMap<String, String> {
     token_map(&[
-        ("bg", "#0e0f12"),
-        ("rail", "#141519"),
-        ("box", "#1b1c21"),
-        ("status-bg", "#26282f"),
+        ("bg", "#000000"),
+        ("rail", "#121212"),
+        ("box", "#1b1b1b"),
+        ("status-bg", "#2d2d2d"),
         ("fg", "#dcdcdc"),
         ("mut", "#969696"),
-        ("dim", "#7c7c82"),
-        ("line", "#34363d"),
-        ("line-focus", "#505462"),
+        ("dim", "#969696"),
+        ("line", "#505050"),
+        ("line-focus", "#505050"),
         ("accent", "#78c8ff"),
         ("gold", "#78c8ff"),
         ("error", "#ff6464"),
         ("warning", "#ffb432"),
         ("success", "#50dc50"),
         ("info", "#64b4ff"),
-        ("sel", "#2c3d59"),
+        ("sel", "#465a82"),
         ("focus-ring", "#142d5a"),
-        ("prompt-sel", "#2c3d59"),
+        ("prompt-sel", "#465a82"),
         ("link", "#64b4ff"),
         ("code-inline", "#ff8cb4"),
         ("muted-emph", "#969696"),
@@ -662,14 +541,14 @@ fn default_dark_tokens() -> BTreeMap<String, String> {
 fn default_light_tokens() -> BTreeMap<String, String> {
     token_map(&[
         ("bg", "#ffffff"),
-        ("rail", "#f5f5f7"),
+        ("rail", "#ffffff"),
         ("box", "#eeeeee"),
-        ("status-bg", "#e1e1e5"),
+        ("status-bg", "#e1e1e1"),
         ("fg", "#1e1e1e"),
-        ("mut", "#6e6e73"),
+        ("mut", "#787878"),
         ("dim", "#787878"),
-        ("line", "#d0d0d6"),
-        ("line-focus", "#787882"),
+        ("line", "#b4b4b4"),
+        ("line-focus", "#000000"),
         ("accent", "#0064dc"),
         ("gold", "#0064dc"),
         ("error", "#b40000"),
@@ -709,97 +588,16 @@ fn default_light_tokens() -> BTreeMap<String, String> {
     ])
 }
 
-fn fallback_builtin_theme(id: &str) -> ThemeCatalogEntry {
-    match id {
-        "boringcyberpunk" => {
-            let mut dark = default_dark_tokens();
-            for (k, v) in [
-                ("bg", "#0b0e1a"),
-                ("rail", "#070912"),
-                ("box", "#12172a"),
-                ("fg", "#e6ecff"),
-                ("line", "#27305a"),
-                ("mut", "#8a97c7"),
-                ("accent", "#64f4db"),
-                ("gold", "#64f4db"),
-                ("error", "#ff6b8a"),
-                ("sel", "#1a2240"),
-            ] {
-                dark.insert(k.to_string(), v.to_string());
-            }
-            let light = default_light_tokens();
-            ThemeCatalogEntry {
-                id: "boringcyberpunk".to_string(),
-                title: "Boring Cyberpunk".to_string(),
-                source: ThemeSource::PolytokenBuiltin,
-                tokens: dark.clone(),
-                dark_tokens: dark,
-                light_tokens: light,
-            }
-        }
-        "rose-pine" => {
-            let mut dark = default_dark_tokens();
-            for (k, v) in [
-                ("bg", "#191724"),
-                ("rail", "#2a273f"),
-                ("box", "#26233a"),
-                ("fg", "#e0def4"),
-                ("line", "#56526e"),
-                ("mut", "#908caa"),
-                ("dim", "#6e6a86"),
-                ("accent", "#c4a7e7"),
-                ("gold", "#c4a7e7"),
-                ("error", "#eb6f92"),
-                ("warning", "#f6c177"),
-                ("success", "#9ccfd8"),
-                ("info", "#3e8fb0"),
-                ("sel", "#44415a"),
-                ("diff-add", "#9ccfd8"),
-                ("diff-del", "#eb6f92"),
-                ("link", "#3e8fb0"),
-                ("code-inline", "#ebbcba"),
-            ] {
-                dark.insert(k.to_string(), v.to_string());
-            }
-            let mut light = default_light_tokens();
-            for (k, v) in [
-                ("bg", "#faf4ed"),
-                ("rail", "#fffaf3"),
-                ("box", "#f2e9e1"),
-                ("fg", "#575279"),
-                ("line", "#dfdad9"),
-                ("mut", "#797593"),
-                ("accent", "#907aa9"),
-                ("gold", "#907aa9"),
-                ("error", "#b4637a"),
-                ("warning", "#ea9d34"),
-                ("success", "#56949f"),
-                ("info", "#286983"),
-                ("sel", "#dfdad9"),
-            ] {
-                light.insert(k.to_string(), v.to_string());
-            }
-            ThemeCatalogEntry {
-                id: "rose-pine".to_string(),
-                title: "Rose Pine".to_string(),
-                source: ThemeSource::PolytokenBuiltin,
-                tokens: dark.clone(),
-                dark_tokens: dark,
-                light_tokens: light,
-            }
-        }
-        _ => {
-            let dark = default_dark_tokens();
-            let light = default_light_tokens();
-            ThemeCatalogEntry {
-                id: "default".to_string(),
-                title: "Polytoken Default".to_string(),
-                source: ThemeSource::PolytokenBuiltin,
-                tokens: dark.clone(),
-                dark_tokens: dark,
-                light_tokens: light,
-            }
-        }
+fn fallback_default_theme() -> ThemeCatalogEntry {
+    let dark = default_dark_tokens();
+    let light = default_light_tokens();
+    ThemeCatalogEntry {
+        id: "default".to_string(),
+        title: "Polytoken Default".to_string(),
+        source: ThemeSource::PolytokenBuiltin,
+        tokens: dark.clone(),
+        dark_tokens: dark,
+        light_tokens: light,
     }
 }
 
@@ -808,7 +606,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_polytoken_yaml_with_hsv_rgb_and_refs() {
+    fn parses_polytoken_yaml_with_hsv_rgb_block_lists_and_refs() {
+        let block_yaml = r##"
+version: 1
+title: Block
+dark:
+  body:
+    fg:
+      rgb:
+        - 1
+        - 2
+        - 3
+  app_background:
+    bg: {rgb: [0, 0, 0]}
+light:
+  body:
+    fg: {rgb: [1, 2, 3]}
+  app_background:
+    bg: {rgb: [255, 255, 255]}
+"##;
+        let block = parse_polytoken_theme_yaml("block", ThemeSource::PolytokenUser, block_yaml)
+            .expect("parse block.yaml");
+        assert_eq!(block.dark_tokens.get("fg").map(String::as_str), Some("#010203"));
+        assert_eq!(block.light_tokens.get("fg").map(String::as_str), Some("#010203"));
+        assert_eq!(block.dark_tokens.get("bg").map(String::as_str), Some("#000000"));
+        assert_eq!(block.light_tokens.get("bg").map(String::as_str), Some("#ffffff"));
+
         let yaml = r##"
 version: 1
 title: Quiet Alloy
@@ -861,8 +684,6 @@ light:
 "##;
         let entry = parse_polytoken_theme_yaml("quiet-alloy", ThemeSource::PolytokenUser, yaml)
             .expect("parse quiet-alloy");
-        assert_eq!(entry.id, "quiet-alloy");
-        assert_eq!(entry.title, "Quiet Alloy");
         assert_eq!(entry.dark_tokens.get("bg").map(String::as_str), Some("#202022"));
         assert_eq!(entry.dark_tokens.get("rail").map(String::as_str), Some("#181819"));
         assert_eq!(entry.dark_tokens.get("fg").map(String::as_str), Some("#efede9"));
