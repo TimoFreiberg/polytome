@@ -811,6 +811,14 @@ async fn archive_rejection_undo_and_stopped_subscribe() {
         1
     );
 
+    // Undoing a Stopped archive restores the stopped lifecycle; a Stopping archive would
+    // preserve the live daemon (covered by REQ-031). Wait for verification to settle.
+    wait_until_async(Duration::from_secs(5), || async {
+        let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+        boot["archived_recent"][0]["stop_outcome"] == "stopped"
+    })
+    .await;
+
     let undo = core
         .rpc(json!({
             "type": "undo_archive_session",
@@ -1469,6 +1477,230 @@ async fn req030_archive_wedged_daemon_restores_retryable_and_does_not_persist_ar
         .as_array()
         .map(|items| items.iter().any(|item| item == "local:0simsnappy"))
         .unwrap_or(false));
+
+    drop(core);
+    handle.shutdown().await;
+}
+
+/// REQ-031: undo during background shutdown verification keeps the restored session live
+/// and surfaces the shutdown failure once verification times out.
+#[tokio::test]
+async fn req031_undo_during_stopping_keeps_live_and_surfaces_failure() {
+    let temp = TempDir::new("archive-req031-undo");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simsnappy")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Idle running daemon"),
+    )
+    .await
+    .expect("start simulator");
+    handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    let ctl = handle.controller();
+    ctl.set_terminate_behavior(SimTerminateBehavior::Ignore);
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|session| session["session_key"] == "local:0simsnappy"));
+
+    let accepted = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simsnappy",
+                "confirmed_active_work": true
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(accepted["archived"]["stop_outcome"], "stopping");
+    let undo_token = accepted["archived"]["undo_token"]
+        .as_str()
+        .expect("undo token")
+        .to_string();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let undo = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "undo_archive_session",
+                "undo_token": undo_token
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(undo["restored_session"]["lifecycle"], "live");
+    assert!(undo["archived_recent"]
+        .as_array()
+        .expect("archived_recent")
+        .is_empty());
+
+    let deadline = Instant::now() + Duration::from_secs(9);
+    let restored = loop {
+        let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+        let found = boot["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .find(|session| session["session_key"] == "local:0simsnappy")
+            .cloned();
+        if let Some(session) = found {
+            let has_error = session["activity"]["discreet_error"]
+                .as_str()
+                .map(|item| !item.is_empty())
+                .unwrap_or(false);
+            let has_risk = session["archive_risk"]["at_risk_items"]
+                .as_array()
+                .expect("at_risk_items")
+                .iter()
+                .any(|item| {
+                    item.as_str()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains("shutdown unconfirmed")
+                });
+            if has_error && has_risk {
+                break session;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shutdown failure was not surfaced after undo"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(restored["lifecycle"], "live");
+    assert_eq!(restored["archive_risk"]["requires_double_confirm"], true);
+    let boot_after = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot_after["archived_recent"]
+        .as_array()
+        .expect("archived_recent")
+        .is_empty());
+    assert!(boot_after["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|session| {
+            session["session_key"] == "local:0simsnappy" && session["lifecycle"] == "live"
+        }));
+
+    drop(core);
+    handle.shutdown().await;
+}
+
+/// REQ-031: undo and immediate re-archive keeps the newer archive's stopping ownership
+/// when the older verification worker finishes.
+#[tokio::test]
+async fn req031_undo_rearchive_keeps_newer_stopping_owner() {
+    let temp = TempDir::new("archive-req031-rearchive");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simsnappy")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Idle running daemon"),
+    )
+    .await
+    .expect("start simulator");
+    handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    let ctl = handle.controller();
+    ctl.set_terminate_behavior(SimTerminateBehavior::Ignore);
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+
+    let first = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simsnappy",
+                "confirmed_active_work": true
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(first["archived"]["stop_outcome"], "stopping");
+    let first_token = first["archived"]["undo_token"]
+        .as_str()
+        .expect("undo token")
+        .to_string();
+
+    // Let the older verification worker get close to its timeout so it finishes shortly
+    // after the newer archive is accepted.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let undo = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "undo_archive_session",
+                "undo_token": first_token
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(undo["restored_session"]["lifecycle"], "live");
+
+    let second = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simsnappy",
+                "confirmed_active_work": true
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(second["archived"]["stop_outcome"], "stopping");
+    let second_token = second["archived"]["undo_token"]
+        .as_str()
+        .expect("undo token")
+        .to_string();
+    assert_ne!(second_token, first_token);
+
+    // The older worker times out around ~1.5s after the re-archive, and fleet discovery
+    // runs once per second: the session must stay archived under the newer token.
+    tokio::time::sleep(Duration::from_millis(2800)).await;
+    let mid = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(
+        mid["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .all(|session| session["session_key"] != "local:0simsnappy"),
+        "older worker must not release the newer stopping archive"
+    );
+    let entry = mid["archived_recent"]
+        .as_array()
+        .expect("archived_recent")
+        .iter()
+        .find(|entry| entry["session_key"] == "local:0simsnappy")
+        .expect("archived entry");
+    assert_eq!(entry["undo_token"], second_token.as_str());
+    assert_eq!(entry["stop_outcome"], "stopping");
 
     drop(core);
     handle.shutdown().await;

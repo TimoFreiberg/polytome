@@ -1,8 +1,9 @@
 //! Shared two-stage archive risk evaluation and host-verified daemon shutdown.
 //!
-//! Both [`crate::FleetManager`] and `pt-core::Core` route through
-//! [`execute_archive_decision`] and [`terminate_and_verify_daemon`] so tests against
-//! `pt-fleet` and live RPC calls through `pt-core` exercise the exact same state machine.
+//! [`crate::FleetManager`] routes through [`execute_archive_decision`], while
+//! `pt-core::Core` shares [`terminate_and_verify_daemon`] after accepting an archive
+//! optimistically so tests against `pt-fleet` and live RPC calls through `pt-core`
+//! exercise the same state machine.
 
 use std::future::Future;
 use std::path::Path;

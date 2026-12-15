@@ -40,6 +40,8 @@ export type DesktopNotificationEvent = {
   tag: string;
 };
 import {
+  type ArchiveOutcome,
+  type ArchiveSettledEvent,
   type Client,
   type ClientStoreNamespace,
   type DraftDestination,
@@ -255,10 +257,95 @@ export async function live(): Promise<Live> {
     hosts: HostSummary[];
   }>({ sessions: [], archive: [], hosts: [] });
   // Sessions whose archive RPC is still in flight: fleet updates must not resurrect
-  // them as rows while the backend is shutting the daemon down.
-  const pendingArchiveIds = new Set<string>();
-  const withoutPendingArchives = (sessions: SessionSummary[]) =>
-    sessions.filter((s) => !pendingArchiveIds.has(s.session_key));
+  // them as rows while the backend is shutting the daemon down, unless the backend
+  // already restored the row with a shutdown failure.
+  type PendingArchive = {
+    opId: number;
+    failedDetail?: string;
+    restoredSession?: SessionSummary;
+  };
+  type StoppingArchive = { undoToken: string; title: string };
+  const pendingArchives = new Map<string, PendingArchive>();
+  const stoppingArchives = new Map<string, StoppingArchive>();
+  let nextArchiveOpId = 1;
+  let archiveSettledCb: ((event: ArchiveSettledEvent) => void) | undefined;
+
+  const isShutdownFailureSession = (s: SessionSummary): boolean =>
+    !!s.archive_risk?.at_risk_items?.some((item) =>
+      item.toLowerCase().includes("shutdown unconfirmed"),
+    ) || !!s.activity?.discreet_error;
+
+  const shutdownFailureDetail = (s: SessionSummary): string => {
+    if (s.activity?.discreet_error) return s.activity.discreet_error;
+    const item = s.archive_risk?.at_risk_items?.find((entry) =>
+      entry.toLowerCase().includes("shutdown unconfirmed"),
+    );
+    return item ?? "Session shutdown could not be verified.";
+  };
+
+  const reconcileFleetUpdate = (
+    rawSessions: SessionSummary[],
+    rawArchive: ArchivedSessionEntry[],
+  ) => {
+    const archive = rawArchive ?? [];
+    const archiveByToken = new Map(archive.map((x) => [x.undo_token, x]));
+    const stoppingOrStoppedKeys = new Set(
+      archive
+        .filter(
+          (x) =>
+            x.stop_outcome === "stopping" || x.stop_outcome === "stopped",
+        )
+        .map((x) => x.session_key),
+    );
+
+    const sessions: SessionSummary[] = [];
+    for (const s of rawSessions ?? []) {
+      const pending = pendingArchives.get(s.session_key);
+      if (pending) {
+        if (
+          isShutdownFailureSession(s) &&
+          !stoppingOrStoppedKeys.has(s.session_key)
+        ) {
+          pending.failedDetail = shutdownFailureDetail(s);
+          pending.restoredSession = s;
+          sessions.push(s);
+        }
+        continue;
+      }
+      const stopping = stoppingArchives.get(s.session_key);
+      if (stopping) {
+        const entry = archiveByToken.get(stopping.undoToken);
+        if (entry) continue;
+        if (!isShutdownFailureSession(s)) continue;
+      }
+      sessions.push(s);
+    }
+
+    const settled: ArchiveSettledEvent[] = [];
+    for (const [id, stopping] of [...stoppingArchives.entries()]) {
+      const entry = archiveByToken.get(stopping.undoToken);
+      if (entry && entry.stop_outcome === "stopped") {
+        stoppingArchives.delete(id);
+        settled.push({ id, status: "stopped", undoToken: stopping.undoToken });
+        continue;
+      }
+      if (!entry) {
+        const failed = (rawSessions ?? []).find((s) => s.session_key === id);
+        if (failed && isShutdownFailureSession(failed)) {
+          stoppingArchives.delete(id);
+          settled.push({
+            id,
+            status: "failed",
+            detail: shutdownFailureDetail(failed),
+          });
+        }
+      }
+    }
+    return { sessions, archive, settled };
+  };
+  const notifyArchiveSettled = (settled: ArchiveSettledEvent[]) => {
+    for (const event of settled) archiveSettledCb?.(event);
+  };
   const [active, select] = createSignal("");
   const replace = (id: string, v: SessionViewSnapshot) =>
     set(id, reconcile(v, { key: null, merge: true }));
@@ -598,20 +685,26 @@ export async function live(): Promise<Live> {
 
         const bootPromise = rpcRef({ type: "get_bootstrap" }).then((res) => {
           if (lagNeedsRerun) return;
+          let settled: ArchiveSettledEvent[] = [];
           batch(() => {
             if (fleetEventEpoch === fleetStart) {
-              const sessions = withoutPendingArchives(res.sessions ?? []);
-              observeSessionNotifications(sessions, false);
+              const fleet = reconcileFleetUpdate(
+                res.sessions ?? [],
+                res.archived_recent ?? [],
+              );
+              settled = fleet.settled;
+              observeSessionNotifications(fleet.sessions, false);
               update(
                 "sessions",
-                reconcile(sessions, { key: "session_key" }),
+                reconcile(fleet.sessions, { key: "session_key" }),
               );
-              update("archive", res.archived_recent ?? []);
+              update("archive", fleet.archive);
             }
             if (hostsEventEpoch === hostsStart) {
               update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
             }
           });
+          notifyArchiveSettled(settled);
         });
 
         const subPromise =
@@ -668,10 +761,14 @@ export async function live(): Promise<Live> {
     }
     if (e.type === "sessions_updated") {
       fleetEventEpoch += 1;
-      const sessions = withoutPendingArchives(e.sessions ?? []);
-      observeSessionNotifications(sessions, false);
-      update("sessions", reconcile(sessions, { key: "session_key" }));
-      update("archive", e.archived_recent ?? []);
+      const fleet = reconcileFleetUpdate(
+        e.sessions ?? [],
+        e.archived_recent ?? [],
+      );
+      observeSessionNotifications(fleet.sessions, false);
+      update("sessions", reconcile(fleet.sessions, { key: "session_key" }));
+      update("archive", fleet.archive);
+      notifyArchiveSettled(fleet.settled);
       return;
     }
     if (e.type === "prompt_acknowledged") {
@@ -697,10 +794,13 @@ export async function live(): Promise<Live> {
     await call({ type: "open_external_url", url });
   });
   const boot = await call({ type: "get_bootstrap" });
-  const bootSessions = withoutPendingArchives(boot.sessions ?? []);
-  observeSessionNotifications(bootSessions, true);
-  update("sessions", bootSessions);
-  update("archive", boot.archived_recent ?? []);
+  const bootFleet = reconcileFleetUpdate(
+    boot.sessions ?? [],
+    boot.archived_recent ?? [],
+  );
+  observeSessionNotifications(bootFleet.sessions, true);
+  update("sessions", bootFleet.sessions);
+  update("archive", bootFleet.archive);
   update("hosts", boot.hosts ?? []);
   hydrateClientStore(boot.client_store);
   refreshUnsentDraftFlags();
@@ -938,6 +1038,9 @@ export async function live(): Promise<Live> {
     },
     onNotificationFocus: (cb) => {
       notificationFocusCb = cb;
+    },
+    onArchiveSettled: (cb) => {
+      archiveSettledCb = cb;
     },
     rename: async (sessionKey, title) => {
       const cleaned = title.trim();
@@ -1304,7 +1407,7 @@ export async function live(): Promise<Live> {
       const res = await call({ type: "configure_ssh_hosts", hosts });
       update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
     },
-    archive: async (id, confirmed) => {
+    archive: async (id, confirmed): Promise<ArchiveOutcome> => {
       if (id.startsWith("new:")) {
         const draft = drafts().find((d) => d.id === id);
         if (draft && draft.launching) throw Error("Session is still starting.");
@@ -1312,12 +1415,13 @@ export async function live(): Promise<Live> {
         setDrafts(next);
         removeDraftStorage(id);
         persistDraftSessions(next);
-        return;
+        return "stopped";
       }
       // Drop the row before the RPC so archived sessions leave the sidebar immediately,
-      // even when the daemon takes a while to shut down. Keep the id pending so in-flight
+      // even when the daemon takes a while to shut down. Keep the op pending so in-flight
       // fleet updates cannot resurrect the row before the RPC settles.
-      pendingArchiveIds.add(id);
+      const opId = nextArchiveOpId++;
+      pendingArchives.set(id, { opId });
       const removedIndex = rows.sessions.findIndex((x) => x.session_key === id);
       const removed = removedIndex >= 0 ? rows.sessions[removedIndex] : undefined;
       if (removedIndex >= 0)
@@ -1325,18 +1429,18 @@ export async function live(): Promise<Live> {
           sessions.filter((x) => x.session_key !== id),
         );
       const restore = (fallback?: SessionSummary) => {
-        pendingArchiveIds.delete(id);
-        const summary = fallback ?? removed;
+        const pending = pendingArchives.get(id);
+        const summary = fallback ?? pending?.restoredSession ?? removed;
+        if (pending && pending.opId === opId) pendingArchives.delete(id);
         if (!summary) return;
-        update("sessions", (sessions) =>
-          sessions.some((x) => x.session_key === id)
-            ? sessions
-            : [
-                ...sessions.slice(0, removedIndex),
-                summary,
-                ...sessions.slice(removedIndex),
-              ],
-        );
+        update("sessions", (sessions) => {
+          if (sessions.some((x) => x.session_key === id)) return sessions;
+          const at =
+            removedIndex >= 0
+              ? Math.min(removedIndex, sessions.length)
+              : sessions.length;
+          return [...sessions.slice(0, at), summary, ...sessions.slice(at)];
+        });
       };
       let entry: ArchiveSessionResponse;
       try {
@@ -1346,34 +1450,70 @@ export async function live(): Promise<Live> {
           confirmed_active_work: confirmed,
         });
       } catch (err) {
+        const pending = pendingArchives.get(id);
+        if (pending?.opId === opId && pending.failedDetail) {
+          pendingArchives.delete(id);
+          if (
+            pending.restoredSession &&
+            !rows.sessions.some((x) => x.session_key === id)
+          )
+            update("sessions", (sessions) => [
+              ...sessions,
+              pending.restoredSession!,
+            ]);
+          throw Error(pending.failedDetail);
+        }
         restore();
         throw err;
+      }
+      const pending = pendingArchives.get(id);
+      if (pending?.opId === opId && pending.failedDetail) {
+        // A failure fleet update arrived before the archive reply: keep the restored
+        // row and never insert the stale `stopping` archive entry.
+        pendingArchives.delete(id);
+        if (
+          pending.restoredSession &&
+          !rows.sessions.some((x) => x.session_key === id)
+        )
+          update("sessions", (sessions) => [
+            ...sessions,
+            pending.restoredSession!,
+          ]);
+        throw Error(pending.failedDetail);
       }
       if (!entry.accepted) {
         restore(entry.session);
         throw Error("Session became active. Retry to confirm.");
       }
-      pendingArchiveIds.delete(id);
+      if (pendingArchives.get(id)?.opId === opId) pendingArchives.delete(id);
       // Keep concurrent archives from resurrecting each other's rows: remove only this
       // session and let `sessions_updated` reconcile the authoritative list.
       update("sessions", (sessions) =>
         sessions.filter((x) => x.session_key !== id),
       );
-      // Preserve archive entries for other still-pending archives that a stale response
-      // may not include yet.
+      // Preserve archive entries for other still-pending or stopping archives that a
+      // stale response may not include yet.
       const incoming = entry.archived_recent;
       const incomingKeys = new Set(incoming.map((x) => x.session_key));
+      const preserveKeys = new Set([
+        ...pendingArchives.keys(),
+        ...stoppingArchives.keys(),
+      ]);
       const keptPending = rows.archive.filter(
         (x) =>
-          pendingArchiveIds.has(x.session_key) &&
+          preserveKeys.has(x.session_key) &&
           !incomingKeys.has(x.session_key),
       );
       update("archive", [...keptPending, ...incoming]);
-      if (
-        entry.archived.stop_outcome !== "stopped" &&
-        entry.archived.stop_outcome !== "stopping"
-      )
-        throw Error(entry.archived.stop_detail || entry.archived.stop_outcome);
+      if (entry.archived.stop_outcome === "stopping") {
+        stoppingArchives.set(id, {
+          undoToken: entry.archived.undo_token,
+          title: entry.archived.title || removed?.title || id,
+        });
+        return "stopping";
+      }
+      if (entry.archived.stop_outcome === "stopped") return "stopped";
+      throw Error(entry.archived.stop_detail || entry.archived.stop_outcome);
     },
     restore: async (id) => {
       const x = rows.archive.find((a) => a.session_key === id);
@@ -1382,10 +1522,11 @@ export async function live(): Promise<Live> {
         type: "undo_archive_session",
         undo_token: x.undo_token,
       });
+      const stopping = stoppingArchives.get(id);
+      if (stopping && stopping.undoToken === x.undo_token)
+        stoppingArchives.delete(id);
       update({
-        sessions: r.sessions.filter(
-          (s) => !pendingArchiveIds.has(s.session_key),
-        ),
+        sessions: r.sessions.filter((s) => !pendingArchives.has(s.session_key)),
         archive: r.archived_recent,
       });
     },

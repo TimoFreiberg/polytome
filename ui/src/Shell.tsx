@@ -110,6 +110,7 @@ export function Shell(p: {
   ) => JSX.Element;
 }) {
   const c = p.client,
+    asyncArchiveFailures = new Map<string, string>(),
     [id, choose] = createSignal(local("last", "")),
     [fold, setFold] = createSignal(local<string[]>("fold", [])),
     [side, toggle] = createSignal(true),
@@ -479,21 +480,24 @@ export function Shell(p: {
       "";
     clear();
     stop(targets[0].id);
+    targets.forEach((toolTarget) => asyncArchiveFailures.delete(toolTarget.id));
     // Each call drops its own row before its first await, so the sidebar empties right away
     // even when a daemon is slow to shut down.
     const archival = targets.map((target) =>
       c.archive(target.id, authorizedIds.has(target.id)),
     );
     if (wasCurrentRemoved) go(fallbackNext);
-    let archivedCount = 0;
-    let lastArchivedId = "";
+    let acceptedCount = 0;
+    let stoppingCount = 0;
+    let lastAcceptedId = "";
     let firstError = "";
     try {
       const results = await Promise.allSettled(archival);
       results.forEach((result, index) => {
         if (result.status === "fulfilled") {
-          archivedCount += 1;
-          lastArchivedId = targets[index].id;
+          acceptedCount += 1;
+          lastAcceptedId = targets[index].id;
+          if (result.value === "stopping") stoppingCount += 1;
         } else if (!firstError) {
           firstError = String(result.reason);
         }
@@ -509,22 +513,41 @@ export function Shell(p: {
       ) {
         go(fallbackNext);
       }
+      const failedTarget = targets.find((t) =>
+        asyncArchiveFailures.has(t.id),
+      );
       if (firstError) {
         note(
           "Archived " +
-            archivedCount +
+            acceptedCount +
             "/" +
             targets.length +
             " sessions. " +
             firstError,
           10000,
         );
-      } else if (archivedCount === 1) {
-        const only = targets.find((t) => t.id === lastArchivedId);
-        note("Archived “" + (only?.title || "session") + "”");
-        allow(lastArchivedId);
-      } else if (archivedCount > 1) {
-        note("Archived " + archivedCount + " sessions");
+      } else if (failedTarget) {
+        note(
+          "Could not stop “" +
+            (failedTarget.title || "session") +
+            "”. " +
+            asyncArchiveFailures.get(failedTarget.id),
+          10000,
+        );
+      } else if (acceptedCount === 1) {
+        const only = targets.find((t) => t.id === lastAcceptedId);
+        if (stoppingCount === 1) {
+          note("Stopping and archiving “" + (only?.title || "session") + "”...");
+        } else {
+          note("Archived “" + (only?.title || "session") + "”");
+        }
+        allow(lastAcceptedId);
+      } else if (acceptedCount > 1) {
+        note(
+          stoppingCount > 0
+            ? "Stopping and archiving " + acceptedCount + " sessions..."
+            : "Archived " + acceptedCount + " sessions",
+        );
       }
     } finally {
       stop("");
@@ -631,6 +654,7 @@ export function Shell(p: {
     const confirmed = confirm()?.id === x.id;
     clear();
     stop(x.id);
+    asyncArchiveFailures.delete(x.id);
     const was = current()?.id === x.id,
       rows = c.sessions(),
       idx = rows.findIndex((r) => r.id === x.id);
@@ -642,8 +666,12 @@ export function Shell(p: {
     const archival = c.archive(x.id, confirmed);
     if (was) go(next ?? "");
     try {
-      await archival;
-      note("Archived “" + x.title + "”");
+      const outcome = await archival;
+      if (outcome === "stopping") {
+        note("Stopping and archiving “" + x.title + "”...");
+      } else {
+        note("Archived “" + x.title + "”");
+      }
       allow(x.id);
     } catch (e) {
       note("Could not archive “" + x.title + "”. " + String(e), 10000);
@@ -1225,6 +1253,22 @@ export function Shell(p: {
         persist("fold", nextFold);
       }
       go(targetId);
+    });
+    c.onArchiveSettled?.((event) => {
+      if (event.status === "stopped") {
+        asyncArchiveFailures.delete(event.id);
+        if (undo() === event.id) {
+          const title =
+            c.archived().find((a) => a.id === event.id)?.title || "session";
+          note("Archived “" + title + "”");
+          allow(event.id);
+        }
+        return;
+      }
+      asyncArchiveFailures.set(event.id, event.detail);
+      const title =
+        c.sessions().find((s) => s.id === event.id)?.title || "session";
+      note("Could not stop “" + title + "”. " + event.detail, 10000);
     });
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);

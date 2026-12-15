@@ -5939,11 +5939,405 @@ test("REQ-030: pending archive id is not resurrected by in-flight sessions_updat
   await expect(p.locator(".session")).toContainText("Other Work");
   await expect(p.locator(".session")).not.toContainText("Stopped Shell");
 
-  // `stopping` is an immediate UI success (no error toast).
-  await expect(p.locator(".toast")).toContainText("Archived “Stopped Shell”", {
-    timeout: 4000,
-  });
+  // `stopping` is an immediate acceptance, not final archive success.
+  await expect(p.locator(".toast")).toContainText(
+    "Stopping and archiving “Stopped Shell”...",
+    { timeout: 4000 },
+  );
   await expect(p.locator(".toast")).not.toContainText("Could not archive");
+  await expect(p.locator(".toast")).not.toContainText("Archived “");
+  await expect(p.locator(".toast").getByRole("button", { name: "Undo" })).toBeVisible();
   await expect(p.locator(".session")).toHaveCount(1);
   await expect(p.locator(".session")).toContainText("Other Work");
+});
+
+async function recordToasts(p: Page) {
+  await p.evaluate(() => {
+    const seen: string[] = [];
+    (window as unknown as { __toasts?: string[] }).__toasts = seen;
+    let last = "";
+    const capture = () => {
+      const text = document.querySelector(".toast")?.textContent?.trim() ?? "";
+      if (text && text !== last) {
+        last = text;
+        seen.push(text);
+      }
+    };
+    new MutationObserver(capture).observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    capture();
+  });
+}
+
+async function recordedToasts(p: Page): Promise<string[]> {
+  return p.evaluate(
+    () => (window as unknown as { __toasts?: string[] }).__toasts ?? [],
+  );
+}
+
+test("REQ-031: archive failure update before stopping reply keeps restored row and drops stale archive entry", async ({
+  page: p,
+}) => {
+  const detail = "daemon still responds to /health after terminate";
+  const target = {
+    ...session,
+    session_key: "local:flaky",
+    session_id: "flaky",
+    title: "Flaky Shell",
+    lifecycle: "stopped",
+  };
+  const other = {
+    ...session,
+    session_key: "local:other",
+    session_id: "other",
+    title: "Other Work",
+    lifecycle: "live",
+  };
+  const failedTarget = {
+    ...target,
+    lifecycle: "live",
+    activity: { discreet_error: detail },
+    archive_risk: {
+      requires_double_confirm: true,
+      at_risk_items: ["shutdown unconfirmed (" + detail + ")"],
+    },
+  };
+  let emit = (_event: unknown) => {};
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [target, other],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      if (req.type === "archive_session") {
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [failedTarget, other],
+            archived_recent: [],
+          });
+        }, 900);
+        setTimeout(() => {
+          const archivedEntry = {
+            undo_token: "u-flaky",
+            session_key: target.session_key,
+            host_id: "local",
+            session_id: target.session_id,
+            project_path: "/work/atlas",
+            project_name: "atlas",
+            title: target.title,
+            archived_at_ms: Date.now(),
+            stop_outcome: "stopping",
+          };
+          reply({
+            accepted: true,
+            archived: archivedEntry,
+            sessions: [other],
+            archived_recent: [archivedEntry],
+          });
+        }, 1500);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await p
+    .locator(".session button.fill", { hasText: "Flaky Shell" })
+    .click();
+  await expect(p.locator(".session.chosen")).toContainText("Flaky Shell");
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator(".session", { hasText: "Flaky Shell" })).toHaveCount(0);
+
+  // The failure update restores the row while the archive RPC is still pending.
+  await expect(p.locator(".session", { hasText: "Flaky Shell" })).toHaveCount(1, {
+    timeout: 1400,
+  });
+  await expect(
+    p.locator(".session", { hasText: "Flaky Shell" }).locator(".error"),
+  ).toBeVisible();
+  // The late stopping reply must not overwrite the failure with success.
+  await expect(p.locator(".toast")).toContainText(
+    "Could not archive “Flaky Shell”.",
+    { timeout: 4000 },
+  );
+  await expect(p.locator(".toast")).toContainText(detail);
+  await expect(p.locator(".toast")).not.toContainText("Stopping and archiving");
+  await expect(p.locator(".session", { hasText: "Flaky Shell" })).toHaveCount(1);
+  await expect(p.locator(".toast").getByRole("button", { name: "Undo" })).toHaveCount(
+    0,
+  );
+  await p.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(p.getByRole("dialog")).toBeVisible();
+  await expect(p.getByRole("dialog")).not.toContainText("Recently archived");
+  await expect(p.getByRole("dialog")).not.toContainText("Flaky Shell");
+});
+
+test("REQ-031: archive failure update after stopping reply clears success toast and shows failure", async ({
+  page: p,
+}) => {
+  const detail = "daemon still responds to /health after terminate";
+  const target = {
+    ...session,
+    session_key: "local:flaky",
+    session_id: "flaky",
+    title: "Flaky Shell",
+    lifecycle: "stopped",
+  };
+  const other = {
+    ...session,
+    session_key: "local:other",
+    session_id: "other",
+    title: "Other Work",
+    lifecycle: "live",
+  };
+  const failedTarget = {
+    ...target,
+    lifecycle: "live",
+    activity: { discreet_error: detail },
+    archive_risk: {
+      requires_double_confirm: true,
+      at_risk_items: ["shutdown unconfirmed (" + detail + ")"],
+    },
+  };
+  let emit = (_event: unknown) => {};
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [target, other],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      if (req.type === "archive_session") {
+        setTimeout(() => {
+          const archivedEntry = {
+            undo_token: "u-flaky",
+            session_key: target.session_key,
+            host_id: "local",
+            session_id: target.session_id,
+            project_path: "/work/atlas",
+            project_name: "atlas",
+            title: target.title,
+            archived_at_ms: Date.now(),
+            stop_outcome: "stopping",
+          };
+          reply({
+            accepted: true,
+            archived: archivedEntry,
+            sessions: [other],
+            archived_recent: [archivedEntry],
+          });
+        }, 1500);
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [failedTarget, other],
+            archived_recent: [],
+          });
+        }, 1800);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await recordToasts(p);
+  await p
+    .locator(".session button.fill", { hasText: "Flaky Shell" })
+    .click();
+  await expect(p.locator(".session.chosen")).toContainText("Flaky Shell");
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator(".session", { hasText: "Flaky Shell" })).toHaveCount(0);
+  await expect(p.locator(".toast")).toContainText(
+    "Could not stop “Flaky Shell”. " + detail,
+    { timeout: 4000 },
+  );
+  await expect(p.locator(".toast").getByRole("button", { name: "Undo" })).toHaveCount(
+    0,
+  );
+  await expect(p.locator(".session", { hasText: "Flaky Shell" })).toHaveCount(1);
+  await expect(
+    p.locator(".session", { hasText: "Flaky Shell" }).locator(".error"),
+  ).toBeVisible();
+  const toasts = await recordedToasts(p);
+  const stoppingIndex = toasts.findIndex((t) =>
+    t.includes("Stopping and archiving “Flaky Shell”..."),
+  );
+  const failureIndex = toasts.findIndex((t) =>
+    t.includes("Could not stop “Flaky Shell”."),
+  );
+  expect(stoppingIndex).toBeGreaterThanOrEqual(0);
+  expect(toasts.some((t) => t.includes("Stopping and archiving") && t.includes("Undo"))).toBe(
+    true,
+  );
+  expect(failureIndex).toBeGreaterThan(stoppingIndex);
+  expect(toasts.some((t) => t.includes("Archived “Flaky Shell”"))).toBe(false);
+});
+
+test("REQ-031: mixed batch archive surfaces the failed session instead of a blanket success", async ({
+  page: p,
+}) => {
+  const detail = "daemon still responds to /health after terminate";
+  const good = {
+    ...session,
+    session_key: "local:good",
+    session_id: "good",
+    title: "Good Shell",
+    lifecycle: "stopped",
+  };
+  const bad = {
+    ...session,
+    session_key: "local:bad",
+    session_id: "bad",
+    title: "Bad Shell",
+    lifecycle: "stopped",
+  };
+  const other = {
+    ...session,
+    session_key: "local:other",
+    session_id: "other",
+    title: "Other Work",
+    lifecycle: "live",
+  };
+  const failedBad = {
+    ...bad,
+    lifecycle: "live",
+    activity: { discreet_error: detail },
+    archive_risk: {
+      requires_double_confirm: true,
+      at_risk_items: ["shutdown unconfirmed (" + detail + ")"],
+    },
+  };
+  const goodEntry = {
+    undo_token: "u-good",
+    session_key: good.session_key,
+    host_id: "local",
+    session_id: good.session_id,
+    project_path: "/work/atlas",
+    project_name: "atlas",
+    title: good.title,
+    archived_at_ms: Date.now(),
+    stop_outcome: "stopped",
+  };
+  const badEntry = {
+    undo_token: "u-bad",
+    session_key: bad.session_key,
+    host_id: "local",
+    session_id: bad.session_id,
+    project_path: "/work/atlas",
+    project_name: "atlas",
+    title: bad.title,
+    archived_at_ms: Date.now(),
+    stop_outcome: "stopping",
+  };
+  let emit = (_event: unknown) => {};
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [good, bad, other],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({ ...view, session_key: req.session_key });
+        return;
+      }
+      if (req.type === "archive_session") {
+        if (req.session_key === good.session_key) {
+          reply({
+            accepted: true,
+            archived: goodEntry,
+            sessions: [bad, other],
+            archived_recent: [goodEntry],
+          });
+          return;
+        }
+        setTimeout(() => {
+          reply({
+            accepted: true,
+            archived: badEntry,
+            sessions: [other],
+            archived_recent: [badEntry, goodEntry],
+          });
+        }, 600);
+        setTimeout(() => {
+          emit({
+            type: "sessions_updated",
+            sessions: [failedBad, other],
+            archived_recent: [goodEntry],
+          });
+        }, 900);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await recordToasts(p);
+  await p.locator(".session button.fill", { hasText: "Good Shell" }).click();
+  await p
+    .locator(".session button.fill", { hasText: "Bad Shell" })
+    .click({ modifiers: ["Shift"] });
+  await expect(p.locator(".session.selected")).toHaveCount(2);
+  await p.locator(".session", { hasText: "Bad Shell" }).click({ button: "right" });
+  await p.getByRole("menuitem", { name: "Archive 2 sessions" }).click();
+  await expect(p.locator(".toast")).toContainText(
+    "Could not stop “Bad Shell”. " + detail,
+    { timeout: 4000 },
+  );
+  await expect(p.locator(".toast")).not.toContainText("Archived 2 sessions");
+  await expect(p.locator(".session", { hasText: "Good Shell" })).toHaveCount(0);
+  await expect(p.locator(".session", { hasText: "Bad Shell" })).toHaveCount(1);
+  await expect(
+    p.locator(".session", { hasText: "Bad Shell" }).locator(".error"),
+  ).toBeVisible();
+  const toasts = await recordedToasts(p);
+  expect(toasts.some((t) => t.includes("Archived 2 sessions"))).toBe(false);
+  expect(toasts.some((t) => t.includes("Stopping and archiving 2 sessions"))).toBe(
+    true,
+  );
+  await p.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(p.getByRole("dialog")).toBeVisible();
+  await expect(p.getByRole("dialog")).toContainText("Recently archived");
+  await expect(p.getByRole("dialog")).toContainText("Good Shell");
+  await expect(p.getByRole("dialog")).not.toContainText("Bad Shell");
 });

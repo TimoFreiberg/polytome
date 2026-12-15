@@ -100,6 +100,7 @@ export function demo(): Client {
         ),
       );
       update([...hidden(), id]);
+      return "stopped" as const;
     },
     restore: async (id) => update(hidden().filter((i) => i !== id)),
     start: async (path, host) => {

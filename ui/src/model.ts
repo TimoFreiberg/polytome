@@ -60,10 +60,15 @@ export type ClientStoreNamespace =
   | "prompt_drafts"
   | "interview_drafts"
   | "view_strips";
+export type ArchiveOutcome = "stopping" | "stopped";
+export type ArchiveSettledEvent =
+  | { id: string; status: "stopped"; undoToken: string }
+  | { id: string; status: "failed"; detail: string };
 export interface Client {
   sessions: () => Session[];
-  archive: (id: string, confirmed: boolean) => Promise<void>;
+  archive: (id: string, confirmed: boolean) => Promise<ArchiveOutcome>;
   restore: (id: string) => Promise<void>;
+  onArchiveSettled?: (cb: (event: ArchiveSettledEvent) => void) => void;
   archived: () => Session[];
   start: (path: string, host: string) => Promise<string>;
   createDraft?: (dest: DraftDestination) => string;

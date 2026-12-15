@@ -158,7 +158,7 @@ impl Core {
                 order: initial_order,
                 sessions: HashMap::new(),
                 bg_trackers: HashMap::new(),
-                stopping_sessions: HashSet::new(),
+                stopping_sessions: HashMap::new(),
                 archived_recent: Vec::new(),
                 archived_runtimes: HashMap::new(),
                 ssh_hosts,
@@ -329,8 +329,9 @@ struct FleetState {
     sessions: HashMap<String, SessionRuntime>,
     bg_trackers: HashMap<String, BackgroundTracker>,
     /// Sessions whose archive was accepted optimistically and whose daemon shutdown is
-    /// still being verified in the background. Fleet discovery must not resurrect them.
-    stopping_sessions: HashSet<String>,
+    /// still being verified in the background, mapped to the undo token of the archive
+    /// operation that owns the shutdown. Fleet discovery must not resurrect them.
+    stopping_sessions: HashMap<String, String>,
     archived_recent: Vec<ArchivedSessionEntry>,
     archived_runtimes: HashMap<String, SessionRuntime>,
     ssh_hosts: Vec<SshHostConfig>,
@@ -353,6 +354,36 @@ impl FleetState {
         self.sessions.remove(key);
         self.bg_trackers.remove(key);
         self.order.retain(|existing| existing != key);
+    }
+
+    fn stopping_owned_by(&self, key: &str, undo_token: &str) -> bool {
+        self.stopping_sessions.get(key).map(String::as_str) == Some(undo_token)
+    }
+
+    fn clear_stopping_if_owned(&mut self, key: &str, undo_token: &str) {
+        if self.stopping_owned_by(key, undo_token) {
+            self.stopping_sessions.remove(key);
+        }
+    }
+
+    fn remove_session_and_archive(
+        &mut self,
+        session_key: &str,
+        archived: ArchivedSessionEntry,
+        undo_token: String,
+        runtime: SessionRuntime,
+        stopping: bool,
+    ) {
+        let removed = self.sessions.remove(session_key);
+        self.bg_trackers.remove(session_key);
+        self.order.retain(|key| key != session_key);
+        if stopping {
+            self.stopping_sessions
+                .insert(session_key.to_string(), undo_token.clone());
+        }
+        self.archived_recent.insert(0, archived);
+        self.archived_runtimes
+            .insert(undo_token, removed.unwrap_or(runtime));
     }
 
     fn purge_archived_recent_for_key(&mut self, key: &str) {
@@ -1146,7 +1177,7 @@ async fn commit_scope_and_collect_polls(
         let is_live = runtime.summary.lifecycle == SessionLifecycleState::Live;
         let sig = daemon_signature(&runtime);
 
-        if fleet.stopping_sessions.contains(&key) {
+        if fleet.stopping_sessions.contains_key(&key) {
             continue;
         }
 
@@ -3301,7 +3332,7 @@ fn spawn_archive_terminate(
             ArchiveDecision::ArchivedStopped => {
                 let updated = {
                     let mut fleet = inner.fleet.lock().await;
-                    fleet.stopping_sessions.remove(&session_key);
+                    fleet.clear_stopping_if_owned(&session_key, &undo_token);
                     if let Some(entry) = fleet
                         .archived_recent
                         .iter_mut()
@@ -3330,12 +3361,28 @@ fn spawn_archive_terminate(
                 detail,
             } => {
                 let mut fleet = inner.fleet.lock().await;
-                fleet.stopping_sessions.remove(&session_key);
+                if let Some(owner) = fleet.stopping_sessions.get(&session_key) {
+                    if owner != &undo_token {
+                        return;
+                    }
+                }
+                fleet.clear_stopping_if_owned(&session_key, &undo_token);
                 let Some(position) = fleet
                     .archived_recent
                     .iter()
                     .position(|entry| entry.undo_token == undo_token)
                 else {
+                    // The archive was undone while shutdown verification was still running.
+                    // Surface the failure on the restored session when it is the same daemon.
+                    if let Some(existing) = fleet.sessions.get_mut(&session_key) {
+                        if daemon_signature(existing) == archived_sig {
+                            existing.summary.activity.discreet_error = Some(detail.clone());
+                            existing.summary.archive_risk = ArchiveRiskSummary {
+                                requires_double_confirm: true,
+                                at_risk_items: vec![format!("shutdown unconfirmed ({detail})")],
+                            };
+                        }
+                    }
                     drop(fleet);
                     inner.emit_sessions_updated().await;
                     return;
@@ -3366,7 +3413,12 @@ fn spawn_archive_terminate(
             }
             ArchiveDecision::RejectUnconfirmed { .. } => {
                 let mut fleet = inner.fleet.lock().await;
-                fleet.stopping_sessions.remove(&session_key);
+                if fleet.stopping_sessions.contains_key(&session_key)
+                    && !fleet.stopping_owned_by(&session_key, &undo_token)
+                {
+                    return;
+                }
+                fleet.clear_stopping_if_owned(&session_key, &undo_token);
                 drop(fleet);
                 inner.emit_sessions_updated().await;
             }
@@ -3460,13 +3512,13 @@ async fn archive_session(
     if !daemon_present {
         let (response, persist_result) = {
             let mut fleet = inner.fleet.lock().await;
-            let removed = fleet.sessions.remove(session_key);
-            fleet.bg_trackers.remove(session_key);
-            fleet.order.retain(|key| key != session_key);
-            fleet.archived_recent.insert(0, archived.clone());
-            fleet
-                .archived_runtimes
-                .insert(undo_token, removed.unwrap_or(runtime.clone()));
+            fleet.remove_session_and_archive(
+                session_key,
+                archived.clone(),
+                undo_token,
+                runtime.clone(),
+                false,
+            );
             let persist_res = inner
                 .membership
                 .lock()
@@ -3502,14 +3554,13 @@ async fn archive_session(
 
     let response = {
         let mut fleet = inner.fleet.lock().await;
-        let removed = fleet.sessions.remove(session_key);
-        fleet.bg_trackers.remove(session_key);
-        fleet.order.retain(|key| key != session_key);
-        fleet.stopping_sessions.insert(session_key.to_string());
-        fleet.archived_recent.insert(0, archived.clone());
-        fleet
-            .archived_runtimes
-            .insert(undo_token.clone(), removed.unwrap_or(runtime.clone()));
+        fleet.remove_session_and_archive(
+            session_key,
+            archived.clone(),
+            undo_token.clone(),
+            runtime.clone(),
+            true,
+        );
         ArchiveSessionResponse::Accepted {
             archived,
             sessions: fleet.sessions_vec(),
@@ -3558,7 +3609,7 @@ async fn undo_archive_session(
             ));
         }
         let entry = fleet.archived_recent.remove(position);
-        fleet.stopping_sessions.remove(&target_key);
+        fleet.clear_stopping_if_owned(&target_key, undo_token);
         let mut runtime = fleet
             .archived_runtimes
             .remove(undo_token)
@@ -3569,7 +3620,15 @@ async fn undo_archive_session(
         runtime.summary.project_path = entry.project_path.clone();
         runtime.summary.project_name = entry.project_name.clone();
         runtime.summary.title = entry.title.clone();
-        runtime.summary.lifecycle = SessionLifecycleState::Stopped;
+        match entry.stop_outcome {
+            ArchiveStopOutcome::Stopped => {
+                runtime.summary.lifecycle = SessionLifecycleState::Stopped;
+            }
+            ArchiveStopOutcome::Stopping => {
+                runtime.summary.lifecycle = SessionLifecycleState::Live;
+            }
+            _ => {}
+        }
         runtime.summary.activity = empty_activity();
         runtime.summary.warm_cache = WarmCacheStatus::UnknownOrCold { pause_reason: None };
         runtime.summary.archive_risk = empty_risk();
