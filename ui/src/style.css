@@ -78,6 +78,7 @@ body {
   z-index: 6;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   height: var(--chromeH);
   padding: 0 8px;
   background: var(--rail);
@@ -406,15 +407,11 @@ small svg.lucide {
   flex: none;
   width: 48px;
   color: var(--mut);
-  padding: 0 7px;
+  padding: 8px 7px 10px;
   gap: 3px;
 }
 .drawer.full {
   width: 207px;
-}
-.drawer > .bar {
-  padding: 0;
-  border-bottom: 0;
 }
 .drawer-session-id {
   font-size: 12px;

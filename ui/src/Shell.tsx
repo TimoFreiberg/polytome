@@ -14,6 +14,7 @@ import {
   Search,
   SquarePen,
   PanelLeft,
+  PanelRight,
   ArrowLeft,
   ArrowRight,
   ChevronRight,
@@ -309,7 +310,8 @@ export function Shell(p: {
     }
   }
   const [navStack, setNavStack] = createSignal<string[]>([]),
-    [navIndex, setNavIndex] = createSignal(-1);
+    [navIndex, setNavIndex] = createSignal(-1),
+    [rightDrawerOpen, setRightDrawerOpen] = createSignal(true);
   let modalReturnEl: HTMLElement | null = null,
     modalReturnRange: Range | null = null,
     api: StripActions,
@@ -1267,6 +1269,27 @@ export function Shell(p: {
             <Search />
           </button>
         </div>
+        <Show when={current()}>
+          <div class="chrome chrome-right">
+            <button
+              data-toggle-drawer
+              title={
+                rightDrawerOpen()
+                  ? "Collapse session drawer"
+                  : "Expand session drawer"
+              }
+              aria-label={
+                rightDrawerOpen()
+                  ? "Collapse session drawer"
+                  : "Expand session drawer"
+              }
+              aria-expanded={rightDrawerOpen()}
+              onClick={() => api?.action("toggleDrawer")}
+            >
+              <PanelRight />
+            </button>
+          </div>
+        </Show>
       </div>
       <Show when={side()}>
         <aside class="sidebar">
@@ -1476,6 +1499,7 @@ export function Shell(p: {
             client={c}
             register={(a) => (api = a)}
             renderPane={(pane) => p.render(current()!, pane, () => api)}
+            onDrawerChange={setRightDrawerOpen}
           />
         )}
       </Show>

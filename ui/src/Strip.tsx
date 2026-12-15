@@ -20,7 +20,6 @@ import {
   PanelsTopLeft,
   GripVertical,
   Columns2,
-  PanelRight,
   MessageSquare,
   Terminal,
   FileText,
@@ -46,6 +45,7 @@ export function Strip(p: {
   client?: Client;
   register: (api: StripActions) => void;
   renderPane: (pane: Pane) => JSX.Element;
+  onDrawerChange?: (expanded: boolean) => void;
 }) {
   const key = "layout:" + p.session.id;
   const saved = local<{ ids: string[]; widths: Record<string, number> }>(key, {
@@ -64,6 +64,7 @@ export function Strip(p: {
     Array.from(new Set([...ids(), "chat"])).filter(pane),
   );
   const full = () => drawer() ?? (visible().length === 1 && !max());
+  createEffect(() => p.onDrawerChange?.(full()));
   const [floating, float] = createSignal(false);
   const [copiedId, setCopiedId] = createSignal(false);
   let copyTimer: number | undefined;
@@ -445,17 +446,6 @@ export function Strip(p: {
         </For>
       </div>
       <div class="drawer" ref={drawerEl} classList={{ full: full() }}>
-        <div class="bar">
-          <button
-            title={full() ? "Collapse session drawer" : "Expand session drawer"}
-            aria-expanded={full()}
-            data-toggle-drawer
-            onClick={() => expand(!full())}
-          >
-            <PanelRight />
-          </button>
-          <Show when={full()}>Session</Show>
-        </div>
         <Show when={rawSessionId()}>
           {(sid) => (
             <div class="drawer-section" data-drawer-section="session">

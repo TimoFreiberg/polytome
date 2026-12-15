@@ -5525,4 +5525,23 @@ test("REQ-027: chrome bar keeps sidebar toggle, session history and quick naviga
   await expect(palette.getByRole("textbox", { name: "Search" })).toBeVisible();
   await p.keyboard.press("Escape");
   await expect(palette).toHaveCount(0);
+
+  // Right sidebar toggle sits in the topbar at a fixed position across collapse/expand.
+  const drawer = p.locator(".drawer");
+  const drawerToggle = p.locator(".topbar [data-toggle-drawer]");
+  await expect(drawer).toHaveClass(/full/);
+  await expect(drawerToggle).toBeVisible();
+  const dBox = await drawerToggle.boundingBox();
+  expect(dBox).not.toBeNull();
+  const dSpot = { x: dBox!.x + dBox!.width / 2, y: dBox!.y + dBox!.height / 2 };
+  await p.mouse.click(dSpot.x, dSpot.y);
+  await expect(drawer).not.toHaveClass(/full/);
+  const dAfterCollapse = await drawerToggle.boundingBox();
+  expect(Math.abs(dAfterCollapse!.x - dBox!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(dAfterCollapse!.y - dBox!.y)).toBeLessThanOrEqual(1);
+  await p.mouse.click(dSpot.x, dSpot.y);
+  await expect(drawer).toHaveClass(/full/);
+  const dAfterExpand = await drawerToggle.boundingBox();
+  expect(Math.abs(dAfterExpand!.x - dBox!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(dAfterExpand!.y - dBox!.y)).toBeLessThanOrEqual(1);
 });
