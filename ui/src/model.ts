@@ -170,3 +170,11 @@ export function persist(key: string, value: unknown) {
 export function busy(x: Session) {
   return !!(x.busy || x.waiting);
 }
+/**
+ * Archiving a running daemon (even an idle one) stops it, so it needs a second press.
+ * Local unsaved drafts are not daemons and delete immediately.
+ */
+export function needsArchiveConfirm(x: Session) {
+  if (x.isDraft) return false;
+  return x.running || busy(x);
+}

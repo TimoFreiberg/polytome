@@ -55,7 +55,16 @@ test("sidebar archive targets hovered row and changing session disarms", async (
   await p.getByText("Linux runner").click();
   await expect(p.getByRole("status")).toBeHidden();
   await p.getByTitle("Archive Cold start regression").click();
+  // A running daemon needs a second press, and the hovered row stays put until then.
+  await expect(p.getByRole("status")).toContainText(
+    "Stop and archive “Cold start regression”?",
+  );
   await expect(p.locator(".session.chosen")).toContainText("Linux runner");
+  await p.waitForTimeout(430);
+  await p.getByRole("button", { name: /Stop & archive/ }).click();
+  await expect(p.getByText("Cold start regression", { exact: true })).toHaveCount(
+    0,
+  );
   await p.getByRole("button", { name: "Archive", exact: true }).click();
   await p.getByText("Cold start regression", { exact: true }).click();
   await expect(p.locator(".session.chosen")).toContainText("Cold start");

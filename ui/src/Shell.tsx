@@ -53,7 +53,7 @@ import {
   type Session,
   type Pane,
   type SshHostInput,
-  busy,
+  needsArchiveConfirm,
   isScratchProject,
   persist,
   local,
@@ -155,7 +155,7 @@ export function Shell(p: {
     [confirm, arm] = createSignal<Session>(),
     [confirmBatch, armBatch] = createSignal<{
       ids: string[];
-      busyIds: Set<string>;
+      confirmIds: Set<string>;
     }>(),
     [selected, setSelected] = createSignal<string[]>([]),
     [anchor, setAnchor] = createSignal(""),
@@ -433,31 +433,33 @@ export function Shell(p: {
       return archive(targets[0]);
     }
     const orderedIds = targets.map((s) => s.id);
-    const nowBusyIds = new Set(targets.filter(busy).map((s) => s.id));
+    const nowConfirmIds = new Set(
+      targets.filter(needsArchiveConfirm).map((s) => s.id),
+    );
     const armed = confirmBatch();
-    if (nowBusyIds.size > 0) {
+    if (nowConfirmIds.size > 0) {
       const sameTargets =
         !!armed &&
         armed.ids.length === orderedIds.length &&
         armed.ids.every((sid, i) => sid === orderedIds[i]);
-      const allBusyCovered =
-        !!armed && [...nowBusyIds].every((sid) => armed.busyIds.has(sid));
-      if (!sameTargets || !allBusyCovered) {
+      const allConfirmCovered =
+        !!armed && [...nowConfirmIds].every((sid) => armed.confirmIds.has(sid));
+      if (!sameTargets || !allConfirmCovered) {
         note(
           "Stop and archive " +
             targets.length +
             " sessions (" +
-            nowBusyIds.size +
-            " active)?",
+            nowConfirmIds.size +
+            " running)?",
           6000,
         );
-        armBatch({ ids: orderedIds, busyIds: nowBusyIds });
+        armBatch({ ids: orderedIds, confirmIds: nowConfirmIds });
         armedAt = performance.now();
         return;
       }
       if (performance.now() - armedAt < 400) return;
     }
-    const authorizedBusyIds = armed?.busyIds ?? new Set<string>();
+    const authorizedIds = armed?.confirmIds ?? new Set<string>();
     const removing = new Set(orderedIds);
     const wasCurrentRemoved = !!current() && removing.has(current()!.id);
     const rows = c.sessions();
@@ -467,19 +469,25 @@ export function Shell(p: {
       "";
     clear();
     stop(targets[0].id);
+    // Each call drops its own row before its first await, so the sidebar empties right away
+    // even when a daemon is slow to shut down.
+    const archival = targets.map((target) =>
+      c.archive(target.id, authorizedIds.has(target.id)),
+    );
+    if (wasCurrentRemoved) go(fallbackNext);
     let archivedCount = 0;
     let lastArchivedId = "";
     let firstError = "";
     try {
-      for (const target of targets) {
-        try {
-          await c.archive(target.id, authorizedBusyIds.has(target.id));
+      const results = await Promise.allSettled(archival);
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
           archivedCount += 1;
-          lastArchivedId = target.id;
-        } catch (err) {
-          if (!firstError) firstError = String(err);
+          lastArchivedId = targets[index].id;
+        } else if (!firstError) {
+          firstError = String(result.reason);
         }
-      }
+      });
       setSelected((prev) =>
         prev.filter((sid) => c.sessions().some((r) => r.id === sid)),
       );
@@ -590,13 +598,13 @@ export function Shell(p: {
   }
   async function archive(x: Session) {
     if (pending()) return;
-    if (busy(x)) {
+    if (needsArchiveConfirm(x)) {
       if (confirm()?.id !== x.id) {
         note(
           "Stop and archive “" +
             x.title +
             "”? This stops " +
-            (x.risk?.join(", ") || "active work") +
+            (x.risk?.join(", ") || "running daemon") +
             ".",
           4000,
         );
@@ -611,23 +619,20 @@ export function Shell(p: {
     stop(x.id);
     const was = current()?.id === x.id,
       rows = c.sessions(),
-      idx = rows.indexOf(x);
+      idx = rows.findIndex((r) => r.id === x.id);
     const next =
       recentVisited((v) => v !== x.id && rows.some((r) => r.id === v)) ??
-      rows[idx + 1]?.id ??
-      rows[idx - 1]?.id;
+      (idx >= 0 ? rows[idx + 1]?.id ?? rows[idx - 1]?.id : undefined);
+    // The archive call drops the row locally before its first await, so switch panes now
+    // instead of waiting for the daemon to finish shutting down.
+    const archival = c.archive(x.id, confirmed);
+    if (was) go(next ?? "");
     try {
-      await c.archive(x.id, confirmed);
-      if (
-        was &&
-        id() !== next &&
-        (!id() || id() === x.id || !c.sessions().some((r) => r.id === id()))
-      )
-        go(next ?? "");
+      await archival;
       note("Archived “" + x.title + "”");
       allow(x.id);
     } catch (e) {
-      note("Could not confirm shutdown. " + String(e), 10000);
+      note("Could not archive “" + x.title + "”. " + String(e), 10000);
     } finally {
       stop("");
     }

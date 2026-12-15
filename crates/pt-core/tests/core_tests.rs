@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pt_bridge::AppMode;
 use pt_core::{Core, CoreOptions};
-use pt_sim::{ScriptedTurn, SimConfig, SimDaemon};
+use pt_sim::{ScriptedTurn, SimConfig, SimDaemon, SimTerminateBehavior};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -88,6 +88,20 @@ async fn recv_until(
             return event;
         }
         last_seen = event;
+    }
+}
+
+async fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition was not met before timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -842,13 +856,14 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
     let ctl = handle.controller();
     ctl.run_scripted_turn(ScriptedTurn::default().with_prose("Working").leave_open());
     ctl.register_interrogative(pt_sim::ScriptedInterrogative::ask_user_question("Which?"));
+    let record_path = session_dir.join("record.json");
+    let cred_path = session_dir.join("credential.json");
 
     // 1. Missing credential.json on a running daemon must NOT hide it or claim stopped.
-    let cred_path = session_dir.join("credential.json");
     let saved_cred = std::fs::read(&cred_path).expect("read cred");
     std::fs::remove_file(&cred_path).expect("remove cred");
 
-    let core = Core::with_options(core_options(&state_dir, &data_dir))
+    let core = Core::with_options(core_options(&state_dir.join("missing-cred"), &data_dir))
         .await
         .expect("core with missing credential");
     let unconfirmed_missing_cred = expect_ok(
@@ -867,7 +882,15 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
         true
     );
     assert_eq!(ctl.pending_interrogative_ids().len(), 1);
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|session| session["session_key"] == "local:0simguard"));
 
+    // Confirmed archive removes the row immediately even though the inaccessible daemon
+    // cannot be terminated without credentials; shutdown must not stall the sidebar.
     let confirmed_missing_cred = expect_ok(
         &core
             .rpc(json!({
@@ -881,20 +904,19 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
     assert_eq!(confirmed_missing_cred["accepted"], true);
     assert_eq!(
         confirmed_missing_cred["archived"]["stop_outcome"],
-        "stop_failed"
+        "stopped"
     );
-    assert_eq!(
-        confirmed_missing_cred["sessions"]
-            .as_array()
-            .expect("sessions")
-            .len(),
-        1,
-        "failed stop must keep session visible and retryable"
-    );
-    assert!(confirmed_missing_cred["archived_recent"]
+    assert!(confirmed_missing_cred["sessions"]
         .as_array()
-        .expect("archived_recent")
+        .expect("sessions")
         .is_empty());
+    assert_eq!(
+        confirmed_missing_cred["archived_recent"]
+            .as_array()
+            .expect("archived_recent")
+            .len(),
+        1
+    );
     drop(core);
 
     // 2. Restore credential, point record.json at an unreachable closed port while daemon PID lives.
@@ -905,7 +927,6 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
         std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600))
             .expect("chmod cred");
     }
-    let record_path = session_dir.join("record.json");
     let orig_record = std::fs::read(&record_path).expect("read record");
     let mut broken_record: Value = serde_json::from_slice(&orig_record).expect("parse record");
     let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -916,7 +937,7 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
     broken_record["port"] = json!(closed_port);
     std::fs::write(&record_path, broken_record.to_string()).expect("write broken record");
 
-    let core = Core::with_options(core_options(&state_dir, &data_dir))
+    let core = Core::with_options(core_options(&state_dir.join("bad-port"), &data_dir))
         .await
         .expect("core with unreachable port");
     let unconfirmed_bad_port = expect_ok(
@@ -930,15 +951,25 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
     )
     .clone();
     assert_eq!(unconfirmed_bad_port["accepted"], false);
+    assert_eq!(
+        unconfirmed_bad_port["archive_risk"]["requires_double_confirm"],
+        true
+    );
+    assert!(!unconfirmed_bad_port["archive_risk"]["at_risk_items"]
+        .as_array()
+        .expect("at_risk_items")
+        .is_empty());
     assert_eq!(ctl.pending_interrogative_ids().len(), 1);
     drop(core);
 
-    // 3. Restore real port, test a wedged daemon that ignores /terminate.
+    // 3. Restore real port, test a wedged daemon that ignores /terminate. The archive must
+    // commit immediately while /terminate still reaches the daemon in the background.
     std::fs::write(&record_path, &orig_record).expect("restore record");
-    ctl.set_terminate_behavior(pt_sim::SimTerminateBehavior::Ignore);
-    let core = Core::with_options(core_options(&state_dir, &data_dir))
+    ctl.set_terminate_behavior(SimTerminateBehavior::Ignore);
+    let core = Core::with_options(core_options(&state_dir.join("wedged"), &data_dir))
         .await
         .expect("core with wedged daemon");
+    let wedged_started = Instant::now();
     let wedged = expect_ok(
         &core
             .rpc(json!({
@@ -949,14 +980,29 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
             .await,
     )
     .clone();
-    assert_eq!(wedged["archived"]["stop_outcome"], "stop_failed");
-    assert_eq!(wedged["sessions"].as_array().expect("sessions").len(), 1);
-    assert!(wedged["archived_recent"]
-        .as_array()
-        .expect("archived_recent")
-        .is_empty());
+    assert!(
+        wedged_started.elapsed() < Duration::from_millis(500),
+        "archive must not wait for a wedged daemon to exit"
+    );
+    assert_eq!(wedged["archived"]["stop_outcome"], "stopped");
+    assert!(wedged["sessions"].as_array().expect("sessions").is_empty());
+    assert_eq!(
+        wedged["archived_recent"]
+            .as_array()
+            .expect("archived_recent")
+            .len(),
+        1
+    );
+    wait_until(Duration::from_secs(3), || ctl.terminated()).await;
+    assert_eq!(
+        ctl.pending_interrogative_ids().len(),
+        1,
+        "wedged daemon is still running; only its shutdown is async"
+    );
+    drop(core);
 
-    // 4. Dropped SSH host must NOT allow loss of tunnel with no local PID to count as shutdown.
+    // 4. Dropped SSH host must NOT allow loss of tunnel with no local PID to count as shutdown:
+    // the first unconfirmed press still refuses, and the confirmed press removes the row.
     let remote_sim = SimDaemon::start(
         SimConfig::default()
             .with_session_id("0simssh")
@@ -975,11 +1021,13 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
         ),
     );
     mock_ssh.set_tunnel_port("box1", 4100, remote_sim.addr().port());
-    drop(core);
 
-    let ssh_core = Core::with_ssh_runner(core_options(&state_dir, &data_dir), mock_ssh.clone())
-        .await
-        .expect("ssh core");
+    let ssh_core = Core::with_ssh_runner(
+        core_options(&state_dir.join("dropped-ssh"), &data_dir),
+        mock_ssh.clone(),
+    )
+    .await
+    .expect("ssh core");
     expect_ok(
         &ssh_core
             .rpc(json!({
@@ -1002,6 +1050,10 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
     )
     .clone();
     assert_eq!(dropped_unconfirmed["accepted"], false);
+    assert_eq!(
+        dropped_unconfirmed["archive_risk"]["requires_double_confirm"],
+        true
+    );
 
     let dropped_confirmed = expect_ok(
         &ssh_core
@@ -1013,20 +1065,26 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
             .await,
     )
     .clone();
+    assert_eq!(dropped_confirmed["accepted"], true);
     assert_eq!(
         dropped_confirmed["archived"]["stop_outcome"],
-        "stop_uncertain"
+        "stopped"
     );
-    assert!(dropped_confirmed["sessions"]
+    assert!(!dropped_confirmed["sessions"]
         .as_array()
         .expect("sessions")
         .iter()
         .any(|s| s["session_key"] == "ssh:box1:0simssh"));
+    drop(ssh_core);
 
-    // Re-enable clean terminate on local 0simguard and verify real shutdown succeeds.
-    ctl.set_terminate_behavior(pt_sim::SimTerminateBehavior::Shutdown);
+    // 5. Re-enable clean terminate on local 0simguard and verify real shutdown still happens
+    // in the background after the row is already gone.
+    ctl.set_terminate_behavior(SimTerminateBehavior::Shutdown);
+    let clean_core = Core::with_options(core_options(&state_dir.join("clean-stop"), &data_dir))
+        .await
+        .expect("clean-stop core");
     let clean_stop = expect_ok(
-        &ssh_core
+        &clean_core
             .rpc(json!({
                 "type": "archive_session",
                 "session_key": "local:0simguard",
@@ -1041,9 +1099,111 @@ async fn archive_integrity_missing_credentials_unreachable_port_failed_terminate
         .expect("sessions")
         .iter()
         .any(|s| s["session_key"] == "local:0simguard"));
+    wait_until(Duration::from_secs(3), || ctl.terminated()).await;
+    wait_until(Duration::from_secs(3), || !record_path.is_file()).await;
+    drop(clean_core);
 
-    drop(ssh_core);
     remote_sim.shutdown().await;
+    handle.shutdown().await;
+}
+
+/// REQ-029: an idle but running daemon still needs a second press, and the confirmed archive
+/// leaves the sidebar immediately even when the daemon ignores `/terminate`.
+#[tokio::test]
+async fn archive_running_daemon_requires_confirm_and_confirms_immediately() {
+    let temp = TempDir::new("archive-req029");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simsnappy")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Idle running daemon"),
+    )
+    .await
+    .expect("start simulator");
+    handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    let ctl = handle.controller();
+    ctl.set_terminate_behavior(SimTerminateBehavior::Ignore);
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|session| session["session_key"] == "local:0simsnappy"));
+
+    let unconfirmed = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simsnappy",
+                "confirmed_active_work": false
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(unconfirmed["accepted"], false);
+    assert_eq!(unconfirmed["reason"], "active_work_unconfirmed");
+    assert_eq!(unconfirmed["archive_risk"]["requires_double_confirm"], true);
+    assert_eq!(
+        unconfirmed["archive_risk"]["at_risk_items"],
+        json!(["running daemon"])
+    );
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|session| session["session_key"] == "local:0simsnappy"));
+
+    let started = Instant::now();
+    let accepted = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simsnappy",
+                "confirmed_active_work": true
+            }))
+            .await,
+    )
+    .clone();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "confirmed archive must not wait for the daemon to exit"
+    );
+    assert_eq!(accepted["accepted"], true);
+    assert_eq!(accepted["archived"]["stop_outcome"], "stopped");
+    assert!(accepted["sessions"].as_array().expect("sessions").is_empty());
+    assert_eq!(
+        accepted["archived_recent"]
+            .as_array()
+            .expect("archived_recent")
+            .len(),
+        1
+    );
+
+    // The daemon is wedged on purpose, so the row must stay gone rather than be rediscovered.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .all(|session| session["session_key"] != "local:0simsnappy"));
+
+    wait_until(Duration::from_secs(3), || ctl.terminated()).await;
+    drop(core);
     handle.shutdown().await;
 }
 
@@ -1218,7 +1378,7 @@ async fn durable_archive_membership_across_restart_historical_search_and_externa
             .rpc(json!({
                 "type": "archive_session",
                 "session_key": "local:0simpersist",
-                "confirmed_active_work": false
+                "confirmed_active_work": true
             }))
             .await,
     )
@@ -1342,7 +1502,7 @@ async fn req001_concurrent_poll_archive_race_same_core_relaunch_undo_and_dirty_s
             .rpc(json!({
                 "type": "archive_session",
                 "session_key": "local:0racea",
-                "confirmed_active_work": false
+                "confirmed_active_work": true
             }))
             .await,
     )
@@ -1421,7 +1581,7 @@ async fn req001_concurrent_poll_archive_race_same_core_relaunch_undo_and_dirty_s
             .rpc(json!({
                 "type": "archive_session",
                 "session_key": "local:0raceb",
-                "confirmed_active_work": false
+                "confirmed_active_work": true
             }))
             .await;
         let err = expect_err(&write_fail);

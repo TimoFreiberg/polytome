@@ -1028,6 +1028,11 @@ impl SimController {
         self.shared.state().terminate_behavior = behavior;
     }
 
+    /// True once the daemon has answered a `/terminate` request, regardless of behavior.
+    pub fn terminated(&self) -> bool {
+        self.shared.state().terminated
+    }
+
     pub fn set_sync_summary_delay_ms(&self, delay_ms: u64) {
         self.shared.state().sync_summary_delay_ms = delay_ms;
     }

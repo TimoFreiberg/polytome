@@ -747,20 +747,39 @@ test("sidebar shift-click range selection, cooldown, per-row busy confirmation, 
     confirmed_active_work: boolean;
   }> = [];
   let sessionsList: Array<Record<string, unknown>> = [
-    { ...session, session_key: "local:s1", session_id: "s1", title: "Alpha" },
+    {
+      ...session,
+      session_key: "local:s1",
+      session_id: "s1",
+      title: "Alpha",
+      lifecycle: "stopped",
+    },
     {
       ...session,
       session_key: "local:s2",
       session_id: "s2",
       title: "Beta",
+      lifecycle: "live",
       activity: { turn_in_flight: true },
       archive_risk: {
         requires_double_confirm: true,
         at_risk_items: ["active turn"],
       },
     },
-    { ...session, session_key: "local:s3", session_id: "s3", title: "Gamma" },
-    { ...session, session_key: "local:s4", session_id: "s4", title: "Delta" },
+    {
+      ...session,
+      session_key: "local:s3",
+      session_id: "s3",
+      title: "Gamma",
+      lifecycle: "stopped",
+    },
+    {
+      ...session,
+      session_key: "local:s4",
+      session_id: "s4",
+      title: "Delta",
+      lifecycle: "stopped",
+    },
   ];
   let emit = (_event: unknown) => {};
   await p.routeWebSocket("**/api/bridge*", (ws) => {
@@ -817,7 +836,7 @@ test("sidebar shift-click range selection, cooldown, per-row busy confirmation, 
   await p.locator(".session", { hasText: "Beta" }).click({ button: "right" });
   await p.getByRole("menuitem", { name: "Archive 2 sessions" }).click();
   await expect(p.locator(".toast")).toContainText(
-    "Stop and archive 2 sessions (1 active)?",
+    "Stop and archive 2 sessions (1 running)?",
   );
   expect(archiveCalls.length).toBe(0);
 
@@ -851,7 +870,7 @@ test("sidebar shift-click range selection, cooldown, per-row busy confirmation, 
     .click();
   expect(archiveCalls.length).toBe(0);
   await expect(p.locator(".toast")).toContainText(
-    "Stop and archive 2 sessions (2 active)?",
+    "Stop and archive 2 sessions (2 running)?",
   );
 
   // 4. Now make Alpha idle again, select Alpha..Gamma (idle Alpha, busy Beta, idle Gamma), arm (1 active), wait >400ms, confirm:
@@ -880,7 +899,7 @@ test("sidebar shift-click range selection, cooldown, per-row busy confirmation, 
   await p.locator(".session", { hasText: "Beta" }).click({ button: "right" });
   await p.getByRole("menuitem", { name: "Archive 3 sessions" }).click();
   await expect(p.locator(".toast")).toContainText(
-    "Stop and archive 3 sessions (1 active)?",
+    "Stop and archive 3 sessions (1 running)?",
   );
   await p.waitForTimeout(430);
   await p
@@ -895,6 +914,147 @@ test("sidebar shift-click range selection, cooldown, per-row busy confirmation, 
   ]);
   await expect(p.locator(".session")).toHaveCount(1);
   await expect(p.locator(".session")).toContainText("Delta");
+});
+
+test("REQ-029 archive: stopped session leaves on first press, running daemon confirms then leaves before shutdown", async ({
+  page: p,
+}) => {
+  const archiveCalls: Array<{
+    session_key: string;
+    confirmed_active_work: boolean;
+  }> = [];
+  let sessionsList: Array<Record<string, unknown>> = [
+    {
+      ...session,
+      session_key: "local:stopped",
+      session_id: "stopped",
+      title: "Stopped Shell",
+      lifecycle: "stopped",
+    },
+    {
+      ...session,
+      session_key: "local:idle",
+      session_id: "idle",
+      title: "Idle Daemon",
+      lifecycle: "live",
+    },
+    {
+      ...session,
+      session_key: "local:other",
+      session_id: "other",
+      title: "Other Work",
+      lifecycle: "live",
+    },
+  ];
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: sessionsList,
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      if (req.type === "subscribe_session")
+        data = { ...view, session_key: req.session_key };
+      if (req.type === "archive_session") {
+        archiveCalls.push({
+          session_key: req.session_key,
+          confirmed_active_work: !!req.confirmed_active_work,
+        });
+        const target = sessionsList.find(
+          (s) => s.session_key === req.session_key,
+        );
+        const finish = () => {
+          sessionsList = sessionsList.filter(
+            (s) => s.session_key !== req.session_key,
+          );
+          const archivedEntry = {
+            undo_token: "u-" + req.session_key,
+            session_key: req.session_key,
+            host_id: "local",
+            session_id: target?.session_id ?? req.session_key,
+            project_path: "/work/atlas",
+            project_name: "atlas",
+            title: target?.title ?? "",
+            archived_at_ms: Date.now(),
+            stop_outcome: "stopped",
+          };
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: true,
+                data: {
+                  accepted: true,
+                  archived: archivedEntry,
+                  sessions: sessionsList,
+                  archived_recent: [archivedEntry],
+                },
+              },
+            }),
+          );
+        };
+        // The running daemon is slow to shut down; the sidebar must not wait for it.
+        if (req.session_key === "local:idle") setTimeout(finish, 1500);
+        else finish();
+        return;
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+
+  // 1. A stopped session archives on the very first press and switches panes immediately.
+  await p
+    .locator(".session button.fill", { hasText: "Stopped Shell" })
+    .click();
+  await expect(p.locator(".session.chosen")).toContainText("Stopped Shell");
+  const stoppedStart = Date.now();
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator(".session", { hasText: "Stopped Shell" })).toHaveCount(
+    0,
+  );
+  expect(Date.now() - stoppedStart).toBeLessThan(1000);
+  expect(archiveCalls).toEqual([
+    { session_key: "local:stopped", confirmed_active_work: false },
+  ]);
+  await expect(p.locator(".session.chosen")).toContainText("Idle Daemon");
+
+  // 2. An idle but running daemon needs a second press and stays in the sidebar meanwhile.
+  await p.locator(".session button.fill", { hasText: "Idle Daemon" }).click();
+  await expect(p.locator(".session.chosen")).toContainText("Idle Daemon");
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator(".toast")).toContainText(
+    "Stop and archive “Idle Daemon”? This stops running daemon.",
+  );
+  await expect(p.locator(".session", { hasText: "Idle Daemon" })).toHaveCount(
+    1,
+  );
+  expect(archiveCalls.length).toBe(1);
+
+  // 3. Second press removes the row and switches panes at once, even though the archive RPC
+  // and daemon shutdown are still pending.
+  await p.waitForTimeout(430);
+  const idleStart = Date.now();
+  await p.keyboard.press("Alt+KeyA");
+  await expect(p.locator(".session", { hasText: "Idle Daemon" })).toHaveCount(
+    0,
+  );
+  expect(Date.now() - idleStart).toBeLessThan(1000);
+  expect(archiveCalls[1]).toEqual({
+    session_key: "local:idle",
+    confirmed_active_work: true,
+  });
+  await expect(p.locator(".session.chosen")).toContainText("Other Work");
+
+  // The delayed RPC settling later must not resurrect the archived row.
+  await p.waitForTimeout(1800);
+  await expect(p.locator(".session")).toHaveCount(1);
+  await expect(p.locator(".session")).toContainText("Other Work");
 });
 
 test("long shell summary clamps to one line with full hover tooltip, chip preview stays scrollable, and contextual footer popups work", async ({
@@ -3338,6 +3498,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
       project_path: "/srv/beta",
       project_name: "beta",
       title: "Beta Remote",
+      lifecycle: "stopped",
     },
     {
       ...session,
@@ -3347,6 +3508,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
       project_path: "/work/alpha",
       project_name: "alpha",
       title: "Gamma Session",
+      lifecycle: "stopped",
     },
   ];
   let archivedRecent: Array<Record<string, unknown>> = [];

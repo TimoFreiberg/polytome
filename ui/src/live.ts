@@ -11,6 +11,7 @@ import type {
   ArchivedSessionEntry,
   TranscriptItem,
 } from "./bridge-contract";
+import type { ArchiveSessionResponse } from "./responses";
 import { connect, setExternalOpener, type Rpc } from "./transport";
 import { applyKeyOverrides, setKeySync } from "./keys";
 import {
@@ -1303,18 +1304,50 @@ export async function live(): Promise<Live> {
         persistDraftSessions(next);
         return;
       }
-      const entry = await call({
-        type: "archive_session",
-        session_key: id,
-        confirmed_active_work: confirmed,
-      });
+      // Drop the row before the RPC so archived sessions leave the sidebar immediately,
+      // even when the daemon takes a while to shut down.
+      const removedIndex = rows.sessions.findIndex((x) => x.session_key === id);
+      const removed = removedIndex >= 0 ? rows.sessions[removedIndex] : undefined;
+      if (removedIndex >= 0)
+        update("sessions", (sessions) =>
+          sessions.filter((x) => x.session_key !== id),
+        );
+      const restore = (fallback?: SessionSummary) => {
+        const summary = fallback ?? removed;
+        if (!summary) return;
+        update("sessions", (sessions) =>
+          sessions.some((x) => x.session_key === id)
+            ? sessions
+            : [
+                ...sessions.slice(0, removedIndex),
+                summary,
+                ...sessions.slice(removedIndex),
+              ],
+        );
+      };
+      let entry: ArchiveSessionResponse;
+      try {
+        entry = await call({
+          type: "archive_session",
+          session_key: id,
+          confirmed_active_work: confirmed,
+        });
+      } catch (err) {
+        restore();
+        throw err;
+      }
       if (!entry.accepted) {
-        update("sessions", (s) => s.session_key === id, entry.session);
+        restore(entry.session);
         throw Error("Session became active. Retry to confirm.");
       }
+      // Keep concurrent archives from resurrecting each other's rows: remove only this
+      // session and let `sessions_updated` reconcile the authoritative list.
+      update("sessions", (sessions) =>
+        sessions.filter((x) => x.session_key !== id),
+      );
+      update("archive", entry.archived_recent);
       if (entry.archived.stop_outcome !== "stopped")
         throw Error(entry.archived.stop_detail || entry.archived.stop_outcome);
-      update({ sessions: entry.sessions, archive: entry.archived_recent });
     },
     restore: async (id) => {
       const x = rows.archive.find((a) => a.session_key === id);
