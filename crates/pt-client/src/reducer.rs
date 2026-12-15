@@ -146,8 +146,8 @@ impl TurnTracker {
             tool_locations: HashMap::new(),
             tool_results: HashMap::new(),
             tool_started_ms: HashMap::new(),
-            started_at_ms: started_ms.or(Some(started)),
-            last_activity_ms: started_ms,
+            started_at_ms: started_ms,
+            last_activity_ms: None,
             ended_at_ms: None,
             completion: TurnCompletionState::InProgress {
                 started_at_ms: started,
@@ -748,6 +748,28 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+pub fn parse_uuid_v7_ms(input: &str) -> Option<i64> {
+    let trimmed = input.trim();
+    let hex: String = trimmed.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    // RFC 9562 UUIDv7: version nibble (index 12) == '7', variant nibble (index 16) in 8..=b.
+    if bytes[12] != b'7' {
+        return None;
+    }
+    if !matches!(bytes[16], b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
+        return None;
+    }
+    let ms = u64::from_str_radix(&hex[0..12], 16).ok()?;
+    // Reject implausible pre-2020 values.
+    if ms < 1_577_836_800_000 {
+        return None;
+    }
+    i64::try_from(ms).ok()
 }
 
 pub fn parse_rfc3339_ms(input: &str) -> Option<i64> {
@@ -2462,7 +2484,7 @@ impl SessionReducer {
         let _ = self.finalize_inactive_turns(active_turn_id.as_deref());
 
         if let (Some(turn_state), Some(turn_id)) = (active_turn_state, active_turn_id) {
-            let started = now_ms();
+            let started = parse_uuid_v7_ms(&turn_id).unwrap_or_else(now_ms);
             {
                 let turn = self.ensure_turn(&turn_id, Some(started));
                 turn.generation = Some(turn_state.generation);
@@ -2719,6 +2741,8 @@ impl SessionReducer {
                     .prompt_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{}", item.raw_index));
+                let user_ts_ms =
+                    emitted_ms.or_else(|| item.prompt_id.as_deref().and_then(parse_uuid_v7_ms));
                 let prior_finalized = if emit && !self.turns.contains_key(&turn_id) {
                     self.finalize_inactive_turns(Some(&turn_id))
                 } else {
@@ -2733,11 +2757,17 @@ impl SessionReducer {
                         Some(body.attachments.len() as u32)
                     },
                 };
-                let turn = self.ensure_turn(&turn_id, emitted_ms);
-                if let Some(emitted_ms) = emitted_ms {
-                    turn.set_started(emitted_ms);
+                let turn = self.ensure_turn(&turn_id, user_ts_ms);
+                if let Some(ts) = user_ts_ms {
+                    if turn.started_at_ms.is_none() {
+                        turn.started_at_ms = Some(ts);
+                    }
+                    if let TurnCompletionState::InProgress { started_at_ms, .. } =
+                        &mut turn.completion
+                    {
+                        *started_at_ms = turn.started_at_ms.unwrap_or(ts);
+                    }
                 }
-                turn.touch_activity(emitted_ms);
                 turn.prompt_id = Some(turn_id.clone());
                 turn.user_prompt = Some(user_prompt);
                 if emit {
@@ -2756,11 +2786,20 @@ impl SessionReducer {
                     .prompt_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{}", item.raw_index));
-                let turn = self.ensure_turn(&turn_id, emitted_ms);
-                if let Some(emitted_ms) = emitted_ms {
-                    turn.set_started(emitted_ms);
+                let start_hint = item
+                    .prompt_id
+                    .as_deref()
+                    .and_then(parse_uuid_v7_ms)
+                    .or(emitted_ms);
+                let turn = self.ensure_turn(&turn_id, start_hint);
+                if let Some(ts) = start_hint {
+                    if turn.started_at_ms.is_none() {
+                        turn.started_at_ms = Some(ts);
+                    }
                 }
-                turn.touch_activity(emitted_ms);
+                if emitted_ms.is_some() {
+                    turn.touch_activity(emitted_ms);
+                }
                 turn.prompt_id = Some(turn_id.clone());
                 turn.apply_history_assistant_blocks(item.raw_index, &body.blocks);
                 if emit {
@@ -2774,8 +2813,15 @@ impl SessionReducer {
                     .prompt_id
                     .clone()
                     .unwrap_or_else(|| format!("turn-{}", item.raw_index));
-                let turn = self.ensure_turn(&turn_id, emitted_ms);
-                turn.touch_activity(emitted_ms);
+                let start_hint = item
+                    .prompt_id
+                    .as_deref()
+                    .and_then(parse_uuid_v7_ms)
+                    .or(emitted_ms);
+                let turn = self.ensure_turn(&turn_id, start_hint);
+                if emitted_ms.is_some() {
+                    turn.touch_activity(emitted_ms);
+                }
                 turn.prompt_id = Some(turn_id.clone());
                 for block in &body.results {
                     if let PublicBlockV1::ToolResult(result) = block {
@@ -2792,8 +2838,9 @@ impl SessionReducer {
             PublicHistoryBodyV1::TurnOutcomeV1(body) => {
                 let turn_id = body.prompt_id.clone();
                 let ended_ms = parse_rfc3339_ms(&body.ended_at).or(emitted_ms);
+                let start_hint = parse_uuid_v7_ms(&turn_id);
                 let completed = is_completed_outcome(&body.outcome);
-                let turn = self.ensure_turn(&turn_id, ended_ms);
+                let turn = self.ensure_turn(&turn_id, start_hint);
                 turn.flush_all_open_text_blocks();
                 turn.clear_active_thinking();
                 turn.prompt_id = Some(turn_id.clone());

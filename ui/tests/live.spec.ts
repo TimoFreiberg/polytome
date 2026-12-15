@@ -4770,12 +4770,24 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
           transcript: [
             {
               ...turn,
+              turn_id: "t-ts-full",
               started_at_ms: now - 180_000,
               ended_at_ms: now - 120_000,
               user_prompt: {
                 text: "Check timestamps",
                 submitted_at: new Date(now - 180_000).toISOString(),
               },
+            },
+            {
+              ...turn,
+              turn_id: "t-ts-no-end",
+              started_at_ms: now - 300_000,
+              ended_at_ms: null,
+              user_prompt: {
+                text: "Check missing answer timestamp",
+                submitted_at: null,
+              },
+              final_answer_markdown: "Reply without an assistant emitted_at.",
             },
           ],
           attached: {
@@ -4842,12 +4854,18 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
   const composer = p.locator("[data-composer]");
   await expect(composer).toBeVisible();
 
-  // 1. Relative timestamp hover tooltip shows exact full date/time!
-  const msgTime = p.locator("time.msg-time").first();
+  // 1. Relative timestamp hover tooltip shows exact full date/time, and missing ended_at_ms omits misleading answer timestamp!
+  const msgTime = p.locator('[data-turn="t-ts-full"] time.msg-time').first();
   await expect(msgTime).toContainText("3m ago");
   const fullTitle = await msgTime.getAttribute("title");
   expect(fullTitle && fullTitle.length > 8).toBe(true);
   expect(await msgTime.getAttribute("datetime")).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  await expect(
+    p.locator('[data-turn="t-ts-no-end"] .operator-meta time.msg-time'),
+  ).toContainText("5m ago");
+  await expect(
+    p.locator('[data-turn="t-ts-no-end"] .answer-meta time.msg-time'),
+  ).toHaveCount(0);
 
   // 2. Prompt cache estimation next to context info in composer lower-right!
   const cachePill = p.locator('[data-cache-status="warm"]');

@@ -1490,3 +1490,96 @@ async fn sync_event_stream_reader_surfaces_bare_record_as_decode_error_diagnosti
     }
     server.await.expect("server task");
 }
+
+#[tokio::test]
+async fn history_replay_timestamps_use_emitted_at_or_uuidv7_and_never_transmission_time() {
+    // Verify UUIDv7 decoding against exact session log example:
+    // 01a27549-cd60-7e92-8724-f2deb9cc794f -> 2026-12-14T16:01:40.704Z (1797264100704 ms).
+    let expected_v7_ms = pt_client::parse_rfc3339_ms("2026-12-14T16:01:40.704Z").expect("rfc3339");
+    assert_eq!(
+        pt_client::parse_uuid_v7_ms("01a27549-cd60-7e92-8724-f2deb9cc794f"),
+        Some(expected_v7_ms)
+    );
+    // Non-v7 UUID (v4) and arbitrary strings return None.
+    assert_eq!(
+        pt_client::parse_uuid_v7_ms("550e8400-e29b-41d4-a716-446655440000"),
+        None
+    );
+    assert_eq!(pt_client::parse_uuid_v7_ms("turn-42"), None);
+
+    let handle = start_sim("sess-ts-replay").await;
+    let client = client_for(&handle);
+    let sync = client.get_sync().await.expect("sync");
+    let state = client.get_state().await.expect("state");
+    let daemon_state = client.get_daemon_state().await.expect("daemon_state");
+
+    let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
+    let (m_seq, a_seq) = reducer.setting_event_seqs();
+
+    // Turn 1: user + assistant replayed WITHOUT emitted_at, with UUIDv7 prompt_id (no TurnOutcomeV1).
+    let user_v7: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
+        "raw_index": 34,
+        "lineage": "abc",
+        "prompt_id": "01a27549-cd60-7e92-8724-f2deb9cc794f",
+        "attribution": { "provenance": "user", "secret_coverage": "none" },
+        "body": {
+            "type": "user_message",
+            "content": { "text": "Historical UUIDv7 prompt", "truncated": false },
+            "attachments": []
+        }
+    }))
+    .expect("deserialize user_v7");
+    let asst_v7: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
+        "raw_index": 35,
+        "lineage": "abc",
+        "prompt_id": "01a27549-cd60-7e92-8724-f2deb9cc794f",
+        "attribution": { "provenance": "assistant", "secret_coverage": "none" },
+        "body": {
+            "type": "assistant_message",
+            "blocks": [{
+                "type": "text",
+                "text": { "text": "Historical reply without emitted_at.", "truncated": false }
+            }]
+        }
+    }))
+    .expect("deserialize asst_v7");
+
+    // Turn 2: non-UUID prompt_id with NO emitted_at -> neither started_at_ms nor ended_at_ms may be stamped with now_ms().
+    let user_no_ts: pt_wire::PublicHistoryItemV1 = serde_json::from_value(json!({
+        "raw_index": 36,
+        "lineage": "abc",
+        "prompt_id": "legacy-prompt-no-ts",
+        "attribution": { "provenance": "user", "secret_coverage": "none" },
+        "body": {
+            "type": "user_message",
+            "content": { "text": "Legacy prompt without any timestamp", "truncated": false },
+            "attachments": []
+        }
+    }))
+    .expect("deserialize user_no_ts");
+
+    let _ = reducer.replace_baseline(
+        pt_client::BaselineInput {
+            sync,
+            state,
+            daemon_state,
+            history_items: vec![user_v7, asst_v7, user_no_ts],
+            history_diagnostics: Vec::new(),
+            jobs: Vec::new(),
+            permission_monitor: Some("standard".to_string()),
+            notification_autodrain: Some(false),
+            monitor_seq_before: m_seq,
+            autodrain_seq_before: a_seq,
+        },
+        SnapshotReplaceReason::Initial,
+    );
+
+    let snap = reducer.snapshot();
+    let t1 = find_turn(&snap, "01a27549-cd60-7e92-8724-f2deb9cc794f").expect("turn 1");
+    assert_eq!(t1.started_at_ms, Some(expected_v7_ms));
+    assert_eq!(t1.ended_at_ms, None);
+
+    let t2 = find_turn(&snap, "legacy-prompt-no-ts").expect("turn 2");
+    assert_eq!(t2.started_at_ms, None);
+    assert_eq!(t2.ended_at_ms, None);
+}

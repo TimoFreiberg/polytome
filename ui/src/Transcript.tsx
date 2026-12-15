@@ -823,9 +823,7 @@ function TurnView(p: {
   });
 
   const answerTimestamp = createMemo(() => {
-    const ms =
-      parseTimestampMs(null, p.t().ended_at_ms) ??
-      parseTimestampMs(p.t().user_prompt?.submitted_at, p.t().started_at_ms);
+    const ms = parseTimestampMs(null, p.t().ended_at_ms);
     const rel = formatRelativeTime(ms, relClock());
     if (!rel || ms === null) return null;
     return { rel, full: formatFullTimestamp(ms), iso: new Date(ms).toISOString() };
