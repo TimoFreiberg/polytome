@@ -5442,3 +5442,87 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
     )
     .toBeLessThan(4);
 });
+
+test("REQ-027: chrome bar keeps sidebar toggle, session history and quick navigate fixed in place", async ({
+  page: p,
+}) => {
+  await p.goto("/?demo");
+  const sidebar = p.locator(".sidebar");
+  await expect(sidebar).toBeVisible();
+
+  // The sidebar header no longer carries the app name or logo.
+  await expect(sidebar).not.toContainText("Polytoken");
+  await expect(sidebar.locator(".mark")).toHaveCount(0);
+
+  // The top chrome bar is the window drag handle.
+  await expect(p.locator(".topbar[data-tauri-drag-region]")).toBeVisible();
+
+  const toggle = p.locator("[data-sidebar-toggle]");
+  const back = p.locator("[data-nav-back]");
+  const forward = p.locator("[data-nav-forward]");
+  const quick = p.locator("[data-quick-nav]");
+  const chosen = p.locator(".session.chosen");
+  const pick = (title: string) =>
+    sidebar.locator(".session", { hasText: title }).locator("button.fill");
+  const sameBox = async (expected: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }) => {
+    const actual = await toggle.boundingBox();
+    expect(actual).not.toBeNull();
+    expect(Math.abs(actual!.x - expected.x)).toBeLessThanOrEqual(1);
+    expect(Math.abs(actual!.y - expected.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(actual!.width - expected.width)).toBeLessThanOrEqual(1);
+    expect(Math.abs(actual!.height - expected.height)).toBeLessThanOrEqual(1);
+  };
+
+  await expect(back).toBeDisabled();
+  await expect(forward).toBeDisabled();
+
+  // Collapse then re-expand by clicking one fixed screen position twice.
+  const box = await toggle.boundingBox();
+  expect(box).not.toBeNull();
+  const spot = { x: box!.x + box!.width / 2, y: box!.y + box!.height / 2 };
+  await p.mouse.click(spot.x, spot.y);
+  await expect(sidebar).toHaveCount(0);
+  await sameBox(box!);
+  await p.mouse.click(spot.x, spot.y);
+  await expect(sidebar).toBeVisible();
+  await sameBox(box!);
+
+  // History follows session switches and re-enables both directions.
+  await pick("Session recovery").click();
+  await expect(chosen).toContainText("Session recovery");
+  await expect(back).toBeEnabled();
+  await pick("Cache invalidation").click();
+  await expect(chosen).toContainText("Cache invalidation");
+  await expect(forward).toBeDisabled();
+
+  await back.click();
+  await expect(chosen).toContainText("Session recovery");
+  await expect(forward).toBeEnabled();
+  await back.click();
+  await expect(chosen).toContainText("Cold start regression");
+  await expect(back).toBeDisabled();
+
+  await forward.click();
+  await expect(chosen).toContainText("Session recovery");
+  await forward.click();
+  await expect(chosen).toContainText("Cache invalidation");
+  await expect(forward).toBeDisabled();
+
+  await p.keyboard.press("Alt+ArrowLeft");
+  await expect(chosen).toContainText("Session recovery");
+  await p.keyboard.press("Alt+ArrowRight");
+  await expect(chosen).toContainText("Cache invalidation");
+
+  // Quick navigate opens the session switcher palette.
+  await quick.click();
+  const palette = p.getByRole("dialog");
+  await expect(palette).toBeVisible();
+  await expect(palette.getByRole("textbox", { name: "Search" })).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+});

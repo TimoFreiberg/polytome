@@ -14,6 +14,8 @@ import {
   Search,
   SquarePen,
   PanelLeft,
+  ArrowLeft,
+  ArrowRight,
   ChevronRight,
   ChevronDown,
   LoaderCircle,
@@ -306,22 +308,58 @@ export function Shell(p: {
       note(String(e), 8000);
     }
   }
-  let navStack: string[] = [],
-    navIndex = -1,
-    modalReturnEl: HTMLElement | null = null,
+  const [navStack, setNavStack] = createSignal<string[]>([]),
+    [navIndex, setNavIndex] = createSignal(-1);
+  let modalReturnEl: HTMLElement | null = null,
     modalReturnRange: Range | null = null,
     api: StripActions,
     timer: number | undefined,
     armedAt = 0;
   function recentVisited(accept: (sid: string) => boolean): string | undefined {
-    for (let k = Math.min(navIndex, navStack.length - 1); k >= 0; k -= 1) {
-      if (accept(navStack[k])) return navStack[k];
+    const stack = navStack();
+    for (let k = Math.min(navIndex(), stack.length - 1); k >= 0; k -= 1) {
+      if (accept(stack[k])) return stack[k];
     }
-    for (let k = navStack.length - 1; k > navIndex; k -= 1) {
-      if (accept(navStack[k])) return navStack[k];
+    for (let k = stack.length - 1; k > navIndex(); k -= 1) {
+      if (accept(stack[k])) return stack[k];
     }
     return undefined;
   }
+  /** Append to the visited-session trail, dropping the redo tail on a new move. */
+  function pushHistory(next: string, prev?: string) {
+    let stack = navStack(),
+      index = navIndex();
+    if (stack.length === 0) {
+      stack = prev ? [prev] : [];
+      index = stack.length - 1;
+    } else if (prev && stack[index] !== prev) {
+      stack = [...stack.slice(0, index + 1), prev].slice(-100);
+      index = stack.length - 1;
+    }
+    if (next && next !== stack[index]) {
+      stack = [...stack.slice(0, index + 1), next].slice(-100);
+      index = stack.length - 1;
+    }
+    setNavStack(stack);
+    setNavIndex(index);
+  }
+  /** Index of the nearest still-live session one step back (-1) or forward (1). */
+  function navTargetIndex(step: -1 | 1): number {
+    const stack = navStack(),
+      active = current()?.id,
+      live = c.sessions();
+    for (let k = navIndex() + step; k >= 0 && k < stack.length; k += step) {
+      if (stack[k] !== active && live.some((r) => r.id === stack[k])) return k;
+    }
+    return -1;
+  }
+  const canBack = createMemo(() => navTargetIndex(-1) >= 0),
+    canForward = createMemo(() => navTargetIndex(1) >= 0);
+  // The macOS overlay title bar draws its traffic lights over the webview.
+  const macOverlay =
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in window &&
+    /Mac/i.test(navigator.platform || navigator.userAgent);
   function clear() {
     clearTimeout(timer);
     arm(undefined);
@@ -524,20 +562,28 @@ export function Shell(p: {
     });
   }
   function go(next: string) {
-    const prev = current()?.id;
-    if (prev && navStack.length === 0) {
-      navStack = [prev];
-      navIndex = 0;
-    } else if (prev && navStack[navIndex] !== prev) {
-      navStack = [...navStack.slice(0, navIndex + 1), prev].slice(-100);
-      navIndex = navStack.length - 1;
-    }
-    if (next && next !== navStack[navIndex]) {
-      navStack = [...navStack.slice(0, navIndex + 1), next].slice(-100);
-      navIndex = navStack.length - 1;
-    }
+    pushHistory(next, current()?.id);
     choose(next);
     persist("last", next);
+    dialog("", false);
+  }
+  /** Walk the visited trail without recording it as new navigation. */
+  function navigate(step: -1 | 1) {
+    const stack = navStack();
+    if (!stack.length) {
+      const active = current()?.id;
+      if (active) {
+        setNavStack([active]);
+        setNavIndex(0);
+      }
+      return;
+    }
+    const k = navTargetIndex(step);
+    if (k < 0) return;
+    const target = stack[k];
+    setNavIndex(k);
+    choose(target);
+    persist("last", target);
     dialog("", false);
   }
   async function archive(x: Session) {
@@ -894,29 +940,7 @@ export function Shell(p: {
     if (!x) return;
     if (a === "archive") return archive(x);
     if (a === "back" || a === "forward") {
-      if (navStack.length === 0) {
-        navStack = [x.id];
-        navIndex = 0;
-        return;
-      }
-      const step = a === "back" ? -1 : 1;
-      for (
-        let k = navIndex + step;
-        k >= 0 && k < navStack.length;
-        k += step
-      ) {
-        const candidate = navStack[k];
-        if (
-          candidate !== x.id &&
-          c.sessions().some((r) => r.id === candidate)
-        ) {
-          navIndex = k;
-          choose(candidate);
-          persist("last", candidate);
-          dialog("", false);
-          return;
-        }
-      }
+      navigate(a === "back" ? -1 : 1);
       return;
     }
     if (a === "prevSession" || a === "nextSession") {
@@ -1033,6 +1057,18 @@ export function Shell(p: {
         'textarea, input, select, [contenteditable="true"], [contenteditable=""]',
       );
     if (
+      e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.shiftKey &&
+      (e.code === "ArrowLeft" || e.code === "ArrowRight") &&
+      !inEditable
+    ) {
+      e.preventDefault();
+      navigate(e.code === "ArrowLeft" ? -1 : 1);
+      return;
+    }
+    if (
       inEditable &&
       !e.metaKey &&
       !e.ctrlKey &&
@@ -1134,17 +1170,20 @@ export function Shell(p: {
     };
     c.onDraftPromoted?.((draftId, realId) => {
       const rewritten: string[] = [];
-      let newNavIdx = navIndex;
-      navStack.forEach((entry, i) => {
+      const origNavIdx = navIndex();
+      let newNavIdx = origNavIdx;
+      navStack().forEach((entry, i) => {
         const mapped = entry === draftId ? realId : entry;
         if (rewritten.length > 0 && rewritten[rewritten.length - 1] === mapped) {
-          if (i <= navIndex) newNavIdx = Math.max(0, newNavIdx - 1);
+          if (i <= origNavIdx) newNavIdx = Math.max(0, newNavIdx - 1);
           return;
         }
         rewritten.push(mapped);
       });
-      navStack = rewritten;
-      navIndex = Math.min(newNavIdx, Math.max(0, navStack.length - 1));
+      setNavStack(rewritten);
+      setNavIndex(
+        rewritten.length ? Math.min(newNavIdx, rewritten.length - 1) : -1,
+      );
       setSelected((prev) =>
         prev.map((sid) => (sid === draftId ? realId : sid)),
       );
@@ -1187,32 +1226,50 @@ export function Shell(p: {
       class="shell"
       data-theme={theme()}
       data-variant={resolvedVariant()}
+      data-macos-overlay={macOverlay ? "true" : undefined}
       style={themeStyle() as JSX.CSSProperties}
     >
-      <Show
-        when={side()}
-        fallback={
+      <div class="topbar" data-tauri-drag-region>
+        <div class="chrome">
           <button
-            class="reopen"
-            title="Show sidebar"
-            onClick={() => toggle(true)}
+            data-sidebar-toggle
+            title={side() ? "Hide sidebar" : "Show sidebar"}
+            aria-label={side() ? "Hide sidebar" : "Show sidebar"}
+            aria-expanded={side()}
+            onClick={() => toggle(!side())}
           >
             <PanelLeft />
           </button>
-        }
-      >
+          <button
+            data-nav-back
+            title="Back"
+            aria-label="Back"
+            disabled={!canBack()}
+            onClick={() => navigate(-1)}
+          >
+            <ArrowLeft />
+          </button>
+          <button
+            data-nav-forward
+            title="Forward"
+            aria-label="Forward"
+            disabled={!canForward()}
+            onClick={() => navigate(1)}
+          >
+            <ArrowRight />
+          </button>
+          <button
+            data-quick-nav
+            title="Quick navigate"
+            aria-label="Quick navigate"
+            onClick={() => act("search")}
+          >
+            <Search />
+          </button>
+        </div>
+      </div>
+      <Show when={side()}>
         <aside class="sidebar">
-          <div class="bar">
-            <span class="mark">
-              <i />
-              <i />
-              <i />
-            </span>
-            <b class="fill">Polytoken</b>
-            <button title="Hide sidebar" onClick={() => toggle(false)}>
-              <PanelLeft />
-            </button>
-          </div>
           <button onClick={() => act("newSession")}>
             <SquarePen />
             New session

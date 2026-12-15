@@ -61,12 +61,43 @@ body {
   --slash-fg: #739bf5;
   --radius: 6px;
   --railW: 239px;
+  --chromeH: 38px;
   display: flex;
   height: 100dvh;
+  padding-top: var(--chromeH);
   color: var(--fg);
   background: var(--bg);
   color-scheme: dark;
   overflow: hidden;
+}
+.topbar {
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  height: var(--chromeH);
+  padding: 0 8px;
+  background: var(--rail);
+  border-bottom: 1px solid var(--line);
+}
+.shell[data-macos-overlay="true"] .topbar {
+  padding-left: 78px;
+}
+.chrome {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.chrome button {
+  color: var(--mut);
+  padding: 5px;
+}
+.chrome button:disabled {
+  color: var(--dim);
+  opacity: 0.45;
 }
 .shell[data-variant="light"] {
   --bg: #ffffff;
@@ -251,7 +282,7 @@ small svg.lucide {
 .sidebar {
   flex: none;
   width: var(--railW);
-  padding: 0 10px 12px;
+  padding: 8px 10px 12px;
   border-right: 1px solid var(--line);
   background: var(--rail);
 }
@@ -267,31 +298,6 @@ small svg.lucide {
 .bar button {
   color: var(--mut);
   padding: 6px;
-}
-.sidebar .bar {
-  border: 0;
-  font-size: 16px;
-  padding: 0 5px 0 11px;
-  gap: 11px;
-  letter-spacing: -0.03em;
-}
-.mark {
-  display: flex;
-  gap: 2px;
-  transform: skew(-20deg);
-}
-.mark i {
-  width: 4px;
-  height: 16px;
-  background: var(--gold);
-  border-radius: 1px;
-}
-.mark i:first-child {
-  margin-top: 5px;
-  height: 11px;
-}
-.mark i:last-child {
-  height: 11px;
 }
 .sidebar > .scroll {
   margin-bottom: 10px;
@@ -358,10 +364,6 @@ small svg.lucide {
 .session:hover button.fill,
 .session:focus-within button.fill {
   padding-right: 30px;
-}
-.reopen {
-  align-self: flex-start;
-  margin: 11px 2px;
 }
 .empty {
   display: grid;
@@ -646,7 +648,10 @@ pre {
 @media (max-width: 730px) {
   .sidebar {
     position: fixed;
-    inset: 0 auto 0 0;
+    top: var(--chromeH);
+    right: auto;
+    bottom: 0;
+    left: 0;
     z-index: 5;
     width: 235px;
     box-shadow: 0 0 32px #0006;
@@ -656,9 +661,6 @@ pre {
   }
   .pane {
     min-width: 100%;
-  }
-  .reopen {
-    padding: 3px;
   }
 }
 .document,
