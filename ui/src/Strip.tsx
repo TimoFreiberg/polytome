@@ -511,40 +511,34 @@ export function Strip(p: {
               </button>
             );
           };
-          const sections = createMemo(() => {
+          type SectionId = "conversation" | "files" | "jobs" | "todos" | "diff";
+          const SECTION_DEFS: ReadonlyArray<{
+            id: SectionId;
+            scrollable: boolean;
+          }> = [
+            { id: "conversation", scrollable: false },
+            { id: "files", scrollable: true },
+            { id: "jobs", scrollable: true },
+            { id: "todos", scrollable: true },
+            { id: "diff", scrollable: false },
+          ];
+          const sectionItems = createMemo((): Record<SectionId, Pane[]> => {
             const all = views();
-            const conv = all.filter((x) => x.kind === "conversation");
-            const files = all.filter((x) =>
-              ["file", "artifact", "plan", "surface"].includes(x.kind),
-            );
-            const jobs = all.filter((x) =>
-              ["job", "agent", "subagent"].includes(x.kind),
-            );
-            const todos = all.filter((x) => x.kind === "todos");
-            const diffs = all.filter((x) => x.kind === "diff");
-            const other = all.filter(
-              (x) =>
-                ![
-                  "conversation",
-                  "file",
-                  "artifact",
-                  "plan",
-                  "surface",
-                  "job",
-                  "agent",
-                  "subagent",
-                  "todos",
-                  "diff",
-                ].includes(x.kind),
-            );
-            return [
-              { id: "conversation", items: conv, scrollable: false },
-              { id: "files", items: [...files, ...other], scrollable: true },
-              { id: "jobs", items: jobs, scrollable: true },
-              { id: "todos", items: todos, scrollable: true },
-              { id: "diff", items: diffs, scrollable: false },
-            ].filter((s) => s.items.length > 0);
+            const conv: Pane[] = [];
+            const files: Pane[] = [];
+            const jobs: Pane[] = [];
+            const todos: Pane[] = [];
+            const diffs: Pane[] = [];
+            for (const x of all) {
+              if (x.kind === "conversation") conv.push(x);
+              else if (x.kind === "job" || x.kind === "agent") jobs.push(x);
+              else if (x.kind === "todos") todos.push(x);
+              else if (x.kind === "diff") diffs.push(x);
+              else files.push(x);
+            }
+            return { conversation: conv, files, jobs, todos, diff: diffs };
           });
+          const lastScrollTop = new WeakMap<HTMLElement, number>();
 
           const layoutDrawerSections = () => {
             if (!drawerEl) return;
@@ -593,10 +587,13 @@ export function Strip(p: {
             }
             for (const x of pending) {
               x.el.style.maxHeight = `${x.cap}px`;
+            }
+            for (const x of pending) {
               if (x.wasAtBottom) {
                 x.el.scrollTop = x.el.scrollHeight;
                 x.el.dataset.drawerBottom = "1";
               }
+              lastScrollTop.set(x.el, x.el.scrollTop);
             }
           };
 
@@ -609,43 +606,64 @@ export function Strip(p: {
           });
 
           createEffect(() => {
-            sections().forEach((s) => void s.items.length);
+            const map = sectionItems();
+            for (const def of SECTION_DEFS) void map[def.id].length;
             void full();
             requestAnimationFrame(layoutDrawerSections);
           });
 
           return (
-            <For each={sections()}>
-              {(sec, idx) => (
-                <>
-                  <Show when={idx() > 0 || !!rawSessionId()}>
-                    <div class="drawer-sep" role="separator" />
+            <For each={SECTION_DEFS}>
+              {(sec, idx) => {
+                const items = createMemo(() => sectionItems()[sec.id]);
+                const hasPrev = createMemo(
+                  () =>
+                    !!rawSessionId() ||
+                    SECTION_DEFS.slice(0, idx()).some(
+                      (prev) => sectionItems()[prev.id].length > 0,
+                    ),
+                );
+                return (
+                  <Show when={items().length > 0}>
+                    <Show when={hasPrev()}>
+                      <div class="drawer-sep" role="separator" />
+                    </Show>
+                    <div
+                      class={
+                        sec.scrollable
+                          ? "drawer-section drawer-list scroll"
+                          : "drawer-section"
+                      }
+                      data-drawer-section={sec.id}
+                      data-drawer-list={sec.scrollable ? sec.id : undefined}
+                      onScroll={
+                        sec.scrollable
+                          ? (ev) => {
+                              const el = ev.currentTarget;
+                              const prevTop = lastScrollTop.get(el);
+                              if (
+                                prevTop !== undefined &&
+                                Math.abs(el.scrollTop - prevTop) < 1
+                              ) {
+                                return;
+                              }
+                              lastScrollTop.set(el, el.scrollTop);
+                              el.dataset.drawerBottom =
+                                el.scrollHeight -
+                                  el.scrollTop -
+                                  el.clientHeight <
+                                24
+                                  ? "1"
+                                  : "0";
+                            }
+                          : undefined
+                      }
+                    >
+                      <For each={items()}>{(x) => renderItem(x)}</For>
+                    </div>
                   </Show>
-                  <div
-                    class={
-                      sec.scrollable
-                        ? "drawer-section drawer-list scroll"
-                        : "drawer-section"
-                    }
-                    data-drawer-section={sec.id}
-                    data-drawer-list={sec.scrollable ? sec.id : undefined}
-                    onScroll={
-                      sec.scrollable
-                        ? (ev) => {
-                            const el = ev.currentTarget;
-                            el.dataset.drawerBottom =
-                              el.scrollHeight - el.scrollTop - el.clientHeight <
-                              24
-                                ? "1"
-                                : "0";
-                          }
-                        : undefined
-                    }
-                  >
-                    <For each={sec.items}>{(x) => renderItem(x)}</For>
-                  </div>
-                </>
-              )}
+                );
+              }}
             </For>
           );
         })()}

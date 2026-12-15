@@ -5264,6 +5264,7 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   page: p,
 }) => {
   const calls: Record<string, unknown>[] = [];
+  let emit: (event: unknown) => void = () => {};
   const artifacts = Array.from({ length: 20 }, (_, i) => ({
     artifact_key: `art-${i + 1}`,
     path: `src/file_${i + 1}.rs`,
@@ -5277,6 +5278,7 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   }));
 
   await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
     ws.onMessage((m) => {
       const { req, id } = JSON.parse(String(m));
       calls.push(req);
@@ -5367,12 +5369,76 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   await expect
     .poll(() => jobsList.evaluate((el) => el.clientHeight))
     .toBeLessThan(tallJobsH);
-  const shortDiffBottom = await diffBtn.evaluate(
-    (el) => el.getBoundingClientRect().bottom,
-  );
-  expect(shortDiffBottom).toBeLessThanOrEqual(520);
-  const shortFilesGap = await filesList.evaluate(
-    (el) => el.scrollHeight - el.scrollTop - el.clientHeight,
-  );
-  expect(shortFilesGap).toBeLessThan(4);
+  await expect
+    .poll(() => diffBtn.evaluate((el) => el.getBoundingClientRect().bottom))
+    .toBeLessThanOrEqual(520);
+  await expect
+    .poll(() =>
+      filesList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThan(4);
+  await expect
+    .poll(() =>
+      jobsList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThan(4);
+
+  // Repeated resize (grow -> shrink) keeps both sections pinned to bottom.
+  await p.setViewportSize({ width: 1100, height: 760 });
+  await expect
+    .poll(() =>
+      filesList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThan(4);
+  await p.setViewportSize({ width: 1100, height: 500 });
+  await expect
+    .poll(() =>
+      filesList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThan(4);
+  await expect
+    .poll(() =>
+      jobsList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThan(4);
+
+  // Manually scroll Files away from bottom, then emit an unrelated job update (append Job 21):
+  // Files must preserve its manual scrollTop (20) while Jobs stays pinned to the bottom!
+  await filesList.evaluate((el) => {
+    el.scrollTop = 20;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect
+    .poll(() => filesList.evaluate((el) => el.dataset.drawerBottom))
+    .toBe("0");
+
+  emit({
+    type: "session_attached_updated",
+    session_key: "local:a",
+    attached: {
+      jobs: [
+        ...jobs,
+        {
+          handle: "job-21",
+          status: "running",
+          command: "task 21",
+          label: "Job 21",
+        },
+      ],
+      todos: [{ id: "t1", content: "Check sidebar", status: "pending" }],
+      surfaces: [],
+      flags: [],
+      artifacts,
+    },
+  });
+
+  await expect(p.locator('[data-drawer-item="job:job-21"]')).toBeVisible();
+  // Wait for rAF layout pass to settle.
+  await p.waitForTimeout(200);
+  expect(await filesList.evaluate((el) => el.scrollTop)).toBe(20);
+  await expect
+    .poll(() =>
+      jobsList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
+    )
+    .toBeLessThan(4);
 });
