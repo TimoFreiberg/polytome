@@ -3552,6 +3552,14 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             let terminals = inner.pty.list(&session_key);
             encode(TerminalListResponse { terminals })
         }
+        BridgeRequest::TerminalAttach { terminal_id } => {
+            let pty = Arc::clone(&inner.pty);
+            let attached = tokio::task::spawn_blocking(move || pty.attach(&terminal_id))
+                .await
+                .map_err(|err| rpc_error("io_error", format!("terminal attach task failed: {err}")))?
+                .map_err(pty_error_to_rpc)?;
+            encode(attached)
+        }
         BridgeRequest::SessionEvidence { session_key } => {
             let live_subscriber = inner
                 .subscriptions

@@ -5,22 +5,28 @@
 //! (`terminal:<terminal_id>`), and cleanly terminates + reaps the child process
 //! group on close, session archive, or shutdown.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use pt_bridge::TerminalInfo;
+use pt_bridge::{TerminalAttachResponse, TerminalInfo};
 use thiserror::Error;
 
 use crate::stream_hub::StreamHub;
 
 pub const DEFAULT_PTY_COLS: u16 = 80;
 pub const DEFAULT_PTY_ROWS: u16 = 24;
+pub const DEFAULT_SCROLLBACK_BYTES: usize = 256 * 1024;
+pub const COALESCE_MAX_BYTES: usize = 32 * 1024;
+pub const COALESCE_FLUSH_INTERVAL: Duration = Duration::from_millis(2);
 const READ_BUF_BYTES: usize = 16 * 1024;
+const COALESCE_CHANNEL_CAPACITY: usize = 64;
 const HUP_GRACE_PERIOD: Duration = Duration::from_millis(150);
 const TERM_GRACE_PERIOD: Duration = Duration::from_millis(150);
 const KILL_REAP_GRACE_PERIOD: Duration = Duration::from_millis(200);
@@ -49,6 +55,134 @@ struct ChildHandle {
     reaped: bool,
 }
 
+struct ScrollbackRing {
+    cap: usize,
+    buf: VecDeque<u8>,
+    last_seq: u64,
+    wrapped: bool,
+}
+
+impl ScrollbackRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            buf: VecDeque::with_capacity(cap.min(16 * 1024)),
+            last_seq: 0,
+            wrapped: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8], seq: u64) {
+        self.last_seq = self.last_seq.max(seq);
+        if self.cap == 0 || data.is_empty() {
+            return;
+        }
+        if data.len() >= self.cap {
+            if data.len() > self.cap || !self.buf.is_empty() {
+                self.wrapped = true;
+            }
+            self.buf.clear();
+            self.buf.extend(&data[data.len() - self.cap..]);
+            return;
+        }
+        let excess = (self.buf.len() + data.len()).saturating_sub(self.cap);
+        if excess > 0 {
+            self.buf.drain(..excess);
+            self.wrapped = true;
+        }
+        self.buf.extend(data);
+    }
+
+    fn snapshot(&self) -> (Vec<u8>, u64) {
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        if self.wrapped {
+            let skip = out
+                .iter()
+                .take(3)
+                .take_while(|&&byte| (byte & 0xC0) == 0x80)
+                .count();
+            if skip > 0 {
+                out.drain(..skip);
+            }
+        }
+        (out, self.last_seq)
+    }
+}
+
+fn run_output_coalescer<F>(
+    rx: mpsc::Receiver<Vec<u8>>,
+    max_bytes: usize,
+    flush_interval: Duration,
+    mut emit: F,
+) where
+    F: FnMut(&[u8]),
+{
+    let max_bytes = max_bytes.max(1);
+    let mut pending = Vec::with_capacity(max_bytes);
+    let mut deadline: Option<Instant> = None;
+
+    loop {
+        let recv_res = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                if !pending.is_empty() {
+                    emit(&pending);
+                    pending.clear();
+                }
+                deadline = None;
+                continue;
+            }
+            rx.recv_timeout(rem)
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+
+        match recv_res {
+            Ok(chunk) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if pending.is_empty() {
+                    deadline = Some(Instant::now() + flush_interval);
+                }
+                let mut slice = chunk.as_slice();
+                while !slice.is_empty() {
+                    let space = max_bytes.saturating_sub(pending.len());
+                    let take = slice.len().min(space);
+                    pending.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                    if pending.len() >= max_bytes {
+                        emit(&pending);
+                        pending.clear();
+                        deadline = if slice.is_empty() {
+                            None
+                        } else {
+                            Some(Instant::now() + flush_interval)
+                        };
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if !pending.is_empty() {
+                    emit(&pending);
+                    pending.clear();
+                }
+                deadline = None;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if !pending.is_empty() {
+                    emit(&pending);
+                    pending.clear();
+                }
+                break;
+            }
+        }
+    }
+}
+
 struct PtySession {
     terminal_id: String,
     session_key: String,
@@ -62,6 +196,7 @@ struct PtySession {
     master: StdMutex<Option<Box<dyn MasterPty + Send>>>,
     writer: StdMutex<Option<Box<dyn Write + Send>>>,
     child: Arc<StdMutex<ChildHandle>>,
+    scrollback: Arc<StdMutex<ScrollbackRing>>,
     streams: StreamHub,
 }
 
@@ -75,6 +210,19 @@ impl PtySession {
             cols,
             rows,
             alive: self.alive.load(Ordering::SeqCst),
+        }
+    }
+
+    fn attach(&self) -> TerminalAttachResponse {
+        let (bytes, scrollback_seq) = self
+            .scrollback
+            .lock()
+            .expect("pty scrollback lock")
+            .snapshot();
+        TerminalAttachResponse {
+            terminal: self.info(),
+            scrollback_base64: BASE64.encode(&bytes),
+            scrollback_seq,
         }
     }
 
@@ -411,6 +559,7 @@ impl PtyManager {
         let terminating = Arc::new(AtomicBool::new(false));
         let child_arc: Arc<StdMutex<ChildHandle>> =
             Arc::new(StdMutex::new(ChildHandle { child, reaped: false }));
+        let scrollback = Arc::new(StdMutex::new(ScrollbackRing::new(DEFAULT_SCROLLBACK_BYTES)));
 
         let session = {
             let mut state = self.state.lock().expect("pty state lock");
@@ -427,6 +576,7 @@ impl PtyManager {
                 master: StdMutex::new(Some(pair.master)),
                 writer: StdMutex::new(Some(writer)),
                 child: Arc::clone(&child_arc),
+                scrollback: Arc::clone(&scrollback),
                 streams: self.streams.clone(),
             });
             if state.archived_sessions.contains(session_key) {
@@ -439,21 +589,53 @@ impl PtyManager {
             entry
         };
 
-        let (streams_r, stream_r, alive_r, terminating_r, child_r) = (
+        let (streams_r, stream_r, alive_r, terminating_r, child_r, scrollback_r) = (
             self.streams.clone(),
             stream_name,
             Arc::clone(&alive),
             Arc::clone(&terminating),
             Arc::clone(&child_arc),
+            Arc::clone(&scrollback),
         );
-        let thread_name = format!("pty-read-{}", &terminal_id[..terminal_id.len().min(13)]);
+        let short_id = &terminal_id[..terminal_id.len().min(13)];
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(COALESCE_CHANNEL_CAPACITY);
+        let (streams_c, stream_c, scrollback_c) =
+            (streams_r.clone(), stream_r.clone(), Arc::clone(&scrollback_r));
+        let coalescer_join = std::thread::Builder::new()
+            .name(format!("pty-coal-{short_id}"))
+            .spawn(move || {
+                run_output_coalescer(rx, COALESCE_MAX_BYTES, COALESCE_FLUSH_INTERVAL, |chunk| {
+                    let mut ring = scrollback_c.lock().expect("pty scrollback lock");
+                    let stats = streams_c.push_bytes(&stream_c, chunk);
+                    ring.push(chunk, stats.seq);
+                });
+            })
+            .ok();
+
+        let thread_name = format!("pty-read-{short_id}");
         let _ = std::thread::Builder::new().name(thread_name).spawn(move || {
             let mut buf = vec![0u8; READ_BUF_BYTES];
+            let mut tx = Some(tx);
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                streams_r.push_bytes(&stream_r, &buf[..n]);
+                if let Some(sender) = tx.as_ref() {
+                    if sender.send(buf[..n].to_vec()).is_err() {
+                        tx = None;
+                        let mut ring = scrollback_r.lock().expect("pty scrollback lock");
+                        let stats = streams_r.push_bytes(&stream_r, &buf[..n]);
+                        ring.push(&buf[..n], stats.seq);
+                    }
+                } else {
+                    let mut ring = scrollback_r.lock().expect("pty scrollback lock");
+                    let stats = streams_r.push_bytes(&stream_r, &buf[..n]);
+                    ring.push(&buf[..n], stats.seq);
+                }
+            }
+            drop(tx);
+            if let Some(handle) = coalescer_join {
+                let _ = handle.join();
             }
             alive_r.store(false, Ordering::SeqCst);
             streams_r.close(&stream_r, Some("eof".to_string()));
@@ -467,6 +649,10 @@ impl PtyManager {
         });
 
         Ok(session.info())
+    }
+
+    pub fn attach(&self, terminal_id: &str) -> Result<TerminalAttachResponse, PtyError> {
+        Ok(self.get(terminal_id)?.attach())
     }
 
     pub fn write(&self, terminal_id: &str, data: &[u8]) -> Result<(), PtyError> {
@@ -643,7 +829,6 @@ pub(crate) fn resolve_contained_cwd(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use pt_bridge::StreamFrame;
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -902,6 +1087,163 @@ mod tests {
         assert_pid_esrch(pid, "naturally exited shell");
 
         mgr.close(&info.terminal_id).expect("close after natural exit");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn output_coalescer_batches_bursts_and_flushes_on_interval_and_eof() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let handle = std::thread::spawn(move || {
+            run_output_coalescer(rx, COALESCE_MAX_BYTES, Duration::from_millis(20), |chunk| {
+                out_tx.send(chunk.to_vec()).expect("send coalesced chunk");
+            });
+        });
+
+        // 1. Burst of 100 x 1 KiB chunks (= 100 KiB) should coalesce into 3 x 32 KiB full frames
+        //    plus a 4 KiB remainder flushed on timeout.
+        let mut expected = Vec::with_capacity(100 * 1024);
+        for i in 0..100u8 {
+            let chunk = vec![i; 1024];
+            expected.extend_from_slice(&chunk);
+            tx.send(chunk).expect("send burst chunk");
+        }
+        let mut collected = Vec::new();
+        let mut burst_frames = 0usize;
+        while collected.len() < expected.len() {
+            let frame = out_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("receive coalesced burst frame");
+            assert!(frame.len() <= COALESCE_MAX_BYTES);
+            burst_frames += 1;
+            collected.extend_from_slice(&frame);
+        }
+        assert_eq!(collected, expected);
+        assert!(
+            burst_frames <= 6,
+            "expected 100 chunks to coalesce into <= 6 frames, got {burst_frames}"
+        );
+
+        // 2. Small interactive chunk flushes on interval even while sender stays open.
+        tx.send(b"ping".to_vec()).expect("send small chunk");
+        let small = out_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("receive interval-flushed chunk");
+        assert_eq!(small, b"ping");
+
+        // 3. Pending bytes flush immediately on channel disconnect (EOF).
+        tx.send(b"tail-before-eof".to_vec()).expect("send tail");
+        drop(tx);
+        let tail = out_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("receive eof-flushed tail");
+        assert_eq!(tail, b"tail-before-eof");
+        handle.join().expect("join coalescer");
+    }
+
+    #[test]
+    fn scrollback_ring_wraps_at_capacity_and_preserves_tail_bytes() {
+        let mut ring = ScrollbackRing::new(DEFAULT_SCROLLBACK_BYTES);
+        assert_eq!(ring.snapshot(), (Vec::new(), 0));
+
+        // Push 100 KiB + 200 KiB = 300 KiB; last 256 KiB must be preserved.
+        let part1 = vec![b'A'; 100 * 1024];
+        let part2 = vec![b'B'; 200 * 1024];
+        ring.push(&part1, 1);
+        ring.push(&part2, 2);
+        let (snap, seq) = ring.snapshot();
+        assert_eq!(seq, 2);
+        assert_eq!(snap.len(), DEFAULT_SCROLLBACK_BYTES);
+        assert!(snap[..56 * 1024].iter().all(|&b| b == b'A'));
+        assert!(snap[56 * 1024..].iter().all(|&b| b == b'B'));
+
+        // Pushing a single chunk larger than capacity keeps its trailing 256 KiB.
+        let huge: Vec<u8> = (0..(DEFAULT_SCROLLBACK_BYTES + 1024))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        ring.push(&huge, 9);
+        let (snap2, seq2) = ring.snapshot();
+        assert_eq!(seq2, 9);
+        assert_eq!(snap2.len(), DEFAULT_SCROLLBACK_BYTES);
+        assert_eq!(snap2, huge[1024..]);
+    }
+
+    #[test]
+    fn scrollback_ring_trims_leading_utf8_continuation_bytes_on_wrap() {
+        // 4-byte emoji '😀' = [0xF0, 0x9F, 0x98, 0x80].
+        // Pushing "😀ok" (6 bytes) into a 5-byte ring drops 0xF0, leaving 3 continuation bytes + "ok".
+        let mut ring = ScrollbackRing::new(5);
+        ring.push("😀ok".as_bytes(), 1);
+        let (snap, seq) = ring.snapshot();
+        assert_eq!(seq, 1);
+        assert_eq!(std::str::from_utf8(&snap).expect("valid utf8"), "ok");
+
+        // Multi-push wrap cutting a 3-byte char '─' ([0xE2, 0x94, 0x80]) leaving 2 continuation bytes.
+        let mut ring2 = ScrollbackRing::new(5);
+        ring2.push("a─".as_bytes(), 1); // 4 bytes
+        ring2.push("xyz".as_bytes(), 2); // total 7 -> drops 'a' and 0xE2, leaving [0x94, 0x80, 'x', 'y', 'z']
+        let (snap2, seq2) = ring2.snapshot();
+        assert_eq!(seq2, 2);
+        assert_eq!(std::str::from_utf8(&snap2).expect("valid utf8"), "xyz");
+
+        // Trims at most 3 continuation bytes even if more exist.
+        let mut ring3 = ScrollbackRing::new(5);
+        ring3.push(&[0xFF, 0x80, 0x81, 0x82, 0x83, b'Z'], 1);
+        let (snap3, _) = ring3.snapshot();
+        assert_eq!(snap3, vec![0x83, b'Z']);
+
+        // Does not trim when the ring has not wrapped.
+        let mut ring4 = ScrollbackRing::new(8);
+        ring4.push(&[0x80, b'A'], 1);
+        let (snap4, _) = ring4.snapshot();
+        assert_eq!(snap4, vec![0x80, b'A']);
+    }
+
+    #[tokio::test]
+    async fn attach_returns_scrollback_and_preserves_live_pty() {
+        let (root, home) = (temp_dir("attach"), temp_dir("attach-home"));
+        let hub = StreamHub::new();
+        let mgr = PtyManager::new(hub.clone());
+        mgr.set_env_overrides(isolated_env(&home));
+
+        let info = mgr
+            .create("local:sess-attach", &root, None, Some(80), Some(24))
+            .expect("create pty");
+        let mut sub = hub.subscribe(info.stream_name.clone());
+        mgr.write(&info.terminal_id, b"printf 'SCROLLBACK_MARKER_H2\\n'\r")
+            .expect("write marker");
+        assert!(read_until(&mut sub, "SCROLLBACK_MARKER_H2")
+            .await
+            .contains("SCROLLBACK_MARKER_H2"));
+
+        // Drop first subscriber (simulating WebView reload) and attach to the existing live PTY.
+        drop(sub);
+        let attached = mgr.attach(&info.terminal_id).expect("attach pty");
+        assert_eq!(attached.terminal.terminal_id, info.terminal_id);
+        assert!(attached.terminal.alive);
+        assert!(attached.scrollback_seq > 0);
+        let replayed = String::from_utf8_lossy(
+            &BASE64
+                .decode(&attached.scrollback_base64)
+                .expect("decode scrollback"),
+        )
+        .into_owned();
+        assert!(
+            replayed.contains("SCROLLBACK_MARKER_H2"),
+            "expected scrollback to contain marker, got: {replayed:?}"
+        );
+
+        // Live PTY remains interactive after reattach.
+        let mut sub2 = hub.subscribe(attached.terminal.stream_name.clone());
+        mgr.write(&attached.terminal.terminal_id, b"printf 'POST_ATTACH_OK\\n'\r")
+            .expect("write post-attach");
+        assert!(read_until(&mut sub2, "POST_ATTACH_OK")
+            .await
+            .contains("POST_ATTACH_OK"));
+
+        assert_eq!(mgr.list("local:sess-attach").len(), 1);
+        mgr.close(&info.terminal_id).expect("close");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&home);
     }

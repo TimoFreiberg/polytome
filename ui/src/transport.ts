@@ -12,6 +12,7 @@ export type Rpc = <R extends BridgeRequest>(
 ) => Promise<BridgeResponseFor<R>>;
 export interface StreamSubscription {
   unsubscribe: () => void;
+  ready?: Promise<void>;
 }
 type StreamConnector = (
   stream: string,
@@ -50,7 +51,7 @@ function subscribeTauriStream(
     if (frame.kind === "closed") closed = true;
     onFrame(frame);
   };
-  void invoke<number>("pt_stream_subscribe", {
+  const ready = invoke<number>("pt_stream_subscribe", {
     stream,
     onFrame: channel,
   })
@@ -70,6 +71,7 @@ function subscribeTauriStream(
       }
     });
   return {
+    ready,
     unsubscribe() {
       if (closed) return;
       closed = true;
@@ -90,7 +92,13 @@ export function setExternalOpener(
   externalOpener = fn;
 }
 export function openExternalUrl(url: string) {
-  if (!/^https?:\/\//i.test(url)) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("pt-external-url", { detail: { url } }));
   }

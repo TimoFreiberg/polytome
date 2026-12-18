@@ -2021,6 +2021,9 @@ input.jj-rev-input,
   background: var(--box);
   font-size: 12.5px;
 }
+.term-banner.warn {
+  color: var(--warning, var(--fg));
+}
 .term-notice {
   padding: 24px 16px;
   font-size: 13px;

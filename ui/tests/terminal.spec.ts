@@ -10,6 +10,7 @@ import { createFixtureRepo, type FixtureRepo } from "./fixtures/repo";
 const hostBinary = process.env.PT_HOST;
 const simBinary = process.env.PT_SIM_FIXTURE;
 const evidenceDir = process.env.PT_T2_EVIDENCE_DIR;
+const h2EvidenceDir = process.env.PT_H2_EVIDENCE_DIR;
 
 function stopChild(child?: ChildProcess) {
   if (child && child.exitCode === null && !child.signalCode) {
@@ -316,6 +317,164 @@ test("Draft session terminal is closed when draft is discarded", async ({ page }
     expect(pageErrors).toEqual([]);
   } finally {
     stopChild(host);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("Terminal hardening (H2): reload reattach with scrollback, overflow banner, and WebLinks guard", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-h2-terminal-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  const homeDir = join(runtimeDir, "home");
+  await Promise.all([mkdir(dataDir), mkdir(stateDir), mkdir(homeDir)]);
+  let simAlpha: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  let injectOverflow: ((dropped: number) => void) | null = null;
+  await page.routeWebSocket(/\/api\/bridge/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((msg) => {
+      if (typeof msg === "string") {
+        try {
+          const parsed = JSON.parse(msg);
+          if (
+            parsed.stream_sub &&
+            typeof parsed.stream_sub.stream === "string" &&
+            parsed.stream_sub.stream.startsWith("terminal:")
+          ) {
+            const streamId = parsed.stream_sub.id;
+            injectOverflow = (dropped: number) => {
+              ws.send(
+                JSON.stringify({
+                  stream_id: streamId,
+                  frame: { kind: "overflow", seq: 999_999, dropped },
+                }),
+              );
+            };
+          }
+        } catch {
+          // ignore non-JSON
+        }
+      }
+      server.send(msg);
+    });
+    server.onMessage((msg) => {
+      ws.send(msg);
+    });
+  });
+
+  try {
+    repo = await createFixtureRepo();
+    simAlpha = await startFixture(dataDir, repo.repoDir, "h2-alpha", "Alpha");
+    const started = await startHost(stateDir, dataDir, homeDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl);
+
+    const alphaRow = page.locator(".session").filter({ hasText: "Alpha" });
+    await expect(alphaRow).toBeVisible({ timeout: 15_000 });
+    await alphaRow.locator("button.fill").click();
+    await expect(page.locator('[data-open-pane="terminal"]')).toBeVisible({ timeout: 10_000 });
+
+    // Open terminal and print a distinctive marker before reload.
+    await page.keyboard.press("Meta+j");
+    const pane = page.locator("[data-terminal-pane]");
+    await expect(pane).toBeVisible();
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+    const termIdBefore = await pane.getAttribute("data-terminal-id");
+    expect(termIdBefore).toBeTruthy();
+
+    await typeInTerminal(page, "printf 'RELOAD_SCROLLBACK_H2_OK\\n'");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("RELOAD_SCROLLBACK_H2_OK");
+
+    // 1. Reload WebView: must reattach to the same live PTY, replay scrollback, and avoid orphan PTYs.
+    await page.reload();
+    await expect(alphaRow).toBeVisible({ timeout: 15_000 });
+    await alphaRow.locator("button.fill").click();
+    if (!(await pane.isVisible())) {
+      await page.keyboard.press("Meta+j");
+    }
+    await expect(pane).toBeVisible();
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+    expect(await pane.getAttribute("data-terminal-id")).toBe(termIdBefore);
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("RELOAD_SCROLLBACK_H2_OK");
+    expect((await listTerminals(page, "local:h2-alpha")).length).toBe(1);
+
+    // Live interaction still works after reattach.
+    await typeInTerminal(page, "printf 'POST_RELOAD_LIVE_OK\\n'");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("POST_RELOAD_LIVE_OK");
+
+    // 2. Overflow frame surfaces non-blocking inline banner with dismiss button.
+    expect(injectOverflow).not.toBeNull();
+    injectOverflow!(7);
+    const overflowBanner = page.locator("[data-terminal-overflow]");
+    await expect(overflowBanner).toBeVisible({ timeout: 5_000 });
+    await expect(overflowBanner).toContainText("Terminal output dropped 7 frames during burst");
+    if (h2EvidenceDir) {
+      await mkdir(h2EvidenceDir, { recursive: true });
+      await page.screenshot({ path: join(h2EvidenceDir, "h2-overflow-banner.png") });
+    }
+    await page.locator("[data-terminal-overflow-dismiss]").click();
+    await expect(overflowBanner).toHaveCount(0);
+
+    // 3. WebLinksAddon requires Meta/Ctrl modifier and restricts to http(s) URLs.
+    await page.evaluate(() => {
+      (window as unknown as { __h2ExternalUrls?: string[] }).__h2ExternalUrls = [];
+      window.addEventListener("pt-external-url", (ev) => {
+        const detail = (ev as CustomEvent<{ url?: string }>).detail;
+        if (detail?.url) {
+          (window as unknown as { __h2ExternalUrls: string[] }).__h2ExternalUrls.push(detail.url);
+        }
+      });
+    });
+
+    await typeInTerminal(page, "printf '\\033[2J\\033[Hhttps://example.com/h2-safe\\n'");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("https://example.com/h2-safe");
+
+    const screen = page.locator("[data-terminal-viewport] .xterm-screen");
+    const box = await screen.boundingBox();
+    expect(box).not.toBeNull();
+    const rows = Math.max(1, Number(await pane.getAttribute("data-terminal-rows")) || 24);
+    const linkX = box!.x + 48;
+    const linkY = box!.y + (box!.height / rows) * 0.5;
+
+    // Plain click must NOT open external URL.
+    await page.mouse.move(linkX, linkY);
+    await page.mouse.click(linkX, linkY);
+    await page.waitForTimeout(150);
+    const afterPlainClick = await page.evaluate(
+      () => (window as unknown as { __h2ExternalUrls?: string[] }).__h2ExternalUrls ?? [],
+    );
+    expect(afterPlainClick).toEqual([]);
+
+    // Meta+click MUST open the https:// URL.
+    await page.keyboard.down("Meta");
+    await page.mouse.click(linkX, linkY);
+    await page.keyboard.up("Meta");
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () => (window as unknown as { __h2ExternalUrls?: string[] }).__h2ExternalUrls ?? [],
+          ),
+        { timeout: 5_000 },
+      )
+      .toContain("https://example.com/h2-safe");
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(simAlpha);
     await repo?.cleanup();
     await rm(runtimeDir, { recursive: true, force: true });
   }

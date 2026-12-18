@@ -284,6 +284,12 @@ export interface TerminalListResponse {
   terminals: TerminalInfo[];
 }
 
+export interface TerminalAttachResponse {
+  terminal: TerminalInfo;
+  scrollback_base64: string;
+  scrollback_seq: number;
+}
+
 export interface ConversationSearchHit {
   session_id: string;
   session_key: SessionKey;
@@ -385,6 +391,7 @@ export interface BridgeResponseMap {
   terminal_resize: AckResponse;
   terminal_close: AckResponse;
   terminal_list: TerminalListResponse;
+  terminal_attach: TerminalAttachResponse;
   session_evidence: SessionEvidenceResponse;
   resolve_transcript_paths: ResolveTranscriptPathsResponse;
   search_conversations: SearchConversationsResponse;

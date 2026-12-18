@@ -986,6 +986,10 @@ export type BridgeRequest =
       session_key: SessionKey;
     }
   | {
+      type: "terminal_attach";
+      terminal_id: string;
+    }
+  | {
       type: "session_evidence";
       session_key: SessionKey;
     }

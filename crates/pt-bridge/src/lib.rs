@@ -1677,6 +1677,9 @@ pub enum BridgeRequest {
     TerminalList {
         session_key: SessionKey,
     },
+    TerminalAttach {
+        terminal_id: String,
+    },
     SessionEvidence {
         session_key: SessionKey,
     },
@@ -2349,6 +2352,13 @@ pub struct TerminalListResponse {
     pub terminals: Vec<TerminalInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalAttachResponse {
+    pub terminal: TerminalInfo,
+    pub scrollback_base64: String,
+    pub scrollback_seq: u64,
+}
+
 // ============================================================================
 // 8c. SHARED UPSTREAM PROMPT HISTORY
 // ============================================================================
@@ -2625,6 +2635,10 @@ mod tests {
             json!({
                 "type": "terminal_list",
                 "session_key": "local:0ge5z3-crate"
+            }),
+            json!({
+                "type": "terminal_attach",
+                "terminal_id": "term-1"
             }),
             json!({
                 "type": "get_prompt_history",

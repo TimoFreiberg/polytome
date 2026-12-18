@@ -3,7 +3,17 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
+import { writeClipboard } from "../model";
 import { openExternalUrl } from "../transport";
+
+export function isSafeExternalUrl(uri: string): boolean {
+  try {
+    const parsed = new URL(uri);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 export interface TerminalSize {
   cols: number;
@@ -22,6 +32,7 @@ export interface TerminalHandle {
   getSize(): TerminalSize;
   onData(cb: (data: string) => void): () => void;
   onResize(cb: (size: TerminalSize) => void): () => void;
+  onClipboardError(cb: (message: string) => void): () => void;
   dispose(): void;
 }
 
@@ -109,13 +120,33 @@ export function createTerminalHandle(): TerminalHandle {
   term.loadAddon(fitAddon);
   term.loadAddon(
     new WebLinksAddon((event, uri) => {
+      if (!(event.metaKey || event.ctrlKey)) return;
+      if (!isSafeExternalUrl(uri)) return;
       event.preventDefault();
       openExternalUrl(uri);
     }),
   );
 
+  const clipboardErrorCbs = new Set<(message: string) => void>();
+
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== "keydown") return true;
+    if (ev.defaultPrevented) return false;
+    const isCopyShortcut =
+      (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.code === "KeyC") ||
+      (ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey && ev.code === "KeyC");
+    if (isCopyShortcut && term.hasSelection()) {
+      ev.preventDefault();
+      const selection = term.getSelection();
+      if (selection) {
+        void writeClipboard(selection).then((ok) => {
+          if (!ok) {
+            clipboardErrorCbs.forEach((cb) => cb("Could not copy selection to clipboard"));
+          }
+        });
+      }
+      return false;
+    }
     // Let macOS copy/paste and app Meta shortcuts (⌘J, ⌘K, ⌘P, ⇧⌘D, ⌘1-9) bubble.
     if (ev.metaKey && !ev.ctrlKey) {
       if (!ev.altKey && !ev.shiftKey && ev.code === "KeyC" && !term.hasSelection()) {
@@ -278,12 +309,17 @@ export function createTerminalHandle(): TerminalHandle {
       resizeCbs.add(cb);
       return () => resizeCbs.delete(cb);
     },
+    onClipboardError(cb) {
+      clipboardErrorCbs.add(cb);
+      return () => clipboardErrorCbs.delete(cb);
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
       stopObservers();
       dataCbs.clear();
       resizeCbs.clear();
+      clipboardErrorCbs.clear();
       dataDisp.dispose();
       resizeDisp.dispose();
       unloadWebgl();

@@ -9,7 +9,7 @@ import {
   type Setter,
 } from "solid-js";
 import { RotateCw, TerminalSquare } from "lucide-solid";
-import type { SessionViewSnapshot } from "./bridge-contract";
+import type { SessionViewSnapshot, StreamFrame } from "./bridge-contract";
 import type { Live } from "./live";
 import type { Pane } from "./model";
 import {
@@ -50,6 +50,11 @@ interface SessionTerminalEntry {
   setClosedReason: Setter<string | null>;
   errorDetail: Accessor<string>;
   setErrorDetail: Setter<string>;
+  overflowDropped: Accessor<number>;
+  setOverflowDropped: Setter<number>;
+  clipboardNotice: Accessor<string>;
+  setClipboardNotice: Setter<string>;
+  clipboardTimer: ReturnType<typeof setTimeout> | null;
   streamSub: StreamSubscription | null;
   generation: number;
   client: Live;
@@ -67,6 +72,10 @@ export function disposeSessionTerminal(sessionKey: string, rpc?: Rpc) {
   entry.generation += 1;
   entry.streamSub?.unsubscribe();
   entry.streamSub = null;
+  if (entry.clipboardTimer) {
+    clearTimeout(entry.clipboardTimer);
+    entry.clipboardTimer = null;
+  }
   const tid = entry.terminalId();
   entry.setTerminalId(null);
   if (tid) {
@@ -113,13 +122,25 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
     const [rows, setRows] = createSignal(24);
     const [closedReason, setClosedReason] = createSignal<string | null>(null);
     const [errorDetail, setErrorDetail] = createSignal("");
+    const [overflowDropped, setOverflowDropped] = createSignal(0);
+    const [clipboardNotice, setClipboardNotice] = createSignal("");
     const handle = createTerminalHandle();
     const created: SessionTerminalEntry = {
       sessionKey, handle, status, setStatus, terminalId, setTerminalId,
       cwd, setCwd, resolvedCwd, setResolvedCwd, cols, setCols, rows, setRows,
       closedReason, setClosedReason, errorDetail, setErrorDetail,
+      overflowDropped, setOverflowDropped, clipboardNotice, setClipboardNotice,
+      clipboardTimer: null,
       streamSub: null, generation: 0, client, disposeRoot,
     };
+    handle.onClipboardError((message) => {
+      if (created.clipboardTimer) clearTimeout(created.clipboardTimer);
+      created.setClipboardNotice(message);
+      created.clipboardTimer = setTimeout(() => {
+        created.clipboardTimer = null;
+        created.setClipboardNotice("");
+      }, 4500);
+    });
     handle.onData((data) => {
       const tid = created.terminalId();
       if (tid && created.status() === "running") {
@@ -140,10 +161,55 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
   return entry;
 }
 
+function deriveRelativeCwd(projectRoot: string | undefined, resolvedCwd: string): string {
+  if (!projectRoot || !resolvedCwd) return "";
+  const normalizedRoot = projectRoot.replace(/\/+$/, "");
+  if (resolvedCwd === normalizedRoot) return "";
+  if (resolvedCwd.startsWith(`${normalizedRoot}/`)) {
+    return resolvedCwd.slice(normalizedRoot.length + 1);
+  }
+  return "";
+}
+
+function applyTerminalFrame(entry: SessionTerminalEntry, gen: number, frame: StreamFrame) {
+  if (entry.generation !== gen) return;
+  if (frame.kind === "bytes") {
+    entry.handle.write(decodeStreamBytes(frame.data_base64));
+  } else if (frame.kind === "overflow") {
+    entry.setOverflowDropped((prev) => prev + frame.dropped);
+  } else if (frame.kind === "closed") {
+    entry.streamSub = null;
+    entry.setTerminalId(null);
+    entry.setClosedReason(frame.reason ?? "closed");
+    entry.setStatus("closed");
+  }
+}
+
+function syncTerminalSize(
+  entry: SessionTerminalEntry,
+  terminalId: string,
+  cols: number,
+  rows: number,
+) {
+  const latest = entry.handle.fit() ?? entry.handle.getSize();
+  if (latest.cols > 0 && latest.rows > 0 && (latest.cols !== cols || latest.rows !== rows)) {
+    entry.setCols(latest.cols);
+    entry.setRows(latest.rows);
+    void entry.client
+      .call({
+        type: "terminal_resize",
+        terminal_id: terminalId,
+        cols: latest.cols,
+        rows: latest.rows,
+      })
+      .catch(() => {});
+  }
+}
+
 async function startTerminal(
   entry: SessionTerminalEntry,
   targetCwd: string,
-  opts?: { clearBuffer?: boolean },
+  opts?: { clearBuffer?: boolean; attachExisting?: boolean },
 ) {
   const gen = ++entry.generation;
   const prevId = entry.terminalId();
@@ -152,6 +218,7 @@ async function startTerminal(
   entry.setTerminalId(null);
   entry.setClosedReason(null);
   entry.setErrorDetail("");
+  entry.setOverflowDropped(0);
   entry.setCwd(targetCwd);
   entry.setStatus("connecting");
   if (prevId) {
@@ -161,6 +228,89 @@ async function startTerminal(
 
   const fitted = entry.handle.fit() ?? entry.handle.getSize();
   const meta = targetMeta(entry.client, entry.sessionKey);
+
+  if (opts?.attachExisting) {
+    try {
+      const listed = await entry.client.call({
+        type: "terminal_list",
+        session_key: entry.sessionKey,
+      });
+      if (entry.generation !== gen) return;
+      const existing = [...listed.terminals].reverse().find((t) => t.alive);
+      if (existing) {
+        let buffering = true;
+        const buffered: StreamFrame[] = [];
+        const sub = subscribeStream(existing.stream_name, (frame) => {
+          if (entry.generation !== gen) return;
+          if (buffering) {
+            buffered.push(frame);
+          } else {
+            applyTerminalFrame(entry, gen, frame);
+          }
+        });
+        entry.streamSub = sub;
+        try {
+          if (sub.ready) {
+            await sub.ready;
+            if (entry.generation !== gen) {
+              sub.unsubscribe();
+              if (entry.streamSub === sub) entry.streamSub = null;
+              return;
+            }
+          }
+          const attached = await entry.client.call({
+            type: "terminal_attach",
+            terminal_id: existing.terminal_id,
+          });
+          if (entry.generation !== gen) {
+            sub.unsubscribe();
+            if (entry.streamSub === sub) entry.streamSub = null;
+            return;
+          }
+          if (attached.terminal.alive) {
+            entry.handle.clear();
+            if (attached.scrollback_base64) {
+              entry.handle.write(decodeStreamBytes(attached.scrollback_base64));
+            }
+            entry.setTerminalId(attached.terminal.terminal_id);
+            entry.setResolvedCwd(attached.terminal.cwd);
+            entry.setCwd(deriveRelativeCwd(meta.projectRoot, attached.terminal.cwd));
+            entry.setCols(attached.terminal.cols);
+            entry.setRows(attached.terminal.rows);
+            entry.setStatus("running");
+            buffering = false;
+            for (const frame of buffered) {
+              if (
+                (frame.kind === "bytes" || frame.kind === "overflow") &&
+                frame.seq <= attached.scrollback_seq
+              ) {
+                continue;
+              }
+              applyTerminalFrame(entry, gen, frame);
+            }
+            if (entry.status() === "running") {
+              syncTerminalSize(
+                entry,
+                attached.terminal.terminal_id,
+                attached.terminal.cols,
+                attached.terminal.rows,
+              );
+              entry.handle.focus();
+            }
+            return;
+          }
+        } catch {
+          // Existing PTY exited or disappeared; fall through to create a fresh PTY.
+        }
+        sub.unsubscribe();
+        if (entry.streamSub === sub) entry.streamSub = null;
+        if (entry.generation !== gen) return;
+      }
+    } catch {
+      if (entry.generation !== gen) return;
+    }
+  }
+
   try {
     const info = await entry.client.call({
       type: "terminal_create",
@@ -181,27 +331,9 @@ async function startTerminal(
     entry.setRows(info.rows);
     entry.setStatus("running");
     entry.streamSub = subscribeStream(info.stream_name, (frame) => {
-      if (entry.generation !== gen) return;
-      if (frame.kind === "bytes") {
-        entry.handle.write(decodeStreamBytes(frame.data_base64));
-      } else if (frame.kind === "closed") {
-        entry.streamSub = null;
-        entry.setTerminalId(null);
-        entry.setClosedReason(frame.reason ?? "closed");
-        entry.setStatus("closed");
-      }
+      applyTerminalFrame(entry, gen, frame);
     });
-    const latest = entry.handle.fit() ?? entry.handle.getSize();
-    if (latest.cols > 0 && latest.rows > 0 && (latest.cols !== info.cols || latest.rows !== info.rows)) {
-      entry.setCols(latest.cols);
-      entry.setRows(latest.rows);
-      void entry.client.call({
-        type: "terminal_resize",
-        terminal_id: info.terminal_id,
-        cols: latest.cols,
-        rows: latest.rows,
-      }).catch(() => {});
-    }
+    syncTerminalSize(entry, info.terminal_id, info.cols, info.rows);
     entry.handle.focus();
   } catch (err) {
     if (entry.generation !== gen) return;
@@ -261,7 +393,7 @@ export function TerminalPane(p: { client: Live; view: SessionViewSnapshot; pane:
     viewportEl.__ptGetTerminalText = () => entry.handle.getText();
     void refreshWorkspaces();
     if (entry.status() === "idle") {
-      void startTerminal(entry, entry.cwd());
+      void startTerminal(entry, entry.cwd(), { attachExisting: true });
     } else {
       requestAnimationFrame(() => {
         entry.handle.fit();
@@ -329,6 +461,41 @@ export function TerminalPane(p: { client: Live; view: SessionViewSnapshot; pane:
       <Show when={entry.status() === "unsupported_remote"}>
         <div class="term-notice muted" data-terminal-unsupported>
           Not available over SSH yet
+        </div>
+      </Show>
+
+      <Show when={entry.overflowDropped() > 0}>
+        <div class="term-banner warn" data-terminal-overflow role="status">
+          <span>
+            Terminal output dropped {entry.overflowDropped()}{" "}
+            {entry.overflowDropped() === 1 ? "frame" : "frames"} during burst
+          </span>
+          <button
+            type="button"
+            data-terminal-overflow-dismiss
+            onClick={() => entry.setOverflowDropped(0)}
+          >
+            Dismiss
+          </button>
+        </div>
+      </Show>
+
+      <Show when={entry.clipboardNotice()}>
+        <div class="term-banner warn" data-terminal-clipboard-notice role="status">
+          <span>{entry.clipboardNotice()}</span>
+          <button
+            type="button"
+            data-terminal-clipboard-dismiss
+            onClick={() => {
+              if (entry.clipboardTimer) {
+                clearTimeout(entry.clipboardTimer);
+                entry.clipboardTimer = null;
+              }
+              entry.setClipboardNotice("");
+            }}
+          >
+            Dismiss
+          </button>
         </div>
       </Show>
 
