@@ -310,6 +310,7 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
     const reservedChords = [...keys.RESERVED_CHORDS];
     const rebindMeta = keys.rebind("search", "Meta+Alt+Shift+KeyP");
     const rebindCtrl = keys.rebind("search", "Ctrl+Alt+Shift+KeyP");
+    const rebindMetaCtrl = keys.rebind("search", "Meta+Ctrl+Alt+Shift+KeyP");
     const rebindAnnotate = keys.rebind("annotate", "Meta+Alt+Shift+KeyP");
     const conflictMeta = keys.findBindingConflict(
       "search",
@@ -318,6 +319,10 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
     const conflictCtrl = keys.findBindingConflict(
       "search",
       "Ctrl+Alt+Shift+KeyP",
+    );
+    const conflictMetaCtrl = keys.findBindingConflict(
+      "search",
+      "Meta+Ctrl+Alt+Shift+KeyP",
     );
 
     let registerMetaThrew = false;
@@ -362,9 +367,11 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
       reservedChords,
       rebindMeta,
       rebindCtrl,
+      rebindMetaCtrl,
       rebindAnnotate,
       conflictMeta,
       conflictCtrl,
+      conflictMetaCtrl,
       registerMetaThrew,
       registerCtrlThrew,
       assertReservedThrew,
@@ -377,6 +384,7 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
     reservedChords: [
       "Meta+Alt+Shift+KeyP",
       "Ctrl+Alt+Shift+KeyP",
+      "Meta+Ctrl+Alt+Shift+KeyP",
       "Meta+Digit1",
       "Meta+Digit2",
       "Meta+Digit3",
@@ -391,9 +399,11 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
     ],
     rebindMeta: false,
     rebindCtrl: false,
+    rebindMetaCtrl: false,
     rebindAnnotate: false,
     conflictMeta: "annotate",
     conflictCtrl: "annotate",
+    conflictMetaCtrl: "annotate",
     registerMetaThrew: true,
     registerCtrlThrew: true,
     assertReservedThrew: true,

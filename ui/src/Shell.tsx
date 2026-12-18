@@ -1127,14 +1127,11 @@ export function Shell(p: {
       (e.code === "ArrowLeft" || e.code === "ArrowRight") &&
       !inEditable
     ) {
-      if (
-        executeCommand(
-          e.code === "ArrowLeft" ? "back" : "forward",
-          commandContext(e),
-        )
-      ) {
-        e.preventDefault();
-      }
+      e.preventDefault();
+      executeCommand(
+        e.code === "ArrowLeft" ? "back" : "forward",
+        commandContext(e),
+      );
       return;
     }
     if (isEditableEditingKey(e)) return;

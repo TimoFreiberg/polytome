@@ -7242,6 +7242,42 @@ test("A2 point: capture-phase annotate and refer hotkeys route through registere
   await p.keyboard.press("Meta+Digit1");
   await expect(p.locator("body")).not.toHaveClass(/pointing/);
 
+  // Repeated Meta+Alt+Shift+KeyP and simultaneous Meta+Ctrl+Alt+Shift+KeyP
+  // also route through the annotate handler and call preventDefault().
+  const dedicatedEdgeCases = await p.evaluate(() => {
+    const repeatEvent = new KeyboardEvent("keydown", {
+      key: "P",
+      code: "KeyP",
+      metaKey: true,
+      altKey: true,
+      shiftKey: true,
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    const metaCtrlEvent = new KeyboardEvent("keydown", {
+      key: "P",
+      code: "KeyP",
+      metaKey: true,
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    document.body.dispatchEvent(repeatEvent);
+    document.body.dispatchEvent(metaCtrlEvent);
+    return {
+      repeatPrevented: repeatEvent.defaultPrevented,
+      metaCtrlPrevented: metaCtrlEvent.defaultPrevented,
+    };
+  });
+  expect(dedicatedEdgeCases).toEqual({
+    repeatPrevented: true,
+    metaCtrlPrevented: true,
+  });
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+
   const counts = await p.evaluate(() => {
     const state = (
       window as unknown as {
@@ -7257,7 +7293,7 @@ test("A2 point: capture-phase annotate and refer hotkeys route through registere
       referCalls: state?.referCalls ?? -1,
     };
   });
-  expect(counts).toEqual({ annotateCalls: 2, referCalls: 1 });
+  expect(counts).toEqual({ annotateCalls: 4, referCalls: 1 });
 
   // Disposing the replacement handlers restores default pointing and refer behavior.
   await p.evaluate(() => {
@@ -7434,4 +7470,59 @@ test("A2 point: rebound editing-key annotate and refer chords preserve composer 
     return out;
   });
   expect(afterOutside).toEqual({ annotateCalls: 2, referCalls: 1 });
+});
+
+test("A2 Back/Forward: empty-session Alt+ArrowLeft/Right preventDefault on ordinary and repeated presses", async ({
+  page: p,
+}) => {
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".shell")).toBeVisible();
+  await expect(p.locator(".empty")).toBeVisible();
+  await expect(p.locator(".session")).toHaveCount(0);
+
+  const prevented = await p.evaluate(() => {
+    const dispatch = (code: "ArrowLeft" | "ArrowRight", repeat: boolean) => {
+      const ev = new KeyboardEvent("keydown", {
+        key: code,
+        code,
+        altKey: true,
+        repeat,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.body.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+    return {
+      leftOrdinary: dispatch("ArrowLeft", false),
+      rightOrdinary: dispatch("ArrowRight", false),
+      leftRepeat: dispatch("ArrowLeft", true),
+      rightRepeat: dispatch("ArrowRight", true),
+    };
+  });
+
+  expect(prevented).toEqual({
+    leftOrdinary: true,
+    rightOrdinary: true,
+    leftRepeat: true,
+    rightRepeat: true,
+  });
 });

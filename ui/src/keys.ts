@@ -94,6 +94,7 @@ export const defaults = Object.fromEntries(
 const POINTING_RESERVED_CHORDS = [
   "Meta+Alt+Shift+KeyP",
   "Ctrl+Alt+Shift+KeyP",
+  "Meta+Ctrl+Alt+Shift+KeyP",
 ] as const;
 
 const SESSION_SELECT_RESERVED_CHORDS = [
