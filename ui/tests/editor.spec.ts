@@ -162,13 +162,16 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
       );
     });
     await expect(page.locator('[data-file-path="src/sample.rs"]')).toBeVisible();
-    await expect(page.locator("[data-cm-editor]")).toHaveAttribute(
-      "data-cm-lang",
-      "rust",
-    );
+    await expect(
+      page.locator('[data-file-path="src/sample.rs"] [data-cm-editor]'),
+    ).toHaveAttribute("data-cm-lang", "rust");
     await expect
       .poll(async () =>
-        page.locator(".cm-content .cm-line span[class]").count(),
+        page
+          .locator(
+            '[data-file-path="src/sample.rs"] .cm-content .cm-line span[class]',
+          )
+          .count(),
       )
       .toBeGreaterThan(10);
 
@@ -182,13 +185,16 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
     });
     await expect(page.locator('[data-file-path="docs/guide.md"]')).toBeVisible();
     await page.locator('[data-md-mode="source"]').click();
-    await expect(page.locator("[data-cm-editor]")).toHaveAttribute(
-      "data-cm-lang",
-      "markdown",
-    );
+    await expect(
+      page.locator('[data-file-path="docs/guide.md"] [data-cm-editor]'),
+    ).toHaveAttribute("data-cm-lang", "markdown");
     await expect
       .poll(async () =>
-        page.locator(".cm-content .cm-line span[class]").count(),
+        page
+          .locator(
+            '[data-file-path="docs/guide.md"] .cm-content .cm-line span[class]',
+          )
+          .count(),
       )
       .toBeGreaterThan(3);
 
@@ -200,7 +206,9 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
         }),
       );
     });
-    const line40 = page.locator('[data-file-line="40"]');
+    const line40 = page.locator(
+      '[data-file-path="src/huge_10k.ts"] [data-file-line="40"]',
+    );
     await expect(line40).toBeVisible();
     await expect(line40).toHaveAttribute("data-file-line-active", "true");
     await expect(line40).toHaveClass(/cm-jump-line/);
@@ -300,7 +308,7 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
     expect(returnElapsedMs).toBeLessThan(250);
 
     // 4. In-editor Cmd+F opens .cm-search (NOT transcript find bar), finds needle, Escape closes it.
-    await page.locator(".cm-content").click();
+    await page.locator('[data-file-path="src/huge_10k.ts"] .cm-content').click();
     await page.keyboard.press("Meta+f");
     const cmSearch = page.locator(".cm-search");
     await expect(cmSearch).toBeVisible();
@@ -328,7 +336,7 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
     const transcriptFindBar = page.locator("[data-find-bar]");
     await expect(transcriptFindBar).toBeVisible();
 
-    await page.locator(".cm-content").click();
+    await page.locator('[data-file-path="src/huge_10k.ts"] .cm-content').click();
     await page.keyboard.press("Meta+f");
     await expect(cmSearch).toBeVisible();
     await expect(transcriptFindBar).toBeVisible();

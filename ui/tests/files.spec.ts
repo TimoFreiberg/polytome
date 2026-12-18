@@ -120,7 +120,9 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
     await deepNotesRow.click();
     const deepTab = page.locator('[data-tab-id="fs:src/deep/nested/notes.md"]');
     await expect(deepTab).toHaveAttribute("data-preview", "true");
-    await expect(page.locator("[data-file-viewer]")).toContainText("Status: deep-nested");
+    await expect(
+      page.locator('[data-file-path="src/deep/nested/notes.md"]'),
+    ).toContainText("Status: deep-nested");
 
     // Switch back to Files tab and double-click .workspaces/a/notes.md to pin it.
     await page.locator('[data-tab-id="files"] .rs-tab-btn').click();
@@ -128,7 +130,9 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
     const wsATab = page.locator('[data-tab-id="fs:.workspaces/a/notes.md"]');
     await expect(wsATab).toBeVisible();
     await expect(wsATab).not.toHaveAttribute("data-preview", "true");
-    await expect(page.locator("[data-file-viewer]")).toContainText("Status: draft");
+    await expect(
+      page.locator('[data-file-path=".workspaces/a/notes.md"]'),
+    ).toContainText("Status: draft");
 
     // Keyboard tree navigation: focus tree, ArrowDown/ArrowRight/Enter on docs/guide.md.
     await page.locator('[data-tab-id="files"] .rs-tab-btn').click();
@@ -145,7 +149,9 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
     );
     await tree.press("Enter");
     await expect(page.locator('[data-file-path="docs/guide.md"]')).toBeVisible();
-    await expect(page.locator("[data-file-viewer]")).toContainText("Fixture Guide");
+    await expect(
+      page.locator('[data-file-path="docs/guide.md"]'),
+    ).toContainText("Fixture Guide");
 
     // Jump to line 40 via openFile event and verify highlight + scroll-into-view.
     await page.evaluate(() => {
@@ -268,9 +274,9 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
     await pickerInput.fill("ssh:mac-mini:/srv/project");
     await pickerInput.press("Enter");
     await page.locator('[data-open-pane="files"]').click();
-    await expect(page.locator("[data-fs-remote-notice]")).toHaveText(
-      "Not available over SSH yet",
-    );
+    await expect(
+      page.locator('[data-pane="files"] [data-fs-remote-notice]'),
+    ).toHaveText("Not available over SSH yet");
 
     expect(pageErrors).toEqual([]);
   } finally {

@@ -59,12 +59,13 @@ async function start() {
         <>
           <Shell
             client={client}
-            render={(session, pane, api) => (
+            render={(session, pane, api, opts) => (
               <SessionPane
                 client={client}
                 id={session.id}
                 pane={pane}
                 api={api}
+                active={opts?.active}
               />
             )}
           />

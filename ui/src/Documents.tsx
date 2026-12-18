@@ -46,6 +46,7 @@ export type DocumentProps = {
   pane: Pane;
   client: Live;
   api?: () => WorkbenchActions;
+  active?: () => boolean;
 };
 
 export function isHtmlRelPath(relPath: string): boolean {
@@ -770,6 +771,7 @@ export function usePaneScrollMemory(
     };
     scrollLockClearers.set(key, onUserIntent);
     const onScroll = () => {
+      if (el.clientHeight === 0 && el.scrollHeight === 0) return;
       const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
       if (lockedTop !== null) {
         if (maxScroll < lockedTop - 2) {
@@ -785,6 +787,7 @@ export function usePaneScrollMemory(
       notifyPaneScroll(key, el.scrollTop);
     };
     const observer = new ResizeObserver(() => {
+      if (el.clientHeight === 0 && el.scrollHeight === 0) return;
       if (lockedTop !== null) {
         el.scrollTop = lockedTop;
         return;
@@ -833,6 +836,7 @@ function JobOutputScroller(p: {
       lockedTop = null;
     };
     const onScroll = () => {
+      if (preEl.clientHeight === 0 && preEl.scrollHeight === 0) return;
       const maxScroll = Math.max(0, preEl.scrollHeight - preEl.clientHeight);
       if (lockedTop !== null) {
         if (maxScroll < lockedTop - 2) {
@@ -847,6 +851,7 @@ function JobOutputScroller(p: {
       notifyPaneScroll(p.scrollKey, preEl.scrollTop);
     };
     const observer = new ResizeObserver(() => {
+      if (preEl.clientHeight === 0 && preEl.scrollHeight === 0) return;
       if (lockedTop !== null) {
         preEl.scrollTop = lockedTop;
         return;
@@ -1160,35 +1165,39 @@ function Artifact(
       data-artifact-viewer
       data-artifact-path={artifactPath() || undefined}
     >
-      <div class="file-bar artifact-bar">
-        <span
-          class="file-path mono truncate"
-          title={artifactPath() || p.pane.title}
-        >
-          {artifactPath() || p.pane.title}
-        </span>
-        <Show when={canViewSource()}>
+      <div class="file-bar file-toolbar artifact-bar">
+        <div class="file-head">
+          <span
+            class="file-path mono truncate"
+            title={artifactPath() || p.pane.title}
+          >
+            {artifactPath() || p.pane.title}
+          </span>
+        </div>
+        <div class="file-actions">
+          <Show when={canViewSource()}>
+            <button
+              type="button"
+              class="artifact-toggle-btn"
+              data-artifact-view-source
+              title="View HTML source in editor"
+              onClick={handleViewSource}
+            >
+              <Code2 />
+              <span>View source</span>
+            </button>
+          </Show>
           <button
             type="button"
-            class="artifact-toggle-btn"
-            data-artifact-view-source
-            title="View HTML source in editor"
-            onClick={handleViewSource}
+            class="artifact-refresh-btn"
+            data-artifact-refresh
+            title="Refresh artifact from disk"
+            onClick={() => void refetch()}
           >
-            <Code2 />
-            <span>View source</span>
+            <RefreshCw />
+            <span>Refresh</span>
           </button>
-        </Show>
-        <button
-          type="button"
-          class="artifact-refresh-btn"
-          data-artifact-refresh
-          title="Refresh artifact from disk"
-          onClick={() => void refetch()}
-        >
-          <RefreshCw />
-          <span>Refresh</span>
-        </button>
+        </div>
       </div>
       <Show
         when={!ticket.error}
@@ -1358,6 +1367,9 @@ function FileViewer(
     undefined,
   );
   const [mdMode, setMdMode] = createSignal<"read" | "live" | "source">("read");
+  const [editorEverOpened, setEditorEverOpened] = createSignal(
+    !isMarkdownRelPath(p.relPath),
+  );
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
   const [externalChange, setExternalChange] = createSignal(false);
@@ -1367,11 +1379,13 @@ function FileViewer(
   const [altsOpen, setAltsOpen] = createSignal(false);
   const [bannerDismissed, setBannerDismissed] = createSignal(false);
   const [showRetainedDiff, setShowRetainedDiff] = createSignal(false);
+  let viewerEl: HTMLDivElement | undefined;
   let altsWrapEl: HTMLDivElement | undefined;
   let syncSeq = 0;
   let lastEditAt = 0;
   let deferredSyncTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const isActive = () => (p.active ? p.active() : true);
   const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
   const resolution = () => fileResolutionMap()[scrollKey()];
   const isMissingFile = () => {
@@ -1381,6 +1395,18 @@ function FileViewer(
   const alternatives = () => resolution()?.alternatives ?? [];
   const isMarkdown = () => isMarkdownRelPath(p.relPath);
   const isReadMode = () => isMarkdown() && mdMode() === "read";
+
+  createEffect(() => {
+    if (!isReadMode()) {
+      setEditorEverOpened(true);
+    }
+  });
+
+  createEffect(() => {
+    if (!isActive()) {
+      setAltsOpen(false);
+    }
+  });
 
   createEffect(() => {
     void resolution()?.seq;
@@ -1788,8 +1814,45 @@ function FileViewer(
         setFileDirty(dirtyKey(), !!d.dirty);
       }
     };
+    const onSaveActiveFile = (ev: Event) => {
+      if (!untrack(isActive)) return;
+      const d = (ev as CustomEvent<{ session_key?: string }>).detail;
+      if (d?.session_key && d.session_key !== p.view.session_key) return;
+      void handleSave();
+    };
+    const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (
+        ev.defaultPrevented ||
+        ev.isComposing ||
+        !untrack(isActive) ||
+        !(ev.metaKey || ev.ctrlKey) ||
+        ev.shiftKey ||
+        ev.altKey ||
+        ev.code !== "KeyS"
+      ) {
+        return;
+      }
+      const target = ev.target as Node | null;
+      if (
+        target &&
+        target !== document.body &&
+        target !== document.documentElement &&
+        !(viewerEl && viewerEl.contains(target))
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      void handleSave();
+    };
     window.addEventListener("pt-set-file-dirty", onDirtyEvent);
-    onCleanup(() => window.removeEventListener("pt-set-file-dirty", onDirtyEvent));
+    window.addEventListener("pt-save-active-file", onSaveActiveFile);
+    window.addEventListener("keydown", onWindowKeyDown);
+    onCleanup(() => {
+      window.removeEventListener("pt-set-file-dirty", onDirtyEvent);
+      window.removeEventListener("pt-save-active-file", onSaveActiveFile);
+      window.removeEventListener("keydown", onWindowKeyDown);
+    });
   });
 
   createEffect(() => {
@@ -1957,174 +2020,179 @@ function FileViewer(
   return (
     <div
       class="file-viewer"
+      ref={viewerEl}
       data-file-viewer
       data-file-path={p.relPath}
       data-dirty={isDirty() ? "true" : undefined}
     >
-      <div class="file-bar">
-        <span class="file-path mono truncate" title={p.relPath}>
-          {p.relPath}
-        </span>
-        <Show when={alternatives().length > 0}>
-          <div class="file-alts" ref={altsWrapEl}>
-            <button
-              type="button"
-              class="file-alts-toggle"
-              data-file-alternatives-toggle
-              aria-haspopup="menu"
-              aria-expanded={altsOpen()}
-              onClick={() => setAltsOpen((v) => !v)}
-            >
-              <span>
-                {alternatives().length === 1
-                  ? "1 other location"
-                  : `${alternatives().length} other locations`}
-              </span>
-              <span aria-hidden="true">▾</span>
-            </button>
-            <Show when={altsOpen()}>
-              <div
-                class="file-alts-menu"
-                data-file-alternatives-menu
-                role="menu"
-                aria-label="Other matching file locations"
+      <div class="file-bar file-toolbar">
+        <div class="file-head">
+          <span class="file-path mono truncate" title={p.relPath}>
+            {p.relPath}
+          </span>
+          <Show when={alternatives().length > 0}>
+            <div class="file-alts" ref={altsWrapEl}>
+              <button
+                type="button"
+                class="file-alts-toggle"
+                data-file-alternatives-toggle
+                aria-haspopup="menu"
+                aria-expanded={altsOpen()}
+                onClick={() => setAltsOpen((v) => !v)}
               >
-                <For each={alternatives()}>
-                  {(alt) => {
-                    const ws = alt.workspace ?? workspaceNameForRel(alt.rel_path);
-                    return (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        class="file-alt-item"
-                        data-file-alternative={alt.rel_path}
-                        onClick={() => selectAlternative(alt)}
-                      >
-                        <span class="mono truncate">{alt.rel_path}</span>
-                        <Show when={ws}>
-                          {(w) => (
-                            <span
-                              class="file-ws-badge mono"
-                              data-workspace-badge={w()}
-                            >
-                              .workspaces/{w()}
-                            </span>
-                          )}
-                        </Show>
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
-            </Show>
-          </div>
-        </Show>
-        <Show when={!isMissingFile()}>
-          <Show when={loadedData()}>
+                <span>
+                  {alternatives().length === 1
+                    ? "1 other location"
+                    : `${alternatives().length} other locations`}
+                </span>
+                <span aria-hidden="true">▾</span>
+              </button>
+              <Show when={altsOpen()}>
+                <div
+                  class="file-alts-menu"
+                  data-file-alternatives-menu
+                  role="menu"
+                  aria-label="Other matching file locations"
+                >
+                  <For each={alternatives()}>
+                    {(alt) => {
+                      const ws = alt.workspace ?? workspaceNameForRel(alt.rel_path);
+                      return (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="file-alt-item"
+                          data-file-alternative={alt.rel_path}
+                          onClick={() => selectAlternative(alt)}
+                        >
+                          <span class="mono truncate">{alt.rel_path}</span>
+                          <Show when={ws}>
+                            {(w) => (
+                              <span
+                                class="file-ws-badge mono"
+                                data-workspace-badge={w()}
+                              >
+                                .workspaces/{w()}
+                              </span>
+                            )}
+                          </Show>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+            </div>
+          </Show>
+          <Show when={!isMissingFile() && loadedData()}>
             {(res) => (
               <span class="file-meta muted">
                 {lineCount()} lines · {formatFileSize(res().size)}
               </span>
             )}
           </Show>
-          <Show when={isMarkdown()}>
-            <div
-              class="md-mode-switch"
-              role="group"
-              aria-label="Markdown view mode"
-              data-md-mode-switch
-            >
+        </div>
+        <Show when={!isMissingFile()}>
+          <div class="file-actions">
+            <Show when={isMarkdown()}>
+              <div
+                class="md-mode-switch"
+                role="group"
+                aria-label="Markdown view mode"
+                data-md-mode-switch
+              >
+                <button
+                  type="button"
+                  class="md-mode-btn"
+                  classList={{ chosen: mdMode() === "read" }}
+                  aria-pressed={mdMode() === "read"}
+                  data-md-mode="read"
+                  onClick={() => setMdMode("read")}
+                >
+                  Read
+                </button>
+                <button
+                  type="button"
+                  class="md-mode-btn"
+                  classList={{ chosen: mdMode() === "live" }}
+                  aria-pressed={mdMode() === "live"}
+                  data-md-mode="live"
+                  onClick={() => setMdMode("live")}
+                >
+                  Live
+                </button>
+                <button
+                  type="button"
+                  class="md-mode-btn"
+                  classList={{ chosen: mdMode() === "source" }}
+                  aria-pressed={mdMode() === "source"}
+                  data-md-mode="source"
+                  onClick={() => setMdMode("source")}
+                >
+                  Source
+                </button>
+              </div>
+            </Show>
+            <Show when={!isReadMode()}>
+              <form class="file-goto" data-file-goto-form onSubmit={submitGoto}>
+                <input
+                  type="number"
+                  min="1"
+                  class="mono file-goto-input"
+                  data-file-goto-input
+                  aria-label="Go to line"
+                  placeholder="Line"
+                  value={gotoInput()}
+                  onInput={(e) => setGotoInput(e.currentTarget.value)}
+                />
+                <button type="submit" title="Jump to line">
+                  Go
+                </button>
+              </form>
+            </Show>
+            <Show when={p.onPreviewArtifact}>
               <button
                 type="button"
-                class="md-mode-btn"
-                classList={{ chosen: mdMode() === "read" }}
-                aria-pressed={mdMode() === "read"}
-                data-md-mode="read"
-                onClick={() => setMdMode("read")}
+                class="artifact-toggle-btn"
+                data-artifact-preview
+                title="Preview isolated HTML artifact"
+                onClick={() => p.onPreviewArtifact?.()}
               >
-                Read
+                <Eye />
+                <span>Preview artifact</span>
               </button>
+            </Show>
+            <Show when={!isReadMode() || isDirty()}>
               <button
                 type="button"
-                class="md-mode-btn"
-                classList={{ chosen: mdMode() === "live" }}
-                aria-pressed={mdMode() === "live"}
-                data-md-mode="live"
-                onClick={() => setMdMode("live")}
+                class="file-save-btn"
+                classList={{ primary: isDirty() }}
+                data-file-save
+                disabled={!isDirty() || saving()}
+                title="Save file (⌘S)"
+                onClick={() => void handleSave()}
               >
-                Live
+                <Save />
+                <span>{saving() ? "Saving…" : "Save"}</span>
               </button>
-              <button
-                type="button"
-                class="md-mode-btn"
-                classList={{ chosen: mdMode() === "source" }}
-                aria-pressed={mdMode() === "source"}
-                data-md-mode="source"
-                onClick={() => setMdMode("source")}
-              >
-                Source
-              </button>
-            </div>
-          </Show>
-          <Show when={!isReadMode()}>
-            <form class="file-goto" data-file-goto-form onSubmit={submitGoto}>
-              <input
-                type="number"
-                min="1"
-                class="mono file-goto-input"
-                data-file-goto-input
-                aria-label="Go to line"
-                placeholder="Line"
-                value={gotoInput()}
-                onInput={(e) => setGotoInput(e.currentTarget.value)}
-              />
-              <button type="submit" title="Jump to line">
-                Go
-              </button>
-            </form>
-          </Show>
-          <Show when={p.onPreviewArtifact}>
+            </Show>
             <button
               type="button"
-              class="artifact-toggle-btn"
-              data-artifact-preview
-              title="Preview isolated HTML artifact"
-              onClick={() => p.onPreviewArtifact?.()}
+              class="ft-refresh"
+              title="Refresh file"
+              aria-label="Refresh file"
+              onClick={() => {
+                if (isDirty()) void handleExternalChange();
+                else {
+                  void Promise.resolve(refetch()).then((res) => {
+                    if (res !== undefined) setReloadRev((n) => n + 1);
+                  });
+                }
+              }}
             >
-              <Eye />
-              <span>Preview artifact</span>
+              <RefreshCw />
             </button>
-          </Show>
-          <Show when={!isReadMode() || isDirty()}>
-            <button
-              type="button"
-              class="file-save-btn"
-              classList={{ primary: isDirty() }}
-              data-file-save
-              disabled={!isDirty() || saving()}
-              title="Save file (⌘S)"
-              onClick={() => void handleSave()}
-            >
-              <Save />
-              <span>{saving() ? "Saving…" : "Save"}</span>
-            </button>
-          </Show>
-          <button
-            type="button"
-            class="ft-refresh"
-            title="Refresh file"
-            aria-label="Refresh file"
-            onClick={() => {
-              if (isDirty()) void handleExternalChange();
-              else {
-                void Promise.resolve(refetch()).then((res) => {
-                  if (res !== undefined) setReloadRev((n) => n + 1);
-                });
-              }
-            }}
-          >
-            <RefreshCw />
-          </button>
+          </div>
         </Show>
       </div>
       <Show
@@ -2307,26 +2375,7 @@ function FileViewer(
               </div>
             }
           >
-            <Show
-              when={isReadMode()}
-              fallback={
-                <CodeEditor
-                  content={displayedContent()}
-                  relPath={p.relPath}
-                  readOnly={false}
-                  activeLine={activeLine()}
-                  reloadRevision={reloadRev()}
-                  markdownMode={mdMode() === "live" ? "live" : "source"}
-                  onOpenFile={(href) => void openMarkdownRelativeLink(href)}
-                  onOpenExternalUrl={(url) => openExternalUrl(url)}
-                  loadImage={loadMarkdownImage}
-                  onChange={handleEditorChange}
-                  onSave={() => void handleSave()}
-                  onReady={(handle) => setEditorHandle(handle)}
-                  onCleanupView={() => setEditorHandle(undefined)}
-                />
-              }
-            >
+            <Show when={isReadMode()}>
               <MarkdownView
                 content={displayedContent()}
                 relPath={p.relPath}
@@ -2334,6 +2383,27 @@ function FileViewer(
                 view={p.view}
                 onOpenFile={openLinkedFile}
                 onScrollerReady={setMdScroller}
+              />
+            </Show>
+            <Show when={editorEverOpened()}>
+              <CodeEditor
+                hidden={isReadMode()}
+                visible={isActive() && !isReadMode()}
+                content={displayedContent()}
+                relPath={p.relPath}
+                readOnly={false}
+                activeLine={activeLine()}
+                reloadRevision={reloadRev()}
+                markdownMode={mdMode() === "live" ? "live" : "source"}
+                onOpenFile={(href) => void openMarkdownRelativeLink(href)}
+                onOpenExternalUrl={(url) => openExternalUrl(url)}
+                loadImage={loadMarkdownImage}
+                onChange={handleEditorChange}
+                onSave={() => {
+                  if (untrack(isActive)) void handleSave();
+                }}
+                onReady={(handle) => setEditorHandle(handle)}
+                onCleanupView={() => setEditorHandle(undefined)}
               />
             </Show>
           </Show>

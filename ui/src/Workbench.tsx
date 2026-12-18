@@ -83,7 +83,10 @@ export function Workbench(p: {
   session: Session;
   client?: Client;
   register: (api: StripActions) => void;
-  renderPane: (pane: Pane) => JSX.Element;
+  renderPane: (
+    pane: Pane,
+    opts?: { active?: () => boolean },
+  ) => JSX.Element;
   onLayoutChange?: (layout: WorkbenchLayout) => void;
   onRecentFile?: (relPath: string) => void;
 }) {
@@ -112,6 +115,7 @@ export function Workbench(p: {
   const [splitWidth, setSplitWidth] = createSignal<number | undefined>(
     initial.split_width,
   );
+  const [containerWidth, setContainerWidth] = createSignal<number>(0);
   const [narrow, setNarrow] = createSignal<boolean>(
     typeof window !== "undefined" &&
       (window.innerWidth <= 900 || !!window.matchMedia?.(NARROW_QUERY).matches),
@@ -141,6 +145,19 @@ export function Workbench(p: {
   });
   const isSidebarOpen = () => effectiveLayout() !== "hidden";
   const isFull = () => effectiveLayout() === "full";
+  const effectiveSplitWidth = createMemo<number | undefined>(() => {
+    if (effectiveLayout() !== "split") return undefined;
+    const preferred = splitWidth();
+    if (preferred === undefined) return undefined;
+    const cw = containerWidth();
+    if (cw <= 0) return preferred;
+    const maxRight = Math.min(
+      cw,
+      Math.max(MIN_SIDEBAR_WIDTH, cw - MIN_MAIN_WIDTH),
+    );
+    const minRight = Math.min(MIN_SIDEBAR_WIDTH, maxRight);
+    return Math.round(Math.max(minRight, Math.min(maxRight, preferred)));
+  });
 
   const rawSessionId = () =>
     p.session.sessionId || sessionId.split(":").at(-1) || "";
@@ -241,9 +258,22 @@ export function Workbench(p: {
         scroll_top: scrollTops.get(pane.id) ?? 0,
         ...(pin ? {} : { preview: true }),
       };
-      const previewIdx = !pin ? cur.findIndex((t) => t.preview) : -1;
-      if (previewIdx >= 0) {
-        setTabs(cur.map((t, i) => (i === previewIdx ? nextTab : t)));
+      if (!pin) {
+        const previewIdx = cur.findIndex(
+          (t) => t.preview && !isTabDirty(sessionId, t.id),
+        );
+        const promoted = cur.map((t) => {
+          if (t.preview && isTabDirty(sessionId, t.id)) {
+            const { preview: _, ...rest } = t;
+            return rest;
+          }
+          return t;
+        });
+        if (previewIdx >= 0) {
+          setTabs(promoted.map((t, i) => (i === previewIdx ? nextTab : t)));
+        } else {
+          setTabs([...promoted, nextTab]);
+        }
       } else {
         setTabs([...cur, nextTab]);
       }
@@ -364,22 +394,26 @@ export function Workbench(p: {
     flushPersistNow();
   }
 
-  function forceCloseTab(tabId: string) {
+  function forceCloseTab(tabId: string, opts?: { wasDirty?: boolean }) {
     const cur = tabs();
     const idx = cur.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
     const closing = cur[idx];
-    const closedEntry: WorkbenchTabState = {
-      id: closing.id,
-      kind: closing.kind,
-      title: closing.title,
-      scroll_top: scrollTops.get(closing.id) ?? closing.scroll_top ?? 0,
-    };
-    const nextClosed = [
-      ...closedTabs().filter((t) => t.id !== closing.id),
-      closedEntry,
-    ].slice(-MAX_CLOSED_TABS);
-    setClosedTabs(nextClosed);
+    const wasDirty = opts?.wasDirty ?? isTabDirty(sessionId, tabId);
+    if (!closing.preview || wasDirty) {
+      const closedEntry: WorkbenchTabState = {
+        id: closing.id,
+        kind: closing.kind,
+        title: closing.title,
+        scroll_top: scrollTops.get(closing.id) ?? closing.scroll_top ?? 0,
+        closed_index: idx,
+      };
+      const nextClosed = [
+        ...closedTabs().filter((t) => t.id !== closing.id),
+        closedEntry,
+      ].slice(-MAX_CLOSED_TABS);
+      setClosedTabs(nextClosed);
+    }
     const next = cur.filter((t) => t.id !== tabId);
     setTabs(next);
     if (next.length === 0) {
@@ -402,7 +436,7 @@ export function Workbench(p: {
     }
     if (pendingCloseTab()?.id === tabId) setPendingCloseTab(null);
     clearFileBuffer(sessionId, tabId);
-    forceCloseTab(tabId);
+    forceCloseTab(tabId, { wasDirty: false });
   }
 
   async function confirmSaveClose(tabId: string) {
@@ -410,9 +444,10 @@ export function Workbench(p: {
     setCloseSaveBusy(true);
     try {
       const outcome = await saveFileBuffer(sessionId, tabId);
-      setPendingCloseTab(null);
-      if (outcome === "saved") {
-        forceCloseTab(tabId);
+      if (pendingCloseTab()?.id === tabId) setPendingCloseTab(null);
+      if (!tabs().some((t) => t.id === tabId)) return;
+      if (outcome === "saved" && !isTabDirty(sessionId, tabId)) {
+        forceCloseTab(tabId, { wasDirty: true });
       } else {
         selectTab(tabId);
       }
@@ -424,7 +459,23 @@ export function Workbench(p: {
   function confirmDiscardClose(tabId: string) {
     clearFileBuffer(sessionId, tabId);
     setPendingCloseTab(null);
-    forceCloseTab(tabId);
+    forceCloseTab(tabId, { wasDirty: true });
+  }
+
+  function isClosedTabAvailable(entry: WorkbenchTabState): boolean {
+    if (
+      entry.kind === "file" ||
+      entry.kind === "terminal" ||
+      entry.kind === "diff"
+    ) {
+      return true;
+    }
+    if (entry.kind === "artifact" && entry.id.startsWith("fs:")) {
+      return true;
+    }
+    const panes = availablePanes();
+    if (panes.length === 0) return true;
+    return panes.some((pane) => pane.id === entry.id);
   }
 
   function reopenClosedTab(): boolean {
@@ -432,7 +483,10 @@ export function Workbench(p: {
     let entry: WorkbenchTabState | undefined;
     while (stack.length > 0) {
       const candidate = stack.pop()!;
-      if (!tabs().some((t) => t.id === candidate.id)) {
+      if (
+        !tabs().some((t) => t.id === candidate.id) &&
+        isClosedTabAvailable(candidate)
+      ) {
         entry = candidate;
         break;
       }
@@ -455,7 +509,16 @@ export function Workbench(p: {
       scrollTops.set(restored.id, restored.scroll_top);
       seedPaneScroll(sessionId, restored.id, restored.scroll_top);
     }
-    setTabs([...tabs(), restored]);
+    const curTabs = tabs();
+    const insertAt =
+      entry.closed_index !== undefined &&
+      Number.isInteger(entry.closed_index) &&
+      entry.closed_index >= 0
+        ? Math.min(entry.closed_index, curTabs.length)
+        : curTabs.length;
+    const nextTabs = [...curTabs];
+    nextTabs.splice(insertAt, 0, restored);
+    setTabs(nextTabs);
     setActiveTabId(restored.id);
     if (restored.id.startsWith("fs:")) {
       p.onRecentFile?.(restored.id.slice(3));
@@ -620,11 +683,24 @@ export function Workbench(p: {
   }
 
   onMount(() => {
+    const syncContainerWidth = () => {
+      if (workbenchEl) setContainerWidth(workbenchEl.clientWidth);
+    };
     const syncNarrow = () => {
       setNarrow(
         window.innerWidth <= 900 || !!window.matchMedia?.(NARROW_QUERY).matches,
       );
+      syncContainerWidth();
     };
+    syncContainerWidth();
+    let workbenchRo: ResizeObserver | undefined;
+    if (workbenchEl && typeof ResizeObserver !== "undefined") {
+      workbenchRo = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect.width ?? workbenchEl.clientWidth;
+        setContainerWidth(Math.round(w));
+      });
+      workbenchRo.observe(workbenchEl);
+    }
     const mq = window.matchMedia?.(NARROW_QUERY);
     mq?.addEventListener?.("change", syncNarrow);
     window.addEventListener("resize", syncNarrow);
@@ -711,6 +787,7 @@ export function Workbench(p: {
       },
     });
     onCleanup(() => {
+      workbenchRo?.disconnect();
       mq?.removeEventListener?.("change", syncNarrow);
       window.removeEventListener("resize", syncNarrow);
       stopResizeDrag?.();
@@ -737,6 +814,30 @@ export function Workbench(p: {
       data-workbench
       data-workbench-layout={effectiveLayout()}
       data-sidebar-open={isSidebarOpen() ? "true" : "false"}
+      onMouseDown={(e) => {
+        if (
+          e.detail >= 2 &&
+          justOpenedFromHidden &&
+          performance.now() - justOpenedFromHidden.at < 600
+        ) {
+          const targetId = justOpenedFromHidden.paneId;
+          justOpenedFromHidden = null;
+          e.preventDefault();
+          pinTab(targetId);
+        }
+      }}
+      onClick={(e) => {
+        if (
+          e.detail >= 2 &&
+          justOpenedFromHidden &&
+          performance.now() - justOpenedFromHidden.at < 600
+        ) {
+          const targetId = justOpenedFromHidden.paneId;
+          justOpenedFromHidden = null;
+          e.preventDefault();
+          pinTab(targetId);
+        }
+      }}
       onDblClick={(e) => {
         if (
           justOpenedFromHidden &&
@@ -872,7 +973,7 @@ export function Workbench(p: {
           tabs={tabs()}
           activeTabId={activeTabId()}
           layout={effectiveLayout()}
-          widthPx={effectiveLayout() === "split" ? splitWidth() : undefined}
+          widthPx={effectiveSplitWidth()}
           narrow={narrow()}
           availablePanes={availablePanes()}
           isTabDirty={(tabId) => isTabDirty(sessionId, tabId)}

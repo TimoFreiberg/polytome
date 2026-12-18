@@ -541,6 +541,7 @@ export interface WorkbenchTabState {
   title: string;
   scroll_top: number;
   preview?: boolean;
+  closed_index?: number;
 }
 
 export type WorkbenchLayout = "hidden" | "split" | "full";

@@ -46,6 +46,8 @@ export type CodeEditorProps = {
   content: string;
   relPath: string;
   readOnly?: boolean;
+  hidden?: boolean;
+  visible?: boolean;
   activeLine?: number | null;
   reloadRevision?: number;
   markdownMode?: "live" | "source";
@@ -173,30 +175,45 @@ const polytokenEditorTheme = EditorView.theme({
   ".cm-panels": { backgroundColor: "var(--rail)", color: "var(--fg)" },
   ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--line)" },
   ".cm-panels.cm-panels-bottom": { borderTop: "1px solid var(--line)" },
-  ".cm-search": {
-    display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", padding: "6px 10px",
-    fontFamily: '"Manrope Variable", system-ui, sans-serif', fontSize: "12.5px",
+  ".cm-panel.cm-search": {
+    position: "relative",
+    display: "block",
+    padding: "4px 28px 4px 8px",
+    fontFamily: '"Manrope Variable", system-ui, sans-serif', fontSize: "11.5px", lineHeight: "1.2",
   },
-  ".cm-search input.cm-textfield": {
-    backgroundColor: "var(--bg)", color: "var(--fg)", border: "1px solid var(--line)",
-    borderRadius: "var(--radius)", padding: "3px 7px", fontSize: "12.5px",
+  ".cm-panel.cm-search input, .cm-panel.cm-search button, .cm-panel.cm-search label": {
+    verticalAlign: "middle",
+    margin: "2px 5px 2px 0",
   },
-  ".cm-search input.cm-textfield:focus": { outline: "none", borderColor: "var(--line-focus)" },
-  ".cm-search button.cm-button": {
-    backgroundColor: "var(--box)", backgroundImage: "none", color: "var(--fg)",
-    border: "1px solid var(--line)", borderRadius: "var(--radius)",
-    padding: "3px 8px", fontSize: "12px", cursor: "pointer",
+  ".cm-panel.cm-search input.cm-textfield": {
+    display: "inline-block",
+    width: "clamp(92px, 32%, 200px)", height: "22px",
+    backgroundColor: "var(--bg)", color: "var(--fg)",
+    border: "1px solid color-mix(in srgb, var(--line) 85%, transparent)",
+    borderRadius: "var(--radius)", padding: "2px 6px", fontSize: "11.5px",
   },
-  ".cm-search button.cm-button:hover": { backgroundColor: "var(--sel)" },
-  '.cm-search button[name="close"]': {
-    color: "var(--mut)", backgroundColor: "transparent", border: "none",
-    padding: "2px 6px", cursor: "pointer", fontSize: "15px",
+  ".cm-panel.cm-search input.cm-textfield:focus": { outline: "none", borderColor: "var(--line-focus)" },
+  ".cm-panel.cm-search button.cm-button": {
+    display: "inline-flex", alignItems: "center", justifyContent: "center", height: "22px",
+    backgroundColor: "color-mix(in srgb, var(--box) 65%, transparent)", backgroundImage: "none",
+    color: "var(--fg)", border: "1px solid color-mix(in srgb, var(--line) 55%, transparent)",
+    borderRadius: "var(--radius)", padding: "2px 6px", fontSize: "11px", lineHeight: "1",
+    cursor: "pointer", whiteSpace: "nowrap",
   },
-  ".cm-search label": {
-    display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "12px", color: "var(--mut)",
+  ".cm-panel.cm-search button.cm-button:hover": { backgroundColor: "var(--sel)", borderColor: "var(--line)" },
+  '.cm-panel.cm-search button[name="close"]': {
+    position: "absolute", top: "4px", right: "6px", width: "22px", height: "22px", margin: "0",
+    display: "inline-flex", alignItems: "center", justifyContent: "center",
+    borderRadius: "var(--radius)", color: "var(--mut)", backgroundColor: "transparent",
+    border: "none", padding: "0", cursor: "pointer", fontSize: "14px", lineHeight: "1",
   },
-  '.cm-search input[type="checkbox"]': {
-    appearance: "auto", width: "13px", height: "13px", margin: "0", accentColor: "var(--accent)",
+  '.cm-panel.cm-search button[name="close"]:hover': { color: "var(--fg)", backgroundColor: "var(--sel)" },
+  ".cm-panel.cm-search label": {
+    display: "inline-flex", alignItems: "center", gap: "3px",
+    fontSize: "11px", color: "var(--mut)", whiteSpace: "nowrap",
+  },
+  '.cm-panel.cm-search input[type="checkbox"]': {
+    appearance: "auto", width: "12px", height: "12px", margin: "0", accentColor: "var(--accent)",
   },
   ".cm-foldPlaceholder": {
     backgroundColor: "var(--box)", color: "var(--mut)",
@@ -754,7 +771,15 @@ export function CodeEditor(props: CodeEditorProps) {
     });
 
     const onHostKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented || !view) return;
+      if (
+        e.isComposing ||
+        e.defaultPrevented ||
+        !view ||
+        props.hidden ||
+        props.visible === false
+      ) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.code === "KeyF") {
         e.preventDefault();
         e.stopPropagation();
@@ -910,9 +935,22 @@ export function CodeEditor(props: CodeEditorProps) {
     view.dispatch({ effects: setActiveLineEffect.of(nextLine) });
   });
 
+  createEffect(() => {
+    if (props.visible && !props.hidden && view) {
+      const target = view;
+      const rafId = requestAnimationFrame(() => {
+        if (view === target && target.dom.isConnected) {
+          target.requestMeasure();
+        }
+      });
+      onCleanup(() => cancelAnimationFrame(rafId));
+    }
+  });
+
   return (
     <div
       class="file-editor-host"
+      hidden={props.hidden}
       data-cm-editor
       data-cm-lang={loadedLang()}
       data-cm-md-mode={loadedLang() === "markdown" ? (props.markdownMode ?? "source") : undefined}

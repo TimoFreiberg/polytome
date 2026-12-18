@@ -147,6 +147,7 @@ export function Shell(p: {
     session: Session,
     pane: Pane,
     api: () => StripActions,
+    opts?: { active?: () => boolean },
   ) => JSX.Element;
 }) {
   const c = p.client,
@@ -2031,7 +2032,9 @@ export function Shell(p: {
             session={c.sessions().find((x) => x.id === sid)!}
             client={c}
             register={(a) => (api = a)}
-            renderPane={(pane) => p.render(current()!, pane, () => api)}
+            renderPane={(pane, opts) =>
+              p.render(current()!, pane, () => api, opts)
+            }
             onLayoutChange={setWorkbenchLayout}
             onRecentFile={(relPath) =>
               recordRecentFile(

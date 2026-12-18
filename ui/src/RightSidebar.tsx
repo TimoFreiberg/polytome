@@ -3,6 +3,7 @@ import {
   Show,
   createEffect,
   createMemo,
+  createSignal,
   onCleanup,
   onMount,
   untrack,
@@ -98,6 +99,7 @@ export const MAX_CLOSED_TABS = 20;
 function normalizeTabItem(
   item: unknown,
   allowPreview: boolean,
+  allowClosedIndex = false,
 ): WorkbenchTabState | null {
   if (!item || typeof item !== "object") return null;
   const rec = item as Record<string, unknown>;
@@ -109,9 +111,22 @@ function normalizeTabItem(
   const rawScroll = Number(rec.scroll_top);
   const scroll_top =
     Number.isFinite(rawScroll) && rawScroll > 0 ? rawScroll : 0;
-  return allowPreview && rec.preview === true
-    ? { id, kind, title, scroll_top, preview: true }
-    : { id, kind, title, scroll_top };
+  const rawClosedIdx = Number(rec.closed_index);
+  const closed_index =
+    allowClosedIndex &&
+    rec.closed_index !== undefined &&
+    Number.isInteger(rawClosedIdx) &&
+    rawClosedIdx >= 0
+      ? rawClosedIdx
+      : undefined;
+  return {
+    id,
+    kind,
+    title,
+    scroll_top,
+    ...(allowPreview && rec.preview === true ? { preview: true } : {}),
+    ...(closed_index !== undefined ? { closed_index } : {}),
+  };
 }
 
 export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
@@ -133,7 +148,7 @@ export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
   const rawClosed = Array.isArray(obj.closed_tabs) ? obj.closed_tabs : [];
   const closedDedup: WorkbenchTabState[] = [];
   for (const item of rawClosed) {
-    const normalized = normalizeTabItem(item, false);
+    const normalized = normalizeTabItem(item, false, true);
     if (!normalized || seen.has(normalized.id)) continue;
     const prevIdx = closedDedup.findIndex((t) => t.id === normalized.id);
     if (prevIdx >= 0) closedDedup.splice(prevIdx, 1);
@@ -178,7 +193,10 @@ export function RightSidebar(p: {
   pendingCloseTab?: WorkbenchTabState | null;
   closeSaveBusy?: boolean;
   resolvePane: (tab: WorkbenchTabState) => Pane;
-  renderPane: (pane: Pane) => JSX.Element;
+  renderPane: (
+    pane: Pane,
+    opts?: { active?: () => boolean },
+  ) => JSX.Element;
   onSelectTab: (tabId: string) => void;
   onPinTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -192,6 +210,38 @@ export function RightSidebar(p: {
   const activeTab = createMemo(() =>
     p.tabs.find((t) => t.id === p.activeTabId) ?? null,
   );
+  const tabIds = createMemo(
+    () => p.tabs.map((t) => t.id),
+    undefined,
+    {
+      equals: (a, b) =>
+        a.length === b.length && a.every((id, i) => id === b[i]),
+    },
+  );
+  const [mountedTabIds, setMountedTabIds] = createSignal<ReadonlySet<string>>(
+    new Set(
+      p.activeTabId && p.tabs.some((t) => t.id === p.activeTabId)
+        ? [p.activeTabId]
+        : [],
+    ),
+  );
+  createEffect(() => {
+    const openIds = new Set(tabIds());
+    const activeId = p.activeTabId;
+    setMountedTabIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (openIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      if (activeId && openIds.has(activeId) && !next.has(activeId)) {
+        next.add(activeId);
+        changed = true;
+      }
+      return changed ? next : prev;
+    });
+  });
   let tabsEl: HTMLDivElement | undefined;
   let tabbarDblClickArmed = false;
   const mountedAt = performance.now();
@@ -431,54 +481,58 @@ export function RightSidebar(p: {
         )}
       </Show>
       <div class="rs-body">
-        <Show
-          when={activeTab()?.id}
-          keyed
-          fallback={
-            <div class="rs-empty">
-              <p class="muted">Select an item to inspect in the right sidebar.</p>
-              <div class="rs-quick-list">
-                <For each={p.availablePanes}>
-                  {(pane) => {
-                    const Icon = iconForTabKind(
-                      paneKindToTabKind(pane.kind),
-                      pane.id,
-                    );
-                    return (
-                      <button
-                        type="button"
-                        class="rs-quick-btn"
-                        data-quick-open-pane={pane.id}
-                        onClick={() => p.onOpenPane(pane)}
-                        onDblClick={(e) => {
-                          e.preventDefault();
-                          p.onOpenPane(pane, { pin: true });
-                        }}
-                      >
-                        <Icon />
-                        <span class="truncate">{pane.title}</span>
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
+        <Show when={!activeTab()}>
+          <div class="rs-empty">
+            <p class="muted">Select an item to inspect in the right sidebar.</p>
+            <div class="rs-quick-list">
+              <For each={p.availablePanes}>
+                {(pane) => {
+                  const Icon = iconForTabKind(
+                    paneKindToTabKind(pane.kind),
+                    pane.id,
+                  );
+                  return (
+                    <button
+                      type="button"
+                      class="rs-quick-btn"
+                      data-quick-open-pane={pane.id}
+                      onClick={() => p.onOpenPane(pane)}
+                      onDblClick={(e) => {
+                        e.preventDefault();
+                        p.onOpenPane(pane, { pin: true });
+                      }}
+                    >
+                      <Icon />
+                      <span class="truncate">{pane.title}</span>
+                    </button>
+                  );
+                }}
+              </For>
             </div>
-          }
-        >
+          </div>
+        </Show>
+        <For each={tabIds()}>
           {(tabId) => {
-            const tab = activeTab()!;
-            const pane = p.resolvePane(tab);
+            const tab = createMemo(() => p.tabs.find((t) => t.id === tabId));
+            const isMounted = () => mountedTabIds().has(tabId);
+            const isActive = () => p.activeTabId === tabId;
             return (
-              <section
-                class="pane rs-pane"
-                data-pane={tabId}
-                data-tab-pane={tab.kind}
-              >
-                {untrack(() => p.renderPane(pane))}
-              </section>
+              <Show when={isMounted() && !!tab()}>
+                <section
+                  class="pane rs-pane"
+                  data-pane={tabId}
+                  data-tab-pane={tab()?.kind}
+                  data-tab-active={isActive() ? "true" : undefined}
+                  hidden={!isActive()}
+                >
+                  {untrack(() =>
+                    p.renderPane(p.resolvePane(tab()!), { active: isActive }),
+                  )}
+                </section>
+              </Show>
             );
           }}
-        </Show>
+        </For>
       </div>
     </aside>
   );

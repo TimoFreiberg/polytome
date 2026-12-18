@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { appendFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -960,5 +960,194 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     if (repo) {
       await repo.cleanup();
     }
+  }
+});
+
+test("H3 regression: dirty preview guard, reopenClosedTab index fidelity & preview filtering, and narrow splitWidth clamping", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  test.skip(!hostBinary, "Set PT_HOST to pt-headless-host binary");
+
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-h3-workbench-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let repo: FixtureRepo | undefined;
+  let host: ChildProcess | undefined;
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+    await writeFile(join(repo.repoDir, "src/h3-a.ts"), "export const a = 1;\n", "utf8");
+    await writeFile(join(repo.repoDir, "src/h3-b.ts"), "export const b = 2;\n", "utf8");
+    await writeFile(join(repo.repoDir, "src/h3-c.ts"), "export const c = 3;\n", "utf8");
+    await writeFile(join(repo.repoDir, "src/h3-preview.ts"), "export const p = 4;\n", "utf8");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+    await page.setViewportSize({ width: 1400, height: 860 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "New session" }).first().click();
+    const pickerInput = page.locator("[data-modal-primary]");
+    await expect(pickerInput).toBeVisible();
+    await pickerInput.fill(repo.repoDir);
+    await pickerInput.press("Enter");
+    await expect(page.locator("[data-composer]")).toBeVisible();
+
+    // 1. Dirty preview tab must not be clobbered when opening another preview file.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: "src/h3-a.ts" } }),
+      );
+    });
+    const tabA = page.locator('[data-tab-id="fs:src/h3-a.ts"]');
+    await expect(tabA).toHaveAttribute("data-preview", "true");
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-set-file-dirty", {
+          detail: { rel_path: "src/h3-a.ts", dirty: true },
+        }),
+      );
+    });
+    await expect(tabA).toHaveAttribute("data-dirty", "true");
+
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: "src/h3-b.ts" } }),
+      );
+    });
+    const tabB = page.locator('[data-tab-id="fs:src/h3-b.ts"]');
+    await expect(tabA).toBeVisible();
+    await expect(tabA).not.toHaveAttribute("data-preview", "true");
+    await expect(tabB).toBeVisible();
+    await expect(tabB).toHaveAttribute("data-preview", "true");
+    await expect(page.locator('.rs-tab[data-preview="true"]')).toHaveCount(1);
+
+    // Clear dirty flag on h3-a.ts and pin a, b, c in known order [a, b, c].
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-set-file-dirty", {
+          detail: { rel_path: "src/h3-a.ts", dirty: false },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: "src/h3-a.ts", pin: true } }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: "src/h3-b.ts", pin: true } }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: "src/h3-c.ts", pin: true } }),
+      );
+    });
+    await expect(page.locator(".rs-tab")).toHaveCount(3);
+
+    // 2. Open unmodified preview tab, close it, then close middle pinned tab (b at index 1).
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: "src/h3-preview.ts" } }),
+      );
+    });
+    const tabPreview = page.locator('[data-tab-id="fs:src/h3-preview.ts"]');
+    await expect(tabPreview).toHaveAttribute("data-preview", "true");
+    await expect(page.locator(".rs-tab")).toHaveCount(4);
+
+    await page.locator('[data-tab-close="fs:src/h3-preview.ts"]').click();
+    await expect(page.locator(".rs-tab")).toHaveCount(3);
+    await page.locator('[data-tab-close="fs:src/h3-b.ts"]').click();
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
+
+    // Cmd+Shift+T restores pinned tab b at its original index 1 ([a, b, c]), skipping preview.
+    await page.keyboard.press("Meta+Shift+KeyT");
+    await expect(page.locator(".rs-tab")).toHaveCount(3);
+    const restoredOrder = await page
+      .locator(".rs-tab")
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-tab-id")));
+    expect(restoredOrder).toEqual([
+      "fs:src/h3-a.ts",
+      "fs:src/h3-b.ts",
+      "fs:src/h3-c.ts",
+    ]);
+
+    // Another Cmd+Shift+T must NOT reopen the unmodified preview tab.
+    await page.keyboard.press("Meta+Shift+KeyT");
+    await expect(page.locator(".rs-tab")).toHaveCount(3);
+    await expect(tabPreview).toHaveCount(0);
+
+    // 3. Narrow-but-not-collapsed resize clamps rendered splitWidth without horizontal overflow.
+    const resizer = page.locator("[data-workbench-resizer]");
+    const resizerBox = await resizer.boundingBox();
+    expect(resizerBox).toBeTruthy();
+    await page.mouse.move(
+      resizerBox!.x + resizerBox!.width / 2,
+      resizerBox!.y + resizerBox!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(resizerBox!.x - 320, resizerBox!.y + resizerBox!.height / 2, {
+      steps: 8,
+    });
+    await page.mouse.up();
+
+    const wideSidebarWidth = await page
+      .locator("[data-right-sidebar]")
+      .evaluate((el) => Math.round(el.getBoundingClientRect().width));
+    expect(wideSidebarWidth).toBeGreaterThan(600);
+
+    // Resize to 960px (narrow-but-not-collapsed: > 900px, still split layout).
+    await page.setViewportSize({ width: 960, height: 860 });
+    await expect(page.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "split",
+    );
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const wb = document.querySelector<HTMLElement>("[data-workbench]");
+          const rs = document.querySelector<HTMLElement>("[data-right-sidebar]");
+          const main = document.querySelector<HTMLElement>(".workbench-main");
+          if (!wb || !rs || !main) return null;
+          return {
+            overflow: wb.scrollWidth - wb.clientWidth,
+            rsWidth: Math.round(rs.getBoundingClientRect().width),
+            mainWidth: Math.round(main.getBoundingClientRect().width),
+          };
+        }),
+      )
+      .toEqual(
+        expect.objectContaining({
+          overflow: 0,
+        }),
+      );
+    const narrowMetrics = await page.evaluate(() => {
+      const rs = document.querySelector<HTMLElement>("[data-right-sidebar]")!;
+      const main = document.querySelector<HTMLElement>(".workbench-main")!;
+      return {
+        rsWidth: Math.round(rs.getBoundingClientRect().width),
+        mainWidth: Math.round(main.getBoundingClientRect().width),
+      };
+    });
+    expect(narrowMetrics.rsWidth).toBeLessThan(wideSidebarWidth);
+    expect(narrowMetrics.mainWidth).toBeGreaterThanOrEqual(240);
+
+    // Widening back restores the preferred wide splitWidth.
+    await page.setViewportSize({ width: 1400, height: 860 });
+    await expect
+      .poll(async () =>
+        page
+          .locator("[data-right-sidebar]")
+          .evaluate((el) => Math.round(el.getBoundingClientRect().width)),
+      )
+      .toBeGreaterThan(600);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
   }
 });

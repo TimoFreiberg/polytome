@@ -25,6 +25,7 @@ export function SessionPane(p: {
   id: string;
   pane: Pane;
   api: () => StripActions;
+  active?: () => boolean;
 }) {
   const c = p.client,
     session_key = p.id;
@@ -266,7 +267,15 @@ export function SessionPane(p: {
         {(v) => (
           <Show
             when={p.pane.kind === "conversation"}
-            fallback={<Document client={c} view={v()} pane={p.pane} api={p.api} />}
+            fallback={
+              <Document
+                client={c}
+                view={v()}
+                pane={p.pane}
+                api={p.api}
+                active={p.active}
+              />
+            }
           >
             <div class="chat">
               <OverviewPopover

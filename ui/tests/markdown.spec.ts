@@ -1308,11 +1308,10 @@ test("D5 regression: Reload resets undo history even when disk bytes match buffe
     );
     await writeFile(mdPath, Buffer.from(identicalCheckedContent, "utf8"));
 
-    await saveBtn.click();
-    const conflictBanner = page.locator("[data-save-conflict-banner]");
-    await expect(conflictBanner).toBeVisible();
-    await page.locator("[data-conflict-reload]").click();
-    await expect(conflictBanner).toHaveCount(0);
+    const externalBanner = page.locator("[data-external-change-banner]");
+    await expect(externalBanner).toBeVisible({ timeout: 10_000 });
+    await page.locator("[data-external-reload]").click();
+    await expect(externalBanner).toHaveCount(0);
     await expect(dirtyDot).toHaveCount(0);
     await expect(saveBtn).toBeDisabled();
     await expect(task1Checkbox).toBeChecked();
@@ -1566,6 +1565,315 @@ test("D5 regression: large mixed CRLF/LF document handles 200 keystrokes, CRLF b
       .replace("- [ ] Toggle large doc task\r\n", "- [x] Toggle large doc task\r\n");
     const expectedBytes = Buffer.from(expectedContent, "utf8");
     expect(Buffer.compare(savedBytes, expectedBytes)).toBe(0);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("H3 regression: persistent tab & Markdown editor mounting preserves undo history, mdMode, and scopes Cmd+S to active tab", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  test.skip(!hostBinary, "Set PT_HOST to pt-headless-host binary");
+
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-h3-markdown-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let repo: FixtureRepo | undefined;
+  let host: ChildProcess | undefined;
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+    const mdRel = "docs/h3-notes.md";
+    const tsRel = "src/h3-code.ts";
+    const mdPath = join(repo.repoDir, mdRel);
+    const tsPath = join(repo.repoDir, tsRel);
+    const initialMd = "# H3 Notes\n\nInitial line\n";
+    const initialTs = "export const h3 = 1;\n";
+    await writeFile(mdPath, initialMd, "utf8");
+    await writeFile(tsPath, initialTs, "utf8");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "New session" }).first().click();
+    const pickerInput = page.locator("[data-modal-primary]");
+    await expect(pickerInput).toBeVisible();
+    await pickerInput.fill(repo.repoDir);
+    await pickerInput.press("Enter");
+    await expect(page.locator("[data-composer]")).toBeVisible();
+
+    // Open Markdown file (pinned) and switch to Live mode.
+    await page.evaluate((rel) => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: rel, pin: true } }),
+      );
+    }, mdRel);
+    const mdPane = page.locator(`[data-file-path="${mdRel}"]`);
+    await expect(mdPane.locator("[data-markdown-view]")).toBeVisible();
+    await mdPane.locator('[data-md-mode="live"]').click();
+
+    const mdEditor = mdPane.locator("[data-cm-editor]");
+    await expect(mdEditor).toBeVisible();
+    await expect(mdEditor).toHaveAttribute("data-cm-md-mode", "live");
+
+    // Edit line 3 in Live mode.
+    const mdLine3 = mdEditor.locator('.cm-line[data-file-line="3"]');
+    await mdLine3.click();
+    await page.keyboard.press("Meta+ArrowRight");
+    await page.keyboard.type(" edited-md");
+    await expect(mdLine3).toContainText("Initial line edited-md");
+    const mdDirtyDot = page.locator(`[data-tab-id="fs:${mdRel}"] .rs-tab-dirty-dot`);
+    await expect(mdDirtyDot).toBeVisible();
+
+    // 1. Toggle Live -> Read -> Live and verify CM6 undo history survives.
+    await mdPane.locator('[data-md-mode="read"]').click();
+    await expect(mdPane.locator("[data-markdown-view]")).toContainText(
+      "Initial line edited-md",
+    );
+    await expect(mdEditor).toBeHidden();
+
+    await mdPane.locator('[data-md-mode="live"]').click();
+    await expect(mdEditor).toBeVisible();
+    await mdEditor.locator(".cm-content").click();
+    await page.keyboard.press("Meta+z");
+    await expect(mdLine3).toContainText("Initial line");
+    await expect(mdLine3).not.toContainText("edited-md");
+    await page.keyboard.press("Meta+Shift+z");
+    await expect(mdLine3).toContainText("Initial line edited-md");
+    await expect(mdDirtyDot).toBeVisible();
+
+    // 2. Open a second pinned code tab, edit it, and press Cmd+S: only active tab saves.
+    await page.evaluate((rel) => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: rel, pin: true } }),
+      );
+    }, tsRel);
+    const tsPane = page.locator(`[data-file-path="${tsRel}"]`);
+    const tsEditor = tsPane.locator("[data-cm-editor]");
+    await expect(tsEditor).toBeVisible();
+    const tsLine1 = tsEditor.locator('.cm-line[data-file-line="1"]');
+    await tsLine1.click();
+    await page.keyboard.press("Meta+ArrowRight");
+    await page.keyboard.type(" // saved-only-active");
+    const tsDirtyDot = page.locator(`[data-tab-id="fs:${tsRel}"] .rs-tab-dirty-dot`);
+    await expect(tsDirtyDot).toBeVisible();
+
+    await page.keyboard.press("Meta+s");
+    await expect(tsDirtyDot).toHaveCount(0);
+    expect(await readFile(tsPath, "utf8")).toContain("// saved-only-active");
+    // Hidden markdown tab must remain dirty and untouched on disk.
+    await expect(mdDirtyDot).toBeVisible();
+    expect(await readFile(mdPath, "utf8")).toBe(initialMd);
+
+    // 3. Switch back to markdown tab: mdMode is still Live and CM6 undo still works.
+    await page.locator(`[data-tab-id="fs:${mdRel}"] .rs-tab-btn`).click();
+    await expect(mdPane).toBeVisible();
+    await expect(mdPane.locator('[data-md-mode="live"]')).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(mdEditor).toBeVisible();
+    await mdEditor.locator(".cm-content").click();
+    await page.keyboard.press("Meta+z");
+    await expect(mdLine3).not.toContainText("edited-md");
+    await expect(mdDirtyDot).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("REQ-127: Markdown toolbar fits 240px minimum sidebar width and search/replace panel keeps replace controls on one row", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  test.skip(!hostBinary, "Set PT_HOST to pt-headless-host binary");
+
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-req127-layout-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let repo: FixtureRepo | undefined;
+  let host: ChildProcess | undefined;
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+    const mdRel = "docs/req127-layout.md";
+    await writeFile(
+      join(repo.repoDir, mdRel),
+      "# Layout Check\n\nAlpha beta gamma\nDelta epsilon zeta\n",
+      "utf8",
+    );
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    const pageErrors: string[] = [];
+    page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "New session" }).first().click();
+    const pickerInput = page.locator("[data-modal-primary]");
+    await expect(pickerInput).toBeVisible();
+    await pickerInput.fill(repo.repoDir);
+    await pickerInput.press("Enter");
+    await expect(page.locator("[data-composer]")).toBeVisible();
+
+    // Open Markdown file in Live mode so Read/Live/Source + Go-to-line + Save + Refresh are all mounted.
+    await page.evaluate((rel) => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: rel, pin: true } }),
+      );
+    }, mdRel);
+    const mdPane = page.locator(`[data-file-path="${mdRel}"]`);
+    await expect(mdPane.locator("[data-markdown-view]")).toBeVisible();
+    await mdPane.locator('[data-md-mode="live"]').click();
+    const mdEditor = mdPane.locator("[data-cm-editor]");
+    await expect(mdEditor).toBeVisible();
+
+    // 1. Open CM6 search/replace panel and verify Replace input + Replace + Replace All share a row below Search at 1340x870.
+    await mdEditor.locator(".cm-content").click();
+    await page.keyboard.press("Meta+f");
+    const searchPanel = mdEditor.locator(".cm-panel.cm-search");
+    await expect(searchPanel).toBeVisible();
+
+    const assertReplaceRowGeometry = async (label: string) => {
+      const panelBox = await searchPanel.boundingBox();
+      const searchInput = searchPanel.locator('input[name="search"]');
+      const replaceInput = searchPanel.locator('input[name="replace"]');
+      const replaceBtn = searchPanel.locator('button[name="replace"]');
+      const replaceAllBtn = searchPanel.locator('button[name="replaceAll"]');
+      await expect(searchInput).toBeVisible();
+      await expect(replaceInput).toBeVisible();
+      await expect(replaceBtn).toBeVisible();
+      await expect(replaceAllBtn).toBeVisible();
+
+      const searchBox = await searchInput.boundingBox();
+      const replaceInputBox = await replaceInput.boundingBox();
+      const replaceBtnBox = await replaceBtn.boundingBox();
+      const replaceAllBtnBox = await replaceAllBtn.boundingBox();
+      expect(panelBox, `${label}: searchPanel box`).toBeTruthy();
+      expect(searchBox, `${label}: searchInput box`).toBeTruthy();
+      expect(replaceInputBox, `${label}: replaceInput box`).toBeTruthy();
+      expect(replaceBtnBox, `${label}: replaceBtn box`).toBeTruthy();
+      expect(replaceAllBtnBox, `${label}: replaceAllBtn box`).toBeTruthy();
+
+      expect(
+        replaceInputBox!.y,
+        `${label}: replace input should sit below search input`,
+      ).toBeGreaterThan(searchBox!.y + 10);
+      expect(
+        Math.abs(replaceInputBox!.y - replaceBtnBox!.y),
+        `${label}: replace input and Replace button must share the same row`,
+      ).toBeLessThan(10);
+      expect(
+        Math.abs(replaceInputBox!.y - replaceAllBtnBox!.y),
+        `${label}: replace input and Replace All button must share the same row`,
+      ).toBeLessThan(10);
+
+      const panelRight = panelBox!.x + panelBox!.width + 1;
+      expect(
+        replaceInputBox!.x + replaceInputBox!.width,
+        `${label}: replace input must fit within search panel right edge`,
+      ).toBeLessThanOrEqual(panelRight);
+      expect(
+        replaceBtnBox!.x + replaceBtnBox!.width,
+        `${label}: Replace button must fit within search panel right edge`,
+      ).toBeLessThanOrEqual(panelRight);
+      expect(
+        replaceAllBtnBox!.x + replaceAllBtnBox!.width,
+        `${label}: Replace All button must fit within search panel right edge`,
+      ).toBeLessThanOrEqual(panelRight);
+    };
+
+    await assertReplaceRowGeometry("1340x870");
+
+    // 2. Resize right sidebar down to its 240px minimum width and verify the Markdown toolbar never overflows.
+    const resizer = page.locator("[data-workbench-resizer]");
+    await expect(resizer).toBeVisible();
+    const resizerBox = await resizer.boundingBox();
+    expect(resizerBox).toBeTruthy();
+    await page.mouse.move(
+      resizerBox!.x + resizerBox!.width / 2,
+      resizerBox!.y + resizerBox!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(1320, resizerBox!.y + resizerBox!.height / 2, { steps: 12 });
+    await page.mouse.up();
+
+    const sidebarBox = await page.locator("[data-right-sidebar]").boundingBox();
+    expect(sidebarBox).toBeTruthy();
+    expect(sidebarBox!.width).toBeGreaterThanOrEqual(238);
+    expect(sidebarBox!.width).toBeLessThanOrEqual(244);
+
+    await assertReplaceRowGeometry("1340x870 (240px sidebar)");
+
+    const toolbar = mdPane.locator(".file-bar.file-toolbar");
+    await expect(toolbar).toBeVisible();
+    const toolbarOverflow = await toolbar.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(toolbarOverflow.scrollWidth).toBeLessThanOrEqual(toolbarOverflow.clientWidth + 1);
+
+    const gotoInput = toolbar.locator(".file-goto-input");
+    await expect(gotoInput).toBeVisible();
+    await gotoInput.fill("1234");
+    await expect(gotoInput).toHaveValue("1234");
+    const gotoOverflow = await gotoInput.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(
+      gotoOverflow.scrollWidth,
+      "Go-to-line input must not clip 4-digit numbers at 240px sidebar width",
+    ).toBeLessThanOrEqual(gotoOverflow.clientWidth + 1);
+
+    const toolbarBox = await toolbar.boundingBox();
+    expect(toolbarBox).toBeTruthy();
+    for (const sel of [
+      '[data-md-mode="read"]',
+      '[data-md-mode="live"]',
+      '[data-md-mode="source"]',
+      ".file-goto-input",
+      ".file-goto button",
+      "[data-file-save]",
+      ".ft-refresh",
+    ]) {
+      const btn = toolbar.locator(sel);
+      await expect(btn).toBeVisible();
+      const box = await btn.boundingBox();
+      expect(box, `control ${sel} box`).toBeTruthy();
+      expect(box!.x, `control ${sel} left edge inside toolbar`).toBeGreaterThanOrEqual(
+        toolbarBox!.x - 1,
+      );
+      expect(
+        box!.x + box!.width,
+        `control ${sel} right edge inside toolbar`,
+      ).toBeLessThanOrEqual(toolbarBox!.x + toolbarBox!.width + 1);
+    }
+
+    // 3. Resize viewport to 760x520 and re-verify Replace row geometry.
+    await page.setViewportSize({ width: 760, height: 520 });
+    await expect(searchPanel).toBeVisible();
+    await assertReplaceRowGeometry("760x520");
 
     expect(pageErrors).toEqual([]);
   } finally {
