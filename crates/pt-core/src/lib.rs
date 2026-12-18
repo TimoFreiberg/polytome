@@ -4,7 +4,9 @@
 pub(crate) mod core;
 pub mod sandbox;
 pub mod store;
+pub mod stream_hub;
 mod themes;
 
 pub use core::{Core, CoreOptions};
-pub use pt_bridge::{AppMode, BridgeEvent};
+pub use pt_bridge::{AppMode, BridgeEvent, StreamFrame};
+pub use stream_hub::{PushStats, StreamHub, StreamSubscription, DEFAULT_STREAM_CAPACITY};

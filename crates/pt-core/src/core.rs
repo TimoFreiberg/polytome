@@ -43,6 +43,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
 use crate::store::{ClientStore, SidebarMembershipStore};
+use crate::stream_hub::StreamHub;
 use crate::themes;
 
 fn default_dev_ui_feedback_enabled() -> bool {
@@ -154,6 +155,7 @@ impl Core {
             store: StdMutex::new(store),
             membership: StdMutex::new(membership),
             events,
+            streams: StreamHub::new(),
             fleet: AsyncMutex::new(FleetState {
                 order: initial_order,
                 sessions: HashMap::new(),
@@ -190,6 +192,10 @@ impl Core {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.inner.events.subscribe()
+    }
+
+    pub fn streams(&self) -> &StreamHub {
+        &self.inner.streams
     }
 
     pub fn sandbox_port(&self) -> u16 {
@@ -243,6 +249,7 @@ pub(crate) struct Inner {
     store: StdMutex<ClientStore>,
     membership: StdMutex<SidebarMembershipStore>,
     events: broadcast::Sender<Value>,
+    streams: StreamHub,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     sandbox: SandboxState,

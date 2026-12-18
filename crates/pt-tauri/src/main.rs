@@ -1,9 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use pt_core::Core;
+use pt_core::{Core, StreamFrame};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tauri::{
+    ipc::Channel,
     menu::{Menu, PredefinedMenuItem, Submenu},
     Emitter, Manager, State,
 };
@@ -12,6 +13,33 @@ use tokio::sync::broadcast::error::RecvError;
 #[tauri::command]
 async fn pt_rpc(core: State<'_, Arc<Core>>, req: Value) -> Result<Value, String> {
     Ok(core.rpc(req).await)
+}
+
+#[tauri::command]
+async fn pt_stream_subscribe(
+    core: State<'_, Arc<Core>>,
+    stream: String,
+    on_frame: Channel<StreamFrame>,
+) -> Result<u64, String> {
+    let mut sub = core.streams().subscribe(stream);
+    let sub_id = sub.id();
+    tauri::async_runtime::spawn(async move {
+        while let Some(frame) = sub.recv().await {
+            if on_frame.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(sub_id)
+}
+
+#[tauri::command]
+async fn pt_stream_unsubscribe(
+    core: State<'_, Arc<Core>>,
+    subscription_id: u64,
+) -> Result<(), String> {
+    core.streams().unsubscribe(subscription_id);
+    Ok(())
 }
 
 fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
@@ -63,7 +91,11 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
 fn main() {
     tauri::Builder::default()
         .menu(build_app_menu)
-        .invoke_handler(tauri::generate_handler![pt_rpc])
+        .invoke_handler(tauri::generate_handler![
+            pt_rpc,
+            pt_stream_subscribe,
+            pt_stream_unsubscribe
+        ])
         .setup(|app| {
             let core = Arc::new(tauri::async_runtime::block_on(Core::new())?);
             let mut rx = core.subscribe();

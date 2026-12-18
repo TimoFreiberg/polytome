@@ -2,20 +2,30 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Json, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use clap::Parser;
-use pt_core::{AppMode, Core, CoreOptions};
+use pt_core::{AppMode, Core, CoreOptions, StreamFrame};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-use tokio::{net::TcpListener, sync::broadcast::error::RecvError};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::TcpListener,
+    sync::{broadcast::error::RecvError, mpsc},
+    task::JoinHandle,
+};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
@@ -79,27 +89,84 @@ async fn upgrade(
         .on_upgrade(move |sock| bridge(sock, s.core))
 }
 #[derive(Deserialize)]
-struct Request {
-    id: u64,
-    req: Value,
+#[serde(untagged)]
+enum ClientMessage {
+    Rpc { id: u64, req: Value },
+    StreamSub { stream_sub: StreamSubReq },
+    StreamUnsub { stream_unsub: StreamUnsubReq },
 }
+
+#[derive(Deserialize)]
+struct StreamSubReq {
+    id: u64,
+    stream: String,
+}
+
+#[derive(Deserialize)]
+struct StreamUnsubReq {
+    id: u64,
+}
+
 async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
     let mut events = core.subscribe();
+    let (stream_tx, mut stream_rx) = mpsc::channel::<(u64, String, StreamFrame)>(512);
+    let mut active_streams: HashMap<u64, (u64, JoinHandle<()>)> = HashMap::new();
+
     loop {
         let out = tokio::select! {
-        frame=sock.recv()=>match frame{
-        Some(Ok(Message::Text(data)))=>{
-        let Ok(Request{id,req})=serde_json::from_str(&data) else{break};
-        json!({"id":id,"res":core.rpc(req).await})
-        }
-        Some(Ok(Message::Pong(_)|Message::Ping(_)))=>continue,
-        _=>break,
-        },
-        event=events.recv()=>match event{
-        Ok(event)=>json!({"event":event}),
-        Err(RecvError::Lagged(_))=>break,
-        Err(RecvError::Closed)=>break,
-        }};
+            frame = sock.recv() => match frame {
+                Some(Ok(Message::Text(data))) => {
+                    let Ok(msg) = serde_json::from_str::<ClientMessage>(&data) else {
+                        break;
+                    };
+                    match msg {
+                        ClientMessage::Rpc { id, req } => {
+                            json!({"id": id, "res": core.rpc(req).await})
+                        }
+                        ClientMessage::StreamSub { stream_sub } => {
+                            if let Some((old_hub_id, old_task)) = active_streams.remove(&stream_sub.id) {
+                                core.streams().unsubscribe(old_hub_id);
+                                old_task.abort();
+                            }
+                            let mut sub = core.streams().subscribe(stream_sub.stream.clone());
+                            let hub_id = sub.id();
+                            let client_id = stream_sub.id;
+                            let stream_name = stream_sub.stream;
+                            let tx = stream_tx.clone();
+                            let task = tokio::spawn(async move {
+                                while let Some(frame) = sub.recv().await {
+                                    if tx.send((client_id, stream_name.clone(), frame)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            active_streams.insert(client_id, (hub_id, task));
+                            continue;
+                        }
+                        ClientMessage::StreamUnsub { stream_unsub } => {
+                            if let Some((hub_id, task)) = active_streams.remove(&stream_unsub.id) {
+                                core.streams().unsubscribe(hub_id);
+                                task.abort();
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Some(Ok(Message::Pong(_) | Message::Ping(_))) => continue,
+                _ => break,
+            },
+            event = events.recv() => match event {
+                Ok(event) => json!({"event": event}),
+                Err(RecvError::Lagged(_)) => break,
+                Err(RecvError::Closed) => break,
+            },
+            Some((sub_id, stream, frame)) = stream_rx.recv() => {
+                if matches!(frame, StreamFrame::Closed { .. }) {
+                    active_streams.remove(&sub_id);
+                }
+                json!({"stream_id": sub_id, "stream": stream, "frame": frame})
+            },
+        };
         if sock
             .send(Message::Text(out.to_string().into()))
             .await
@@ -108,10 +175,86 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
             break;
         }
     }
+
+    for (_, (hub_id, task)) in active_streams.drain() {
+        core.streams().unsubscribe(hub_id);
+        task.abort();
+    }
 }
+
+#[derive(Deserialize)]
+struct StreamBurstRequest {
+    stream: String,
+    #[serde(default)]
+    bytes: usize,
+    #[serde(default = "default_chunk_bytes")]
+    chunk_bytes: usize,
+    #[serde(default)]
+    json_frames: usize,
+    #[serde(default)]
+    close: bool,
+    #[serde(default)]
+    wait_for_subscriber: bool,
+}
+
+fn default_chunk_bytes() -> usize {
+    16 * 1024
+}
+
+async fn test_stream_burst(
+    State(s): State<Host>,
+    h: HeaderMap,
+    Query(a): Query<Auth>,
+    Json(req): Json<StreamBurstRequest>,
+) -> Response {
+    let authed = a.token.as_deref() == Some(s.token.as_str()) || s.header_ok(&h, a.token.as_deref());
+    if !authed {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if req.bytes > 4 * 1024 * 1024 || req.chunk_bytes == 0 || req.chunk_bytes > 64 * 1024 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if req.wait_for_subscriber {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while s.core.streams().subscriber_count(&req.stream) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let mut pushed_frames = 0usize;
+    let mut offset = 0usize;
+    while offset < req.bytes {
+        let len = (req.bytes - offset).min(req.chunk_bytes);
+        let chunk: Vec<u8> = (offset..offset + len).map(|i| (i % 251) as u8).collect();
+        s.core.streams().push_bytes(&req.stream, &chunk);
+        offset += len;
+        pushed_frames += 1;
+    }
+    for i in 0..req.json_frames {
+        s.core
+            .streams()
+            .push_json(&req.stream, json!({"index": i, "stream": req.stream}));
+        pushed_frames += 1;
+    }
+    if req.close {
+        s.core
+            .streams()
+            .close(&req.stream, Some("burst_complete".to_string()));
+        pushed_frames += 1;
+    }
+    Json(json!({
+        "pushed_frames": pushed_frames,
+        "pushed_bytes": req.bytes,
+        "subscribers": s.core.streams().subscriber_count(&req.stream),
+    }))
+    .into_response()
+}
+
 fn app(host: Host, dist: PathBuf) -> Router {
     let addr = host.addr;
-    Router::new().route("/api/bridge",get(upgrade)).route("/__pt_boot",get(bootstrap))
+    Router::new()
+        .route("/api/bridge", get(upgrade))
+        .route("/__pt_boot", get(bootstrap))
+        .route("/__pt_test_stream_burst", post(test_stream_burst))
  .fallback_service(ServeDir::new(dist))
  .layer(middleware::from_fn(move |req:axum::extract::Request,next:Next|async move{
  if !req.headers().get(header::HOST).is_some_and(|h|h==addr.to_string().as_str()){return StatusCode::FORBIDDEN.into_response()}

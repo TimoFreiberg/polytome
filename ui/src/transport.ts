@@ -1,14 +1,88 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   BridgeEvent,
   BridgeRequest,
   RpcEnvelopeResult,
+  StreamFrame,
 } from "./bridge-contract";
 import type { BridgeResponseFor } from "./responses";
 export type Rpc = <R extends BridgeRequest>(
   req: R,
 ) => Promise<BridgeResponseFor<R>>;
+export interface StreamSubscription {
+  unsubscribe: () => void;
+}
+type StreamConnector = (
+  stream: string,
+  onFrame: (frame: StreamFrame) => void,
+) => StreamSubscription;
+let activeStreamConnector: StreamConnector | null = null;
+export function decodeStreamBytes(dataBase64: string): Uint8Array {
+  const binary = atob(dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+export function subscribeStream(
+  stream: string,
+  onFrame: (frame: StreamFrame) => void,
+): StreamSubscription {
+  if (activeStreamConnector) {
+    return activeStreamConnector(stream, onFrame);
+  }
+  if ("__TAURI_INTERNALS__" in window) {
+    return subscribeTauriStream(stream, onFrame);
+  }
+  throw new Error("Bridge stream transport not connected");
+}
+function subscribeTauriStream(
+  stream: string,
+  onFrame: (frame: StreamFrame) => void,
+): StreamSubscription {
+  let closed = false;
+  let subId: number | null = null;
+  const channel = new Channel<StreamFrame>();
+  channel.onmessage = (frame) => {
+    if (closed) return;
+    if (frame.kind === "closed") closed = true;
+    onFrame(frame);
+  };
+  void invoke<number>("pt_stream_subscribe", {
+    stream,
+    onFrame: channel,
+  })
+    .then((id) => {
+      if (closed) {
+        void invoke("pt_stream_unsubscribe", { subscriptionId: id }).catch(
+          () => {},
+        );
+      } else {
+        subId = id;
+      }
+    })
+    .catch((err) => {
+      if (!closed) {
+        closed = true;
+        onFrame({ kind: "closed", seq: 0, reason: String(err) });
+      }
+    });
+  return {
+    unsubscribe() {
+      if (closed) return;
+      closed = true;
+      if (subId !== null) {
+        const id = subId;
+        subId = null;
+        void invoke("pt_stream_unsubscribe", { subscriptionId: id }).catch(
+          () => {},
+        );
+      }
+    },
+  };
+}
 let externalOpener: ((url: string) => Promise<void>) | null = null;
 export function setExternalOpener(
   fn: ((url: string) => Promise<void>) | null,
@@ -33,6 +107,7 @@ export async function connect(
   failure: (s: string) => void,
 ): Promise<Rpc> {
   if ("__TAURI_INTERNALS__" in window) {
+    activeStreamConnector = subscribeTauriStream;
     await listen<BridgeEvent>("pt_event", (event) => receive(event.payload));
     return async <T>(req: BridgeRequest) =>
       unwrap(await invoke<RpcEnvelopeResult<T>>("pt_rpc", { req }));
@@ -50,6 +125,8 @@ export async function connect(
   if (token) endpoint.searchParams.set("token", token);
   const ws = new WebSocket(endpoint);
   let next = 1;
+  let nextStreamSub = 1;
+  const streamHandlers = new Map<number, (frame: StreamFrame) => void>();
   const pending = new Map<
     number,
     {
@@ -60,7 +137,15 @@ export async function connect(
   ws.onmessage = (e) => {
     try {
       const frame = JSON.parse(e.data);
-      if (frame.event) receive(frame.event);
+      if (frame.stream_id !== undefined && frame.frame) {
+        const handler = streamHandlers.get(frame.stream_id);
+        if (handler) {
+          if (frame.frame.kind === "closed") {
+            streamHandlers.delete(frame.stream_id);
+          }
+          handler(frame.frame as StreamFrame);
+        }
+      } else if (frame.event) receive(frame.event);
       else if (frame.res) pending.get(frame.id)?.finish(frame.res);
       else failure("Unknown bridge message");
     } catch (e) {
@@ -70,12 +155,47 @@ export async function connect(
   ws.onclose = () => {
     for (const r of pending.values())
       r.fail(Error("Bridge disconnected. Check session before retrying."));
+    for (const [id, handler] of streamHandlers.entries()) {
+      streamHandlers.delete(id);
+      handler({ kind: "closed", seq: 0, reason: "bridge_disconnected" });
+    }
     failure("Bridge disconnected. Reload to reconnect.");
   };
   await new Promise<void>((resolve, reject) => {
     ws.onopen = () => resolve();
     ws.onerror = () => reject(Error("Could not connect to test host"));
   });
+  activeStreamConnector = (stream, onFrame) => {
+    if (ws.readyState !== WebSocket.OPEN) {
+      throw new Error("Bridge disconnected");
+    }
+    const id = nextStreamSub++;
+    let closed = false;
+    streamHandlers.set(id, (frame) => {
+      if (closed) return;
+      if (frame.kind === "closed") closed = true;
+      onFrame(frame);
+    });
+    ws.send(JSON.stringify({ stream_sub: { id, stream } }));
+    return {
+      unsubscribe() {
+        if (closed) return;
+        closed = true;
+        streamHandlers.delete(id);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ stream_unsub: { id } }));
+        }
+      },
+    };
+  };
+  (
+    window as unknown as {
+      __ptHeadlessStreamTest?: {
+        subscribeStream: typeof subscribeStream;
+        decodeStreamBytes: typeof decodeStreamBytes;
+      };
+    }
+  ).__ptHeadlessStreamTest = { subscribeStream, decodeStreamBytes };
   return async <T>(req: BridgeRequest) => {
     if (ws.readyState !== WebSocket.OPEN) throw Error("Bridge disconnected");
     const id = next++;

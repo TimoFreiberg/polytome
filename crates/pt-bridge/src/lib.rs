@@ -1914,6 +1914,39 @@ pub struct SubmitGuiFeedbackResponse {
 }
 
 // ============================================================================
+// 9. BULK STREAMING CHANNEL (`StreamHub`)
+// ============================================================================
+
+/// Ordered frame delivered on a named bulk stream (separate from `BridgeEvent`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamFrame {
+    /// Ordered raw bytes payload (base64-encoded on the JSON/WS/Channel wire).
+    Bytes { seq: u64, data_base64: String },
+    /// Ordered structured JSON payload.
+    Json { seq: u64, data: Value },
+    /// Backpressure overflow notice: `dropped` frames were dropped before delivery resumed.
+    Overflow { seq: u64, dropped: u64 },
+    /// Terminal frame: the stream was closed by its producer.
+    Closed {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+impl StreamFrame {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Bytes { seq, .. }
+            | Self::Json { seq, .. }
+            | Self::Overflow { seq, .. }
+            | Self::Closed { seq, .. } => *seq,
+        }
+    }
+}
+
+// ============================================================================
 // Unit Tests: Exact Wire Compatibility with `bridge-contract.ts` & `responses.ts`
 // ============================================================================
 
@@ -2154,5 +2187,52 @@ mod tests {
         let parsed_acc: ArchiveSessionResponse =
             serde_json::from_value(acc_val).expect("deserializes accepted");
         assert_eq!(parsed_acc, accepted);
+    }
+
+    #[test]
+    fn stream_frame_variants_roundtrip() {
+        let cases = vec![
+            (
+                StreamFrame::Bytes {
+                    seq: 1,
+                    data_base64: "aGVsbG8=".to_string(),
+                },
+                json!({ "kind": "bytes", "seq": 1, "data_base64": "aGVsbG8=" }),
+            ),
+            (
+                StreamFrame::Json {
+                    seq: 2,
+                    data: json!({ "path": "src/main.rs", "event": "modified" }),
+                },
+                json!({ "kind": "json", "seq": 2, "data": { "path": "src/main.rs", "event": "modified" } }),
+            ),
+            (
+                StreamFrame::Overflow { seq: 10, dropped: 7 },
+                json!({ "kind": "overflow", "seq": 10, "dropped": 7 }),
+            ),
+            (
+                StreamFrame::Closed {
+                    seq: 11,
+                    reason: Some("eof".to_string()),
+                },
+                json!({ "kind": "closed", "seq": 11, "reason": "eof" }),
+            ),
+            (
+                StreamFrame::Closed {
+                    seq: 12,
+                    reason: None,
+                },
+                json!({ "kind": "closed", "seq": 12 }),
+            ),
+        ];
+
+        for (frame, expected) in cases {
+            let encoded = serde_json::to_value(&frame).expect("encodes StreamFrame");
+            assert_eq!(encoded, expected);
+            let decoded: StreamFrame =
+                serde_json::from_value(encoded).expect("decodes StreamFrame");
+            assert_eq!(decoded, frame);
+            assert_eq!(decoded.seq(), frame.seq());
+        }
     }
 }

@@ -832,3 +832,9 @@ export type BridgeEvent =
       disposition: "accepted" | "queued";
     }
   | { type: "bridge_lagged" };
+
+export type StreamFrame =
+  | { kind: "bytes"; seq: number; data_base64: string }
+  | { kind: "json"; seq: number; data: unknown }
+  | { kind: "overflow"; seq: number; dropped: number }
+  | { kind: "closed"; seq: number; reason?: string | null };

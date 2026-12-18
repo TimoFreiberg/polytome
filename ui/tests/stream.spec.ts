@@ -1,0 +1,205 @@
+import { test, expect } from "@playwright/test";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { mkdtemp, rm, mkdir } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { once } from "node:events";
+import type { StreamFrame } from "../src/bridge-contract";
+
+interface StreamApi {
+  subscribeStream: (
+    stream: string,
+    onFrame: (frame: StreamFrame) => void,
+  ) => { unsubscribe: () => void };
+  decodeStreamBytes: (dataBase64: string) => Uint8Array;
+}
+
+type TestWin = Window & {
+  __ptHeadlessStreamTest?: StreamApi;
+  __unsubState?: { received: StreamFrame[]; sub: { unsubscribe: () => void } };
+};
+
+test("StreamHub delivers 1 MB burst in order over headless WS with clean unsubscribe and close", async ({
+  page,
+  request,
+}) => {
+  const binary = process.env.PT_HOST;
+  test.skip(!binary, "Set PT_HOST to the built pt-headless-host executable");
+  const dir = await mkdtemp(join(tmpdir(), "pt-stream-"));
+  const state = join(dir, "state");
+  const data = join(dir, "data");
+  await Promise.all([mkdir(state), mkdir(data)]);
+  const child = spawn(
+    resolve(binary!),
+    ["--state-dir", state, "--data-dir", data, "--dist", resolve("dist")],
+    { stdio: ["ignore", "pipe", "inherit"] },
+  );
+  try {
+    const lines = createInterface({ input: child.stdout });
+    const [url] = await Promise.race([
+      once(lines, "line"),
+      once(child, "exit").then(() => {
+        throw Error("Host exited early");
+      }),
+    ]);
+    const bootUrl = String(url);
+    const { origin, searchParams } = new URL(bootUrl);
+    const token = searchParams.get("token")!;
+    const burstUrl = `${origin}/__pt_test_stream_burst?token=${token}`;
+
+    expect(
+      (
+        await request.post(`${origin}/__pt_test_stream_burst`, {
+          data: { stream: "test:unauth", bytes: 16 },
+        })
+      ).status(),
+    ).toBe(403);
+
+    await page.goto(bootUrl);
+    await expect(page.locator(".sidebar")).toBeVisible();
+
+    // 1. 1 MiB ordered byte burst + close.
+    const totalBytes = 1024 * 1024;
+    const burstPromise = page.evaluate(
+      () =>
+        new Promise<{
+          totalBytes: number;
+          byteFrames: number;
+          overflowFrames: number;
+          closedReason: string | null;
+          orderOk: boolean;
+          contentOk: boolean;
+        }>((res, rej) => {
+          const api = (window as TestWin).__ptHeadlessStreamTest;
+          if (!api) return rej(new Error("Missing headless stream test hook"));
+          let offset = 0,
+            lastSeq = 0,
+            byteFrames = 0,
+            overflowFrames = 0,
+            orderOk = true,
+            contentOk = true;
+          api.subscribeStream("test:burst-1mb", (frame) => {
+            if (frame.seq <= lastSeq) orderOk = false;
+            lastSeq = frame.seq;
+            if (frame.kind === "bytes") {
+              byteFrames++;
+              const bytes = api.decodeStreamBytes(frame.data_base64);
+              for (let i = 0; i < bytes.length; i++) {
+                if (bytes[i] !== (offset + i) % 251) {
+                  contentOk = false;
+                  break;
+                }
+              }
+              offset += bytes.length;
+            } else if (frame.kind === "overflow") overflowFrames++;
+            else if (frame.kind === "closed") {
+              res({
+                totalBytes: offset,
+                byteFrames,
+                overflowFrames,
+                closedReason: frame.reason ?? null,
+                orderOk,
+                contentOk,
+              });
+            }
+          });
+        }),
+    );
+
+    const burstRes = await request.post(burstUrl, {
+      data: {
+        stream: "test:burst-1mb",
+        bytes: totalBytes,
+        chunk_bytes: 16 * 1024,
+        close: true,
+        wait_for_subscriber: true,
+      },
+    });
+    expect(burstRes.status()).toBe(200);
+    expect(await burstPromise).toEqual({
+      totalBytes,
+      byteFrames: 64,
+      overflowFrames: 0,
+      closedReason: "burst_complete",
+      orderOk: true,
+      contentOk: true,
+    });
+    await expect(page.locator(".toast.error")).toHaveCount(0);
+
+    // 2. Ordered JSON frames + close.
+    const jsonPromise = page.evaluate(
+      () =>
+        new Promise<{ indices: number[]; closed: boolean }>((res, rej) => {
+          const api = (window as TestWin).__ptHeadlessStreamTest;
+          if (!api) return rej(new Error("Missing hook"));
+          const indices: number[] = [];
+          api.subscribeStream("test:json", (frame) => {
+            if (frame.kind === "json")
+              indices.push((frame.data as { index: number }).index);
+            else if (frame.kind === "closed") res({ indices, closed: true });
+          });
+        }),
+    );
+    expect(
+      (
+        await request.post(burstUrl, {
+          data: {
+            stream: "test:json",
+            json_frames: 5,
+            close: true,
+            wait_for_subscriber: true,
+          },
+        })
+      ).status(),
+    ).toBe(200);
+    expect(await jsonPromise).toEqual({ indices: [0, 1, 2, 3, 4], closed: true });
+
+    // 3. Clean unsubscribe stops delivery and removes server-side subscriber.
+    await page.evaluate(() => {
+      const api = (window as TestWin).__ptHeadlessStreamTest!;
+      const received: StreamFrame[] = [];
+      const sub = api.subscribeStream("test:unsub", (f) => received.push(f));
+      (window as TestWin).__unsubState = { received, sub };
+    });
+    expect(
+      (
+        await request.post(burstUrl, {
+          data: {
+            stream: "test:unsub",
+            json_frames: 2,
+            wait_for_subscriber: true,
+          },
+        })
+      ).status(),
+    ).toBe(200);
+    await expect
+      .poll(() =>
+        page.evaluate(() => (window as TestWin).__unsubState?.received.length),
+      )
+      .toBe(2);
+
+    await page.evaluate(() => (window as TestWin).__unsubState?.sub.unsubscribe());
+    await expect
+      .poll(async () => {
+        const res = await request.post(burstUrl, {
+          data: {
+            stream: "test:unsub",
+            json_frames: 1,
+            wait_for_subscriber: false,
+          },
+        });
+        return ((await res.json()) as { subscribers: number }).subscribers;
+      })
+      .toBe(0);
+    expect(
+      await page.evaluate(
+        () => (window as TestWin).__unsubState?.received.length,
+      ),
+    ).toBe(2);
+  } finally {
+    child.kill();
+    if (child.exitCode === null && !child.signalCode) await once(child, "exit");
+    await rm(dir, { recursive: true, force: true });
+  }
+});
