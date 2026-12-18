@@ -1388,6 +1388,9 @@ export function Shell(p: {
       toggleDrawer: () => {
         api?.action("toggleDrawer");
       },
+      toggleTerminal: () => {
+        api?.action("toggleTerminal");
+      },
       composer: () => {
         api?.action("composer");
       },

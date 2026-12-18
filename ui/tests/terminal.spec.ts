@@ -1,0 +1,223 @@
+import { test, expect, type Page } from "@playwright/test";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { createFixtureRepo, type FixtureRepo } from "./fixtures/repo";
+
+const hostBinary = process.env.PT_HOST;
+const simBinary = process.env.PT_SIM_FIXTURE;
+const evidenceDir = process.env.PT_T2_EVIDENCE_DIR;
+
+function stopChild(child?: ChildProcess) {
+  if (child && child.exitCode === null && !child.signalCode) {
+    try { child.kill("SIGKILL"); } catch { /* exited */ }
+  }
+}
+
+async function nextLine(child: ChildProcess, label: string): Promise<string> {
+  const lines = createInterface({ input: child.stdout! });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const [line] = await Promise.race([
+      once(lines, "line"),
+      once(child, "exit").then(([code]) => {
+        throw new Error(`${label} exited early (${code})`);
+      }),
+      new Promise<never>((_, rej) => {
+        timer = setTimeout(() => rej(new Error(`${label} timeout`)), 15_000);
+      }),
+    ]);
+    return String(line);
+  } finally {
+    if (timer) clearTimeout(timer);
+    lines.close();
+  }
+}
+
+async function startFixture(dataDir: string, projectDir: string, sessionId: string, title: string) {
+  const child = spawn(
+    resolve(simBinary!),
+    ["--data-dir", dataDir, "--project-dir", projectDir, "--session-id", sessionId, "--title", title],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  child.stdin?.on("error", () => {});
+  await nextLine(child, `pt-sim-fixture(${title})`);
+  return child;
+}
+
+async function startHost(stateDir: string, dataDir: string, homeDir: string) {
+  const child = spawn(
+    resolve(hostBinary!),
+    ["--state-dir", stateDir, "--data-dir", dataDir, "--dist", resolve("dist")],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        SHELL: "/bin/sh",
+        HOME: homeDir,
+        XDG_CONFIG_HOME: join(homeDir, ".config"),
+        XDG_DATA_HOME: join(homeDir, ".local", "share"),
+        XDG_STATE_HOME: join(homeDir, ".local", "state"),
+        XDG_CACHE_HOME: join(homeDir, ".cache"),
+      },
+    },
+  );
+  return { child, bootUrl: await nextLine(child, "pt-headless-host") };
+}
+
+async function terminalText(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const el = document.querySelector("[data-terminal-viewport]") as
+      | (HTMLElement & { __ptGetTerminalText?: () => string })
+      | null;
+    return el?.__ptGetTerminalText?.() ?? "";
+  });
+}
+
+async function typeInTerminal(page: Page, cmd: string) {
+  const viewport = page.locator("[data-terminal-viewport]");
+  await viewport.click();
+  await page.keyboard.type(cmd);
+  await page.keyboard.press("Enter");
+}
+
+test("Terminal tab: ⌘J round-trip, workspaces switcher, resize, session persistence, 50k burst, and archive teardown", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-t2-terminal-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  const homeDir = join(runtimeDir, "home");
+  await Promise.all([mkdir(dataDir), mkdir(stateDir), mkdir(homeDir)]);
+  let simAlpha: ChildProcess | undefined;
+  let simBeta: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    simAlpha = await startFixture(dataDir, repo.repoDir, "t2-alpha", "Alpha");
+    simBeta = await startFixture(dataDir, repo.repoDir, "t2-beta", "Beta");
+    const started = await startHost(stateDir, dataDir, homeDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl);
+    const alphaRow = page.locator(".session").filter({ hasText: "Alpha" });
+    const betaRow = page.locator(".session").filter({ hasText: "Beta" });
+    await expect(alphaRow).toBeVisible({ timeout: 15_000 });
+    await alphaRow.locator("button.fill").click();
+    await expect(page.locator('[data-open-pane="terminal"]')).toBeVisible({ timeout: 10_000 });
+
+    // 1. Open Terminal via ⌘J and verify printf round-trip.
+    await page.keyboard.press("Meta+j");
+    const pane = page.locator("[data-terminal-pane]");
+    await expect(pane).toBeVisible();
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+    await typeInTerminal(page, "printf 'HELLO_T2_OK\\n'");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("HELLO_T2_OK");
+
+    // 2. Verify .workspaces/* quick-switch dropdown works and switches cwd.
+    const cwdSelect = page.locator("[data-terminal-cwd-select]");
+    await expect(cwdSelect.locator('option[value=".workspaces/a"]')).toHaveCount(1, { timeout: 10_000 });
+    await cwdSelect.selectOption(".workspaces/a");
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+    await typeInTerminal(page, "pwd");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain(".workspaces/a");
+
+    // Switch back to repo root and re-print marker for persistence & screenshots.
+    await cwdSelect.selectOption("");
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+    const alphaTermId = await pane.getAttribute("data-terminal-id");
+    expect(alphaTermId).toBeTruthy();
+    await typeInTerminal(page, "printf 'HELLO_T2_OK\\n'");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("HELLO_T2_OK");
+
+    // 3. Resize right sidebar and verify terminal_resize updates cols/rows + stty size.
+    const colsBefore = Number(await pane.getAttribute("data-terminal-cols"));
+    const resizer = page.locator("[data-workbench-resizer]");
+    const box = await resizer.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(box!.x - 160, box!.y + 120, { steps: 6 });
+    await page.mouse.up();
+    await expect.poll(async () => Number(await pane.getAttribute("data-terminal-cols")), {
+      timeout: 10_000,
+    }).toBeGreaterThan(colsBefore);
+    const colsAfter = Number(await pane.getAttribute("data-terminal-cols"));
+    const rowsAfter = Number(await pane.getAttribute("data-terminal-rows"));
+    await typeInTerminal(page, "stty size");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain(`${rowsAfter} ${colsAfter}`);
+
+    // Capture normal (1340x870) and narrow (760x520) WebKit evidence screenshots.
+    if (evidenceDir) {
+      await mkdir(evidenceDir, { recursive: true });
+      await page.screenshot({ path: join(evidenceDir, "t2-normal.png") });
+      await page.setViewportSize({ width: 760, height: 520 });
+      await expect(page.locator("[data-workbench]")).toHaveAttribute("data-workbench-layout", "full");
+      await page.waitForTimeout(250);
+      await page.screenshot({ path: join(evidenceDir, "t2-narrow.png") });
+      await page.setViewportSize({ width: 1340, height: 870 });
+      await expect(page.locator("[data-workbench]")).toHaveAttribute("data-workbench-layout", "split");
+    }
+
+    // 4. Switch to Beta and back to Alpha — buffer & live PTY must persist without respawning.
+    await betaRow.locator("button.fill").click();
+    await expect(page.locator(".workbench-bar")).toContainText("Beta");
+    await alphaRow.locator("button.fill").click();
+    await expect(pane).toBeVisible();
+    await expect(pane).toHaveAttribute("data-terminal-status", "running");
+    expect(await pane.getAttribute("data-terminal-id")).toBe(alphaTermId);
+    expect(await terminalText(page)).toContain("HELLO_T2_OK");
+
+    // 5. 50,000-line burst: UI stays responsive and session events remain healthy.
+    await typeInTerminal(page, "seq 1 50000");
+    const composer = page.locator("[data-composer]");
+    await composer.click();
+    await page.keyboard.type("Ping during terminal burst");
+    await page.keyboard.press("Enter");
+    await expect(page.locator(".thread")).toContainText("Ping during terminal burst", { timeout: 15_000 });
+    await expect.poll(async () => /\b4\d{4}\b/.test(await terminalText(page)), { timeout: 15_000 }).toBe(true);
+    await typeInTerminal(page, "printf 'AFTER_BURST_OK\\n'");
+    await expect.poll(() => terminalText(page), { timeout: 15_000 }).toContain("AFTER_BURST_OK");
+
+    // 6. Archive Alpha -> PTY is killed -> Undo restore -> "Terminal closed" is shown cleanly -> Restart works.
+    await alphaRow.hover();
+    const archiveBtn = page.getByTitle("Archive Alpha");
+    await archiveBtn.click();
+    // Running session requires double-confirm after 400ms interval.
+    await page.waitForTimeout(500);
+    await archiveBtn.click();
+    await expect(alphaRow).toHaveCount(0, { timeout: 15_000 });
+
+    const undoBtn = page.getByText("Undo").first();
+    await expect(undoBtn).toBeVisible({ timeout: 10_000 });
+    await undoBtn.click();
+    await expect(alphaRow).toBeVisible({ timeout: 15_000 });
+    await alphaRow.locator("button.fill").click();
+    await expect(pane).toBeVisible();
+    await expect(pane).toHaveAttribute("data-terminal-status", "closed", { timeout: 15_000 });
+    await expect(page.locator("[data-terminal-closed]")).toContainText("Terminal closed");
+
+    // Restart after restore spawns a new live PTY.
+    await page.locator("[data-terminal-restart]").click();
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+    expect(await pane.getAttribute("data-terminal-id")).not.toBe(alphaTermId);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(simAlpha);
+    stopChild(simBeta);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});

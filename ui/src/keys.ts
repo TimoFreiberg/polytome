@@ -68,6 +68,7 @@ export const BUILTIN_COMMANDS = [
   { id: "prevPane", title: "Previous pane", category: "Workspace", defaultKeys: ["Meta+Alt+ArrowLeft"], when: requiresSession },
   { id: "toggleSidebar", title: "Toggle sidebar", category: "Workspace", defaultKeys: ["Meta+Backslash"] },
   { id: "toggleDrawer", title: "Toggle drawer", category: "Workspace", defaultKeys: ["Meta+Shift+KeyD"], when: requiresSession },
+  { id: "toggleTerminal", title: "Toggle terminal", category: "Workspace", defaultKeys: ["Meta+KeyJ"], when: requiresSession },
   { id: "annotate", title: "Toggle pointing mode", category: "Annotations", defaultKeys: ["Meta+Shift+KeyA"], when: requiresSession },
   { id: "refer", title: "Add selection reference", category: "Annotations", defaultKeys: ["Alt+KeyR"], when: requiresSession },
   { id: "composer", title: "Focus composer", category: "Workspace", defaultKeys: ["Alt+KeyM"], when: requiresSession },

@@ -16,6 +16,7 @@ import type {
   JjDiffSpec,
 } from "./bridge-contract";
 import { Transcript, Markdown, Json } from "./Transcript";
+import { TerminalPane } from "./TerminalPane";
 import { RefreshCw, Square } from "lucide-solid";
 import { FileTree, fsTarget } from "./FileTree";
 import {
@@ -959,7 +960,7 @@ export function Document(p: DocumentProps) {
       return <div class="document muted">Unsupported file pane ({p.pane.title})</div>;
     }
     case "terminal":
-      return <div class="document muted">Integrated terminal coming soon ({p.pane.title})</div>;
+      return <TerminalPane client={p.client} view={p.view} pane={p.pane} />;
     default:
       return <Json value={p.pane} />;
   }

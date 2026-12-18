@@ -173,6 +173,7 @@ function attachments(v?: SessionViewSnapshot): Pane[] {
     });
   if (a.todos.length) out.push({ id: "todos", kind: "todos", title: "Todos" });
   out.push({ id: "jj", kind: "diff", title: "JJ diff" });
+  out.push({ id: "terminal", kind: "terminal", title: "Terminal" });
   return out;
 }
 function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
@@ -1058,7 +1059,12 @@ export async function live(): Promise<Live> {
       launching: !!d.launching,
       running: !!d.launching,
       busy: !!d.launching,
-      attachments: [{ id: "files", kind: "file", title: "Files" }],
+      attachments: [
+        { id: "files", kind: "file", title: "Files" },
+        ...(d.projectPath
+          ? [{ id: "terminal", kind: "terminal" as const, title: "Terminal" }]
+          : []),
+      ],
     };
   }
   const stable = new Map<string, Session>();

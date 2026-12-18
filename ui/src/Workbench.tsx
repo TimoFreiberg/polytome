@@ -48,6 +48,11 @@ export type StripActions = WorkbenchActions;
 const NARROW_QUERY = "(max-width: 900px)";
 const MIN_SIDEBAR_WIDTH = 240;
 const MIN_MAIN_WIDTH = 280;
+const TERMINAL_PANE: Pane = {
+  id: "terminal",
+  kind: "terminal",
+  title: "Terminal",
+};
 
 export function Workbench(p: {
   session: Session;
@@ -195,7 +200,7 @@ export function Workbench(p: {
       focusChatComposer();
       return;
     }
-    const pin = !!opts?.pin || pane.id === "files";
+    const pin = !!opts?.pin || pane.id === "files" || pane.kind === "terminal";
     const cur = tabs();
     const existing = cur.find((t) => t.id === pane.id);
     if (!existing) {
@@ -354,6 +359,17 @@ export function Workbench(p: {
     setFloatingComposer(false);
     flushPersistNow();
     return true;
+  }
+
+  function toggleTerminal() {
+    if (isSidebarOpen() && activeTabId() === TERMINAL_PANE.id) {
+      if (!narrow()) {
+        lastOpenLayout = layout() === "full" ? "full" : "split";
+      }
+      applyLayout("hidden");
+      return;
+    }
+    openPane(TERMINAL_PANE, { pin: true });
   }
 
   function toggleSidebar() {
@@ -540,6 +556,7 @@ export function Workbench(p: {
       cycleLayout,
       action: (a: Action) => {
         if (a === "toggleDrawer") toggleSidebar();
+        else if (a === "toggleTerminal") toggleTerminal();
         else if (a === "zoom") toggleZoom();
         else if (a === "nextPane") cycleTab(1);
         else if (a === "prevPane") cycleTab(-1);

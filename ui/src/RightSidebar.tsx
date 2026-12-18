@@ -310,6 +310,22 @@ export function RightSidebar(p: {
             }}
           </For>
         </div>
+        <button
+          type="button"
+          class="rs-terminal-btn"
+          data-right-sidebar-terminal
+          title="Open Terminal (⌘J)"
+          aria-label="Open Terminal"
+          onClick={(e) => {
+            if (e.detail >= 2 && performance.now() - mountedAt < 600) return;
+            p.onOpenPane(
+              { id: "terminal", kind: "terminal", title: "Terminal" },
+              { pin: true },
+            );
+          }}
+        >
+          <SquareTerminal />
+        </button>
         <Show when={!p.narrow}>
           <button
             type="button"

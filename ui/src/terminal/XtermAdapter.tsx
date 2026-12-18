@@ -1,0 +1,286 @@
+import { Terminal, type ITheme } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { WebglAddon } from "@xterm/addon-webgl";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import "@xterm/xterm/css/xterm.css";
+import { openExternalUrl } from "../transport";
+
+export interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
+export interface TerminalHandle {
+  mount(container: HTMLElement): void;
+  unmount(): void;
+  write(data: Uint8Array | string): void;
+  focus(): void;
+  fit(): TerminalSize | null;
+  updateTheme(): void;
+  clear(): void;
+  getText(): string;
+  getSize(): TerminalSize;
+  onData(cb: (data: string) => void): () => void;
+  onResize(cb: (size: TerminalSize) => void): () => void;
+  dispose(): void;
+}
+
+const DEFAULT_MONO =
+  '"JetBrains Mono Variable", "JetBrains Mono", ui-monospace, Menlo, monospace';
+
+function cssVar(styles: CSSStyleDeclaration, ...names: string[]): string {
+  for (const name of names) {
+    const val = styles.getPropertyValue(name).trim();
+    if (val) return val;
+  }
+  return "";
+}
+
+function themeRootOf(anchor: HTMLElement | null): HTMLElement {
+  return (
+    anchor?.closest<HTMLElement>(".shell") ??
+    document.querySelector<HTMLElement>(".shell") ??
+    anchor ??
+    document.documentElement
+  );
+}
+
+function readThemeOptions(anchor: HTMLElement | null): {
+  theme: ITheme;
+  fontFamily: string;
+  fontSize: number;
+} {
+  const root = themeRootOf(anchor);
+  const s = getComputedStyle(root);
+  const light = root.dataset.variant === "light";
+  const bg = cssVar(s, "--bg") || (light ? "#ffffff" : "#0e0f12");
+  const fg = cssVar(s, "--fg", "--ink") || (light ? "#1e1e1e" : "#dcdcdc");
+  const accent = cssVar(s, "--accent", "--gold") || (light ? "#0064dc" : "#78c8ff");
+  const red = cssVar(s, "--error") || (light ? "#b40000" : "#ff6464");
+  const green = cssVar(s, "--success", "--ok") || (light ? "#008200" : "#50dc50");
+  const yellow = cssVar(s, "--warning", "--syn-function") || (light ? "#b45a00" : "#ffb432");
+  const blue = cssVar(s, "--info", "--link") || (light ? "#005ac8" : "#64b4ff");
+  const magenta = cssVar(s, "--syn-number", "--ask-chrome") || (light ? "#9a348e" : "#dc78dc");
+  const cyan = cssVar(s, "--syn-type", "--accent") || (light ? "#007c91" : "#50c8dc");
+  const rawSize = Number.parseFloat(cssVar(s, "--mono-size", "--font-mono-size"));
+  return {
+    fontFamily: cssVar(s, "--mono", "--font-mono") || DEFAULT_MONO,
+    fontSize: Number.isFinite(rawSize) && rawSize >= 10 && rawSize <= 24 ? rawSize : 13,
+    theme: {
+      background: bg,
+      foreground: fg,
+      cursor: accent,
+      cursorAccent: bg,
+      selectionBackground: cssVar(s, "--sel") || (light ? "#ffe696" : "#2c3d59"),
+      black: light ? "#1e1e1e" : "#1b1c21",
+      red,
+      green,
+      yellow,
+      blue,
+      magenta,
+      cyan,
+      white: fg,
+      brightBlack: cssVar(s, "--mut", "--muted", "--dim") || (light ? "#6e6e73" : "#7c7c82"),
+      brightRed: cssVar(s, "--ref-err") || red,
+      brightGreen: cssVar(s, "--ref-ok") || green,
+      brightYellow: cssVar(s, "--facet-chrome") || yellow,
+      brightBlue: accent,
+      brightMagenta: cssVar(s, "--goal-accent") || magenta,
+      brightCyan: cssVar(s, "--subagent-chrome") || cyan,
+      brightWhite: light ? "#000000" : "#ffffff",
+    },
+  };
+}
+
+export function createTerminalHandle(): TerminalHandle {
+  const init = readThemeOptions(null);
+  const term = new Terminal({
+    cursorBlink: true,
+    scrollback: 10_000,
+    convertEol: false,
+    fontFamily: init.fontFamily,
+    fontSize: init.fontSize,
+    lineHeight: 1.35,
+    macOptionIsMeta: true,
+    theme: init.theme,
+  });
+
+  const fitAddon = new FitAddon();
+  term.loadAddon(fitAddon);
+  term.loadAddon(
+    new WebLinksAddon((event, uri) => {
+      event.preventDefault();
+      openExternalUrl(uri);
+    }),
+  );
+
+  term.attachCustomKeyEventHandler((ev) => {
+    if (ev.type !== "keydown") return true;
+    // Let macOS copy/paste and app Meta shortcuts (⌘J, ⌘K, ⌘P, ⇧⌘D, ⌘1-9) bubble.
+    if (ev.metaKey && !ev.ctrlKey) {
+      if (!ev.altKey && !ev.shiftKey && ev.code === "KeyC" && !term.hasSelection()) {
+        return true;
+      }
+      return false;
+    }
+    return true;
+  });
+
+  const hostEl = document.createElement("div");
+  hostEl.className = "pt-xterm-host";
+
+  let opened = false;
+  let disposed = false;
+  let webgl: WebglAddon | null = null;
+  let containerEl: HTMLElement | null = null;
+  let ro: ResizeObserver | null = null;
+  let mo: MutationObserver | null = null;
+  let fitRaf = 0;
+  let lastCols = term.cols;
+  let lastRows = term.rows;
+
+  const dataCbs = new Set<(data: string) => void>();
+  const resizeCbs = new Set<(size: TerminalSize) => void>();
+  const dataDisp = term.onData((d) => dataCbs.forEach((cb) => cb(d)));
+  const resizeDisp = term.onResize(({ cols, rows }) => {
+    if (cols === lastCols && rows === lastRows) return;
+    lastCols = cols;
+    lastRows = rows;
+    resizeCbs.forEach((cb) => cb({ cols, rows }));
+  });
+
+  function tryLoadWebgl() {
+    if (webgl || disposed) return;
+    try {
+      const addon = new WebglAddon();
+      addon.onContextLoss(() => {
+        try { addon.dispose(); } catch { /* ignore */ }
+        if (webgl === addon) webgl = null;
+      });
+      term.loadAddon(addon);
+      webgl = addon;
+    } catch {
+      webgl = null;
+    }
+  }
+
+  function updateTheme() {
+    if (disposed) return;
+    const opts = readThemeOptions(containerEl ?? hostEl);
+    term.options.theme = opts.theme;
+    term.options.fontFamily = opts.fontFamily;
+    term.options.fontSize = opts.fontSize;
+  }
+
+  function fit(): TerminalSize | null {
+    if (disposed || !opened || !containerEl?.isConnected) return null;
+    if (containerEl.clientWidth < 16 || containerEl.clientHeight < 16) return null;
+    try {
+      fitAddon.fit();
+      return { cols: term.cols, rows: term.rows };
+    } catch {
+      return null;
+    }
+  }
+
+  function scheduleFit() {
+    if (fitRaf) cancelAnimationFrame(fitRaf);
+    fitRaf = requestAnimationFrame(() => {
+      fitRaf = 0;
+      fit();
+    });
+  }
+
+  function stopObservers() {
+    if (fitRaf) {
+      cancelAnimationFrame(fitRaf);
+      fitRaf = 0;
+    }
+    ro?.disconnect();
+    ro = null;
+    mo?.disconnect();
+    mo = null;
+  }
+
+  return {
+    mount(container: HTMLElement) {
+      if (disposed) return;
+      stopObservers();
+      containerEl = container;
+      if (hostEl.parentElement !== container) container.replaceChildren(hostEl);
+      if (!opened) {
+        opened = true;
+        term.open(hostEl);
+        tryLoadWebgl();
+      } else if (term.rows > 0) {
+        term.refresh(0, term.rows - 1);
+      }
+      updateTheme();
+      fit();
+      scheduleFit();
+      if (typeof ResizeObserver !== "undefined") {
+        ro = new ResizeObserver(scheduleFit);
+        ro.observe(container);
+      }
+      if (typeof MutationObserver !== "undefined") {
+        mo = new MutationObserver(() => {
+          updateTheme();
+          scheduleFit();
+        });
+        mo.observe(themeRootOf(container), {
+          attributes: true,
+          attributeFilter: ["style", "data-variant", "data-theme"],
+        });
+      }
+    },
+    unmount() {
+      stopObservers();
+      containerEl = null;
+      hostEl.remove();
+    },
+    write(data) {
+      if (!disposed) term.write(data);
+    },
+    focus() {
+      if (!disposed && opened) term.focus();
+    },
+    fit,
+    updateTheme,
+    clear() {
+      if (!disposed) term.reset();
+    },
+    getText() {
+      if (disposed) return "";
+      const buf = term.buffer.active;
+      const out: string[] = [];
+      for (let i = 0; i < buf.length; i++) {
+        const line = buf.getLine(i);
+        if (line) out.push(line.translateToString(true));
+      }
+      while (out.length > 0 && out[out.length - 1] === "") out.pop();
+      return out.join("\n");
+    },
+    getSize: () => ({ cols: term.cols, rows: term.rows }),
+    onData(cb) {
+      dataCbs.add(cb);
+      return () => dataCbs.delete(cb);
+    },
+    onResize(cb) {
+      resizeCbs.add(cb);
+      return () => resizeCbs.delete(cb);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      stopObservers();
+      dataCbs.clear();
+      resizeCbs.clear();
+      dataDisp.dispose();
+      resizeDisp.dispose();
+      try { webgl?.dispose(); } catch { /* ignore */ }
+      webgl = null;
+      hostEl.remove();
+      term.dispose();
+    },
+  };
+}
