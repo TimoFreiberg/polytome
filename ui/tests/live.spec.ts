@@ -7526,3 +7526,182 @@ test("A2 Back/Forward: empty-session Alt+ArrowLeft/Right preventDefault on ordin
     rightRepeat: true,
   });
 });
+
+test("A2 Back/Forward & popup hotkeys: empty-session built-in shortcuts preventDefault without invoking handlers and respect editable guards", async ({
+  page: p,
+}) => {
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".shell")).toBeVisible();
+  await expect(p.locator(".empty")).toBeVisible();
+  await expect(p.locator(".session")).toHaveCount(0);
+
+  const result = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+
+    const sessionDependent = keys.BUILTIN_COMMANDS.filter((cmd) =>
+      Boolean("when" in cmd && cmd.when),
+    );
+    const invoked: string[] = [];
+    const handlers: Record<string, () => void> = {};
+    for (const cmd of sessionDependent) {
+      handlers[cmd.id] = () => {
+        invoked.push(cmd.id);
+      };
+    }
+
+    const disposeHandlers = keys.registerCommandHandlers(handlers);
+    const disposeDynamic = keys.registerCommand({
+      id: "test.emptySession.unavailable",
+      title: "Unavailable dynamic command",
+      category: "General",
+      defaultKeys: ["Alt+Shift+KeyJ"],
+      when: () => false,
+      handler: () => {
+        invoked.push("test.emptySession.unavailable");
+      },
+    });
+
+    const dispatchChord = (target: EventTarget, chord: string): boolean => {
+      const parts = chord.split("+");
+      const code = parts[parts.length - 1]!;
+      const mods = new Set(parts.slice(0, -1));
+      const ev = new KeyboardEvent("keydown", {
+        key: code,
+        code,
+        metaKey: mods.has("Meta"),
+        ctrlKey: mods.has("Ctrl"),
+        altKey: mods.has("Alt"),
+        shiftKey: mods.has("Shift"),
+        bubbles: true,
+        cancelable: true,
+      });
+      target.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    };
+
+    const tempEls: HTMLElement[] = [];
+    try {
+      const emptyCtx = {
+        hasSession: false,
+        inEditable: false,
+        modalOpen: false,
+      };
+      const canExecuteResults = sessionDependent.map((cmd) =>
+        keys.canExecuteCommand(cmd.id, emptyCtx),
+      );
+      const executeResults = sessionDependent.map((cmd) =>
+        keys.executeCommand(cmd.id, emptyCtx),
+      );
+
+      const builtinPrevented: Record<string, boolean> = {};
+      for (const cmd of sessionDependent) {
+        builtinPrevented[cmd.id] = dispatchChord(
+          document.body,
+          cmd.defaultKeys[0],
+        );
+      }
+
+      const dynamicPrevented = dispatchChord(document.body, "Alt+Shift+KeyJ");
+
+      const reboundToEditingKey = keys.rebind("nextWaiting", "Alt+Backspace");
+      const reboundOutsidePrevented = dispatchChord(
+        document.body,
+        "Alt+Backspace",
+      );
+
+      const input = document.createElement("input");
+      const textarea = document.createElement("textarea");
+      const editable = document.createElement("div");
+      editable.setAttribute("contenteditable", "true");
+      tempEls.push(input, textarea, editable);
+      for (const el of tempEls) document.body.appendChild(el);
+
+      const editablePrevented: Record<string, Record<string, boolean>> = {};
+      const editableTargets: Array<[string, HTMLElement]> = [
+        ["input", input],
+        ["textarea", textarea],
+        ["contenteditable", editable],
+      ];
+      for (const [label, el] of editableTargets) {
+        el.focus();
+        editablePrevented[label] = {
+          altBackspace: dispatchChord(el, "Alt+Backspace"),
+          altDelete: dispatchChord(el, "Alt+Delete"),
+          altArrowLeft: dispatchChord(el, "Alt+ArrowLeft"),
+          altKeyA: dispatchChord(el, "Alt+KeyA"),
+        };
+      }
+
+      return {
+        sessionDependentCount: sessionDependent.length,
+        allBuiltinPrevented: Object.values(builtinPrevented).every(Boolean),
+        unpreventedBuiltins: Object.entries(builtinPrevented)
+          .filter(([, prevented]) => !prevented)
+          .map(([id]) => id),
+        anyCanExecute: canExecuteResults.some(Boolean),
+        anyExecuted: executeResults.some(Boolean),
+        dynamicPrevented,
+        reboundToEditingKey,
+        reboundOutsidePrevented,
+        editablePrevented,
+        invoked,
+      };
+    } finally {
+      for (const el of tempEls) el.remove();
+      keys.resetKeys();
+      disposeDynamic();
+      disposeHandlers();
+    }
+  });
+
+  expect(result).toEqual({
+    sessionDependentCount: 18,
+    allBuiltinPrevented: true,
+    unpreventedBuiltins: [],
+    anyCanExecute: false,
+    anyExecuted: false,
+    dynamicPrevented: false,
+    reboundToEditingKey: true,
+    reboundOutsidePrevented: true,
+    editablePrevented: {
+      input: {
+        altBackspace: false,
+        altDelete: false,
+        altArrowLeft: false,
+        altKeyA: false,
+      },
+      textarea: {
+        altBackspace: false,
+        altDelete: false,
+        altArrowLeft: false,
+        altKeyA: false,
+      },
+      contenteditable: {
+        altBackspace: false,
+        altDelete: false,
+        altArrowLeft: false,
+        altKeyA: false,
+      },
+    },
+    invoked: [],
+  });
+});

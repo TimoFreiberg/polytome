@@ -796,11 +796,27 @@ export function dispatchCommandKey(
   ctx: CommandContext,
 ): boolean {
   if (event.defaultPrevented) return false;
+  if (isEditableEditingKey(event)) return false;
   const matched = matchCommand(event);
   if (!matched) return false;
   const ctxWithEvent: CommandContext = ctx.event ? ctx : { ...ctx, event };
-  if (matched.when && !matched.when(ctxWithEvent)) return false;
-  if (!matched.handler) return false;
+  if (
+    matched.id === "archive" &&
+    (ctxWithEvent.inEditable || isEditableTarget(event.target)) &&
+    !event.metaKey &&
+    !event.ctrlKey
+  ) {
+    return false;
+  }
+  const builtIn = matched.rebindable && isBuiltInCommand(matched.id);
+  if (matched.when && !matched.when(ctxWithEvent)) {
+    if (builtIn) event.preventDefault();
+    return false;
+  }
+  if (!matched.handler) {
+    if (builtIn) event.preventDefault();
+    return false;
+  }
   event.preventDefault();
   matched.handler(ctxWithEvent);
   return true;
