@@ -1475,6 +1475,37 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_entries: Option<u32>,
     },
+    TerminalCreate {
+        session_key: SessionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<HostId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_root: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cols: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u16>,
+    },
+    TerminalWrite {
+        terminal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_base64: Option<String>,
+    },
+    TerminalResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalClose {
+        terminal_id: String,
+    },
+    TerminalList {
+        session_key: SessionKey,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2059,6 +2090,25 @@ pub struct FsCatalogResponse {
 }
 
 // ============================================================================
+// 8b. INTEGRATED TERMINAL (`PtyManager`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalInfo {
+    pub terminal_id: String,
+    pub stream_name: String,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalListResponse {
+    pub terminals: Vec<TerminalInfo>,
+}
+
+// ============================================================================
 // 9. BULK STREAMING CHANNEL (`StreamHub`)
 // ============================================================================
 
@@ -2265,6 +2315,37 @@ mod tests {
                 "host_id": "local",
                 "project_root": "/tmp/repo",
                 "max_entries": 5000
+            }),
+            json!({
+                "type": "terminal_create",
+                "session_key": "local:0ge5z3-crate",
+                "cwd": ".workspaces/a",
+                "cols": 100,
+                "rows": 35
+            }),
+            json!({
+                "type": "terminal_write",
+                "terminal_id": "term-1",
+                "data": "echo hello\n"
+            }),
+            json!({
+                "type": "terminal_write",
+                "terminal_id": "term-1",
+                "data_base64": "aGVsbG8K"
+            }),
+            json!({
+                "type": "terminal_resize",
+                "terminal_id": "term-1",
+                "cols": 120,
+                "rows": 40
+            }),
+            json!({
+                "type": "terminal_close",
+                "terminal_id": "term-1"
+            }),
+            json!({
+                "type": "terminal_list",
+                "session_key": "local:0ge5z3-crate"
             }),
         ];
 

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use axum::http::Method;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use pt_bridge::{
     AckResponse, ArchiveRejectReason, ArchiveRiskSummary, ArchiveSessionResponse,
     ArchiveStopOutcome, ArchivedSessionEntry, ArtifactEntry, ArtifactSandboxTicket,
@@ -21,8 +22,9 @@ use pt_bridge::{
     SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse, SessionActivitySummary,
     SessionAttachedState, SessionCatalogState, SessionHeaderState, SessionLifecycleState,
     SessionSearchEntry, SessionSearchEntryKind, SessionSummary, SessionViewSnapshot,
-    SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse, UndoArchiveSessionResponse,
-    UnsubscribeSessionResponse, WaitingInterrogativeSummary, WarmCacheStatus,
+    SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse, TerminalListResponse,
+    UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
+    WarmCacheStatus,
 };
 use pt_client::{
     now_ms, project_subagent_history, scan_scratch_artifacts, start_subscription, ClientError,
@@ -41,6 +43,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::pty::{PtyError, PtyManager};
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
 use crate::store::{ClientStore, SidebarMembershipStore};
 use crate::stream_hub::StreamHub;
@@ -103,6 +106,7 @@ impl Drop for Core {
                 entry.task.abort();
             }
         }
+        self.inner.pty.close_all();
     }
 }
 
@@ -143,6 +147,8 @@ impl Core {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let sandbox_port = listener.local_addr()?.port();
         let (events, _) = broadcast::channel(4096);
+        let streams = StreamHub::new();
+        let pty = Arc::new(PtyManager::new(streams.clone()));
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
             dev_ui_feedback_enabled: options.dev_ui_feedback_enabled,
@@ -155,7 +161,8 @@ impl Core {
             store: StdMutex::new(store),
             membership: StdMutex::new(membership),
             events,
-            streams: StreamHub::new(),
+            streams,
+            pty,
             fleet: AsyncMutex::new(FleetState {
                 order: initial_order,
                 sessions: HashMap::new(),
@@ -196,6 +203,18 @@ impl Core {
 
     pub fn streams(&self) -> &StreamHub {
         &self.inner.streams
+    }
+
+    pub fn close_all_terminals(&self) -> usize {
+        self.inner.pty.close_all()
+    }
+
+    pub fn terminal_pid(&self, terminal_id: &str) -> Option<u32> {
+        self.inner.pty.pid(terminal_id)
+    }
+
+    pub fn set_terminal_env_overrides(&self, overrides: Vec<(String, String)>) {
+        self.inner.pty.set_env_overrides(overrides);
     }
 
     pub fn sandbox_port(&self) -> u16 {
@@ -250,6 +269,7 @@ pub(crate) struct Inner {
     membership: StdMutex<SidebarMembershipStore>,
     events: broadcast::Sender<Value>,
     streams: StreamHub,
+    pty: Arc<PtyManager>,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     sandbox: SandboxState,
@@ -604,6 +624,69 @@ async fn resolve_fs_target(
         PathBuf::from(&raw_root)
     };
     Ok((host_fs_for_host(&host), root))
+}
+
+fn pty_error_to_rpc(err: PtyError) -> RpcError {
+    match err {
+        PtyError::UnsupportedRemote(host) => RpcError {
+            code: "unsupported_remote".to_string(),
+            message: format!("integrated terminal is not available over SSH yet ({host})"),
+            http_status: None,
+            retryable: Some(false),
+            raw: None,
+        },
+        PtyError::PathOutsideRoot(path) => rpc_error("path_outside_root", format!("path escapes project root: {path}")),
+        PtyError::InvalidArgument(msg) => rpc_error("invalid_argument", msg),
+        PtyError::NotFound(id) => rpc_error("not_found", format!("terminal not found: {id}")),
+        PtyError::TerminalClosed(id) => rpc_error("terminal_closed", format!("terminal is closed: {id}")),
+        PtyError::Io(msg) => rpc_error("io_error", msg),
+    }
+}
+
+async fn resolve_terminal_target(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    host_id: Option<&str>,
+    project_root: Option<&str>,
+) -> Result<PathBuf, RpcError> {
+    let existing = {
+        let fleet = inner.fleet.lock().await;
+        fleet
+            .sessions
+            .get(session_key)
+            .map(|rt| (rt.summary.host_id.clone(), rt.summary.project_path.clone()))
+    };
+    let (host, raw_root) = if let Some(pair) = existing {
+        pair
+    } else {
+        let host = host_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if let Some(rest) = session_key.strip_prefix("ssh:") {
+                    let alias = rest.split(':').next().unwrap_or(rest);
+                    Some(format!("ssh:{alias}"))
+                } else if session_key.starts_with("local:") {
+                    Some("local".to_string())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| rpc_error("session_not_found", format!("unknown session: {session_key}")))?;
+        if host != "local" {
+            return Err(pty_error_to_rpc(PtyError::UnsupportedRemote(host)));
+        }
+        let root = project_root
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| rpc_error("session_not_found", format!("unknown session: {session_key}")))?;
+        (host, root.to_string())
+    };
+    if host != "local" {
+        return Err(pty_error_to_rpc(PtyError::UnsupportedRemote(host)));
+    }
+    Ok(expand_tilde_local(&raw_root))
 }
 
 fn ok_envelope(data: Value) -> Value {
@@ -3170,6 +3253,78 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .map_err(host_fs_error_to_rpc)?;
             encode(resp)
         }
+        BridgeRequest::TerminalCreate {
+            session_key,
+            host_id,
+            project_root,
+            cwd,
+            cols,
+            rows,
+        } => {
+            let root = resolve_terminal_target(
+                inner,
+                &session_key,
+                host_id.as_deref(),
+                project_root.as_deref(),
+            )
+            .await?;
+            let pty = Arc::clone(&inner.pty);
+            let info = tokio::task::spawn_blocking(move || {
+                pty.create(&session_key, &root, cwd.as_deref(), cols, rows)
+            })
+            .await
+            .map_err(|err| rpc_error("io_error", format!("terminal create task failed: {err}")))?
+            .map_err(pty_error_to_rpc)?;
+            encode(info)
+        }
+        BridgeRequest::TerminalWrite {
+            terminal_id,
+            data,
+            data_base64,
+        } => {
+            let bytes = match (data, data_base64) {
+                (Some(text), None) => text.into_bytes(),
+                (None, Some(b64)) => BASE64
+                    .decode(b64)
+                    .map_err(|err| rpc_error("invalid_argument", format!("invalid base64: {err}")))?,
+                _ => {
+                    return Err(rpc_error(
+                        "invalid_argument",
+                        "exactly one of data or data_base64 is required",
+                    ));
+                }
+            };
+            let pty = Arc::clone(&inner.pty);
+            tokio::task::spawn_blocking(move || pty.write(&terminal_id, &bytes))
+                .await
+                .map_err(|err| rpc_error("io_error", format!("terminal write task failed: {err}")))?
+                .map_err(pty_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::TerminalResize {
+            terminal_id,
+            cols,
+            rows,
+        } => {
+            let pty = Arc::clone(&inner.pty);
+            tokio::task::spawn_blocking(move || pty.resize(&terminal_id, cols, rows))
+                .await
+                .map_err(|err| rpc_error("io_error", format!("terminal resize task failed: {err}")))?
+                .map_err(pty_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::TerminalClose { terminal_id } => {
+            let pty = Arc::clone(&inner.pty);
+            tokio::task::spawn_blocking(move || pty.close(&terminal_id))
+                .await
+                .map_err(|err| rpc_error("io_error", format!("terminal close task failed: {err}")))?
+                .map_err(pty_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::TerminalList { session_key } => {
+            let terminals = inner.pty.list(&session_key);
+            encode(TerminalListResponse { terminals })
+        }
     }
 }
 
@@ -3664,6 +3819,9 @@ async fn archive_session(
             )
         };
         stop_subscription(inner, session_key);
+        let pty = Arc::clone(&inner.pty);
+        let key_for_pty = session_key.to_string();
+        let _ = tokio::task::spawn_blocking(move || pty.close_for_session(&key_for_pty)).await;
         inner.emit_sessions_updated().await;
         if let Err(err) = persist_result {
             return Err(RpcError {
@@ -3698,6 +3856,9 @@ async fn archive_session(
         }
     };
     stop_subscription(inner, session_key);
+    let pty = Arc::clone(&inner.pty);
+    let key_for_pty = session_key.to_string();
+    let _ = tokio::task::spawn_blocking(move || pty.close_for_session(&key_for_pty)).await;
     inner.emit_sessions_updated().await;
     spawn_archive_terminate(
         inner,

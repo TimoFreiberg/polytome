@@ -837,6 +837,35 @@ export type BridgeRequest =
       host_id?: HostId;
       project_root?: string;
       max_entries?: number;
+    }
+  | {
+      type: "terminal_create";
+      session_key: SessionKey;
+      host_id?: HostId;
+      project_root?: string;
+      cwd?: string;
+      cols?: number;
+      rows?: number;
+    }
+  | {
+      type: "terminal_write";
+      terminal_id: string;
+      data?: string;
+      data_base64?: string;
+    }
+  | {
+      type: "terminal_resize";
+      terminal_id: string;
+      cols: number;
+      rows: number;
+    }
+  | {
+      type: "terminal_close";
+      terminal_id: string;
+    }
+  | {
+      type: "terminal_list";
+      session_key: SessionKey;
     };
 
 export type BridgeEvent =

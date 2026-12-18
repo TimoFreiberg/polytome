@@ -118,8 +118,15 @@ fn main() {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("desktop runtime failed");
+        .build(tauri::generate_context!())
+        .expect("desktop runtime build failed")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(core) = app_handle.try_state::<Arc<Core>>() {
+                    core.close_all_terminals();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

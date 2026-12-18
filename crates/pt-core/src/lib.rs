@@ -2,6 +2,7 @@
 #![allow(clippy::result_large_err)]
 
 pub(crate) mod core;
+pub mod pty;
 pub mod sandbox;
 pub mod store;
 pub mod stream_hub;
@@ -9,4 +10,5 @@ mod themes;
 
 pub use core::{Core, CoreOptions};
 pub use pt_bridge::{AppMode, BridgeEvent, StreamFrame};
+pub use pty::{PtyError, PtyManager};
 pub use stream_hub::{PushStats, StreamHub, StreamSubscription, DEFAULT_STREAM_CAPACITY};

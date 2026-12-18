@@ -2994,3 +2994,92 @@ async fn fs_rpcs_work_without_daemon_enforce_cas_and_reject_ssh() {
     let ssh = core.rpc(json!({"type":"fs_list","host_id":"ssh:mac-mini","project_root":"/srv/repo","rel_path":""})).await;
     assert_eq!(expect_err(&ssh)["code"], "unsupported_remote");
 }
+
+#[tokio::test]
+async fn terminal_rpcs_stream_output_teardown_on_archive_and_reject_ssh() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use pt_core::StreamFrame;
+
+    let temp = TempDir::new("terminal-rpcs");
+    let (state_dir, data_dir, project_dir, fake_home) = (
+        temp.path().join("state"),
+        temp.path().join("data"),
+        temp.path().join("repo"),
+        temp.path().join("home"),
+    );
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).unwrap();
+    std::fs::create_dir_all(project_dir.join(".workspaces/ws1")).unwrap();
+    std::fs::create_dir_all(&fake_home).unwrap();
+
+    let handle = SimDaemon::start(
+        SimConfig::new()
+            .with_session_id("0simterm01")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Terminal Archive Test"),
+    )
+    .await
+    .expect("start simulator");
+    handle.write_session_files(&sessions_v1).unwrap();
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir)).await.unwrap();
+    let h = fake_home.to_string_lossy().into_owned();
+    core.set_terminal_env_overrides(vec![
+        ("SHELL".into(), "/bin/sh".into()),
+        ("HOME".into(), h.clone()),
+        ("XDG_CONFIG_HOME".into(), format!("{h}/.config")),
+        ("XDG_DATA_HOME".into(), format!("{h}/.local/share")),
+        ("XDG_STATE_HOME".into(), format!("{h}/.local/state")),
+        ("XDG_CACHE_HOME".into(), format!("{h}/.cache")),
+        ("ZDOTDIR".into(), h),
+    ]);
+    let _ = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+
+    // 1. SSH host returns explicit unsupported_remote; path escape rejected.
+    let ssh_err = core.rpc(json!({"type":"terminal_create","session_key":"ssh:mac-mini:0remote01","host_id":"ssh:mac-mini","project_root":"/srv/repo"})).await;
+    assert_eq!(expect_err(&ssh_err)["code"], "unsupported_remote");
+    let esc_err = core.rpc(json!({"type":"terminal_create","session_key":"local:0simterm01","cwd":"../outside"})).await;
+    assert_eq!(expect_err(&esc_err)["code"], "path_outside_root");
+
+    // 2. Create terminal in .workspaces/ws1, stream echo over StreamHub, list it.
+    let created = expect_ok(&core.rpc(json!({"type":"terminal_create","session_key":"local:0simterm01","cwd":".workspaces/ws1","cols":80,"rows":24})).await).clone();
+    let term_id = created["terminal_id"].as_str().unwrap().to_string();
+    let pid = core.terminal_pid(&term_id).expect("terminal pid");
+    let mut sub = core.streams().subscribe(created["stream_name"].as_str().unwrap().to_string());
+    let _ = expect_ok(&core.rpc(json!({"type":"terminal_write","terminal_id":term_id,"data":"printf '%s%s\\n' '__CORE_' 'T1_OK__'\r"})).await);
+
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !collected.contains("__CORE_T1_OK__") {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Some(StreamFrame::Bytes { data_base64, .. })) = tokio::time::timeout(rem, sub.recv()).await {
+            collected.push_str(&String::from_utf8_lossy(&BASE64.decode(data_base64).unwrap()));
+        } else {
+            break;
+        }
+    }
+    assert!(collected.contains("__CORE_T1_OK__"), "got: {collected:?}");
+    let listed = expect_ok(&core.rpc(json!({"type":"terminal_list","session_key":"local:0simterm01"})).await).clone();
+    assert_eq!(listed["terminals"].as_array().unwrap().len(), 1);
+
+    // 3. Archiving the session tears down its PTY, closes the stream, and leaves zero orphan PIDs.
+    let archived = expect_ok(&core.rpc(json!({"type":"archive_session","session_key":"local:0simterm01","confirmed_active_work":true})).await).clone();
+    assert_eq!(archived["accepted"], true);
+    let listed_after = expect_ok(&core.rpc(json!({"type":"terminal_list","session_key":"local:0simterm01"})).await).clone();
+    assert!(listed_after["terminals"].as_array().unwrap().is_empty());
+
+    let mut saw_closed = false;
+    while let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
+        if matches!(f, StreamFrame::Closed { .. }) {
+            saw_closed = true;
+            break;
+        }
+    }
+    assert!(saw_closed, "expected StreamFrame::Closed on session archive");
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        let err = std::io::Error::last_os_error().raw_os_error();
+        assert!(rc == -1 && err == Some(libc::ESRCH), "pid {pid} still alive: rc={rc} err={err:?}");
+    }
+}

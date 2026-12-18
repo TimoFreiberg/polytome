@@ -263,6 +263,19 @@ export interface FsCatalogResponse {
   truncated: boolean;
 }
 
+export interface TerminalInfo {
+  terminal_id: string;
+  stream_name: string;
+  cwd: string;
+  cols: number;
+  rows: number;
+  alive: boolean;
+}
+
+export interface TerminalListResponse {
+  terminals: TerminalInfo[];
+}
+
 export interface BridgeResponseMap {
   get_bootstrap: BootstrapSnapshot;
   configure_ssh_hosts: { hosts: HostSummary[] };
@@ -326,6 +339,11 @@ export interface BridgeResponseMap {
   fs_write: FsWriteResponse;
   fs_read_image: FsReadImageResponse;
   fs_catalog: FsCatalogResponse;
+  terminal_create: TerminalInfo;
+  terminal_write: AckResponse;
+  terminal_resize: AckResponse;
+  terminal_close: AckResponse;
+  terminal_list: TerminalListResponse;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =
