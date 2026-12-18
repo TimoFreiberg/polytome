@@ -43,6 +43,21 @@ const savedScrollState = new Map<
   { top: number; follow: boolean }
 >();
 
+export interface TranscriptJumpTarget {
+  readonly sessionKey: string;
+  readonly turnIndex: number;
+  readonly promptId?: string;
+  readonly matchedText?: string;
+  readonly nonce: number;
+}
+
+const [pendingTranscriptJump, setPendingTranscriptJump] =
+  createSignal<TranscriptJumpTarget | null>(null);
+
+export function requestTranscriptJump(target: Omit<TranscriptJumpTarget, "nonce">) {
+  setPendingTranscriptJump({ ...target, nonce: Date.now() + Math.random() });
+}
+
 function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -1082,6 +1097,7 @@ function TurnView(p: {
   findRevealActivity: () => boolean;
   findRevealPrompt: () => boolean;
   findOpenIds: () => ReadonlySet<string>;
+  searchHighlighted?: () => boolean;
   animateLiveMounts: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
   onViewWorkingCopyDiff?: (req: {
@@ -1240,7 +1256,11 @@ function TurnView(p: {
   const showActivity = () => p.expanded() || p.findRevealActivity();
 
   return (
-    <article data-turn={p.t().turn_id}>
+    <article
+      data-turn={p.t().turn_id}
+      data-search-highlight={p.searchHighlighted?.() ? "true" : undefined}
+      classList={{ "turn-search-highlight": !!p.searchHighlighted?.() }}
+    >
       <Show when={p.t().user_prompt}>
         {(q) => {
           const isLong = () =>
@@ -1556,6 +1576,13 @@ export function Transcript(p: {
     Record<string, boolean>
   >(p.sessionKey ? { ...(savedTerminalExpanded.get(p.sessionKey) ?? {}) } : {});
   const [activeTurnId, setActiveTurnId] = createSignal("");
+  const [searchHighlightTurnId, setSearchHighlightTurnId] = createSignal<string | null>(null);
+  let searchHighlightTimer: number | undefined;
+  let searchJumpRaf: number | undefined;
+  onCleanup(() => {
+    if (searchHighlightTimer !== undefined) window.clearTimeout(searchHighlightTimer);
+    if (searchJumpRaf !== undefined) window.cancelAnimationFrame(searchJumpRaf);
+  });
   const [minimapPreview, setMinimapPreview] = createSignal<{
     text: string;
     top: number;
@@ -1779,6 +1806,69 @@ export function Transcript(p: {
 
   const entryKeys = createMemo(() => entryIndex().keys, undefined, {
     equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+  });
+
+  createEffect(() => {
+    const jump = pendingTranscriptJump();
+    if (!jump || !p.sessionKey || jump.sessionKey !== p.sessionKey) return;
+    const entries = Array.from(entryIndex().map.values()).filter(
+      (entry): entry is Extract<DisplayEntry, { kind: "turn" }> =>
+        entry.kind === "turn",
+    );
+    if (entries.length === 0) return;
+
+    let target =
+      (jump.promptId
+        ? entries.find(
+            (e) =>
+              e.turn.prompt_id === jump.promptId ||
+              e.turn.turn_id === jump.promptId,
+          )
+        : undefined) ??
+      entries.find((e) => e.turnIndex === jump.turnIndex);
+
+    if (!target && jump.matchedText) {
+      const needle = jump.matchedText.toLowerCase();
+      target = entries.find((e) => {
+        const prompt = e.turn.user_prompt?.text?.toLowerCase() ?? "";
+        const answer = e.turn.final_answer_markdown?.toLowerCase() ?? "";
+        const prose = e.turn.pre_answer_prose.join("\n").toLowerCase();
+        return (
+          prompt.includes(needle) ||
+          answer.includes(needle) ||
+          prose.includes(needle)
+        );
+      });
+    }
+    if (!target) {
+      target = entries[Math.min(jump.turnIndex, entries.length - 1)];
+    }
+    if (!target) return;
+
+    const targetTurnId = target.turn.turn_id;
+    follow = false;
+    setAtBottom(false);
+    setActiveTurnId(targetTurnId);
+    setSearchHighlightTurnId(targetTurnId);
+    if (searchHighlightTimer !== undefined) {
+      window.clearTimeout(searchHighlightTimer);
+    }
+    searchHighlightTimer = window.setTimeout(() => {
+      setSearchHighlightTurnId((cur) => (cur === targetTurnId ? null : cur));
+    }, 3600);
+
+    if (searchJumpRaf !== undefined) {
+      window.cancelAnimationFrame(searchJumpRaf);
+    }
+    searchJumpRaf = window.requestAnimationFrame(() => {
+      searchJumpRaf = undefined;
+      const node = content?.querySelector<HTMLElement>(
+        `article[data-turn="${CSS.escape(targetTurnId)}"]`,
+      );
+      node?.scrollIntoView({ block: "center" });
+    });
+
+    setPendingTranscriptJump((cur) => (cur?.nonce === jump.nonce ? null : cur));
   });
 
   const turnEditsByTurnId = createMemo(() => {
@@ -2420,6 +2510,12 @@ export function Transcript(p: {
                           )
                         }
                         findOpenIds={() => findReveals().openIds}
+                        searchHighlighted={() =>
+                          searchHighlightTurnId() ===
+                          (
+                            e() as Extract<DisplayEntry, { kind: "turn" }>
+                          ).turn.turn_id
+                        }
                         animateLiveMounts={canAnimateLiveMount}
                         onOpenFileLink={
                           p.onResolveFileLink

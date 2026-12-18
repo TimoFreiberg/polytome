@@ -49,6 +49,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::evidence::merge_reopened_evidence;
 use crate::pty::{PtyError, PtyManager};
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
+use crate::search::ConversationSearchIndex;
 use crate::store::{ClientStore, SidebarMembershipStore};
 use crate::stream_hub::StreamHub;
 use crate::themes;
@@ -156,6 +157,7 @@ impl Core {
         let streams = StreamHub::new();
         let pty = Arc::new(PtyManager::new(streams.clone()));
         let watcher = Arc::new(FsWatcherManager::new(streams.clone()));
+        let search = Arc::new(ConversationSearchIndex::new(&state_dir, &data_dir));
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
             dev_ui_feedback_enabled: options.dev_ui_feedback_enabled,
@@ -171,6 +173,7 @@ impl Core {
             streams,
             pty,
             watcher,
+            search,
             fleet: AsyncMutex::new(FleetState {
                 order: initial_order,
                 sessions: HashMap::new(),
@@ -279,6 +282,7 @@ pub(crate) struct Inner {
     streams: StreamHub,
     pty: Arc<PtyManager>,
     watcher: Arc<FsWatcherManager>,
+    search: Arc<ConversationSearchIndex>,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     sandbox: SandboxState,
@@ -2892,6 +2896,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .clear_context()
                 .await
                 .map_err(client_error_to_rpc)?;
+            invalidate_local_search_index(inner, &session_key).await;
             encode(AckResponse::default())
         }
         BridgeRequest::CompactContext {
@@ -2904,6 +2909,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .compact_context(instructions.as_deref())
                 .await
                 .map_err(client_error_to_rpc)?;
+            invalidate_local_search_index(inner, &session_key).await;
             encode(CompactContextResponse {
                 compaction_id: response.compaction_id,
             })
@@ -2940,6 +2946,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .await
                 .map_err(client_error_to_rpc)?;
             drop(connection);
+            invalidate_local_search_index(inner, &session_key).await;
             stop_subscription(inner, &session_key);
             let refreshed = current_runtime(inner, &session_key).await?;
             if refreshed.summary.lifecycle == SessionLifecycleState::Live {
@@ -3574,6 +3581,26 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             .map_err(host_fs_error_to_rpc)?;
             encode(resp)
         }
+        BridgeRequest::SearchConversations { query, limit } => {
+            let search = Arc::clone(&inner.search);
+            let response = tokio::task::spawn_blocking(move || search.search(&query, limit))
+                .await
+                .map_err(|err| RpcError {
+                    code: "search_failed".to_string(),
+                    message: format!("conversation search task failed: {err}"),
+                    http_status: None,
+                    retryable: Some(true),
+                    raw: None,
+                })?
+                .map_err(|err| RpcError {
+                    code: "search_failed".to_string(),
+                    message: err.to_string(),
+                    http_status: None,
+                    retryable: Some(false),
+                    raw: None,
+                })?;
+            encode(response)
+        }
     }
 }
 
@@ -4070,6 +4097,7 @@ async fn archive_session(
             )
         };
         stop_subscription(inner, session_key);
+        invalidate_local_search_index(inner, session_key).await;
         let pty = Arc::clone(&inner.pty);
         let key_for_pty = session_key.to_string();
         let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
@@ -4107,6 +4135,7 @@ async fn archive_session(
         }
     };
     stop_subscription(inner, session_key);
+    invalidate_local_search_index(inner, session_key).await;
     let pty = Arc::clone(&inner.pty);
     let key_for_pty = session_key.to_string();
     let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
@@ -5137,6 +5166,15 @@ async fn search_project_files(
     });
     entries.truncate(max_results);
     Ok(SearchSessionFilesResponse { entries })
+}
+
+async fn invalidate_local_search_index(inner: &Arc<Inner>, session_key: &str) {
+    let Some(session_id) = session_key.strip_prefix("local:") else {
+        return;
+    };
+    let search = Arc::clone(&inner.search);
+    let session_id = session_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || search.invalidate_session(&session_id)).await;
 }
 
 #[cfg(test)]

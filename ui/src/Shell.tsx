@@ -80,6 +80,8 @@ import { hasUnsentDraft, type DraftPayload } from "./drafts";
 import { clearSessionFileBuffers, getDirtyFilesForSession } from "./Documents";
 import { Workbench, type StripActions } from "./Workbench";
 import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
+import { requestTranscriptJump } from "./Transcript";
+import type { ConversationSearchHit } from "./responses";
 type ThemeVariantPref = "auto" | "dark" | "light";
 type ActivityFilter = "all" | "waiting" | "running" | "unread" | "failed";
 const ACTIVITY_FILTERS: ReadonlyArray<{ id: ActivityFilter; label: string }> = [
@@ -456,6 +458,33 @@ export function Shell(p: {
       dialog();
       note(String(e), 8000);
     }
+  }
+  async function jumpToSearchHit(hit: ConversationSearchHit) {
+    const existing = c.sessions().find(
+      (s) => s.id === hit.session_key || s.sessionId === hit.session_id,
+    );
+    const targetKey = existing?.id ?? hit.session_key;
+    requestTranscriptJump({
+      sessionKey: targetKey,
+      turnIndex: hit.turn_index,
+      promptId: hit.prompt_id ?? undefined,
+      matchedText: hit.matched_text,
+    });
+    if (existing) {
+      go(existing.id);
+      return;
+    }
+    const projectName =
+      hit.project_cwd.replace(/\/+$/, "").split("/").pop() || hit.project_cwd;
+    await resumeHistory({
+      host_id: "local",
+      session_id: hit.session_id,
+      project_path: hit.project_cwd,
+      project_name: projectName,
+      title: hit.title,
+      starred: false,
+      is_live: false,
+    });
   }
   const [navStack, setNavStack] = createSignal<string[]>([]),
     [navIndex, setNavIndex] = createSignal(-1),
@@ -2081,11 +2110,13 @@ export function Shell(p: {
               : undefined
           }
           recentFiles={recentFilesForSession(current())}
+          searchConversations={c.searchConversations}
           onSelectSession={(id) => go(id)}
           onResumeHistory={(entry) => void resumeHistory(entry)}
           onOpenFile={(relPath, opts) =>
             api?.openFile(relPath, { pin: opts?.pin })
           }
+          onSelectSearchHit={(hit) => void jumpToSearchHit(hit)}
           onClose={(restoreFocus) => dialog("", restoreFocus)}
         />
       </Show>

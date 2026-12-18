@@ -284,6 +284,23 @@ export interface TerminalListResponse {
   terminals: TerminalInfo[];
 }
 
+export interface ConversationSearchHit {
+  session_id: string;
+  session_key: SessionKey;
+  title: string;
+  project_cwd: string;
+  turn_index: number;
+  prompt_id?: string | null;
+  role: string;
+  snippet: string;
+  matched_text: string;
+}
+
+export interface SearchConversationsResponse {
+  hits: ConversationSearchHit[];
+  warnings: string[];
+}
+
 export interface BridgeResponseMap {
   get_bootstrap: BootstrapSnapshot;
   configure_ssh_hosts: { hosts: HostSummary[] };
@@ -358,6 +375,7 @@ export interface BridgeResponseMap {
   terminal_list: TerminalListResponse;
   session_evidence: SessionEvidenceResponse;
   resolve_transcript_paths: ResolveTranscriptPathsResponse;
+  search_conversations: SearchConversationsResponse;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

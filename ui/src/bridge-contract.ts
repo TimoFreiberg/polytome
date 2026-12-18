@@ -997,6 +997,11 @@ export type BridgeRequest =
       turn_index?: number;
       prompt_id?: string;
       candidates: string[];
+    }
+  | {
+      type: "search_conversations";
+      query: string;
+      limit?: number;
     };
 
 export type BridgeEvent =

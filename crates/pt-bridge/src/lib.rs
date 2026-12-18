@@ -1689,6 +1689,11 @@ pub enum BridgeRequest {
         prompt_id: Option<String>,
         candidates: Vec<String>,
     },
+    SearchConversations {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2102,6 +2107,27 @@ pub struct SessionSearchEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchSessionFilesResponse {
     pub entries: Vec<SessionSearchEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationSearchHit {
+    pub session_id: String,
+    pub session_key: SessionKey,
+    pub title: String,
+    pub project_cwd: String,
+    pub turn_index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    pub role: String,
+    pub snippet: String,
+    pub matched_text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchConversationsResponse {
+    pub hits: Vec<ConversationSearchHit>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2785,6 +2811,38 @@ mod tests {
         });
         let resp: ResolveTranscriptPathsResponse =
             serde_json::from_value(resp_json.clone()).expect("decodes response");
+        assert_eq!(serde_json::to_value(&resp).expect("encodes"), resp_json);
+    }
+
+    #[test]
+    fn search_conversations_request_and_response_roundtrip() {
+        let req_json = json!({
+            "type": "search_conversations",
+            "query": "latency spike",
+            "limit": 20
+        });
+        let req: BridgeRequest =
+            serde_json::from_value(req_json.clone()).expect("decodes search_conversations");
+        assert_eq!(serde_json::to_value(&req).expect("encodes"), req_json);
+
+        let resp_json = json!({
+            "hits": [
+                {
+                    "session_id": "0fxtr0-wave4",
+                    "session_key": "local:0fxtr0-wave4",
+                    "title": "Latency dashboard review",
+                    "project_cwd": "/tmp/repo",
+                    "turn_index": 1,
+                    "prompt_id": "prompt-2",
+                    "role": "assistant",
+                    "snippet": "Investigating the latency spike in worker pool",
+                    "matched_text": "latency spike"
+                }
+            ],
+            "warnings": ["session bad-log: unsupported log.jsonl format version 99"]
+        });
+        let resp: SearchConversationsResponse =
+            serde_json::from_value(resp_json.clone()).expect("decodes search response");
         assert_eq!(serde_json::to_value(&resp).expect("encodes"), resp_json);
     }
 }

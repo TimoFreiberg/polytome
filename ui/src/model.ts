@@ -5,7 +5,10 @@ import type {
   ProjectCandidateEntry,
   ThemeCatalogEntry,
 } from "./bridge-contract";
-import type { FsCatalogResponse } from "./responses";
+import type {
+  FsCatalogResponse,
+  SearchConversationsResponse,
+} from "./responses";
 
 export type PaneKind =
   | "conversation"
@@ -100,6 +103,10 @@ export interface Client {
     session: Session,
     maxEntries?: number,
   ) => Promise<FsCatalogResponse>;
+  searchConversations?: (
+    query: string,
+    limit?: number,
+  ) => Promise<SearchConversationsResponse>;
   resume?: (host_id: string, session_id: string) => Promise<string>;
   hosts?: () => HostSummary[];
   configure?: (hosts: SshHostInput[]) => Promise<void>;

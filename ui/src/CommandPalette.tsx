@@ -11,7 +11,12 @@ import {
 } from "solid-js";
 import { Search, X } from "lucide-solid";
 import type { HistoricalSessionEntry } from "./bridge-contract";
-import type { FsCatalogEntry, FsCatalogResponse } from "./responses";
+import type {
+  ConversationSearchHit,
+  FsCatalogEntry,
+  FsCatalogResponse,
+  SearchConversationsResponse,
+} from "./responses";
 import { isUnsupportedRemoteError } from "./ImageViewer";
 import {
   executeCommand,
@@ -49,6 +54,7 @@ export interface PaletteItem {
   readonly sessionId?: string;
   readonly filePath?: string;
   readonly workspace?: string;
+  readonly turnIndex?: number;
   readonly onSelect: () => void;
   readonly onPinSelect?: () => void;
 }
@@ -84,9 +90,14 @@ export interface CommandPaletteProps {
   readonly catalogCacheKey?: string;
   readonly fetchFiles?: () => Promise<FsCatalogResponse>;
   readonly recentFiles?: readonly string[];
+  readonly searchConversations?: (
+    query: string,
+    limit?: number,
+  ) => Promise<SearchConversationsResponse>;
   readonly onSelectSession: (sessionId: string) => void;
   readonly onResumeHistory?: (entry: HistoricalSessionEntry) => void;
   readonly onOpenFile?: (relPath: string, opts?: { pin?: boolean }) => void;
+  readonly onSelectSearchHit?: (hit: ConversationSearchHit) => void;
   readonly onClose: (restoreFocus: boolean) => void;
 }
 
@@ -347,13 +358,20 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [indexedFiles, setIndexedFiles] =
     createSignal<readonly IndexedCatalogFile[]>(initialCachedFiles);
   const [filesError, setFilesError] = createSignal<string | null>(null);
+  const [textHits, setTextHits] = createSignal<readonly ConversationSearchHit[]>(
+    [],
+  );
+  const [textWarnings, setTextWarnings] = createSignal<readonly string[]>([]);
+  const [textError, setTextError] = createSignal<string | null>(null);
 
   let dialogEl: HTMLDivElement | undefined;
   let inputEl: HTMLInputElement | undefined;
   let listEl: HTMLDivElement | undefined;
   let historySeq = 0;
   let filesSeq = 0;
+  let textSeq = 0;
   let historyTimer: number | undefined;
+  let textTimer: number | undefined;
   let scrollRaf: number | undefined;
   let lastPointerX: number | null = null;
   let lastPointerY: number | null = null;
@@ -421,6 +439,51 @@ export function CommandPalette(props: CommandPaletteProps) {
       });
   };
 
+  const fetchTextSearchFor = (q: string) => {
+    const searcher = props.searchConversations;
+    const trimmed = q.trim();
+    if (!searcher || trimmed.length < 2) {
+      textSeq += 1;
+      batch(() => {
+        if (textHits().length > 0) setTextHits([]);
+        if (textWarnings().length > 0) setTextWarnings([]);
+        if (textError() !== null) setTextError(null);
+      });
+      return;
+    }
+    const seq = ++textSeq;
+    if (textError() !== null) setTextError(null);
+    void searcher(trimmed, 20)
+      .then((res) => {
+        if (seq !== textSeq) return;
+        const nextHits = Array.isArray(res?.hits) ? res.hits : [];
+        const nextWarnings = Array.isArray(res?.warnings) ? res.warnings : [];
+        batch(() => {
+          if (nextHits.length > 0 || textHits().length > 0) {
+            setTextHits(nextHits);
+          }
+          if (nextWarnings.length > 0 || textWarnings().length > 0) {
+            setTextWarnings(nextWarnings);
+          }
+          if (textError() !== null) setTextError(null);
+        });
+      })
+      .catch((err: unknown) => {
+        if (seq !== textSeq) return;
+        const message =
+          err instanceof Error
+            ? err.message
+            : typeof err === "string"
+              ? err
+              : String(err);
+        batch(() => {
+          if (textHits().length > 0) setTextHits([]);
+          if (textWarnings().length > 0) setTextWarnings([]);
+          setTextError(message || "Unknown error");
+        });
+      });
+  };
+
   const handlePointerMove = (e: MouseEvent) => {
     const samePos = lastPointerX === e.clientX && lastPointerY === e.clientY;
     if (samePos) return;
@@ -455,20 +518,32 @@ export function CommandPalette(props: CommandPaletteProps) {
   onCleanup(() => {
     window.removeEventListener("mousemove", handlePointerMove);
     if (historyTimer !== undefined) window.clearTimeout(historyTimer);
+    if (textTimer !== undefined) window.clearTimeout(textTimer);
     if (scrollRaf !== undefined) window.cancelAnimationFrame(scrollRaf);
     historySeq += 1;
     filesSeq += 1;
+    textSeq += 1;
   });
 
   const handleInput = (value: string) => {
     batch(() => {
       setActiveItemId(null);
       setQuery(value);
+      if (textHits().length > 0) setTextHits([]);
     });
     if (props.fetchHistory) {
       setHistoryError(null);
       if (historyTimer !== undefined) window.clearTimeout(historyTimer);
       historyTimer = window.setTimeout(() => fetchHistoryFor(value), 90);
+    }
+    if (props.searchConversations) {
+      if (textTimer !== undefined) window.clearTimeout(textTimer);
+      textSeq += 1;
+      if (value.trim().length < 2) {
+        fetchTextSearchFor("");
+      } else {
+        textTimer = window.setTimeout(() => fetchTextSearchFor(value), 120);
+      }
     }
   };
 
@@ -651,6 +726,30 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
     if (actionItems.length > 0) {
       out.push({ id: "actions", title: "Actions", items: actionItems });
+    }
+
+    // 4. Text (local SQLite FTS5 cross-session conversation search)
+    if (props.onSelectSearchHit && q.trim().length >= 2 && textHits().length > 0) {
+      const textItems: PaletteItem[] = textHits().map((hit, idx) => ({
+        id: `text:${hit.session_key}:${hit.turn_index}:${hit.prompt_id ?? ""}:${idx}`,
+        section: "text",
+        title: hit.snippet,
+        subtitle: `${hit.title} · Turn ${hit.turn_index + 1}`,
+        badges: [
+          {
+            label: hit.role === "user" ? "You" : "Assistant",
+            tone: hit.role === "user" ? "active" : "neutral",
+          },
+        ],
+        score: 0,
+        sessionId: hit.session_key,
+        turnIndex: hit.turn_index,
+        onSelect: () => {
+          props.onClose(false);
+          props.onSelectSearchHit?.(hit);
+        },
+      }));
+      out.push({ id: "text", title: "Text", items: textItems });
     }
 
     return out;
@@ -878,6 +977,21 @@ export function CommandPalette(props: CommandPaletteProps) {
           )}
         </Show>
 
+        <Show when={textError() || textWarnings().length > 0}>
+          <div
+            class="palette-search-warning"
+            role="status"
+            data-palette-search-warning
+          >
+            <Show when={textError()}>
+              {(err) => <div>Search unavailable: {err()}</div>}
+            </Show>
+            <For each={textWarnings()}>
+              {(warn) => <div>Search index warning: {warn}</div>}
+            </For>
+          </div>
+        </Show>
+
         <div
           ref={listEl}
           id="palette-listbox"
@@ -923,6 +1037,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                           data-session-id={item.sessionId}
                           data-file-path={item.filePath}
                           data-file-workspace={item.workspace}
+                          data-search-turn-index={item.turnIndex}
                           classList={{ chosen: selected() }}
                           onFocus={() => {
                             setActiveItemId(item.id);

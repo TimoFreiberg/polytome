@@ -1564,6 +1564,17 @@ export async function live(): Promise<Live> {
         truncated: !!res?.truncated,
       };
     },
+    searchConversations: async (query, limit) => {
+      const res = await call({
+        type: "search_conversations",
+        query,
+        ...(limit ? { limit } : {}),
+      });
+      return {
+        hits: Array.isArray(res?.hits) ? res.hits : [],
+        warnings: Array.isArray(res?.warnings) ? res.warnings : [],
+      };
+    },
     resume: async (host_id, session_id) => {
       const res = await call({ type: "resume_session", host_id, session_id });
       const summary = res.session;
