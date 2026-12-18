@@ -7048,3 +7048,84 @@ test("REQ-034: mixed batch archive counts restored session separately and does n
   await expect(p.locator(".session", { hasText: "Good Shell" })).toHaveCount(0);
   await expect(p.locator(".session", { hasText: "Bad Shell" })).toHaveCount(1);
 });
+
+test("A2 point: executeCommand refer inserts reference and shortcut recorder blocks annotate pointing capture", async ({
+  page: p,
+}) => {
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply(view);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+  await expect(p.locator(".markdown p").first()).toBeVisible();
+
+  // 1. executeCommand("refer", ...) works programmatically on selected transcript text.
+  const referResult = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    const target = document.querySelector<HTMLElement>(".markdown p");
+    if (!target) {
+      return { hasTarget: false, canExecute: false, executed: false };
+    }
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+
+    const ctx = { hasSession: true, inEditable: false, modalOpen: false };
+    const canExecute = keys.canExecuteCommand("refer", ctx);
+    const executed = keys.executeCommand("refer", ctx);
+    return { hasTarget: true, canExecute, executed };
+  });
+  expect(referResult).toEqual({
+    hasTarget: true,
+    canExecute: true,
+    executed: true,
+  });
+  await expect(composer.locator(".chip")).toHaveCount(1);
+
+  // 2. Pressing annotate chord (Meta+Shift+KeyA) while recording another shortcut
+  //    displays the duplicate-binding conflict and does NOT enter pointing mode.
+  await p.keyboard.press("Meta+Slash");
+  await expect(p.getByRole("dialog")).toContainText("Shortcuts");
+  await p.locator('[data-command-id="search"]').click();
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await p.keyboard.press("Meta+Shift+KeyA");
+  await expect(p.locator("[data-shortcut-error]")).toContainText(
+    "Toggle pointing mode",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+
+  // Closing the Shortcuts modal restores normal pointing capture.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Meta+Shift+KeyA");
+  await expect(p.locator("body")).toHaveClass(/pointing/);
+  await p.keyboard.press("Escape");
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+});

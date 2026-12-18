@@ -1,5 +1,9 @@
 import { createSignal, onMount, onCleanup, Show } from "solid-js";
-import { keyAction } from "./keys";
+import {
+  isRecordingShortcut,
+  keyAction,
+  registerCommandHandlers,
+} from "./keys";
 import type { Live } from "./live";
 export type Reference = {
   title: string;
@@ -172,7 +176,21 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     if (!el || !sel?.toString().trim() || !el.closest(".pane")) return;
     pop(inspect(el, sel.toString()), e.clientX, e.clientY, false);
   }
+  function referSelection(): boolean {
+    if (!hit()) {
+      const sel = getSelection(),
+        el = element(sel?.anchorNode?.parentElement || null);
+      if (el && sel?.toString())
+        pop(inspect(el, sel.toString()), 20, 20, false);
+    }
+    if (hit()) {
+      add();
+      return true;
+    }
+    return false;
+  }
   function key(e: KeyboardEvent) {
+    if (isRecordingShortcut()) return;
     const a = keyAction(e);
     const isDedicatedPointHotkey =
       (e.metaKey || e.ctrlKey) &&
@@ -193,15 +211,9 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       return;
     }
     if (a === "refer") {
-      if (!hit()) {
-        const sel = getSelection(),
-          el = element(sel?.anchorNode?.parentElement || null);
-        if (el && sel?.toString())
-          pop(inspect(el, sel.toString()), 20, 20, false);
-      }
-      if (hit()) {
+      if (referSelection()) {
         e.preventDefault();
-        add();
+        e.stopImmediatePropagation();
       }
     }
   }
@@ -232,6 +244,11 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   }
   const toggle = () => mode(!enabled());
   onMount(() => {
+    const disposeRefer = registerCommandHandlers({
+      refer: () => {
+        referSelection();
+      },
+    });
     window.addEventListener("keydown", key, true);
     window.addEventListener("message", msg);
     window.addEventListener("pointerdown", blockPointerWhilePointing, true);
@@ -241,6 +258,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     window.addEventListener("mouseup", select);
     window.addEventListener("pt-point", toggle);
     onCleanup(() => {
+      disposeRefer();
       mode(false);
       window.removeEventListener("keydown", key, true);
       window.removeEventListener("message", msg);

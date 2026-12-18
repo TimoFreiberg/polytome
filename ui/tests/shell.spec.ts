@@ -225,3 +225,76 @@ test("duplicate-binding guard rejects conflicts in UI, persistence, and registry
     searchAfterCollidingOverride: "Meta+KeyK",
   });
 });
+
+test("dynamic shortcuts render read-only in Shortcuts modal and shortcut recording tracks active state", async ({
+  page: p,
+}) => {
+  // 1. Recording a shortcut sets isRecordingShortcut() and rejects annotate conflict.
+  await p.keyboard.press("Meta+Slash");
+  await expect(p.getByRole("dialog")).toContainText("Shortcuts");
+  await p.locator('[data-command-id="search"]').click();
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  expect(
+    await p.evaluate(async () => {
+      const modPath = "/src/keys.ts";
+      const keys = (await import(modPath)) as typeof import("../src/keys");
+      return keys.isRecordingShortcut();
+    }),
+  ).toBe(true);
+  await p.keyboard.press("Meta+Shift+KeyA");
+  await expect(p.locator("[data-shortcut-error]")).toContainText(
+    "Toggle pointing mode",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await p.keyboard.press("Escape");
+  expect(
+    await p.evaluate(async () => {
+      const modPath = "/src/keys.ts";
+      const keys = (await import(modPath)) as typeof import("../src/keys");
+      return keys.isRecordingShortcut();
+    }),
+  ).toBe(false);
+
+  // 2. Dynamically registered commands render as read-only (non-rebindable) in Shortcuts modal.
+  const dynCheck = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    const dispose = keys.registerCommand({
+      id: "test.readonly",
+      title: "Read-only dynamic command",
+      category: "General",
+      defaultKeys: ["Alt+Shift+KeyX"],
+    });
+    (window as unknown as { __disposeDyn?: () => void }).__disposeDyn = dispose;
+    return {
+      dynamicRebindable: keys.getCommand("test.readonly")?.rebindable,
+      builtinRebindable: keys.getCommand("search")?.rebindable,
+      rebindDynamicResult: keys.rebind(
+        "test.readonly" as never,
+        "Alt+Shift+KeyY",
+      ),
+    };
+  });
+  expect(dynCheck).toEqual({
+    dynamicRebindable: false,
+    builtinRebindable: true,
+    rebindDynamicResult: false,
+  });
+
+  await p.keyboard.press("Meta+Slash");
+  const dynRow = p.locator('[data-command-id="test.readonly"]');
+  await expect(dynRow).toBeVisible();
+  await expect(dynRow).toBeDisabled();
+  await expect(dynRow).toHaveAttribute("data-readonly-shortcut", "true");
+  await expect(dynRow.locator("kbd")).toHaveText("⌥⇧X");
+
+  await p.evaluate(() => {
+    (window as unknown as { __disposeDyn?: () => void }).__disposeDyn?.();
+  });
+  await expect(dynRow).toHaveCount(0);
+  await p.keyboard.press("Escape");
+});

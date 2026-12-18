@@ -49,7 +49,9 @@ import {
   registerCommandHandlers,
   executeCommand,
   dispatchCommandKey,
+  isBuiltInCommand,
   isEditableTarget,
+  setRecordingShortcut,
   type Action,
   type CommandContext,
 } from "./keys";
@@ -190,6 +192,11 @@ export function Shell(p: {
     [rootsOpen, setRootsOpen] = createSignal(false),
     [rootsDraft, setRootsDraft] = createSignal("~/src"),
     [pickerHost, setPickerHost] = createSignal("local");
+  function setRecordingAction(next?: Action) {
+    setRecord(next);
+    setRecordingShortcut(next !== undefined);
+  }
+  onCleanup(() => setRecordingShortcut(false));
   let historySeq = 0,
     projectSeq = 0;
   function hostIdOfSession(x: Session): string {
@@ -401,7 +408,7 @@ export function Shell(p: {
           : null;
     }
     setModal(t);
-    setRecord(undefined);
+    setRecordingAction(undefined);
     setRecordError("");
     search("");
     setModalKbdIdx(0);
@@ -1055,7 +1062,7 @@ export function Shell(p: {
       let k = chordOf(e);
       if (k && !e.repeat) {
         if (rebind(a, k)) {
-          setRecord(undefined);
+          setRecordingAction(undefined);
           setRecordError("");
         } else {
           const conflictId = findBindingConflict(a, k);
@@ -1811,29 +1818,36 @@ export function Shell(p: {
                 </p>
               </Show>
               <For each={listCommands()}>
-                {(cmd) => (
-                  <button
-                    class="result"
-                    data-command-id={cmd.id}
-                    onClick={() => {
-                      setRecord(cmd.id as Action);
-                      setRecordError("");
-                    }}
-                  >
-                    {cmd.title}
-                    <span class="fill" />
-                    <kbd>
-                      {record() === cmd.id
-                        ? "Press shortcut…"
-                        : pretty(cmd.keys[0] ?? "")}
-                    </kbd>
-                  </button>
-                )}
+                {(cmd) => {
+                  const rebindable = cmd.rebindable && isBuiltInCommand(cmd.id);
+                  return (
+                    <button
+                      class="result"
+                      data-command-id={cmd.id}
+                      data-readonly-shortcut={rebindable ? undefined : "true"}
+                      disabled={!rebindable}
+                      title={rebindable ? undefined : "Read-only shortcut"}
+                      onClick={() => {
+                        if (!cmd.rebindable || !isBuiltInCommand(cmd.id)) return;
+                        setRecordingAction(cmd.id);
+                        setRecordError("");
+                      }}
+                    >
+                      {cmd.title}
+                      <span class="fill" />
+                      <kbd>
+                        {record() === cmd.id
+                          ? "Press shortcut…"
+                          : pretty(cmd.keys[0] ?? "")}
+                      </kbd>
+                    </button>
+                  );
+                }}
               </For>
               <button
                 onClick={() => {
                   resetKeys();
-                  setRecord(undefined);
+                  setRecordingAction(undefined);
                   setRecordError("");
                 }}
               >

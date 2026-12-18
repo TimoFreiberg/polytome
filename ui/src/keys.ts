@@ -33,6 +33,7 @@ export interface RegisteredCommand {
   readonly category: CommandCategory;
   readonly defaultKeys: readonly string[];
   readonly keys: readonly string[];
+  readonly rebindable: boolean;
   readonly when?: CommandWhen;
   readonly handler?: CommandHandler;
 }
@@ -338,8 +339,22 @@ export function assertUniqueDefaultBindings(
 
 assertUniqueDefaultBindings(BUILTIN_COMMANDS);
 
-function isAction(id: string): id is Action {
+export function isBuiltInCommand(id: string): id is Action {
   return ACTION_SET.has(id);
+}
+
+function isAction(id: string): id is Action {
+  return isBuiltInCommand(id);
+}
+
+let recordingShortcut = false;
+
+export function isRecordingShortcut(): boolean {
+  return recordingShortcut;
+}
+
+export function setRecordingShortcut(active: boolean): void {
+  recordingShortcut = active;
 }
 
 function readStoredKeys(): string | null {
@@ -532,6 +547,7 @@ export function listCommands(ctx?: CommandContext): RegisteredCommand[] {
       category: spec.category,
       defaultKeys: spec.defaultKeys,
       keys: activeKeysFor(spec, current),
+      rebindable: isAction(spec.id),
       when: spec.when,
       handler: topHandler(spec.id),
     });
@@ -548,6 +564,7 @@ export function getCommand(id: string): RegisteredCommand | undefined {
     category: spec.category,
     defaultKeys: spec.defaultKeys,
     keys: activeKeysFor(spec, keys()),
+    rebindable: isAction(spec.id),
     when: spec.when,
     handler: topHandler(spec.id),
   };
@@ -658,6 +675,7 @@ export function matchCommand(
         category: spec.category,
         defaultKeys: spec.defaultKeys,
         keys: active,
+        rebindable: isAction(spec.id),
         when: spec.when,
         handler: topHandler(spec.id),
       };
