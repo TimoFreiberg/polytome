@@ -307,8 +307,11 @@ async function loadLanguageForKey(key: string): Promise<Extension | null> {
       extension = StreamLanguage.define((await import("@codemirror/legacy-modes/mode/shell")).shell);
       break;
     case "markdown": {
-      const m = await import("@codemirror/lang-markdown");
-      extension = m.markdown({ base: m.markdownLanguage });
+      const [m, { markdownSourceStyling }] = await Promise.all([
+        import("@codemirror/lang-markdown"),
+        import("./editor/markdown"),
+      ]);
+      extension = [m.markdown({ base: m.markdownLanguage }), markdownSourceStyling()];
       break;
     }
   }

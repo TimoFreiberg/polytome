@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -327,6 +327,144 @@ test("D3: read-only rendered Markdown (GFM, callouts, frontmatter, XSS sanitizat
       0,
     );
     await expect(page.locator('[data-markdown-view][data-md-path="artifact.html"]')).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+const STYLED_SOURCE_MARKDOWN = `# Main Heading
+
+## Section Two
+
+### Subsection Three
+
+Paragraph with **strong text**, *italic text*, ~~struck text~~, \`inline_code()\`, and [Polytoken Docs](https://example.com/polytoken).
+
+> Quoted line with **bold** inside.
+
+- [x] Completed task
+- [ ] Pending task
+
+\`\`\`ts
+const answer = 42;
+\`\`\`
+`;
+
+test("D4: styled Markdown Source mode applies Lezer decoration classes and preserves byte-exact editing", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  test.skip(!hostBinary, "Set PT_HOST");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-d4-markdown-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    const mdPath = join(repo.repoDir, "docs", "styled.md");
+    await writeFile(mdPath, STYLED_SOURCE_MARKDOWN);
+    const originalBytes = await readFile(mdPath);
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    // Create a draft session pointing at the fixture repo.
+    await page.getByRole("button", { name: "New session" }).first().click();
+    const pickerInput = page.locator("[data-modal-primary]");
+    await expect(pickerInput).toBeVisible();
+    await pickerInput.fill(repo.repoDir);
+    await pickerInput.press("Enter");
+    await expect(page.locator("[data-composer]")).toBeVisible();
+
+    // Open docs/styled.md and switch to Source mode.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", {
+          detail: { rel_path: "docs/styled.md", pin: true },
+        }),
+      );
+    });
+
+    await expect(page.locator('[data-markdown-view][data-md-path="docs/styled.md"]')).toBeVisible();
+    await page.locator('[data-md-mode="source"]').click();
+
+    const editorHost = page.locator('[data-file-path="docs/styled.md"] [data-cm-editor]');
+    await expect(editorHost).toBeVisible();
+    await expect(editorHost).toHaveAttribute("data-cm-lang", "markdown");
+
+    // 1. Verify Lezer decoration classes render in CM6 Source mode.
+    await expect(editorHost.locator(".cm-line.cm-md-h1")).toContainText("# Main Heading");
+    await expect(editorHost.locator(".cm-line.cm-md-h2")).toContainText("## Section Two");
+    await expect(editorHost.locator(".cm-line.cm-md-h3")).toContainText("### Subsection Three");
+    await expect(editorHost.locator(".cm-md-strong").first()).toContainText("**strong text**");
+    await expect(editorHost.locator(".cm-md-em").first()).toContainText("*italic text*");
+    await expect(editorHost.locator(".cm-md-strike").first()).toContainText("~~struck text~~");
+    await expect(editorHost.locator(".cm-md-inline-code").first()).toContainText("`inline_code()`");
+    await expect(editorHost.locator(".cm-md-link").first()).toContainText("[Polytoken Docs]");
+    await expect(editorHost.locator(".cm-md-url").first()).toContainText("https://example.com/polytoken");
+    await expect(editorHost.locator(".cm-line.cm-md-quote").first()).toContainText("> Quoted line");
+    await expect(editorHost.locator(".cm-line.cm-md-code-block").first()).toContainText("```ts");
+    await expect(editorHost.locator(".cm-md-mark").first()).toBeVisible();
+
+    // Verify heading scale is visually larger than normal body text and marks are dimmed.
+    const styles = await editorHost.evaluate((el) => {
+      const h1 = el.querySelector(".cm-line.cm-md-h1");
+      const mark = el.querySelector(".cm-md-mark");
+      const body = el.querySelector(".cm-content");
+      return {
+        h1Size: h1 ? parseFloat(getComputedStyle(h1).fontSize) : 0,
+        bodySize: body ? parseFloat(getComputedStyle(body).fontSize) : 0,
+        markOpacity: mark ? parseFloat(getComputedStyle(mark).opacity) : 1,
+      };
+    });
+    expect(styles.h1Size).toBeGreaterThan(styles.bodySize);
+    expect(styles.markOpacity).toBeLessThan(1);
+
+    // 2. Lossless byte-exact editing: edit -> undo restores exact text; edit -> save -> undo -> save writes byte-identical file.
+    const cmContent = editorHost.locator(".cm-content");
+    const saveBtn = page.locator('[data-file-path="docs/styled.md"] [data-file-save]');
+    const dirtyDot = page.locator('[data-tab-id="fs:docs/styled.md"] .rs-tab-dirty-dot');
+
+    await cmContent.click();
+    await page.keyboard.press("Meta+ArrowDown");
+    await page.keyboard.type("EDITED_LINE");
+    await expect(dirtyDot).toBeVisible();
+    await expect(saveBtn).toBeEnabled();
+
+    // Undo restores clean state without mutating disk.
+    await page.keyboard.press("Meta+z");
+    await expect(dirtyDot).toHaveCount(0);
+    expect(Buffer.compare(await readFile(mdPath), originalBytes)).toBe(0);
+
+    // Type again, save to disk, then undo and save again; verify disk bytes are byte-identical to original.
+    await page.keyboard.type("ROUNDTRIP_MARKER");
+    await expect(dirtyDot).toBeVisible();
+    await page.keyboard.press("Meta+s");
+    await expect(dirtyDot).toHaveCount(0);
+    await expect
+      .poll(async () => (await readFile(mdPath, "utf8")).includes("ROUNDTRIP_MARKER"))
+      .toBe(true);
+
+    await page.keyboard.press("Meta+z");
+    await expect(dirtyDot).toBeVisible();
+    await page.keyboard.press("Meta+s");
+    await expect(dirtyDot).toHaveCount(0);
+
+    const restoredBytes = await readFile(mdPath);
+    expect(Buffer.compare(restoredBytes, originalBytes)).toBe(0);
 
     expect(pageErrors).toEqual([]);
   } finally {
