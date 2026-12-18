@@ -399,13 +399,25 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
   await expect(p.getByRole("dialog")).toContainText("Shortcuts");
   await expect(p.locator('[data-command-id="search"] kbd')).toHaveText("⌘K");
 
-  // 3. Shortcuts modal recorder rejects Meta+Alt+Shift+KeyP with inline conflict error
+  // 3. Shortcuts modal recorder rejects both reserved pointing chords
+  //    (Meta+Alt+Shift+KeyP and Ctrl+Alt+Shift+KeyP) with inline conflict error
   //    and does not rebind Search or toggle pointing mode.
   await p.locator('[data-command-id="search"]').click();
   await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
     "Press shortcut…",
   );
   await p.keyboard.press("Meta+Alt+Shift+KeyP");
+  await expect(p.locator("[data-shortcut-error]")).toContainText("reserved");
+  await expect(p.locator("[data-shortcut-error]")).toContainText(
+    "Toggle pointing mode",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+
+  await p.keyboard.press("Control+Alt+Shift+KeyP");
+  await expect(p.locator("[data-shortcut-error]")).toContainText("⌃⌥⇧P");
   await expect(p.locator("[data-shortcut-error]")).toContainText("reserved");
   await expect(p.locator("[data-shortcut-error]")).toContainText(
     "Toggle pointing mode",

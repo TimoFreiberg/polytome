@@ -7134,13 +7134,35 @@ test("A2 point: executeCommand refer inserts reference and shortcut recorder blo
   );
   await expect(p.locator("body")).not.toHaveClass(/pointing/);
 
-  // Closing the Shortcuts modal restores normal pointing capture for both annotate and reserved chords.
+  // 4. Pressing reserved dedicated pointing chord (Ctrl+Alt+Shift+KeyP) while recording
+  //    also displays the reservation error, keeps the recorder active, leaves Search
+  //    unchanged, and does NOT enter pointing mode.
+  await p.keyboard.press("Control+Alt+Shift+KeyP");
+  await expect(p.locator("[data-shortcut-error]")).toContainText("⌃⌥⇧P");
+  await expect(p.locator("[data-shortcut-error]")).toContainText("reserved");
+  await expect(p.locator("[data-shortcut-error]")).toContainText(
+    "Toggle pointing mode",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+
+  // Closing the Shortcuts modal leaves the Search binding intact and restores normal
+  // pointing capture for both annotate and reserved chords.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Meta+KeyK");
+  await expect(p.getByRole("dialog")).toContainText("Search sessions");
   await p.keyboard.press("Escape");
   await p.keyboard.press("Meta+Shift+KeyA");
   await expect(p.locator("body")).toHaveClass(/pointing/);
   await p.keyboard.press("Escape");
   await expect(p.locator("body")).not.toHaveClass(/pointing/);
   await p.keyboard.press("Meta+Alt+Shift+KeyP");
+  await expect(p.locator("body")).toHaveClass(/pointing/);
+  await p.keyboard.press("Escape");
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+  await p.keyboard.press("Control+Alt+Shift+KeyP");
   await expect(p.locator("body")).toHaveClass(/pointing/);
   await p.keyboard.press("Escape");
   await expect(p.locator("body")).not.toHaveClass(/pointing/);
