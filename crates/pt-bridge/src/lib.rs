@@ -1543,6 +1543,18 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_entries: Option<u32>,
     },
+    FsWatchStart {
+        #[serde(flatten)]
+        target: FsTarget,
+        paths: Vec<String>,
+    },
+    FsWatchUpdate {
+        watch_id: String,
+        paths: Vec<String>,
+    },
+    FsWatchStop {
+        watch_id: String,
+    },
     TerminalCreate {
         session_key: SessionKey,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2160,6 +2172,27 @@ pub struct FsCatalogResponse {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsWatchEventKind {
+    Changed,
+    Created,
+    Removed,
+    Rescan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWatchEvent {
+    pub kind: FsWatchEventKind,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWatchResponse {
+    pub watch_id: String,
+    pub stream_name: String,
+}
+
 // ============================================================================
 // 8b. INTEGRATED TERMINAL (`PtyManager`)
 // ============================================================================
@@ -2386,6 +2419,21 @@ mod tests {
                 "host_id": "local",
                 "project_root": "/tmp/repo",
                 "max_entries": 5000
+            }),
+            json!({
+                "type": "fs_watch_start",
+                "host_id": "local",
+                "project_root": "/tmp/repo",
+                "paths": ["", "src", "src/main.rs"]
+            }),
+            json!({
+                "type": "fs_watch_update",
+                "watch_id": "watch-1",
+                "paths": ["", "src"]
+            }),
+            json!({
+                "type": "fs_watch_stop",
+                "watch_id": "watch-1"
             }),
             json!({
                 "type": "terminal_create",

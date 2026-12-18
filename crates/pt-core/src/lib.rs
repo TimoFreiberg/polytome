@@ -8,8 +8,10 @@ pub mod sandbox;
 pub mod store;
 pub mod stream_hub;
 mod themes;
+pub mod watcher;
 
 pub use core::{Core, CoreOptions};
 pub use pt_bridge::{AppMode, BridgeEvent, StreamFrame};
 pub use pty::{PtyError, PtyManager};
 pub use stream_hub::{PushStats, StreamHub, StreamSubscription, DEFAULT_STREAM_CAPACITY};
+pub use watcher::{FsWatcherManager, WatcherError};

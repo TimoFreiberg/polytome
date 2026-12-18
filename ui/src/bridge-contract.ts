@@ -884,6 +884,22 @@ export type BridgeRequest =
       max_entries?: number;
     }
   | {
+      type: "fs_watch_start";
+      session_key?: SessionKey;
+      host_id?: HostId;
+      project_root?: string;
+      paths: string[];
+    }
+  | {
+      type: "fs_watch_update";
+      watch_id: string;
+      paths: string[];
+    }
+  | {
+      type: "fs_watch_stop";
+      watch_id: string;
+    }
+  | {
       type: "terminal_create";
       session_key: SessionKey;
       host_id?: HostId;
@@ -980,3 +996,10 @@ export type StreamFrame =
   | { kind: "json"; seq: number; data: unknown }
   | { kind: "overflow"; seq: number; dropped: number }
   | { kind: "closed"; seq: number; reason?: string | null };
+
+export type FsWatchEventKind = "changed" | "created" | "removed" | "rescan";
+
+export interface FsWatchEvent {
+  kind: FsWatchEventKind;
+  paths: string[];
+}

@@ -1,12 +1,13 @@
-import { For, Show, createEffect, createMemo, createSignal, untrack } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import {
   ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen, GitBranch,
   Image as ImageIcon, RefreshCw,
 } from "lucide-solid";
-import type { SessionViewSnapshot } from "./bridge-contract";
+import type { FsWatchEvent, SessionViewSnapshot } from "./bridge-contract";
 import type { FsEntry } from "./responses";
 import type { Live } from "./live";
 import { isImageRelPath, isUnsupportedRemoteError } from "./ImageViewer";
+import { subscribeStream, type StreamSubscription } from "./transport";
 
 export type FsRpcTarget = { session_key?: string; host_id?: string; project_root?: string };
 
@@ -64,11 +65,25 @@ export function FileTree(p: {
   const [hasWorkspaces, setHasWorkspaces] = createSignal(false);
   const [remoteUnsupported, setRemoteUnsupported] = createSignal(false);
   const [rootError, setRootError] = createSignal("");
+  const [watchId, setWatchId] = createSignal<string | null>(null);
 
   let treeEl: HTMLDivElement | undefined;
   let loadSeq = 0;
 
   const targetSig = createMemo(getTargetInfo);
+
+  const watchedPaths = createMemo<string[]>(() => {
+    const exp = expanded();
+    const map = entriesByDir();
+    const set = new Set<string>([""]);
+    if (hasWorkspaces() && exp[WORKSPACES_KEY] !== false) set.add(".workspaces");
+    for (const [key, isOpen] of Object.entries(exp)) {
+      if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces" && map[key]) {
+        set.add(key);
+      }
+    }
+    return Array.from(set).sort();
+  });
 
   async function fetchDir(relPath: string, seq: number): Promise<FsEntry[] | null> {
     setLoadingDirs((prev) => ({ ...prev, [relPath]: true }));
@@ -130,6 +145,56 @@ export function FileTree(p: {
   createEffect(() => {
     const sig = targetSig().sig;
     savedTreeState.set(sig, { expanded: expanded(), selectedKey: selectedKey() });
+  });
+
+  async function refreshWatchedDir(dir: string) {
+    const seq = loadSeq;
+    const entries = await fetchDir(dir, seq);
+    if (seq !== loadSeq || !entries) return;
+    if (dir === "") {
+      const wsDir = entries.find((e) => e.name === ".workspaces" && e.kind === "dir");
+      setHasWorkspaces(!!wsDir);
+      if (wsDir && untrack(() => expanded())[WORKSPACES_KEY] !== false) void fetchDir(".workspaces", seq);
+    }
+  }
+
+  createEffect(() => {
+    const info = targetSig();
+    if (remoteUnsupported() || !info.projectRoot) { setWatchId(null); return; }
+    let disposed = false, activeId: string | null = null, sub: StreamSubscription | null = null;
+    void p.client.call({ type: "fs_watch_start", ...info.target, paths: untrack(watchedPaths) })
+      .then((res) => {
+        if (disposed) { void p.client.call({ type: "fs_watch_stop", watch_id: res.watch_id }).catch(() => {}); return; }
+        activeId = res.watch_id;
+        setWatchId(res.watch_id);
+        sub = subscribeStream(res.stream_name, (frame) => {
+          if (disposed) return;
+          if (frame.kind === "overflow") return void loadRoot(true);
+          if (frame.kind !== "json") return;
+          const ev = frame.data as FsWatchEvent | null;
+          if (!ev || ev.kind === "rescan" || !Array.isArray(ev.paths) || ev.paths.length === 0) return void loadRoot(true);
+          const dirs = new Set<string>(), exp = untrack(() => expanded());
+          for (const rel of ev.paths) {
+            const slash = rel.lastIndexOf("/");
+            const parent = slash === -1 ? "" : rel.slice(0, slash);
+            if (parent === "" || (parent === ".workspaces" && exp[WORKSPACES_KEY] !== false) || exp[parent]) dirs.add(parent);
+            if (exp[rel]) dirs.add(rel);
+          }
+          for (const dir of dirs) void refreshWatchedDir(dir);
+        });
+      })
+      .catch(() => {});
+    onCleanup(() => {
+      disposed = true;
+      sub?.unsubscribe();
+      setWatchId((cur) => (cur === activeId ? null : cur));
+      if (activeId) void p.client.call({ type: "fs_watch_stop", watch_id: activeId }).catch(() => {});
+    });
+  });
+
+  createEffect(() => {
+    const id = watchId(), paths = watchedPaths();
+    if (id) void p.client.call({ type: "fs_watch_update", watch_id: id, paths }).catch(() => {});
   });
 
   const rows = createMemo<TreeRow[]>(() => {

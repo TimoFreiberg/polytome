@@ -264,6 +264,11 @@ export interface FsCatalogResponse {
   truncated: boolean;
 }
 
+export interface FsWatchResponse {
+  watch_id: string;
+  stream_name: string;
+}
+
 export interface TerminalInfo {
   terminal_id: string;
   stream_name: string;
@@ -340,6 +345,9 @@ export interface BridgeResponseMap {
   fs_write: FsWriteResponse;
   fs_read_image: FsReadImageResponse;
   fs_catalog: FsCatalogResponse;
+  fs_watch_start: FsWatchResponse;
+  fs_watch_update: AckResponse;
+  fs_watch_stop: AckResponse;
   terminal_create: TerminalInfo;
   terminal_write: AckResponse;
   terminal_resize: AckResponse;

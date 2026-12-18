@@ -7,11 +7,13 @@ import {
   Show,
   onCleanup,
   onMount,
+  untrack,
 } from "solid-js";
 import type { Live } from "./live";
 import type { Pane } from "./model";
 import type { WorkbenchActions } from "./Workbench";
 import type {
+  FsWatchEvent,
   SessionViewSnapshot,
   JjDiffSpec,
 } from "./bridge-contract";
@@ -25,6 +27,7 @@ import {
   isImageRelPath,
   isUnsupportedRemoteError,
 } from "./ImageViewer";
+import { subscribeStream, type StreamSubscription } from "./transport";
 
 export type DocumentProps = {
   view: SessionViewSnapshot;
@@ -58,6 +61,17 @@ function consumeFileJumpLine(key: string, seq: number) {
     if (!cur || cur.seq !== seq) return prev;
     const { [key]: _, ...rest } = prev;
     return rest;
+  });
+}
+
+const [dirtyFiles, setDirtyFiles] = createSignal<Record<string, boolean>>({});
+export const fileStateKey = (sessionKey: string, relPath: string) => `${sessionKey}\0${relPath}`;
+export const isFileDirty = (key: string) => !!dirtyFiles()[key];
+export function setFileDirty(key: string, dirty: boolean): void {
+  setDirtyFiles((prev) => {
+    if (!!prev[key] === dirty) return prev;
+    if (!dirty) { const { [key]: _, ...rest } = prev; return rest; }
+    return { ...prev, [key]: true };
   });
 }
 
@@ -770,13 +784,17 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   let scroller: HTMLDivElement | undefined;
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
+  const [externalChange, setExternalChange] = createSignal(false);
 
   const requestKey = () => ({
     ...fsTarget(p.client, p.view),
     rel_path: p.relPath,
   });
 
-  const [data, { refetch }] = createResource(requestKey, (req) =>
+  const dirtyKey = () => fileStateKey(p.view.session_key, p.relPath);
+  const isDirty = () => isFileDirty(dirtyKey()) || isFileDirty(p.relPath);
+
+  const [data, { refetch, mutate }] = createResource(requestKey, (req) =>
     p.client.call({ type: "fs_read", ...req }),
   );
 
@@ -791,6 +809,76 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   usePaneScrollMemory(() => scroller, scrollKey, false);
 
   const jumpTarget = () => fileJumpMap()[scrollKey()];
+
+  function applyContentPreservingScroll(res: Awaited<ReturnType<typeof p.client.call<{ type: "fs_read"; rel_path: string }>>>) {
+    const prevTop = scroller?.scrollTop ?? 0;
+    mutate(res);
+    requestAnimationFrame(() => {
+      if (!scroller) return;
+      scroller.scrollTop = prevTop;
+      savedPaneScroll.set(scrollKey(), { top: scroller.scrollTop, follow: false });
+    });
+  }
+
+  async function handleExternalChange() {
+    const req = untrack(requestKey), current = untrack(loadedData);
+    try {
+      const fresh = await p.client.call({ type: "fs_read", ...req });
+      if (current && fresh.sha256 === current.sha256) return;
+      if (untrack(isDirty)) setExternalChange(true);
+      else { setExternalChange(false); applyContentPreservingScroll(fresh); }
+    } catch {
+      if (untrack(isDirty)) setExternalChange(true);
+      else { setExternalChange(false); void refetch(); }
+    }
+  }
+
+  async function handleExternalReload() {
+    try { applyContentPreservingScroll(await p.client.call({ type: "fs_read", ...untrack(requestKey) })); }
+    catch { void refetch(); }
+    setExternalChange(false);
+    setFileDirty(dirtyKey(), false);
+    setFileDirty(p.relPath, false);
+  }
+
+  onMount(() => {
+    const onDirtyEvent = (ev: Event) => {
+      const d = (ev as CustomEvent<{ key?: string; session_key?: string; rel_path?: string; dirty?: boolean }>).detail;
+      if (!d) return;
+      if (d.key) setFileDirty(d.key, !!d.dirty);
+      else if (d.rel_path === p.relPath && (!d.session_key || d.session_key === p.view.session_key)) {
+        setFileDirty(dirtyKey(), !!d.dirty);
+      }
+    };
+    window.addEventListener("pt-set-file-dirty", onDirtyEvent);
+    onCleanup(() => window.removeEventListener("pt-set-file-dirty", onDirtyEvent));
+  });
+
+  createEffect(() => {
+    const { rel_path, ...target } = requestKey();
+    setExternalChange(false);
+    let disposed = false, watchId: string | null = null, sub: StreamSubscription | null = null;
+    void p.client.call({ type: "fs_watch_start", ...target, paths: [rel_path] })
+      .then((res) => {
+        if (disposed) { void p.client.call({ type: "fs_watch_stop", watch_id: res.watch_id }).catch(() => {}); return; }
+        watchId = res.watch_id;
+        sub = subscribeStream(res.stream_name, (frame) => {
+          if (disposed) return;
+          if (frame.kind === "overflow") return void handleExternalChange();
+          if (frame.kind !== "json") return;
+          const ev = frame.data as FsWatchEvent | null;
+          if (ev && (ev.kind === "rescan" || (Array.isArray(ev.paths) && ev.paths.includes(rel_path)))) {
+            void handleExternalChange();
+          }
+        });
+      })
+      .catch(() => {});
+    onCleanup(() => {
+      disposed = true;
+      sub?.unsubscribe();
+      if (watchId) void p.client.call({ type: "fs_watch_stop", watch_id: watchId }).catch(() => {});
+    });
+  });
 
   function scrollToLine(line: number) {
     const total = lines().length;
@@ -832,7 +920,12 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   }
 
   return (
-    <div class="file-viewer" data-file-viewer data-file-path={p.relPath}>
+    <div
+      class="file-viewer"
+      data-file-viewer
+      data-file-path={p.relPath}
+      data-dirty={isDirty() ? "true" : undefined}
+    >
       <div class="file-bar">
         <span class="file-path mono truncate" title={p.relPath}>
           {p.relPath}
@@ -869,6 +962,15 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
           <RefreshCw />
         </button>
       </div>
+      <Show when={externalChange()}>
+        <div class="file-external-banner" data-external-change-banner role="status">
+          <span class="file-external-msg">Changed on disk</span>
+          <span class="muted">·</span>
+          <button type="button" class="file-external-btn" data-external-reload onClick={() => void handleExternalReload()}>Reload</button>
+          <span class="muted">·</span>
+          <button type="button" class="file-external-btn" data-external-keep onClick={() => setExternalChange(false)}>Keep mine</button>
+        </div>
+      </Show>
       <div class="scroll file-scroll" ref={scroller} data-file-scroller>
         <Show
           when={!data.error}

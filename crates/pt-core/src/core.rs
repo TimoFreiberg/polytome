@@ -50,6 +50,7 @@ use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketSta
 use crate::store::{ClientStore, SidebarMembershipStore};
 use crate::stream_hub::StreamHub;
 use crate::themes;
+use crate::watcher::{FsWatcherManager, WatcherError};
 
 fn default_dev_ui_feedback_enabled() -> bool {
     if let Ok(value) = std::env::var("PT_GUI_FEEDBACK") {
@@ -109,6 +110,7 @@ impl Drop for Core {
             }
         }
         self.inner.pty.close_all();
+        self.inner.watcher.stop_all();
     }
 }
 
@@ -151,6 +153,7 @@ impl Core {
         let (events, _) = broadcast::channel(4096);
         let streams = StreamHub::new();
         let pty = Arc::new(PtyManager::new(streams.clone()));
+        let watcher = Arc::new(FsWatcherManager::new(streams.clone()));
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
             dev_ui_feedback_enabled: options.dev_ui_feedback_enabled,
@@ -165,6 +168,7 @@ impl Core {
             events,
             streams,
             pty,
+            watcher,
             fleet: AsyncMutex::new(FleetState {
                 order: initial_order,
                 sessions: HashMap::new(),
@@ -272,6 +276,7 @@ pub(crate) struct Inner {
     events: broadcast::Sender<Value>,
     streams: StreamHub,
     pty: Arc<PtyManager>,
+    watcher: Arc<FsWatcherManager>,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     sandbox: SandboxState,
@@ -601,10 +606,10 @@ fn host_fs_error_to_rpc(error: HostFsError) -> RpcError {
     }
 }
 
-async fn resolve_fs_target(
+async fn resolve_fs_host_and_root(
     inner: &Arc<Inner>,
     target: &FsTarget,
-) -> Result<(Box<dyn pt_fleet::HostFs>, PathBuf), RpcError> {
+) -> Result<(String, PathBuf), RpcError> {
     let (host, raw_root) = if let Some(key) = target.session_key.as_deref() {
         let rt = current_runtime(inner, key).await?;
         (rt.summary.host_id, rt.summary.project_path)
@@ -625,7 +630,40 @@ async fn resolve_fs_target(
     } else {
         PathBuf::from(&raw_root)
     };
+    Ok((host, root))
+}
+
+async fn resolve_fs_target(
+    inner: &Arc<Inner>,
+    target: &FsTarget,
+) -> Result<(Box<dyn pt_fleet::HostFs>, PathBuf), RpcError> {
+    let (host, root) = resolve_fs_host_and_root(inner, target).await?;
     Ok((host_fs_for_host(&host), root))
+}
+
+fn watcher_error_to_rpc(err: WatcherError) -> RpcError {
+    match err {
+        WatcherError::UnsupportedRemote(host) => RpcError {
+            code: "unsupported_remote".to_string(),
+            message: format!("File watching is not available over SSH yet ({host})"),
+            http_status: None,
+            retryable: Some(false),
+            raw: Some(json!({ "host_id": host })),
+        },
+        WatcherError::PathOutsideRoot(path) => {
+            rpc_error("path_outside_root", format!("path escapes project root: {path}"))
+        }
+        WatcherError::InvalidPath(msg) => rpc_error("invalid_path", msg),
+        WatcherError::NotFound(path) => rpc_error("not_found", format!("path not found: {path}")),
+        WatcherError::NotADirectory(path) => {
+            rpc_error("not_a_directory", format!("not a directory: {path}"))
+        }
+        WatcherError::WatchNotFound(id) => {
+            rpc_error("not_found", format!("watch not found: {id}"))
+        }
+        WatcherError::Notify(msg) => rpc_error("watcher_error", msg),
+        WatcherError::Io(err) => rpc_error("io_error", err.to_string()),
+    }
 }
 
 fn pty_error_to_rpc(err: PtyError) -> RpcError {
@@ -3331,6 +3369,31 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .await
                 .map_err(host_fs_error_to_rpc)?;
             encode(resp)
+        }
+        BridgeRequest::FsWatchStart { target, paths } => {
+            let (host, root) = resolve_fs_host_and_root(inner, &target).await?;
+            let watcher = Arc::clone(&inner.watcher);
+            let resp = tokio::task::spawn_blocking(move || watcher.start(&host, &root, &paths))
+                .await
+                .map_err(|err| rpc_error("io_error", format!("fs watch start failed: {err}")))?
+                .map_err(watcher_error_to_rpc)?;
+            encode(resp)
+        }
+        BridgeRequest::FsWatchUpdate { watch_id, paths } => {
+            let watcher = Arc::clone(&inner.watcher);
+            tokio::task::spawn_blocking(move || watcher.update(&watch_id, &paths))
+                .await
+                .map_err(|err| rpc_error("io_error", format!("fs watch update failed: {err}")))?
+                .map_err(watcher_error_to_rpc)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::FsWatchStop { watch_id } => {
+            let watcher = Arc::clone(&inner.watcher);
+            tokio::task::spawn_blocking(move || watcher.stop(&watch_id))
+                .await
+                .map_err(|err| rpc_error("io_error", format!("fs watch stop failed: {err}")))?
+                .map_err(watcher_error_to_rpc)?;
+            encode(AckResponse::default())
         }
         BridgeRequest::TerminalCreate {
             session_key,
