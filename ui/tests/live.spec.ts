@@ -7581,7 +7581,7 @@ test("A2 Back/Forward & popup hotkeys: empty-session built-in shortcuts preventD
   });
 
   expect(result).toEqual({
-    sessionDependentCount: 18,
+    sessionDependentCount: 19,
     allBuiltinPrevented: true,
     unpreventedBuiltins: [],
     anyCanExecute: false,

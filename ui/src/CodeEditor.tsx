@@ -331,16 +331,21 @@ const markdownExtCache: {
   live?: typeof import("./editor/markdown-live").markdownLivePreview;
 } = {};
 
-function extractLineEndings(raw: string): {
+const UTF8_BOM = "\uFEFF";
+
+export function extractLineEndings(raw: string): {
   lf: string;
   endings: string[];
   defaultSep: "\r\n" | "\n";
+  hasBom: boolean;
 } {
-  const endings = raw.match(/\r\n|\n|\r/g) ?? [];
-  const lf = raw.replace(/\r\n|\r/g, "\n");
+  const hasBom = raw.startsWith(UTF8_BOM);
+  const body = hasBom ? raw.slice(1) : raw;
+  const endings = body.match(/\r\n|\n|\r/g) ?? [];
+  const lf = body.replace(/\r\n|\r/g, "\n");
   const defaultSep: "\r\n" | "\n" =
     endings.length > 0 && endings.every((e) => e === "\r\n") ? "\r\n" : "\n";
-  return { lf, endings, defaultSep };
+  return { lf, endings, defaultSep, hasBom };
 }
 
 export interface LineEndingOp {
@@ -465,13 +470,14 @@ export function computeLineEndingDelta(
   };
 }
 
-function serializeDocWithEndings(
+export function serializeDocWithEndings(
   doc: Text,
   endings: string[],
   fallbackSep: string,
+  hasBom = false,
 ): string {
-  if (doc.lines === 0) return "";
-  let out = doc.line(1).text;
+  if (doc.lines === 0) return hasBom ? UTF8_BOM : "";
+  let out = (hasBom ? UTF8_BOM : "") + doc.line(1).text;
   for (let i = 1; i < doc.lines; i++) {
     out += (endings[i - 1] ?? fallbackSep) + doc.line(i + 1).text;
   }
@@ -481,20 +487,25 @@ function serializeDocWithEndings(
 interface LineEndingsState {
   endings: string[];
   defaultSep: "\r\n" | "\n";
+  hasBom: boolean;
 }
 
 const patchLineEndingsEffect = StateEffect.define<LineEndingPatch>();
 const resetLineEndingsEffect = StateEffect.define<LineEndingsState>();
 
 const lineEndingsField = StateField.define<LineEndingsState>({
-  create: () => ({ endings: [], defaultSep: "\n" }),
+  create: () => ({ endings: [], defaultSep: "\n", hasBom: false }),
   update(value, tr) {
     let next = value;
     let reset = false;
     const patches: LineEndingPatch[] = [];
     for (const e of tr.effects) {
       if (e.is(resetLineEndingsEffect)) {
-        next = { endings: e.value.endings, defaultSep: e.value.defaultSep };
+        next = {
+          endings: e.value.endings,
+          defaultSep: e.value.defaultSep,
+          hasBom: e.value.hasBom,
+        };
         reset = true;
         patches.length = 0;
       } else if (e.is(patchLineEndingsEffect)) {
@@ -506,7 +517,7 @@ const lineEndingsField = StateField.define<LineEndingsState>({
       for (const patch of patches) {
         endings = applyLineEndingPatch(endings, patch);
       }
-      return { endings, defaultSep: next.defaultSep };
+      return { endings, defaultSep: next.defaultSep, hasBom: next.hasBom };
     }
     if (reset) return next;
     if (tr.docChanged) {
@@ -520,6 +531,7 @@ const lineEndingsField = StateField.define<LineEndingsState>({
       return {
         endings: applyLineEndingPatch(value.endings, delta.forward),
         defaultSep: value.defaultSep,
+        hasBom: value.hasBom,
       };
     }
     return value;
@@ -646,6 +658,7 @@ export function CodeEditor(props: CodeEditorProps) {
         lineEndingsField.init(() => ({
           endings: init.endings,
           defaultSep: init.defaultSep,
+          hasBom: init.hasBom,
         })),
         invertedEffects.of((tr) => {
           if (!tr.docChanged) return [];
@@ -698,6 +711,7 @@ export function CodeEditor(props: CodeEditorProps) {
               update.state.doc,
               le.endings,
               le.defaultSep,
+              le.hasBom,
             );
             lastEmittedValue = serialized;
             props.onChange?.(serialized);
@@ -854,7 +868,12 @@ export function CodeEditor(props: CodeEditorProps) {
     if (forcedReload) lastReloadRevision = nextReloadRev;
     if (!forcedReload && nextContent === lastEmittedValue) return;
     const le = view.state.field(lineEndingsField);
-    const cur = serializeDocWithEndings(view.state.doc, le.endings, le.defaultSep);
+    const cur = serializeDocWithEndings(
+      view.state.doc,
+      le.endings,
+      le.defaultSep,
+      le.hasBom,
+    );
     if (forcedReload || cur !== nextContent) {
       const next = extractLineEndings(nextContent);
       lastEmittedValue = nextContent;
@@ -868,6 +887,7 @@ export function CodeEditor(props: CodeEditorProps) {
             resetLineEndingsEffect.of({
               endings: next.endings,
               defaultSep: next.defaultSep,
+              hasBom: next.hasBom,
             }),
             historyCompartment.reconfigure([]),
           ],

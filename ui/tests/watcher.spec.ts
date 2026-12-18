@@ -190,3 +190,614 @@ test("C3: FileTree continues watching new folders after an expanded folder is de
     await rm(runtimeDir, { recursive: true, force: true });
   }
 });
+
+test("H1: save concurrency, self-write echo suppression, out-of-order reads, content-equal CAS conflict, and UTF-8 BOM round-trip", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+  const defer = <T,>(): Deferred<T> => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  let diskContent = "\uFEFFline1\r\nline2\r\n";
+  let diskSha = "sha0";
+  let watchStreamId: number | null = null;
+  let watchSeq = 0;
+  let pushWatchEvent: () => void = () => {};
+  const writes: Array<{ content: string; expected_sha256: string | null }> = [];
+  const heldWrites: Array<{ req: { content: string; expected_sha256: string | null }; gate: Deferred<{ ok: boolean; sha?: string; conflict?: boolean }> }> = [];
+  const heldReads: Array<{ gate: Deferred<{ content: string; sha256: string }> }> = [];
+  let holdNextWrite = false;
+  let holdNextReads = 0;
+  let nextWriteContentEqualConflict = false;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    pushWatchEvent = () => {
+      if (watchStreamId === null) return;
+      ws.send(JSON.stringify({
+        stream_id: watchStreamId,
+        frame: { kind: "json", seq: ++watchSeq, data: { kind: "changed", paths: ["src/bom.ts"] } },
+      }));
+    };
+    ws.onMessage((m) => {
+      const msg = JSON.parse(String(m));
+      if (msg.stream_sub) {
+        if (msg.stream_sub.stream === "watch:bom") watchStreamId = msg.stream_sub.id;
+        return;
+      }
+      if (msg.stream_unsub) return;
+      const { req, id } = msg;
+      const ok = (data: unknown) => ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      const fail = (code: string, message: string) =>
+        ws.send(JSON.stringify({ id, res: { ok: false, error: { code, message } } }));
+
+      if (req.type === "get_bootstrap") {
+        return ok({
+          sessions: [{
+            session_key: "local:h1", session_id: "h1", host_id: "local",
+            title: "H1", project_name: "h1", activity: {},
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+            warm_cache: { state: "unknown_or_cold" }, lifecycle: "live",
+          }],
+          archived_recent: [], slash_commands: [], hosts: [],
+        });
+      }
+      if (req.type === "subscribe_session") {
+        return ok({
+          session_key: "local:h1",
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute", cwd: "/tmp/h1", project_cwd: "/tmp/h1" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [], interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [], fyi_updates: [],
+        });
+      }
+      if (req.type === "fs_watch_start") {
+        return ok({ watch_id: "w1", stream_name: "watch:bom" });
+      }
+      if (req.type === "fs_watch_stop") return ok({ stopped: true });
+      if (req.type === "fs_read") {
+        if (holdNextReads > 0) {
+          holdNextReads -= 1;
+          const gate = defer<{ content: string; sha256: string }>();
+          heldReads.push({ gate });
+          void gate.promise.then(({ content, sha256 }) =>
+            ok({ rel_path: req.rel_path, content, sha256, size: content.length, truncated: false }),
+          );
+          return;
+        }
+        return ok({ rel_path: req.rel_path, content: diskContent, sha256: diskSha, size: diskContent.length, truncated: false });
+      }
+      if (req.type === "fs_write") {
+        writes.push({ content: req.content, expected_sha256: req.expected_sha256 });
+        if (nextWriteContentEqualConflict) {
+          nextWriteContentEqualConflict = false;
+          diskContent = req.content;
+          diskSha = "sha-equal";
+          return fail("file_conflict", "sha mismatch");
+        }
+        if (holdNextWrite) {
+          holdNextWrite = false;
+          const gate = defer<{ ok: boolean; sha?: string; conflict?: boolean }>();
+          heldWrites.push({ req: { content: req.content, expected_sha256: req.expected_sha256 }, gate });
+          void gate.promise.then((res) => {
+            if (!res.ok) return fail("file_conflict", "sha mismatch");
+            diskContent = req.content;
+            diskSha = res.sha ?? "sha-next";
+            ok({ rel_path: req.rel_path, sha256: diskSha, size: req.content.length });
+          });
+          return;
+        }
+        diskContent = req.content;
+        diskSha = `sha-${writes.length}`;
+        return ok({ rel_path: req.rel_path, sha256: diskSha, size: req.content.length });
+      }
+      ok({ applied: true });
+    });
+  });
+
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".shell")).toBeVisible();
+  await page.evaluate(() => {
+    window.dispatchEvent(new CustomEvent("pt-open-file", { detail: { session_key: "local:h1", rel_path: "src/bom.ts", pin: true } }));
+  });
+
+  const viewer = page.locator('[data-file-path="src/bom.ts"]');
+  const cmContent = viewer.locator(".cm-content");
+  await expect(cmContent).toBeVisible();
+
+  // 1. UTF-8 BOM is stripped from line 1 in CM6 (not exposed as \uFEFF) and preserved on save with CRLF.
+  const firstLineText = await viewer.locator(".cm-line").first().textContent();
+  expect(firstLineText).toBe("line1");
+  expect(firstLineText?.charCodeAt(0)).not.toBe(0xfeff);
+
+  // 2. In-flight save + mid-flight edit + concurrent Cmd+S + self-write watcher echo.
+  holdNextWrite = true;
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("A-");
+  await expect(viewer).toHaveAttribute("data-dirty", "true");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => heldWrites.length).toBe(1);
+  expect(heldWrites[0].req).toEqual({ content: "\uFEFFA-line1\r\nline2\r\n", expected_sha256: "sha0" });
+
+  // While save #1 is in flight, type more edits and press Cmd+S again.
+  await page.keyboard.type("B-");
+  await page.keyboard.press("Meta+s");
+
+  // Simulate self-write watcher echo arriving BEFORE fs_write #1 resolves.
+  diskContent = "\uFEFFA-line1\r\nline2\r\n";
+  diskSha = "sha1";
+  await page.waitForTimeout(450);
+  pushWatchEvent?.();
+  await page.waitForTimeout(100);
+  await expect(page.locator("[data-external-change-banner]")).toHaveCount(0);
+  await expect(page.locator("[data-save-conflict-banner]")).toHaveCount(0);
+
+  // Resolve save #1 -> queued save #2 should fire automatically with sha1 and preserve both A- and B- + BOM + CRLF.
+  heldWrites[0].gate.resolve({ ok: true, sha: "sha1" });
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toEqual({ content: "\uFEFFA-B-line1\r\nline2\r\n", expected_sha256: "sha1" });
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+  await expect(viewer.locator(".cm-line").first()).toHaveText("A-B-line1");
+
+  // 3. Mid-flight edit WITHOUT second Cmd+S keeps newer edits dirty with advanced baseSha256.
+  holdNextWrite = true;
+  await page.keyboard.type("C-");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => heldWrites.length).toBe(2);
+  await page.keyboard.type("D-");
+  heldWrites[1].gate.resolve({ ok: true, sha: "sha3" });
+  await expect(viewer).toHaveAttribute("data-dirty", "true");
+  await expect(viewer.locator(".cm-line").first()).toHaveText("A-B-C-D-line1");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => writes.length).toBe(4);
+  expect(writes[3]).toEqual({ content: "\uFEFFA-B-C-D-line1\r\nline2\r\n", expected_sha256: "sha3" });
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+
+  // 4. Content-equal CAS conflict adopts latest sha silently with no conflict banner.
+  nextWriteContentEqualConflict = true;
+  await page.keyboard.type("E-");
+  await page.keyboard.press("Meta+s");
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+  await expect(page.locator("[data-save-conflict-banner]")).toHaveCount(0);
+
+  // 5. Out-of-order async external reads: stale read resolving second must not overwrite fresh content.
+  await page.waitForTimeout(450);
+  holdNextReads = 2;
+  pushWatchEvent?.();
+  await expect.poll(() => heldReads.length).toBe(1);
+  pushWatchEvent?.();
+  await expect.poll(() => heldReads.length).toBe(2);
+  heldReads[1].gate.resolve({ content: "\uFEFFFRESH_V2\r\n", sha256: "sha-fresh" });
+  await expect(viewer.locator(".cm-line").first()).toHaveText("FRESH_V2");
+  heldReads[0].gate.resolve({ content: "\uFEFFSTALE_V1\r\n", sha256: "sha-stale" });
+  await page.waitForTimeout(100);
+  await expect(viewer.locator(".cm-line").first()).toHaveText("FRESH_V2");
+
+  expect(pageErrors).toEqual([]);
+});
+
+type MockFileState = { content: string; sha256: string };
+type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+async function mountMockBridge(
+  page: import("@playwright/test").Page,
+  files: Record<string, MockFileState>,
+  opts?: { sessionId?: string },
+) {
+  const sessionId = opts?.sessionId ?? "h1-reg";
+  const sessionKey = `local:${sessionId}`;
+  let watchStreamId: number | null = null;
+  let watchSeq = 0;
+  let pushWatchEvent: (paths: string[]) => void = () => {};
+  const reads: string[] = [];
+  const heldReads: Array<{ gate: Deferred<MockFileState> }> = [];
+  let holdNextReads = 0;
+  const writes: Array<{ rel_path: string; content: string; expected_sha256: string | null }> = [];
+  const heldWrites: Array<{
+    req: { rel_path: string; content: string; expected_sha256: string | null };
+    gate: Deferred<{ ok: boolean; sha?: string; code?: string; message?: string }>;
+  }> = [];
+  let holdNextWrite = false;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    pushWatchEvent = (paths: string[]) => {
+      if (watchStreamId === null) return;
+      ws.send(JSON.stringify({
+        stream_id: watchStreamId,
+        frame: { kind: "json", seq: ++watchSeq, data: { kind: "changed", paths } },
+      }));
+    };
+    ws.onMessage((m) => {
+      const msg = JSON.parse(String(m));
+      if (msg.stream_sub) {
+        if (msg.stream_sub.stream === `watch:${sessionId}`) watchStreamId = msg.stream_sub.id;
+        return;
+      }
+      if (msg.stream_unsub) return;
+      const { req, id } = msg;
+      const ok = (data: unknown) => ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      const fail = (code: string, message: string) =>
+        ws.send(JSON.stringify({ id, res: { ok: false, error: { code, message } } }));
+
+      if (req.type === "get_bootstrap") {
+        return ok({
+          sessions: [{
+            session_key: sessionKey, session_id: sessionId, host_id: "local",
+            title: "H1 Reg", project_name: sessionId, activity: {},
+            archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+            warm_cache: { state: "unknown_or_cold" }, lifecycle: "live",
+          }],
+          archived_recent: [], slash_commands: [], hosts: [],
+        });
+      }
+      if (req.type === "subscribe_session") {
+        return ok({
+          session_key: sessionKey,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute", cwd: `/tmp/${sessionId}`, project_cwd: `/tmp/${sessionId}` },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [], interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [], fyi_updates: [],
+        });
+      }
+      if (req.type === "fs_watch_start") return ok({ watch_id: `w-${sessionId}`, stream_name: `watch:${sessionId}` });
+      if (req.type === "fs_watch_stop") return ok({ stopped: true });
+      if (req.type === "fs_read") {
+        reads.push(req.rel_path);
+        if (holdNextReads > 0) {
+          holdNextReads -= 1;
+          const gate = createDeferred<MockFileState>();
+          heldReads.push({ gate });
+          void gate.promise.then(({ content, sha256 }) =>
+            ok({ rel_path: req.rel_path, content, sha256, size: content.length, truncated: false }),
+          );
+          return;
+        }
+        const f = files[req.rel_path];
+        if (!f) return fail("not_found", `missing ${req.rel_path}`);
+        return ok({ rel_path: req.rel_path, content: f.content, sha256: f.sha256, size: f.content.length, truncated: false });
+      }
+      if (req.type === "fs_write") {
+        const record = { rel_path: req.rel_path, content: req.content, expected_sha256: req.expected_sha256 };
+        writes.push(record);
+        if (holdNextWrite) {
+          holdNextWrite = false;
+          const gate = createDeferred<{ ok: boolean; sha?: string; code?: string; message?: string }>();
+          heldWrites.push({ req: record, gate });
+          void gate.promise.then((res) => {
+            if (!res.ok) return fail(res.code ?? "io_error", res.message ?? "write failed");
+            const nextSha = res.sha ?? `sha-${writes.length}`;
+            files[req.rel_path] = { content: req.content, sha256: nextSha };
+            ok({ rel_path: req.rel_path, sha256: nextSha, size: req.content.length });
+          });
+          return;
+        }
+        const nextSha = `sha-${writes.length}`;
+        files[req.rel_path] = { content: req.content, sha256: nextSha };
+        return ok({ rel_path: req.rel_path, sha256: nextSha, size: req.content.length });
+      }
+      ok({ applied: true });
+    });
+  });
+
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".shell")).toBeVisible();
+
+  const openFile = async (relPath: string) => {
+    await page.evaluate(
+      ({ sk, rp }) => {
+        window.dispatchEvent(new CustomEvent("pt-open-file", { detail: { session_key: sk, rel_path: rp, pin: true } }));
+      },
+      { sk: sessionKey, rp: relPath },
+    );
+  };
+
+  return {
+    sessionKey,
+    reads,
+    heldReads,
+    writes,
+    heldWrites,
+    setHoldNextReads: (n: number) => { holdNextReads = n; },
+    setHoldNextWrite: (v: boolean) => { holdNextWrite = v; },
+    pushWatchEvent: (paths: string[]) => pushWatchEvent(paths),
+    openFile,
+  };
+}
+
+test("H1 regression: saveFileBuffer early-exit cleanup does not wedge subsequent saves", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const files: Record<string, MockFileState> = {
+    "src/wedge.ts": { content: "hello\n", sha256: "sha0" },
+  };
+  const bridge = await mountMockBridge(page, files, { sessionId: "h1-wedge" });
+
+  await bridge.openFile("src/wedge.ts");
+  const viewer = page.locator('[data-file-path="src/wedge.ts"]');
+  await expect(viewer.locator(".cm-content")).toBeVisible();
+
+  // Mark dirty without creating a fileBuffers entry so saveFileBuffer hits the synchronous early-exit branch.
+  await page.evaluate(() => {
+    window.dispatchEvent(new CustomEvent("pt-set-file-dirty", { detail: { rel_path: "src/wedge.ts", dirty: true } }));
+  });
+  await expect(viewer).toHaveAttribute("data-dirty", "true");
+
+  await page.locator('[data-tab-close="fs:src/wedge.ts"]').click();
+  await expect(page.locator("[data-dirty-close-confirm]")).toBeVisible();
+  await page.locator("[data-dirty-close-save]").click();
+  await expect(viewer).toHaveCount(0);
+  expect(bridge.writes).toHaveLength(0);
+
+  // Reopen the same file, edit, and press Cmd+S -> must NOT be wedged; fs_write must fire.
+  await bridge.openFile("src/wedge.ts");
+  await expect(viewer.locator(".cm-content")).toBeVisible();
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("X-");
+  await expect(viewer).toHaveAttribute("data-dirty", "true");
+  await page.keyboard.press("Meta+s");
+
+  await expect.poll(() => bridge.writes.length).toBe(1);
+  expect(bridge.writes[0]).toEqual({
+    rel_path: "src/wedge.ts",
+    content: "X-hello\n",
+    expected_sha256: "sha0",
+  });
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+  expect(pageErrors).toEqual([]);
+});
+
+test("H1 regression: queued follow-up Cmd+S runs after transient non-conflict save error", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const files: Record<string, MockFileState> = {
+    "src/retry.ts": { content: "hello\n", sha256: "sha0" },
+  };
+  const bridge = await mountMockBridge(page, files, { sessionId: "h1-retry" });
+
+  await bridge.openFile("src/retry.ts");
+  const viewer = page.locator('[data-file-path="src/retry.ts"]');
+  await expect(viewer.locator(".cm-content")).toBeVisible();
+
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("A-");
+  bridge.setHoldNextWrite(true);
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.heldWrites.length).toBe(1);
+
+  // Queue a second Cmd+S with additional edits while write #1 is in flight.
+  await page.keyboard.type("B-");
+  await page.keyboard.press("Meta+s");
+
+  // Fail write #1 with a transient non-conflict error -> queued write #2 must still run and succeed.
+  bridge.heldWrites[0].gate.resolve({ ok: false, code: "io_error", message: "transient disk error" });
+  await expect.poll(() => bridge.writes.length).toBe(2);
+  expect(bridge.writes[1]).toEqual({
+    rel_path: "src/retry.ts",
+    content: "A-B-hello\n",
+    expected_sha256: "sha0",
+  });
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+  await expect(page.locator("[data-save-error-banner]")).toHaveCount(0);
+  await expect(viewer.locator(".cm-line").first()).toHaveText("A-B-hello");
+  expect(pageErrors).toEqual([]);
+});
+
+test("H1 regression: external sync is deferred during 400ms active-typing window", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const files: Record<string, MockFileState> = {
+    "src/typing.ts": { content: "initial\n", sha256: "sha0" },
+  };
+  const bridge = await mountMockBridge(page, files, { sessionId: "h1-typing" });
+
+  await bridge.openFile("src/typing.ts");
+  const viewer = page.locator('[data-file-path="src/typing.ts"]');
+  await expect(viewer.locator(".cm-content")).toBeVisible();
+
+  const readsBefore = bridge.reads.filter((p) => p === "src/typing.ts").length;
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("T");
+  await expect(viewer).toHaveAttribute("data-dirty", "true");
+
+  // Push watch event immediately after typing: fs_read must be deferred during the 400ms window.
+  files["src/typing.ts"] = { content: "external\n", sha256: "sha-ext" };
+  bridge.pushWatchEvent(["src/typing.ts"]);
+  await page.waitForTimeout(150);
+  expect(bridge.reads.filter((p) => p === "src/typing.ts").length).toBe(readsBefore);
+  await expect(page.locator("[data-external-change-banner]")).toHaveCount(0);
+
+  // Once the 400ms typing deferral elapses, fs_read fires and surfaces the external-change banner.
+  await expect(page.locator("[data-external-change-banner]")).toBeVisible({ timeout: 3000 });
+  expect(bridge.reads.filter((p) => p === "src/typing.ts").length).toBe(readsBefore + 1);
+  expect(pageErrors).toEqual([]);
+});
+
+test("H1 regression: hasBom transitions across external reload (added/removed) and file switch", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const files: Record<string, MockFileState> = {
+    "src/bom-trans.ts": { content: "plain1\nplain2\n", sha256: "sha0" },
+    "src/with-bom.ts": { content: "\uFEFFbom-file\r\n", sha256: "sha-b0" },
+    "src/no-bom.ts": { content: "plain-file\n", sha256: "sha-p0" },
+  };
+  const bridge = await mountMockBridge(page, files, { sessionId: "h1-bom-trans" });
+
+  // 1. Start without BOM -> edit & save stays without BOM.
+  await bridge.openFile("src/bom-trans.ts");
+  const viewer = page.locator('[data-file-path="src/bom-trans.ts"]');
+  await expect(viewer.locator(".cm-content")).toBeVisible();
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("A-");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(1);
+  expect(bridge.writes[0].content).toBe("A-plain1\nplain2\n");
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+
+  // 2. External reload ADDS BOM -> line 1 hides BOM, edit & save preserves BOM.
+  await page.waitForTimeout(450);
+  files["src/bom-trans.ts"] = { content: "\uFEFFwith-bom1\r\nwith-bom2\r\n", sha256: "sha-bom-add" };
+  bridge.pushWatchEvent(["src/bom-trans.ts"]);
+  await expect(viewer.locator(".cm-line").first()).toHaveText("with-bom1");
+  const addedFirst = await viewer.locator(".cm-line").first().textContent();
+  expect(addedFirst?.charCodeAt(0)).not.toBe(0xfeff);
+
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("B-");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(2);
+  expect(bridge.writes[1].content).toBe("\uFEFFB-with-bom1\r\nwith-bom2\r\n");
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+
+  // 3. External reload REMOVES BOM -> edit & save omits BOM.
+  await page.waitForTimeout(450);
+  files["src/bom-trans.ts"] = { content: "no-bom1\nno-bom2\n", sha256: "sha-bom-rem" };
+  bridge.pushWatchEvent(["src/bom-trans.ts"]);
+  await expect(viewer.locator(".cm-line").first()).toHaveText("no-bom1");
+
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("C-");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(3);
+  expect(bridge.writes[2].content).toBe("C-no-bom1\nno-bom2\n");
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+
+  // 4. File switch between BOM file and non-BOM file preserves each file's BOM state.
+  await bridge.openFile("src/with-bom.ts");
+  const bomViewer = page.locator('[data-file-path="src/with-bom.ts"]');
+  await expect(bomViewer.locator(".cm-line").first()).toHaveText("bom-file");
+  await bomViewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("1-");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(4);
+  expect(bridge.writes[3].content).toBe("\uFEFF1-bom-file\r\n");
+
+  await bridge.openFile("src/no-bom.ts");
+  const plainViewer = page.locator('[data-file-path="src/no-bom.ts"]');
+  await expect(plainViewer.locator(".cm-line").first()).toHaveText("plain-file");
+  await plainViewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+ArrowLeft");
+  await page.keyboard.type("2-");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(5);
+  expect(bridge.writes[4].content).toBe("2-plain-file\n");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("H1 regression: external revert to earlier saved content is not suppressed as self-write echo", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const files: Record<string, MockFileState> = {
+    "src/revert.ts": { content: "init\n", sha256: "sha0" },
+  };
+  const bridge = await mountMockBridge(page, files, { sessionId: "h1-revert" });
+
+  await bridge.openFile("src/revert.ts");
+  const viewer = page.locator('[data-file-path="src/revert.ts"]');
+  await expect(viewer.locator(".cm-content")).toBeVisible();
+
+  // Save "A", then immediately save "B", then make a dirty edit "C".
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+a");
+  await page.keyboard.type("A");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(1);
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+
+  await page.keyboard.press("Meta+a");
+  await page.keyboard.type("B");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(2);
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+
+  await page.keyboard.press("Meta+a");
+  await page.keyboard.type("C");
+  await expect(viewer).toHaveAttribute("data-dirty", "true");
+
+  // External revert back to earlier saved content "A" right after typing deferral elapses.
+  await page.waitForTimeout(420);
+  files["src/revert.ts"] = { content: "A", sha256: "sha-reverted-a" };
+  bridge.pushWatchEvent(["src/revert.ts"]);
+
+  // Must surface external-change banner rather than suppressing as a self-write echo.
+  await expect(page.locator("[data-external-change-banner]")).toBeVisible({ timeout: 3000 });
+
+  // Saving now must still use "sha-2" (not silently overwritten to "sha-reverted-a").
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(3);
+  expect(bridge.writes[2].expected_sha256).toBe("sha-2");
+  expect(pageErrors).toEqual([]);
+});
+
+test("H1 regression: stale in-flight handleExternalChange read resolving after onSaved does not revert saved content", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const files: Record<string, MockFileState> = {
+    "src/stale-read.ts": { content: "v0\n", sha256: "sha0" },
+  };
+  const bridge = await mountMockBridge(page, files, { sessionId: "h1-stale-read" });
+
+  await bridge.openFile("src/stale-read.ts");
+  const viewer = page.locator('[data-file-path="src/stale-read.ts"]');
+  await expect(viewer.locator(".cm-line").first()).toHaveText("v0");
+
+  // Start an external-change fs_read and hold it in flight.
+  bridge.setHoldNextReads(1);
+  bridge.pushWatchEvent(["src/stale-read.ts"]);
+  await expect.poll(() => bridge.heldReads.length).toBe(1);
+
+  // Edit and save while that older external-change fs_read is still in flight.
+  await viewer.locator(".cm-line").first().click();
+  await page.keyboard.press("Meta+a");
+  await page.keyboard.type("SAVED_V1");
+  await page.keyboard.press("Meta+s");
+  await expect.poll(() => bridge.writes.length).toBe(1);
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+  await expect(viewer.locator(".cm-line").first()).toHaveText("SAVED_V1");
+
+  // Resolve the older in-flight fs_read with stale disk content: must be ignored.
+  bridge.heldReads[0].gate.resolve({ content: "STALE_V0\n", sha256: "sha-stale" });
+  await page.waitForTimeout(150);
+  await expect(viewer.locator(".cm-line").first()).toHaveText("SAVED_V1");
+  await expect(viewer).not.toHaveAttribute("data-dirty", "true");
+  await expect(page.locator("[data-external-change-banner]")).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+});
