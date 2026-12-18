@@ -51,6 +51,7 @@ import {
   dispatchCommandKey,
   isBuiltInCommand,
   isEditableTarget,
+  isReservedChord,
   setRecordingShortcut,
   type Action,
   type CommandContext,
@@ -1071,7 +1072,9 @@ export function Shell(p: {
             : "";
           setRecordError(
             conflictTitle
-              ? `${pretty(k)} is already bound to “${conflictTitle}”.`
+              ? isReservedChord(k)
+                ? `${pretty(k)} is reserved for “${conflictTitle}”.`
+                : `${pretty(k)} is already bound to “${conflictTitle}”.`
               : `${pretty(k)} cannot be bound.`,
           );
         }

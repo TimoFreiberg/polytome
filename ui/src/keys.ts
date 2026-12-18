@@ -91,6 +91,15 @@ export const defaults = Object.fromEntries(
   BUILTIN_COMMANDS.map((cmd) => [cmd.id, cmd.defaultKeys[0]]),
 ) as { readonly [K in Action]: string };
 
+export const RESERVED_CHORDS = [
+  "Meta+Alt+Shift+KeyP",
+  "Ctrl+Alt+Shift+KeyP",
+] as const;
+
+const RESERVED_CHORD_OWNERS: ReadonlyMap<string, Action> = new Map(
+  RESERVED_CHORDS.map((chord) => [chord, "annotate"]),
+);
+
 const STORAGE_KEY = "keys.bindings.v1";
 const ACTIONS: readonly Action[] = BUILTIN_COMMANDS.map((cmd) => cmd.id);
 const ACTION_SET = new Set<string>(ACTIONS);
@@ -297,6 +306,11 @@ function normalizeChord(chord: string): string | null {
   return formatChord(parsed.modifiers, parsed.code);
 }
 
+export function isReservedChord(chord: string): boolean {
+  const normalized = normalizeChord(chord);
+  return normalized !== null && RESERVED_CHORD_OWNERS.has(normalized);
+}
+
 export function findDuplicateBindings(
   specs: readonly Pick<CommandSpec, "id" | "defaultKeys">[],
 ): KeymapConflict[] {
@@ -309,6 +323,15 @@ export function findDuplicateBindings(
         throw new Error(
           `Invalid default keybinding "${raw}" for command "${spec.id}"`,
         );
+      }
+      const reservedOwner = RESERVED_CHORD_OWNERS.get(normalized);
+      if (reservedOwner !== undefined) {
+        conflicts.push({
+          chord: normalized,
+          existingId: reservedOwner,
+          conflictingId: spec.id,
+        });
+        continue;
       }
       const existingId = seen.get(normalized);
       if (existingId !== undefined) {
@@ -331,6 +354,11 @@ export function assertUniqueDefaultBindings(
   const conflicts = findDuplicateBindings(specs);
   if (conflicts.length > 0) {
     const first = conflicts[0]!;
+    if (RESERVED_CHORD_OWNERS.has(first.chord)) {
+      throw new Error(
+        `Reserved keybinding "${first.chord}" (owned by "${first.existingId}") cannot be bound by "${first.conflictingId}"`,
+      );
+    }
     throw new Error(
       `Duplicate default keybinding "${first.chord}" shared by "${first.existingId}" and "${first.conflictingId}"`,
     );
@@ -409,7 +437,11 @@ function sanitizeKeys(raw: unknown): KeyMap {
     }
 
     const normalized = normalizeChord(candidate);
-    if (normalized === null || used.has(normalized)) {
+    if (
+      normalized === null ||
+      RESERVED_CHORD_OWNERS.has(normalized) ||
+      used.has(normalized)
+    ) {
       return cloneDefaults();
     }
 
@@ -475,6 +507,12 @@ export function registerCommand(spec: CommandSpec): () => void {
     if (normalized === null) {
       throw new Error(
         `Invalid default keybinding "${raw}" for command "${spec.id}"`,
+      );
+    }
+    const reservedOwner = RESERVED_CHORD_OWNERS.get(normalized);
+    if (reservedOwner !== undefined) {
+      throw new Error(
+        `Reserved keybinding "${normalized}" (owned by "${reservedOwner}") cannot be bound by "${spec.id}"`,
       );
     }
     if (seenInSpec.has(normalized)) {
@@ -624,6 +662,7 @@ export function applyKeyOverrides(
     const normalized = chord ? normalizeChord(chord) : null;
     if (
       normalized !== null &&
+      !RESERVED_CHORD_OWNERS.has(normalized) &&
       !used.has(normalized) &&
       !extraChords.has(normalized) &&
       !ACTIONS.some(
@@ -716,6 +755,9 @@ export function findBindingConflict(
 ): string | undefined {
   const normalized = normalizeChord(chord);
   if (normalized === null) return undefined;
+
+  const reservedOwner = RESERVED_CHORD_OWNERS.get(normalized);
+  if (reservedOwner !== undefined) return reservedOwner;
 
   const current = keys();
   for (const spec of allCommandSpecs()) {

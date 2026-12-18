@@ -1,6 +1,8 @@
 import { createSignal, onMount, onCleanup, Show } from "solid-js";
 import {
+  chordOf,
   isRecordingShortcut,
+  isReservedChord,
   keyAction,
   registerCommandHandlers,
 } from "./keys";
@@ -193,10 +195,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     if (isRecordingShortcut()) return;
     const a = keyAction(e);
     const isDedicatedPointHotkey =
-      (e.metaKey || e.ctrlKey) &&
-      e.altKey &&
-      e.shiftKey &&
-      e.code === "KeyP";
+      !e.repeat && !e.isComposing && isReservedChord(chordOf(e));
     if (e.key === "Escape" && (hit() || enabled())) {
       set();
       mode(false);

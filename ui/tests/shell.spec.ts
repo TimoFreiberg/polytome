@@ -298,3 +298,126 @@ test("dynamic shortcuts render read-only in Shortcuts modal and shortcut recordi
   await expect(dynRow).toHaveCount(0);
   await p.keyboard.press("Escape");
 });
+
+test("reserved pointing chords are rejected across registry, overrides, persistence, and Shortcuts modal", async ({
+  page: p,
+}) => {
+  // 1. Registry, rebind, conflict detection, assertUniqueDefaultBindings, and applyKeyOverrides.
+  const result = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+
+    const reservedChords = [...keys.RESERVED_CHORDS];
+    const rebindMeta = keys.rebind("search", "Meta+Alt+Shift+KeyP");
+    const rebindCtrl = keys.rebind("search", "Ctrl+Alt+Shift+KeyP");
+    const rebindAnnotate = keys.rebind("annotate", "Meta+Alt+Shift+KeyP");
+    const conflictMeta = keys.findBindingConflict(
+      "search",
+      "Meta+Alt+Shift+KeyP",
+    );
+    const conflictCtrl = keys.findBindingConflict(
+      "search",
+      "Ctrl+Alt+Shift+KeyP",
+    );
+
+    let registerMetaThrew = false;
+    try {
+      keys.registerCommand({
+        id: "test.reservedMeta",
+        title: "Reserved meta",
+        category: "General",
+        defaultKeys: ["Meta+Alt+Shift+KeyP"],
+      });
+    } catch {
+      registerMetaThrew = true;
+    }
+
+    let registerCtrlThrew = false;
+    try {
+      keys.registerCommand({
+        id: "test.reservedCtrl",
+        title: "Reserved ctrl",
+        category: "General",
+        defaultKeys: ["Ctrl+Alt+Shift+KeyP"],
+      });
+    } catch {
+      registerCtrlThrew = true;
+    }
+
+    let assertReservedThrew = false;
+    try {
+      keys.assertUniqueDefaultBindings([
+        { id: "test.reservedDefault", defaultKeys: ["Meta+Alt+Shift+KeyP"] },
+      ]);
+    } catch {
+      assertReservedThrew = true;
+    }
+
+    keys.applyKeyOverrides({ search: ["Meta+Alt+Shift+KeyP"] });
+    const searchAfterMetaOverride = keys.binding("search");
+    keys.applyKeyOverrides({ search: ["Ctrl+Alt+Shift+KeyP"] });
+    const searchAfterCtrlOverride = keys.binding("search");
+
+    return {
+      reservedChords,
+      rebindMeta,
+      rebindCtrl,
+      rebindAnnotate,
+      conflictMeta,
+      conflictCtrl,
+      registerMetaThrew,
+      registerCtrlThrew,
+      assertReservedThrew,
+      searchAfterMetaOverride,
+      searchAfterCtrlOverride,
+    };
+  });
+
+  expect(result).toEqual({
+    reservedChords: ["Meta+Alt+Shift+KeyP", "Ctrl+Alt+Shift+KeyP"],
+    rebindMeta: false,
+    rebindCtrl: false,
+    rebindAnnotate: false,
+    conflictMeta: "annotate",
+    conflictCtrl: "annotate",
+    registerMetaThrew: true,
+    registerCtrlThrew: true,
+    assertReservedThrew: true,
+    searchAfterMetaOverride: "Meta+KeyK",
+    searchAfterCtrlOverride: "Meta+KeyK",
+  });
+
+  // 2. Persisted localStorage with a reserved chord sanitizes back to defaults.
+  await p.evaluate(() => {
+    localStorage.setItem(
+      "keys.bindings.v1",
+      JSON.stringify({ search: "Meta+Alt+Shift+KeyP" }),
+    );
+  });
+  await p.reload();
+  await p.keyboard.press("Meta+Slash");
+  await expect(p.getByRole("dialog")).toContainText("Shortcuts");
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText("⌘K");
+
+  // 3. Shortcuts modal recorder rejects Meta+Alt+Shift+KeyP with inline conflict error
+  //    and does not rebind Search or toggle pointing mode.
+  await p.locator('[data-command-id="search"]').click();
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await p.keyboard.press("Meta+Alt+Shift+KeyP");
+  await expect(p.locator("[data-shortcut-error]")).toContainText("reserved");
+  await expect(p.locator("[data-shortcut-error]")).toContainText(
+    "Toggle pointing mode",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+  await p.keyboard.press("Escape");
+
+  // Original Search binding remains intact.
+  await p.keyboard.press("Meta+KeyK");
+  await expect(p.getByRole("dialog")).toContainText("Search sessions");
+  await p.keyboard.press("Escape");
+});
