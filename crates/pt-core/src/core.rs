@@ -1861,18 +1861,16 @@ fn sync_session_evidence(
     merge_baseline: bool,
     is_rewind: bool,
 ) {
-    let fresh = subscriber.evidence();
-    let surviving_turns = subscriber.surviving_turns();
     let Ok(mut store) = inner.store.lock() else {
         return;
     };
     let next = if merge_baseline {
         let persisted = store.session_evidence(session_key);
-        let merged = merge_reopened_evidence(persisted, fresh, &surviving_turns, is_rewind);
-        subscriber.set_evidence(merged.clone());
-        merged
+        subscriber.merge_evidence_with(|current, surviving_turns| {
+            merge_reopened_evidence(persisted, current, surviving_turns, is_rewind)
+        })
     } else {
-        fresh
+        subscriber.evidence()
     };
     let _ = store.set_session_evidence(session_key, next);
 }
@@ -1896,7 +1894,17 @@ async fn start_live_subscription(
     };
     let client = connection.client.clone();
     let tunnel = connection.tunnel;
-    let mut subscription = start_subscription(client, metadata, SessionSubscriberConfig::default())
+    let initial_evidence = inner
+        .store
+        .lock()
+        .ok()
+        .map(|store| store.session_evidence(session_key))
+        .unwrap_or_default();
+    let config = SessionSubscriberConfig {
+        initial_evidence,
+        ..SessionSubscriberConfig::default()
+    };
+    let mut subscription = start_subscription(client, metadata, config)
         .await
         .map_err(client_error_to_rpc)?;
     let subscriber = subscription.subscriber().clone();

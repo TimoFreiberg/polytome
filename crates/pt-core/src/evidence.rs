@@ -1,121 +1,11 @@
 //! Per-session tool-touch evidence merging, rewind truncation, and helpers.
 
-use std::collections::HashMap;
-
-use pt_bridge::EvidenceEntry;
-
-/// Truncate an evidence log so only entries belonging to `surviving_turns` remain.
-///
-/// `surviving_turns` is the ordered list of `(turn_index, prompt_id)` currently present in the
-/// session transcript. Any entry with `turn_index >= surviving_turns.len()` is removed, and any
-/// main-agent entry whose `prompt_id` conflicts with the surviving turn at the same `turn_index`
-/// (e.g., after rewind + re-prompt) is also removed.
-pub fn truncate_evidence_for_turns(
-    entries: Vec<EvidenceEntry>,
-    surviving_turns: &[(u64, Option<String>)],
-) -> Vec<EvidenceEntry> {
-    let surviving_count = surviving_turns.len() as u64;
-    let prompt_by_turn: HashMap<u64, Option<&str>> = surviving_turns
-        .iter()
-        .map(|(idx, pid)| (*idx, pid.as_deref()))
-        .collect();
-
-    entries
-        .into_iter()
-        .filter(|entry| {
-            if entry.turn_index >= surviving_count {
-                return false;
-            }
-            if entry.subagent_id.is_none() {
-                if let (Some(entry_pid), Some(Some(surviving_pid))) = (
-                    entry.prompt_id.as_deref(),
-                    prompt_by_turn.get(&entry.turn_index),
-                ) {
-                    if entry_pid != *surviving_pid {
-                        return false;
-                    }
-                }
-            }
-            true
-        })
-        .collect()
-}
-
-fn entries_match(a: &EvidenceEntry, b: &EvidenceEntry) -> bool {
-    if let (Some(call_a), Some(call_b)) = (&a.call_id, &b.call_id) {
-        return call_a == call_b;
-    }
-    a.prompt_id == b.prompt_id
-        && a.turn_index == b.turn_index
-        && a.kind == b.kind
-        && a.abs_path == b.abs_path
-        && a.subagent_id == b.subagent_id
-}
-
-/// Merge persisted session evidence with freshly hydrated baseline evidence on session reopen
-/// or rewind.
-///
-/// - Drops any persisted entries past `surviving_turns` (rewind truncation).
-/// - Never duplicates entries present in both `persisted` and `fresh`.
-/// - Preserves locally observed `diff_preview`s when reopened checkpointed history omits
-///   `live_display`, without ever inventing diffs.
-/// - Retains surviving subagent entries (`subagent_id.is_some()`), since main-session
-///   `PublicHistoryPageV1` does not replay subagent tool results.
-pub fn merge_reopened_evidence(
-    persisted: Vec<EvidenceEntry>,
-    fresh: Vec<EvidenceEntry>,
-    surviving_turns: &[(u64, Option<String>)],
-    is_rewind: bool,
-) -> Vec<EvidenceEntry> {
-    let persisted = truncate_evidence_for_turns(persisted, surviving_turns);
-    let fresh = if is_rewind {
-        truncate_evidence_for_turns(fresh, surviving_turns)
-    } else {
-        fresh
-    };
-
-    let mut consumed = vec![false; persisted.len()];
-    let mut merged: Vec<EvidenceEntry> = Vec::with_capacity(fresh.len() + persisted.len());
-
-    for mut entry in fresh {
-        if let Some((idx, prev)) = persisted
-            .iter()
-            .enumerate()
-            .find(|(idx, prev)| !consumed[*idx] && entries_match(prev, &entry))
-        {
-            consumed[idx] = true;
-            if entry.diff_preview.is_none() && prev.diff_preview.is_some() {
-                entry.diff_preview = prev.diff_preview.clone();
-            }
-            if entry.call_id.is_none() && prev.call_id.is_some() {
-                entry.call_id = prev.call_id.clone();
-            }
-        }
-        merged.push(entry);
-    }
-
-    // Retain surviving subagent entries in turn order without duplicating.
-    for (idx, prev) in persisted.into_iter().enumerate() {
-        if consumed[idx] || prev.subagent_id.is_none() {
-            continue;
-        }
-        if merged.iter().any(|existing| entries_match(existing, &prev)) {
-            continue;
-        }
-        let insert_at = merged
-            .iter()
-            .position(|existing| existing.turn_index > prev.turn_index)
-            .unwrap_or(merged.len());
-        merged.insert(insert_at, prev);
-    }
-
-    merged
-}
+pub use pt_client::{merge_reopened_evidence, truncate_evidence_for_turns};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pt_bridge::{DiffPreviewLineSummary, DiffPreviewSummary, EvidenceKind};
+    use pt_bridge::{DiffPreviewLineSummary, DiffPreviewSummary, EvidenceEntry, EvidenceKind};
     use pt_client::{classify_tool_evidence_kind, normalize_abs_path, parse_diff_preview_value};
     use serde_json::json;
 
@@ -211,7 +101,7 @@ mod tests {
             },
             EvidenceEntry {
                 call_id: Some("call-sub-1".to_string()),
-                prompt_id: Some("p1-sub".to_string()),
+                prompt_id: Some("p1".to_string()),
                 turn_index: 0,
                 kind: EvidenceKind::Write,
                 abs_path: "/tmp/repo/sub.rs".to_string(),
@@ -247,5 +137,113 @@ mod tests {
         assert!(merged[0].diff_preview.is_some(), "preserved persisted diff_preview");
         assert_eq!(merged[1].call_id.as_deref(), Some("call-sub-1"));
         assert_eq!(merged[1].subagent_id.as_deref(), Some("sub-alpha"));
+    }
+
+    #[test]
+    fn merge_reopened_drops_subagent_evidence_from_rewound_and_reprompted_turn() {
+        let persisted = vec![
+            EvidenceEntry {
+                call_id: Some("c1".to_string()),
+                prompt_id: Some("p1".to_string()),
+                turn_index: 0,
+                kind: EvidenceKind::Write,
+                abs_path: "/tmp/repo/a.rs".to_string(),
+                diff_preview: None,
+                subagent_id: None,
+            },
+            EvidenceEntry {
+                call_id: Some("c2".to_string()),
+                prompt_id: Some("p2".to_string()),
+                turn_index: 1,
+                kind: EvidenceKind::Edit,
+                abs_path: "/tmp/repo/b.rs".to_string(),
+                diff_preview: None,
+                subagent_id: None,
+            },
+            EvidenceEntry {
+                call_id: Some("s1".to_string()),
+                prompt_id: Some("p2".to_string()),
+                turn_index: 1,
+                kind: EvidenceKind::Write,
+                abs_path: "/tmp/repo/sub.rs".to_string(),
+                diff_preview: Some(sample_preview("sub.rs")),
+                subagent_id: Some("sub-x".to_string()),
+            },
+        ];
+        let fresh = vec![
+            EvidenceEntry {
+                call_id: Some("c1".to_string()),
+                prompt_id: Some("p1".to_string()),
+                turn_index: 0,
+                kind: EvidenceKind::Write,
+                abs_path: "/tmp/repo/a.rs".to_string(),
+                diff_preview: None,
+                subagent_id: None,
+            },
+            EvidenceEntry {
+                call_id: Some("c3".to_string()),
+                prompt_id: Some("p3".to_string()),
+                turn_index: 1,
+                kind: EvidenceKind::Write,
+                abs_path: "/tmp/repo/c.rs".to_string(),
+                diff_preview: None,
+                subagent_id: None,
+            },
+        ];
+        let surviving_turns = vec![(0, Some("p1".to_string())), (1, Some("p3".to_string()))];
+
+        let merged = merge_reopened_evidence(persisted, fresh, &surviving_turns, false);
+        let call_ids: Vec<Option<&str>> = merged.iter().map(|e| e.call_id.as_deref()).collect();
+        assert_eq!(call_ids, vec![Some("c1"), Some("c3")]);
+        assert!(merged.iter().all(|e| e.subagent_id.is_none()));
+    }
+
+    #[test]
+    fn merge_reopened_distinguishes_main_and_subagent_sharing_call_id() {
+        let persisted = vec![
+            EvidenceEntry {
+                call_id: Some("call_0".to_string()),
+                prompt_id: Some("p1".to_string()),
+                turn_index: 0,
+                kind: EvidenceKind::Write,
+                abs_path: "/tmp/repo/a.rs".to_string(),
+                diff_preview: Some(sample_preview("a.rs")),
+                subagent_id: None,
+            },
+            EvidenceEntry {
+                call_id: Some("call_0".to_string()),
+                prompt_id: Some("p1".to_string()),
+                turn_index: 0,
+                kind: EvidenceKind::Write,
+                abs_path: "/tmp/repo/sub.rs".to_string(),
+                diff_preview: Some(sample_preview("sub.rs")),
+                subagent_id: Some("sub-x".to_string()),
+            },
+        ];
+        let fresh = vec![EvidenceEntry {
+            call_id: Some("call_0".to_string()),
+            prompt_id: Some("p1".to_string()),
+            turn_index: 0,
+            kind: EvidenceKind::Write,
+            abs_path: "/tmp/repo/a.rs".to_string(),
+            diff_preview: None,
+            subagent_id: None,
+        }];
+        let surviving_turns = vec![(0, Some("p1".to_string()))];
+
+        let merged = merge_reopened_evidence(persisted, fresh, &surviving_turns, false);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].abs_path, "/tmp/repo/a.rs");
+        assert_eq!(merged[0].subagent_id, None);
+        assert_eq!(
+            merged[0].diff_preview.as_ref().map(|d| d.new_path.as_str()),
+            Some("a.rs")
+        );
+        assert_eq!(merged[1].abs_path, "/tmp/repo/sub.rs");
+        assert_eq!(merged[1].subagent_id.as_deref(), Some("sub-x"));
+        assert_eq!(
+            merged[1].diff_preview.as_ref().map(|d| d.new_path.as_str()),
+            Some("sub.rs")
+        );
     }
 }

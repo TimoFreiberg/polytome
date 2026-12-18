@@ -102,8 +102,24 @@ impl SessionSubscriber {
         self.lock_reducer().evidence_revision()
     }
 
+    pub fn seed_evidence(&self, entries: Vec<EvidenceEntry>) {
+        self.lock_reducer().seed_evidence(entries);
+    }
+
     pub fn set_evidence(&self, entries: Vec<EvidenceEntry>) {
         self.lock_reducer().set_evidence(entries);
+    }
+
+    pub fn merge_evidence_with<F>(&self, merge: F) -> Vec<EvidenceEntry>
+    where
+        F: FnOnce(Vec<EvidenceEntry>, &[(u64, Option<String>)]) -> Vec<EvidenceEntry>,
+    {
+        let mut reducer = self.lock_reducer();
+        let current = reducer.evidence();
+        let surviving_turns = reducer.surviving_turns();
+        let merged = merge(current, &surviving_turns);
+        reducer.set_evidence(merged.clone());
+        merged
     }
 
     pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
@@ -339,6 +355,7 @@ impl SessionSubscriber {
 pub struct SessionSubscriberConfig {
     pub cache_ttl_ms: i64,
     pub reconnect_delay_ms: u64,
+    pub initial_evidence: Vec<EvidenceEntry>,
 }
 
 impl Default for SessionSubscriberConfig {
@@ -346,6 +363,7 @@ impl Default for SessionSubscriberConfig {
         Self {
             cache_ttl_ms: 300_000,
             reconnect_delay_ms: 50,
+            initial_evidence: Vec::new(),
         }
     }
 }
@@ -443,6 +461,9 @@ pub async fn start_subscription(
 ) -> Result<SessionSubscription, ClientError> {
     let subscriber = Arc::new(SessionSubscriber::new(client, metadata));
     subscriber.set_cache_ttl_ms(config.cache_ttl_ms);
+    if !config.initial_evidence.is_empty() {
+        subscriber.seed_evidence(config.initial_evidence);
+    }
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let baseline_events = subscriber
         .load_baseline(SnapshotReplaceReason::Initial)

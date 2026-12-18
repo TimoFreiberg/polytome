@@ -26,6 +26,7 @@ use pt_wire::{
 };
 
 use crate::client::Fetched;
+use crate::evidence::merge_reopened_evidence;
 
 /// Session identity and lifecycle metadata supplied by the host/fleet layer.
 #[derive(Debug, Clone)]
@@ -751,7 +752,7 @@ pub struct SessionReducer {
     catalog_refresh_requested: bool,
     evidence: Vec<EvidenceEntry>,
     evidence_revision: u64,
-    pending_evidence_calls: HashMap<String, PendingEvidenceCall>,
+    pending_evidence_calls: HashMap<(Option<String>, String), PendingEvidenceCall>,
     projected_tool_meta: HashMap<(u64, String), ProjectedToolResultMeta>,
     tracked_cwd: String,
     cwd_stack: Vec<String>,
@@ -1753,6 +1754,10 @@ impl SessionReducer {
         self.evidence_revision
     }
 
+    pub fn seed_evidence(&mut self, entries: Vec<EvidenceEntry>) {
+        self.evidence = entries;
+    }
+
     pub fn set_evidence(&mut self, entries: Vec<EvidenceEntry>) {
         if self.evidence != entries {
             self.evidence = entries;
@@ -2570,7 +2575,7 @@ impl SessionReducer {
         self.catalog = Some(catalog_value);
         self.jobs = jobs;
 
-        self.evidence.clear();
+        let prior_evidence = std::mem::take(&mut self.evidence);
         self.pending_evidence_calls.clear();
         self.subagent_cwds.clear();
         self.projected_tool_meta = projected_tool_meta;
@@ -2601,7 +2606,6 @@ impl SessionReducer {
                 self.tracked_cwd = norm;
             }
         }
-        self.evidence_revision = self.evidence_revision.wrapping_add(1);
 
         let active_turn_state = sync_value.turn.as_ref().filter(|t| t.phase != "idle");
         let active_turn_id = active_turn_state.map(|turn_state| {
@@ -2660,6 +2664,16 @@ impl SessionReducer {
             }
             self.live_turn_in_flight = true;
         }
+
+        let surviving_turns = self.surviving_turns();
+        let fresh_evidence = std::mem::take(&mut self.evidence);
+        self.evidence = merge_reopened_evidence(
+            prior_evidence,
+            fresh_evidence,
+            &surviving_turns,
+            reason == SnapshotReplaceReason::Rewind,
+        );
+        self.evidence_revision = self.evidence_revision.wrapping_add(1);
 
         self.interrogatives = self.build_baseline_interrogatives(&state_value, &sync_value);
 
@@ -3904,7 +3918,7 @@ impl SessionReducer {
     ) {
         if classify_tool_evidence_kind(&tool_name).is_some() {
             self.pending_evidence_calls.insert(
-                call_id.clone(),
+                (subagent_id.clone(), call_id.clone()),
                 PendingEvidenceCall { call_id, tool_name, input, prompt_id, turn_index, subagent_id },
             );
         }
@@ -3918,13 +3932,20 @@ impl SessionReducer {
         diff_preview: Option<DiffPreviewSummary>,
         subagent_handle: Option<&str>,
     ) {
-        if let Some(existing) = self.evidence.iter_mut().find(|e| e.call_id.as_deref() == Some(call_id)) {
-            self.pending_evidence_calls.remove(call_id);
+        let key = (subagent_handle.map(str::to_string), call_id.to_string());
+        if let Some(existing) = self.evidence.iter_mut().find(|e| {
+            e.call_id.as_deref() == Some(call_id) && e.subagent_id.as_deref() == subagent_handle
+        }) {
+            self.pending_evidence_calls.remove(&key);
             if is_error {
                 return;
             }
             let mut changed = false;
-            if let Some(norm) = write_target.and_then(|p| normalize_abs_path(p, &self.tracked_cwd)) {
+            let active_cwd = subagent_handle
+                .and_then(|h| self.subagent_cwds.get(h).and_then(|s| s.last()))
+                .map(String::as_str)
+                .unwrap_or(self.tracked_cwd.as_str());
+            if let Some(norm) = write_target.and_then(|p| normalize_abs_path(p, active_cwd)) {
                 if existing.abs_path != norm {
                     existing.abs_path = norm;
                     changed = true;
@@ -3939,7 +3960,7 @@ impl SessionReducer {
             }
             return;
         }
-        let Some(pending) = self.pending_evidence_calls.remove(call_id) else {
+        let Some(pending) = self.pending_evidence_calls.remove(&key) else {
             return;
         };
         if is_error {
@@ -4006,7 +4027,7 @@ impl SessionReducer {
     fn upsert_evidence_entry(&mut self, incoming: EvidenceEntry) {
         if let Some(existing) = self.evidence.iter_mut().find(|existing| {
             match (&existing.call_id, &incoming.call_id) {
-                (Some(a), Some(b)) => a == b,
+                (Some(a), Some(b)) => a == b && existing.subagent_id == incoming.subagent_id,
                 _ => {
                     existing.prompt_id == incoming.prompt_id
                         && existing.turn_index == incoming.turn_index
