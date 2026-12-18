@@ -1,0 +1,248 @@
+const FILE_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="lucide"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
+
+const KNOWN_BARE_NAMES = new Set([
+  "Makefile",
+  "Dockerfile",
+  "Procfile",
+  "Justfile",
+  "Brewfile",
+  "Gemfile",
+  "Rakefile",
+  "Vagrantfile",
+  "LICENSE",
+  "README",
+  "CHANGELOG",
+  "AUTHORS",
+  "NOTICE",
+  "COPYING",
+]);
+
+const KNOWN_EXTENSIONS = new Set([
+  "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonl", "toml",
+  "yaml", "yml", "md", "mdx", "txt", "html", "htm", "css", "scss", "less",
+  "svg", "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "wasm",
+  "py", "rb", "go", "java", "kt", "kts", "swift", "c", "h", "cc", "cpp", "hpp",
+  "sh", "bash", "zsh", "fish", "ps1", "sql", "xml", "ini", "cfg", "conf",
+  "env", "lock", "diff", "patch", "nix", "lua", "zig", "vue", "svelte",
+  "astro", "proto", "graphql", "gql", "csv", "tsv", "mk", "cmake", "gradle",
+  "tf", "hcl", "ex", "exs", "erl", "hs", "ml", "mli", "clj", "scala",
+  "r", "jl", "php", "pl", "pm", "cs", "fs", "vb", "dart", "elm", "nim",
+  "sol", "prisma", "dockerfile", "gitignore", "editorconfig", "npmrc",
+  "nvmrc", "prettierrc", "eslintrc", "babelrc",
+]);
+
+function stripLineCol(raw: string): string {
+  const m = raw.match(/^(.*?)(?::([1-9]\d*)(?::([1-9]\d*))?)?$/);
+  return m ? m[1] : raw;
+}
+
+export function isFileLinkCandidate(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  if (/^(?:https?:|mailto:|file:|\/\/)/i.test(trimmed)) return false;
+  const pathPart = stripLineCol(trimmed);
+  if (!pathPart || pathPart.endsWith("/")) return false;
+
+  const hasSlash = pathPart.includes("/");
+  if (hasSlash) {
+    const clean = pathPart.startsWith("/") ? pathPart.slice(1) : pathPart;
+    const segments = clean.split("/");
+    if (pathPart.startsWith("/") && segments.length < 2) return false;
+    if (segments.some((seg) => !seg || !/^[A-Za-z0-9._+-]+$/.test(seg))) {
+      return false;
+    }
+    const base = segments[segments.length - 1];
+    if (KNOWN_BARE_NAMES.has(base)) return true;
+    const extMatch = base.match(/^.+\.([A-Za-z][A-Za-z0-9]{0,11})$/);
+    return !!extMatch;
+  }
+
+  if (KNOWN_BARE_NAMES.has(pathPart)) return true;
+  const bareMatch = pathPart.match(
+    /^[A-Za-z0-9_][A-Za-z0-9._-]*\.([A-Za-z][A-Za-z0-9]{0,11})$/,
+  );
+  if (!bareMatch) return false;
+  return KNOWN_EXTENSIONS.has(bareMatch[1].toLowerCase());
+}
+
+function makeFileLinkElement(candidate: string, content: Node | string): HTMLAnchorElement {
+  const a = document.createElement("a");
+  a.href = "#";
+  a.className = "file-link";
+  a.setAttribute("data-file-link", candidate);
+  a.title = `Open ${candidate}`;
+  const icon = document.createElement("span");
+  icon.className = "file-link-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.innerHTML = FILE_ICON_SVG;
+  a.append(icon);
+  if (typeof content === "string") {
+    const text = document.createElement("span");
+    text.className = "file-link-text";
+    text.textContent = content;
+    a.append(text);
+  } else {
+    a.classList.add("file-link-code");
+    a.append(content);
+  }
+  return a;
+}
+
+function makeExternalLinkElement(url: string, content: Node | string): HTMLAnchorElement {
+  const a = document.createElement("a");
+  a.href = url;
+  a.className = "external-link";
+  a.setAttribute("data-external-url", "true");
+  a.rel = "noopener noreferrer";
+  if (typeof content === "string") {
+    a.textContent = content;
+  } else {
+    a.append(content);
+  }
+  return a;
+}
+
+function trimUrlTrailing(raw: string): { url: string; trailing: string } {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if (/[.,;:!?'"`>\]}]/.test(ch)) {
+      end -= 1;
+    } else if (ch === ")") {
+      const openCount = (raw.slice(0, end).match(/\(/g) ?? []).length;
+      const closeCount = (raw.slice(0, end).match(/\)/g) ?? []).length;
+      if (closeCount > openCount) {
+        end -= 1;
+      } else {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+  return { url: raw.slice(0, end), trailing: raw.slice(end) };
+}
+
+const TOKEN_RE =
+  /(https?:\/\/[^\s<>"'`]+)|((?:\/|\.{1,2}\/)?[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*(?::[1-9]\d*(?::[1-9]\d*)?)?)/g;
+
+function isLeftBoundary(text: string, index: number): boolean {
+  if (index === 0) return true;
+  const prev = text[index - 1];
+  return /[\s([{"'<,;:]/.test(prev);
+}
+
+function isRightBoundary(text: string, endIndex: number): boolean {
+  if (endIndex >= text.length) return true;
+  const next = text[endIndex];
+  // Avoid matching method calls like `foo.ts(` or emails like `a.md@host`.
+  if (next === "(" || next === "@") return false;
+  return /[\s)\]}"',.;:!?/]/.test(next);
+}
+
+function linkifyTextNode(node: Text): boolean {
+  const text = node.data;
+  if (!text || text.length < 3) return false;
+  TOKEN_RE.lastIndex = 0;
+  let last = 0;
+  let changed = false;
+  let frag: DocumentFragment | null = null;
+  let m: RegExpExecArray | null;
+
+  while ((m = TOKEN_RE.exec(text)) !== null) {
+    const start = m.index;
+    const full = m[0];
+    if (m[1]) {
+      const { url, trailing } = trimUrlTrailing(m[1]);
+      if (url.length > 8) {
+        if (!frag) frag = document.createDocumentFragment();
+        if (start > last) frag.append(document.createTextNode(text.slice(last, start)));
+        frag.append(makeExternalLinkElement(url, url));
+        if (trailing) frag.append(document.createTextNode(trailing));
+        last = start + full.length;
+        changed = true;
+      }
+      continue;
+    }
+    if (!isLeftBoundary(text, start)) continue;
+    // Strip trailing sentence punctuation like `.` or `,` that the regex may have captured
+    // (only `.` is in `[A-Za-z0-9._+-]`).
+    let candidate = full;
+    while (candidate.endsWith(".")) {
+      candidate = candidate.slice(0, -1);
+    }
+    const end = start + candidate.length;
+    if (!candidate || !isRightBoundary(text, end)) continue;
+    if (!isFileLinkCandidate(candidate)) continue;
+
+    if (!frag) frag = document.createDocumentFragment();
+    if (start > last) frag.append(document.createTextNode(text.slice(last, start)));
+    frag.append(makeFileLinkElement(candidate, candidate));
+    last = end;
+    changed = true;
+  }
+
+  if (!changed || !frag) return false;
+  if (last < text.length) {
+    frag.append(document.createTextNode(text.slice(last)));
+  }
+  node.replaceWith(frag);
+  return true;
+}
+
+const SKIP_SELECTOR = "pre, .code-block, a, button, [data-ui-control], [data-file-link]";
+
+/**
+ * Linkifies file paths, bare filenames, `path:line[:col]`, and `http(s)://` URLs
+ * inside rendered transcript Markdown prose and inline `<code>`, strictly skipping
+ * fenced `<pre><code>` code blocks and existing interactive elements.
+ */
+export function linkifyTranscriptElement(root: HTMLElement): void {
+  // Tag existing markdown <a href="http..."> links for consistent external routing.
+  for (const a of Array.from(root.querySelectorAll<HTMLAnchorElement>("a[href]"))) {
+    if (a.closest("pre, .code-block, [data-ui-control]")) continue;
+    const href = a.getAttribute("href") ?? "";
+    if (/^https?:\/\//i.test(href)) {
+      a.setAttribute("data-external-url", "true");
+      a.classList.add("external-link");
+      a.rel = "noopener noreferrer";
+    }
+  }
+
+  // First pass: inline <code> elements whose entire content is a file link or external URL.
+  for (const code of Array.from(root.querySelectorAll<HTMLElement>("code"))) {
+    if (code.closest(SKIP_SELECTOR)) continue;
+    const trimmed = (code.textContent ?? "").trim();
+    if (!trimmed) continue;
+    if (/^https?:\/\/\S+$/i.test(trimmed)) {
+      const { url, trailing } = trimUrlTrailing(trimmed);
+      if (url && !trailing) {
+        const clone = code.cloneNode(true);
+        code.replaceWith(makeExternalLinkElement(url, clone));
+        continue;
+      }
+    }
+    if (isFileLinkCandidate(trimmed)) {
+      const clone = code.cloneNode(true);
+      code.replaceWith(makeFileLinkElement(trimmed, clone));
+    }
+  }
+
+  // Second pass: remaining text nodes outside fenced code blocks and existing links.
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (parent.closest(SKIP_SELECTOR)) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const textNodes: Text[] = [];
+  while (walker.nextNode()) {
+    textNodes.push(walker.currentNode as Text);
+  }
+  for (const tn of textNodes) {
+    linkifyTextNode(tn);
+  }
+}

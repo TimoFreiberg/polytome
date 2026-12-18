@@ -91,6 +91,9 @@ export function setExternalOpener(
 }
 export function openExternalUrl(url: string) {
   if (!/^https?:\/\//i.test(url)) return;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("pt-external-url", { detail: { url } }));
+  }
   if (externalOpener) {
     void externalOpener(url).catch(() => {});
     return;

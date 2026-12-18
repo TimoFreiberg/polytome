@@ -1150,6 +1150,51 @@ pub struct SessionEvidenceResponse {
     pub entries: Vec<EvidenceEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileLinkSource {
+    Explicit,
+    TurnWriteTarget,
+    SessionEvidence,
+    Catalog,
+    WorkspaceFallback,
+    DeletedDiffPreview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedFileTarget {
+    pub rel_path: String,
+    pub abs_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+    pub source: FileLinkSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedTranscriptPath {
+    pub candidate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best: Option<ResolvedFileTarget>,
+    #[serde(default)]
+    pub alternatives: Vec<ResolvedFileTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_banner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_diff_preview: Option<DiffPreviewSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResolveTranscriptPathsResponse {
+    #[serde(default)]
+    pub matches: Vec<ResolvedTranscriptPath>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ClientStoreSnapshot {
     #[serde(default)]
@@ -1588,6 +1633,15 @@ pub enum BridgeRequest {
     },
     SessionEvidence {
         session_key: SessionKey,
+    },
+    ResolveTranscriptPaths {
+        #[serde(flatten)]
+        target: FsTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_index: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+        candidates: Vec<String>,
     },
 }
 
@@ -2648,5 +2702,43 @@ mod tests {
         let snap: ClientStoreSnapshot =
             serde_json::from_value(legacy_store).expect("decodes legacy ClientStoreSnapshot");
         assert!(snap.workbench_tabs.is_empty());
+    }
+
+    #[test]
+    fn resolve_transcript_paths_request_and_response_roundtrip() {
+        let req_json = json!({
+            "type": "resolve_transcript_paths",
+            "session_key": "local:0ge5z3-crate",
+            "turn_index": 2,
+            "prompt_id": "prompt-2",
+            "candidates": ["notes.md", "src/long_file.ts:40:5"]
+        });
+        let req: BridgeRequest =
+            serde_json::from_value(req_json.clone()).expect("decodes resolve_transcript_paths");
+        assert_eq!(serde_json::to_value(&req).expect("encodes"), req_json);
+
+        let resp_json = json!({
+            "matches": [
+                {
+                    "candidate": "notes.md",
+                    "best": {
+                        "rel_path": ".workspaces/a/notes.md",
+                        "abs_path": "/tmp/repo/.workspaces/a/notes.md",
+                        "source": "turn_write_target",
+                        "workspace": "a"
+                    },
+                    "alternatives": [
+                        {
+                            "rel_path": "notes.md",
+                            "abs_path": "/tmp/repo/notes.md",
+                            "source": "catalog"
+                        }
+                    ]
+                }
+            ]
+        });
+        let resp: ResolveTranscriptPathsResponse =
+            serde_json::from_value(resp_json.clone()).expect("decodes response");
+        assert_eq!(serde_json::to_value(&resp).expect("encodes"), resp_json);
     }
 }

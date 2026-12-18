@@ -612,6 +612,29 @@ function Job(p: DocumentProps) {
                         >
                       ).items
                     }
+                    onResolveFileLink={async ({ candidate }) => {
+                      try {
+                        const res = await p.client.call({
+                          type: "resolve_transcript_paths",
+                          session_key,
+                          candidates: [candidate],
+                        });
+                        const best = res.matches[0]?.best;
+                        if (best) {
+                          window.dispatchEvent(
+                            new CustomEvent("pt-open-file", {
+                              detail: {
+                                session_key,
+                                rel_path: best.rel_path,
+                                line: best.line ?? undefined,
+                              },
+                            }),
+                          );
+                        }
+                      } catch {
+                        // Ignore unresolvable or remote-unsupported links.
+                      }
+                    }}
                   />
                 }
               >

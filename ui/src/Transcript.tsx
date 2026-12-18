@@ -27,6 +27,7 @@ import type {
   ToolInvocationDetail,
 } from "./bridge-contract";
 import { openExternalUrl } from "./transport";
+import { linkifyTranscriptElement } from "./links";
 import { writeClipboard } from "./model";
 export { writeClipboard };
 
@@ -152,7 +153,10 @@ function highlightCodeElement(codeEl: HTMLElement, lang: string) {
   codeEl.append(frag);
 }
 
-export function Markdown(p: { text: string }) {
+export function Markdown(p: {
+  text: string;
+  onOpenFileLink?: (candidate: string) => void;
+}) {
   let root!: HTMLDivElement;
   let lastHtml = "__uninitialized__";
   const html = createMemo(() =>
@@ -305,6 +309,9 @@ export function Markdown(p: { text: string }) {
       head.append(langSpan, btn);
       wrap.append(head, pre);
     }
+    if (p.onOpenFileLink) {
+      linkifyTranscriptElement(root);
+    }
     if (savedSel) restoreTextSelection(savedSel);
   });
   return (
@@ -312,10 +319,27 @@ export function Markdown(p: { text: string }) {
       class="markdown"
       ref={root}
       onClick={(e) => {
+        const fileLink = (e.target as HTMLElement).closest<HTMLElement>(
+          "[data-file-link]",
+        );
+        if (fileLink) {
+          e.preventDefault();
+          e.stopPropagation();
+          const sel = typeof getSelection === "function" ? getSelection() : null;
+          if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+            return;
+          }
+          const candidate = fileLink.dataset.fileLink;
+          if (candidate && p.onOpenFileLink) {
+            p.onOpenFileLink(candidate);
+          }
+          return;
+        }
         const a = (e.target as HTMLElement).closest("a");
         if (a) {
           e.preventDefault();
-          if (a.href) openExternalUrl(a.href);
+          const href = a.getAttribute("href") || a.href;
+          if (href && /^https?:\/\//i.test(href)) openExternalUrl(href);
         }
       }}
     />
@@ -344,6 +368,7 @@ function SmoothMarkdown(p: {
   text: () => string;
   live: () => boolean;
   animateInitial?: () => boolean;
+  onOpenFileLink?: (candidate: string) => void;
 }) {
   const initial = p.text();
   const canAnimateMount =
@@ -429,7 +454,7 @@ function SmoothMarkdown(p: {
   });
 
   onCleanup(stopAnim);
-  return <Markdown text={displayed()} />;
+  return <Markdown text={displayed()} onOpenFileLink={p.onOpenFileLink} />;
 }
 
 export function Json(p: { value: unknown }) {
@@ -749,6 +774,7 @@ function TurnView(p: {
   findRevealPrompt: () => boolean;
   findOpenIds: () => ReadonlySet<string>;
   animateLiveMounts: () => boolean;
+  onOpenFileLink?: (candidate: string) => void;
   rewind?: (target: string) => Promise<void>;
 }) {
   const state = () => p.t().completion.state;
@@ -1048,6 +1074,7 @@ function TurnView(p: {
                   text={
                     p.t().pre_answer_prose[Number(itemKey.slice(6))] || ""
                   }
+                  onOpenFileLink={p.onOpenFileLink}
                 />
               ) : (
                 <Group
@@ -1095,6 +1122,7 @@ function TurnView(p: {
                   text={() => p.t().pre_answer_prose[idx] || ""}
                   live={inProg}
                   animateInitial={p.animateLiveMounts}
+                  onOpenFileLink={p.onOpenFileLink}
                 />
               )}
             </For>
@@ -1109,6 +1137,7 @@ function TurnView(p: {
                 text={text}
                 live={inProg}
                 animateInitial={p.animateLiveMounts}
+                onOpenFileLink={p.onOpenFileLink}
               />
             </div>
             <div class="msg-meta answer-meta" data-ui-control>
@@ -1137,7 +1166,7 @@ function TurnView(p: {
 }
 
 type DisplayEntry =
-  | { kind: "turn"; turn: Turn; notices: Marker[] }
+  | { kind: "turn"; turn: Turn; turnIndex: number; notices: Marker[] }
   | { kind: "context_only"; notices: Marker[] }
   | { kind: "marker"; marker: Marker }
   | {
@@ -1161,6 +1190,11 @@ function clearFindHighlights() {
 export function Transcript(p: {
   sessionKey?: string;
   items: TranscriptItem[];
+  onResolveFileLink?: (req: {
+    candidate: string;
+    turnIndex?: number;
+    promptId?: string;
+  }) => Promise<void> | void;
   rewind?: (id: string) => Promise<void>;
   children?: JSX.Element;
 }) {
@@ -1363,6 +1397,7 @@ export function Transcript(p: {
     const noticesByTurn = new Map<string, Marker[]>();
     let pendingNotices: Marker[] = [];
     let lastTurnId: string | undefined;
+    let turnIndex = 0;
 
     for (const item of p.items) {
       if (item.kind === "turn") {
@@ -1374,7 +1409,8 @@ export function Transcript(p: {
         noticesByTurn.set(item.turn_id, list);
         const k = "turn:" + item.turn_id;
         keys.push(k);
-        map.set(k, { kind: "turn", turn: item, notices: list });
+        map.set(k, { kind: "turn", turn: item, turnIndex, notices: list });
+        turnIndex += 1;
         lastTurnId = item.turn_id;
       } else if (
         item.kind === "lifecycle_marker" &&
@@ -2006,6 +2042,22 @@ export function Transcript(p: {
                         }
                         findOpenIds={() => findReveals().openIds}
                         animateLiveMounts={canAnimateLiveMount}
+                        onOpenFileLink={
+                          p.onResolveFileLink
+                            ? (candidate) => {
+                                const cur = e() as Extract<
+                                  DisplayEntry,
+                                  { kind: "turn" }
+                                >;
+                                void p.onResolveFileLink?.({
+                                  candidate,
+                                  turnIndex: cur.turnIndex,
+                                  promptId:
+                                    cur.turn.prompt_id ?? cur.turn.turn_id,
+                                });
+                              }
+                            : undefined
+                        }
                         rewind={p.rewind}
                       />
                     ) : e().kind === "context_only" ? (

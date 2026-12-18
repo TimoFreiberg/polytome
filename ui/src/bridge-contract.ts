@@ -579,6 +579,36 @@ export interface SessionEvidenceResponse {
   entries: EvidenceEntry[];
 }
 
+export type FileLinkSource =
+  | "explicit"
+  | "turn_write_target"
+  | "session_evidence"
+  | "catalog"
+  | "workspace_fallback"
+  | "deleted_diff_preview";
+
+export interface ResolvedFileTarget {
+  rel_path: string;
+  abs_path: string;
+  line?: number | null;
+  col?: number | null;
+  source: FileLinkSource;
+  workspace?: string | null;
+}
+
+export interface ResolvedTranscriptPath {
+  candidate: string;
+  best?: ResolvedFileTarget | null;
+  alternatives: ResolvedFileTarget[];
+  fallback_banner?: string | null;
+  deleted_workspace?: string | null;
+  retained_diff_preview?: DiffPreviewSummary | null;
+}
+
+export interface ResolveTranscriptPathsResponse {
+  matches: ResolvedTranscriptPath[];
+}
+
 export interface ClientStoreSnapshot {
   /** Keyed by session_key -> serialized composer text + ReferencePill snapshots */
   prompt_drafts: Record<string, unknown>;
@@ -931,6 +961,15 @@ export type BridgeRequest =
   | {
       type: "session_evidence";
       session_key: SessionKey;
+    }
+  | {
+      type: "resolve_transcript_paths";
+      session_key?: SessionKey;
+      host_id?: HostId;
+      project_root?: string;
+      turn_index?: number;
+      prompt_id?: string;
+      candidates: string[];
     };
 
 export type BridgeEvent =

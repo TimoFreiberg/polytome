@@ -339,6 +339,18 @@ fn handle_admin(controller: &SimController, project_dir: &Path, line: &str) {
         Some("enqueue_file_tools_turn") => {
             controller.enqueue_scripted_turn(file_tools_turn(project_dir));
         }
+        Some("enqueue_prose_turn") => {
+            let prose = value
+                .get("prose")
+                .and_then(Value::as_str)
+                .unwrap_or("Done.");
+            controller.enqueue_scripted_turn(
+                ScriptedTurn::new()
+                    .with_final_prose(prose)
+                    .with_outcome("completed")
+                    .with_cache_warm_result(MODEL, "warm"),
+            );
+        }
         Some("add_job") => {
             let handle = value
                 .get("handle")

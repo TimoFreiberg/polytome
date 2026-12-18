@@ -3487,6 +3487,43 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 entries,
             })
         }
+        BridgeRequest::ResolveTranscriptPaths {
+            target,
+            turn_index,
+            prompt_id,
+            candidates,
+        } => {
+            let (host, root) = resolve_fs_host_and_root(inner, &target).await?;
+            let evidence = if let Some(session_key) = target.session_key.as_deref() {
+                let live_subscriber = inner
+                    .subscriptions
+                    .lock()
+                    .ok()
+                    .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+                if let Some(subscriber) = live_subscriber {
+                    subscriber.evidence()
+                } else {
+                    inner
+                        .store
+                        .lock()
+                        .map(|store| store.session_evidence(session_key))
+                        .unwrap_or_default()
+                }
+            } else {
+                Vec::new()
+            };
+            let resp = crate::file_links::resolve_transcript_paths(
+                &host,
+                &root,
+                &evidence,
+                turn_index,
+                prompt_id.as_deref(),
+                &candidates,
+            )
+            .await
+            .map_err(host_fs_error_to_rpc)?;
+            encode(resp)
+        }
     }
 }
 

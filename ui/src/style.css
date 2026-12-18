@@ -695,6 +695,39 @@ iframe {
 .markdown a {
   color: var(--link);
 }
+.markdown a.file-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  color: var(--link);
+  text-decoration: none;
+  border-bottom: 1px dotted color-mix(in srgb, var(--link) 45%, transparent);
+  cursor: pointer;
+}
+.markdown a.file-link:hover {
+  border-bottom-color: var(--link);
+}
+.markdown a.file-link-code {
+  border-bottom: none;
+}
+.markdown a.file-link-code code {
+  text-decoration: underline dotted color-mix(in srgb, var(--link) 45%, transparent);
+  text-underline-offset: 2px;
+}
+.markdown a.file-link-code:hover code {
+  text-decoration-color: var(--link);
+}
+.markdown .file-link-icon {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+.markdown .file-link-icon svg {
+  width: 12px;
+  height: 12px;
+}
 .markdown code {
   color: var(--code-inline);
 }

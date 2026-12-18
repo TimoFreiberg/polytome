@@ -11,6 +11,7 @@ import type {
   JjDiffDocument,
   JobSummary,
   ProjectCandidateEntry,
+  ResolveTranscriptPathsResponse,
   SessionCatalogState,
   SessionEvidenceResponse,
   SessionHeaderState,
@@ -354,6 +355,7 @@ export interface BridgeResponseMap {
   terminal_close: AckResponse;
   terminal_list: TerminalListResponse;
   session_evidence: SessionEvidenceResponse;
+  resolve_transcript_paths: ResolveTranscriptPathsResponse;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

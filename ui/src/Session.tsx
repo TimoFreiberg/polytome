@@ -144,6 +144,39 @@ export function SessionPane(p: {
                     <Transcript
                       sessionKey={session_key}
                       items={v().transcript}
+                      onResolveFileLink={async ({
+                        candidate,
+                        turnIndex,
+                        promptId,
+                      }) => {
+                        try {
+                          const summary = c.summary(session_key);
+                          const isDraft = session_key.startsWith("new:");
+                          const res = await c.call({
+                            type: "resolve_transcript_paths",
+                            ...(isDraft
+                              ? {
+                                  host_id: summary?.host_id ?? "local",
+                                  project_root:
+                                    v().header.project_cwd ||
+                                    v().header.cwd ||
+                                    summary?.project_path,
+                                }
+                              : { session_key }),
+                            turn_index: turnIndex,
+                            prompt_id: promptId,
+                            candidates: [candidate],
+                          });
+                          const best = res.matches[0]?.best;
+                          if (best) {
+                            p.api().openFile(best.rel_path, {
+                              line: best.line ?? undefined,
+                            });
+                          }
+                        } catch {
+                          // Ignore unresolvable or remote-unsupported links silently in E2.
+                        }
+                      }}
                       rewind={async (target_id) => {
                         await c.call({
                           type: "rewind_session",
