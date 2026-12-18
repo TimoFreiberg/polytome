@@ -15,6 +15,8 @@ export type PaneKind =
   | "plan"
   | "surface"
   | "todos"
+  | "file"
+  | "terminal"
   | "details";
 export type Pane = { id: string; kind: PaneKind; title: string; body?: string };
 export const conversation: Pane = {
@@ -59,7 +61,8 @@ export type SshHostInput = {
 export type ClientStoreNamespace =
   | "prompt_drafts"
   | "interview_drafts"
-  | "view_strips";
+  | "view_strips"
+  | "workbench_tabs";
 export type ArchiveOutcome = "stopping" | "stopped" | "restored";
 export type ArchiveSettledEvent =
   | { id: string; status: "stopped"; undoToken: string }

@@ -6,29 +6,43 @@ test.beforeEach(async ({ page }) => {
   await page.goto("/?demo");
   await expect(page.locator(".operator")).toContainText("startup");
 });
-test("columns, zoom, overview, restore layout", async ({ page: p }) => {
+test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", async ({
+  page: p,
+}) => {
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
   await p.getByTitle("Open startup.html").click();
-  await expect(p.locator(".drawer")).toHaveClass(/full/);
+  await expect(p.locator("[data-right-sidebar]")).toBeVisible();
+  await expect(p.locator('[data-tab-id="report"]')).toHaveClass(/active/);
+
+  // Collapse and re-expand via topbar right-sidebar toggle.
   await p.locator("[data-toggle-drawer]").click();
-  await expect(p.locator(".drawer")).not.toHaveClass(/full/);
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
   await p.locator("[data-toggle-drawer]").click();
-  await expect(p.locator(".drawer")).toHaveClass(/full/);
+  await expect(p.locator("[data-right-sidebar]")).toBeVisible();
+
+  // Open a second tab; main conversation stays center and right sidebar hosts tabs.
   await p.getByTitle("Open loader.rs").click();
-  await expect(p.locator(".pane")).toHaveCount(3);
-  expect(
-    await p.locator(".strip").evaluate((n) => n.scrollWidth > n.clientWidth),
-  ).toBe(true);
-  await p.getByTitle("Maximize pane").last().click();
-  await expect(p.locator(".pane:visible")).toHaveCount(1);
-  await p.keyboard.press("Escape");
-  await p.getByTitle("Pane overview").first().click();
-  await p.getByTitle("Move left").last().click();
-  await p.getByRole("dialog").getByText("loader.rs").click();
+  await expect(p.locator(".rs-tab")).toHaveCount(2);
+  await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
+  await expect(p.locator('[data-pane="review"]')).toBeVisible();
+
+  // Navigate tabs via nextPane / prevPane shortcuts.
+  await p.keyboard.press("Meta+Alt+ArrowLeft");
+  await expect(p.locator('[data-tab-id="report"]')).toHaveClass(/active/);
+  await p.keyboard.press("Meta+Alt+ArrowRight");
+  await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
+
+  // Reload restores persisted open tabs and active tab.
   await p.reload();
-  await expect(p.locator(".pane").nth(1)).toHaveAttribute(
-    "data-pane",
-    "review",
-  );
+  await expect(p.locator("[data-right-sidebar]")).toBeVisible();
+  await expect(p.locator(".rs-tab")).toHaveCount(2);
+  await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
+
+  // Closing all tabs collapses the right sidebar.
+  await p.locator('[data-tab-close="review"]').click();
+  await expect(p.locator('[data-tab-id="report"]')).toHaveClass(/active/);
+  await p.locator('[data-tab-close="report"]').click();
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
 });
 test("active archive rejects rapid repeat, allows deliberate confirmation and undo", async ({
   page: p,

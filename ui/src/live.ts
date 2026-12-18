@@ -233,6 +233,8 @@ function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
   }
   for (const [key, value] of Object.entries(store.view_strips ?? {}))
     writeIfAbsent("pt:layout:" + key, value);
+  for (const [key, value] of Object.entries(store.workbench_tabs ?? {}))
+    writeIfAbsent("pt:workbench:" + key, value);
   const preferences = store.preferences;
   if (preferences) {
     if (preferences.theme_id)

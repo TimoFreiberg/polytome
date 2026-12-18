@@ -511,6 +511,29 @@ export interface ProjectCandidateEntry {
   last_used_at_ms: number;
 }
 
+export type WorkbenchTabKind =
+  | "job"
+  | "subagent"
+  | "diff"
+  | "artifact"
+  | "plan"
+  | "todos"
+  | "file"
+  | "terminal";
+
+export interface WorkbenchTabState {
+  id: string;
+  kind: WorkbenchTabKind;
+  title: string;
+  scroll_top: number;
+}
+
+export interface SessionWorkbenchState {
+  open: boolean;
+  active_tab_id?: string | null;
+  tabs: WorkbenchTabState[];
+}
+
 export interface ClientStoreSnapshot {
   /** Keyed by session_key -> serialized composer text + ReferencePill snapshots */
   prompt_drafts: Record<string, unknown>;
@@ -518,6 +541,8 @@ export interface ClientStoreSnapshot {
   interview_drafts: Record<string, unknown>;
   /** Keyed by session_key -> open horizontal view strip descriptors & scroll anchors */
   view_strips: Record<string, unknown>;
+  /** Keyed by session_key -> right-sidebar tabbed workbench state & scroll anchors */
+  workbench_tabs?: Record<string, unknown>;
   preferences: {
     theme_id?: string;
     theme_variant?: string;
@@ -761,7 +786,7 @@ export type BridgeRequest =
     }
   | {
       type: "put_client_store_entry";
-      namespace: "prompt_drafts" | "interview_drafts" | "view_strips";
+      namespace: "prompt_drafts" | "interview_drafts" | "view_strips" | "workbench_tabs";
       key: string;
       value: unknown | null;
     }

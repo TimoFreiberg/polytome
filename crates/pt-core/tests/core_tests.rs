@@ -290,6 +290,19 @@ async fn bootstrap_streaming_and_durable_client_store() {
         }))
         .await;
     assert_eq!(expect_ok(&remove_null)["saved"], true);
+    let wb = core
+        .rpc(json!({
+            "type": "put_client_store_entry",
+            "namespace": "workbench_tabs",
+            "key": "local:0simcore1",
+            "value": {
+                "open": true,
+                "active_tab_id": "jj",
+                "tabs": [{ "id": "jj", "kind": "diff", "title": "JJ diff", "scroll_top": 88.0 }]
+            }
+        }))
+        .await;
+    assert_eq!(expect_ok(&wb)["saved"], true);
     let save = core
         .rpc(json!({
             "type": "save_preferences",
@@ -324,6 +337,14 @@ async fn bootstrap_streaming_and_durable_client_store() {
         "keep me"
     );
     assert!(boot2["client_store"]["view_strips"].get("temp").is_none());
+    assert_eq!(
+        boot2["client_store"]["workbench_tabs"]["local:0simcore1"]["active_tab_id"],
+        "jj"
+    );
+    assert_eq!(
+        boot2["client_store"]["workbench_tabs"]["local:0simcore1"]["tabs"][0]["scroll_top"],
+        88.0
+    );
     assert_eq!(boot2["client_store"]["preferences"]["theme_id"], "copper");
     assert_eq!(
         boot2["client_store"]["preferences"]["keymap_overrides"]["annotate"][0],

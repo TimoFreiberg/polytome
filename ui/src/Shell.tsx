@@ -71,7 +71,7 @@ import {
   writeClipboard,
 } from "./model";
 import { hasUnsentDraft, type DraftPayload } from "./drafts";
-import { Strip, type StripActions } from "./Strip";
+import { Workbench, type StripActions } from "./Workbench";
 type ThemeVariantPref = "auto" | "dark" | "light";
 type ThemeOption = {
   id: string;
@@ -329,7 +329,7 @@ export function Shell(p: {
   }
   const [navStack, setNavStack] = createSignal<string[]>([]),
     [navIndex, setNavIndex] = createSignal(-1),
-    [rightDrawerOpen, setRightDrawerOpen] = createSignal(true);
+    [rightDrawerOpen, setRightDrawerOpen] = createSignal(false);
   let modalReturnEl: HTMLElement | null = null,
     modalReturnRange: Range | null = null,
     api: StripActions,
@@ -1665,12 +1665,12 @@ export function Shell(p: {
         }
       >
         {(sid) => (
-          <Strip
+          <Workbench
             session={c.sessions().find((x) => x.id === sid)!}
             client={c}
             register={(a) => (api = a)}
             renderPane={(pane) => p.render(current()!, pane, () => api)}
-            onDrawerChange={setRightDrawerOpen}
+            onSidebarOpenChange={setRightDrawerOpen}
           />
         )}
       </Show>

@@ -27,6 +27,51 @@ const savedPaneScroll = new Map<
   { top: number; follow: boolean }
 >();
 
+type PaneScrollListener = (
+  sessionKey: string,
+  paneId: string,
+  scrollTop: number,
+) => void;
+const scrollListeners = new Set<PaneScrollListener>();
+
+export function seedPaneScroll(
+  sessionKey: string,
+  paneId: string,
+  scrollTop: number,
+) {
+  if (!(scrollTop > 0)) return;
+  const baseKey = `${sessionKey}\0${paneId}`;
+  if (!savedPaneScroll.has(baseKey)) {
+    savedPaneScroll.set(baseKey, { top: scrollTop, follow: false });
+  }
+  if (paneId.startsWith("job:")) {
+    const stdoutKey = `${baseKey}:stdout`;
+    if (!savedPaneScroll.has(stdoutKey)) {
+      savedPaneScroll.set(stdoutKey, { top: scrollTop, follow: false });
+    }
+  }
+}
+
+export function subscribePaneScroll(listener: PaneScrollListener): () => void {
+  scrollListeners.add(listener);
+  return () => {
+    scrollListeners.delete(listener);
+  };
+}
+
+function notifyPaneScroll(key: string, top: number) {
+  const sep = key.indexOf("\0");
+  if (sep <= 0) return;
+  const sessionKey = key.slice(0, sep);
+  let paneId = key.slice(sep + 1);
+  if (paneId.endsWith(":stdout") || paneId.endsWith(":stderr")) {
+    paneId = paneId.slice(0, paneId.lastIndexOf(":"));
+  }
+  for (const listener of scrollListeners) {
+    listener(sessionKey, paneId, top);
+  }
+}
+
 function usePaneScrollMemory(
   getEl: () => HTMLElement | undefined,
   getKey: () => string,
@@ -57,12 +102,19 @@ function usePaneScrollMemory(
       lockedTop = null;
     };
     const onScroll = () => {
-      if (lockedTop !== null && Math.abs(el.scrollTop - lockedTop) > 4) {
-        lockedTop = null;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (lockedTop !== null) {
+        if (maxScroll < lockedTop - 2) {
+          return;
+        }
+        if (Math.abs(el.scrollTop - lockedTop) > 4) {
+          lockedTop = null;
+        }
       }
       const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
       follow = autoFollowDefault ? atBottom : false;
       savedPaneScroll.set(key, { top: el.scrollTop, follow });
+      notifyPaneScroll(key, el.scrollTop);
     };
     const observer = new ResizeObserver(() => {
       if (lockedTop !== null) {
@@ -120,7 +172,8 @@ function Diff(p: DocumentProps) {
   }
   return (
     <div class="scroll document" ref={scroller}>
-      <form class="row" onSubmit={submit}>
+      <div class="doc-inner">
+        <form class="row" onSubmit={submit}>
         <input
           class="mono jj-rev-input"
           aria-label="JJ revision or range"
@@ -290,6 +343,7 @@ function Diff(p: DocumentProps) {
           )}
         </Show>
       </Show>
+      </div>
     </div>
   );
 }
@@ -316,11 +370,18 @@ function JobOutputScroller(p: {
       lockedTop = null;
     };
     const onScroll = () => {
-      if (lockedTop !== null && Math.abs(preEl.scrollTop - lockedTop) > 4) {
-        lockedTop = null;
+      const maxScroll = Math.max(0, preEl.scrollHeight - preEl.clientHeight);
+      if (lockedTop !== null) {
+        if (maxScroll < lockedTop - 2) {
+          return;
+        }
+        if (Math.abs(preEl.scrollTop - lockedTop) > 4) {
+          lockedTop = null;
+        }
       }
       follow = preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight < 36;
       savedPaneScroll.set(p.scrollKey, { top: preEl.scrollTop, follow });
+      notifyPaneScroll(p.scrollKey, preEl.scrollTop);
     };
     const observer = new ResizeObserver(() => {
       if (lockedTop !== null) {
@@ -547,10 +608,12 @@ function Artifact(p: DocumentProps) {
         frameEl.dataset.nonce &&
         e.data.frame_nonce === frameEl.dataset.nonce
       ) {
+        const top = Number(e.data.top) || 0;
         savedPaneScroll.set(scrollKey, {
-          top: Number(e.data.top) || 0,
+          top,
           follow: !!e.data.follow,
         });
+        notifyPaneScroll(scrollKey, top);
       }
     };
     window.addEventListener("message", onMessage);
@@ -606,7 +669,9 @@ function PlanDoc(p: DocumentProps) {
   );
   return (
     <div class="scroll document" ref={scroller} data-origin="Active plan">
-      <Markdown text={p.view.attached.active_plan?.content || ""} />
+      <div class="doc-inner">
+        <Markdown text={p.view.attached.active_plan?.content || ""} />
+      </div>
     </div>
   );
 }
@@ -620,13 +685,15 @@ function TodosDoc(p: DocumentProps) {
   );
   return (
     <div class="scroll document" ref={scroller}>
-      <For each={p.view.attached.todos}>
-        {(t) => (
-          <p data-origin={"Todo " + t.id}>
-            {t.title} · {t.status}
-          </p>
-        )}
-      </For>
+      <div class="doc-inner">
+        <For each={p.view.attached.todos}>
+          {(t) => (
+            <p data-origin={"Todo " + t.id}>
+              {t.title} · {t.status}
+            </p>
+          )}
+        </For>
+      </div>
     </div>
   );
 }
@@ -645,6 +712,10 @@ export function Document(p: DocumentProps) {
     case "surface":
     case "artifact":
       return <Artifact {...p} />;
+    case "file":
+      return <div class="document muted">File viewer coming soon ({p.pane.title})</div>;
+    case "terminal":
+      return <div class="document muted">Integrated terminal coming soon ({p.pane.title})</div>;
     default:
       return <Json value={p.pane} />;
   }

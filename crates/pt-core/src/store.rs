@@ -91,6 +91,7 @@ impl ClientStore {
             ClientStoreNamespace::PromptDrafts => &mut self.snapshot.prompt_drafts,
             ClientStoreNamespace::InterviewDrafts => &mut self.snapshot.interview_drafts,
             ClientStoreNamespace::ViewStrips => &mut self.snapshot.view_strips,
+            ClientStoreNamespace::WorkbenchTabs => &mut self.snapshot.workbench_tabs,
         };
         match value {
             Some(value) => {
@@ -302,5 +303,57 @@ impl SidebarMembershipStore {
         let bytes = serde_json::to_vec_pretty(&self.snapshot)
             .context("serialize sidebar membership snapshot")?;
         atomic_write_0600(&self.path, "sidebar membership", &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn client_store_loads_legacy_json_without_workbench_tabs_and_persists_new_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-compat-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let legacy = json!({
+            "prompt_drafts": { "local:abc": { "text": "hello" } },
+            "interview_drafts": {},
+            "view_strips": { "local:abc": { "ids": ["chat"], "widths": {} } },
+            "preferences": { "theme_id": "default" }
+        });
+        std::fs::write(
+            dir.join("client-store.json"),
+            serde_json::to_vec_pretty(&legacy).expect("serialize legacy"),
+        )
+        .expect("write legacy store");
+
+        let mut store = ClientStore::load(&dir).expect("load legacy client store");
+        assert!(store.snapshot().workbench_tabs.is_empty());
+        assert_eq!(
+            store.snapshot().prompt_drafts["local:abc"]["text"],
+            "hello"
+        );
+
+        store
+            .put_entry(
+                ClientStoreNamespace::WorkbenchTabs,
+                "local:abc".to_string(),
+                Some(json!({
+                    "open": true,
+                    "active_tab_id": "jj",
+                    "tabs": [{ "id": "jj", "kind": "diff", "title": "JJ diff", "scroll_top": 42 }]
+                })),
+            )
+            .expect("persist workbench_tabs");
+
+        let reloaded = ClientStore::load(&dir).expect("reload store");
+        assert_eq!(
+            reloaded.snapshot().workbench_tabs["local:abc"]["active_tab_id"],
+            "jj"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

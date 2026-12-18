@@ -339,6 +339,25 @@ fn handle_admin(controller: &SimController, project_dir: &Path, line: &str) {
         Some("enqueue_file_tools_turn") => {
             controller.enqueue_scripted_turn(file_tools_turn(project_dir));
         }
+        Some("add_job") => {
+            let handle = value
+                .get("handle")
+                .and_then(Value::as_str)
+                .unwrap_or("job-1");
+            let kind = value
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("shell");
+            let status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let stdout = value
+                .get("stdout")
+                .and_then(Value::as_str)
+                .unwrap_or("ok\n");
+            controller.add_job(handle, kind, status, stdout);
+        }
         Some("emit_unknown_event") => {
             controller.emit_raw_daemon_event_json(json!({
                 "type": "future_telemetry_ping_v2",

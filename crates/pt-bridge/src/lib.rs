@@ -1050,6 +1050,38 @@ pub struct PartialClientPreferences {
     pub recent_projects: Option<Vec<RecentProjectEntry>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchTabKind {
+    Job,
+    Subagent,
+    Diff,
+    Artifact,
+    Plan,
+    Todos,
+    File,
+    Terminal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkbenchTabState {
+    pub id: String,
+    pub kind: WorkbenchTabKind,
+    pub title: String,
+    #[serde(default)]
+    pub scroll_top: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionWorkbenchState {
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
+    #[serde(default)]
+    pub tabs: Vec<WorkbenchTabState>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ClientStoreSnapshot {
     #[serde(default)]
@@ -1058,6 +1090,8 @@ pub struct ClientStoreSnapshot {
     pub interview_drafts: BTreeMap<String, Value>,
     #[serde(default)]
     pub view_strips: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub workbench_tabs: BTreeMap<String, Value>,
     #[serde(default)]
     pub preferences: ClientPreferences,
 }
@@ -1138,6 +1172,7 @@ pub enum ClientStoreNamespace {
     PromptDrafts,
     InterviewDrafts,
     ViewStrips,
+    WorkbenchTabs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2375,5 +2410,43 @@ mod tests {
             assert_eq!(decoded, frame);
             assert_eq!(decoded.seq(), frame.seq());
         }
+    }
+
+    #[test]
+    fn workbench_tabs_namespace_and_backward_compat_store_roundtrip() {
+        let req_json = json!({
+            "type": "put_client_store_entry",
+            "namespace": "workbench_tabs",
+            "key": "local:0ge5z3-crate",
+            "value": {
+                "open": true,
+                "active_tab_id": "jj",
+                "tabs": [
+                    { "id": "jj", "kind": "diff", "title": "JJ diff", "scroll_top": 120.5 },
+                    { "id": "file:art-1", "kind": "artifact", "title": "report.html", "scroll_top": 0.0 }
+                ]
+            }
+        });
+        let req: BridgeRequest =
+            serde_json::from_value(req_json.clone()).expect("decodes workbench_tabs request");
+        assert_eq!(serde_json::to_value(&req).expect("encodes"), req_json);
+
+        let wb: SessionWorkbenchState = serde_json::from_value(req_json["value"].clone())
+            .expect("decodes SessionWorkbenchState");
+        assert!(wb.open);
+        assert_eq!(wb.active_tab_id.as_deref(), Some("jj"));
+        assert_eq!(wb.tabs.len(), 2);
+        assert_eq!(wb.tabs[0].kind, WorkbenchTabKind::Diff);
+
+        // Legacy client-store.json without `workbench_tabs` loads cleanly with default empty map.
+        let legacy_store = json!({
+            "prompt_drafts": {},
+            "interview_drafts": {},
+            "view_strips": {},
+            "preferences": {}
+        });
+        let snap: ClientStoreSnapshot =
+            serde_json::from_value(legacy_store).expect("decodes legacy ClientStoreSnapshot");
+        assert!(snap.workbench_tabs.is_empty());
     }
 }
