@@ -37,6 +37,7 @@ import {
   setHtmlSourceMode,
   subscribePaneScroll,
 } from "./Documents";
+import { setDiffFilterRequest } from "./DiffViewer";
 import {
   MAX_CLOSED_TABS,
   RightSidebar,
@@ -55,6 +56,12 @@ export type WorkbenchActions = {
       resolution?: ResolvedTranscriptPath | null;
     },
   ) => void;
+  openDiff: (opts?: {
+    filterPaths?: string[];
+    filterBanner?: string;
+    workspace?: string | null;
+    pin?: boolean;
+  }) => void;
   pinTab: (tabId: string) => void;
   pinActiveTab: () => void;
   reopenClosedTab: () => boolean;
@@ -299,6 +306,25 @@ export function Workbench(p: {
     }
     openPane(
       { id, kind: openAsArtifact ? "artifact" : "file", title },
+      { pin: opts?.pin },
+    );
+  }
+
+  function openDiff(opts?: {
+    filterPaths?: string[];
+    filterBanner?: string;
+    workspace?: string | null;
+    pin?: boolean;
+  }) {
+    if (opts?.filterPaths && opts.filterPaths.length > 0) {
+      setDiffFilterRequest(sessionId, {
+        paths: opts.filterPaths,
+        banner: opts.filterBanner ?? "Working copy · may include other edits",
+        workspace: opts.workspace ?? null,
+      });
+    }
+    openPane(
+      { id: "jj", kind: "diff", title: "JJ diff" },
       { pin: opts?.pin },
     );
   }
@@ -636,6 +662,7 @@ export function Workbench(p: {
     p.register({
       open: (pane, opts) => openPane(pane, opts),
       openFile,
+      openDiff,
       pinTab,
       pinActiveTab,
       reopenClosedTab,

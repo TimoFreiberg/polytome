@@ -22,6 +22,8 @@ import {
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import type {
+  DiffPreviewSummary,
+  EvidenceEntry,
   TranscriptItem,
   DeterministicActivityGroup,
   ToolInvocationDetail,
@@ -765,9 +767,316 @@ function Group(p: {
 const LONG_PROMPT_CHAR_THRESHOLD = 560;
 const LONG_PROMPT_LINE_THRESHOLD = 10;
 
+type TurnEditKind = "write" | "edit" | "delete";
+
+type TurnEditFile = {
+  absPath: string;
+  relPath: string;
+  displayPath: string;
+  workspace: string | null;
+  kind: TurnEditKind;
+  addedLines: number;
+  removedLines: number;
+  hasCounts: boolean;
+  previews: DiffPreviewSummary[];
+};
+
+function toRepoRelative(
+  absPath: string,
+  projectPath?: string,
+): { relPath: string; displayPath: string; workspace: string | null } {
+  const normRoot = projectPath?.replace(/\/+$/, "") || "";
+  const relPath =
+    normRoot && absPath.startsWith(`${normRoot}/`)
+      ? absPath.slice(normRoot.length + 1)
+      : absPath;
+  if (relPath.startsWith(".workspaces/")) {
+    const rest = relPath.slice(".workspaces/".length);
+    const slash = rest.indexOf("/");
+    if (slash > 0) {
+      return {
+        relPath,
+        workspace: rest.slice(0, slash),
+        displayPath: rest.slice(slash + 1),
+      };
+    }
+  }
+  return { relPath, displayPath: relPath, workspace: null };
+}
+
+function buildTurnEdits(
+  entries: EvidenceEntry[],
+  projectPath?: string,
+): TurnEditFile[] {
+  const byPath = new Map<string, TurnEditFile>();
+  const seenCallsByPath = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    if (
+      entry.kind !== "write" &&
+      entry.kind !== "edit" &&
+      entry.kind !== "delete"
+    ) {
+      continue;
+    }
+    let item = byPath.get(entry.abs_path);
+    if (!item) {
+      const { relPath, displayPath, workspace } = toRepoRelative(
+        entry.abs_path,
+        projectPath,
+      );
+      item = {
+        absPath: entry.abs_path,
+        relPath,
+        displayPath,
+        workspace,
+        kind: entry.kind,
+        addedLines: 0,
+        removedLines: 0,
+        hasCounts: false,
+        previews: [],
+      };
+      byPath.set(entry.abs_path, item);
+    } else {
+      item.kind = entry.kind;
+    }
+    const preview = entry.diff_preview;
+    if (preview) {
+      let dup = false;
+      if (entry.call_id) {
+        const callKey = `${entry.subagent_id ?? ""}\0${entry.call_id}`;
+        let seen = seenCallsByPath.get(entry.abs_path);
+        if (!seen) {
+          seen = new Set<string>();
+          seenCallsByPath.set(entry.abs_path, seen);
+        }
+        if (seen.has(callKey)) {
+          dup = true;
+        } else {
+          seen.add(callKey);
+        }
+      }
+      if (!dup) {
+        item.previews.push(preview);
+        item.addedLines += preview.added_lines;
+        item.removedLines += preview.removed_lines;
+        item.hasCounts = true;
+      }
+    }
+  }
+  return Array.from(byPath.values());
+}
+
+function chooseDiffWorkspace(files: TurnEditFile[]): string | null {
+  const counts = new Map<string, number>();
+  for (const f of files) {
+    const key = f.workspace ?? "";
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  let bestKey = "";
+  let bestCount = -1;
+  for (const [key, count] of counts.entries()) {
+    if (
+      count > bestCount ||
+      (count === bestCount &&
+        (key === "" || (bestKey !== "" && key.localeCompare(bestKey) < 0)))
+    ) {
+      bestKey = key;
+      bestCount = count;
+    }
+  }
+  return bestKey || null;
+}
+
+function editKindBadge(kind: TurnEditKind): {
+  code: "W" | "E" | "D";
+  label: string;
+  cls: "added" | "modified" | "deleted";
+} {
+  if (kind === "write") return { code: "W", label: "Created", cls: "added" };
+  if (kind === "delete") return { code: "D", label: "Deleted", cls: "deleted" };
+  return { code: "E", label: "Edited", cls: "modified" };
+}
+
+function TurnEditsCard(p: {
+  files: () => TurnEditFile[];
+  onOpenFile?: (absPath: string) => void;
+  onViewWorkingCopyDiff?: (req: {
+    paths: string[];
+    workspace: string | null;
+  }) => void;
+}) {
+  const [open, setOpen] = createSignal(false);
+  const totals = createMemo(() => {
+    let added = 0;
+    let removed = 0;
+    let hasCounts = false;
+    for (const f of p.files()) {
+      if (f.hasCounts) {
+        added += f.addedLines;
+        removed += f.removedLines;
+        hasCounts = true;
+      }
+    }
+    return { added, removed, hasCounts };
+  });
+
+  return (
+    <div
+      class="turn-edits-card"
+      data-turn-edits-card
+      data-turn-edits-expanded={open() ? "true" : "false"}
+      data-ui-control
+    >
+      <div class="turn-edits-head">
+        <button
+          type="button"
+          class="turn-edits-toggle"
+          data-turn-edits-toggle
+          aria-expanded={open()}
+          onClick={() => setOpen(!open())}
+        >
+          <Show when={open()} fallback={<ChevronRight class="disclosure" />}>
+            <ChevronDown class="disclosure" />
+          </Show>
+          <span class="turn-edits-summary">
+            Edited {p.files().length}{" "}
+            {p.files().length === 1 ? "file" : "files"} (via tools)
+          </span>
+          <Show when={totals().hasCounts}>
+            <span class="diff-counts mono" data-turn-edits-counts>
+              <span class="diff-add">+{totals().added}</span>{" "}
+              <span class="diff-del">−{totals().removed}</span>
+            </span>
+          </Show>
+          <span class="turn-edits-note muted">Shell edits excluded</span>
+        </button>
+        <Show when={p.onViewWorkingCopyDiff}>
+          <button
+            type="button"
+            class="turn-edits-wc-btn"
+            data-view-wc-diff
+            onClick={(ev) => {
+              ev.stopPropagation();
+              const list = p.files();
+              p.onViewWorkingCopyDiff?.({
+                paths: list.map((f) => f.relPath),
+                workspace: chooseDiffWorkspace(list),
+              });
+            }}
+          >
+            View working-copy diff
+          </button>
+        </Show>
+      </div>
+      <Show when={open()}>
+        <ul class="turn-edits-list" data-turn-edits-list>
+          <For each={p.files()}>
+            {(file) => {
+              const badge = editKindBadge(file.kind);
+              return (
+                <li
+                  class="turn-edit-item"
+                  data-turn-edit-file={file.relPath}
+                  data-turn-edit-kind={file.kind}
+                >
+                  <div class="turn-edit-row">
+                    <span
+                      class={`diff-status ${badge.cls}`}
+                      title={badge.label}
+                      aria-label={badge.label}
+                    >
+                      {badge.code}
+                    </span>
+                    <button
+                      type="button"
+                      class="turn-edit-link mono truncate"
+                      data-turn-edit-open={file.relPath}
+                      title={file.relPath}
+                      onClick={() => p.onOpenFile?.(file.absPath)}
+                    >
+                      {file.displayPath}
+                    </button>
+                    <Show when={file.workspace}>
+                      {(ws) => (
+                        <span
+                          class="file-ws-badge mono"
+                          data-workspace-badge={ws()}
+                        >
+                          .workspaces/{ws()}
+                        </span>
+                      )}
+                    </Show>
+                    <Show when={file.hasCounts}>
+                      <span class="diff-counts mono">
+                        <span class="diff-add">+{file.addedLines}</span>{" "}
+                        <span class="diff-del">−{file.removedLines}</span>
+                      </span>
+                    </Show>
+                  </div>
+                  <Show when={file.previews.length > 0}>
+                    <div class="turn-edit-previews">
+                      <For each={file.previews}>
+                        {(preview) => (
+                          <div
+                            class="turn-edit-preview"
+                            data-turn-edit-preview={file.relPath}
+                          >
+                            <pre class="retained-diff-lines mono">
+                              <For each={preview.lines}>
+                                {(line) => {
+                                  if (line.kind === "hunk") {
+                                    return (
+                                      <div class="diff-line hunk muted">
+                                        @@ -{line.old_start},{line.old_len} +
+                                        {line.new_start},{line.new_len} @@
+                                      </div>
+                                    );
+                                  }
+                                  const cls =
+                                    line.kind === "added"
+                                      ? "add"
+                                      : line.kind === "removed"
+                                        ? "del"
+                                        : "ctx";
+                                  const sign =
+                                    line.kind === "added"
+                                      ? "+"
+                                      : line.kind === "removed"
+                                        ? "-"
+                                        : " ";
+                                  return (
+                                    <div class={`diff-line ${cls}`}>
+                                      <span class="sign">{sign}</span>
+                                      <span class="diff-text">{line.text}</span>
+                                    </div>
+                                  );
+                                }}
+                              </For>
+                            </pre>
+                            <Show when={preview.omitted_line_count > 0}>
+                              <p class="muted retained-diff-omitted">
+                                … {preview.omitted_line_count} more lines omitted
+                              </p>
+                            </Show>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                </li>
+              );
+            }}
+          </For>
+        </ul>
+      </Show>
+    </div>
+  );
+}
+
 function TurnView(p: {
   t: () => Turn;
   notices: () => Marker[];
+  editedFiles: () => TurnEditFile[];
   expanded: () => boolean;
   setExpanded: (v: boolean) => void;
   findRevealActivity: () => boolean;
@@ -775,6 +1084,10 @@ function TurnView(p: {
   findOpenIds: () => ReadonlySet<string>;
   animateLiveMounts: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
+  onViewWorkingCopyDiff?: (req: {
+    paths: string[];
+    workspace: string | null;
+  }) => void;
   rewind?: (target: string) => Promise<void>;
 }) {
   const state = () => p.t().completion.state;
@@ -1161,6 +1474,13 @@ function TurnView(p: {
           </div>
         )}
       </Show>
+      <Show when={done() && p.editedFiles().length > 0}>
+        <TurnEditsCard
+          files={p.editedFiles}
+          onOpenFile={p.onOpenFileLink}
+          onViewWorkingCopyDiff={p.onViewWorkingCopyDiff}
+        />
+      </Show>
     </article>
   );
 }
@@ -1190,11 +1510,17 @@ function clearFindHighlights() {
 export function Transcript(p: {
   sessionKey?: string;
   items: TranscriptItem[];
+  evidence?: EvidenceEntry[];
+  projectPath?: string;
   onResolveFileLink?: (req: {
     candidate: string;
     turnIndex?: number;
     promptId?: string;
   }) => Promise<void> | void;
+  onViewWorkingCopyDiff?: (req: {
+    paths: string[];
+    workspace: string | null;
+  }) => void;
   rewind?: (id: string) => Promise<void>;
   children?: JSX.Element;
 }) {
@@ -1453,6 +1779,52 @@ export function Transcript(p: {
 
   const entryKeys = createMemo(() => entryIndex().keys, undefined, {
     equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
+  });
+
+  const turnEditsByTurnId = createMemo(() => {
+    const out = new Map<string, TurnEditFile[]>();
+    const raw = p.evidence ?? [];
+    if (raw.length === 0) return out;
+
+    const turns: Array<{ turn: Turn; turnIndex: number }> = [];
+    const byPromptOrTurnId = new Map<string, string>();
+    const byIndex = new Map<number, string>();
+    for (const entry of entryIndex().map.values()) {
+      if (entry.kind !== "turn") continue;
+      turns.push({ turn: entry.turn, turnIndex: entry.turnIndex });
+      byIndex.set(entry.turnIndex, entry.turn.turn_id);
+      byPromptOrTurnId.set(entry.turn.turn_id, entry.turn.turn_id);
+      if (entry.turn.prompt_id) {
+        byPromptOrTurnId.set(entry.turn.prompt_id, entry.turn.turn_id);
+      }
+    }
+    if (turns.length === 0) return out;
+
+    const grouped = new Map<string, EvidenceEntry[]>();
+    for (const ev of raw) {
+      if (ev.kind !== "write" && ev.kind !== "edit" && ev.kind !== "delete") {
+        continue;
+      }
+      const promptId = ev.prompt_id?.trim();
+      const targetTurnId = promptId
+        ? byPromptOrTurnId.get(promptId)
+        : byIndex.get(ev.turn_index);
+      if (!targetTurnId) continue;
+      let bucket = grouped.get(targetTurnId);
+      if (!bucket) {
+        bucket = [];
+        grouped.set(targetTurnId, bucket);
+      }
+      bucket.push(ev);
+    }
+
+    for (const [turnId, list] of grouped.entries()) {
+      const files = buildTurnEdits(list, p.projectPath);
+      if (files.length > 0) {
+        out.set(turnId, files);
+      }
+    }
+    return out;
   });
 
   const findReveals = createMemo(() => {
@@ -1985,6 +2357,13 @@ export function Transcript(p: {
                             e() as Extract<DisplayEntry, { kind: "turn" }>
                           ).notices
                         }
+                        editedFiles={() =>
+                          turnEditsByTurnId().get(
+                            (
+                              e() as Extract<DisplayEntry, { kind: "turn" }>
+                            ).turn.turn_id,
+                          ) ?? []
+                        }
                         expanded={() => {
                           const turn = (
                             e() as Extract<DisplayEntry, { kind: "turn" }>
@@ -2058,6 +2437,7 @@ export function Transcript(p: {
                               }
                             : undefined
                         }
+                        onViewWorkingCopyDiff={p.onViewWorkingCopyDiff}
                         rewind={p.rewind}
                       />
                     ) : e().kind === "context_only" ? (

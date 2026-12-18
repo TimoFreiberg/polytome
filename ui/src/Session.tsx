@@ -1,4 +1,12 @@
-import { createSignal, onCleanup, Show, ErrorBoundary } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+  Show,
+  ErrorBoundary,
+} from "solid-js";
+import type { EvidenceEntry } from "./bridge-contract";
 import type { Live } from "./live";
 import type { StripActions } from "./Workbench";
 import type { Pane } from "./model";
@@ -72,8 +80,85 @@ export function SessionPane(p: {
   }
   const [browse, toggle] = createSignal(false),
     [resuming, setResuming] = createSignal(false),
-    [resumeError, setResumeError] = createSignal("");
+    [resumeError, setResumeError] = createSignal(""),
+    [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]);
   const stopped = () => c.summary(session_key)?.lifecycle === "stopped";
+
+  const evidenceTrigger = createMemo(
+    () => {
+      const key = p.id;
+      if (p.pane.kind !== "conversation" || key.startsWith("new:")) {
+        return null;
+      }
+      const view = c.view(key);
+      if (!view) return null;
+      const turns = view.transcript.filter((item) => item.kind === "turn");
+      const turnIds = turns.map((t) => `${t.turn_id}:${t.prompt_id ?? ""}`);
+      const turnSig = turns
+        .map(
+          (t) =>
+            `${t.turn_id}:${t.prompt_id ?? ""}:${t.completion.state}:${t.activity_groups.reduce((n, g) => n + g.items.length, 0)}`,
+        )
+        .join("|");
+      const jobSig = view.attached.jobs
+        .map((j) => `${j.handle}:${j.status}`)
+        .join(",");
+      return {
+        key,
+        epoch: view.daemon_epoch,
+        turnIds,
+        sig: `${key}\0${view.daemon_epoch}\0${turnSig}\0${jobSig}`,
+      };
+    },
+    undefined,
+    { equals: (a, b) => a?.sig === b?.sig },
+  );
+
+  let evidenceReqSeq = 0;
+  let lastEvidenceScope: {
+    key: string;
+    epoch: string;
+    turnIds: string[];
+  } | null = null;
+  onCleanup(() => {
+    evidenceReqSeq += 1;
+  });
+  createEffect(() => {
+    const trig = evidenceTrigger();
+    const reqId = ++evidenceReqSeq;
+    if (!trig) {
+      lastEvidenceScope = null;
+      setEvidenceEntries([]);
+      return;
+    }
+    const prev = lastEvidenceScope;
+    const scopeInvalidated =
+      prev !== null &&
+      (prev.key !== trig.key ||
+        prev.epoch !== trig.epoch ||
+        trig.turnIds.length < prev.turnIds.length ||
+        prev.turnIds.some((id, i) => trig.turnIds[i] !== id));
+    if (scopeInvalidated) {
+      setEvidenceEntries([]);
+    }
+    lastEvidenceScope = {
+      key: trig.key,
+      epoch: trig.epoch,
+      turnIds: trig.turnIds,
+    };
+    void c
+      .call({ type: "session_evidence", session_key: trig.key })
+      .then((res) => {
+        if (reqId === evidenceReqSeq) {
+          setEvidenceEntries(res.entries ?? []);
+        }
+      })
+      .catch(() => {
+        if (reqId === evidenceReqSeq) {
+          setEvidenceEntries([]);
+        }
+      });
+  });
   async function resumeStopped() {
     const summary = c.summary(session_key);
     if (!summary || !c.resume || resuming()) return;
@@ -145,6 +230,19 @@ export function SessionPane(p: {
                     <Transcript
                       sessionKey={session_key}
                       items={v().transcript}
+                      evidence={evidenceEntries()}
+                      projectPath={
+                        v().header.project_cwd ||
+                        v().header.cwd ||
+                        c.summary(session_key)?.project_path
+                      }
+                      onViewWorkingCopyDiff={({ paths, workspace }) => {
+                        p.api().openDiff({
+                          filterPaths: paths,
+                          filterBanner: "Working copy · may include other edits",
+                          workspace,
+                        });
+                      }}
                       onResolveFileLink={async ({
                         candidate,
                         turnIndex,

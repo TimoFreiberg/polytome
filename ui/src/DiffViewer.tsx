@@ -34,6 +34,48 @@ type DiffFetchResult =
   | { ok: true; doc: JjDiffDocument; workspace: string | null }
   | { ok: false; error: string; workspace: string | null };
 
+export interface DiffFilterRequest {
+  paths: string[];
+  banner: string;
+  workspace?: string | null;
+  seq: number;
+}
+
+const [diffFilterMap, setDiffFilterMap] = createSignal<
+  Record<string, DiffFilterRequest>
+>({});
+let diffFilterSeq = 0;
+
+export function setDiffFilterRequest(
+  sessionKey: string,
+  req: Omit<DiffFilterRequest, "seq"> | null,
+) {
+  setDiffFilterMap((prev) => {
+    if (!req || req.paths.length === 0) {
+      if (!(sessionKey in prev)) return prev;
+      const { [sessionKey]: _, ...rest } = prev;
+      return rest;
+    }
+    return {
+      ...prev,
+      [sessionKey]: {
+        paths: [...req.paths],
+        banner: req.banner,
+        workspace: req.workspace ?? null,
+        seq: ++diffFilterSeq,
+      },
+    };
+  });
+}
+
+export function clearDiffFilterRequest(sessionKey: string) {
+  setDiffFilterRequest(sessionKey, null);
+}
+
+function normalizeDiffPath(raw: string): string {
+  return raw.trim().replace(/^\.\//, "").replace(/^\/+/, "");
+}
+
 const DIFF_PRESETS: Array<{
   id: Exclude<DiffPresetId, "custom">;
   label: string;
@@ -246,6 +288,9 @@ export function DiffViewer(p: DocumentProps) {
   const [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" });
   const [workspace, setWorkspace] = createSignal<string>("");
   const [workspaces, setWorkspaces] = createSignal<string[]>([]);
+  const [filterPaths, setFilterPaths] = createSignal<string[]>([]);
+  const [filterBanner, setFilterBanner] = createSignal<string>("");
+  const [refreshSeq, setRefreshSeq] = createSignal<number>(0);
   const [commentingKey, setCommentingKey] = createSignal<string | null>(null);
   const [commentText, setCommentText] = createSignal("");
   const [collapsedFiles, setCollapsedFiles] = createSignal<
@@ -311,17 +356,51 @@ export function DiffViewer(p: DocumentProps) {
     }
   }
 
+  let lastAppliedFilterKey = "";
+
   createEffect(() => {
-    // Re-discover workspaces and reset selected workspace when switching sessions.
-    void p.view.session_key;
-    setWorkspace("");
-    void refreshWorkspaces();
+    // Re-discover workspaces and sync any active filter request when switching sessions.
+    const sessionKey = p.view.session_key;
+    const req = diffFilterMap()[sessionKey];
+    const reqKey = req ? `${sessionKey}:${req.seq}` : `${sessionKey}:none`;
+    if (req && reqKey !== lastAppliedFilterKey) {
+      lastAppliedFilterKey = reqKey;
+      batch(() => {
+        setFilterPaths(req.paths);
+        setFilterBanner(req.banner);
+        setPreset("working_copy");
+        edit("@");
+        apply({ kind: "working_copy" });
+        setWorkspace(req.workspace ?? "");
+        setRefreshSeq((n) => n + 1);
+      });
+      void refreshWorkspaces();
+      return;
+    }
+    if (!req && !lastAppliedFilterKey.startsWith(`${sessionKey}:`)) {
+      lastAppliedFilterKey = reqKey;
+      batch(() => {
+        setFilterPaths([]);
+        setFilterBanner("");
+        setWorkspace("");
+      });
+      void refreshWorkspaces();
+    }
   });
+
+  function clearFilter() {
+    batch(() => {
+      setFilterPaths([]);
+      setFilterBanner("");
+    });
+    clearDiffFilterRequest(p.view.session_key);
+  }
 
   const diffQuery = createMemo(() => ({
     sessionKey: p.view.session_key,
     spec: spec(),
     workspace: workspace() || undefined,
+    refreshSeq: refreshSeq(),
   }));
 
   const [data] = createResource(
@@ -535,7 +614,43 @@ export function DiffViewer(p: DocumentProps) {
     }
   }
 
-  const files = createMemo(() => diffDoc()?.files ?? []);
+  const allFiles = createMemo(() => diffDoc()?.files ?? []);
+
+  const normalizedFilterSet = createMemo(() => {
+    const set = new Set<string>();
+    for (const raw of filterPaths()) {
+      const norm = normalizeDiffPath(raw);
+      if (norm) set.add(norm);
+    }
+    return set;
+  });
+
+  const isFiltered = createMemo(() => normalizedFilterSet().size > 0);
+
+  const activeFilterBanner = createMemo(() => {
+    if (!isFiltered()) return "";
+    if (spec().kind === "working_copy") {
+      return filterBanner() || "Working copy · may include other edits";
+    }
+    const count = normalizedFilterSet().size;
+    return `Filtered to ${count} ${count === 1 ? "file" : "files"}`;
+  });
+
+  const files = createMemo(() => {
+    const list = allFiles();
+    const filterSet = normalizedFilterSet();
+    if (filterSet.size === 0) return list;
+    const ws = loadedWorkspace();
+    const matches = (path?: string | null) => {
+      if (!path) return false;
+      const norm = normalizeDiffPath(path);
+      if (ws) {
+        return filterSet.has(`.workspaces/${ws}/${norm}`);
+      }
+      return filterSet.has(norm);
+    };
+    return list.filter((f) => matches(f.path) || matches(f.old_path));
+  });
 
   const totals = createMemo(() => {
     let additions = 0;
@@ -1067,9 +1182,15 @@ export function DiffViewer(p: DocumentProps) {
               onFocus={() => void refreshWorkspaces()}
               onChange={(e) => selectWorkspace(e.currentTarget.value)}
             >
-              <option value="">Repo root</option>
+              <option value="" selected={workspace() === ""}>
+                Repo root
+              </option>
               <For each={workspaces()}>
-                {(ws) => <option value={ws}>.workspaces/{ws}</option>}
+                {(ws) => (
+                  <option value={ws} selected={workspace() === ws}>
+                    .workspaces/{ws}
+                  </option>
+                )}
               </For>
             </select>
           </Show>
@@ -1088,6 +1209,25 @@ export function DiffViewer(p: DocumentProps) {
             </button>
           </div>
         </form>
+
+        <Show when={isFiltered()}>
+          <div class="diff-filter-banner" data-diff-filter-banner role="status">
+            <span class="diff-filter-label">{activeFilterBanner()}</span>
+            <Show when={diffDoc()}>
+              <span class="diff-filter-count muted">
+                Showing {files().length} of {allFiles().length}
+              </span>
+            </Show>
+            <button
+              type="button"
+              class="diff-filter-clear"
+              data-diff-clear-filter
+              onClick={clearFilter}
+            >
+              Show all files
+            </button>
+          </div>
+        </Show>
 
         <Show
           when={!diffError()}
@@ -1255,7 +1395,19 @@ export function DiffViewer(p: DocumentProps) {
                   </nav>
                 </Show>
 
-                <For each={files()} fallback={<p>No differences</p>}>
+                <For
+                  each={files()}
+                  fallback={
+                    <p
+                      class={isFiltered() ? "muted" : undefined}
+                      data-diff-filtered-empty={isFiltered() ? "true" : undefined}
+                    >
+                      {isFiltered()
+                        ? "No working-copy changes for these files"
+                        : "No differences"}
+                    </p>
+                  }
+                >
                   {(f, fi) => {
                     const meta = statusMeta(f.status);
                     const counts = fileCounts(f);
