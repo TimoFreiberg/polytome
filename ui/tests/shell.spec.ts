@@ -604,6 +604,38 @@ test("Alt+ArrowLeft/Right route through back/forward command handlers and respec
   ).toEqual(["back", "forward"]);
   await expect(p.locator(".session.chosen")).toContainText("Linux runner");
 
+  // Repeated (held) Alt+ArrowLeft/Right outside editable targets also invoke handlers and preventDefault.
+  const repeatResult = await p.evaluate(() => {
+    const leftEvent = new KeyboardEvent("keydown", {
+      key: "ArrowLeft",
+      code: "ArrowLeft",
+      altKey: true,
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    const rightEvent = new KeyboardEvent("keydown", {
+      key: "ArrowRight",
+      code: "ArrowRight",
+      altKey: true,
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    document.body.dispatchEvent(leftEvent);
+    document.body.dispatchEvent(rightEvent);
+    return {
+      leftPrevented: leftEvent.defaultPrevented,
+      rightPrevented: rightEvent.defaultPrevented,
+      calls: (window as unknown as { __navCalls?: string[] }).__navCalls,
+    };
+  });
+  expect(repeatResult).toEqual({
+    leftPrevented: true,
+    rightPrevented: true,
+    calls: ["back", "forward", "back", "forward"],
+  });
+
   // Inside an editable target, Alt+ArrowLeft/Right do NOT invoke the handlers.
   const composer = p.locator("textarea").first();
   await expect(composer).toBeVisible();
@@ -614,7 +646,7 @@ test("Alt+ArrowLeft/Right route through back/forward command handlers and respec
     await p.evaluate(
       () => (window as unknown as { __navCalls?: string[] }).__navCalls,
     ),
-  ).toEqual(["back", "forward"]);
+  ).toEqual(["back", "forward", "back", "forward"]);
 
   // Disposing the replacement restores default back/forward navigation.
   await p.evaluate(() => {

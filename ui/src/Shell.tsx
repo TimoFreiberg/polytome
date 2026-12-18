@@ -1128,7 +1128,6 @@ export function Shell(p: {
       !inEditable
     ) {
       if (
-        !e.repeat &&
         executeCommand(
           e.code === "ArrowLeft" ? "back" : "forward",
           commandContext(e),
