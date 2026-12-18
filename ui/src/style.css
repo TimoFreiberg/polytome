@@ -1641,23 +1641,32 @@ input.jj-rev-input,
   flex-direction: column;
 }
 .workbench-bar {
-  gap: 8px;
+  height: auto;
+  min-height: 51px;
+  padding: 6px 14px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 8px;
 }
-.workbench-launchers {
+.wb-bar-head {
+  flex: 1 1 110px;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 4px;
-  min-width: 0;
-  max-width: 62%;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
-.workbench-launchers::-webkit-scrollbar {
-  display: none;
+.workbench-launchers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 .wb-launcher {
   flex: 0 0 auto;
-  max-width: 132px;
+  max-width: 160px;
   padding: 3px 7px;
   font-size: 11.5px;
   color: var(--mut);
@@ -1820,12 +1829,9 @@ input.jj-rev-input,
     width: 48%;
     flex-basis: 48%;
   }
-  .workbench-launchers {
-    max-width: 55%;
-  }
   .wb-launcher {
-    max-width: 112px;
-    padding: 4px 6px;
+    max-width: 150px;
+    padding: 3px 6px;
   }
 }
 @media (max-width: 730px) {

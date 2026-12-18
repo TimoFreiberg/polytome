@@ -217,20 +217,63 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await expect(page.locator(".session.chosen")).toContainText("Session Alpha");
     await expect(composer).toContainText(alphaDraft);
 
-    // Optional Gate V screenshot capture at normal (1340x870) and narrow (760x520) on WebKit.
+    // Topbar toggle label must match RightSidebar ("Collapse right sidebar" / "Expand right sidebar").
+    const topbarToggle = page.locator(".topbar [data-toggle-drawer]");
+    await expect(topbarToggle).toHaveAttribute(
+      "aria-label",
+      "Collapse right sidebar",
+    );
+    await expect(topbarToggle).toHaveAttribute("title", "Collapse right sidebar");
+
+    // Verify every pane launcher is unclipped and reachable at both normal (1340x870) and narrow (760x520).
+    async function assertLaunchersUnclipped() {
+      const launchersBar = page.locator(".workbench-launchers");
+      await expect(launchersBar).toBeVisible();
+      const overflow = await launchersBar.evaluate((el) => ({
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      }));
+      expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 1);
+
+      const barRect = await page.locator(".workbench-bar").boundingBox();
+      expect(barRect).not.toBeNull();
+      const buttons = launchersBar.locator(".wb-launcher");
+      const count = await buttons.count();
+      expect(count).toBeGreaterThanOrEqual(3);
+      for (let i = 0; i < count; i++) {
+        const btn = buttons.nth(i);
+        await expect(btn).toBeVisible();
+        const box = await btn.boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.x).toBeGreaterThanOrEqual(barRect!.x - 1);
+        expect(box!.x + box!.width).toBeLessThanOrEqual(
+          barRect!.x + barRect!.width + 1,
+        );
+      }
+    }
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.waitForTimeout(150);
+    await assertLaunchersUnclipped();
     if (evidenceDir && browserName === "webkit") {
       await mkdir(evidenceDir, { recursive: true });
-      await page.setViewportSize({ width: 1340, height: 870 });
-      await page.waitForTimeout(150);
       await page.screenshot({ path: join(evidenceDir, "b1-normal.png") });
-
-      await page.setViewportSize({ width: 760, height: 520 });
-      await page.waitForTimeout(150);
-      await page.screenshot({ path: join(evidenceDir, "b1-narrow.png") });
-
-      await page.setViewportSize({ width: 1340, height: 870 });
-      await page.waitForTimeout(150);
     }
+
+    await page.setViewportSize({ width: 760, height: 520 });
+    await page.waitForTimeout(150);
+    await assertLaunchersUnclipped();
+    if (evidenceDir && browserName === "webkit") {
+      await page.screenshot({ path: join(evidenceDir, "b1-narrow.png") });
+    }
+    // Verify launchers remain clickable by mouse at narrow width without horizontal scrolling.
+    await jobLauncher.click();
+    await expect(page.locator(`[data-tab-id="${jobId}"]`)).toHaveClass(/active/);
+    await diffLauncher.click();
+    await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.waitForTimeout(150);
 
     // 3. Switch to Session Beta: open only artifact tab and type an independent draft.
     await betaRow.locator("button.fill").click();
@@ -317,6 +360,11 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     // Closing Beta's last tab collapses the right sidebar without affecting draft.
     await page.locator(`[data-tab-close="${betaArtifactId}"]`).click();
     await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
+    await expect(topbarToggle).toHaveAttribute(
+      "aria-label",
+      "Expand right sidebar",
+    );
+    await expect(topbarToggle).toHaveAttribute("title", "Expand right sidebar");
     await expect(page.locator('[data-pane="chat"] [data-composer]')).toContainText(
       betaDraft,
     );

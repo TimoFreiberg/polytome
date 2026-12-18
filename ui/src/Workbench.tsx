@@ -265,47 +265,55 @@ export function Workbench(p: {
     >
       <section class="workbench-main pane" data-pane="chat" ref={mainEl}>
         <div class="bar workbench-bar">
-          <span class="truncate fill">{p.session.title}</span>
-          <div class="workbench-launchers" role="toolbar" aria-label="Session panes">
-            <For each={availablePanes()}>
-              {(pane) => {
-                const Icon = iconForTabKind(paneKindToTabKind(pane.kind));
-                const isOpen = () => tabs().some((t) => t.id === pane.id);
-                const isActive = () =>
-                  sidebarOpen() && activeTabId() === pane.id;
-                return (
-                  <button
-                    type="button"
-                    class="wb-launcher"
-                    data-open-pane={pane.id}
-                    data-drawer-item={pane.id}
-                    title={`Open ${pane.title}`}
-                    aria-pressed={isActive()}
-                    classList={{ open: isOpen(), chosen: isActive() }}
-                    onClick={() => openPane(pane)}
-                  >
-                    <Icon />
-                    <span class="truncate">{pane.title}</span>
-                  </button>
-                );
-              }}
-            </For>
+          <div class="wb-bar-head">
+            <span class="truncate">{p.session.title}</span>
+            <Show when={rawSessionId()}>
+              {(sid) => (
+                <button
+                  type="button"
+                  class="wb-session-id"
+                  data-copy-session-id
+                  title={`Copy session ID (${sid()})`}
+                  aria-label={`Copy session ID (${sid()})`}
+                  onClick={() => void copySessionId(sid())}
+                >
+                  <Show when={copiedId()} fallback={<Copy />}>
+                    <Check />
+                  </Show>
+                </button>
+              )}
+            </Show>
           </div>
-          <Show when={rawSessionId()}>
-            {(sid) => (
-              <button
-                type="button"
-                class="wb-session-id"
-                data-copy-session-id
-                title={`Copy session ID (${sid()})`}
-                aria-label={`Copy session ID (${sid()})`}
-                onClick={() => void copySessionId(sid())}
-              >
-                <Show when={copiedId()} fallback={<Copy />}>
-                  <Check />
-                </Show>
-              </button>
-            )}
+          <Show when={availablePanes().length > 0}>
+            <div
+              class="workbench-launchers"
+              role="toolbar"
+              aria-label="Session panes"
+            >
+              <For each={availablePanes()}>
+                {(pane) => {
+                  const Icon = iconForTabKind(paneKindToTabKind(pane.kind));
+                  const isOpen = () => tabs().some((t) => t.id === pane.id);
+                  const isActive = () =>
+                    sidebarOpen() && activeTabId() === pane.id;
+                  return (
+                    <button
+                      type="button"
+                      class="wb-launcher"
+                      data-open-pane={pane.id}
+                      data-drawer-item={pane.id}
+                      title={`Open ${pane.title}`}
+                      aria-pressed={isActive()}
+                      classList={{ open: isOpen(), chosen: isActive() }}
+                      onClick={() => openPane(pane)}
+                    >
+                      <Icon />
+                      <span class="truncate">{pane.title}</span>
+                    </button>
+                  );
+                }}
+              </For>
+            </div>
           </Show>
         </div>
         {untrack(() => p.renderPane(conversation))}

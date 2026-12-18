@@ -1446,13 +1446,13 @@ export function Shell(p: {
               data-toggle-drawer
               title={
                 rightDrawerOpen()
-                  ? "Collapse session drawer"
-                  : "Expand session drawer"
+                  ? "Collapse right sidebar"
+                  : "Expand right sidebar"
               }
               aria-label={
                 rightDrawerOpen()
-                  ? "Collapse session drawer"
-                  : "Expand session drawer"
+                  ? "Collapse right sidebar"
+                  : "Expand right sidebar"
               }
               aria-expanded={rightDrawerOpen()}
               onClick={() => api?.action("toggleDrawer")}
