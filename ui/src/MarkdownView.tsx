@@ -47,12 +47,12 @@ function splitYamlFrontmatter(raw: string): { frontmatter: string | null; body: 
   return empty ? { frontmatter: "", body: raw.slice(empty[0].length) } : { frontmatter: null, body: raw };
 }
 
-function dirOf(relPath: string): string {
+export function dirOf(relPath: string): string {
   const idx = relPath.lastIndexOf("/");
   return idx >= 0 ? relPath.slice(0, idx) : "";
 }
 
-function normalizeRepoPath(baseDir: string, target: string): string | null {
+export function normalizeRepoPath(baseDir: string, target: string): string | null {
   const parts: string[] = [];
   if (!target.startsWith("/") && baseDir) {
     for (const seg of baseDir.split("/")) if (seg) parts.push(seg);
@@ -75,7 +75,7 @@ type ParsedLinkTarget = {
   explicitRoot: boolean;
 };
 
-function parseRelativeLinkHref(href: string): ParsedLinkTarget | null {
+export function parseRelativeLinkHref(href: string): ParsedLinkTarget | null {
   const trimmed = href.trim();
   if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[^/\\:]+:\d+(?::\d+)?(?:#.*)?$/.test(trimmed)) {

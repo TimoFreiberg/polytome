@@ -1,4 +1,5 @@
 import {
+  batch,
   createEffect,
   createMemo,
   createSignal,
@@ -25,14 +26,20 @@ import { DiffViewer } from "./DiffViewer";
 import { Code2, Eye, RefreshCw, Save, Square, X } from "lucide-solid";
 import { FileTree, fsTarget } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
-import { MarkdownView, isMarkdownRelPath } from "./MarkdownView";
+import {
+  MarkdownView,
+  dirOf,
+  isMarkdownRelPath,
+  normalizeRepoPath,
+  parseRelativeLinkHref,
+} from "./MarkdownView";
 import {
   ImageViewer,
   formatFileSize,
   isImageRelPath,
   isUnsupportedRemoteError,
 } from "./ImageViewer";
-import { subscribeStream, type StreamSubscription } from "./transport";
+import { openExternalUrl, subscribeStream, type StreamSubscription } from "./transport";
 
 export type DocumentProps = {
   view: SessionViewSnapshot;
@@ -1061,13 +1068,14 @@ function FileViewer(
   const [mdScroller, setMdScroller] = createSignal<HTMLElement | undefined>(
     undefined,
   );
-  const [mdMode, setMdMode] = createSignal<"read" | "source">("read");
+  const [mdMode, setMdMode] = createSignal<"read" | "live" | "source">("read");
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
   const [externalChange, setExternalChange] = createSignal(false);
   const [saving, setSaving] = createSignal(false);
   const [saveError, setSaveError] = createSignal("");
   const [compareOpen, setCompareOpen] = createSignal(false);
+  const [reloadRev, setReloadRev] = createSignal(0);
   const [altsOpen, setAltsOpen] = createSignal(false);
   const [bannerDismissed, setBannerDismissed] = createSignal(false);
   const [showRetainedDiff, setShowRetainedDiff] = createSignal(false);
@@ -1381,22 +1389,55 @@ function FileViewer(
         return;
       }
       if (untrack(isDirty)) setExternalChange(true);
-      else { setExternalChange(false); applyContentPreservingScroll(fresh); }
+      else {
+        batch(() => {
+          setExternalChange(false);
+          applyContentPreservingScroll(fresh);
+          setReloadRev((n) => n + 1);
+        });
+      }
     } catch {
       if (untrack(isDirty)) setExternalChange(true);
-      else { setExternalChange(false); void refetch(); }
+      else {
+        setExternalChange(false);
+        void Promise.resolve(refetch()).then((res) => {
+          if (res !== undefined) setReloadRev((n) => n + 1);
+        });
+      }
     }
   }
 
   async function handleExternalReload() {
     const req = untrack(requestKey);
     if (!req) return;
-    try { applyContentPreservingScroll(await p.client.call({ type: "fs_read", ...req })); }
-    catch { void refetch(); }
-    setExternalChange(false);
-    setCompareOpen(false);
-    setSaveError("");
-    clearFileBuffer(p.view.session_key, p.pane.id);
+    try {
+      const fresh = await p.client.call({ type: "fs_read", ...req });
+      batch(() => {
+        clearFileBuffer(p.view.session_key, p.pane.id);
+        applyContentPreservingScroll(fresh);
+        setExternalChange(false);
+        setCompareOpen(false);
+        setSaveError("");
+        setReloadRev((n) => n + 1);
+      });
+    } catch (err) {
+      const message = formatFileReadError(err, p.relPath) || "Reload failed";
+      const key = untrack(bufKey);
+      batch(() => {
+        setSaveError(message);
+        setFileBuffers((prev) => {
+          const entry = prev[key];
+          if (!entry) return prev;
+          return {
+            ...prev,
+            [key]: {
+              ...entry,
+              saveError: message,
+            },
+          };
+        });
+      });
+    }
   }
 
   onMount(() => {
@@ -1470,7 +1511,7 @@ function FileViewer(
     const target = jumpTarget();
     if (!loaded || !target) return;
     if (isReadMode()) {
-      setMdMode("source");
+      setMdMode("live");
       return;
     }
     const handle = editorHandle();
@@ -1497,6 +1538,71 @@ function FileViewer(
         }),
       );
     }
+  }
+
+  async function openMarkdownRelativeLink(rawHref: string) {
+    const parsed = parseRelativeLinkHref(rawHref);
+    if (!parsed) return;
+    const baseDir = dirOf(p.relPath);
+    const primary = normalizeRepoPath(baseDir, parsed.rawPath);
+    const fallback =
+      !parsed.explicitRelative && !parsed.explicitRoot && baseDir
+        ? normalizeRepoPath("", parsed.rawPath)
+        : null;
+    if (!primary && !fallback) return;
+    if (!fallback || primary === fallback) {
+      openLinkedFile(primary ?? fallback!, { line: parsed.line });
+      return;
+    }
+    try {
+      const list = await p.client.call({
+        type: "fs_list",
+        ...fsTarget(p.client, p.view),
+        rel_path: dirOf(primary!),
+      });
+      if (list.entries.some((entry) => entry.rel_path === primary)) {
+        openLinkedFile(primary!, { line: parsed.line });
+        return;
+      }
+    } catch {
+      // Fall back to repo root.
+    }
+    openLinkedFile(fallback, { line: parsed.line });
+  }
+
+  async function loadMarkdownImage(
+    rawSrc: string,
+  ): Promise<{ dataUrl: string; resolvedPath: string } | null> {
+    const parsed = parseRelativeLinkHref(rawSrc);
+    if (!parsed) return null;
+    const baseDir = dirOf(p.relPath);
+    const primary = normalizeRepoPath(baseDir, parsed.rawPath);
+    const fallback =
+      !parsed.explicitRelative && !parsed.explicitRoot && baseDir
+        ? normalizeRepoPath("", parsed.rawPath)
+        : null;
+    const paths = [primary, fallback].filter(
+      (x, i, a): x is string => !!x && a.indexOf(x) === i,
+    );
+    const target = fsTarget(p.client, p.view);
+    for (const candidate of paths) {
+      try {
+        const res = await p.client.call({
+          type: "fs_read_image",
+          ...target,
+          rel_path: candidate,
+        });
+        if (res.mime && /^image\//i.test(res.mime) && res.data_base64) {
+          return {
+            dataUrl: `data:${res.mime};base64,${res.data_base64}`,
+            resolvedPath: candidate,
+          };
+        }
+      } catch {
+        // Try fallback path.
+      }
+    }
+    return null;
   }
 
   function submitGoto(e: Event) {
@@ -1599,6 +1705,16 @@ function FileViewer(
               <button
                 type="button"
                 class="md-mode-btn"
+                classList={{ chosen: mdMode() === "live" }}
+                aria-pressed={mdMode() === "live"}
+                data-md-mode="live"
+                onClick={() => setMdMode("live")}
+              >
+                Live
+              </button>
+              <button
+                type="button"
+                class="md-mode-btn"
                 classList={{ chosen: mdMode() === "source" }}
                 aria-pressed={mdMode() === "source"}
                 data-md-mode="source"
@@ -1658,7 +1774,11 @@ function FileViewer(
             aria-label="Refresh file"
             onClick={() => {
               if (isDirty()) void handleExternalChange();
-              else void refetch();
+              else {
+                void Promise.resolve(refetch()).then((res) => {
+                  if (res !== undefined) setReloadRev((n) => n + 1);
+                });
+              }
             }}
           >
             <RefreshCw />
@@ -1853,6 +1973,11 @@ function FileViewer(
                   relPath={p.relPath}
                   readOnly={false}
                   activeLine={activeLine()}
+                  reloadRevision={reloadRev()}
+                  markdownMode={mdMode() === "live" ? "live" : "source"}
+                  onOpenFile={(href) => void openMarkdownRelativeLink(href)}
+                  onOpenExternalUrl={(url) => openExternalUrl(url)}
+                  loadImage={loadMarkdownImage}
                   onChange={handleEditorChange}
                   onSave={() => void handleSave()}
                   onReady={(handle) => setEditorHandle(handle)}

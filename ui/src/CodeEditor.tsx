@@ -1,11 +1,14 @@
 import { createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import {
+  type ChangeSet,
   Compartment,
   EditorState,
   type Extension,
   RangeSetBuilder,
   StateEffect,
   StateField,
+  type Text,
+  Transaction,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -29,7 +32,7 @@ import {
   syntaxTreeAvailable,
 } from "@codemirror/language";
 import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
 import { tags } from "@lezer/highlight";
 
 export type CodeEditorHandle = {
@@ -44,6 +47,13 @@ export type CodeEditorProps = {
   relPath: string;
   readOnly?: boolean;
   activeLine?: number | null;
+  reloadRevision?: number;
+  markdownMode?: "live" | "source";
+  onOpenFile?: (href: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
+  loadImage?: (
+    rawSrc: string,
+  ) => Promise<{ dataUrl: string; resolvedPath: string } | null>;
   onChange?: (nextText: string) => void;
   onSave?: () => void;
   onReady?: (handle: CodeEditorHandle) => void;
@@ -307,11 +317,8 @@ async function loadLanguageForKey(key: string): Promise<Extension | null> {
       extension = StreamLanguage.define((await import("@codemirror/legacy-modes/mode/shell")).shell);
       break;
     case "markdown": {
-      const [m, { markdownSourceStyling }] = await Promise.all([
-        import("@codemirror/lang-markdown"),
-        import("./editor/markdown"),
-      ]);
-      extension = [m.markdown({ base: m.markdownLanguage }), markdownSourceStyling()];
+      const m = await import("@codemirror/lang-markdown");
+      extension = m.markdown({ base: m.markdownLanguage });
       break;
     }
   }
@@ -319,17 +326,222 @@ async function loadLanguageForKey(key: string): Promise<Extension | null> {
   return extension;
 }
 
+const markdownExtCache: {
+  source?: typeof import("./editor/markdown").markdownSourceStyling;
+  live?: typeof import("./editor/markdown-live").markdownLivePreview;
+} = {};
+
+function extractLineEndings(raw: string): {
+  lf: string;
+  endings: string[];
+  defaultSep: "\r\n" | "\n";
+} {
+  const endings = raw.match(/\r\n|\n|\r/g) ?? [];
+  const lf = raw.replace(/\r\n|\r/g, "\n");
+  const defaultSep: "\r\n" | "\n" =
+    endings.length > 0 && endings.every((e) => e === "\r\n") ? "\r\n" : "\n";
+  return { lf, endings, defaultSep };
+}
+
+export interface LineEndingOp {
+  /** 0-based break index in the endings array immediately before this op is applied. */
+  at: number;
+  deleteCount: number;
+  insert: string[];
+}
+
+export interface LineEndingPatch {
+  /** Ops applied in order to transform `before` -> `after`. */
+  ops: LineEndingOp[];
+}
+
+function spliceEndings(
+  arr: string[],
+  at: number,
+  deleteCount: number,
+  insert: string[],
+): { next: string[]; deleted: string[] } {
+  if (insert.length <= 1000) {
+    const deleted = arr.splice(at, deleteCount, ...insert);
+    return { next: arr, deleted };
+  }
+  const deleted = arr.slice(at, at + deleteCount);
+  const next = new Array<string>(arr.length - deleteCount + insert.length);
+  for (let i = 0; i < at; i++) next[i] = arr[i];
+  for (let i = 0; i < insert.length; i++) next[at + i] = insert[i];
+  const tailOffset = at + insert.length;
+  const srcTail = at + deleteCount;
+  for (let i = srcTail; i < arr.length; i++) {
+    next[tailOffset + (i - srcTail)] = arr[i];
+  }
+  return { next, deleted };
+}
+
+export function applyLineEndingPatch(
+  endings: string[],
+  patch: LineEndingPatch,
+): string[] {
+  if (patch.ops.length === 0) return endings;
+  let cur = endings.slice();
+  for (const op of patch.ops) {
+    cur = spliceEndings(cur, op.at, op.deleteCount, op.insert).next;
+  }
+  return cur;
+}
+
+function invertLineEndingPatches(
+  endings: string[],
+  patches: LineEndingPatch[],
+): LineEndingPatch {
+  let totalOps = 0;
+  let singleOp: LineEndingOp | undefined;
+  for (const patch of patches) {
+    totalOps += patch.ops.length;
+    if (patch.ops.length === 1 && totalOps === 1) {
+      singleOp = patch.ops[0];
+    }
+  }
+  if (totalOps === 0) return { ops: [] };
+  if (totalOps === 1 && singleOp) {
+    return {
+      ops: [
+        {
+          at: singleOp.at,
+          deleteCount: singleOp.insert.length,
+          insert: endings.slice(singleOp.at, singleOp.at + singleOp.deleteCount),
+        },
+      ],
+    };
+  }
+  let cur = endings.slice();
+  const invOps: LineEndingOp[] = [];
+  for (const patch of patches) {
+    for (const op of patch.ops) {
+      const res = spliceEndings(cur, op.at, op.deleteCount, op.insert);
+      cur = res.next;
+      invOps.push({ at: op.at, deleteCount: op.insert.length, insert: res.deleted });
+    }
+  }
+  invOps.reverse();
+  return { ops: invOps };
+}
+
+export function computeLineEndingDelta(
+  oldDoc: Text,
+  oldEndings: string[],
+  changes: ChangeSet,
+  defaultSep: string,
+): { forward: LineEndingPatch; inverse: LineEndingPatch } | null {
+  let forwardOps: LineEndingOp[] | null = null;
+  let inverseOps: LineEndingOp[] | null = null;
+  let delta = 0;
+
+  changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    const startLine = oldDoc.lineAt(fromA).number;
+    const endLine = toA === fromA ? startLine : oldDoc.lineAt(toA).number;
+    const deleteCount = endLine - startLine;
+    const insertedBreaks = inserted.lines - 1;
+    if (deleteCount === 0 && insertedBreaks === 0) return;
+
+    if (!forwardOps) {
+      forwardOps = [];
+      inverseOps = [];
+    }
+    const atOld = startLine - 1;
+    const at = atOld + delta;
+    const insert = insertedBreaks > 0 ? new Array<string>(insertedBreaks).fill(defaultSep) : [];
+    const deleted = deleteCount > 0 ? oldEndings.slice(atOld, atOld + deleteCount) : [];
+
+    forwardOps.push({ at, deleteCount, insert });
+    inverseOps!.push({ at, deleteCount: insertedBreaks, insert: deleted });
+    delta += insertedBreaks - deleteCount;
+  });
+
+  if (!forwardOps) return null;
+  inverseOps!.reverse();
+  return {
+    forward: { ops: forwardOps },
+    inverse: { ops: inverseOps! },
+  };
+}
+
+function serializeDocWithEndings(
+  doc: Text,
+  endings: string[],
+  fallbackSep: string,
+): string {
+  if (doc.lines === 0) return "";
+  let out = doc.line(1).text;
+  for (let i = 1; i < doc.lines; i++) {
+    out += (endings[i - 1] ?? fallbackSep) + doc.line(i + 1).text;
+  }
+  return out;
+}
+
+interface LineEndingsState {
+  endings: string[];
+  defaultSep: "\r\n" | "\n";
+}
+
+const patchLineEndingsEffect = StateEffect.define<LineEndingPatch>();
+const resetLineEndingsEffect = StateEffect.define<LineEndingsState>();
+
+const lineEndingsField = StateField.define<LineEndingsState>({
+  create: () => ({ endings: [], defaultSep: "\n" }),
+  update(value, tr) {
+    let next = value;
+    let reset = false;
+    const patches: LineEndingPatch[] = [];
+    for (const e of tr.effects) {
+      if (e.is(resetLineEndingsEffect)) {
+        next = { endings: e.value.endings, defaultSep: e.value.defaultSep };
+        reset = true;
+        patches.length = 0;
+      } else if (e.is(patchLineEndingsEffect)) {
+        patches.push(e.value);
+      }
+    }
+    if (patches.length > 0) {
+      let endings = next.endings;
+      for (const patch of patches) {
+        endings = applyLineEndingPatch(endings, patch);
+      }
+      return { endings, defaultSep: next.defaultSep };
+    }
+    if (reset) return next;
+    if (tr.docChanged) {
+      const delta = computeLineEndingDelta(
+        tr.startState.doc,
+        value.endings,
+        tr.changes,
+        value.defaultSep,
+      );
+      if (!delta) return value;
+      return {
+        endings: applyLineEndingPatch(value.endings, delta.forward),
+        defaultSep: value.defaultSep,
+      };
+    }
+    return value;
+  },
+});
+
 export function CodeEditor(props: CodeEditorProps) {
   let hostEl!: HTMLDivElement;
   let view: EditorView | undefined;
   let disposed = false;
   let langLoadSeq = 0;
+  let mdModeSeq = 0;
   let appliedLangKey: string | null = null;
   let parseQueued = false;
   let parseRaf: number | undefined;
   let applyingExternal = false;
+  let lastEmittedValue: string | undefined;
+  let lastReloadRevision = 0;
   const languageCompartment = new Compartment();
+  const markdownModeCompartment = new Compartment();
   const readOnlyCompartment = new Compartment();
+  const historyCompartment = new Compartment();
   const [loadedLang, setLoadedLang] = createSignal("plain");
 
   function readOnlyExtensions(readOnly: boolean): Extension {
@@ -424,11 +636,39 @@ export function CodeEditor(props: CodeEditorProps) {
       setLoadedLang(initialKey);
     }
 
+    const init = extractLineEndings(props.content);
+    lastEmittedValue = props.content;
+    lastReloadRevision = props.reloadRevision ?? 0;
     const state = EditorState.create({
-      doc: props.content,
+      doc: init.lf,
       extensions: [
         readOnlyCompartment.of(readOnlyExtensions(!!props.readOnly)),
-        history(),
+        lineEndingsField.init(() => ({
+          endings: init.endings,
+          defaultSep: init.defaultSep,
+        })),
+        invertedEffects.of((tr) => {
+          if (!tr.docChanged) return [];
+          const patches: LineEndingPatch[] = [];
+          for (const e of tr.effects) {
+            if (e.is(patchLineEndingsEffect)) {
+              patches.push(e.value);
+            }
+          }
+          const le = tr.startState.field(lineEndingsField);
+          if (patches.length > 0) {
+            const inverse = invertLineEndingPatches(le.endings, patches);
+            return inverse.ops.length > 0 ? [patchLineEndingsEffect.of(inverse)] : [];
+          }
+          const delta = computeLineEndingDelta(
+            tr.startState.doc,
+            le.endings,
+            tr.changes,
+            le.defaultSep,
+          );
+          return delta ? [patchLineEndingsEffect.of(delta.inverse)] : [];
+        }),
+        historyCompartment.of(history()),
         lineNumbers(),
         highlightSpecialChars(),
         drawSelection(),
@@ -453,7 +693,14 @@ export function CodeEditor(props: CodeEditorProps) {
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !applyingExternal && !props.readOnly) {
-            props.onChange?.(update.state.doc.toString());
+            const le = update.state.field(lineEndingsField);
+            const serialized = serializeDocWithEndings(
+              update.state.doc,
+              le.endings,
+              le.defaultSep,
+            );
+            lastEmittedValue = serialized;
+            props.onChange?.(serialized);
           }
         }),
         activeLineField.init(() => props.activeLine ?? null),
@@ -461,6 +708,7 @@ export function CodeEditor(props: CodeEditorProps) {
         polytokenEditorTheme,
         syntaxHighlighting(polytokenHighlightStyle),
         languageCompartment.of(initialCached ?? []),
+        markdownModeCompartment.of([]),
       ],
     });
 
@@ -531,6 +779,68 @@ export function CodeEditor(props: CodeEditorProps) {
   });
 
   createEffect(() => {
+    const lang = loadedLang();
+    const mode = props.markdownMode ?? "source";
+    if (!view) return;
+    const seq = ++mdModeSeq;
+    if (lang !== "markdown") {
+      view.dispatch({ effects: markdownModeCompartment.reconfigure([]) });
+      return;
+    }
+    const buildLive = (
+      fn: typeof import("./editor/markdown-live").markdownLivePreview,
+    ) =>
+      fn({
+        getRelPath: () => props.relPath,
+        onOpenFile: (href) => props.onOpenFile?.(href),
+        onOpenExternalUrl: (url) => props.onOpenExternalUrl?.(url),
+        loadImage: (src) => props.loadImage?.(src) ?? Promise.resolve(null),
+      });
+
+    if (mode === "live" && markdownExtCache.live) {
+      view.dispatch({
+        effects: markdownModeCompartment.reconfigure(buildLive(markdownExtCache.live)),
+      });
+      parseVisibleViewport();
+      scheduleParseAfterFrame();
+      return;
+    }
+    if (mode === "source" && markdownExtCache.source) {
+      view.dispatch({
+        effects: markdownModeCompartment.reconfigure(markdownExtCache.source()),
+      });
+      parseVisibleViewport();
+      scheduleParseAfterFrame();
+      return;
+    }
+    if (mode === "live") {
+      void import("./editor/markdown-live")
+        .then(({ markdownLivePreview }) => {
+          markdownExtCache.live = markdownLivePreview;
+          if (disposed || seq !== mdModeSeq || !view) return;
+          view.dispatch({
+            effects: markdownModeCompartment.reconfigure(buildLive(markdownLivePreview)),
+          });
+          parseVisibleViewport();
+          scheduleParseAfterFrame();
+        })
+        .catch(() => {});
+    } else {
+      void import("./editor/markdown")
+        .then(({ markdownSourceStyling }) => {
+          markdownExtCache.source = markdownSourceStyling;
+          if (disposed || seq !== mdModeSeq || !view) return;
+          view.dispatch({
+            effects: markdownModeCompartment.reconfigure(markdownSourceStyling()),
+          });
+          parseVisibleViewport();
+          scheduleParseAfterFrame();
+        })
+        .catch(() => {});
+    }
+  });
+
+  createEffect(() => {
     const readOnly = !!props.readOnly;
     if (!view) return;
     view.dispatch({ effects: readOnlyCompartment.reconfigure(readOnlyExtensions(readOnly)) });
@@ -538,15 +848,39 @@ export function CodeEditor(props: CodeEditorProps) {
 
   createEffect(() => {
     const nextContent = props.content;
+    const nextReloadRev = props.reloadRevision ?? 0;
     if (!view) return;
-    const cur = view.state.doc.toString();
-    if (cur !== nextContent) {
+    const forcedReload = nextReloadRev !== lastReloadRevision;
+    if (forcedReload) lastReloadRevision = nextReloadRev;
+    if (!forcedReload && nextContent === lastEmittedValue) return;
+    const le = view.state.field(lineEndingsField);
+    const cur = serializeDocWithEndings(view.state.doc, le.endings, le.defaultSep);
+    if (forcedReload || cur !== nextContent) {
+      const next = extractLineEndings(nextContent);
+      lastEmittedValue = nextContent;
       applyingExternal = true;
       try {
-        view.dispatch({ changes: { from: 0, to: cur.length, insert: nextContent } });
+        view.dispatch({
+          ...(cur !== nextContent
+            ? { changes: { from: 0, to: view.state.doc.length, insert: next.lf } }
+            : {}),
+          effects: [
+            resetLineEndingsEffect.of({
+              endings: next.endings,
+              defaultSep: next.defaultSep,
+            }),
+            historyCompartment.reconfigure([]),
+          ],
+          annotations: Transaction.addToHistory.of(false),
+        });
+        view.dispatch({
+          effects: historyCompartment.reconfigure(history()),
+        });
       } finally {
         applyingExternal = false;
       }
+    } else {
+      lastEmittedValue = nextContent;
     }
   });
 
@@ -557,6 +891,12 @@ export function CodeEditor(props: CodeEditorProps) {
   });
 
   return (
-    <div class="file-editor-host" data-cm-editor data-cm-lang={loadedLang()} ref={hostEl} />
+    <div
+      class="file-editor-host"
+      data-cm-editor
+      data-cm-lang={loadedLang()}
+      data-cm-md-mode={loadedLang() === "markdown" ? (props.markdownMode ?? "source") : undefined}
+      ref={hostEl}
+    />
   );
 }
