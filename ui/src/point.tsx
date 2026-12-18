@@ -205,7 +205,6 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     if (isRecordingShortcut()) return;
     const a = keyAction(e);
     const isDedicatedPointHotkey =
-      !e.isComposing &&
       (e.metaKey || e.ctrlKey) &&
       e.altKey &&
       e.shiftKey &&

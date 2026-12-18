@@ -7913,3 +7913,82 @@ test("A2 point: active interview lets Alt+KeyR pass through in Your answer texta
   });
   expect(prevented).toBe(false);
 });
+
+test("A2 point: composing dedicated pointing chords invoke annotate and preventDefault", async ({
+  page: p,
+}) => {
+  await host(p);
+  await expect(p.locator("[data-composer]")).toBeVisible();
+
+  const results = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+
+    const chords = [
+      { label: "Meta+Alt+Shift+KeyP", metaKey: true, ctrlKey: false },
+      { label: "Ctrl+Alt+Shift+KeyP", metaKey: false, ctrlKey: true },
+      { label: "Meta+Ctrl+Alt+Shift+KeyP", metaKey: true, ctrlKey: true },
+    ];
+
+    const out: Array<{
+      label: string;
+      isComposing: boolean;
+      calls: number;
+      defaultPrevented: boolean;
+    }> = [];
+
+    for (const chord of chords) {
+      let calls = 0;
+      const dispose = keys.registerCommandHandlers({
+        annotate: () => {
+          calls += 1;
+        },
+      });
+      try {
+        const ev = new KeyboardEvent("keydown", {
+          key: "P",
+          code: "KeyP",
+          metaKey: chord.metaKey,
+          ctrlKey: chord.ctrlKey,
+          altKey: true,
+          shiftKey: true,
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        document.body.dispatchEvent(ev);
+        out.push({
+          label: chord.label,
+          isComposing: ev.isComposing,
+          calls,
+          defaultPrevented: ev.defaultPrevented,
+        });
+      } finally {
+        dispose();
+      }
+    }
+
+    return out;
+  });
+
+  expect(results).toEqual([
+    {
+      label: "Meta+Alt+Shift+KeyP",
+      isComposing: true,
+      calls: 1,
+      defaultPrevented: true,
+    },
+    {
+      label: "Ctrl+Alt+Shift+KeyP",
+      isComposing: true,
+      calls: 1,
+      defaultPrevented: true,
+    },
+    {
+      label: "Meta+Ctrl+Alt+Shift+KeyP",
+      isComposing: true,
+      calls: 1,
+      defaultPrevented: true,
+    },
+  ]);
+});
