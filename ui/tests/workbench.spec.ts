@@ -656,3 +656,114 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     }
   }
 });
+
+test("B2 split resize over HTML artifact iframe follows pointer and does not stick dragging state", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-b2-iframe-resize-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let simAlpha: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    simAlpha = await startFixture(
+      dataDir,
+      repo.repoDir,
+      "0b2iframe-alpha",
+      "Session Iframe Resize",
+    );
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl);
+
+    const alphaRow = page
+      .locator(".session")
+      .filter({ hasText: "Session Iframe Resize" });
+    await expect(alphaRow).toBeVisible({ timeout: 15_000 });
+    await alphaRow.locator("button.fill").click();
+    await expect(page.locator(".session.chosen")).toContainText(
+      "Session Iframe Resize",
+    );
+
+    const composer = page.locator('[data-pane="chat"] [data-composer]');
+    await expect(composer).toBeVisible({ timeout: 15_000 });
+    await composer.fill("Generate architecture artifact");
+    await page.getByTitle("Send", { exact: true }).click();
+    await expect(page.locator(".duration").first()).toContainText("Worked for", {
+      timeout: 15_000,
+    });
+
+    // Open architecture.html artifact in split mode.
+    const artifactLauncher = page
+      .locator('[data-open-pane^="file:"]')
+      .filter({ hasText: "architecture.html" })
+      .first();
+    await expect(artifactLauncher).toBeVisible({ timeout: 10_000 });
+    await artifactLauncher.click();
+
+    const wb = page.locator("[data-workbench]");
+    await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+    const sidebar = page.locator("[data-right-sidebar]");
+    await expect(sidebar).toBeVisible();
+    const iframe = sidebar.locator("iframe");
+    await expect(iframe).toBeVisible({ timeout: 10_000 });
+
+    const beforeBox = await sidebar.boundingBox();
+    const resizer = page.locator("[data-workbench-resizer]");
+    await expect(resizer).toBeVisible();
+    const resBox = await resizer.boundingBox();
+    const iframeBox = await iframe.boundingBox();
+    expect(beforeBox).not.toBeNull();
+    expect(resBox).not.toBeNull();
+    expect(iframeBox).not.toBeNull();
+
+    // Press resizer, drag 150px right directly over the HTML artifact iframe, and release over the iframe.
+    const startX = resBox!.x + resBox!.width / 2;
+    const dragY = Math.max(resBox!.y + 120, iframeBox!.y + 80);
+    const releaseX = startX + 150;
+    expect(releaseX).toBeGreaterThan(iframeBox!.x);
+    expect(releaseX).toBeLessThan(iframeBox!.x + iframeBox!.width);
+
+    await page.mouse.move(startX, dragY);
+    await page.mouse.down();
+    await expect(resizer).toHaveClass(/dragging/);
+    await page.mouse.move(releaseX, dragY, { steps: 8 });
+    await page.mouse.up();
+
+    // Width followed the pointer rightwards (narrowing the right sidebar) and .dragging cleared.
+    const afterDragBox = await sidebar.boundingBox();
+    expect(afterDragBox).not.toBeNull();
+    expect(afterDragBox!.width).toBeLessThan(beforeBox!.width - 100);
+    await expect(resizer).not.toHaveClass(/dragging/);
+    await expect(wb).not.toHaveClass(/resizing/);
+
+    // Moving mouse back over chat with no button pressed must not resize the sidebar further.
+    await page.mouse.move(startX - 180, dragY, { steps: 6 });
+    const afterHoverBox = await sidebar.boundingBox();
+    expect(afterHoverBox).not.toBeNull();
+    expect(Math.abs(afterHoverBox!.width - afterDragBox!.width)).toBeLessThanOrEqual(
+      1,
+    );
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(simAlpha);
+    await rm(runtimeDir, { recursive: true, force: true });
+    if (repo) {
+      await repo.cleanup();
+    }
+  }
+});

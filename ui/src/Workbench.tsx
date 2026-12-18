@@ -272,6 +272,15 @@ export function Workbench(p: {
       "[data-right-sidebar]",
     );
     if (!sidebarEl) return;
+    stopResizeDrag?.();
+    const resizerEl = e.currentTarget as HTMLElement | null;
+    const pointerId = e.pointerId;
+    try {
+      resizerEl?.setPointerCapture(pointerId);
+    } catch {
+      // Synthetic or non-capturable pointer events may throw.
+    }
+
     const containerWidth = workbenchEl.clientWidth;
     const startRightWidth = sidebarEl.getBoundingClientRect().width;
     const startX = e.clientX;
@@ -279,6 +288,10 @@ export function Workbench(p: {
 
     setDraggingResize(true);
     const onMove = (ev: PointerEvent) => {
+      if (ev.buttons === 0) {
+        finish();
+        return;
+      }
       const delta = startX - ev.clientX;
       const clamped = Math.round(
         Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxRight, startRightWidth + delta)),
@@ -289,6 +302,14 @@ export function Workbench(p: {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
+      resizerEl?.removeEventListener("lostpointercapture", finish);
+      try {
+        if (resizerEl?.hasPointerCapture?.(pointerId)) {
+          resizerEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if element is detached or capture was already released.
+      }
       stopResizeDrag = undefined;
       if (draggingResize()) {
         setDraggingResize(false);
@@ -299,6 +320,7 @@ export function Workbench(p: {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
+    resizerEl?.addEventListener("lostpointercapture", finish);
     e.preventDefault();
   }
 
@@ -403,6 +425,7 @@ export function Workbench(p: {
   return (
     <div
       class="workbench"
+      classList={{ resizing: draggingResize() }}
       ref={workbenchEl}
       data-workbench
       data-workbench-layout={effectiveLayout()}

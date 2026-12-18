@@ -1593,6 +1593,10 @@ input.jj-rev-input,
 .wb-resize.dragging {
   background: color-mix(in srgb, var(--gold) 35%, transparent);
 }
+.workbench.resizing iframe,
+.workbench:has(.wb-resize.dragging) iframe {
+  pointer-events: none;
+}
 .workbench-main.floating {
   position: absolute;
   bottom: 16px;
