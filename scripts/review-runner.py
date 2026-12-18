@@ -1076,7 +1076,7 @@ def build_worker_argv(
     result_path: Path,
 ) -> list[str]:
     if args.live_codex:
-        return [
+        argv = [
             args.codex_bin,
             "exec",
             "-m",
@@ -1086,12 +1086,19 @@ def build_worker_argv(
             "--ephemeral",
             "--sandbox",
             args.sandbox,
-            "--output-schema",
-            str(schema_path),
-            "--output-last-message",
-            str(result_path),
-            "-",
         ]
+        if args.sandbox == "workspace-write" and args.sandbox_network:
+            argv.extend(["-c", "sandbox_workspace_write.network_access=true"])
+        argv.extend(
+            [
+                "--output-schema",
+                str(schema_path),
+                "--output-last-message",
+                str(result_path),
+                "-",
+            ]
+        )
+        return argv
     return list(worker_cmd)
 
 
@@ -1563,6 +1570,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--sandbox",
         default="workspace-write",
         help="Codex sandbox mode for --live-codex (default: workspace-write).",
+    )
+    parser.add_argument(
+        "--sandbox-network",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow loopback/network access in workspace-write sandbox via -c sandbox_workspace_write.network_access=true (default: true).",
     )
     parser.add_argument(
         "--schema-path",
