@@ -1,9 +1,11 @@
 //! Host-aware filesystem abstraction (`HostFs`) and local implementation (`LocalHostFs`).
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::UNIX_EPOCH;
 
 use base64::Engine;
@@ -225,7 +227,7 @@ fn resolve_write_target(canon_root: &Path, clean_rel: &Path) -> Result<PathBuf, 
 
     match std::fs::symlink_metadata(&target) {
         Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(&target) {
-            Ok(ct) if ct.starts_with(canon_root) && !ct.is_dir() => {}
+            Ok(ct) if ct.starts_with(canon_root) && !ct.is_dir() => return Ok(ct),
             Ok(ct) if ct.starts_with(canon_root) => return Err(HostFsError::NotAFile(rel_str)),
             _ => return Err(HostFsError::PathOutsideRoot(rel_str)),
         },
@@ -235,6 +237,21 @@ fn resolve_write_target(canon_root: &Path, clean_rel: &Path) -> Result<PathBuf, 
         Err(e) => return Err(HostFsError::Io(e)),
     }
     Ok(target)
+}
+
+fn write_lock_for(path: &Path) -> Arc<Mutex<()>> {
+    static WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let table = WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(path).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() > 256 {
+        map.retain(|_, v| v.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
 }
 
 fn entry_from_meta(name: String, rel_path: String, meta: &std::fs::Metadata) -> FsEntry {
@@ -353,32 +370,76 @@ fn local_write_text_cas(root: &Path, rel_path: &str, content: &str, expected_sha
     let canon_root = canonicalize_root(root)?;
     let clean_rel = parse_rel_path(rel_path, false)?;
     let target = resolve_write_target(&canon_root, &clean_rel)?;
+    let lock = write_lock_for(&target);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    match std::fs::read(&target) {
+    let existing_perms = match std::fs::read(&target) {
         Ok(existing) => {
             let current_hash = sha256_hex(&existing);
             if expected_sha256 != Some(current_hash.as_str()) {
                 return Err(HostFsError::FileConflict { current_hash: Some(current_hash) });
             }
+            Some(std::fs::metadata(&target)?.permissions())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if expected_sha256.is_some() {
                 return Err(HostFsError::FileConflict { current_hash: None });
             }
+            None
         }
         Err(e) => return Err(HostFsError::Io(e)),
-    }
+    };
 
     let parent = target.parent().ok_or_else(|| HostFsError::InvalidPath(rel_to_slash(&clean_rel)))?;
     let tmp_path = parent.join(format!(".pt-tmp-{}", Uuid::new_v4()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(content.as_bytes())?;
-        file.sync_all()
+        file.sync_all()?;
+        drop(file);
+        if let Some(perms) = existing_perms.as_ref() {
+            std::fs::set_permissions(&tmp_path, perms.clone())?;
+        }
+        Ok(())
     })();
-    if let Err(err) = write_res.and_then(|()| std::fs::rename(&tmp_path, &target)) {
+    if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(HostFsError::Io(err));
+    }
+
+    if existing_perms.is_some() {
+        if let Err(err) = std::fs::rename(&tmp_path, &target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(HostFsError::Io(err));
+        }
+    } else {
+        match std::fs::hard_link(&tmp_path, &target) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                let current_hash = std::fs::read(&target).ok().map(|b| sha256_hex(&b));
+                return Err(HostFsError::FileConflict { current_hash });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                if let Err(rename_err) = std::fs::rename(&tmp_path, &target) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(HostFsError::Io(rename_err));
+                }
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(HostFsError::Io(err));
+            }
+        }
     }
 
     Ok(FsWriteResponse {
@@ -583,5 +644,141 @@ mod tests {
         assert!(matches!(remote.read_image(Path::new("/srv"), "a.png", None).await, Err(HostFsError::UnsupportedRemote(_))));
         assert!(matches!(remote.catalog(Path::new("/srv"), None).await, Err(HostFsError::UnsupportedRemote(_))));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_write_cas_serializes_updates_and_creates() {
+        let root = temp_dir("cas-race");
+        std::fs::write(root.join("shared.txt"), "v0\n").unwrap();
+        let initial_hash = sha256_hex(b"v0\n");
+
+        // Concurrent updates with the same expected_sha256: exactly one succeeds, one gets FileConflict.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (r1, b1, h1) = (root.clone(), Arc::clone(&barrier), initial_hash.clone());
+        let (r2, b2, h2) = (root.clone(), Arc::clone(&barrier), initial_hash);
+        let t1 = tokio::spawn(async move {
+            b1.wait().await;
+            LocalHostFs.write_text_cas(&r1, "shared.txt", "winner-a\n", Some(&h1)).await
+        });
+        let t2 = tokio::spawn(async move {
+            b2.wait().await;
+            LocalHostFs.write_text_cas(&r2, "shared.txt", "winner-b\n", Some(&h2)).await
+        });
+        let (res1, res2) = tokio::join!(t1, t2);
+        let results = [res1.unwrap(), res2.unwrap()];
+        let ok_res: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let conflict_res: Vec<_> = results
+            .iter()
+            .filter_map(|r| match r {
+                Err(HostFsError::FileConflict { current_hash: Some(h) }) => Some(h.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ok_res.len(), 1, "expected exactly one Ok, got {results:?}");
+        assert_eq!(conflict_res.len(), 1, "expected exactly one FileConflict, got {results:?}");
+        assert_eq!(conflict_res[0], ok_res[0].sha256);
+        let final_content = std::fs::read_to_string(root.join("shared.txt")).unwrap();
+        assert_eq!(sha256_hex(final_content.as_bytes()), ok_res[0].sha256);
+
+        // Concurrent creates (expected_sha256: None): exactly one succeeds, one gets FileConflict.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (r1, b1) = (root.clone(), Arc::clone(&barrier));
+        let (r2, b2) = (root.clone(), Arc::clone(&barrier));
+        let c1 = tokio::spawn(async move {
+            b1.wait().await;
+            LocalHostFs.write_text_cas(&r1, "created.txt", "create-a\n", None).await
+        });
+        let c2 = tokio::spawn(async move {
+            b2.wait().await;
+            LocalHostFs.write_text_cas(&r2, "created.txt", "create-b\n", None).await
+        });
+        let (cres1, cres2) = tokio::join!(c1, c2);
+        let cresults = [cres1.unwrap(), cres2.unwrap()];
+        let cok: Vec<_> = cresults.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let cconflict: Vec<_> = cresults
+            .iter()
+            .filter_map(|r| match r {
+                Err(HostFsError::FileConflict { current_hash: Some(h) }) => Some(h.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cok.len(), 1, "expected exactly one Ok on create, got {cresults:?}");
+        assert_eq!(cconflict.len(), 1, "expected exactly one FileConflict on create, got {cresults:?}");
+        assert_eq!(cconflict[0], cok[0].sha256);
+        let created_content = std::fs::read_to_string(root.join("created.txt")).unwrap();
+        assert_eq!(sha256_hex(created_content.as_bytes()), cok[0].sha256);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_text_cas_preserves_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("perms");
+        let secret_path = root.join("secret.sh");
+        let exec_path = root.join("run.sh");
+        std::fs::write(&secret_path, "#!/bin/sh\necho secret\n").unwrap();
+        std::fs::write(&exec_path, "#!/bin/sh\necho run\n").unwrap();
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fs = LocalHostFs;
+        let secret_read = fs.read_text(&root, "secret.sh", None).await.unwrap();
+        fs.write_text_cas(&root, "secret.sh", "#!/bin/sh\necho updated\n", Some(&secret_read.sha256))
+            .await
+            .unwrap();
+        let secret_mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(secret_mode, 0o700);
+
+        let exec_read = fs.read_text(&root, "run.sh", None).await.unwrap();
+        fs.write_text_cas(&root, "run.sh", "#!/bin/sh\necho updated-run\n", Some(&exec_read.sha256))
+            .await
+            .unwrap();
+        let exec_mode = std::fs::metadata(&exec_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(exec_mode, 0o755);
+
+        fs.write_text_cas(&root, "brand-new.txt", "private\n", None).await.unwrap();
+        let new_mode = std::fs::metadata(root.join("brand-new.txt")).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(new_mode, 0o600);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_text_cas_follows_in_root_symlink_without_replacing_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, outside) = (temp_dir("symlink-root"), temp_dir("symlink-out"));
+        let real_path = root.join("real.txt");
+        let alias_path = root.join("alias.txt");
+        std::fs::write(&real_path, "original\n").unwrap();
+        std::fs::set_permissions(&real_path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(&real_path, &alias_path).unwrap();
+        std::os::unix::fs::symlink(outside.join("nonexistent.txt"), root.join("dangling.txt")).unwrap();
+
+        let fs = LocalHostFs;
+        let read = fs.read_text(&root, "alias.txt", None).await.unwrap();
+        assert_eq!(read.content, "original\n");
+
+        let written = fs
+            .write_text_cas(&root, "alias.txt", "updated\n", Some(&read.sha256))
+            .await
+            .unwrap();
+        assert!(std::fs::symlink_metadata(&alias_path).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real_path).unwrap(), "updated\n");
+        assert_eq!(written.sha256, sha256_hex(b"updated\n"));
+        let real_mode = std::fs::metadata(&real_path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(real_mode, 0o750);
+
+        assert!(matches!(
+            fs.write_text_cas(&root, "dangling.txt", "nope", None).await,
+            Err(HostFsError::PathOutsideRoot(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }
