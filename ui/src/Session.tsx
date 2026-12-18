@@ -380,12 +380,31 @@ export function SessionPane(p: {
                       <Show
                         when={v().has_older_history && v().oldest_history_token}
                       >
-                        <button onClick={() => c.older(session_key)}>
+                        <button
+                          onClick={() => {
+                            window.dispatchEvent(
+                              new CustomEvent("pt-prepare-history-prepend", {
+                                detail: { session_key },
+                              }),
+                            );
+                            void c.older(session_key);
+                          }}
+                        >
                           Load older history
                         </button>
                       </Show>
                     </Transcript>
-                    <TodoBar todos={v().attached.todos} />
+                    <TodoBar
+                      todos={v().attached.todos}
+                      turnInFlight={
+                        !!c.summary(session_key)?.activity?.turn_in_flight ||
+                        v().transcript.some(
+                          (item) =>
+                            item.kind === "turn" &&
+                            item.completion.state === "in_progress",
+                        )
+                      }
+                    />
                     <Composer view={v()} client={c} api={p.api} />
                     <SessionFooter
                       view={v()}

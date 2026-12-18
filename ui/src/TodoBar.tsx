@@ -1,6 +1,7 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -18,16 +19,18 @@ export type NormalizedTodoStatus =
   | "pending"
   | "blocked"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "unknown";
 
 export function normalizeTodoStatus(raw: string): NormalizedTodoStatus {
   const s = (raw || "").toLowerCase().trim();
   if (s === "done" || s === "completed" || s === "complete") return "completed";
   if (s === "in_progress" || s === "in-progress" || s === "running" || s === "active") return "in_progress";
+  if (s === "pending" || s === "todo" || s === "queued" || s === "open") return "pending";
   if (s === "blocked") return "blocked";
   if (s === "failed") return "failed";
   if (s === "cancelled" || s === "canceled") return "cancelled";
-  return "pending";
+  return "unknown";
 }
 
 const STATUS_LABELS: Record<NormalizedTodoStatus, string> = {
@@ -37,15 +40,17 @@ const STATUS_LABELS: Record<NormalizedTodoStatus, string> = {
   blocked: "Blocked",
   failed: "Failed",
   cancelled: "Cancelled",
+  unknown: "Unknown status",
 };
 
-export function TodoBar(p: { todos: TodoEntry[] }) {
+export function TodoBar(p: { todos: TodoEntry[]; turnInFlight?: boolean }) {
   const [expanded, setExpanded] = createSignal(false);
   const items = createMemo(() =>
     (p.todos ?? []).map((entry) => ({
       id: entry.id,
       title: (entry.title || entry.id || "").trim(),
       status: normalizeTodoStatus(entry.status),
+      rawStatus: (entry.status ?? "").trim() || "(empty)",
     })),
   );
   const completedCount = createMemo(() => items().filter((t) => t.status === "completed").length);
@@ -91,17 +96,36 @@ export function TodoBar(p: { todos: TodoEntry[] }) {
                 <li class={`todo-bar-item is-${item.status}`} data-todo-item={item.id} data-todo-status={item.status}>
                   <span
                     class={`todo-item-icon todo-status-${item.status}`}
-                    title={STATUS_LABELS[item.status]}
-                    aria-label={STATUS_LABELS[item.status]}
+                    title={
+                      item.status === "unknown"
+                        ? `Unknown status: ${item.rawStatus}`
+                        : STATUS_LABELS[item.status]
+                    }
+                    aria-label={
+                      item.status === "unknown"
+                        ? `Unknown status: ${item.rawStatus}`
+                        : STATUS_LABELS[item.status]
+                    }
                   >
                     <Show when={item.status === "completed"}><CheckCircle2 /></Show>
-                    <Show when={item.status === "in_progress"}><LoaderCircle class="spin" /></Show>
+                    <Show when={item.status === "in_progress"}>
+                      <LoaderCircle class={p.turnInFlight ? "spin" : undefined} />
+                    </Show>
                     <Show when={item.status === "pending"}><Circle /></Show>
                     <Show when={item.status === "blocked"}><PauseCircle /></Show>
                     <Show when={item.status === "failed"}><AlertCircle /></Show>
                     <Show when={item.status === "cancelled"}><XCircle /></Show>
+                    <Show when={item.status === "unknown"}><AlertTriangle /></Show>
                   </span>
                   <span class="todo-item-title">{item.title}</span>
+                  <Show when={item.status === "unknown"}>
+                    <span
+                      class="todo-status-unknown-badge mono"
+                      data-todo-unknown-status={item.rawStatus}
+                    >
+                      {item.rawStatus}
+                    </span>
+                  </Show>
                 </li>
               )}
             </For>

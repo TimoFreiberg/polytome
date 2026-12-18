@@ -170,72 +170,213 @@ function highlightCodeElement(codeEl: HTMLElement, lang: string) {
   codeEl.append(frag);
 }
 
+const MARKDOWN_SANITIZE_CONFIG = {
+  ALLOWED_TAGS: [
+    "p",
+    "ul",
+    "ol",
+    "li",
+    "pre",
+    "code",
+    "kbd",
+    "em",
+    "strong",
+    "blockquote",
+    "hr",
+    "br",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "table",
+    "thead",
+    "tbody",
+    "th",
+    "tr",
+    "td",
+    "a",
+    "del",
+    "sup",
+    "sub",
+    "details",
+    "summary",
+  ],
+  ALLOWED_ATTR: ["href", "title", "start", "class"],
+  ALLOW_DATA_ATTR: false,
+  ALLOWED_URI_REGEXP: /^https?:\/\//i,
+};
+
+const TAIL_HIGHLIGHT_MIN_INTERVAL_MS = 120;
+
+function sanitizeMarkdownHtml(rawHtml: string): string {
+  return DOMPurify.sanitize(rawHtml, MARKDOWN_SANITIZE_CONFIG);
+}
+
+function lexMarkdownBlocks(text: string): string[] {
+  if (!text) return [];
+  const tokens = marked.lexer(text);
+  const links = tokens.links;
+  const out: string[] = [];
+  for (const tok of tokens) {
+    if (tok.type === "space" || tok.type === "def") continue;
+    const single = Object.assign([tok], { links }) as typeof tokens;
+    const clean = sanitizeMarkdownHtml(marked.parser(single));
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+function makeMarkdownTextWalker(container: Node): TreeWalker {
+  return document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      return n.parentElement?.closest("[data-ui-control]")
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT;
+    },
+  });
+}
+
+function decorateMarkdownBlock(
+  blockEl: HTMLElement,
+  highlightNow: boolean,
+  enableFileLinks: boolean,
+): boolean {
+  // Strip any non-language classes so DOMPurify class allowance stays tightly scoped.
+  for (const elWithClass of Array.from(blockEl.querySelectorAll("[class]"))) {
+    if (elWithClass.tagName === "CODE") {
+      const langMatch = elWithClass.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
+      elWithClass.className = langMatch ? `language-${langMatch[1]}` : "";
+      if (!elWithClass.className) elWithClass.removeAttribute("class");
+    } else {
+      elWithClass.removeAttribute("class");
+    }
+  }
+  let hasDeferredHighlight = false;
+  for (const pre of Array.from(blockEl.querySelectorAll("pre"))) {
+    if (pre.parentElement?.classList.contains("code-block")) continue;
+    const codeEl = pre.querySelector("code");
+    const langMatch = codeEl?.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
+    const langLabel = langMatch?.[1] || "";
+    if (codeEl && langLabel) {
+      if (highlightNow) {
+        highlightCodeElement(codeEl, langLabel);
+      } else {
+        hasDeferredHighlight = true;
+      }
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "code-block";
+    pre.replaceWith(wrap);
+    const head = document.createElement("div");
+    head.className = "code-head";
+    head.setAttribute("data-ui-control", "true");
+    head.setAttribute("data-code-head", "true");
+    const langSpan = document.createElement("span");
+    langSpan.className = "code-lang";
+    langSpan.setAttribute("data-code-lang", langLabel);
+    langSpan.textContent = langLabel;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "code-copy msg-action";
+    btn.setAttribute("data-ui-control", "true");
+    btn.setAttribute("data-copy-code", "true");
+    btn.setAttribute("aria-label", "Copy code");
+    btn.title = "Copy code";
+    btn.innerHTML = COPY_SVG;
+    let timer: number | undefined;
+    btn.addEventListener("click", async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const innerCode = pre.querySelector("code") ?? pre;
+      const rawCode = (innerCode.textContent ?? "").replace(/\n$/, "");
+      const ok = await writeClipboard(rawCode);
+      if (!ok) return;
+      clearTimeout(timer);
+      btn.innerHTML = CHECK_SVG;
+      btn.title = "Copied";
+      timer = window.setTimeout(() => {
+        btn.innerHTML = COPY_SVG;
+        btn.title = "Copy code";
+      }, 1400);
+    });
+    head.append(langSpan, btn);
+    wrap.append(head, pre);
+  }
+  if (enableFileLinks) {
+    linkifyTranscriptElement(blockEl);
+  }
+  return hasDeferredHighlight;
+}
+
+function highlightBlockCodeElements(blockEl: HTMLElement) {
+  for (const codeEl of Array.from(blockEl.querySelectorAll<HTMLElement>("pre > code"))) {
+    const langMatch = codeEl.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
+    const langLabel = langMatch?.[1] || "";
+    if (langLabel) {
+      highlightCodeElement(codeEl, langLabel);
+    }
+  }
+}
+
 export function Markdown(p: {
   text: string;
+  streaming?: boolean;
   onOpenFileLink?: (candidate: string) => void;
 }) {
   let root!: HTMLDivElement;
-  let lastHtml = "__uninitialized__";
-  const html = createMemo(() =>
-    DOMPurify.sanitize(marked.parse(p.text, { async: false }), {
-      ALLOWED_TAGS: [
-        "p",
-        "ul",
-        "ol",
-        "li",
-        "pre",
-        "code",
-        "kbd",
-        "em",
-        "strong",
-        "blockquote",
-        "hr",
-        "br",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "table",
-        "thead",
-        "tbody",
-        "th",
-        "tr",
-        "td",
-        "a",
-        "del",
-        "sup",
-        "sub",
-        "details",
-        "summary",
-      ],
-      ALLOWED_ATTR: ["href", "title", "start", "class"],
-      ALLOW_DATA_ATTR: false,
-      ALLOWED_URI_REGEXP: /^https?:\/\//i,
-    }),
-  );
+  const blocks: Array<{
+    html: string;
+    el: HTMLDivElement;
+    needsHighlight: boolean;
+  }> = [];
+  let lastTailHighlightAt = 0;
+  let tailHighlightTimer: number | undefined;
+  const blockHtmls = createMemo(() => lexMarkdownBlocks(p.text));
+
+  function clearTailHighlightTimer() {
+    if (tailHighlightTimer !== undefined) {
+      window.clearTimeout(tailHighlightTimer);
+      tailHighlightTimer = undefined;
+    }
+  }
+
+  function boundaryOffset(container: Node, offset: number): number {
+    const pt = document.createRange();
+    pt.setStart(container, offset);
+    pt.collapse(true);
+    const walker = makeMarkdownTextWalker(root);
+    let pos = 0;
+    while (walker.nextNode()) {
+      const tn = walker.currentNode as Text;
+      if (tn === container) {
+        return pos + Math.min(offset, tn.data.length);
+      }
+      if (pt.comparePoint(tn, 0) >= 0) {
+        return pos;
+      }
+      if (pt.comparePoint(tn, tn.data.length) >= 0) {
+        return pos;
+      }
+      pos += tn.data.length;
+    }
+    return pos;
+  }
+
   function captureTextSelection(): { start: number; end: number } | null {
     const sel = typeof getSelection === "function" ? getSelection() : null;
     if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
     const r = sel.getRangeAt(0);
     if (!root || !root.contains(r.startContainer) || !root.contains(r.endContainer))
       return null;
-    const pre = document.createRange();
-    pre.selectNodeContents(root);
-    pre.setEnd(r.startContainer, r.startOffset);
-    const start = pre.toString().length;
-    const len = r.toString().length;
-    return len > 0 ? { start, end: start + len } : null;
+    const start = boundaryOffset(r.startContainer, r.startOffset);
+    const end = boundaryOffset(r.endContainer, r.endOffset);
+    return end > start ? { start, end } : null;
   }
+
   function restoreTextSelection(saved: { start: number; end: number }) {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode(n) {
-        return n.parentElement?.closest("[data-ui-control]")
-          ? NodeFilter.FILTER_REJECT
-          : NodeFilter.FILTER_ACCEPT;
-      },
-    });
+    const walker = makeMarkdownTextWalker(root);
     let pos = 0;
     let sNode: Text | null = null,
       sOff = 0,
@@ -264,73 +405,133 @@ export function Markdown(p: {
       sel?.addRange(r);
     }
   }
+
+  function selectionIntersects(nodes: HTMLElement[]): boolean {
+    if (!nodes.length) return false;
+    const sel = typeof getSelection === "function" ? getSelection() : null;
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return false;
+    const r = sel.getRangeAt(0);
+    if (!root || !root.contains(r.startContainer) || !root.contains(r.endContainer))
+      return false;
+    for (const node of nodes) {
+      if (r.intersectsNode(node)) return true;
+    }
+    return false;
+  }
+
+  function scheduleTailHighlight(delayMs: number) {
+    if (tailHighlightTimer !== undefined) return;
+    tailHighlightTimer = window.setTimeout(() => {
+      tailHighlightTimer = undefined;
+      if (!root) return;
+      const tail = blocks[blocks.length - 1];
+      if (!tail || !tail.needsHighlight) return;
+      const saved = selectionIntersects([tail.el]) ? captureTextSelection() : null;
+      highlightBlockCodeElements(tail.el);
+      tail.needsHighlight = false;
+      lastTailHighlightAt = performance.now();
+      if (saved) restoreTextSelection(saved);
+    }, Math.max(16, delayMs));
+  }
+
   createEffect(() => {
-    const next = html();
-    if (!root || next === lastHtml) return;
-    const savedSel = captureTextSelection();
-    lastHtml = next;
-    root.innerHTML = next;
-    // Strip any non-language classes so DOMPurify class allowance stays tightly scoped.
-    for (const elWithClass of Array.from(root.querySelectorAll("[class]"))) {
-      if (elWithClass.tagName === "CODE") {
-        const langMatch = elWithClass.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
-        elWithClass.className = langMatch ? `language-${langMatch[1]}` : "";
-        if (!elWithClass.className) elWithClass.removeAttribute("class");
+    const nextHtmls = blockHtmls();
+    const isStreaming = !!p.streaming;
+    if (!root) return;
+
+    const dirtyNodes: HTMLElement[] = [];
+    for (let i = nextHtmls.length; i < blocks.length; i += 1) {
+      dirtyNodes.push(blocks[i].el);
+    }
+    for (let i = 0; i < nextHtmls.length; i += 1) {
+      const existing = blocks[i];
+      if (!existing) continue;
+      if (existing.html !== nextHtmls[i]) {
+        dirtyNodes.push(existing.el);
+      } else if (
+        existing.needsHighlight &&
+        (!isStreaming || i < nextHtmls.length - 1)
+      ) {
+        dirtyNodes.push(existing.el);
+      }
+    }
+    const willAppend = nextHtmls.length > blocks.length;
+    if (!dirtyNodes.length && !willAppend) {
+      if (!isStreaming) clearTailHighlightTimer();
+      return;
+    }
+
+    const savedSel = selectionIntersects(dirtyNodes)
+      ? captureTextSelection()
+      : null;
+
+    if (blocks.length > nextHtmls.length) {
+      for (let i = nextHtmls.length; i < blocks.length; i += 1) {
+        blocks[i].el.remove();
+      }
+      blocks.length = nextHtmls.length;
+    }
+
+    for (let i = 0; i < nextHtmls.length; i += 1) {
+      const nextHtml = nextHtmls[i];
+      const isTail = i === nextHtmls.length - 1;
+      const existing = blocks[i];
+
+      if (existing && existing.html === nextHtml) {
+        if (existing.needsHighlight && (!isStreaming || !isTail)) {
+          highlightBlockCodeElements(existing.el);
+          existing.needsHighlight = false;
+          if (isTail) lastTailHighlightAt = performance.now();
+        }
+        continue;
+      }
+
+      let blockEl: HTMLDivElement;
+      if (existing) {
+        blockEl = existing.el;
       } else {
-        elWithClass.removeAttribute("class");
+        blockEl = document.createElement("div");
+        blockEl.className = "md-block";
+        root.append(blockEl);
+      }
+
+      blockEl.innerHTML = nextHtml;
+      let highlightNow = true;
+      let delayMs = 0;
+      if (isStreaming && isTail) {
+        const now = performance.now();
+        const elapsed = now - lastTailHighlightAt;
+        if (elapsed >= TAIL_HIGHLIGHT_MIN_INTERVAL_MS) {
+          highlightNow = true;
+          lastTailHighlightAt = now;
+        } else {
+          highlightNow = false;
+          delayMs = TAIL_HIGHLIGHT_MIN_INTERVAL_MS - elapsed;
+        }
+      }
+      const needsHighlight = decorateMarkdownBlock(
+        blockEl,
+        highlightNow,
+        !!p.onOpenFileLink,
+      );
+      if (existing) {
+        existing.html = nextHtml;
+        existing.needsHighlight = needsHighlight;
+      } else {
+        blocks.push({ html: nextHtml, el: blockEl, needsHighlight });
+      }
+      if (needsHighlight && isStreaming && isTail) {
+        scheduleTailHighlight(delayMs);
       }
     }
-    for (const pre of Array.from(root.querySelectorAll("pre"))) {
-      if (pre.parentElement?.classList.contains("code-block")) continue;
-      const codeEl = pre.querySelector("code");
-      const langMatch = codeEl?.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
-      const langLabel = langMatch?.[1] || "";
-      if (codeEl && langLabel) {
-        highlightCodeElement(codeEl, langLabel);
-      }
-      const wrap = document.createElement("div");
-      wrap.className = "code-block";
-      pre.replaceWith(wrap);
-      const head = document.createElement("div");
-      head.className = "code-head";
-      head.setAttribute("data-ui-control", "true");
-      head.setAttribute("data-code-head", "true");
-      const langSpan = document.createElement("span");
-      langSpan.className = "code-lang";
-      langSpan.setAttribute("data-code-lang", langLabel);
-      langSpan.textContent = langLabel;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "code-copy msg-action";
-      btn.setAttribute("data-ui-control", "true");
-      btn.setAttribute("data-copy-code", "true");
-      btn.setAttribute("aria-label", "Copy code");
-      btn.title = "Copy code";
-      btn.innerHTML = COPY_SVG;
-      let timer: number | undefined;
-      btn.addEventListener("click", async (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const innerCode = pre.querySelector("code") ?? pre;
-        const rawCode = (innerCode.textContent ?? "").replace(/\n$/, "");
-        const ok = await writeClipboard(rawCode);
-        if (!ok) return;
-        clearTimeout(timer);
-        btn.innerHTML = CHECK_SVG;
-        btn.title = "Copied";
-        timer = window.setTimeout(() => {
-          btn.innerHTML = COPY_SVG;
-          btn.title = "Copy code";
-        }, 1400);
-      });
-      head.append(langSpan, btn);
-      wrap.append(head, pre);
-    }
-    if (p.onOpenFileLink) {
-      linkifyTranscriptElement(root);
+
+    if (!isStreaming) {
+      clearTailHighlightTimer();
     }
     if (savedSel) restoreTextSelection(savedSel);
   });
+
+  onCleanup(clearTailHighlightTimer);
   return (
     <div
       class="markdown"
@@ -381,6 +582,12 @@ function clampSurrogateSafe(str: string, len: number): number {
   return len;
 }
 
+const SMOOTH_BURST_CEILING_MS = 150;
+
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && !!document.hidden;
+}
+
 function SmoothMarkdown(p: {
   text: () => string;
   live: () => boolean;
@@ -391,6 +598,7 @@ function SmoothMarkdown(p: {
   const canAnimateMount =
     p.live() &&
     !prefersReducedMotion() &&
+    !isDocumentHidden() &&
     initial.length > 0 &&
     (p.animateInitial ? p.animateInitial() : initial.length <= 160);
   let shownLen = canAnimateMount
@@ -398,6 +606,7 @@ function SmoothMarkdown(p: {
     : initial.length;
   let targetText = initial;
   let rafId = 0;
+  let backlogSince = shownLen < targetText.length ? performance.now() : 0;
   const [displayed, setDisplayed] = createSignal(initial.slice(0, shownLen));
 
   function stopAnim() {
@@ -407,15 +616,30 @@ function SmoothMarkdown(p: {
     }
   }
 
+  function snapToTarget() {
+    stopAnim();
+    backlogSince = 0;
+    shownLen = targetText.length;
+    setDisplayed(targetText);
+  }
+
   function stepFrame() {
     rafId = 0;
-    if (!p.live() || prefersReducedMotion()) {
-      shownLen = targetText.length;
-      setDisplayed(targetText);
+    if (!p.live() || prefersReducedMotion() || isDocumentHidden()) {
+      snapToTarget();
       return;
     }
     const backlog = targetText.length - shownLen;
-    if (backlog <= 0) return;
+    if (backlog <= 0) {
+      backlogSince = 0;
+      return;
+    }
+    const now = performance.now();
+    if (backlogSince === 0) backlogSince = now;
+    if (now - backlogSince >= SMOOTH_BURST_CEILING_MS) {
+      snapToTarget();
+      return;
+    }
     const step = Math.max(4, Math.ceil(backlog * 0.22));
     shownLen = clampSurrogateSafe(
       targetText,
@@ -424,11 +648,14 @@ function SmoothMarkdown(p: {
     setDisplayed(targetText.slice(0, shownLen));
     if (shownLen < targetText.length) {
       rafId = requestAnimationFrame(stepFrame);
+    } else {
+      backlogSince = 0;
     }
   }
 
   function ensureRunning() {
     if (!rafId && shownLen < targetText.length) {
+      if (backlogSince === 0) backlogSince = performance.now();
       rafId = requestAnimationFrame(stepFrame);
     }
   }
@@ -437,14 +664,21 @@ function SmoothMarkdown(p: {
     ensureRunning();
   }
 
+  const onVisibilityChange = () => {
+    if (isDocumentHidden() && shownLen < targetText.length) {
+      snapToTarget();
+    }
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
   createEffect(() => {
     const next = p.text();
     const isLive = p.live();
-    if (!isLive || prefersReducedMotion()) {
-      stopAnim();
+    if (!isLive || prefersReducedMotion() || isDocumentHidden()) {
       targetText = next;
-      shownLen = next.length;
-      setDisplayed(next);
+      snapToTarget();
       return;
     }
     if (next === targetText) {
@@ -456,9 +690,7 @@ function SmoothMarkdown(p: {
       next.length > prevTarget.length && next.startsWith(prevTarget);
     targetText = next;
     if (!isPrefixGrowth) {
-      stopAnim();
-      shownLen = next.length;
-      setDisplayed(next);
+      snapToTarget();
       return;
     }
     if (shownLen === 0 && next.length > 0) {
@@ -470,8 +702,19 @@ function SmoothMarkdown(p: {
     }
   });
 
-  onCleanup(stopAnim);
-  return <Markdown text={displayed()} onOpenFileLink={p.onOpenFileLink} />;
+  onCleanup(() => {
+    stopAnim();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+  });
+  return (
+    <Markdown
+      text={displayed()}
+      streaming={p.live()}
+      onOpenFileLink={p.onOpenFileLink}
+    />
+  );
 }
 
 export function Json(p: { value: unknown }) {
@@ -1294,10 +1537,10 @@ function TurnView(p: {
                   <button
                     type="button"
                     class="prompt-toggle"
-                    aria-expanded={promptExpanded()}
-                    onClick={() => setPromptExpanded(!promptExpanded())}
+                    aria-expanded={!isFolded()}
+                    onClick={() => setPromptExpanded(isFolded())}
                   >
-                    {promptExpanded() ? "Show less" : "Show full prompt"}
+                    {!isFolded() ? "Show less" : "Show full prompt"}
                   </button>
                 </Show>
                 <CopyActionButton
@@ -1527,6 +1770,58 @@ function clearFindHighlights() {
   }
 }
 
+const FOLLOW_SNAP_PX = 24;
+const JUMP_PILL_PX = 120;
+
+function hasUnmeasuredImage(el: HTMLElement): boolean {
+  if (el instanceof HTMLImageElement) {
+    return !el.complete || el.naturalHeight === 0;
+  }
+  const imgs = el.querySelectorAll("img");
+  for (const img of Array.from(imgs)) {
+    if (!img.complete || img.naturalHeight === 0) return true;
+  }
+  return false;
+}
+
+function isScrollableDescendantHandlingWheel(
+  target: EventTarget | null,
+  root: HTMLElement,
+  deltaX: number,
+  deltaY: number,
+): boolean {
+  let node = target instanceof Element ? target : null;
+  while (node && node !== root) {
+    if (node instanceof HTMLElement) {
+      const style = getComputedStyle(node);
+      const canScrollY =
+        (style.overflowY === "auto" || style.overflowY === "scroll") &&
+        node.scrollHeight > node.clientHeight + 1;
+      if (
+        canScrollY &&
+        Math.abs(deltaY) >= Math.abs(deltaX) &&
+        ((deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1) ||
+          (deltaY < 0 && node.scrollTop > 1))
+      ) {
+        return true;
+      }
+      const canScrollX =
+        (style.overflowX === "auto" || style.overflowX === "scroll") &&
+        node.scrollWidth > node.clientWidth + 1;
+      if (
+        canScrollX &&
+        Math.abs(deltaX) > Math.abs(deltaY) &&
+        ((deltaX > 0 && node.scrollLeft + node.clientWidth < node.scrollWidth - 1) ||
+          (deltaX < 0 && node.scrollLeft > 1))
+      ) {
+        return true;
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 export function Transcript(p: {
   sessionKey?: string;
   items: TranscriptItem[];
@@ -1568,7 +1863,8 @@ export function Transcript(p: {
   const canAnimateLiveMount = () =>
     hydratedInitialItems || performance.now() - mountedAt > 250;
 
-  const [atBottom, setAtBottom] = createSignal(true);
+  const [showJumpPill, setShowJumpPill] = createSignal(false);
+  let minimapRaf = 0;
   const [liveExpanded, setLiveExpanded] = createSignal<Record<string, boolean>>(
     {},
   );
@@ -1650,6 +1946,20 @@ export function Transcript(p: {
     }, 180);
   }
 
+  function updateJumpPill() {
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowJumpPill(!follow && dist > JUMP_PILL_PX);
+  }
+
+  function scheduleMinimapUpdate() {
+    if (minimapRaf) return;
+    minimapRaf = requestAnimationFrame(() => {
+      minimapRaf = 0;
+      updateActiveMinimapTurn();
+    });
+  }
+
   function updateActiveMinimapTurn() {
     if (!el || !content) return;
     const articles = Array.from(
@@ -1687,6 +1997,7 @@ export function Transcript(p: {
       ".operator, .duration, .markdown > *, .activity details > summary, .code-block",
     );
     for (const cand of Array.from(candidates)) {
+      if (hasUnmeasuredImage(cand)) continue;
       const r = cand.getBoundingClientRect();
       if (r.height > 0 && r.bottom > box.top + 6) {
         readingAnchor = { node: cand, offsetTop: r.top - box.top };
@@ -1731,8 +2042,8 @@ export function Transcript(p: {
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     lastScrollTop = el.scrollTop;
-    setAtBottom(true);
-    captureReadingAnchor();
+    setShowJumpPill(false);
+    if (!follow) captureReadingAnchor();
     persistScroll();
   }
 
@@ -1742,6 +2053,7 @@ export function Transcript(p: {
     follow = true;
     pinToBottom();
     updateActiveMinimapTurn();
+    el.focus({ preventScroll: true });
   }
 
   const entryIndex = createMemo(() => {
@@ -1847,7 +2159,7 @@ export function Transcript(p: {
 
     const targetTurnId = target.turn.turn_id;
     follow = false;
-    setAtBottom(false);
+    updateJumpPill();
     setActiveTurnId(targetTurnId);
     setSearchHighlightTurnId(targetTurnId);
     if (searchHighlightTimer !== undefined) {
@@ -2019,10 +2331,10 @@ export function Transcript(p: {
     if (rect.top < box.top + 36 || rect.bottom > box.bottom - 36) {
       el.scrollTop += rect.top - box.top - el.clientHeight * 0.4;
       lastScrollTop = el.scrollTop;
-      setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+      updateJumpPill();
       captureReadingAnchor();
       persistScroll();
-      updateActiveMinimapTurn();
+      scheduleMinimapUpdate();
     } else {
       captureReadingAnchor();
     }
@@ -2177,12 +2489,10 @@ export function Transcript(p: {
         follow = saved.follow;
         el.scrollTop = saved.follow ? el.scrollHeight : saved.scrollTop;
         lastScrollTop = el.scrollTop;
-        setAtBottom(
-          saved.follow || el.scrollHeight - el.scrollTop - el.clientHeight < 45,
-        );
-        captureReadingAnchor();
+        updateJumpPill();
+        if (!follow) captureReadingAnchor();
         persistScroll();
-        updateActiveMinimapTurn();
+        scheduleMinimapUpdate();
       }
       if (saved?.el?.isConnected) {
         saved.el.focus();
@@ -2197,6 +2507,10 @@ export function Transcript(p: {
 
   onCleanup(() => {
     clearTimeout(tipTimer);
+    if (minimapRaf) {
+      cancelAnimationFrame(minimapRaf);
+      minimapRaf = 0;
+    }
     clearFindHighlights();
     persistScroll();
   });
@@ -2208,38 +2522,35 @@ export function Transcript(p: {
       lockedRestoreTop = prev.top;
       el.scrollTop = prev.top;
       lastScrollTop = el.scrollTop;
-      setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+      updateJumpPill();
     } else {
       follow = true;
       lockedRestoreTop = null;
       el.scrollTop = el.scrollHeight;
       lastScrollTop = el.scrollTop;
-      setAtBottom(true);
+      setShowJumpPill(false);
     }
     lastClientHeight = el.clientHeight;
     updateActiveMinimapTurn();
-    captureReadingAnchor();
+    if (!follow) captureReadingAnchor();
 
     const observer = new ResizeObserver(() => {
       lastClientHeight = el.clientHeight;
       if (lockedRestoreTop !== null) {
         el.scrollTop = lockedRestoreTop;
         lastScrollTop = el.scrollTop;
-        setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 45);
+        updateJumpPill();
         captureReadingAnchor();
-        updateActiveMinimapTurn();
+        scheduleMinimapUpdate();
         return;
       }
       if (follow) {
         pinToBottom();
       } else {
         restoreReadingAnchor();
-        const isBottom =
-          el.scrollHeight - el.scrollTop - el.clientHeight < 45;
-        if (isBottom) follow = true;
-        setAtBottom(isBottom);
+        updateJumpPill();
       }
-      updateActiveMinimapTurn();
+      scheduleMinimapUpdate();
     });
     observer.observe(content);
     observer.observe(el);
@@ -2251,7 +2562,7 @@ export function Transcript(p: {
     const onDetailsToggle = () => {
       if (follow) {
         pinToBottom();
-        updateActiveMinimapTurn();
+        scheduleMinimapUpdate();
       } else {
         restoreReadingAnchor();
       }
@@ -2263,6 +2574,15 @@ export function Transcript(p: {
       jumpToLatest();
     };
     window.addEventListener("pt-resume-follow", onResumeFollow);
+    const onPrepareHistoryPrepend = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ session_key?: string }>).detail;
+      if (detail?.session_key && detail.session_key !== p.sessionKey) return;
+      lockedRestoreTop = null;
+      follow = false;
+      captureReadingAnchor();
+      persistScroll();
+    };
+    window.addEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.defaultPrevented) return;
@@ -2316,6 +2636,7 @@ export function Transcript(p: {
       el.removeEventListener("load", onImgLoad, true);
       content.removeEventListener("toggle", onDetailsToggle, true);
       window.removeEventListener("pt-resume-follow", onResumeFollow);
+      window.removeEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
       window.removeEventListener("keydown", onWindowKey, true);
     });
   });
@@ -2392,16 +2713,28 @@ export function Transcript(p: {
       <div
         class="thread scroll"
         ref={el}
-        onWheel={() => {
+        tabIndex={-1}
+        onWheel={(e) => {
+          if (
+            isScrollableDescendantHandlingWheel(
+              e.target,
+              el,
+              e.deltaX,
+              e.deltaY,
+            )
+          ) {
+            return;
+          }
           lockedRestoreTop = null;
         }}
         onPointerDown={() => {
           lockedRestoreTop = null;
         }}
         onScroll={() => {
-          if (Math.abs(el.scrollTop - lastScrollTop) < 0.5) return;
+          const prevScrollTop = lastScrollTop;
+          if (Math.abs(el.scrollTop - prevScrollTop) < 0.5) return;
           if (follow && el.clientHeight < lastClientHeight - 1) return;
-          if (Math.abs(el.scrollTop - lastScrollTop) > 2 && summaryTip())
+          if (Math.abs(el.scrollTop - prevScrollTop) > 2 && summaryTip())
             clearTip();
           lastScrollTop = el.scrollTop;
           if (lockedRestoreTop !== null) {
@@ -2409,13 +2742,22 @@ export function Transcript(p: {
               lockedRestoreTop = null;
             }
           }
-          const isBottom =
-            el.scrollHeight - el.scrollTop - el.clientHeight < 45;
-          follow = isBottom;
-          setAtBottom(isBottom);
-          if (!adjustingAnchor) captureReadingAnchor();
+          const distFromBottom =
+            el.scrollHeight - el.scrollTop - el.clientHeight;
+          const scrolledDown = el.scrollTop > prevScrollTop;
+          if (!adjustingAnchor) {
+            if (distFromBottom <= FOLLOW_SNAP_PX) {
+              if (follow || scrolledDown) {
+                follow = true;
+              }
+            } else {
+              follow = false;
+            }
+          }
+          setShowJumpPill(!follow && distFromBottom > JUMP_PILL_PX);
+          if (!adjustingAnchor && !follow) captureReadingAnchor();
           persistScroll();
-          updateActiveMinimapTurn();
+          scheduleMinimapUpdate();
         }}
       >
         <div
@@ -2466,8 +2808,8 @@ export function Transcript(p: {
                           const wasAtBottom =
                             follow ||
                             (!!el &&
-                              el.scrollHeight - el.scrollTop - el.clientHeight <
-                                45);
+                              el.scrollHeight - el.scrollTop - el.clientHeight <=
+                                FOLLOW_SNAP_PX);
                           const turn = (
                             e() as Extract<DisplayEntry, { kind: "turn" }>
                           ).turn;
@@ -2484,15 +2826,10 @@ export function Transcript(p: {
                               return next;
                             });
                           }
-                          if (el) {
-                            const nowAtBottom =
-                              el.scrollHeight - el.scrollTop - el.clientHeight <
-                              45;
-                            if (wasAtBottom || nowAtBottom) {
-                              follow = true;
-                              pinToBottom();
-                              updateActiveMinimapTurn();
-                            }
+                          if (el && wasAtBottom) {
+                            follow = true;
+                            pinToBottom();
+                            scheduleMinimapUpdate();
                           }
                         }}
                         findRevealActivity={() =>
@@ -2586,7 +2923,7 @@ export function Transcript(p: {
           </For>
         </div>
       </div>
-      <Show when={!atBottom()}>
+      <Show when={showJumpPill()}>
         <button
           type="button"
           class="jump-latest"
@@ -2646,12 +2983,12 @@ export function Transcript(p: {
                     );
                     if (target) {
                       target.scrollIntoView({ block: "start" });
-                      const isBottom =
-                        el.scrollHeight - el.scrollTop - el.clientHeight < 45;
-                      follow = isBottom;
-                      setAtBottom(isBottom);
+                      const dist =
+                        el.scrollHeight - el.scrollTop - el.clientHeight;
+                      follow = dist <= FOLLOW_SNAP_PX;
+                      setShowJumpPill(!follow && dist > JUMP_PILL_PX);
                       lastScrollTop = el.scrollTop;
-                      captureReadingAnchor();
+                      if (!follow) captureReadingAnchor();
                       persistScroll();
                     }
                     setActiveTurnId(t.turn_id);
