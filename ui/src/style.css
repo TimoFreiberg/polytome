@@ -2056,3 +2056,195 @@ input.jj-rev-input,
 .md-body blockquote.md-callout-warning .md-callout-title { color: var(--warning); }
 .md-body blockquote.md-callout-caution { border-left-color: var(--error); background: color-mix(in srgb, var(--error) 10%, var(--rail)); }
 .md-body blockquote.md-callout-caution .md-callout-title { color: var(--error); }
+
+/* DiffViewer: file list, status badges, hunk jumping, collapse-all (F1) */
+.diff-rev-form { margin-bottom: 10px; }
+.diff-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--rail);
+  font-size: 12px;
+}
+.diff-toolbar-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.diff-spec-label { font-weight: 500; color: var(--fg); }
+.diff-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.diff-hunk-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.diff-hunk-counter {
+  font-size: 11.5px;
+  min-width: 3.2em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.diff-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+}
+.diff-tool-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--gold) 55%, var(--line));
+}
+.diff-tool-btn:disabled { opacity: 0.45; cursor: default; }
+.diff-tool-btn svg.lucide { width: 13px; height: 13px; }
+.diff-tool-btn kbd {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--mut);
+  padding: 0 3px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--rail);
+}
+.diff-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 176px;
+  overflow-y: auto;
+  padding: 6px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--box);
+}
+.diff-file-list-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  font-size: 12px;
+}
+.diff-file-list-item:hover {
+  background: color-mix(in srgb, var(--sel) 65%, transparent);
+}
+.diff-file-list-item.active {
+  background: var(--sel);
+  border-color: color-mix(in srgb, var(--gold) 45%, transparent);
+}
+.diff-file-list-item.collapsed .diff-file-item-path { opacity: 0.7; }
+.diff-file-item-path { flex: 1; min-width: 0; font-size: 12px; }
+.diff-counts {
+  flex: none;
+  font-size: 11.5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.diff-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  border: 1px solid var(--line);
+}
+.diff-status.added {
+  color: var(--diff-add);
+  border-color: color-mix(in srgb, var(--diff-add) 45%, transparent);
+  background: color-mix(in srgb, var(--diff-add) 12%, transparent);
+}
+.diff-status.modified {
+  color: var(--gold);
+  border-color: color-mix(in srgb, var(--gold) 45%, transparent);
+  background: color-mix(in srgb, var(--gold) 12%, transparent);
+}
+.diff-status.deleted {
+  color: var(--diff-del);
+  border-color: color-mix(in srgb, var(--diff-del) 45%, transparent);
+  background: color-mix(in srgb, var(--diff-del) 12%, transparent);
+}
+.diff-status.renamed {
+  color: var(--diff-hunk);
+  border-color: color-mix(in srgb, var(--diff-hunk) 45%, transparent);
+  background: color-mix(in srgb, var(--diff-hunk) 12%, transparent);
+}
+.diff-file {
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--box);
+  overflow: hidden;
+}
+.diff-file-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--rail);
+  color: var(--fg);
+  text-align: left;
+  font-size: 12.5px;
+}
+.diff-file.collapsed .diff-file-head { border-bottom-color: transparent; }
+.diff-file-head:hover { background: color-mix(in srgb, var(--sel) 55%, var(--rail)); }
+.diff-file-chevron {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--mut);
+}
+.diff-file-chevron svg.lucide { width: 14px; height: 14px; }
+.diff-file-path { flex: 1; min-width: 0; font-weight: 500; }
+.diff-file-body { padding: 0; }
+.document .diff-file-body pre.diff-hunk {
+  margin: 0;
+  padding: 6px 0;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+}
+.document .diff-file-body pre.diff-hunk + pre.diff-hunk {
+  border-top: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+}
+.document .diff-file-body pre.diff-hunk.active-hunk {
+  border-left-color: var(--gold);
+  background: color-mix(in srgb, var(--gold) 6%, transparent);
+}
+.diff-hunk-header {
+  display: block;
+  padding: 2px 10px 4px 20px;
+  font-size: 11.5px;
+}

@@ -1,0 +1,682 @@
+import {
+  createEffect,
+  createMemo,
+  createResource,
+  createSignal,
+  For,
+  onCleanup,
+  onMount,
+  Show,
+} from "solid-js";
+import {
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
+} from "lucide-solid";
+import type { JjDiffDocument, JjDiffSpec } from "./bridge-contract";
+import { isEditableTarget, isRecordingShortcut } from "./keys";
+import {
+  clearPaneScrollLock,
+  usePaneScrollMemory,
+  type DocumentProps,
+} from "./Documents";
+
+type DiffFileEntry = JjDiffDocument["files"][number];
+
+type HunkRef = {
+  id: string;
+  filePath: string;
+  fileIndex: number;
+  hunkIndex: number;
+  header: string;
+};
+
+type StatusMeta = {
+  code: "A" | "M" | "D" | "R";
+  label: string;
+  cls: "added" | "modified" | "deleted" | "renamed";
+};
+
+function statusMeta(status?: string): StatusMeta {
+  switch (status) {
+    case "added":
+      return { code: "A", label: "Added", cls: "added" };
+    case "deleted":
+      return { code: "D", label: "Deleted", cls: "deleted" };
+    case "renamed":
+      return { code: "R", label: "Renamed", cls: "renamed" };
+    case "modified":
+    default:
+      return { code: "M", label: "Modified", cls: "modified" };
+  }
+}
+
+function fileCounts(file: DiffFileEntry): {
+  additions: number;
+  deletions: number;
+} {
+  if (
+    typeof file.additions === "number" &&
+    typeof file.deletions === "number"
+  ) {
+    return { additions: file.additions, deletions: file.deletions };
+  }
+  let additions = 0;
+  let deletions = 0;
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      if (line.kind === "add") additions += 1;
+      else if (line.kind === "del") deletions += 1;
+    }
+  }
+  return { additions, deletions };
+}
+
+function displayFilePath(file: DiffFileEntry): string {
+  if (file.status === "renamed" && file.old_path && file.old_path !== file.path) {
+    return `${file.old_path} → ${file.path}`;
+  }
+  return file.path;
+}
+
+function isInNonNavigableContext(target: EventTarget | null): boolean {
+  if (isEditableTarget(target)) return true;
+  if (isEditableTarget(document.activeElement)) return true;
+  const checkEl = (node: EventTarget | null) =>
+    node instanceof Element &&
+    !!node.closest(
+      '.cm-editor, .cm-content, .xterm, [data-terminal-pane], [role="dialog"], [role="alertdialog"], .modal, .palette',
+    );
+  return checkEl(target) || checkEl(document.activeElement);
+}
+
+export function DiffViewer(p: DocumentProps) {
+  let scroller: HTMLDivElement | undefined;
+  const [revision, edit] = createSignal("@");
+  const [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" });
+  const [commentingKey, setCommentingKey] = createSignal<string | null>(null);
+  const [commentText, setCommentText] = createSignal("");
+  const [collapsedFiles, setCollapsedFiles] = createSignal<
+    Record<string, boolean>
+  >({});
+  const [activeHunkIndex, setActiveHunkIndex] = createSignal<number>(-1);
+  const [activeFilePath, setActiveFilePath] = createSignal<string | null>(null);
+
+  const fileEls = new Map<string, HTMLElement>();
+  const hunkEls = new Map<string, HTMLElement>();
+
+  const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
+
+  const [data] = createResource(spec, (currentSpec) =>
+    p.client.call({
+      type: "get_jj_diff",
+      session_key: p.view.session_key,
+      spec: currentSpec,
+    }),
+  );
+
+  usePaneScrollMemory(() => scroller, scrollKey, false);
+
+  createEffect(() => {
+    // Reset per-document UI state whenever a new diff snapshot loads.
+    data();
+    setCollapsedFiles({});
+    setActiveHunkIndex(-1);
+    setActiveFilePath(null);
+    setCommentingKey(null);
+    setCommentText("");
+  });
+
+  const files = createMemo(() => data()?.files ?? []);
+
+  const totals = createMemo(() => {
+    let additions = 0;
+    let deletions = 0;
+    for (const f of files()) {
+      const counts = fileCounts(f);
+      additions += counts.additions;
+      deletions += counts.deletions;
+    }
+    return { additions, deletions };
+  });
+
+  const hunks = createMemo<HunkRef[]>(() => {
+    const out: HunkRef[] = [];
+    const list = files();
+    for (let fi = 0; fi < list.length; fi += 1) {
+      const file = list[fi]!;
+      for (let hi = 0; hi < file.hunks.length; hi += 1) {
+        out.push({
+          id: `${fi}:${hi}`,
+          filePath: file.path,
+          fileIndex: fi,
+          hunkIndex: hi,
+          header: file.hunks[hi]!.header,
+        });
+      }
+    }
+    return out;
+  });
+
+  const activeHunkId = createMemo(() => {
+    const idx = activeHunkIndex();
+    const list = hunks();
+    return idx >= 0 && idx < list.length ? list[idx]!.id : null;
+  });
+
+  const allCollapsed = createMemo(() => {
+    const list = files();
+    if (list.length === 0) return false;
+    const map = collapsedFiles();
+    return list.every((f) => !!map[f.path]);
+  });
+
+  function isFileCollapsed(path: string): boolean {
+    return !!collapsedFiles()[path];
+  }
+
+  function setFileCollapsed(path: string, collapsed: boolean) {
+    setCollapsedFiles((prev) => {
+      if (!!prev[path] === collapsed) return prev;
+      if (!collapsed) {
+        const { [path]: _, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [path]: true };
+    });
+  }
+
+  function toggleFile(path: string) {
+    setFileCollapsed(path, !isFileCollapsed(path));
+  }
+
+  function toggleCollapseAll() {
+    const list = files();
+    if (list.length === 0) return;
+    if (allCollapsed()) {
+      setCollapsedFiles({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const f of list) next[f.path] = true;
+      setCollapsedFiles(next);
+    }
+  }
+
+  function scrollTargetIntoView(
+    target: HTMLElement | undefined,
+    mode: "file" | "hunk",
+  ) {
+    const container = scroller;
+    if (!container || !target) return;
+    clearPaneScrollLock(scrollKey());
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const relTop = targetRect.top - containerRect.top;
+    const relBottom = targetRect.bottom - containerRect.top;
+    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+
+    if (mode === "hunk") {
+      // Preserve scroll when the hunk is already comfortably inside the viewport.
+      const comfortablyVisible =
+        relTop >= 12 &&
+        (relBottom <= container.clientHeight - 12 ||
+          relTop <= container.clientHeight * 0.55);
+      if (comfortablyVisible) return;
+    }
+
+    const desiredTop = Math.max(
+      0,
+      Math.min(maxScroll, container.scrollTop + relTop - 12),
+    );
+    container.scrollTop = desiredTop;
+  }
+
+  function jumpToFile(path: string) {
+    const wasCollapsed = isFileCollapsed(path);
+    if (wasCollapsed) {
+      setFileCollapsed(path, false);
+    }
+    setActiveFilePath(path);
+    const run = () => scrollTargetIntoView(fileEls.get(path), "file");
+    if (wasCollapsed) {
+      requestAnimationFrame(run);
+    } else {
+      run();
+    }
+  }
+
+  function jumpToHunk(delta: 1 | -1) {
+    const list = hunks();
+    if (list.length === 0) return;
+    const cur = activeHunkIndex();
+    const nextIdx =
+      cur < 0
+        ? delta === 1
+          ? 0
+          : list.length - 1
+        : (cur + delta + list.length) % list.length;
+    const target = list[nextIdx]!;
+    setActiveHunkIndex(nextIdx);
+    setActiveFilePath(target.filePath);
+
+    const wasCollapsed = isFileCollapsed(target.filePath);
+    if (wasCollapsed) {
+      setFileCollapsed(target.filePath, false);
+    }
+    const scrollToTarget = () =>
+      scrollTargetIntoView(hunkEls.get(target.id), "hunk");
+    if (wasCollapsed) {
+      requestAnimationFrame(scrollToTarget);
+    } else {
+      scrollToTarget();
+    }
+  }
+
+  onMount(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || ev.isComposing) return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+      if (ev.key !== "n" && ev.key !== "p") return;
+      if (!scroller?.isConnected || scroller.offsetParent === null) return;
+      if (isRecordingShortcut() || isInNonNavigableContext(ev.target)) return;
+      if (hunks().length === 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      jumpToHunk(ev.key === "n" ? 1 : -1);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    onCleanup(() => window.removeEventListener("keydown", onKeyDown));
+  });
+
+  function submit(e: Event) {
+    e.preventDefault();
+    const rev = revision().trim();
+    const [from, to] = rev.split("..");
+    apply(
+      rev === "@"
+        ? { kind: "working_copy" }
+        : to
+          ? { kind: "range", from, to }
+          : { kind: "revision", rev },
+    );
+  }
+
+  return (
+    <div class="scroll document diff-viewer" ref={scroller} data-diff-viewer>
+      <div class="doc-inner">
+        <form class="row diff-rev-form" onSubmit={submit}>
+          <input
+            class="mono jj-rev-input"
+            aria-label="JJ revision or range"
+            value={revision()}
+            onInput={(e) => edit(e.currentTarget.value)}
+            placeholder="@ or base..tip"
+            required
+          />
+          <button class="primary">Compare</button>
+        </form>
+
+        <Show
+          when={!data.error}
+          fallback={<p class="error">{String(data.error)}</p>}
+        >
+          <Show when={data()}>
+            {(d) => (
+              <>
+                <div class="diff-toolbar" data-diff-toolbar>
+                  <div class="diff-toolbar-meta">
+                    <span class="diff-spec-label">{d().spec_label}</span>
+                    <Show when={files().length > 0}>
+                      <span class="muted">·</span>
+                      <span class="muted" data-diff-file-count>
+                        {files().length} {files().length === 1 ? "file" : "files"}
+                      </span>
+                      <span class="diff-counts mono">
+                        <span class="diff-add">+{totals().additions}</span>{" "}
+                        <span class="diff-del">−{totals().deletions}</span>
+                      </span>
+                    </Show>
+                  </div>
+                  <Show when={files().length > 0}>
+                    <div class="diff-toolbar-actions">
+                      <div class="diff-hunk-nav" role="group" aria-label="Hunk navigation">
+                        <button
+                          type="button"
+                          class="diff-tool-btn"
+                          data-diff-prev-hunk
+                          disabled={hunks().length === 0}
+                          title="Previous hunk (p)"
+                          aria-label="Previous hunk (p)"
+                          onClick={() => jumpToHunk(-1)}
+                        >
+                          <ChevronUp />
+                          <kbd>p</kbd>
+                        </button>
+                        <span class="diff-hunk-counter mono muted" data-diff-hunk-counter>
+                          {activeHunkIndex() >= 0
+                            ? `${activeHunkIndex() + 1}/${hunks().length}`
+                            : `${hunks().length} ${hunks().length === 1 ? "hunk" : "hunks"}`}
+                        </span>
+                        <button
+                          type="button"
+                          class="diff-tool-btn"
+                          data-diff-next-hunk
+                          disabled={hunks().length === 0}
+                          title="Next hunk (n)"
+                          aria-label="Next hunk (n)"
+                          onClick={() => jumpToHunk(1)}
+                        >
+                          <ChevronDown />
+                          <kbd>n</kbd>
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        class="diff-tool-btn"
+                        data-diff-collapse-all
+                        aria-pressed={allCollapsed()}
+                        onClick={toggleCollapseAll}
+                      >
+                        <Show when={allCollapsed()} fallback={<ChevronsDownUp />}>
+                          <ChevronsUpDown />
+                        </Show>
+                        <span>{allCollapsed() ? "Expand all" : "Collapse all"}</span>
+                      </button>
+                    </div>
+                  </Show>
+                </div>
+
+                <Show when={files().length > 0}>
+                  <nav
+                    class="diff-file-list"
+                    data-diff-file-list
+                    aria-label="Changed files"
+                  >
+                    <For each={files()}>
+                      {(f) => {
+                        const meta = statusMeta(f.status);
+                        const counts = fileCounts(f);
+                        const label = displayFilePath(f);
+                        return (
+                          <button
+                            type="button"
+                            class="diff-file-list-item"
+                            classList={{
+                              active: activeFilePath() === f.path,
+                              collapsed: isFileCollapsed(f.path),
+                            }}
+                            data-diff-file-item={f.path}
+                            onClick={() => jumpToFile(f.path)}
+                            title={`${meta.label}: ${label}`}
+                          >
+                            <span
+                              class={`diff-status ${meta.cls}`}
+                              data-diff-status={meta.cls}
+                              aria-label={meta.label}
+                            >
+                              {meta.code}
+                            </span>
+                            <span class="diff-file-item-path mono truncate">
+                              {label}
+                            </span>
+                            <span class="diff-counts mono">
+                              <span class="diff-add">+{counts.additions}</span>{" "}
+                              <span class="diff-del">−{counts.deletions}</span>
+                            </span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </nav>
+                </Show>
+
+                <For each={files()} fallback={<p>No differences</p>}>
+                  {(f, fi) => {
+                    const meta = statusMeta(f.status);
+                    const counts = fileCounts(f);
+                    const label = displayFilePath(f);
+                    const collapsed = () => isFileCollapsed(f.path);
+                    return (
+                      <section
+                        class="diff-file"
+                        classList={{ collapsed: collapsed() }}
+                        data-diff-file={f.path}
+                        data-collapsed={collapsed() ? "true" : "false"}
+                        ref={(el) => {
+                          fileEls.set(f.path, el);
+                          onCleanup(() => {
+                            if (fileEls.get(f.path) === el) {
+                              fileEls.delete(f.path);
+                            }
+                          });
+                        }}
+                      >
+                        <button
+                          type="button"
+                          class="diff-file-head"
+                          data-diff-file-toggle={f.path}
+                          aria-expanded={!collapsed()}
+                          onClick={() => toggleFile(f.path)}
+                        >
+                          <span class="diff-file-chevron">
+                            <Show when={collapsed()} fallback={<ChevronDown />}>
+                              <ChevronRight />
+                            </Show>
+                          </span>
+                          <span
+                            class={`diff-status ${meta.cls}`}
+                            data-diff-status={meta.cls}
+                            title={meta.label}
+                          >
+                            {meta.code}
+                          </span>
+                          <span class="diff-file-path mono truncate">
+                            {label}
+                          </span>
+                          <span class="diff-counts mono">
+                            <span class="diff-add">+{counts.additions}</span>{" "}
+                            <span class="diff-del">−{counts.deletions}</span>
+                          </span>
+                        </button>
+
+                        <Show when={!collapsed()}>
+                          <div class="diff-file-body" data-diff-file-body={f.path}>
+                            <For each={f.hunks}>
+                              {(h, hi) => {
+                                const hunkId = () => `${fi()}:${hi()}`;
+                                const isActiveHunk = () =>
+                                  activeHunkId() === hunkId();
+                                return (
+                                  <pre
+                                    class="diff-hunk"
+                                    classList={{ "active-hunk": isActiveHunk() }}
+                                    data-diff-hunk-id={hunkId()}
+                                    data-active-hunk={
+                                      isActiveHunk() ? "true" : undefined
+                                    }
+                                    data-origin={f.path + " " + h.header}
+                                    ref={(el) => {
+                                      const id = hunkId();
+                                      hunkEls.set(id, el);
+                                      onCleanup(() => {
+                                        if (hunkEls.get(id) === el) {
+                                          hunkEls.delete(id);
+                                        }
+                                      });
+                                    }}
+                                  >
+                                    <span class="muted diff-hunk-header">
+                                      {h.header}
+                                    </span>
+                                    <For each={h.lines}>
+                                      {(l, li) => {
+                                        const lineClass =
+                                          l.kind === "context" ? "ctx" : l.kind;
+                                        const side =
+                                          l.kind === "del"
+                                            ? "old"
+                                            : l.kind === "add"
+                                              ? "new"
+                                              : "ctx";
+                                        const lineNum =
+                                          l.kind === "del"
+                                            ? l.old_line
+                                            : (l.new_line ?? l.old_line);
+                                        const revLabel = d().spec_label;
+                                        const origin =
+                                          `${revLabel} · ${f.path} ${side}` +
+                                          (lineNum != null ? ` L${lineNum}` : "");
+                                        const shortLabel =
+                                          `${f.path} (${side}` +
+                                          (lineNum != null ? ` L${lineNum}` : "") +
+                                          ` · ${revLabel})`;
+                                        const lineKey = `${revLabel}:${f.path}:${h.header}:${side}:${li()}`;
+                                        const isCommenting = () =>
+                                          commentingKey() === lineKey;
+                                        return (
+                                          <>
+                                            <div
+                                              class={`diff-line ${lineClass}`}
+                                              data-origin={origin}
+                                              data-diff-side={side}
+                                              data-diff-line={lineNum ?? ""}
+                                            >
+                                              <button
+                                                type="button"
+                                                class="diff-comment-btn"
+                                                data-diff-comment-btn
+                                                title={`Comment on ${shortLabel}`}
+                                                aria-label={`Comment on ${shortLabel}`}
+                                                onClick={(ev) => {
+                                                  ev.stopPropagation();
+                                                  if (isCommenting()) {
+                                                    setCommentingKey(null);
+                                                    setCommentText("");
+                                                  } else {
+                                                    setCommentingKey(lineKey);
+                                                    setCommentText("");
+                                                    window.dispatchEvent(
+                                                      new CustomEvent(
+                                                        "pt-pin-tab",
+                                                        {
+                                                          detail: {
+                                                            session_key:
+                                                              p.view.session_key,
+                                                            pane_id: p.pane.id,
+                                                          },
+                                                        },
+                                                      ),
+                                                    );
+                                                  }
+                                                }}
+                                              >
+                                                +
+                                              </button>
+                                              <span class="ln">
+                                                {lineNum ?? ""}
+                                              </span>
+                                              <span class="sign">
+                                                {l.kind === "add"
+                                                  ? "+"
+                                                  : l.kind === "del"
+                                                    ? "-"
+                                                    : " "}
+                                              </span>
+                                              <span class="diff-text">
+                                                {l.text}
+                                              </span>
+                                            </div>
+                                            <Show when={isCommenting()}>
+                                              <form
+                                                class="diff-comment-form row"
+                                                data-diff-comment-form
+                                                onSubmit={(ev) => {
+                                                  ev.preventDefault();
+                                                  const note =
+                                                    commentText().trim();
+                                                  if (!note) return;
+                                                  window.dispatchEvent(
+                                                    new CustomEvent(
+                                                      "pt-insert-reference",
+                                                      {
+                                                        detail: {
+                                                          session_key:
+                                                            p.view.session_key,
+                                                          reference: {
+                                                            uid: crypto.randomUUID(),
+                                                            title: shortLabel,
+                                                            text: l.text,
+                                                            note,
+                                                            pane: p.pane.id,
+                                                            anchor: origin,
+                                                          },
+                                                        },
+                                                      },
+                                                    ),
+                                                  );
+                                                  setCommentingKey(null);
+                                                  setCommentText("");
+                                                }}
+                                              >
+                                                <input
+                                                  type="text"
+                                                  class="fill"
+                                                  aria-label={`Line comment for ${shortLabel}`}
+                                                  placeholder={`Comment on ${shortLabel}…`}
+                                                  value={commentText()}
+                                                  onInput={(ev) =>
+                                                    setCommentText(
+                                                      ev.currentTarget.value,
+                                                    )
+                                                  }
+                                                  onKeyDown={(ev) => {
+                                                    if (ev.key === "Escape") {
+                                                      ev.preventDefault();
+                                                      ev.stopPropagation();
+                                                      setCommentingKey(null);
+                                                      setCommentText("");
+                                                    }
+                                                  }}
+                                                  autofocus
+                                                />
+                                                <button
+                                                  type="submit"
+                                                  class="primary"
+                                                >
+                                                  Add to prompt
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setCommentingKey(null);
+                                                    setCommentText("");
+                                                  }}
+                                                >
+                                                  Cancel
+                                                </button>
+                                              </form>
+                                            </Show>
+                                          </>
+                                        );
+                                      }}
+                                    </For>
+                                  </pre>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </Show>
+                      </section>
+                    );
+                  }}
+                </For>
+              </>
+            )}
+          </Show>
+        </Show>
+      </div>
+    </div>
+  );
+}

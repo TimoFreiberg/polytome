@@ -18,10 +18,10 @@ import type {
   ResolvedFileTarget,
   ResolvedTranscriptPath,
   SessionViewSnapshot,
-  JjDiffSpec,
 } from "./bridge-contract";
 import { Transcript, Markdown, Json } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
+import { DiffViewer } from "./DiffViewer";
 import { Code2, Eye, RefreshCw, Save, Square, X } from "lucide-solid";
 import { FileTree, fsTarget } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
@@ -437,11 +437,11 @@ function notifyPaneScroll(key: string, top: number) {
 }
 
 const scrollLockClearers = new Map<string, () => void>();
-function clearPaneScrollLock(key: string) {
+export function clearPaneScrollLock(key: string) {
   scrollLockClearers.get(key)?.();
 }
 
-function usePaneScrollMemory(
+export function usePaneScrollMemory(
   getEl: () => HTMLElement | undefined,
   getKey: () => string,
   autoFollowDefault: boolean,
@@ -513,222 +513,6 @@ function usePaneScrollMemory(
       el.removeEventListener("scroll", onScroll);
     });
   });
-}
-
-function Diff(p: DocumentProps) {
-  let scroller: HTMLDivElement | undefined;
-  const [revision, edit] = createSignal("@"),
-    [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" }),
-    [commentingKey, setCommentingKey] = createSignal<string | null>(null),
-    [commentText, setCommentText] = createSignal("");
-  const [data] = createResource(spec, (spec) =>
-    p.client.call({
-      type: "get_jj_diff",
-      session_key: p.view.session_key,
-      spec,
-    }),
-  );
-  usePaneScrollMemory(
-    () => scroller,
-    () => `${p.view.session_key}\0${p.pane.id}`,
-    false,
-  );
-  function submit(e: Event) {
-    e.preventDefault();
-    const rev = revision().trim(),
-      [from, to] = rev.split("..");
-    apply(
-      rev === "@"
-        ? { kind: "working_copy" }
-        : to
-          ? { kind: "range", from, to }
-          : { kind: "revision", rev },
-    );
-  }
-  return (
-    <div class="scroll document" ref={scroller}>
-      <div class="doc-inner">
-        <form class="row" onSubmit={submit}>
-        <input
-          class="mono jj-rev-input"
-          aria-label="JJ revision or range"
-          value={revision()}
-          onInput={(e) => edit(e.currentTarget.value)}
-          placeholder="@ or base..tip"
-          required
-        />
-        <button class="primary">Compare</button>
-      </form>
-      <Show
-        when={!data.error}
-        fallback={<p class="error">{String(data.error)}</p>}
-      >
-        <Show when={data()}>
-          {(d) => (
-            <>
-              <p>{d().spec_label}</p>
-              <For each={d().files} fallback={<p>No differences</p>}>
-                {(f) => (
-                  <details open>
-                    <summary>
-                      {f.path}{" "}
-                      <span class="diff-add">+{f.additions}</span>{" "}
-                      <span class="diff-del">−{f.deletions}</span>
-                    </summary>
-                    <For each={f.hunks}>
-                      {(h) => (
-                        <pre data-origin={f.path + " " + h.header}>
-                          <span class="muted">{h.header}</span>
-                          <For each={h.lines}>
-                            {(l, li) => {
-                              const side =
-                                l.kind === "del"
-                                  ? "old"
-                                  : l.kind === "add"
-                                    ? "new"
-                                    : "ctx";
-                              const lineNum =
-                                l.kind === "del"
-                                  ? l.old_line
-                                  : (l.new_line ?? l.old_line);
-                              const revLabel = d().spec_label;
-                              const origin =
-                                `${revLabel} · ${f.path} ${side}` +
-                                (lineNum != null ? ` L${lineNum}` : "");
-                              const shortLabel =
-                                `${f.path} (${side}` +
-                                (lineNum != null ? ` L${lineNum}` : "") +
-                                ` · ${revLabel})`;
-                              const lineKey = `${revLabel}:${f.path}:${h.header}:${side}:${li()}`;
-                              const isCommenting = () =>
-                                commentingKey() === lineKey;
-                              return (
-                                <>
-                                  <div
-                                    class={`diff-line ${l.kind}`}
-                                    data-origin={origin}
-                                    data-diff-side={side}
-                                    data-diff-line={lineNum ?? ""}
-                                  >
-                                    <button
-                                      type="button"
-                                      class="diff-comment-btn"
-                                      data-diff-comment-btn
-                                      title={`Comment on ${shortLabel}`}
-                                      aria-label={`Comment on ${shortLabel}`}
-                                      onClick={(ev) => {
-                                        ev.stopPropagation();
-                                        if (isCommenting()) {
-                                          setCommentingKey(null);
-                                          setCommentText("");
-                                        } else {
-                                          setCommentingKey(lineKey);
-                                          setCommentText("");
-                                          window.dispatchEvent(
-                                            new CustomEvent("pt-pin-tab", {
-                                              detail: {
-                                                session_key: p.view.session_key,
-                                                pane_id: p.pane.id,
-                                              },
-                                            }),
-                                          );
-                                        }
-                                      }}
-                                    >
-                                      +
-                                    </button>
-                                    <span class="ln">
-                                      {lineNum ?? ""}
-                                    </span>
-                                    <span class="sign">
-                                      {l.kind === "add"
-                                        ? "+"
-                                        : l.kind === "del"
-                                          ? "-"
-                                          : " "}
-                                    </span>
-                                    <span class="diff-text">{l.text}</span>
-                                  </div>
-                                  <Show when={isCommenting()}>
-                                    <form
-                                      class="diff-comment-form row"
-                                      data-diff-comment-form
-                                      onSubmit={(ev) => {
-                                        ev.preventDefault();
-                                        const note = commentText().trim();
-                                        if (!note) return;
-                                        window.dispatchEvent(
-                                          new CustomEvent(
-                                            "pt-insert-reference",
-                                            {
-                                              detail: {
-                                                session_key: p.view.session_key,
-                                                reference: {
-                                                  uid: crypto.randomUUID(),
-                                                  title: shortLabel,
-                                                  text: l.text,
-                                                  note,
-                                                  pane: p.pane.id,
-                                                  anchor: origin,
-                                                },
-                                              },
-                                            },
-                                          ),
-                                        );
-                                        setCommentingKey(null);
-                                        setCommentText("");
-                                      }}
-                                    >
-                                      <input
-                                        type="text"
-                                        class="fill"
-                                        aria-label={`Line comment for ${shortLabel}`}
-                                        placeholder={`Comment on ${shortLabel}…`}
-                                        value={commentText()}
-                                        onInput={(ev) =>
-                                          setCommentText(ev.currentTarget.value)
-                                        }
-                                        onKeyDown={(ev) => {
-                                          if (ev.key === "Escape") {
-                                            ev.preventDefault();
-                                            ev.stopPropagation();
-                                            setCommentingKey(null);
-                                            setCommentText("");
-                                          }
-                                        }}
-                                        autofocus
-                                      />
-                                      <button type="submit" class="primary">
-                                        Add to prompt
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setCommentingKey(null);
-                                          setCommentText("");
-                                        }}
-                                      >
-                                        Cancel
-                                      </button>
-                                    </form>
-                                  </Show>
-                                </>
-                              );
-                            }}
-                          </For>
-                        </pre>
-                      )}
-                    </For>
-                  </details>
-                )}
-              </For>
-            </>
-          )}
-        </Show>
-      </Show>
-      </div>
-    </div>
-  );
 }
 
 function JobOutputScroller(p: {
@@ -2136,7 +1920,7 @@ export function Document(p: DocumentProps) {
     case "agent":
       return <Job {...p} />;
     case "diff":
-      return <Diff {...p} />;
+      return <DiffViewer {...p} />;
     case "surface":
     case "artifact":
       if (p.pane.id.startsWith("fs:")) {
