@@ -121,3 +121,58 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("desktop runtime failed");
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    #[test]
+    fn stream_commands_are_registered_in_acl_and_capability() {
+        let config: Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let capabilities = config["app"]["security"]["capabilities"]
+            .as_array()
+            .expect("app.security.capabilities array");
+        let main_local = capabilities
+            .iter()
+            .find(|cap| cap["identifier"].as_str() == Some("main-local"))
+            .expect("main-local capability");
+        let granted: Vec<&str> = main_local["permissions"]
+            .as_array()
+            .expect("main-local permissions array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+
+        let acl_manifests: Value =
+            serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/acl-manifests.json")))
+                .expect("valid generated acl-manifests.json");
+        let app_permissions = acl_manifests["__app-acl__"]["permissions"]
+            .as_object()
+            .expect("__app-acl__.permissions object");
+
+        for (perm, cmd) in [
+            ("allow-pt-rpc", "pt_rpc"),
+            ("allow-pt-stream-subscribe", "pt_stream_subscribe"),
+            ("allow-pt-stream-unsubscribe", "pt_stream_unsubscribe"),
+        ] {
+            assert!(
+                granted.contains(&perm),
+                "main-local capability missing permission {perm}; got {granted:?}"
+            );
+            let entry = app_permissions
+                .get(perm)
+                .unwrap_or_else(|| panic!("generated ACL manifest missing permission {perm}"));
+            let allowed_cmds: Vec<&str> = entry["commands"]["allow"]
+                .as_array()
+                .expect("permission commands.allow array")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(
+                allowed_cmds.contains(&cmd),
+                "generated ACL permission {perm} does not allow command {cmd}; got {allowed_cmds:?}"
+            );
+        }
+    }
+}
