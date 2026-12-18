@@ -7705,3 +7705,185 @@ test("A2 Back/Forward & popup hotkeys: empty-session built-in shortcuts preventD
     invoked: [],
   });
 });
+
+test("A2 point: refer only consumes Alt+KeyR when a selection or handler handles it", async ({
+  page: p,
+}) => {
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          ...view,
+          transcript: [
+            {
+              ...turn,
+              turn_id: "t-refer-1",
+              final_answer_markdown:
+                "Selectable reference paragraph for Option+R testing.",
+            },
+          ],
+        });
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+  await expect(p.locator(".markdown p").first()).toContainText(
+    "Selectable reference paragraph",
+  );
+
+  // 1. Open Search (Cmd+K), focus search input with no selection -> Alt+KeyR must NOT preventDefault.
+  await p.keyboard.press("Meta+KeyK");
+  const searchDialog = p.getByRole("dialog", { name: "Search sessions" });
+  await expect(searchDialog).toBeVisible();
+  const searchInput = searchDialog.locator("input").first();
+  await searchInput.focus();
+  await expect(searchInput).toBeFocused();
+
+  const searchPrevented = await p.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    const input = document.querySelector<HTMLInputElement>(".modal input");
+    if (!input) throw new Error("missing search input");
+    input.focus();
+    const ev = new KeyboardEvent("keydown", {
+      key: "r",
+      code: "KeyR",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(searchPrevented).toBe(false);
+  await expect(composer.locator(".chip")).toHaveCount(0);
+
+  // Close Search.
+  await p.keyboard.press("Escape");
+  await expect(searchDialog).toHaveCount(0);
+
+  // 2. With no modal and no selection (composer focused), Alt+KeyR also must NOT preventDefault.
+  const noSelPrevented = await p.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+    const el = document.querySelector<HTMLElement>("[data-composer]");
+    if (!el) throw new Error("missing composer");
+    el.focus();
+    const ev = new KeyboardEvent("keydown", {
+      key: "r",
+      code: "KeyR",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(noSelPrevented).toBe(false);
+  await expect(composer.locator(".chip")).toHaveCount(0);
+
+  // 3. With a transcript text selection, Alt+KeyR inserts the reference and sets defaultPrevented === true.
+  const withSelPrevented = await p.evaluate(() => {
+    const para = document.querySelector<HTMLElement>(".markdown p");
+    const textNode = para?.firstChild;
+    if (!para || !textNode || textNode.nodeType !== Node.TEXT_NODE) {
+      throw new Error("missing transcript paragraph text");
+    }
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, "Selectable reference".length);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+
+    const ev = new KeyboardEvent("keydown", {
+      key: "r",
+      code: "KeyR",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    para.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(withSelPrevented).toBe(true);
+  await expect(composer.locator(".chip")).toHaveCount(1);
+
+  // 4. Replacement refer handlers: returning false declines without preventDefault or double-invocation;
+  //    returning void/true consumes the event and sets defaultPrevented === true.
+  const replacementResult = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+
+    let declinedCalls = 0;
+    const disposeDecline = keys.registerCommandHandlers({
+      refer: () => {
+        declinedCalls += 1;
+        return false;
+      },
+    });
+    let declinedPrevented = false;
+    try {
+      const ev = new KeyboardEvent("keydown", {
+        key: "r",
+        code: "KeyR",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.body.dispatchEvent(ev);
+      declinedPrevented = ev.defaultPrevented;
+    } finally {
+      disposeDecline();
+    }
+
+    let handledCalls = 0;
+    const disposeHandle = keys.registerCommandHandlers({
+      refer: () => {
+        handledCalls += 1;
+      },
+    });
+    let handledPrevented = false;
+    try {
+      const ev = new KeyboardEvent("keydown", {
+        key: "r",
+        code: "KeyR",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.body.dispatchEvent(ev);
+      handledPrevented = ev.defaultPrevented;
+    } finally {
+      disposeHandle();
+    }
+
+    return {
+      declinedCalls,
+      declinedPrevented,
+      handledCalls,
+      handledPrevented,
+    };
+  });
+  expect(replacementResult).toEqual({
+    declinedCalls: 1,
+    declinedPrevented: false,
+    handledCalls: 1,
+    handledPrevented: true,
+  });
+});

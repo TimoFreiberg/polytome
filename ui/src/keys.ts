@@ -16,7 +16,7 @@ export interface CommandContext {
 }
 
 export type CommandWhen = (ctx: CommandContext) => boolean;
-export type CommandHandler = (ctx: CommandContext) => void;
+export type CommandHandler = (ctx: CommandContext) => boolean | void;
 
 export interface CommandSpec<Id extends string = string> {
   readonly id: Id;
@@ -520,6 +520,17 @@ interface HandlerEntry {
 }
 
 const handlerStacks = new Map<string, HandlerEntry[]>();
+const declinedEvents = new WeakMap<KeyboardEvent, Set<string>>();
+
+function markDeclined(event: KeyboardEvent | undefined, id: string): void {
+  if (!event) return;
+  let ids = declinedEvents.get(event);
+  if (!ids) {
+    ids = new Set();
+    declinedEvents.set(event, ids);
+  }
+  ids.add(id);
+}
 
 function topHandler(id: string): CommandHandler | undefined {
   const stack = handlerStacks.get(id);
@@ -667,7 +678,10 @@ export function executeCommand(id: string, ctx: CommandContext): boolean {
   if (spec.when && !spec.when(ctx)) return false;
   const handler = topHandler(id);
   if (!handler) return false;
-  handler(ctx);
+  if (handler(ctx) === false) {
+    markDeclined(ctx.event, id);
+    return false;
+  }
   return true;
 }
 
@@ -799,6 +813,7 @@ export function dispatchCommandKey(
   if (isEditableEditingKey(event)) return false;
   const matched = matchCommand(event);
   if (!matched) return false;
+  if (declinedEvents.get(event)?.has(matched.id)) return false;
   const ctxWithEvent: CommandContext = ctx.event ? ctx : { ...ctx, event };
   if (
     matched.id === "archive" &&
@@ -817,8 +832,11 @@ export function dispatchCommandKey(
     if (builtIn) event.preventDefault();
     return false;
   }
+  if (matched.handler(ctxWithEvent) === false) {
+    markDeclined(event, matched.id);
+    return false;
+  }
   event.preventDefault();
-  matched.handler(ctxWithEvent);
   return true;
 }
 

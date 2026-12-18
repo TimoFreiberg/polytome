@@ -590,8 +590,12 @@ test("Alt+ArrowLeft/Right route through back/forward command handlers and respec
     const keys = (await import(modPath)) as typeof import("../src/keys");
     const calls: string[] = [];
     const dispose = keys.registerCommandHandlers({
-      back: () => calls.push("back"),
-      forward: () => calls.push("forward"),
+      back: () => {
+        calls.push("back");
+      },
+      forward: () => {
+        calls.push("forward");
+      },
     });
     const w = window as unknown as {
       __navCalls?: string[];

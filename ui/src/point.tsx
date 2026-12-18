@@ -264,9 +264,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   const toggle = () => mode(!enabled());
   onMount(() => {
     const disposeRefer = registerCommandHandlers({
-      refer: () => {
-        referSelection();
-      },
+      refer: () => referSelection(),
     });
     window.addEventListener("keydown", key, true);
     window.addEventListener("message", msg);
