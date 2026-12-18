@@ -85,12 +85,46 @@ export function FileTree(p: {
     return Array.from(set).sort();
   });
 
+  function isStaleDescendant(dir: string, key: string, liveChildDirs: Set<string>): boolean {
+    if (key === "" || key === WORKSPACES_KEY || key === dir) return false;
+    if (dir === "") {
+      const slash = key.indexOf("/");
+      const directChild = slash === -1 ? key : key.slice(0, slash);
+      return !liveChildDirs.has(directChild);
+    }
+    const prefix = `${dir}/`;
+    if (!key.startsWith(prefix)) return false;
+    const rest = key.slice(prefix.length);
+    const slash = rest.indexOf("/");
+    const directChild = slash === -1 ? key : `${prefix}${rest.slice(0, slash)}`;
+    return !liveChildDirs.has(directChild);
+  }
+
   async function fetchDir(relPath: string, seq: number): Promise<FsEntry[] | null> {
     setLoadingDirs((prev) => ({ ...prev, [relPath]: true }));
     try {
       const res = await p.client.call({ type: "fs_list", ...targetSig().target, rel_path: relPath });
       if (seq !== loadSeq) return null;
-      setEntriesByDir((prev) => ({ ...prev, [relPath]: res.entries }));
+      const liveChildDirs = new Set(
+        res.entries.filter((e) => e.kind === "dir").map((e) => e.rel_path),
+      );
+      setEntriesByDir((prev) => {
+        const next: Record<string, FsEntry[]> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!isStaleDescendant(relPath, k, liveChildDirs)) next[k] = v;
+        }
+        next[relPath] = res.entries;
+        return next;
+      });
+      setExpanded((prev) => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (isStaleDescendant(relPath, k, liveChildDirs)) changed = true;
+          else next[k] = v;
+        }
+        return changed ? next : prev;
+      });
       return res.entries;
     } catch (err) {
       if (seq !== loadSeq) return null;
@@ -194,7 +228,11 @@ export function FileTree(p: {
 
   createEffect(() => {
     const id = watchId(), paths = watchedPaths();
-    if (id) void p.client.call({ type: "fs_watch_update", watch_id: id, paths }).catch(() => {});
+    if (id) {
+      void p.client.call({ type: "fs_watch_update", watch_id: id, paths }).catch((err) => {
+        console.warn("fs_watch_update failed:", err);
+      });
+    }
   });
 
   const rows = createMemo<TreeRow[]>(() => {

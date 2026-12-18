@@ -124,3 +124,69 @@ test("C3: file watcher auto-reloads clean files preserving scroll, shows dirty b
     await rm(runtimeDir, { recursive: true, force: true });
   }
 });
+
+test("C3: FileTree continues watching new folders after an expanded folder is deleted externally", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  test.skip(!hostBinary, "Set PT_HOST");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-c3-deleted-folder-"));
+  const dataDir = join(runtimeDir, "data"), stateDir = join(runtimeDir, "state");
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "New session" }).first().click();
+    const pickerInput = page.locator("[data-modal-primary]");
+    await expect(pickerInput).toBeVisible();
+    await pickerInput.fill(repo.repoDir);
+    await pickerInput.press("Enter");
+
+    await page.locator('[data-open-pane="files"]').click();
+    const tree = page.locator("[data-file-tree]");
+    await expect(tree).toBeVisible();
+
+    // 1. Expand `src`, create `src/gone/x.ts`, expand `src/gone`.
+    await tree.locator('[data-tree-key="src"]').click();
+    const goneDir = join(repo.repoDir, "src", "gone");
+    await mkdir(goneDir, { recursive: true });
+    await writeFile(join(goneDir, "x.ts"), "export const x = 1;\n");
+    await expect(tree.locator('[data-tree-key="src/gone"]')).toBeVisible({ timeout: 10_000 });
+    await tree.locator('[data-tree-key="src/gone"]').click();
+    await expect(tree.locator('[data-tree-key="src/gone/x.ts"]')).toBeVisible({ timeout: 10_000 });
+
+    // 2. Delete `src/gone` externally and wait for `gone` to disappear from the tree.
+    await rm(goneDir, { recursive: true, force: true });
+    await expect(tree.locator('[data-tree-key="src/gone"]')).toHaveCount(0, { timeout: 10_000 });
+
+    // 3. Create `src/fresh/a.ts`, expand `src/fresh`, then write `src/fresh/b.ts` externally.
+    const freshDir = join(repo.repoDir, "src", "fresh");
+    await mkdir(freshDir, { recursive: true });
+    await writeFile(join(freshDir, "a.ts"), "export const a = 1;\n");
+    await expect(tree.locator('[data-tree-key="src/fresh"]')).toBeVisible({ timeout: 10_000 });
+    await tree.locator('[data-tree-key="src/fresh"]').click();
+    await expect(tree.locator('[data-tree-key="src/fresh/a.ts"]')).toBeVisible({ timeout: 10_000 });
+
+    await writeFile(join(freshDir, "b.ts"), "export const b = 2;\n");
+
+    // 4. Assert `b.ts` appears in FileTree automatically.
+    await expect(tree.locator('[data-tree-key="src/fresh/b.ts"]')).toBeVisible({ timeout: 10_000 });
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    if (host && host.exitCode === null && !host.signalCode) { try { host.kill("SIGKILL"); } catch {} }
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});

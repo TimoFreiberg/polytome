@@ -219,18 +219,35 @@ fn is_vcs_internal(rel: &str) -> bool {
 
 fn resolve_scope(canon_root: &Path, paths: &[String]) -> Result<ResolvedScope, WatcherError> {
     let (mut watched_dirs, mut watched_files, mut os_dirs) = (HashSet::new(), HashSet::new(), HashSet::new());
-    for raw in paths {
+    'paths: for raw in paths {
         let clean = parse_rel_path(raw)?;
         let rel_str = rel_to_slash(&clean);
-        let candidate = if clean.as_os_str().is_empty() { canon_root.to_path_buf() } else { canon_root.join(&clean) };
-        let meta = std::fs::symlink_metadata(&candidate).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound { WatcherError::NotFound(rel_str.clone()) } else { WatcherError::Io(e) }
-        })?;
-        let canon = std::fs::canonicalize(&candidate).map_err(|e| {
-            if meta.file_type().is_symlink() { WatcherError::PathOutsideRoot(rel_str.clone()) }
-            else if e.kind() == std::io::ErrorKind::NotFound { WatcherError::NotFound(rel_str.clone()) }
-            else { WatcherError::Io(e) }
-        })?;
+        let mut prefix = canon_root.to_path_buf();
+        let mut last_meta = None;
+        for comp in clean.components() {
+            prefix.push(comp);
+            let meta = match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'paths,
+                Err(e) => return Err(WatcherError::Io(e)),
+            };
+            if meta.file_type().is_symlink() {
+                let target = std::fs::canonicalize(&prefix)
+                    .map_err(|_| WatcherError::PathOutsideRoot(rel_str.clone()))?;
+                if !target.starts_with(canon_root) {
+                    return Err(WatcherError::PathOutsideRoot(rel_str));
+                }
+            }
+            last_meta = Some(meta);
+        }
+        let candidate = prefix;
+        let is_symlink = last_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+        let canon = match std::fs::canonicalize(&candidate) {
+            Ok(canon) => canon,
+            Err(_) if is_symlink => return Err(WatcherError::PathOutsideRoot(rel_str)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'paths,
+            Err(e) => return Err(WatcherError::Io(e)),
+        };
         if !canon.starts_with(canon_root) { return Err(WatcherError::PathOutsideRoot(rel_str)); }
         if canon.is_dir() {
             watched_dirs.insert(rel_str);
@@ -400,7 +417,11 @@ mod tests {
         let (root, outside) = (temp_dir("sec-root"), temp_dir("sec-out"));
         std::fs::write(outside.join("secret.txt"), "secret").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape_link")).unwrap();
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape_link")).unwrap();
+            std::os::unix::fs::symlink(outside.join("missing.txt"), root.join("dangling_escape")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+        }
 
         let mgr = FsWatcherManager::new(StreamHub::new());
         assert!(matches!(mgr.start("ssh:mac-mini", &root, &["".into()]), Err(WatcherError::UnsupportedRemote(_))));
@@ -408,10 +429,42 @@ mod tests {
         assert!(matches!(mgr.start("local", &root, &["/etc/passwd".into()]), Err(WatcherError::PathOutsideRoot(_))));
         assert!(matches!(mgr.start("local", &root, &["bad\0path".into()]), Err(WatcherError::InvalidPath(_))));
         #[cfg(unix)]
-        assert!(matches!(mgr.start("local", &root, &["escape_link".into()]), Err(WatcherError::PathOutsideRoot(_))));
+        {
+            assert!(matches!(mgr.start("local", &root, &["escape_link".into()]), Err(WatcherError::PathOutsideRoot(_))));
+            assert!(matches!(mgr.start("local", &root, &["dangling_escape".into()]), Err(WatcherError::PathOutsideRoot(_))));
+            assert!(matches!(mgr.start("local", &root, &["escape_dir/missing.txt".into()]), Err(WatcherError::PathOutsideRoot(_))));
+        }
         assert_eq!(mgr.active_count(), 0);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn update_skips_deleted_folder_and_watches_new_folder() {
+        let root = temp_dir("missing-skip");
+        let gone = root.join("src/gone");
+        let fresh = root.join("src/fresh");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("x.ts"), "export const x = 1;\n").unwrap();
+
+        let hub = StreamHub::new();
+        let mgr = FsWatcherManager::with_debounce(hub.clone(), Duration::from_millis(80));
+        let watch = mgr.start("local", &root, &["".into(), "src".into(), "src/gone".into()]).unwrap();
+        let mut sub = hub.subscribe(&watch.stream_name);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        std::fs::remove_dir_all(&gone).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        mgr.update(&watch.watch_id, &["".into(), "src".into(), "src/gone".into(), "src/fresh".into()]).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while recv_event(&mut sub, Duration::from_millis(80)).await.is_some() {}
+
+        std::fs::write(fresh.join("b.ts"), "export const b = 2;\n").unwrap();
+        let ev = recv_event(&mut sub, Duration::from_secs(3)).await.expect("event in new folder");
+        assert!(ev.paths.contains(&"src/fresh/b.ts".to_string()), "expected src/fresh/b.ts in {:?}", ev.paths);
+
+        mgr.stop(&watch.watch_id).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
