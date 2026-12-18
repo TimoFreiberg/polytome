@@ -772,10 +772,14 @@ export function chordOf(event: KeyboardEvent): string {
   return formatChord(modifiers, code);
 }
 
+export function isImeEvent(e: KeyboardEvent): boolean {
+  return e.isComposing || e.keyCode === 229;
+}
+
 export function matchCommand(
   event: KeyboardEvent,
 ): RegisteredCommand | undefined {
-  if (event.repeat || event.isComposing) return undefined;
+  if (event.repeat || isImeEvent(event)) return undefined;
 
   const chord = chordOf(event);
   if (chord === "") return undefined;

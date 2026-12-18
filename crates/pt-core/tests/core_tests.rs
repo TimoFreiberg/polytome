@@ -157,7 +157,7 @@ async fn bootstrap_streaming_and_durable_client_store() {
     let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
     assert_eq!(boot["app_mode"], "desktop");
     assert_eq!(boot["dev_ui_feedback_enabled"], true);
-    assert_eq!(boot["polytoken_binary_version"], "0.10.3");
+    assert_eq!(boot["polytoken_binary_version"], "0.10.4");
     assert!(boot["hosts"]
         .as_array()
         .expect("hosts")
@@ -3127,4 +3127,202 @@ async fn terminal_rpcs_stream_output_teardown_on_archive_and_reject_ssh() {
             .rpc(json!({"type":"terminal_close","terminal_id":recreated_id}))
             .await,
     );
+}
+
+#[tokio::test]
+async fn set_title_immediately_updates_search_conversations_hit_title() {
+    let temp = TempDir::new("set-title-search");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simtitle01")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Initial Search Title"),
+    )
+    .await
+    .expect("start simulator");
+    let session_dir = handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+
+    std::fs::write(session_dir.join("format.json"), r#"{"format_version":1}"#)
+        .expect("write format.json");
+    let log_record = json!({
+        "index": 0,
+        "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+        "committed_at": "2026-12-18T10:00:00Z",
+        "attribution": {
+            "provenance": "captured",
+            "secret_coverage": "current_inventory"
+        },
+        "public_payload": {
+            "state": "present",
+            "item": {
+                "raw_index": 0,
+                "lineage": "AAAAAAAAAAAAAAAAAAAAAA",
+                "attribution": {
+                    "provenance": "captured",
+                    "secret_coverage": "current_inventory"
+                },
+                "prompt_id": "p-title-1",
+                "emitted_at": "2026-12-18T10:00:00Z",
+                "body": {
+                    "type": "user_message",
+                    "content": { "text": "Investigate topaz_rename_e2e_token issue", "truncated": false }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        session_dir.join("log.jsonl"),
+        format!("{}\n", serde_json::to_string(&log_record).unwrap()),
+    )
+    .expect("write log.jsonl");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let _boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+
+    let before = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "search_conversations",
+                "query": "topaz_rename_e2e_token"
+            }))
+            .await,
+    )
+    .clone();
+    let before_hits = before["hits"].as_array().expect("before hits");
+    assert_eq!(before_hits.len(), 1);
+    assert_eq!(before_hits[0]["title"], "Initial Search Title");
+
+    let _ = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "set_title",
+                "session_key": "local:0simtitle01",
+                "title": "Renamed Search Title"
+            }))
+            .await,
+    );
+
+    let after = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "search_conversations",
+                "query": "topaz_rename_e2e_token"
+            }))
+            .await,
+    )
+    .clone();
+    let after_hits = after["hits"].as_array().expect("after hits");
+    assert_eq!(after_hits.len(), 1);
+    assert_eq!(after_hits[0]["title"], "Renamed Search Title");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn h6_set_title_failure_on_readonly_record_preserves_state_and_emits_no_stale_event() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(std::path::PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let tmp = TempDir::new("h6-set-title-readonly");
+    let state_dir = tmp.path().join("state");
+    let data_dir = tmp.path().join("data");
+    let project_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simtitle02")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Original ReadOnly Title"),
+    )
+    .await
+    .expect("start simulator");
+    let session_dir = handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    let record_path = session_dir.join("record.json");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let _boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+    let _sub = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "subscribe_session",
+                "session_key": "local:0simtitle02"
+            }))
+            .await,
+    );
+    let mut events = core.subscribe();
+    while events.try_recv().is_ok() {}
+
+    std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 record.json");
+    let _restore_guard = RestorePermissions(record_path.clone());
+
+    let res = core
+        .rpc(json!({
+            "type": "set_title",
+            "session_key": "local:0simtitle02",
+            "title": "Should Fail Title"
+        }))
+        .await;
+    assert_eq!(
+        res["ok"], false,
+        "set_title must fail when record.json is read-only: {res}"
+    );
+
+    // Wait briefly to confirm no stale title-change event is emitted by the simulator or core.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(30), events.recv()).await {
+            Ok(Ok(event)) => {
+                let encoded = serde_json::to_string(&event).expect("encode event");
+                assert!(
+                    !encoded.contains("Should Fail Title"),
+                    "unexpected stale title event emitted on failed set_title: {encoded}"
+                );
+            }
+            _ => break,
+        }
+    }
+
+    // Verify both disk record.json and in-memory bootstrap summary still have the original title.
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(&record_path).expect("read record.json"),
+    )
+    .expect("parse record.json");
+    assert_eq!(record["session_title"], "Original ReadOnly Title");
+
+    let boot_after = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    let sessions = boot_after["sessions"].as_array().expect("sessions");
+    let session = sessions
+        .iter()
+        .find(|s| s["session_key"] == "local:0simtitle02")
+        .expect("session present");
+    assert_eq!(session["title"], "Original ReadOnly Title");
+
+    drop(events);
+    drop(core);
+    drop(_restore_guard);
+    handle.shutdown().await;
 }

@@ -19,7 +19,7 @@ import {
 } from "lucide-solid";
 import type { JjDiffDocument, JjDiffSpec } from "./bridge-contract";
 import { RpcCallError } from "./transport";
-import { isEditableTarget, isRecordingShortcut } from "./keys";
+import { isEditableTarget, isImeEvent, isRecordingShortcut } from "./keys";
 import {
   clearPaneScrollLock,
   usePaneScrollMemory,
@@ -971,7 +971,7 @@ export function DiffViewer(p: DocumentProps) {
     }
 
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.defaultPrevented || ev.isComposing) return;
+      if (ev.defaultPrevented || isImeEvent(ev)) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
       if (ev.key !== "n" && ev.key !== "p") return;
       if (!scroller?.isConnected || scroller.offsetParent === null) return;
@@ -1064,6 +1064,7 @@ export function DiffViewer(p: DocumentProps) {
           value={commentText()}
           onInput={(ev) => setCommentText(ev.currentTarget.value)}
           onKeyDown={(ev) => {
+            if (ev.defaultPrevented || isImeEvent(ev)) return;
             if (ev.key === "Escape") {
               ev.preventDefault();
               ev.stopPropagation();

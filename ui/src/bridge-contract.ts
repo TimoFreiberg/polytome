@@ -1008,6 +1008,7 @@ export type BridgeRequest =
       type: "search_conversations";
       query: string;
       limit?: number;
+      request_stream?: string;
     }
   | {
       type: "get_prompt_history";

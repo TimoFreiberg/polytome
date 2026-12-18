@@ -1,4 +1,5 @@
 import {
+  createEffect,
   createSignal,
   createMemo,
   For,
@@ -58,6 +59,7 @@ import {
   isBuiltInCommand,
   isEditableEditingKey,
   isEditableTarget,
+  isImeEvent,
   isReservedChord,
   reservedChordTitle,
   setRecordingShortcut,
@@ -1235,7 +1237,7 @@ export function Shell(p: {
     executeCommand(a, commandContext());
   }
   function key(e: KeyboardEvent) {
-    if (e.isComposing || e.defaultPrevented) return;
+    if (e.defaultPrevented || isImeEvent(e)) return;
     if (e.key === "Escape") {
       if (ctxMenu() || projMenu()) {
         e.preventDefault();
@@ -1248,6 +1250,19 @@ export function Shell(p: {
         e.preventDefault();
         e.stopPropagation();
         setRenamingId("");
+        return;
+      }
+      const recordingId = record();
+      if (recordingId) {
+        e.preventDefault();
+        e.stopPropagation();
+        setRecordingAction(undefined);
+        setRecordError("");
+        document
+          .querySelector<HTMLButtonElement>(
+            `.modal .result[data-command-id="${CSS.escape(recordingId)}"]`,
+          )
+          ?.focus();
         return;
       }
       if (confirm() || confirmBatch() || modal() || alert()) {
@@ -1409,6 +1424,18 @@ export function Shell(p: {
       }
     }
   }
+  createEffect(() => {
+    const activeId = current()?.id;
+    if (!activeId || !side()) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>(
+        `aside.sidebar .session.row[data-session-id="${CSS.escape(activeId)}"]`,
+      );
+      el?.scrollIntoView({ block: "nearest" });
+    });
+    onCleanup(() => window.cancelAnimationFrame(raf));
+  });
+
   onMount(() => {
     const openPickerEvent = () => dialog("Open project");
     const onUiCommand = (ev: Event) => {
@@ -1941,6 +1968,7 @@ export function Shell(p: {
                                 }
                                 onClick={(e) => e.stopPropagation()}
                                 onKeyDown={(e) => {
+                                  if (e.defaultPrevented || isImeEvent(e)) return;
                                   if (e.key === "Enter") {
                                     e.preventDefault();
                                     e.stopPropagation();
@@ -2306,6 +2334,7 @@ export function Shell(p: {
                     setModalKbdIdx(0);
                   }}
                   onKeyDown={(e) => {
+                    if (e.defaultPrevented || isImeEvent(e)) return;
                     if (e.key === "Enter") {
                       e.preventDefault();
                       const opts = Array.from(
@@ -2459,6 +2488,7 @@ export function Shell(p: {
                     fetchHistory(e.currentTarget.value);
                 }}
                 onKeyDown={(e) => {
+                  if (e.defaultPrevented || isImeEvent(e)) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     const opts = Array.from(

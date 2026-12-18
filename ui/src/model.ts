@@ -106,6 +106,7 @@ export interface Client {
   searchConversations?: (
     query: string,
     limit?: number,
+    requestStream?: string,
   ) => Promise<SearchConversationsResponse>;
   resume?: (host_id: string, session_id: string) => Promise<string>;
   hosts?: () => HostSummary[];

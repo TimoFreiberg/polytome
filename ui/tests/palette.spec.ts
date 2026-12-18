@@ -2019,3 +2019,611 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
     await expect(p.locator('[data-tab-id="terminal"]')).toBeVisible();
   }
 });
+
+test("H6: CommandPalette shows Searching… while FTS5 search is in flight and highlights matched terms", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  let resolveSearch: (() => void) | undefined;
+  let searchStartedResolve: (() => void) | undefined;
+  const searchStarted = new Promise<void>((res) => {
+    searchStartedResolve = res;
+  });
+
+  const sessionA = {
+    session_key: "local:h6-search",
+    session_id: "h6-search",
+    host_id: "local",
+    remote_host_label: null,
+    title: "Alpha",
+    project_path: "/tmp/alpha",
+    project_name: "alpha",
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (req.type === "search_conversations") {
+        searchStartedResolve?.();
+        resolveSearch = () => {
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: true,
+                data: {
+                  hits: [
+                    {
+                      session_key: "local:h6-search",
+                      session_id: "h6-search",
+                      title: "Alpha",
+                      project_cwd: "/tmp/alpha",
+                      turn_index: 0,
+                      prompt_id: "p-1",
+                      role: "assistant",
+                      snippet:
+                        "🚀 Keep «literal», unmatched «, nested ««x»», and zirconium stall.",
+                      matched_text: "zirconium",
+                      highlight_ranges: [[50, 59]],
+                    },
+                  ],
+                  warnings: [],
+                },
+              },
+            }),
+          );
+        };
+        return;
+      }
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "list_historical_sessions") {
+        data = { entries: [] };
+      } else if (req.type === "fs_catalog") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Alpha" })).toBeVisible();
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+
+  const input = palette.getByRole("textbox", { name: "Search" });
+  await input.fill("zirconium");
+
+  // While debouncing and in flight, show "Searching…" instead of false empty state.
+  await expect(palette.locator("[data-palette-searching]")).toHaveText("Searching…");
+  await expect(palette.getByText(/No matching/)).toHaveCount(0);
+
+  await searchStarted;
+  await expect(palette.locator("[data-palette-searching]")).toHaveText("Searching…");
+
+  resolveSearch?.();
+
+  const textSection = palette.locator('[data-palette-section="text"]');
+  await expect(textSection).toBeVisible();
+  const mark = textSection.locator("mark.palette-match");
+  await expect(mark).toHaveCount(1);
+  await expect(mark).toHaveText("zirconium");
+  await expect(textSection.locator(".palette-item-title")).toHaveText(
+    "🚀 Keep «literal», unmatched «, nested ««x»», and zirconium stall.",
+  );
+
+  // Verify text-search subtitle ("Alpha · Turn 1") stacks cleanly on its own line
+  // and never truncates at either 1340x870 or 760x520.
+  const sub = textSection.locator(".palette-item-sub");
+  await expect(sub).toHaveText("Alpha · Turn 1");
+  for (const vp of [
+    { width: 1340, height: 870 },
+    { width: 760, height: 520 },
+  ]) {
+    await p.setViewportSize(vp);
+    const geom = await textSection.locator(".palette-item").first().evaluate((row) => {
+      const titleEl = row.querySelector<HTMLElement>(".palette-item-title");
+      const subEl = row.querySelector<HTMLElement>(".palette-item-sub");
+      const turnEl = row.querySelector<HTMLElement>(".palette-item-sub-turn");
+      if (!titleEl || !subEl || !turnEl) return null;
+      const tr = titleEl.getBoundingClientRect();
+      const sr = subEl.getBoundingClientRect();
+      return {
+        subStackedBelowTitle: sr.top >= tr.bottom - 1,
+        subScrollWidth: subEl.scrollWidth,
+        subClientWidth: subEl.clientWidth,
+        turnScrollWidth: turnEl.scrollWidth,
+        turnClientWidth: turnEl.clientWidth,
+      };
+    });
+    expect(geom).not.toBeNull();
+    expect(geom!.subStackedBelowTitle).toBe(true);
+    expect(geom!.subScrollWidth).toBeLessThanOrEqual(geom!.subClientWidth + 1);
+    expect(geom!.turnScrollWidth).toBeLessThanOrEqual(geom!.turnClientWidth + 1);
+  }
+});
+
+test("H6: repeated Enter on focused palette option button or input prevents native activation", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?demo");
+  await expect(p.locator(".sidebar")).toBeVisible();
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+
+  const input = palette.getByRole("textbox", { name: "Search" });
+  await input.fill("Toggle sidebar");
+  const toggleBtn = palette.locator('[data-command-id="toggleSidebar"]');
+  await expect(toggleBtn).toBeVisible();
+
+  // Repeated Enter on the palette input is prevented and does not activate or close palette.
+  const inputPrevented = await input.evaluate((el) => {
+    const ev = new KeyboardEvent("keydown", {
+      key: "Enter",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(inputPrevented).toBe(true);
+  await expect(palette).toBeVisible();
+  await expect(p.locator(".sidebar")).toBeVisible();
+
+  // Focus the option <button> directly and dispatch repeated Enter:
+  // defaultPrevented MUST be true so WebKit's native button click cannot fire.
+  await toggleBtn.focus();
+  await expect(toggleBtn).toBeFocused();
+  const optionPrevented = await toggleBtn.evaluate((el) => {
+    const ev = new KeyboardEvent("keydown", {
+      key: "Enter",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(optionPrevented).toBe(true);
+  await expect(palette).toBeVisible();
+  await expect(p.locator(".sidebar")).toBeVisible();
+});
+
+test("H6: Escape cancels shortcut recording without closing Shortcuts modal and IME keyCode 229 is ignored", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  const sessionA = {
+    session_key: "local:h6-ime",
+    session_id: "h6-ime",
+    host_id: "local",
+    remote_host_label: null,
+    title: "IME Guard Session",
+    project_path: "/tmp/ime",
+    project_name: "ime",
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const sessionBtn = p.locator('.session.row[data-session-id="local:h6-ime"] > button.fill');
+  await expect(sessionBtn).toBeVisible();
+
+  // 1. Escape during shortcut recording cancels recording & restores focus without closing modal.
+  await p.keyboard.press("Meta+Slash");
+  const modal = p.locator(".modal");
+  await expect(modal).toBeVisible();
+  const row = modal.locator('.result[data-command-id="newSession"]');
+  await row.click();
+  await expect(row).toContainText("Press shortcut…");
+
+  await p.keyboard.press("Escape");
+  await expect(modal).toBeVisible();
+  await expect(row).not.toContainText("Press shortcut…");
+  await expect(row).toBeFocused();
+
+  // Second Escape closes the Shortcuts modal.
+  await p.keyboard.press("Escape");
+  await expect(modal).toHaveCount(0);
+
+  // 2. WebKit IME keyCode 229 on inline rename does not commit or cancel rename.
+  await sessionBtn.dblclick();
+  const renameInput = p.locator("[data-rename-session]");
+  await expect(renameInput).toBeVisible();
+  await renameInput.evaluate((el) => {
+    for (const key of ["Enter", "Escape"]) {
+      const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "keyCode", { value: 229 });
+      el.dispatchEvent(ev);
+    }
+  });
+  await expect(renameInput).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(renameInput).toHaveCount(0);
+
+  // 3. WebKit IME keyCode 229 on OverviewPopover Escape does not close popover.
+  await p.locator("[data-overview-trigger]").click();
+  const overview = p.locator("[data-overview-popover]");
+  await expect(overview).toBeVisible();
+  await p.evaluate(() => {
+    const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "keyCode", { value: 229 });
+    window.dispatchEvent(ev);
+  });
+  await expect(overview).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(overview).toHaveCount(0);
+});
+
+test("H6: keyboard session navigation scrolls active sidebar row into view", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1200, height: 480 });
+
+  const sessions = Array.from({ length: 24 }, (_, idx) => ({
+    session_key: `local:h6-s${idx + 1}`,
+    session_id: `h6-s${idx + 1}`,
+    host_id: "local",
+    remote_host_label: null,
+    title: `Session ${String(idx + 1).padStart(2, "0")}`,
+    project_path: "/tmp/many",
+    project_name: "many",
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  }));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions,
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator('.session.row[data-session-id="local:h6-s1"]')).toHaveClass(/chosen/);
+
+  // Confirm session 24 is initially scrolled below the visible sidebar scroll area.
+  const initiallyOffscreen = await p.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("aside.sidebar .scroll");
+    const last = document.querySelector<HTMLElement>('.session.row[data-session-id="local:h6-s24"]');
+    if (!scroller || !last) return false;
+    const sr = scroller.getBoundingClientRect();
+    const lr = last.getBoundingClientRect();
+    return lr.bottom > sr.bottom + 2;
+  });
+  expect(initiallyOffscreen).toBe(true);
+
+  // Navigate to previous session (wraps from Session 01 -> Session 24) via keyboard.
+  await p.keyboard.press("Meta+Shift+BracketLeft");
+  await expect(p.locator('.session.row[data-session-id="local:h6-s24"]')).toHaveClass(/chosen/);
+
+  // Wait for rAF scrollIntoView({ block: "nearest" }) to bring Session 24 into view.
+  await expect
+    .poll(async () =>
+      p.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>("aside.sidebar .scroll");
+        const last = document.querySelector<HTMLElement>(
+          '.session.row[data-session-id="local:h6-s24"]',
+        );
+        if (!scroller || !last) return false;
+        const sr = scroller.getBoundingClientRect();
+        const lr = last.getBoundingClientRect();
+        return lr.top >= sr.top - 2 && lr.bottom <= sr.bottom + 2;
+      }),
+    )
+    .toBe(true);
+});
+
+test("H6: palette shows [data-palette-searching] alongside matching local session results while RPC is pending", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1340, height: 870 });
+
+  let resolveSearch: (() => void) | undefined;
+  let searchStartedResolve: (() => void) | undefined;
+  const searchStarted = new Promise<void>((res) => {
+    searchStartedResolve = res;
+  });
+
+  const sessionAlpha = {
+    session_key: "local:h6-alpha",
+    session_id: "h6-alpha",
+    host_id: "local",
+    remote_host_label: null,
+    title: "Alpha",
+    project_path: "/tmp/alpha",
+    project_name: "alpha",
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (req.type === "search_conversations") {
+        searchStartedResolve?.();
+        resolveSearch = () => {
+          ws.send(
+            JSON.stringify({
+              id,
+              res: {
+                ok: true,
+                data: {
+                  hits: [
+                    {
+                      session_key: "local:h6-alpha",
+                      session_id: "h6-alpha",
+                      title: "Alpha",
+                      project_cwd: "/tmp/alpha",
+                      turn_index: 0,
+                      prompt_id: "p-1",
+                      role: "assistant",
+                      snippet: "Discussed Alpha architecture notes.",
+                      matched_text: "Alpha",
+                      highlight_ranges: [[10, 15]],
+                    },
+                  ],
+                  warnings: [],
+                },
+              },
+            }),
+          );
+        };
+        return;
+      }
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionAlpha],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "list_historical_sessions" || req.type === "fs_catalog") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Alpha" })).toBeVisible();
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+
+  const input = palette.getByRole("textbox", { name: "Search" });
+  await input.fill("Alpha");
+
+  // Local session match is visible immediately, AND searching indicator renders alongside it.
+  const localMatch = palette.locator('[data-palette-section="sessions"] [data-session-id="local:h6-alpha"]');
+  await expect(localMatch).toBeVisible();
+  await expect(palette.locator("[data-palette-searching]")).toBeVisible();
+
+  await searchStarted;
+  await expect(localMatch).toBeVisible();
+  await expect(palette.locator("[data-palette-searching]")).toBeVisible();
+
+  // Once the search_conversations RPC resolves, [data-palette-searching] disappears
+  // and the text search hit appears alongside the local session match.
+  resolveSearch?.();
+  await expect(palette.locator("[data-palette-searching]")).toHaveCount(0);
+  await expect(localMatch).toBeVisible();
+  await expect(palette.locator('[data-palette-section="text"]')).toBeVisible();
+});
+
+test("H6: [data-palette-searching] stays visible outside overflowing 20-match local list at normal and narrow viewports", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const sessions = Array.from({ length: 20 }, (_, i) => {
+    const num = String(i + 1).padStart(2, "0");
+    return {
+      session_key: `local:h6-overflow-${num}`,
+      session_id: `h6-overflow-${num}`,
+      host_id: "local",
+      remote_host_label: null,
+      title: `OverflowMatch Session ${num}`,
+      project_path: `/tmp/overflow-${num}`,
+      project_name: `overflow-${num}`,
+      starred: false,
+      lifecycle: "live",
+      activity: {},
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+      warm_cache: { state: "unknown_or_cold" },
+    };
+  });
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (req.type === "search_conversations") {
+        // Intentionally leave pending so [data-palette-searching] remains visible.
+        return;
+      }
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions,
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "list_historical_sessions" || req.type === "fs_catalog") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  for (const viewport of [
+    { width: 1340, height: 870 },
+    { width: 760, height: 520 },
+  ]) {
+    await p.setViewportSize(viewport);
+    await p.goto("/?pt_token=test");
+    await expect(p.locator(".session", { hasText: "OverflowMatch Session 01" })).toBeVisible();
+
+    await p.keyboard.press("Meta+KeyK");
+    const palette = p.locator("[data-command-palette]");
+    await expect(palette).toBeVisible();
+
+    const input = palette.getByRole("textbox", { name: "Search" });
+    await input.fill("OverflowMatch");
+
+    // Verify all 20 local matches render and the scrolling list overflows.
+    await expect(palette.locator('[data-palette-section="sessions"] .palette-item')).toHaveCount(20);
+    const listOverflows = await palette
+      .locator("#palette-listbox")
+      .evaluate((el) => el.scrollHeight > el.clientHeight);
+    expect(listOverflows).toBe(true);
+
+    // Exactly one [data-palette-searching] strip renders outside the scrolling list,
+    // fully inside .modal.palette and within the viewport.
+    const searching = palette.locator("[data-palette-searching]");
+    await expect(searching).toHaveCount(1);
+    await expect(searching).toBeVisible();
+
+    const modalBox = await p.locator(".modal.palette").boundingBox();
+    const searchingBox = await searching.boundingBox();
+    expect(modalBox).not.toBeNull();
+    expect(searchingBox).not.toBeNull();
+    expect(searchingBox!.y).toBeGreaterThanOrEqual(modalBox!.y);
+    expect(searchingBox!.y + searchingBox!.height).toBeLessThanOrEqual(
+      modalBox!.y + modalBox!.height + 1,
+    );
+    expect(searchingBox!.y).toBeGreaterThanOrEqual(0);
+    expect(searchingBox!.y + searchingBox!.height).toBeLessThanOrEqual(viewport.height);
+
+    await p.keyboard.press("Escape");
+    await expect(palette).toHaveCount(0);
+  }
+});

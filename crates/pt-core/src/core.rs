@@ -96,11 +96,181 @@ impl Default for CoreOptions {
 
 pub use pt_bridge::AppMode;
 
+const TURN_DELTA_COALESCE_INTERVAL: Duration = Duration::from_millis(24);
+
+struct PendingTurnDelta {
+    turn_id: String,
+    event: Box<BridgeEvent>,
+    flush_at: tokio::time::Instant,
+}
+
+fn event_session_key(event: &BridgeEvent) -> Option<&str> {
+    match event {
+        BridgeEvent::SessionSnapshotReplaced { session_key, .. }
+        | BridgeEvent::SessionHeaderUpdated { session_key, .. }
+        | BridgeEvent::SessionCatalogUpdated { session_key, .. }
+        | BridgeEvent::SessionTurnDelta { session_key, .. }
+        | BridgeEvent::SessionTranscriptAppended { session_key, .. }
+        | BridgeEvent::SessionInterrogativesUpdated { session_key, .. }
+        | BridgeEvent::SessionAttachedUpdated { session_key, .. }
+        | BridgeEvent::SessionUnknownWire { session_key, .. }
+        | BridgeEvent::PromptAcknowledged { session_key, .. } => Some(session_key.as_str()),
+        BridgeEvent::HostsUpdated { .. }
+        | BridgeEvent::SessionsUpdated { .. }
+        | BridgeEvent::BridgeLagged => None,
+    }
+}
+
+/// Coalesces rapid `BridgeEvent::SessionTurnDelta` bursts per `(session_key, turn_id)`
+/// onto a short flush tick while preserving strict ordering with all other session events.
+struct TurnDeltaCoalescer {
+    events: broadcast::Sender<Value>,
+    interval: Duration,
+    pending: StdMutex<HashMap<String, PendingTurnDelta>>,
+    notify: tokio::sync::Notify,
+}
+
+impl TurnDeltaCoalescer {
+    fn new(events: broadcast::Sender<Value>, interval: Duration) -> Self {
+        Self {
+            events,
+            interval,
+            pending: StdMutex::new(HashMap::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn send_now(&self, event: &BridgeEvent) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
+        if let Ok(value) = serde_json::to_value(event) {
+            let _ = self.events.send(value);
+        }
+    }
+
+    fn emit(&self, event: BridgeEvent) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
+        if let BridgeEvent::SessionTurnDelta {
+            ref session_key,
+            ref turn,
+            ..
+        } = event
+        {
+            let key = session_key.clone();
+            let turn_id = turn.turn_id.clone();
+            let should_notify = {
+                let Ok(mut pending) = self.pending.lock() else {
+                    self.send_now(&event);
+                    return;
+                };
+                match pending.get_mut(&key) {
+                    Some(slot) if slot.turn_id == turn_id => {
+                        *slot.event = event;
+                        false
+                    }
+                    Some(slot) => {
+                        let prev = std::mem::replace(
+                            slot,
+                            PendingTurnDelta {
+                                turn_id,
+                                event: Box::new(event),
+                                flush_at: tokio::time::Instant::now() + self.interval,
+                            },
+                        );
+                        self.send_now(&prev.event);
+                        true
+                    }
+                    None => {
+                        pending.insert(
+                            key,
+                            PendingTurnDelta {
+                                turn_id,
+                                event: Box::new(event),
+                                flush_at: tokio::time::Instant::now() + self.interval,
+                            },
+                        );
+                        true
+                    }
+                }
+            };
+            if should_notify {
+                self.notify.notify_one();
+            }
+            return;
+        }
+
+        let Ok(mut pending) = self.pending.lock() else {
+            self.send_now(&event);
+            return;
+        };
+        if let Some(session_key) = event_session_key(&event) {
+            if let Some(slot) = pending.remove(session_key) {
+                self.send_now(&slot.event);
+            }
+        }
+        self.send_now(&event);
+    }
+
+    fn flush_session(&self, session_key: &str) {
+        let Ok(mut pending) = self.pending.lock() else {
+            return;
+        };
+        if let Some(slot) = pending.remove(session_key) {
+            self.send_now(&slot.event);
+        }
+    }
+
+    fn flush_due(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        let Ok(mut pending) = self.pending.lock() else {
+            return None;
+        };
+        let mut due_keys = Vec::new();
+        let mut next_deadline: Option<tokio::time::Instant> = None;
+        for (k, slot) in pending.iter() {
+            if slot.flush_at <= now {
+                due_keys.push(k.clone());
+            } else {
+                next_deadline = Some(match next_deadline {
+                    Some(curr) => curr.min(slot.flush_at),
+                    None => slot.flush_at,
+                });
+            }
+        }
+        for k in due_keys {
+            if let Some(slot) = pending.remove(&k) {
+                self.send_now(&slot.event);
+            }
+        }
+        next_deadline
+    }
+
+    async fn run_flush_loop(self: Arc<Self>) {
+        loop {
+            let next = self.flush_due(tokio::time::Instant::now());
+            match next {
+                Some(deadline) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => {}
+                        _ = self.notify.notified() => {}
+                    }
+                }
+                None => {
+                    self.notify.notified().await;
+                }
+            }
+        }
+    }
+}
+
 pub struct Core {
     inner: Arc<Inner>,
     local_watcher: JoinHandle<()>,
     ssh_watcher: JoinHandle<()>,
     sandbox_task: JoinHandle<()>,
+    delta_flush_task: JoinHandle<()>,
 }
 
 impl Drop for Core {
@@ -108,6 +278,7 @@ impl Drop for Core {
         self.local_watcher.abort();
         self.ssh_watcher.abort();
         self.sandbox_task.abort();
+        self.delta_flush_task.abort();
         if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
             for (_, entry) in subscriptions.drain() {
                 entry.task.abort();
@@ -155,6 +326,10 @@ impl Core {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let sandbox_port = listener.local_addr()?.port();
         let (events, _) = broadcast::channel(4096);
+        let event_coalescer = Arc::new(TurnDeltaCoalescer::new(
+            events.clone(),
+            TURN_DELTA_COALESCE_INTERVAL,
+        ));
         let streams = StreamHub::new();
         let pty = Arc::new(PtyManager::new(streams.clone()));
         let watcher = Arc::new(FsWatcherManager::new(streams.clone()));
@@ -175,6 +350,7 @@ impl Core {
             store: StdMutex::new(store),
             membership: StdMutex::new(membership),
             events,
+            event_coalescer: Arc::clone(&event_coalescer),
             streams,
             pty,
             watcher,
@@ -206,11 +382,13 @@ impl Core {
         let _ = refresh_fleet(&inner, false).await;
         let local_watcher = tokio::spawn(watch_local_fleet(Arc::downgrade(&inner)));
         let ssh_watcher = tokio::spawn(watch_ssh_fleet(Arc::downgrade(&inner)));
+        let delta_flush_task = tokio::spawn(Arc::clone(&event_coalescer).run_flush_loop());
         Ok(Self {
             inner,
             local_watcher,
             ssh_watcher,
             sandbox_task,
+            delta_flush_task,
         })
     }
 
@@ -285,6 +463,7 @@ pub(crate) struct Inner {
     store: StdMutex<ClientStore>,
     membership: StdMutex<SidebarMembershipStore>,
     events: broadcast::Sender<Value>,
+    event_coalescer: Arc<TurnDeltaCoalescer>,
     streams: StreamHub,
     pty: Arc<PtyManager>,
     watcher: Arc<FsWatcherManager>,
@@ -300,12 +479,11 @@ pub(crate) struct Inner {
 
 impl Inner {
     pub(crate) fn emit_event(&self, event: BridgeEvent) {
-        if self.events.receiver_count() == 0 {
-            return;
-        }
-        if let Ok(value) = serde_json::to_value(&event) {
-            let _ = self.events.send(value);
-        }
+        self.event_coalescer.emit(event);
+    }
+
+    pub(crate) fn flush_session_deltas(&self, session_key: &str) {
+        self.event_coalescer.flush_session(session_key);
     }
 
     pub(crate) async fn emit_sessions_updated(&self) {
@@ -2007,6 +2185,9 @@ async fn start_live_subscription(
         let _tunnel = tunnel;
         loop {
             let Some(event) = subscription.next_event().await else {
+                if let Some(inner) = weak.upgrade() {
+                    inner.flush_session_deltas(&key);
+                }
                 break;
             };
             let Some(inner) = weak.upgrade() else {
@@ -2914,6 +3095,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     runtime.summary.title = title;
                 }
             }
+            invalidate_local_search_index(inner, &session_key).await;
             inner.emit_sessions_updated().await;
             encode(AckResponse::default())
         }
@@ -3633,9 +3815,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             .map_err(host_fs_error_to_rpc)?;
             encode(resp)
         }
-        BridgeRequest::SearchConversations { query, limit } => {
+        BridgeRequest::SearchConversations {
+            query,
+            limit,
+            request_stream,
+        } => {
             let search = Arc::clone(&inner.search);
-            let response = tokio::task::spawn_blocking(move || search.search(&query, limit))
+            let cancel_token = request_stream
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|stream| search.next_search_token(stream));
+            let response = tokio::task::spawn_blocking(move || {
+                search.search_with_token(&query, limit, cancel_token.as_ref())
+            })
                 .await
                 .map_err(|err| RpcError {
                     code: "search_failed".to_string(),
@@ -5372,5 +5565,143 @@ mod tests {
 
         drop(core);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn make_turn_delta(session_key: &str, turn_id: &str, text: &str) -> BridgeEvent {
+        BridgeEvent::SessionTurnDelta {
+            session_key: session_key.to_string(),
+            turn: pt_bridge::TranscriptTurn {
+                kind: pt_bridge::TurnKindTag,
+                turn_id: turn_id.to_string(),
+                generation: Some(1),
+                prompt_id: None,
+                rewind_target_id: None,
+                user_prompt: None,
+                started_at_ms: Some(1),
+                ended_at_ms: None,
+                pre_answer_prose: Vec::new(),
+                activity_groups: Vec::new(),
+                content_order: None,
+                final_answer_markdown: Some(text.to_string()),
+                completion: pt_bridge::TurnCompletionState::InProgress {
+                    started_at_ms: 1,
+                    phase: None,
+                },
+            },
+            fyi_updates: Vec::new(),
+            queued_inputs: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_delta_coalescer_coalesces_bursts_and_flushes_before_non_delta_events() {
+        let (tx, mut rx) = broadcast::channel(64);
+        let coalescer = Arc::new(TurnDeltaCoalescer::new(tx, Duration::from_millis(24)));
+        let flush_task = tokio::spawn(Arc::clone(&coalescer).run_flush_loop());
+
+        // Rapid burst of 20 deltas for the same (session_key, turn_id)
+        for i in 1..=20 {
+            coalescer.emit(make_turn_delta("local:s1", "turn-1", &format!("tok-{i}")));
+        }
+        // Nothing emitted synchronously yet; wait for the 24 ms tick to flush.
+        let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("delta flushed on tick")
+            .expect("broadcast ok");
+        assert_eq!(first["type"], "session_turn_delta");
+        assert_eq!(first["turn"]["turn_id"], "turn-1");
+        assert_eq!(first["turn"]["final_answer_markdown"], "tok-20");
+        assert!(
+            rx.try_recv().is_err(),
+            "burst of 20 deltas must coalesce into a single emitted event"
+        );
+
+        // Now emit another burst followed immediately by a non-delta event for the same session.
+        // The pending delta MUST flush immediately before the non-delta event.
+        coalescer.emit(make_turn_delta("local:s1", "turn-1", "tok-21"));
+        coalescer.emit(make_turn_delta("local:s1", "turn-1", "tok-22"));
+        coalescer.emit(BridgeEvent::SessionTranscriptAppended {
+            session_key: "local:s1".to_string(),
+            items: Vec::new(),
+        });
+
+        let flushed_delta = rx.try_recv().expect("pending delta flushed before non-delta");
+        assert_eq!(flushed_delta["type"], "session_turn_delta");
+        assert_eq!(flushed_delta["turn"]["final_answer_markdown"], "tok-22");
+
+        let appended = rx.try_recv().expect("non-delta emitted immediately after delta");
+        assert_eq!(appended["type"], "session_transcript_appended");
+        assert!(rx.try_recv().is_err());
+
+        // Switching turn_id flushes the previous turn's pending delta immediately.
+        coalescer.emit(make_turn_delta("local:s1", "turn-1", "final-t1"));
+        coalescer.emit(make_turn_delta("local:s1", "turn-2", "start-t2"));
+        let prev_turn = rx.try_recv().expect("turn-1 flushed on turn_id change");
+        assert_eq!(prev_turn["turn"]["turn_id"], "turn-1");
+        assert_eq!(prev_turn["turn"]["final_answer_markdown"], "final-t1");
+
+        // Stream end flush delivers turn-2 immediately.
+        coalescer.flush_session("local:s1");
+        let next_turn = rx.try_recv().expect("turn-2 flushed on stream end");
+        assert_eq!(next_turn["turn"]["turn_id"], "turn-2");
+        assert_eq!(next_turn["turn"]["final_answer_markdown"], "start-t2");
+
+        flush_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turn_delta_coalescer_preserves_fifo_order_under_concurrent_flushes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ITERATIONS: usize = 500;
+        let (tx, mut rx) = broadcast::channel(ITERATIONS * 4);
+        let coalescer = Arc::new(TurnDeltaCoalescer::new(tx, Duration::from_millis(0)));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let flusher = Arc::clone(&coalescer);
+        let flusher_stop = Arc::clone(&stop);
+        let flush_handle = std::thread::spawn(move || {
+            while !flusher_stop.load(Ordering::Relaxed) {
+                let _ = flusher.flush_due(tokio::time::Instant::now() + Duration::from_secs(1));
+                std::hint::spin_loop();
+            }
+        });
+
+        for i in 0..ITERATIONS {
+            coalescer.emit(make_turn_delta(
+                "local:s1",
+                &format!("turn-{i}"),
+                &format!("delta-{i}"),
+            ));
+            coalescer.emit(BridgeEvent::SessionTranscriptAppended {
+                session_key: "local:s1".to_string(),
+                items: Vec::new(),
+            });
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        flush_handle.join().expect("flusher thread exited cleanly");
+
+        // Every delta-i MUST arrive strictly before the i-th SessionTranscriptAppended.
+        for i in 0..ITERATIONS {
+            let delta = rx
+                .try_recv()
+                .unwrap_or_else(|err| panic!("missing delta-{i}: {err}"));
+            assert_eq!(
+                delta["type"], "session_turn_delta",
+                "iteration {i}: expected delta before non-delta, got {delta}"
+            );
+            assert_eq!(delta["turn"]["turn_id"], format!("turn-{i}"));
+            assert_eq!(delta["turn"]["final_answer_markdown"], format!("delta-{i}"));
+
+            let appended = rx
+                .try_recv()
+                .unwrap_or_else(|err| panic!("missing appended-{i}: {err}"));
+            assert_eq!(
+                appended["type"], "session_transcript_appended",
+                "iteration {i}: expected non-delta after delta, got {appended}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "no trailing events expected");
     }
 }

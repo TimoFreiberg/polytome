@@ -300,6 +300,7 @@ export interface ConversationSearchHit {
   role: string;
   snippet: string;
   matched_text: string;
+  highlight_ranges?: [number, number][];
 }
 
 export interface SearchConversationsResponse {

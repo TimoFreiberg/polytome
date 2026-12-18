@@ -8,6 +8,7 @@ import type {
   SessionViewSnapshot,
 } from "./bridge-contract";
 import { isHtmlRelPath } from "./Documents";
+import { isImeEvent } from "./keys";
 import { buildTurnEdits, chooseDiffWorkspace, editKindBadge, type TurnEditFile } from "./Transcript";
 
 type OverviewArtifactItem =
@@ -78,6 +79,7 @@ export function OverviewPopover(p: {
   createEffect(() => {
     if (!p.open) return;
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeEvent(ev)) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();

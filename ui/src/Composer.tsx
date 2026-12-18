@@ -20,7 +20,7 @@ import type {
   SessionViewSnapshot,
 } from "./bridge-contract";
 import { local, persist } from "./model";
-import { binding, pretty } from "./keys";
+import { binding, isImeEvent, pretty } from "./keys";
 import type { StripActions } from "./Workbench";
 import { Point, type Reference, serialize } from "./point";
 import {
@@ -324,6 +324,7 @@ export function Composer(p: {
         save();
       };
       ta.onkeydown = (ke) => {
+        if (ke.defaultPrevented || isImeEvent(ke)) return;
         ke.stopPropagation();
         if (ke.key === "Escape") {
           ke.preventDefault();
@@ -817,7 +818,7 @@ export function Composer(p: {
     window.addEventListener("pt-insert-reference", onInsertReference);
     const onWindowKey = (e: KeyboardEvent) => {
       if (
-        e.isComposing ||
+        isImeEvent(e) ||
         e.defaultPrevented ||
         e.repeat ||
         e.key !== "Escape"
@@ -1854,7 +1855,7 @@ export function Composer(p: {
                 setReverseSearchIdx(0);
               }}
               onKeyDown={(e) => {
-                if (e.isComposing) return;
+                if (e.defaultPrevented || isImeEvent(e)) return;
                 if (
                   e.ctrlKey &&
                   !e.metaKey &&
@@ -1995,7 +1996,7 @@ export function Composer(p: {
           else insertPastedText(e.clipboardData?.getData("text/plain") || "");
         }}
         onKeyDown={(e) => {
-          if (e.isComposing) return;
+          if (e.defaultPrevented || isImeEvent(e)) return;
           if (
             e.ctrlKey &&
             !e.metaKey &&

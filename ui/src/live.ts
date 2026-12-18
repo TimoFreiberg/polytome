@@ -1564,11 +1564,12 @@ export async function live(): Promise<Live> {
         truncated: !!res?.truncated,
       };
     },
-    searchConversations: async (query, limit) => {
+    searchConversations: async (query, limit, requestStream) => {
       const res = await call({
         type: "search_conversations",
         query,
         ...(limit ? { limit } : {}),
+        ...(requestStream ? { request_stream: requestStream } : {}),
       });
       return {
         hits: Array.isArray(res?.hits) ? res.hits : [],

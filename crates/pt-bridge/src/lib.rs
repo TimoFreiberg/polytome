@@ -1698,6 +1698,8 @@ pub enum BridgeRequest {
         query: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_stream: Option<String>,
     },
     GetPromptHistory {
         project_path: String,
@@ -2137,6 +2139,8 @@ pub struct ConversationSearchHit {
     pub role: String,
     pub snippet: String,
     pub matched_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlight_ranges: Vec<[usize; 2]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2885,6 +2889,19 @@ mod tests {
         let req: BridgeRequest =
             serde_json::from_value(req_json.clone()).expect("decodes search_conversations");
         assert_eq!(serde_json::to_value(&req).expect("encodes"), req_json);
+
+        let stream_req_json = json!({
+            "type": "search_conversations",
+            "query": "latency spike",
+            "limit": 20,
+            "request_stream": "palette:stream-1"
+        });
+        let stream_req: BridgeRequest = serde_json::from_value(stream_req_json.clone())
+            .expect("decodes search_conversations with request_stream");
+        assert_eq!(
+            serde_json::to_value(&stream_req).expect("encodes"),
+            stream_req_json
+        );
 
         let resp_json = json!({
             "hits": [

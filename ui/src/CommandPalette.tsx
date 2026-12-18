@@ -20,6 +20,7 @@ import type {
 import { isUnsupportedRemoteError } from "./ImageViewer";
 import {
   executeCommand,
+  isImeEvent,
   listCommands,
   pretty,
   type CommandContext,
@@ -47,6 +48,7 @@ export interface PaletteItem {
   readonly section: PaletteSectionId;
   readonly title: string;
   readonly subtitle?: string;
+  readonly subtitleSuffix?: string;
   readonly badges?: readonly PaletteBadge[];
   readonly shortcut?: string;
   readonly score: number;
@@ -55,6 +57,7 @@ export interface PaletteItem {
   readonly filePath?: string;
   readonly workspace?: string;
   readonly turnIndex?: number;
+  readonly highlightRanges?: readonly [number, number][];
   readonly onSelect: () => void;
   readonly onPinSelect?: () => void;
 }
@@ -93,6 +96,7 @@ export interface CommandPaletteProps {
   readonly searchConversations?: (
     query: string,
     limit?: number,
+    requestStream?: string,
   ) => Promise<SearchConversationsResponse>;
   readonly onSelectSession: (sessionId: string) => void;
   readonly onResumeHistory?: (entry: HistoricalSessionEntry) => void;
@@ -344,6 +348,37 @@ function sessionBadges(
   return badges;
 }
 
+interface SnippetPart {
+  readonly text: string;
+  readonly match: boolean;
+}
+
+function buildSnippetParts(
+  snippet: string,
+  ranges?: readonly [number, number][],
+): SnippetPart[] {
+  if (!ranges || ranges.length === 0) {
+    return snippet.length > 0 ? [{ text: snippet, match: false }] : [];
+  }
+  const parts: SnippetPart[] = [];
+  let cursor = 0;
+  for (const [rawStart, rawEnd] of ranges) {
+    const start = Math.max(cursor, Math.min(rawStart, snippet.length));
+    const end = Math.max(start, Math.min(rawEnd, snippet.length));
+    if (start > cursor) {
+      parts.push({ text: snippet.slice(cursor, start), match: false });
+    }
+    if (end > start) {
+      parts.push({ text: snippet.slice(start, end), match: true });
+    }
+    cursor = end;
+  }
+  if (cursor < snippet.length) {
+    parts.push({ text: snippet.slice(cursor), match: false });
+  }
+  return parts;
+}
+
 export function CommandPalette(props: CommandPaletteProps) {
   const [query, setQuery] = createSignal("");
   const [activeItemId, setActiveItemId] = createSignal<string | null>(null);
@@ -361,6 +396,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [textHits, setTextHits] = createSignal<readonly ConversationSearchHit[]>(
     [],
   );
+  const [textSearching, setTextSearching] = createSignal(false);
   const [textWarnings, setTextWarnings] = createSignal<readonly string[]>([]);
   const [textError, setTextError] = createSignal<string | null>(null);
   const [warningsExpanded, setWarningsExpanded] = createSignal(false);
@@ -374,6 +410,10 @@ export function CommandPalette(props: CommandPaletteProps) {
   let historySeq = 0;
   let filesSeq = 0;
   let textSeq = 0;
+  const searchStreamId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? `palette:${crypto.randomUUID()}`
+      : `palette:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   let historyTimer: number | undefined;
   let textTimer: number | undefined;
   let scrollRaf: number | undefined;
@@ -450,6 +490,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     if (!searcher || trimmed.length < 2) {
       textSeq += 1;
       batch(() => {
+        setTextSearching(false);
         if (textHits().length > 0) setTextHits([]);
         if (textWarnings().length > 0) setTextWarnings([]);
         if (textError() !== null) setTextError(null);
@@ -457,13 +498,15 @@ export function CommandPalette(props: CommandPaletteProps) {
       return;
     }
     const seq = ++textSeq;
+    setTextSearching(true);
     if (textError() !== null) setTextError(null);
-    void searcher(trimmed, 20)
+    void searcher(trimmed, 20, searchStreamId)
       .then((res) => {
         if (seq !== textSeq) return;
         const nextHits = Array.isArray(res?.hits) ? res.hits : [];
         const nextWarnings = Array.isArray(res?.warnings) ? res.warnings : [];
         batch(() => {
+          setTextSearching(false);
           if (nextHits.length > 0 || textHits().length > 0) {
             setTextHits(nextHits);
           }
@@ -482,6 +525,7 @@ export function CommandPalette(props: CommandPaletteProps) {
               ? err
               : String(err);
         batch(() => {
+          setTextSearching(false);
           if (textHits().length > 0) setTextHits([]);
           if (textWarnings().length > 0) setTextWarnings([]);
           setTextError(message || "Unknown error");
@@ -548,8 +592,10 @@ export function CommandPalette(props: CommandPaletteProps) {
       if (textTimer !== undefined) window.clearTimeout(textTimer);
       textSeq += 1;
       if (value.trim().length < 2) {
+        setTextSearching(false);
         fetchTextSearchFor("");
       } else {
+        setTextSearching(true);
         textTimer = window.setTimeout(() => fetchTextSearchFor(value), 120);
       }
     }
@@ -753,7 +799,8 @@ export function CommandPalette(props: CommandPaletteProps) {
         id: `text:${hit.session_key}:${hit.turn_index}:${hit.prompt_id ?? ""}:${idx}`,
         section: "text",
         title: hit.snippet,
-        subtitle: `${hit.title} · Turn ${hit.turn_index + 1}`,
+        subtitle: hit.title,
+        subtitleSuffix: ` · Turn ${hit.turn_index + 1}`,
         badges: [
           {
             label: hit.role === "user" ? "You" : "Assistant",
@@ -763,6 +810,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         score: 0,
         sessionId: hit.session_key,
         turnIndex: hit.turn_index,
+        highlightRanges: hit.highlight_ranges,
         onSelect: () => {
           props.onClose(false);
           props.onSelectSearchHit?.(hit);
@@ -892,7 +940,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (e.isComposing) return;
+    if (e.defaultPrevented || isImeEvent(e)) return;
     if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       e.stopPropagation();
@@ -988,6 +1036,11 @@ export function CommandPalette(props: CommandPaletteProps) {
       const isInputOrOption =
         e.target === inputEl || Boolean(targetEl?.closest?.('[role="option"]'));
       if (!isInputOrOption) return;
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const target = activeItem();
       if (!target) return;
       if (e.metaKey) {
@@ -1161,11 +1214,20 @@ export function CommandPalette(props: CommandPaletteProps) {
           <Show
             when={sections().length > 0}
             fallback={
-              <p class="palette-empty muted">
-                {props.fetchFiles
-                  ? "No matching sessions, files, or actions"
-                  : "No matching sessions or actions"}
-              </p>
+              <Show
+                when={!textSearching()}
+                fallback={
+                  <p class="palette-empty muted" data-palette-searching>
+                    Searching…
+                  </p>
+                }
+              >
+                <p class="palette-empty muted">
+                  {props.fetchFiles
+                    ? "No matching sessions, files, or actions"
+                    : "No matching sessions or actions"}
+                </p>
+              </Show>
             }
           >
             <For each={sections()}>
@@ -1211,11 +1273,44 @@ export function CommandPalette(props: CommandPaletteProps) {
                         >
                           <span class="palette-item-main">
                             <span class="palette-item-title truncate">
-                              {item.title}
+                              <Show
+                                when={item.section === "text"}
+                                fallback={item.title}
+                              >
+                                <For
+                                  each={buildSnippetParts(
+                                    item.title,
+                                    item.highlightRanges,
+                                  )}
+                                >
+                                  {(part) =>
+                                    part.match ? (
+                                      <mark class="palette-match">
+                                        {part.text}
+                                      </mark>
+                                    ) : (
+                                      part.text
+                                    )
+                                  }
+                                </For>
+                              </Show>
                             </span>
                             <Show when={item.subtitle}>
-                              <span class="palette-item-sub truncate">
-                                {item.subtitle}
+                              <span
+                                class="palette-item-sub"
+                                classList={{ truncate: !item.subtitleSuffix }}
+                              >
+                                <Show
+                                  when={item.subtitleSuffix}
+                                  fallback={item.subtitle}
+                                >
+                                  <span class="palette-item-sub-name">
+                                    {item.subtitle}
+                                  </span>
+                                  <span class="palette-item-sub-turn">
+                                    {item.subtitleSuffix}
+                                  </span>
+                                </Show>
                               </span>
                             </Show>
                           </span>
@@ -1243,6 +1338,17 @@ export function CommandPalette(props: CommandPaletteProps) {
             </For>
           </Show>
         </div>
+
+        <Show when={textSearching() && sections().length > 0}>
+          <div
+            class="palette-searching-inline muted"
+            role="status"
+            aria-live="polite"
+            data-palette-searching
+          >
+            Searching conversations…
+          </div>
+        </Show>
 
         <div class="palette-foot">
           <span>

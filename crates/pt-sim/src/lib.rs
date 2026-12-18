@@ -3944,6 +3944,27 @@ async fn post_permission_monitor(
     )
 }
 
+fn persist_record_title(record_path: &std::path::Path, effective: &str) -> Result<(), String> {
+    let raw = std::fs::read_to_string(record_path)
+        .map_err(|err| format!("failed to read {}: {err}", record_path.display()))?;
+    let mut record: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("failed to parse {}: {err}", record_path.display()))?;
+    let Some(obj) = record.as_object_mut() else {
+        return Err(format!(
+            "failed to update {}: expected JSON object",
+            record_path.display()
+        ));
+    };
+    obj.insert(
+        "session_title".to_string(),
+        Value::String(effective.to_string()),
+    );
+    let serialized = serde_json::to_string_pretty(&record)
+        .map_err(|err| format!("failed to serialize {}: {err}", record_path.display()))?;
+    std::fs::write(record_path, format!("{serialized}\n"))
+        .map_err(|err| format!("failed to write {}: {err}", record_path.display()))
+}
+
 async fn post_title(
     State(shared): State<Arc<SimShared>>,
     Json(body): Json<Value>,
@@ -3956,15 +3977,36 @@ async fn post_title(
         .to_string();
     let mut st = shared.state();
     let overridden = !title.is_empty();
+    let effective = if overridden {
+        title.clone()
+    } else {
+        st.inferred_title.clone()
+    };
+    let record_path = st.written_record_path.clone().or_else(|| {
+        st.session_dir
+            .as_ref()
+            .map(|dir| PathBuf::from(dir).join("record.json"))
+            .filter(|path| path.exists())
+    });
+    if let Some(record_path) = record_path {
+        if let Err(err) = persist_record_title(&record_path, &effective) {
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "code": "title_persist_failed",
+                    "message": err,
+                }),
+            );
+        }
+    }
     if overridden {
-        st.title_override = Some(title.clone());
-        st.session_title = title.clone();
+        st.title_override = Some(title);
+        st.session_title = effective.clone();
     } else {
         st.title_override = None;
-        st.session_title = st.inferred_title.clone();
+        st.session_title = effective.clone();
     }
     st.title_applied = Some(overridden);
-    let effective = st.session_title.clone();
     let cursor = emit_sync_locked(
         &mut st,
         &shared.live_tx,
