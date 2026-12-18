@@ -107,10 +107,42 @@ struct StreamUnsubReq {
     id: u64,
 }
 
+struct QueuedStreamFrame {
+    client_id: u64,
+    hub_id: u64,
+    stream: String,
+    frame: StreamFrame,
+}
+
+struct ActiveStream {
+    hub_id: u64,
+    task: JoinHandle<()>,
+}
+
+fn accept_queued_frame(
+    active_streams: &mut HashMap<u64, ActiveStream>,
+    queued: QueuedStreamFrame,
+) -> Option<Value> {
+    if active_streams
+        .get(&queued.client_id)
+        .is_none_or(|active| active.hub_id != queued.hub_id)
+    {
+        return None;
+    }
+    if matches!(queued.frame, StreamFrame::Closed { .. }) {
+        active_streams.remove(&queued.client_id);
+    }
+    Some(json!({
+        "stream_id": queued.client_id,
+        "stream": queued.stream,
+        "frame": queued.frame,
+    }))
+}
+
 async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
     let mut events = core.subscribe();
-    let (stream_tx, mut stream_rx) = mpsc::channel::<(u64, String, StreamFrame)>(512);
-    let mut active_streams: HashMap<u64, (u64, JoinHandle<()>)> = HashMap::new();
+    let (stream_tx, mut stream_rx) = mpsc::channel::<QueuedStreamFrame>(512);
+    let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
 
     loop {
         let out = tokio::select! {
@@ -124,9 +156,9 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
                             json!({"id": id, "res": core.rpc(req).await})
                         }
                         ClientMessage::StreamSub { stream_sub } => {
-                            if let Some((old_hub_id, old_task)) = active_streams.remove(&stream_sub.id) {
-                                core.streams().unsubscribe(old_hub_id);
-                                old_task.abort();
+                            if let Some(old) = active_streams.remove(&stream_sub.id) {
+                                core.streams().unsubscribe(old.hub_id);
+                                old.task.abort();
                             }
                             let mut sub = core.streams().subscribe(stream_sub.stream.clone());
                             let hub_id = sub.id();
@@ -135,18 +167,27 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
                             let tx = stream_tx.clone();
                             let task = tokio::spawn(async move {
                                 while let Some(frame) = sub.recv().await {
-                                    if tx.send((client_id, stream_name.clone(), frame)).await.is_err() {
+                                    if tx
+                                        .send(QueuedStreamFrame {
+                                            client_id,
+                                            hub_id,
+                                            stream: stream_name.clone(),
+                                            frame,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
                                         break;
                                     }
                                 }
                             });
-                            active_streams.insert(client_id, (hub_id, task));
+                            active_streams.insert(client_id, ActiveStream { hub_id, task });
                             continue;
                         }
                         ClientMessage::StreamUnsub { stream_unsub } => {
-                            if let Some((hub_id, task)) = active_streams.remove(&stream_unsub.id) {
-                                core.streams().unsubscribe(hub_id);
-                                task.abort();
+                            if let Some(active) = active_streams.remove(&stream_unsub.id) {
+                                core.streams().unsubscribe(active.hub_id);
+                                active.task.abort();
                             }
                             continue;
                         }
@@ -160,11 +201,11 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
                 Err(RecvError::Lagged(_)) => break,
                 Err(RecvError::Closed) => break,
             },
-            Some((sub_id, stream, frame)) = stream_rx.recv() => {
-                if matches!(frame, StreamFrame::Closed { .. }) {
-                    active_streams.remove(&sub_id);
-                }
-                json!({"stream_id": sub_id, "stream": stream, "frame": frame})
+            Some(queued) = stream_rx.recv() => {
+                let Some(out) = accept_queued_frame(&mut active_streams, queued) else {
+                    continue;
+                };
+                out
             },
         };
         if sock
@@ -176,9 +217,9 @@ async fn bridge(mut sock: WebSocket, core: Arc<Core>) {
         }
     }
 
-    for (_, (hub_id, task)) in active_streams.drain() {
-        core.streams().unsubscribe(hub_id);
-        task.abort();
+    for (_, active) in active_streams.drain() {
+        core.streams().unsubscribe(active.hub_id);
+        active.task.abort();
     }
 }
 
@@ -303,4 +344,121 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_frames_and_closed_from_reused_client_stream_id_are_discarded() {
+        let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
+        let client_id = 7;
+        let old_hub_id = 100;
+        let new_hub_id = 101;
+
+        // Replacement subscription is now active under the reused client_id.
+        let task = tokio::spawn(async {});
+        active_streams.insert(
+            client_id,
+            ActiveStream {
+                hub_id: new_hub_id,
+                task,
+            },
+        );
+
+        // Stale data frame from the old subscription must be discarded.
+        let stale_data = accept_queued_frame(
+            &mut active_streams,
+            QueuedStreamFrame {
+                client_id,
+                hub_id: old_hub_id,
+                stream: "old:stream".to_string(),
+                frame: StreamFrame::Json {
+                    seq: 1,
+                    data: json!({"stale": true}),
+                },
+            },
+        );
+        assert!(stale_data.is_none());
+        assert_eq!(active_streams.get(&client_id).map(|a| a.hub_id), Some(new_hub_id));
+
+        // Stale Closed frame from the old subscription must be discarded
+        // and must NOT remove the replacement subscription.
+        let stale_closed = accept_queued_frame(
+            &mut active_streams,
+            QueuedStreamFrame {
+                client_id,
+                hub_id: old_hub_id,
+                stream: "old:stream".to_string(),
+                frame: StreamFrame::Closed {
+                    seq: 2,
+                    reason: Some("old_closed".to_string()),
+                },
+            },
+        );
+        assert!(stale_closed.is_none());
+        assert_eq!(active_streams.get(&client_id).map(|a| a.hub_id), Some(new_hub_id));
+
+        // Fresh frame from the replacement subscription is delivered.
+        let fresh_data = accept_queued_frame(
+            &mut active_streams,
+            QueuedStreamFrame {
+                client_id,
+                hub_id: new_hub_id,
+                stream: "new:stream".to_string(),
+                frame: StreamFrame::Json {
+                    seq: 1,
+                    data: json!({"fresh": true}),
+                },
+            },
+        );
+        assert_eq!(
+            fresh_data,
+            Some(json!({
+                "stream_id": client_id,
+                "stream": "new:stream",
+                "frame": {
+                    "kind": "json",
+                    "seq": 1,
+                    "data": {"fresh": true},
+                },
+            }))
+        );
+        assert_eq!(active_streams.get(&client_id).map(|a| a.hub_id), Some(new_hub_id));
+
+        // Fresh Closed frame from the replacement subscription is delivered and removes it.
+        let fresh_closed = accept_queued_frame(
+            &mut active_streams,
+            QueuedStreamFrame {
+                client_id,
+                hub_id: new_hub_id,
+                stream: "new:stream".to_string(),
+                frame: StreamFrame::Closed {
+                    seq: 2,
+                    reason: Some("done".to_string()),
+                },
+            },
+        );
+        assert!(fresh_closed.is_some());
+        assert!(!active_streams.contains_key(&client_id));
+    }
+
+    #[tokio::test]
+    async fn queued_frame_after_unsubscribe_is_discarded() {
+        let mut active_streams: HashMap<u64, ActiveStream> = HashMap::new();
+        let discarded = accept_queued_frame(
+            &mut active_streams,
+            QueuedStreamFrame {
+                client_id: 9,
+                hub_id: 200,
+                stream: "unsub:stream".to_string(),
+                frame: StreamFrame::Json {
+                    seq: 1,
+                    data: json!({"ok": false}),
+                },
+            },
+        );
+        assert!(discarded.is_none());
+    }
 }

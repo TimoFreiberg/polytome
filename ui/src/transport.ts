@@ -126,7 +126,10 @@ export async function connect(
   const ws = new WebSocket(endpoint);
   let next = 1;
   let nextStreamSub = 1;
-  const streamHandlers = new Map<number, (frame: StreamFrame) => void>();
+  const streamHandlers = new Map<
+    number,
+    { handle: (frame: StreamFrame) => void; lastSeq: number }
+  >();
   const pending = new Map<
     number,
     {
@@ -138,12 +141,16 @@ export async function connect(
     try {
       const frame = JSON.parse(e.data);
       if (frame.stream_id !== undefined && frame.frame) {
-        const handler = streamHandlers.get(frame.stream_id);
-        if (handler) {
-          if (frame.frame.kind === "closed") {
+        const entry = streamHandlers.get(frame.stream_id);
+        if (entry) {
+          const streamFrame = frame.frame as StreamFrame;
+          if (typeof streamFrame.seq === "number") {
+            entry.lastSeq = Math.max(entry.lastSeq, streamFrame.seq);
+          }
+          if (streamFrame.kind === "closed") {
             streamHandlers.delete(frame.stream_id);
           }
-          handler(frame.frame as StreamFrame);
+          entry.handle(streamFrame);
         }
       } else if (frame.event) receive(frame.event);
       else if (frame.res) pending.get(frame.id)?.finish(frame.res);
@@ -155,9 +162,13 @@ export async function connect(
   ws.onclose = () => {
     for (const r of pending.values())
       r.fail(Error("Bridge disconnected. Check session before retrying."));
-    for (const [id, handler] of streamHandlers.entries()) {
+    for (const [id, entry] of streamHandlers.entries()) {
       streamHandlers.delete(id);
-      handler({ kind: "closed", seq: 0, reason: "bridge_disconnected" });
+      entry.handle({
+        kind: "closed",
+        seq: entry.lastSeq + 1,
+        reason: "bridge_disconnected",
+      });
     }
     failure("Bridge disconnected. Reload to reconnect.");
   };
@@ -171,10 +182,13 @@ export async function connect(
     }
     const id = nextStreamSub++;
     let closed = false;
-    streamHandlers.set(id, (frame) => {
-      if (closed) return;
-      if (frame.kind === "closed") closed = true;
-      onFrame(frame);
+    streamHandlers.set(id, {
+      lastSeq: 0,
+      handle: (frame) => {
+        if (closed) return;
+        if (frame.kind === "closed") closed = true;
+        onFrame(frame);
+      },
     });
     ws.send(JSON.stringify({ stream_sub: { id, stream } }));
     return {
