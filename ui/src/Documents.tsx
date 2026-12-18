@@ -19,7 +19,7 @@ import type {
 } from "./bridge-contract";
 import { Transcript, Markdown, Json } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
-import { RefreshCw, Square } from "lucide-solid";
+import { RefreshCw, Save, Square, X } from "lucide-solid";
 import { FileTree, fsTarget } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 import {
@@ -65,15 +65,206 @@ function consumeFileJumpLine(key: string, seq: number) {
   });
 }
 
+export type SaveConflictState = {
+  diskContent: string;
+  currentHash: string | null;
+  deleted?: boolean;
+};
+
+export type FileBufferEntry = {
+  content: string;
+  baseSha256: string;
+  diskContent: string;
+  dirty: boolean;
+  relPath: string;
+  conflict?: SaveConflictState;
+  save?: (
+    content: string,
+    expectedSha256: string | null,
+  ) => Promise<{ rel_path: string; sha256: string; size: number }>;
+  readLatest?: () => Promise<{ content: string; sha256: string } | null>;
+};
+
 const [dirtyFiles, setDirtyFiles] = createSignal<Record<string, boolean>>({});
-export const fileStateKey = (sessionKey: string, relPath: string) => `${sessionKey}\0${relPath}`;
-export const isFileDirty = (key: string) => !!dirtyFiles()[key];
+const [fileBuffers, setFileBuffers] = createSignal<Record<string, FileBufferEntry>>({});
+
+export const fileStateKey = (sessionKey: string, paneOrPath: string) =>
+  `${sessionKey}\0${paneOrPath}`;
+export const isFileDirty = (key: string) =>
+  !!fileBuffers()[key]?.dirty || !!dirtyFiles()[key];
 export function setFileDirty(key: string, dirty: boolean): void {
   setDirtyFiles((prev) => {
     if (!!prev[key] === dirty) return prev;
-    if (!dirty) { const { [key]: _, ...rest } = prev; return rest; }
+    if (!dirty) {
+      const { [key]: _, ...rest } = prev;
+      return rest;
+    }
     return { ...prev, [key]: true };
   });
+}
+
+export function isTabDirty(sessionKey: string, paneId: string): boolean {
+  if (isFileDirty(fileStateKey(sessionKey, paneId))) return true;
+  if (paneId.startsWith("fs:")) {
+    const rel = paneId.slice(3);
+    return isFileDirty(fileStateKey(sessionKey, rel)) || isFileDirty(rel);
+  }
+  return false;
+}
+
+export function getDirtyFilesForSession(sessionKey: string): string[] {
+  const prefix = `${sessionKey}\0`;
+  const names = new Set<string>();
+  for (const [key, entry] of Object.entries(fileBuffers())) {
+    if (key.startsWith(prefix) && entry.dirty) {
+      names.add(entry.relPath.split("/").at(-1) || entry.relPath);
+    }
+  }
+  for (const [key, dirty] of Object.entries(dirtyFiles())) {
+    if (dirty && key.startsWith(prefix)) {
+      const rest = key.slice(prefix.length).replace(/^fs:/, "");
+      names.add(rest.split("/").at(-1) || rest);
+    }
+  }
+  return [...names];
+}
+
+export function clearFileBuffer(sessionKey: string, paneId: string): void {
+  const key = fileStateKey(sessionKey, paneId);
+  setFileBuffers((prev) => {
+    if (!(key in prev)) return prev;
+    const { [key]: _, ...rest } = prev;
+    return rest;
+  });
+  setFileDirty(key, false);
+  if (paneId.startsWith("fs:")) {
+    const rel = paneId.slice(3);
+    setFileDirty(fileStateKey(sessionKey, rel), false);
+    setFileDirty(rel, false);
+  }
+}
+
+export function clearSessionFileBuffers(sessionKey: string): void {
+  const prefix = `${sessionKey}\0`;
+  setFileBuffers((prev) => {
+    let changed = false;
+    const next: Record<string, FileBufferEntry> = {};
+    for (const [k, v] of Object.entries(prev)) {
+      if (k.startsWith(prefix)) changed = true;
+      else next[k] = v;
+    }
+    return changed ? next : prev;
+  });
+  setDirtyFiles((prev) => {
+    let changed = false;
+    const next: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(prev)) {
+      if (k.startsWith(prefix)) changed = true;
+      else next[k] = v;
+    }
+    return changed ? next : prev;
+  });
+}
+
+function isFileConflictError(err: unknown): boolean {
+  return String(err ?? "").includes("file_conflict");
+}
+
+export async function saveFileBuffer(
+  sessionKey: string,
+  paneId: string,
+): Promise<"saved" | "conflict" | "error"> {
+  const key = fileStateKey(sessionKey, paneId);
+  const entry = untrack(() => fileBuffers()[key]);
+  if (!entry || !entry.dirty || !entry.save) {
+    clearFileBuffer(sessionKey, paneId);
+    return "saved";
+  }
+  try {
+    await entry.save(entry.content, entry.baseSha256);
+    clearFileBuffer(sessionKey, paneId);
+    return "saved";
+  } catch (err) {
+    if (isFileConflictError(err)) {
+      let conflict: SaveConflictState = { diskContent: "", currentHash: null, deleted: true };
+      try {
+        const latest = await entry.readLatest?.();
+        if (latest) {
+          conflict = { diskContent: latest.content, currentHash: latest.sha256, deleted: false };
+        }
+      } catch {
+        // Keep deleted/unknown conflict fallback so user can inspect or reload.
+      }
+      setFileBuffers((prev) => {
+        const cur = prev[key];
+        if (!cur) return prev;
+        return { ...prev, [key]: { ...cur, conflict } };
+      });
+      return "conflict";
+    }
+    return "error";
+  }
+}
+
+type DiffRow = { kind: "ctx" | "del" | "add"; text: string };
+
+function computeLineDiff(diskText: string, bufferText: string): DiffRow[] {
+  const a = diskText.split("\n");
+  const b = bufferText.split("\n");
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA -= 1;
+    endB -= 1;
+  }
+  const rows: DiffRow[] = [];
+  const ctxBefore = Math.max(0, start - 3);
+  for (let i = ctxBefore; i < start; i += 1) rows.push({ kind: "ctx", text: a[i] });
+
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+  const m = midA.length;
+  const n = midB.length;
+  if (m === 0 && n === 0) {
+    return rows;
+  }
+  if (m * n <= 200_000) {
+    const dp: Uint32Array[] = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        dp[i][j] =
+          midA[i] === midB[j]
+            ? dp[i + 1][j + 1] + 1
+            : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        rows.push({ kind: "ctx", text: midA[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        rows.push({ kind: "del", text: midA[i] });
+        i += 1;
+      } else {
+        rows.push({ kind: "add", text: midB[j] });
+        j += 1;
+      }
+    }
+    while (i < m) rows.push({ kind: "del", text: midA[i++] });
+    while (j < n) rows.push({ kind: "add", text: midB[j++] });
+  } else {
+    for (const line of midA) rows.push({ kind: "del", text: line });
+    for (const line of midB) rows.push({ kind: "add", text: line });
+  }
+
+  const ctxAfter = Math.min(a.length, endA + 3);
+  for (let i = endA; i < ctxAfter; i += 1) rows.push({ kind: "ctx", text: a[i] });
+  return rows;
 }
 
 const savedPaneScroll = new Map<
@@ -828,24 +1019,41 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
   const [externalChange, setExternalChange] = createSignal(false);
+  const [saving, setSaving] = createSignal(false);
+  const [saveError, setSaveError] = createSignal("");
+  const [compareOpen, setCompareOpen] = createSignal(false);
 
   const requestKey = () => ({
     ...fsTarget(p.client, p.view),
     rel_path: p.relPath,
   });
 
+  const bufKey = () => fileStateKey(p.view.session_key, p.pane.id);
   const dirtyKey = () => fileStateKey(p.view.session_key, p.relPath);
-  const isDirty = () => isFileDirty(dirtyKey()) || isFileDirty(p.relPath);
+  const buffer = () => fileBuffers()[bufKey()];
+  const saveConflict = () => buffer()?.conflict ?? null;
+  const isDirty = () =>
+    !!buffer()?.dirty ||
+    isFileDirty(bufKey()) ||
+    isFileDirty(dirtyKey()) ||
+    isFileDirty(p.relPath);
 
   const [data, { refetch, mutate }] = createResource(requestKey, (req) =>
     p.client.call({ type: "fs_read", ...req }),
   );
 
   const loadedData = () => (data.state === "ready" ? data() : undefined);
+  const displayedContent = () => buffer()?.content ?? loadedData()?.content ?? "";
 
   const lineCount = createMemo(() => {
     const res = loadedData();
-    return res ? countFileLines(res.content) : 0;
+    return res ? countFileLines(displayedContent()) : 0;
+  });
+
+  const conflictDiff = createMemo(() => {
+    const conflict = saveConflict();
+    if (!conflict || !compareOpen()) return [];
+    return computeLineDiff(conflict.diskContent, displayedContent());
   });
 
   const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
@@ -864,11 +1072,169 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
     });
   }
 
+  function makeBufferHelpers() {
+    const req = untrack(requestKey);
+    return {
+      save: (content: string, expectedSha256: string | null) =>
+        p.client.call({
+          type: "fs_write",
+          ...req,
+          content,
+          expected_sha256: expectedSha256,
+        }),
+      readLatest: async () => {
+        try {
+          const latest = await p.client.call({ type: "fs_read", ...req });
+          return { content: latest.content, sha256: latest.sha256 };
+        } catch {
+          return null;
+        }
+      },
+    };
+  }
+
+  function pinThisTab() {
+    if (p.api) {
+      p.api().pinTab(p.pane.id);
+    } else {
+      window.dispatchEvent(
+        new CustomEvent("pt-pin-tab", {
+          detail: { session_key: p.view.session_key, pane_id: p.pane.id },
+        }),
+      );
+    }
+  }
+
+  function handleEditorChange(nextText: string) {
+    const disk = untrack(loadedData);
+    if (!disk) return;
+    const key = untrack(bufKey);
+    const existing = untrack(buffer);
+    const baseSha256 = existing?.baseSha256 ?? disk.sha256;
+    const diskContent = existing?.diskContent ?? disk.content;
+    const dirty = nextText !== diskContent;
+    setSaveError("");
+    if (!dirty && !existing?.conflict) {
+      clearFileBuffer(p.view.session_key, p.pane.id);
+      return;
+    }
+    const helpers = existing?.save ? { save: existing.save, readLatest: existing.readLatest } : makeBufferHelpers();
+    setFileBuffers((prev) => ({
+      ...prev,
+      [key]: {
+        content: nextText,
+        baseSha256,
+        diskContent,
+        dirty,
+        relPath: p.relPath,
+        ...(existing?.conflict ? { conflict: existing.conflict } : {}),
+        ...helpers,
+      },
+    }));
+    if (dirty) pinThisTab();
+  }
+
+  async function refreshConflictFromDisk(key: string) {
+    const req = untrack(requestKey);
+    let conflict: SaveConflictState = { diskContent: "", currentHash: null, deleted: true };
+    try {
+      const latest = await p.client.call({ type: "fs_read", ...req });
+      conflict = { diskContent: latest.content, currentHash: latest.sha256, deleted: false };
+    } catch {
+      // File may have been deleted on disk.
+    }
+    const curBuf = untrack(buffer);
+    const disk = untrack(loadedData);
+    const helpers = curBuf?.save ? { save: curBuf.save, readLatest: curBuf.readLatest } : makeBufferHelpers();
+    setFileBuffers((prev) => ({
+      ...prev,
+      [key]: {
+        content: curBuf?.content ?? disk?.content ?? "",
+        baseSha256: curBuf?.baseSha256 ?? disk?.sha256 ?? "",
+        diskContent: curBuf?.diskContent ?? disk?.content ?? "",
+        dirty: true,
+        relPath: p.relPath,
+        conflict,
+        ...helpers,
+      },
+    }));
+    setExternalChange(false);
+  }
+
+  async function saveWithExpectedHash(expectedSha256: string | null) {
+    if (untrack(saving)) return;
+    const disk = untrack(loadedData);
+    const curBuf = untrack(buffer);
+    if (!disk && !curBuf) return;
+    const content = curBuf?.content ?? disk?.content ?? "";
+    const req = untrack(requestKey);
+    const key = untrack(bufKey);
+    setSaving(true);
+    setSaveError("");
+    try {
+      const res = await p.client.call({
+        type: "fs_write",
+        ...req,
+        content,
+        expected_sha256: expectedSha256,
+      });
+      mutate({
+        rel_path: res.rel_path,
+        content,
+        sha256: res.sha256,
+        size: res.size,
+        truncated: false,
+      });
+      clearFileBuffer(p.view.session_key, p.pane.id);
+      setExternalChange(false);
+      setCompareOpen(false);
+    } catch (err) {
+      if (isFileConflictError(err)) {
+        await refreshConflictFromDisk(key);
+      } else {
+        setSaveError(String(err));
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleSave() {
+    if (!untrack(isDirty) || untrack(saving)) return;
+    const curBuf = untrack(buffer);
+    const disk = untrack(loadedData);
+    const baseSha256 = curBuf?.baseSha256 ?? disk?.sha256 ?? null;
+    await saveWithExpectedHash(baseSha256);
+  }
+
+  async function handleConflictOverwrite() {
+    const conflict = untrack(saveConflict);
+    if (!conflict || untrack(saving)) return;
+    await saveWithExpectedHash(conflict.currentHash);
+  }
+
   async function handleExternalChange() {
     const req = untrack(requestKey), current = untrack(loadedData);
+    const curBuf = untrack(buffer);
+    const baselineSha = curBuf?.baseSha256 ?? current?.sha256;
     try {
       const fresh = await p.client.call({ type: "fs_read", ...req });
-      if (current && fresh.sha256 === current.sha256) return;
+      if (baselineSha && fresh.sha256 === baselineSha && !untrack(saveConflict)) return;
+      if (untrack(saveConflict)) {
+        const key = untrack(bufKey);
+        setFileBuffers((prev) => {
+          const entry = prev[key];
+          if (!entry) return prev;
+          return {
+            ...prev,
+            [key]: {
+              ...entry,
+              conflict: { diskContent: fresh.content, currentHash: fresh.sha256, deleted: false },
+            },
+          };
+        });
+        return;
+      }
       if (untrack(isDirty)) setExternalChange(true);
       else { setExternalChange(false); applyContentPreservingScroll(fresh); }
     } catch {
@@ -881,8 +1247,9 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
     try { applyContentPreservingScroll(await p.client.call({ type: "fs_read", ...untrack(requestKey) })); }
     catch { void refetch(); }
     setExternalChange(false);
-    setFileDirty(dirtyKey(), false);
-    setFileDirty(p.relPath, false);
+    setCompareOpen(false);
+    setSaveError("");
+    clearFileBuffer(p.view.session_key, p.pane.id);
   }
 
   onMount(() => {
@@ -1000,15 +1367,99 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
         </form>
         <button
           type="button"
+          class="file-save-btn"
+          classList={{ primary: isDirty() }}
+          data-file-save
+          disabled={!isDirty() || saving()}
+          title="Save file (⌘S)"
+          onClick={() => void handleSave()}
+        >
+          <Save />
+          <span>{saving() ? "Saving…" : "Save"}</span>
+        </button>
+        <button
+          type="button"
           class="ft-refresh"
           title="Refresh file"
           aria-label="Refresh file"
-          onClick={() => void refetch()}
+          onClick={() => {
+            if (isDirty()) void handleExternalChange();
+            else void refetch();
+          }}
         >
           <RefreshCw />
         </button>
       </div>
-      <Show when={externalChange()}>
+      <Show when={saveError()}>
+        <div class="file-error-banner" data-save-error role="alert">
+          <span class="error">{saveError()}</span>
+          <button type="button" class="file-external-btn" onClick={() => setSaveError("")}>
+            Dismiss
+          </button>
+        </div>
+      </Show>
+      <Show when={saveConflict()}>
+        <div class="file-conflict-banner" data-save-conflict-banner role="alert">
+          <span class="file-external-msg">Changed on disk</span>
+          <span class="muted">·</span>
+          <button
+            type="button"
+            class="file-external-btn"
+            data-conflict-reload
+            disabled={saving()}
+            onClick={() => void handleExternalReload()}
+          >
+            Reload
+          </button>
+          <span class="muted">·</span>
+          <button
+            type="button"
+            class="file-external-btn"
+            data-conflict-compare-btn
+            onClick={() => setCompareOpen((v) => !v)}
+          >
+            Compare
+          </button>
+          <span class="muted">·</span>
+          <button
+            type="button"
+            class="file-external-btn file-conflict-overwrite"
+            data-conflict-overwrite
+            disabled={saving()}
+            onClick={() => void handleConflictOverwrite()}
+          >
+            Overwrite
+          </button>
+        </div>
+      </Show>
+      <Show when={saveConflict() && compareOpen()}>
+        <div class="file-conflict-compare" data-conflict-compare>
+          <div class="file-conflict-compare-head">
+            <span>Disk (−) vs. unsaved buffer (+)</span>
+            <button
+              type="button"
+              class="file-external-btn"
+              data-conflict-compare-close
+              aria-label="Close comparison"
+              onClick={() => setCompareOpen(false)}
+            >
+              <X />
+              Close
+            </button>
+          </div>
+          <pre class="file-conflict-diff mono">
+            <For each={conflictDiff()} fallback={<div class="diff-line ctx">No textual differences</div>}>
+              {(row) => (
+                <div class={`diff-line ${row.kind}`}>
+                  <span class="sign">{row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}</span>
+                  <span class="diff-text">{row.text}</span>
+                </div>
+              )}
+            </For>
+          </pre>
+        </div>
+      </Show>
+      <Show when={externalChange() && !saveConflict()}>
         <div class="file-external-banner" data-external-change-banner role="status">
           <span class="file-external-msg">Changed on disk</span>
           <span class="muted">·</span>
@@ -1051,15 +1502,16 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
             </div>
           }
         >
-          {(res) => (
-            <CodeEditor
-              content={res().content}
-              relPath={p.relPath}
-              activeLine={activeLine()}
-              onReady={(handle) => setEditorHandle(handle)}
-              onCleanupView={() => setEditorHandle(undefined)}
-            />
-          )}
+          <CodeEditor
+            content={displayedContent()}
+            relPath={p.relPath}
+            readOnly={false}
+            activeLine={activeLine()}
+            onChange={handleEditorChange}
+            onSave={() => void handleSave()}
+            onReady={(handle) => setEditorHandle(handle)}
+            onCleanupView={() => setEditorHandle(undefined)}
+          />
         </Show>
       </Show>
     </div>

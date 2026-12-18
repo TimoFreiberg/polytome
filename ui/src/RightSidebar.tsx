@@ -174,11 +174,17 @@ export function RightSidebar(p: {
   widthPx?: number;
   narrow?: boolean;
   availablePanes: Pane[];
+  isTabDirty?: (tabId: string) => boolean;
+  pendingCloseTab?: WorkbenchTabState | null;
+  closeSaveBusy?: boolean;
   resolvePane: (tab: WorkbenchTabState) => Pane;
   renderPane: (pane: Pane) => JSX.Element;
   onSelectTab: (tabId: string) => void;
   onPinTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  onConfirmSaveClose?: (tabId: string) => void;
+  onConfirmDiscardClose?: (tabId: string) => void;
+  onCancelClose?: () => void;
   onOpenPane: (pane: Pane, opts?: { pin?: boolean }) => void;
   onToggleZoom: () => void;
   onCollapse: () => void;
@@ -265,13 +271,19 @@ export function RightSidebar(p: {
             {(tab) => {
               const Icon = iconForTabKind(tab.kind, tab.id);
               const isActive = () => p.activeTabId === tab.id;
+              const isDirty = () => !!p.isTabDirty?.(tab.id);
               return (
                 <div
                   class="rs-tab"
-                  classList={{ active: isActive(), "rs-tab-preview": !!tab.preview }}
+                  classList={{
+                    active: isActive(),
+                    "rs-tab-preview": !!tab.preview,
+                    "rs-tab-dirty": isDirty(),
+                  }}
                   data-tab-id={tab.id}
                   data-tab-kind={tab.kind}
                   data-preview={tab.preview ? "true" : undefined}
+                  data-dirty={isDirty() ? "true" : undefined}
                 >
                   <button
                     type="button"
@@ -279,9 +291,11 @@ export function RightSidebar(p: {
                     class="rs-tab-btn"
                     aria-selected={isActive()}
                     title={
-                      tab.preview
-                        ? `${tab.title} (preview — double-click to pin)`
-                        : tab.title
+                      isDirty()
+                        ? `${tab.title} (unsaved changes)`
+                        : tab.preview
+                          ? `${tab.title} (preview — double-click to pin)`
+                          : tab.title
                     }
                     onClick={() => p.onSelectTab(tab.id)}
                     onDblClick={(e) => {
@@ -291,6 +305,15 @@ export function RightSidebar(p: {
                   >
                     <Icon />
                     <span class="truncate">{tab.title}</span>
+                    <Show when={isDirty()}>
+                      <span
+                        class="rs-tab-dirty-dot"
+                        data-tab-dirty-dot
+                        aria-label="Unsaved changes"
+                      >
+                        •
+                      </span>
+                    </Show>
                   </button>
                   <button
                     type="button"
@@ -365,6 +388,48 @@ export function RightSidebar(p: {
           <PanelRightClose />
         </button>
       </div>
+      <Show when={p.pendingCloseTab}>
+        {(tab) => (
+          <div
+            class="rs-dirty-confirm"
+            data-dirty-close-confirm
+            role="alertdialog"
+            aria-label={`Unsaved changes in ${tab().title}`}
+          >
+            <span class="file-external-msg">
+              Unsaved changes in {tab().title}
+            </span>
+            <span class="muted">·</span>
+            <button
+              type="button"
+              class="file-external-btn primary"
+              data-dirty-close-save
+              disabled={p.closeSaveBusy}
+              onClick={() => p.onConfirmSaveClose?.(tab().id)}
+            >
+              {p.closeSaveBusy ? "Saving…" : "Save & close"}
+            </button>
+            <button
+              type="button"
+              class="file-external-btn"
+              data-dirty-close-discard
+              disabled={p.closeSaveBusy}
+              onClick={() => p.onConfirmDiscardClose?.(tab().id)}
+            >
+              Discard
+            </button>
+            <button
+              type="button"
+              class="file-external-btn"
+              data-dirty-close-cancel
+              disabled={p.closeSaveBusy}
+              onClick={() => p.onCancelClose?.()}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+      </Show>
       <div class="rs-body">
         <Show
           when={activeTab()?.id}

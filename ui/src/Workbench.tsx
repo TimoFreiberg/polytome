@@ -25,7 +25,14 @@ import {
   type Pane,
   type Session,
 } from "./model";
-import { seedPaneScroll, setFileJumpLine, subscribePaneScroll } from "./Documents";
+import {
+  clearFileBuffer,
+  isTabDirty,
+  saveFileBuffer,
+  seedPaneScroll,
+  setFileJumpLine,
+  subscribePaneScroll,
+} from "./Documents";
 import {
   MAX_CLOSED_TABS,
   RightSidebar,
@@ -93,6 +100,9 @@ export function Workbench(p: {
   const [floatingComposer, setFloatingComposer] = createSignal(false);
   const [draggingResize, setDraggingResize] = createSignal(false);
   const [copiedId, setCopiedId] = createSignal(false);
+  const [pendingCloseTab, setPendingCloseTab] =
+    createSignal<WorkbenchTabState | null>(null);
+  const [closeSaveBusy, setCloseSaveBusy] = createSignal(false);
 
   let lastOpenLayout: "split" | "full" =
     initialLayout === "full" ? "full" : "split";
@@ -293,7 +303,7 @@ export function Workbench(p: {
     flushPersistNow();
   }
 
-  function closeTab(tabId: string) {
+  function forceCloseTab(tabId: string) {
     const cur = tabs();
     const idx = cur.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
@@ -320,6 +330,39 @@ export function Workbench(p: {
       setActiveTabId(fallback?.id ?? null);
     }
     flushPersistNow();
+  }
+
+  function closeTab(tabId: string) {
+    const closing = tabs().find((t) => t.id === tabId);
+    if (!closing) return;
+    if (isTabDirty(sessionId, tabId)) {
+      setPendingCloseTab(closing);
+      return;
+    }
+    if (pendingCloseTab()?.id === tabId) setPendingCloseTab(null);
+    forceCloseTab(tabId);
+  }
+
+  async function confirmSaveClose(tabId: string) {
+    if (closeSaveBusy()) return;
+    setCloseSaveBusy(true);
+    try {
+      const outcome = await saveFileBuffer(sessionId, tabId);
+      setPendingCloseTab(null);
+      if (outcome === "saved") {
+        forceCloseTab(tabId);
+      } else {
+        selectTab(tabId);
+      }
+    } finally {
+      setCloseSaveBusy(false);
+    }
+  }
+
+  function confirmDiscardClose(tabId: string) {
+    clearFileBuffer(sessionId, tabId);
+    setPendingCloseTab(null);
+    forceCloseTab(tabId);
   }
 
   function reopenClosedTab(): boolean {
@@ -544,9 +587,17 @@ export function Workbench(p: {
       if (detail.session_key && detail.session_key !== sessionId) return;
       openFile(detail.rel_path, { line: detail.line, pin: detail.pin });
     };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && pendingCloseTab() && !closeSaveBusy()) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setPendingCloseTab(null);
+      }
+    };
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pt-pin-tab", onPinTabEvent);
     window.addEventListener("pt-open-file", onOpenFileEvent);
+    window.addEventListener("keydown", onKeyDown, true);
     p.register({
       open: (pane, opts) => openPane(pane, opts),
       openFile,
@@ -579,6 +630,7 @@ export function Workbench(p: {
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pt-pin-tab", onPinTabEvent);
       window.removeEventListener("pt-open-file", onOpenFileEvent);
+      window.removeEventListener("keydown", onKeyDown, true);
       clearTimeout(copyTimer);
       if (pendingScrollFlush) {
         flushPersistNow();
@@ -723,11 +775,17 @@ export function Workbench(p: {
           widthPx={effectiveLayout() === "split" ? splitWidth() : undefined}
           narrow={narrow()}
           availablePanes={availablePanes()}
+          isTabDirty={(tabId) => isTabDirty(sessionId, tabId)}
+          pendingCloseTab={pendingCloseTab()}
+          closeSaveBusy={closeSaveBusy()}
           resolvePane={resolvePane}
           renderPane={p.renderPane}
           onSelectTab={selectTab}
           onPinTab={pinTab}
           onCloseTab={closeTab}
+          onConfirmSaveClose={(tabId) => void confirmSaveClose(tabId)}
+          onConfirmDiscardClose={confirmDiscardClose}
+          onCancelClose={() => setPendingCloseTab(null)}
           onOpenPane={openPane}
           onToggleZoom={toggleZoom}
           onCollapse={toggleSidebar}

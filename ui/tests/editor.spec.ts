@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,6 +9,7 @@ import { createFixtureRepo, type FixtureRepo } from "./fixtures/repo";
 
 const hostBinary = process.env.PT_HOST;
 const evidenceDir = process.env.PT_D1_EVIDENCE_DIR;
+const d2EvidenceDir = process.env.PT_D2_EVIDENCE_DIR;
 
 function stopChild(child?: ChildProcess) {
   if (child && child.exitCode === null && !child.signalCode) {
@@ -362,6 +363,171 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
     const lightColors = await readEditorColors();
     expect(lightColors?.bg).not.toBe(darkColors?.bg);
     expect(lightColors?.fg).not.toBe(darkColors?.fg);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, CAS save & conflict UX, dirty-close guard", async ({
+  page,
+  browserName,
+}) => {
+  test.setTimeout(90_000);
+  test.skip(!hostBinary, "Set PT_HOST");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-d2-editor-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    const targetRel = "src/editable.ts";
+    const targetAbs = join(repo.repoDir, targetRel);
+    await writeFile(targetAbs, 'export const greeting = "initial";\nexport const count = 1;\n');
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    // Create two draft sessions so we can verify buffer persistence across session switches.
+    await page.getByRole("button", { name: "New session" }).first().click();
+    const pickerInput = page.locator("[data-modal-primary]");
+    await expect(pickerInput).toBeVisible();
+    await pickerInput.fill(repo.repoDir);
+    await pickerInput.press("Enter");
+    await page.locator("[data-composer]").click();
+    await page.keyboard.type("draft one");
+    await page.getByRole("button", { name: /^New conversation in / }).click();
+    await page.locator("[data-composer]").click();
+    await page.keyboard.type("draft two");
+
+    const sessionRows = page.locator(".session.row > button.fill");
+    await expect(sessionRows).toHaveCount(2);
+    await sessionRows.nth(0).click();
+
+    // 1. Open file as preview tab (single-click), type in CM6 -> auto-pins & marks dirty.
+    await page.locator('[data-open-pane="files"]').click();
+    const tree = page.locator("[data-file-tree]");
+    await expect(tree).toBeVisible();
+    await tree.locator('[data-tree-key="src"]').click();
+    await tree.locator('[data-tree-key="src/editable.ts"]').click();
+
+    const tab = page.locator('[data-tab-id="fs:src/editable.ts"]');
+    await expect(tab).toHaveAttribute("data-preview", "true");
+    const cmContent = page.locator(".cm-content");
+    await expect(cmContent).toContainText('greeting = "initial"');
+    await cmContent.click();
+    await page.keyboard.type("// edit-one\n");
+
+    await expect(tab).not.toHaveAttribute("data-preview", "true");
+    await expect(tab).toHaveAttribute("data-dirty", "true");
+    await expect(tab.locator("[data-tab-dirty-dot]")).toBeVisible();
+
+    // 2. Buffer persists across tab switch AND session switch.
+    await page.locator('[data-tab-id="files"] .rs-tab-btn').click();
+    await expect(tree).toBeVisible();
+    await tab.locator(".rs-tab-btn").click();
+    await expect(cmContent).toContainText("// edit-one");
+    await expect(tab).toHaveAttribute("data-dirty", "true");
+
+    await sessionRows.nth(1).click();
+    await sessionRows.nth(0).click();
+    await expect(cmContent).toContainText("// edit-one");
+    await expect(tab).toHaveAttribute("data-dirty", "true");
+
+    // 3. Cmd+S save happy path writes to disk and clears dirty state.
+    await cmContent.click();
+    await page.keyboard.press("Meta+s");
+    await expect(tab).not.toHaveAttribute("data-dirty", "true");
+    await expect
+      .poll(() => readFile(targetAbs, "utf8"))
+      .toContain("// edit-one");
+
+    // 4. Concurrent external write -> Cmd+S triggers conflict banner (Compare, Reload, Overwrite).
+    await cmContent.click();
+    await page.keyboard.type("// local-conflict-1\n");
+    await expect(tab).toHaveAttribute("data-dirty", "true");
+
+    await writeFile(targetAbs, 'export const greeting = "external-v1";\nexport const count = 2;\n');
+    await cmContent.click();
+    await page.keyboard.press("Meta+s");
+
+    const conflictBanner = page.locator("[data-save-conflict-banner]");
+    await expect(conflictBanner).toBeVisible();
+    expect(await readFile(targetAbs, "utf8")).toContain("external-v1");
+
+    // Compare shows disk vs buffer diff, and Close dismisses it.
+    await page.locator("[data-conflict-compare-btn]").click();
+    const comparePanel = page.locator("[data-conflict-compare]");
+    await expect(comparePanel).toBeVisible();
+    await expect(comparePanel).toContainText("external-v1");
+    await expect(comparePanel).toContainText("local-conflict-1");
+
+    if (d2EvidenceDir && browserName === "webkit") {
+      await mkdir(d2EvidenceDir, { recursive: true });
+      await page.screenshot({ path: join(d2EvidenceDir, "d2-normal.png") });
+      await page.setViewportSize({ width: 760, height: 520 });
+      await expect(conflictBanner).toBeVisible();
+      await page.screenshot({ path: join(d2EvidenceDir, "d2-narrow.png") });
+      await page.setViewportSize({ width: 1340, height: 870 });
+    }
+
+    await page.locator("[data-conflict-compare-close]").click();
+    await expect(comparePanel).toHaveCount(0);
+
+    // Reload replaces buffer with disk content and clears dirty & conflict banner.
+    await page.locator("[data-conflict-reload]").click();
+    await expect(conflictBanner).toHaveCount(0);
+    await expect(tab).not.toHaveAttribute("data-dirty", "true");
+    await expect(cmContent).toContainText("external-v1");
+
+    // Second conflict -> Overwrite writes buffer to disk using observed conflict hash.
+    await cmContent.click();
+    await page.keyboard.type("// overwrite-wins\n");
+    await expect(tab).toHaveAttribute("data-dirty", "true");
+    await writeFile(targetAbs, 'export const greeting = "external-v2";\nexport const count = 3;\n');
+    await cmContent.click();
+    await page.keyboard.press("Meta+s");
+    await expect(conflictBanner).toBeVisible();
+
+    await page.locator("[data-conflict-overwrite]").click();
+    await expect(conflictBanner).toHaveCount(0);
+    await expect(tab).not.toHaveAttribute("data-dirty", "true");
+    await expect
+      .poll(() => readFile(targetAbs, "utf8"))
+      .toContain("// overwrite-wins");
+
+    // 5. Closing a dirty tab triggers confirmation: Cancel keeps edits, Discard closes tab.
+    await cmContent.click();
+    await page.keyboard.type("// unsaved-close-guard\n");
+    await expect(tab).toHaveAttribute("data-dirty", "true");
+    await page.locator('[data-tab-close="fs:src/editable.ts"]').click();
+
+    const closeConfirm = page.locator("[data-dirty-close-confirm]");
+    await expect(closeConfirm).toBeVisible();
+    await expect(closeConfirm).toContainText("Unsaved changes in editable.ts");
+
+    await page.locator("[data-dirty-close-cancel]").click();
+    await expect(closeConfirm).toHaveCount(0);
+    await expect(tab).toBeVisible();
+    await expect(cmContent).toContainText("// unsaved-close-guard");
+
+    await page.locator('[data-tab-close="fs:src/editable.ts"]').click();
+    await expect(closeConfirm).toBeVisible();
+    await page.locator("[data-dirty-close-discard]").click();
+    await expect(closeConfirm).toHaveCount(0);
+    await expect(tab).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   } finally {

@@ -29,7 +29,7 @@ import {
   syntaxTreeAvailable,
 } from "@codemirror/language";
 import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
-import { defaultKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { tags } from "@lezer/highlight";
 
 export type CodeEditorHandle = {
@@ -42,7 +42,10 @@ export type CodeEditorHandle = {
 export type CodeEditorProps = {
   content: string;
   relPath: string;
+  readOnly?: boolean;
   activeLine?: number | null;
+  onChange?: (nextText: string) => void;
+  onSave?: () => void;
   onReady?: (handle: CodeEditorHandle) => void;
   onCleanupView?: () => void;
 };
@@ -321,8 +324,28 @@ export function CodeEditor(props: CodeEditorProps) {
   let appliedLangKey: string | null = null;
   let parseQueued = false;
   let parseRaf: number | undefined;
+  let applyingExternal = false;
   const languageCompartment = new Compartment();
+  const readOnlyCompartment = new Compartment();
   const [loadedLang, setLoadedLang] = createSignal("plain");
+
+  function readOnlyExtensions(readOnly: boolean): Extension {
+    return readOnly
+      ? [
+          EditorState.readOnly.of(true),
+          EditorView.editable.of(false),
+          EditorView.contentAttributes.of({ tabindex: "0", role: "document" }),
+        ]
+      : [
+          EditorState.readOnly.of(false),
+          EditorView.editable.of(true),
+          EditorView.contentAttributes.of({
+            tabindex: "0",
+            role: "textbox",
+            "aria-multiline": "true",
+          }),
+        ];
+  }
 
   function parseVisibleViewport() {
     if (disposed || !view) return;
@@ -401,16 +424,35 @@ export function CodeEditor(props: CodeEditorProps) {
     const state = EditorState.create({
       doc: props.content,
       extensions: [
-        EditorState.readOnly.of(true),
-        EditorView.editable.of(false),
-        EditorView.contentAttributes.of({ tabindex: "0", role: "document" }),
+        readOnlyCompartment.of(readOnlyExtensions(!!props.readOnly)),
+        history(),
         lineNumbers(),
         highlightSpecialChars(),
         drawSelection(),
         foldGutter(),
         bracketMatching(),
         search({ top: true }),
-        keymap.of([...searchKeymap, ...foldKeymap, ...defaultKeymap]),
+        keymap.of([
+          {
+            key: "Mod-s",
+            run: () => {
+              if (!props.readOnly && props.onSave) {
+                props.onSave();
+                return true;
+              }
+              return false;
+            },
+          },
+          ...searchKeymap,
+          ...historyKeymap,
+          ...foldKeymap,
+          ...defaultKeymap,
+        ]),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged && !applyingExternal && !props.readOnly) {
+            props.onChange?.(update.state.doc.toString());
+          }
+        }),
         activeLineField.init(() => props.activeLine ?? null),
         createLineAttributesPlugin(() => props.relPath, queueParseVisibleViewport),
         polytokenEditorTheme,
@@ -452,6 +494,17 @@ export function CodeEditor(props: CodeEditorProps) {
         e.preventDefault();
         e.stopPropagation();
         openSearchPanel(view);
+      } else if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.code === "KeyS" &&
+        !props.readOnly &&
+        props.onSave
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        props.onSave();
       }
     };
     hostEl.addEventListener("keydown", onHostKeyDown);
@@ -475,11 +528,22 @@ export function CodeEditor(props: CodeEditorProps) {
   });
 
   createEffect(() => {
+    const readOnly = !!props.readOnly;
+    if (!view) return;
+    view.dispatch({ effects: readOnlyCompartment.reconfigure(readOnlyExtensions(readOnly)) });
+  });
+
+  createEffect(() => {
     const nextContent = props.content;
     if (!view) return;
     const cur = view.state.doc.toString();
     if (cur !== nextContent) {
-      view.dispatch({ changes: { from: 0, to: cur.length, insert: nextContent } });
+      applyingExternal = true;
+      try {
+        view.dispatch({ changes: { from: 0, to: cur.length, insert: nextContent } });
+      } finally {
+        applyingExternal = false;
+      }
     }
   });
 

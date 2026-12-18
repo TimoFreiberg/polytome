@@ -74,6 +74,7 @@ import {
   writeClipboard,
 } from "./model";
 import { hasUnsentDraft, type DraftPayload } from "./drafts";
+import { clearSessionFileBuffers, getDirtyFilesForSession } from "./Documents";
 import { Workbench, type StripActions } from "./Workbench";
 type ThemeVariantPref = "auto" | "dark" | "light";
 type ThemeOption = {
@@ -468,8 +469,16 @@ export function Shell(p: {
       return archive(targets[0]);
     }
     const orderedIds = targets.map((s) => s.id);
+    const dirtyTargets = targets.filter(
+      (s) => getDirtyFilesForSession(s.id).length > 0,
+    );
     const nowConfirmIds = new Set(
-      targets.filter(needsArchiveConfirm).map((s) => s.id),
+      targets
+        .filter(
+          (s) =>
+            needsArchiveConfirm(s) || getDirtyFilesForSession(s.id).length > 0,
+        )
+        .map((s) => s.id),
     );
     const armed = confirmBatch();
     if (nowConfirmIds.size > 0) {
@@ -480,12 +489,19 @@ export function Shell(p: {
       const allConfirmCovered =
         !!armed && [...nowConfirmIds].every((sid) => armed.confirmIds.has(sid));
       if (!sameTargets || !allConfirmCovered) {
+        const runningCount = targets.filter(needsArchiveConfirm).length;
+        const details = [
+          ...(runningCount > 0 ? [`${runningCount} running`] : []),
+          ...(dirtyTargets.length > 0
+            ? [`${dirtyTargets.length} with unsaved files`]
+            : []),
+        ].join(", ");
         note(
           "Stop and archive " +
             targets.length +
             " sessions (" +
-            nowConfirmIds.size +
-            " running)?",
+            (details || `${nowConfirmIds.size} active`) +
+            ")?",
           6000,
         );
         armBatch({ ids: orderedIds, confirmIds: nowConfirmIds });
@@ -504,7 +520,10 @@ export function Shell(p: {
       "";
     clear();
     stop(targets[0].id);
-    targets.forEach((toolTarget) => asyncArchiveFailures.delete(toolTarget.id));
+    targets.forEach((toolTarget) => {
+      asyncArchiveFailures.delete(toolTarget.id);
+      clearSessionFileBuffers(toolTarget.id);
+    });
     // Each call drops its own row before its first await, so the sidebar empties right away
     // even when a daemon is slow to shut down.
     const archival = targets.map((target) =>
@@ -677,15 +696,30 @@ export function Shell(p: {
       note("Session is still starting — wait a moment before archiving.", 4000);
       return;
     }
-    if (needsArchiveConfirm(x)) {
+    const dirtyFiles = getDirtyFilesForSession(x.id);
+    if (needsArchiveConfirm(x) || dirtyFiles.length > 0) {
       if (confirm()?.id !== x.id) {
+        const dirtyNote =
+          dirtyFiles.length === 1
+            ? `unsaved changes in ${dirtyFiles[0]}`
+            : dirtyFiles.length > 1
+              ? `${dirtyFiles.length} unsaved files`
+              : "";
+        const riskParts = [
+          ...(needsArchiveConfirm(x)
+            ? x.risk?.length
+              ? x.risk
+              : ["running daemon"]
+            : []),
+          ...(dirtyNote ? [dirtyNote] : []),
+        ];
         note(
-          "Stop and archive “" +
+          "Archive “" +
             x.title +
-            "”? This stops " +
-            (x.risk?.join(", ") || "running daemon") +
+            "”? This discards or stops " +
+            riskParts.join(", ") +
             ".",
-          4000,
+          5000,
         );
         arm(x);
         armedAt = performance.now();
@@ -697,6 +731,7 @@ export function Shell(p: {
     clear();
     stop(x.id);
     asyncArchiveFailures.delete(x.id);
+    clearSessionFileBuffers(x.id);
     const was = current()?.id === x.id,
       rows = c.sessions(),
       idx = rows.findIndex((r) => r.id === x.id);

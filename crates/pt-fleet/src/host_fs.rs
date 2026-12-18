@@ -214,9 +214,21 @@ fn resolve_existing(canon_root: &Path, clean_rel: &Path) -> Result<PathBuf, Host
     Ok(canon)
 }
 
+fn targets_vcs_metadata(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(part) => part
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".jj")),
+        _ => false,
+    })
+}
+
 fn resolve_write_target(canon_root: &Path, clean_rel: &Path) -> Result<PathBuf, HostFsError> {
     let candidate = canon_root.join(clean_rel);
     let rel_str = rel_to_slash(clean_rel);
+    if targets_vcs_metadata(clean_rel) {
+        return Err(HostFsError::PathOutsideRoot(rel_str));
+    }
     let parent = candidate.parent().ok_or_else(|| HostFsError::InvalidPath(rel_str.clone()))?;
     let canon_parent = std::fs::canonicalize(parent).map_err(|e| map_not_found(e, rel_str.clone()))?;
     if !canon_parent.starts_with(canon_root) {
@@ -225,18 +237,23 @@ fn resolve_write_target(canon_root: &Path, clean_rel: &Path) -> Result<PathBuf, 
     let file_name = candidate.file_name().ok_or_else(|| HostFsError::InvalidPath(rel_str.clone()))?;
     let target = canon_parent.join(file_name);
 
-    match std::fs::symlink_metadata(&target) {
+    let resolved = match std::fs::symlink_metadata(&target) {
         Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(&target) {
-            Ok(ct) if ct.starts_with(canon_root) && !ct.is_dir() => return Ok(ct),
+            Ok(ct) if ct.starts_with(canon_root) && !ct.is_dir() => ct,
             Ok(ct) if ct.starts_with(canon_root) => return Err(HostFsError::NotAFile(rel_str)),
             _ => return Err(HostFsError::PathOutsideRoot(rel_str)),
         },
         Ok(meta) if meta.is_dir() => return Err(HostFsError::NotAFile(rel_str)),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => target,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => target,
         Err(e) => return Err(HostFsError::Io(e)),
+    };
+    if let Ok(rel_resolved) = resolved.strip_prefix(canon_root) {
+        if targets_vcs_metadata(rel_resolved) {
+            return Err(HostFsError::PathOutsideRoot(rel_str));
+        }
     }
-    Ok(target)
+    Ok(resolved)
 }
 
 fn write_lock_for(path: &Path) -> Arc<Mutex<()>> {
@@ -945,6 +962,26 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn write_text_cas_rejects_vcs_metadata_paths() {
+        let root = temp_dir("vcs-guard");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".jj")).unwrap();
+        std::fs::create_dir_all(root.join(".workspaces/a/.jj")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        let fs = LocalHostFs;
+        for bad in [".git", ".git/config", ".jj", ".jj/state", ".workspaces/a/.jj/op"] {
+            assert!(matches!(fs.write_text_cas(&root, bad, "pwn", None).await, Err(HostFsError::PathOutsideRoot(_))));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".git/config"), root.join("sneaky.txt")).unwrap();
+            assert!(matches!(fs.write_text_cas(&root, "sneaky.txt", "pwn", None).await, Err(HostFsError::PathOutsideRoot(_))));
+        }
+        assert_eq!(std::fs::read_to_string(root.join(".git/config")).unwrap(), "[core]\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

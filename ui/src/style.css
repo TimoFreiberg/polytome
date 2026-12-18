@@ -1976,5 +1976,16 @@ input.jj-rev-input,
 .fs-notice { padding: 20px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .file-external-banner { flex: none; display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line)); background: color-mix(in srgb, var(--gold) 12%, var(--rail)); font-size: 12px; color: var(--fg); }
 .file-external-msg { font-weight: 500; }
-.file-external-btn { padding: 2px 7px; font-size: 11.5px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--fg); }
+.file-external-btn { padding: 2px 7px; font-size: 11.5px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--fg); display: inline-flex; align-items: center; gap: 4px; }
 .file-external-btn:hover { border-color: color-mix(in srgb, var(--gold) 60%, var(--line)); }
+.file-external-btn svg.lucide { width: 12px; height: 12px; }
+.rs-tab-dirty-dot { flex: none; color: var(--gold); font-weight: 700; line-height: 1; }
+.rs-dirty-confirm, .file-conflict-banner, .file-error-banner { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid color-mix(in srgb, var(--warning, var(--gold)) 55%, var(--line)); background: color-mix(in srgb, var(--warning, var(--gold)) 14%, var(--rail)); font-size: 12px; color: var(--fg); }
+.file-error-banner { border-bottom-color: color-mix(in srgb, var(--error) 55%, var(--line)); background: color-mix(in srgb, var(--error) 12%, var(--rail)); }
+.file-conflict-overwrite { border-color: color-mix(in srgb, var(--error) 55%, var(--line)); color: var(--error); }
+.file-conflict-compare { flex: none; max-height: 220px; display: flex; flex-direction: column; border-bottom: 1px solid var(--line); background: var(--bg); }
+.file-conflict-compare-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 10px; font-size: 11.5px; color: var(--mut); background: var(--rail); border-bottom: 1px solid var(--line); }
+.file-conflict-diff { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 6px 0; font-size: 12px; line-height: 1.45; }
+.file-save-btn { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; font-size: 11.5px; border: 1px solid var(--line); border-radius: var(--radius); }
+.file-save-btn svg.lucide { width: 12.5px; height: 12.5px; }
+.file-save-btn:disabled { opacity: 0.45; cursor: default; }
