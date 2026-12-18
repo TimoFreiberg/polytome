@@ -24,7 +24,9 @@ import {
   bracketMatching,
   foldGutter,
   foldKeymap,
+  forceParsing,
   syntaxHighlighting,
+  syntaxTreeAvailable,
 } from "@codemirror/language";
 import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { defaultKeymap } from "@codemirror/commands";
@@ -57,7 +59,10 @@ const activeLineField = StateField.define<number | null>({
   },
 });
 
-function createLineAttributesPlugin(getRelPath: () => string) {
+function createLineAttributesPlugin(
+  getRelPath: () => string,
+  onViewportChanged: () => void,
+) {
   function buildDecorations(view: EditorView): DecorationSet {
     const builder = new RangeSetBuilder<Decoration>();
     const activeLine = view.state.field(activeLineField);
@@ -103,6 +108,9 @@ function createLineAttributesPlugin(getRelPath: () => string) {
           update.state.field(activeLineField);
         if (update.docChanged || update.viewportChanged || activeChanged) {
           this.decorations = buildDecorations(update.view);
+        }
+        if (update.viewportChanged) {
+          onViewportChanged();
         }
       }
     },
@@ -203,7 +211,7 @@ const polytokenHighlightStyle = HighlightStyle.define([
   { tag: tags.invalid, color: "var(--error)" },
 ]);
 
-type LoadedLanguage = { id: string; extension: Extension };
+const languageCache = new Map<string, Extension>();
 
 function extensionOf(relPath: string): string {
   const base = relPath.split("/").pop() ?? relPath;
@@ -211,49 +219,98 @@ function extensionOf(relPath: string): string {
   return dot <= 0 ? "" : base.slice(dot + 1).toLowerCase();
 }
 
-async function loadLanguageForPath(relPath: string): Promise<LoadedLanguage | null> {
+function languageKeyForPath(relPath: string): string | null {
   switch (extensionOf(relPath)) {
     case "rs":
-      return { id: "rust", extension: (await import("@codemirror/lang-rust")).rust() };
+      return "rust";
     case "ts":
     case "mts":
     case "cts":
-      return { id: "typescript", extension: (await import("@codemirror/lang-javascript")).javascript({ typescript: true }) };
+      return "typescript";
     case "tsx":
-      return { id: "tsx", extension: (await import("@codemirror/lang-javascript")).javascript({ typescript: true, jsx: true }) };
+      return "tsx";
     case "jsx":
-      return { id: "jsx", extension: (await import("@codemirror/lang-javascript")).javascript({ jsx: true }) };
+      return "jsx";
     case "js":
     case "mjs":
     case "cjs":
-      return { id: "javascript", extension: (await import("@codemirror/lang-javascript")).javascript() };
+      return "javascript";
     case "json":
     case "jsonc":
-      return { id: "json", extension: (await import("@codemirror/lang-json")).json() };
+      return "json";
     case "yml":
     case "yaml":
-      return { id: "yaml", extension: (await import("@codemirror/lang-yaml")).yaml() };
+      return "yaml";
     case "toml":
-      return { id: "toml", extension: StreamLanguage.define((await import("@codemirror/legacy-modes/mode/toml")).toml) };
+      return "toml";
     case "css":
-      return { id: "css", extension: (await import("@codemirror/lang-css")).css() };
+      return "css";
     case "html":
     case "htm":
-      return { id: "html", extension: (await import("@codemirror/lang-html")).html() };
+      return "html";
     case "py":
-      return { id: "python", extension: (await import("@codemirror/lang-python")).python() };
+      return "python";
     case "sh":
     case "bash":
     case "zsh":
-      return { id: "shell", extension: StreamLanguage.define((await import("@codemirror/legacy-modes/mode/shell")).shell) };
+      return "shell";
     case "md":
-    case "markdown": {
-      const m = await import("@codemirror/lang-markdown");
-      return { id: "markdown", extension: m.markdown({ base: m.markdownLanguage }) };
-    }
+    case "markdown":
+      return "markdown";
     default:
       return null;
   }
+}
+
+async function loadLanguageForKey(key: string): Promise<Extension | null> {
+  const cached = languageCache.get(key);
+  if (cached) return cached;
+  let extension: Extension | null = null;
+  switch (key) {
+    case "rust":
+      extension = (await import("@codemirror/lang-rust")).rust();
+      break;
+    case "typescript":
+      extension = (await import("@codemirror/lang-javascript")).javascript({ typescript: true });
+      break;
+    case "tsx":
+      extension = (await import("@codemirror/lang-javascript")).javascript({ typescript: true, jsx: true });
+      break;
+    case "jsx":
+      extension = (await import("@codemirror/lang-javascript")).javascript({ jsx: true });
+      break;
+    case "javascript":
+      extension = (await import("@codemirror/lang-javascript")).javascript();
+      break;
+    case "json":
+      extension = (await import("@codemirror/lang-json")).json();
+      break;
+    case "yaml":
+      extension = (await import("@codemirror/lang-yaml")).yaml();
+      break;
+    case "toml":
+      extension = StreamLanguage.define((await import("@codemirror/legacy-modes/mode/toml")).toml);
+      break;
+    case "css":
+      extension = (await import("@codemirror/lang-css")).css();
+      break;
+    case "html":
+      extension = (await import("@codemirror/lang-html")).html();
+      break;
+    case "python":
+      extension = (await import("@codemirror/lang-python")).python();
+      break;
+    case "shell":
+      extension = StreamLanguage.define((await import("@codemirror/legacy-modes/mode/shell")).shell);
+      break;
+    case "markdown": {
+      const m = await import("@codemirror/lang-markdown");
+      extension = m.markdown({ base: m.markdownLanguage });
+      break;
+    }
+  }
+  if (extension) languageCache.set(key, extension);
+  return extension;
 }
 
 export function CodeEditor(props: CodeEditorProps) {
@@ -261,25 +318,86 @@ export function CodeEditor(props: CodeEditorProps) {
   let view: EditorView | undefined;
   let disposed = false;
   let langLoadSeq = 0;
+  let appliedLangKey: string | null = null;
+  let parseQueued = false;
+  let parseRaf: number | undefined;
   const languageCompartment = new Compartment();
   const [loadedLang, setLoadedLang] = createSignal("plain");
 
+  function parseVisibleViewport() {
+    if (disposed || !view) return;
+    if (!syntaxTreeAvailable(view.state, view.viewport.to)) {
+      forceParsing(view, view.viewport.to, 100);
+    }
+  }
+
+  function queueParseVisibleViewport() {
+    if (parseQueued) return;
+    parseQueued = true;
+    queueMicrotask(() => {
+      parseQueued = false;
+      parseVisibleViewport();
+    });
+  }
+
+  function scheduleParseAfterFrame() {
+    if (parseRaf !== undefined) return;
+    parseRaf = requestAnimationFrame(() => {
+      parseRaf = undefined;
+      parseVisibleViewport();
+    });
+  }
+
   function applyLanguage(relPath: string) {
+    const key = languageKeyForPath(relPath);
+    if (key === appliedLangKey) return;
     const seq = ++langLoadSeq;
-    void loadLanguageForPath(relPath)
-      .then((loaded) => {
+    if (!key) {
+      appliedLangKey = null;
+      setLoadedLang("plain");
+      view?.dispatch({ effects: languageCompartment.reconfigure([]) });
+      return;
+    }
+    const cached = languageCache.get(key);
+    if (cached) {
+      appliedLangKey = key;
+      setLoadedLang(key);
+      if (view) {
+        view.dispatch({ effects: languageCompartment.reconfigure(cached) });
+        parseVisibleViewport();
+        scheduleParseAfterFrame();
+      }
+      return;
+    }
+    void loadLanguageForKey(key)
+      .then((extension) => {
         if (disposed || seq !== langLoadSeq || !view) return;
-        setLoadedLang(loaded ? loaded.id : "plain");
+        appliedLangKey = extension ? key : null;
+        setLoadedLang(extension ? key : "plain");
         view.dispatch({
-          effects: languageCompartment.reconfigure(loaded ? loaded.extension : []),
+          effects: languageCompartment.reconfigure(extension ?? []),
         });
+        if (extension) {
+          parseVisibleViewport();
+          scheduleParseAfterFrame();
+        }
       })
       .catch(() => {
-        if (!disposed && seq === langLoadSeq) setLoadedLang("plain");
+        if (!disposed && seq === langLoadSeq) {
+          appliedLangKey = null;
+          setLoadedLang("plain");
+        }
       });
   }
 
   onMount(() => {
+    const initialKey = languageKeyForPath(props.relPath);
+    const initialCached = initialKey ? languageCache.get(initialKey) : undefined;
+    if (initialKey && initialCached) {
+      appliedLangKey = initialKey;
+      setLoadedLang(initialKey);
+    }
+
     const state = EditorState.create({
       doc: props.content,
       extensions: [
@@ -294,15 +412,19 @@ export function CodeEditor(props: CodeEditorProps) {
         search({ top: true }),
         keymap.of([...searchKeymap, ...foldKeymap, ...defaultKeymap]),
         activeLineField.init(() => props.activeLine ?? null),
-        createLineAttributesPlugin(() => props.relPath),
+        createLineAttributesPlugin(() => props.relPath, queueParseVisibleViewport),
         polytokenEditorTheme,
         syntaxHighlighting(polytokenHighlightStyle),
-        languageCompartment.of([]),
+        languageCompartment.of(initialCached ?? []),
       ],
     });
 
     view = new EditorView({ state, parent: hostEl });
     view.scrollDOM.setAttribute("data-file-scroller", "");
+    if (initialCached) {
+      parseVisibleViewport();
+      scheduleParseAfterFrame();
+    }
 
     props.onReady?.({
       view,
@@ -317,6 +439,7 @@ export function CodeEditor(props: CodeEditorProps) {
             EditorView.scrollIntoView(lineInfo.from, { y: "center" }),
           ],
         });
+        scheduleParseAfterFrame();
       },
       openSearch() {
         if (view) openSearchPanel(view);
@@ -335,6 +458,10 @@ export function CodeEditor(props: CodeEditorProps) {
 
     onCleanup(() => {
       disposed = true;
+      if (parseRaf !== undefined) {
+        cancelAnimationFrame(parseRaf);
+        parseRaf = undefined;
+      }
       hostEl.removeEventListener("keydown", onHostKeyDown);
       props.onCleanupView?.();
       view?.destroy();

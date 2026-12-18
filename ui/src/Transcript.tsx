@@ -1796,6 +1796,17 @@ export function Transcript(p: {
         return;
       }
       if (e.key === "Escape" && findOpen()) {
+        const myPane = el.closest("[data-pane]");
+        if (!myPane || myPane.hasAttribute("hidden")) return;
+        const isOutsidePane = (node: EventTarget | null) => {
+          if (!(node instanceof Element)) return false;
+          if (node.closest(".cm-editor")) return true;
+          const pane = node.closest("[data-pane]");
+          return !!pane && pane !== myPane;
+        };
+        if (isOutsidePane(document.activeElement) || isOutsidePane(e.target)) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         closeFindBar();

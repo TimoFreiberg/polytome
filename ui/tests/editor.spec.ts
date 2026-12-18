@@ -250,24 +250,52 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
 
     await page.locator('[data-tab-id="files"] .rs-tab-btn').click();
     await expect(page.locator("[data-file-tree]")).toBeVisible();
+    const returnStart = Date.now();
     await page.locator('[data-tab-id="fs:src/huge_10k.ts"] .rs-tab-btn').click();
     await expect(page.locator('[data-file-path="src/huge_10k.ts"]')).toBeVisible();
-    const scrollAfterReturn = await page.evaluate(
+    const {
+      scrollAfterReturn,
+      highlightedVisibleLines,
+      totalVisibleLines,
+    } = await page.evaluate(
       () =>
-        new Promise<number>((resolve) => {
+        new Promise<{
+          scrollAfterReturn: number;
+          highlightedVisibleLines: number;
+          totalVisibleLines: number;
+        }>((resolve) => {
           requestAnimationFrame(() =>
             requestAnimationFrame(() =>
               requestAnimationFrame(() => {
-                resolve(
-                  document.querySelector<HTMLElement>("[data-file-scroller]")
-                    ?.scrollTop ?? -1,
+                const scroller = document.querySelector<HTMLElement>(
+                  "[data-file-scroller]",
                 );
+                const sr = scroller?.getBoundingClientRect();
+                const lines = Array.from(
+                  document.querySelectorAll<HTMLElement>(".cm-content .cm-line"),
+                ).filter((el) => {
+                  if (!sr) return false;
+                  const r = el.getBoundingClientRect();
+                  return r.bottom > sr.top && r.top < sr.bottom;
+                });
+                const highlighted = lines.filter(
+                  (el) => el.querySelector("span[class]") !== null,
+                ).length;
+                resolve({
+                  scrollAfterReturn: scroller?.scrollTop ?? -1,
+                  highlightedVisibleLines: highlighted,
+                  totalVisibleLines: lines.length,
+                });
               }),
             ),
           );
         }),
     );
+    const returnElapsedMs = Date.now() - returnStart;
     expect(scrollAfterReturn).toBeGreaterThan(1700);
+    expect(totalVisibleLines).toBeGreaterThan(5);
+    expect(highlightedVisibleLines).toBe(totalVisibleLines);
+    expect(returnElapsedMs).toBeLessThan(250);
 
     // 4. In-editor Cmd+F opens .cm-search (NOT transcript find bar), finds needle, Escape closes it.
     await page.locator(".cm-content").click();
@@ -291,6 +319,25 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
 
     await searchInput.press("Escape");
     await expect(cmSearch).toHaveCount(0);
+
+    // 4b. Split layout: Escape inside .cm-search closes .cm-search FIRST, leaving transcript find bar open.
+    await page.locator('[data-pane="chat"]').click({ position: { x: 24, y: 24 } });
+    await page.keyboard.press("Meta+f");
+    const transcriptFindBar = page.locator("[data-find-bar]");
+    await expect(transcriptFindBar).toBeVisible();
+
+    await page.locator(".cm-content").click();
+    await page.keyboard.press("Meta+f");
+    await expect(cmSearch).toBeVisible();
+    await expect(transcriptFindBar).toBeVisible();
+
+    await cmSearch.locator('input[name="search"]').press("Escape");
+    await expect(cmSearch).toHaveCount(0);
+    await expect(transcriptFindBar).toBeVisible();
+
+    await transcriptFindBar.locator("[data-find-input]").click();
+    await page.keyboard.press("Escape");
+    await expect(transcriptFindBar).toHaveCount(0);
 
     // 5. Theme switch updates CM6 computed background & foreground cleanly.
     const readEditorColors = () =>

@@ -831,9 +831,10 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   const jumpTarget = () => fileJumpMap()[scrollKey()];
 
   function applyContentPreservingScroll(res: Awaited<ReturnType<typeof p.client.call<{ type: "fs_read"; rel_path: string }>>>) {
-    const prevTop = scroller?.scrollTop ?? 0;
+    const prevTop = editorHandle()?.scroller?.scrollTop ?? 0;
     mutate(res);
     requestAnimationFrame(() => {
+      const scroller = editorHandle()?.scroller;
       if (!scroller) return;
       scroller.scrollTop = prevTop;
       savedPaneScroll.set(scrollKey(), { top: scroller.scrollTop, follow: false });
