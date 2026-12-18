@@ -877,3 +877,250 @@ test("N1 regression: hovering another action after programmatic focus on a resul
   await expect(p.getByRole("dialog")).toHaveCount(0);
   expect(archiveSessionCalls).toBe(0);
 });
+
+async function setupN2Mock(
+  p: import("@playwright/test").Page,
+  opts: {
+    hostId?: string;
+    catalog?:
+      | { ok: true; entries: Array<{ rel_path: string; workspace?: string | null }> }
+      | { ok: false; code: string; message: string };
+  },
+) {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1340, height: 870 });
+  const hostId = opts.hostId ?? "local";
+  const sessionA = {
+    session_key: `${hostId}:a`,
+    session_id: "a",
+    host_id: hostId,
+    remote_host_label: hostId === "local" ? null : hostId.replace(/^ssh:/, ""),
+    title: "Alpha live session",
+    project_name: "atlas",
+    project_path: "/tmp/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const parsed = JSON.parse(String(m));
+      const { req, id } = parsed;
+      if (!req) return;
+      if (req.type === "fs_catalog") {
+        if (opts.catalog && !opts.catalog.ok) {
+          ws.send(
+            JSON.stringify({
+              id,
+              res: { ok: false, error: { code: opts.catalog.code, message: opts.catalog.message } },
+            }),
+          );
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            id,
+            res: { ok: true, data: { entries: opts.catalog?.entries ?? [], truncated: false } },
+          }),
+        );
+        return;
+      }
+      if (req.type === "fs_read") {
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: true,
+              data: {
+                rel_path: req.rel_path,
+                content: `# ${req.rel_path}\nhello world\n`,
+                sha256: "abc123",
+                size: 24,
+                truncated: false,
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.type === "list_historical_sessions") {
+        ws.send(JSON.stringify({ id, res: { ok: true, data: { entries: [] } } }));
+        return;
+      }
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Alpha live session" })).toBeVisible();
+}
+
+test("N2: Files section disambiguates workspaces, ranks recently opened first, and opens preview (Enter) vs pinned (Meta+Enter)", async ({
+  page: p,
+}) => {
+  await setupN2Mock(p, {
+    catalog: {
+      ok: true,
+      entries: [
+        { rel_path: ".workspaces/a/notes.md", workspace: "a" },
+        { rel_path: ".workspaces/b/notes.md", workspace: "b" },
+        { rel_path: "README.md", workspace: null },
+        { rel_path: "notes.md", workspace: null },
+        { rel_path: "src/app.ts", workspace: null },
+      ],
+    },
+  });
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  const filesSection = palette.locator('[data-palette-section="files"]');
+  await expect(filesSection).toBeVisible();
+
+  // Search duplicate filename "notes.md": root and workspace copies are clearly disambiguated.
+  const input = palette.getByRole("textbox", { name: "Search" });
+  await input.fill("notes.md");
+  const rootNotes = filesSection.locator('[data-file-path="notes.md"]');
+  const wsANotes = filesSection.locator('[data-file-path=".workspaces/a/notes.md"]');
+  await expect(rootNotes).toBeVisible();
+  await expect(wsANotes).toBeVisible();
+  await expect(rootNotes).toContainText("repo root");
+  await expect(wsANotes.locator(".palette-badge", { hasText: ".workspaces/a" })).toBeVisible();
+
+  // Repo root copy ranks first before any file is opened; Enter opens it as a preview tab.
+  await expect(filesSection.locator(".palette-item").first()).toHaveAttribute("data-file-path", "notes.md");
+  await p.keyboard.press("Enter");
+  await expect(palette).toHaveCount(0);
+  const previewTab = p.locator('[data-tab-id="fs:notes.md"]');
+  await expect(previewTab).toBeVisible();
+  await expect(previewTab).toHaveAttribute("data-preview", "true");
+
+  // Re-open palette, search workspace copy, and press Meta+Enter to open it directly as a pinned tab.
+  await p.keyboard.press("Meta+KeyK");
+  await expect(palette).toBeVisible();
+  await input.fill(".workspaces/a notes");
+  await expect(filesSection.locator(".palette-item").first()).toHaveAttribute(
+    "data-file-path",
+    ".workspaces/a/notes.md",
+  );
+  await p.keyboard.press("Meta+Enter");
+  await expect(palette).toHaveCount(0);
+  const pinnedTab = p.locator('[data-tab-id="fs:.workspaces/a/notes.md"]');
+  await expect(pinnedTab).toBeVisible();
+  await expect(pinnedTab).not.toHaveAttribute("data-preview", "true");
+  await expect(previewTab).toBeVisible();
+
+  // Re-open with empty query: recently opened files rank first in MRU order with Recent badge.
+  await p.keyboard.press("Meta+KeyK");
+  await expect(filesSection).toBeVisible();
+  const orderedPaths = await filesSection
+    .locator(".palette-item")
+    .evaluateAll((els) => els.map((el) => el.getAttribute("data-file-path")));
+  expect(orderedPaths.slice(0, 2)).toEqual([".workspaces/a/notes.md", "notes.md"]);
+  await expect(
+    filesSection.locator('[data-file-path=".workspaces/a/notes.md"] .palette-badge', { hasText: "Recent" }),
+  ).toBeVisible();
+
+  // Tied search query also prefers the most recently opened file.
+  await input.fill("notes.md");
+  await expect(filesSection.locator(".palette-item").first()).toHaveAttribute(
+    "data-file-path",
+    ".workspaces/a/notes.md",
+  );
+});
+
+test("N2: SSH unsupported_remote skips Files cleanly while local fs_catalog errors surface non-blocking notice", async ({
+  page: p,
+}) => {
+  await setupN2Mock(p, {
+    hostId: "ssh:mini",
+    catalog: { ok: false, code: "unsupported_remote", message: "Not available over SSH yet" },
+  });
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+  await expect(palette.locator('[data-palette-section="sessions"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="actions"]')).toBeVisible();
+  await expect(palette.locator('[data-palette-section="files"]')).toHaveCount(0);
+  await expect(palette.locator("[data-palette-files-error]")).toHaveCount(0);
+
+  await setupN2Mock(p, {
+    hostId: "local",
+    catalog: { ok: false, code: "io_error", message: "permission denied" },
+  });
+  await p.keyboard.press("Meta+KeyK");
+  await expect(palette).toBeVisible();
+  const filesErr = palette.locator("[data-palette-files-error]");
+  await expect(filesErr).toContainText("Files unavailable:");
+  await expect(filesErr).toContainText("permission denied");
+  await expect(palette.locator('[data-palette-section="actions"]')).toBeVisible();
+});
+
+test("N2: 5,000-file catalog ranks and updates palette DOM in under 100ms", async ({
+  page: p,
+}) => {
+  const entries: Array<{ rel_path: string; workspace?: string | null }> = [];
+  for (let i = 0; i < 4998; i += 1) {
+    const dir = `packages/mod_${String(i % 80).padStart(2, "0")}/sub_${i % 10}`;
+    entries.push({ rel_path: `${dir}/file_${String(i).padStart(4, "0")}.ts`, workspace: null });
+  }
+  entries.push({ rel_path: "packages/mod_99/needle_target.ts", workspace: null });
+  entries.push({ rel_path: ".workspaces/ws-7/packages/mod_99/needle_target.ts", workspace: "ws-7" });
+
+  await setupN2Mock(p, { catalog: { ok: true, entries } });
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  const filesSection = palette.locator('[data-palette-section="files"]');
+  await expect(filesSection).toBeVisible();
+  expect(await filesSection.locator(".palette-item").count()).toBeLessThanOrEqual(32);
+
+  const timings = await p.evaluate(() => {
+    const input = document.querySelector<HTMLInputElement>("[data-palette-input]")!;
+    const run = (q: string) => {
+      const t0 = performance.now();
+      input.value = q;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      const rows = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-palette-section="files"] .palette-item'),
+      );
+      const elapsed = performance.now() - t0;
+      return {
+        elapsed,
+        count: rows.length,
+        topPath: rows[0]?.getAttribute("data-file-path") ?? null,
+      };
+    };
+    return [run("needle"), run("needle_target"), run("ws-7 needle_target")];
+  });
+
+  for (const res of timings) {
+    expect(res.elapsed).toBeLessThan(100);
+    expect(res.count).toBeGreaterThan(0);
+    expect(res.count).toBeLessThanOrEqual(32);
+  }
+  expect(timings[1]!.topPath).toBe("packages/mod_99/needle_target.ts");
+  expect(timings[2]!.topPath).toBe(".workspaces/ws-7/packages/mod_99/needle_target.ts");
+});

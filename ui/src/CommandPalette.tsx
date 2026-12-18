@@ -11,6 +11,8 @@ import {
 } from "solid-js";
 import { Search, X } from "lucide-solid";
 import type { HistoricalSessionEntry } from "./bridge-contract";
+import type { FsCatalogEntry, FsCatalogResponse } from "./responses";
+import { isUnsupportedRemoteError } from "./ImageViewer";
 import {
   executeCommand,
   listCommands,
@@ -45,7 +47,10 @@ export interface PaletteItem {
   readonly score: number;
   readonly commandId?: string;
   readonly sessionId?: string;
+  readonly filePath?: string;
+  readonly workspace?: string;
   readonly onSelect: () => void;
+  readonly onPinSelect?: () => void;
 }
 
 export interface PaletteSection {
@@ -54,14 +59,34 @@ export interface PaletteSection {
   readonly items: readonly PaletteItem[];
 }
 
+export interface IndexedCatalogFile {
+  readonly relPath: string;
+  readonly basename: string;
+  readonly basenameLower: string;
+  readonly dirPath: string;
+  readonly pathLower: string;
+  readonly workspace: string | null;
+  readonly duplicateBasename: boolean;
+}
+
+export interface RankedCatalogFile {
+  readonly file: IndexedCatalogFile;
+  readonly score: number;
+  readonly recentRank: number;
+}
+
 export interface CommandPaletteProps {
   readonly sessions: readonly Session[];
   readonly currentSessionId?: string;
   readonly hasSession: boolean;
   readonly extraActions?: readonly PaletteExtraAction[];
   readonly fetchHistory?: (query: string) => Promise<HistoricalSessionEntry[]>;
+  readonly catalogCacheKey?: string;
+  readonly fetchFiles?: () => Promise<FsCatalogResponse>;
+  readonly recentFiles?: readonly string[];
   readonly onSelectSession: (sessionId: string) => void;
   readonly onResumeHistory?: (entry: HistoricalSessionEntry) => void;
+  readonly onOpenFile?: (relPath: string, opts?: { pin?: boolean }) => void;
   readonly onClose: (restoreFocus: boolean) => void;
 }
 
@@ -71,9 +96,12 @@ interface SearchField {
 }
 
 const WORD_BOUNDARY = /[\s/._:-]/;
+const MAX_CATALOG_CACHE_PROJECTS = 12;
+const MAX_EMPTY_FILE_RESULTS = 12;
+const MAX_SEARCH_FILE_RESULTS = 32;
+const catalogCache = new Map<string, readonly IndexedCatalogFile[]>();
 
-function scoreTokenInString(token: string, rawTarget: string): number | null {
-  const target = rawTarget.toLowerCase();
+function scoreTokenInLowerString(token: string, target: string): number | null {
   if (!target) return null;
   if (target === token) return 1000;
   if (target.startsWith(token)) {
@@ -106,6 +134,146 @@ function scoreTokenInString(token: string, rawTarget: string): number | null {
     pos = idx + 1;
   }
   return Math.max(10, score);
+}
+
+function scoreTokenInString(token: string, rawTarget: string): number | null {
+  return scoreTokenInLowerString(token, rawTarget.toLowerCase());
+}
+
+function extractWorkspaceName(relPath: string): string | null {
+  if (!relPath.startsWith(".workspaces/")) return null;
+  const rest = relPath.slice(".workspaces/".length);
+  const slash = rest.indexOf("/");
+  if (slash <= 0) return null;
+  return rest.slice(0, slash);
+}
+
+/**
+ * Pre-computes lowercase basenames/paths and duplicate basename flags once per catalog load
+ * so subsequent keystrokes rank large catalogs in well under 100ms.
+ */
+export function indexCatalogFiles(
+  entries: readonly FsCatalogEntry[],
+): readonly IndexedCatalogFile[] {
+  const counts = new Map<string, number>();
+  const raw = entries.map((entry) => {
+    const relPath = entry.rel_path.replace(/^\/+/, "");
+    const lastSlash = relPath.lastIndexOf("/");
+    const basename = lastSlash >= 0 ? relPath.slice(lastSlash + 1) : relPath;
+    const basenameLower = basename.toLowerCase();
+    counts.set(basenameLower, (counts.get(basenameLower) ?? 0) + 1);
+    return {
+      relPath,
+      basename,
+      basenameLower,
+      dirPath: lastSlash >= 0 ? relPath.slice(0, lastSlash) : "",
+      pathLower: relPath.toLowerCase(),
+      workspace: entry.workspace || extractWorkspaceName(relPath),
+    };
+  });
+  return raw.map((item) => ({
+    ...item,
+    duplicateBasename: (counts.get(item.basenameLower) ?? 0) > 1,
+  }));
+}
+
+/**
+ * Ranks pre-indexed catalog files against a query with recently opened files prioritized
+ * when the query is empty or scores tie.
+ */
+export function rankCatalogFiles(
+  indexed: readonly IndexedCatalogFile[],
+  query: string,
+  recentPaths: readonly string[] = [],
+  limit?: number,
+): readonly RankedCatalogFile[] {
+  if (indexed.length === 0) return [];
+  const trimmed = query.trim().toLowerCase();
+  const maxResults =
+    limit ?? (trimmed ? MAX_SEARCH_FILE_RESULTS : MAX_EMPTY_FILE_RESULTS);
+  if (maxResults <= 0) return [];
+
+  const recentRankByPath = new Map<string, number>();
+  for (let i = 0; i < recentPaths.length; i += 1) {
+    const clean = recentPaths[i]!.replace(/^\/+/, "");
+    if (clean && !recentRankByPath.has(clean)) {
+      recentRankByPath.set(clean, i);
+    }
+  }
+
+  if (!trimmed) {
+    const out: RankedCatalogFile[] = [];
+    const seen = new Set<string>();
+    if (recentRankByPath.size > 0) {
+      const byPath = new Map<string, IndexedCatalogFile>();
+      for (const file of indexed) byPath.set(file.relPath, file);
+      for (const [relPath, rank] of recentRankByPath) {
+        const hit = byPath.get(relPath);
+        if (!hit) continue;
+        seen.add(relPath);
+        out.push({ file: hit, score: 0, recentRank: rank });
+        if (out.length >= maxResults) return out;
+      }
+    }
+    for (const file of indexed) {
+      if (file.workspace || seen.has(file.relPath)) continue;
+      seen.add(file.relPath);
+      out.push({ file, score: 0, recentRank: Infinity });
+      if (out.length >= maxResults) return out;
+    }
+    for (const file of indexed) {
+      if (!file.workspace || seen.has(file.relPath)) continue;
+      out.push({ file, score: 0, recentRank: Infinity });
+      if (out.length >= maxResults) return out;
+    }
+    return out;
+  }
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const matches: RankedCatalogFile[] = [];
+  for (let i = 0; i < indexed.length; i += 1) {
+    const file = indexed[i]!;
+    let total = 0;
+    let ok = true;
+    for (let t = 0; t < tokens.length; t += 1) {
+      const tok = tokens[t]!;
+      const baseRaw = scoreTokenInLowerString(tok, file.basenameLower);
+      const pathRaw = scoreTokenInLowerString(tok, file.pathLower);
+      const best =
+        baseRaw !== null && pathRaw !== null
+          ? Math.max(baseRaw, Math.round(pathRaw * 0.85))
+          : baseRaw !== null
+            ? baseRaw
+            : pathRaw !== null
+              ? Math.round(pathRaw * 0.85)
+              : -1;
+      if (best < 0) {
+        ok = false;
+        break;
+      }
+      total += best;
+    }
+    if (!ok) continue;
+    matches.push({
+      file,
+      score: total,
+      recentRank: recentRankByPath.get(file.relPath) ?? Infinity,
+    });
+  }
+
+  matches.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.recentRank - b.recentRank ||
+      Number(!!a.file.workspace) - Number(!!b.file.workspace) ||
+      a.file.relPath.length - b.file.relPath.length ||
+      (a.file.relPath < b.file.relPath
+        ? -1
+        : a.file.relPath > b.file.relPath
+          ? 1
+          : 0),
+  );
+  return matches.length > maxResults ? matches.slice(0, maxResults) : matches;
 }
 
 /**
@@ -173,15 +341,61 @@ export function CommandPalette(props: CommandPaletteProps) {
   );
   const [historyError, setHistoryError] = createSignal<string | null>(null);
 
+  const initialCachedFiles = props.catalogCacheKey
+    ? (catalogCache.get(props.catalogCacheKey) ?? [])
+    : [];
+  const [indexedFiles, setIndexedFiles] =
+    createSignal<readonly IndexedCatalogFile[]>(initialCachedFiles);
+  const [filesError, setFilesError] = createSignal<string | null>(null);
+
   let dialogEl: HTMLDivElement | undefined;
   let inputEl: HTMLInputElement | undefined;
   let listEl: HTMLDivElement | undefined;
   let historySeq = 0;
+  let filesSeq = 0;
   let historyTimer: number | undefined;
   let scrollRaf: number | undefined;
   let lastPointerX: number | null = null;
   let lastPointerY: number | null = null;
   let keyboardNavigating = false;
+
+  const fetchFilesCatalog = () => {
+    const fetcher = props.fetchFiles;
+    if (!fetcher) return;
+    const seq = ++filesSeq;
+    const cacheKey = props.catalogCacheKey;
+    setFilesError(null);
+    void fetcher()
+      .then((res) => {
+        if (seq !== filesSeq) return;
+        const indexed = indexCatalogFiles(res?.entries ?? []);
+        if (cacheKey) {
+          if (catalogCache.has(cacheKey)) catalogCache.delete(cacheKey);
+          catalogCache.set(cacheKey, indexed);
+          if (catalogCache.size > MAX_CATALOG_CACHE_PROJECTS) {
+            const oldest = catalogCache.keys().next().value;
+            if (oldest !== undefined) catalogCache.delete(oldest);
+          }
+        }
+        setIndexedFiles(indexed);
+        setFilesError(null);
+      })
+      .catch((err: unknown) => {
+        if (seq !== filesSeq) return;
+        if (isUnsupportedRemoteError(err)) {
+          setIndexedFiles([]);
+          setFilesError(null);
+          return;
+        }
+        const message =
+          err instanceof Error
+            ? err.message
+            : typeof err === "string"
+              ? err
+              : String(err);
+        setFilesError(message || "Unknown error");
+      });
+  };
 
   const fetchHistoryFor = (q: string) => {
     const fetcher = props.fetchHistory;
@@ -235,6 +449,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     window.addEventListener("mousemove", handlePointerMove, { passive: true });
     inputEl?.focus();
     fetchHistoryFor("");
+    fetchFilesCatalog();
   });
 
   onCleanup(() => {
@@ -242,6 +457,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     if (historyTimer !== undefined) window.clearTimeout(historyTimer);
     if (scrollRaf !== undefined) window.cancelAnimationFrame(scrollRaf);
     historySeq += 1;
+    filesSeq += 1;
   });
 
   const handleInput = (value: string) => {
@@ -329,7 +545,53 @@ export function CommandPalette(props: CommandPaletteProps) {
       out.push({ id: "sessions", title: "Sessions", items: sessionItems });
     }
 
-    // 2. Actions (fed directly from A2 command registry + optional shell extras)
+    // 2. Files (backed by C1 FsCatalog, recently opened first, workspace disambiguated)
+    if (props.onOpenFile && indexedFiles().length > 0) {
+      const rankedFiles = rankCatalogFiles(
+        indexedFiles(),
+        q,
+        props.recentFiles ?? [],
+      );
+      if (rankedFiles.length > 0) {
+        const fileItems: PaletteItem[] = rankedFiles.map(
+          ({ file, score, recentRank }) => {
+            const badges: PaletteBadge[] = [];
+            if (recentRank < Infinity) {
+              badges.push({ label: "Recent", tone: "active" });
+            }
+            if (file.workspace) {
+              badges.push({
+                label: `.workspaces/${file.workspace}`,
+                tone: "warn",
+              });
+            }
+            const subtitle =
+              file.dirPath || (file.duplicateBasename ? "repo root" : undefined);
+            return {
+              id: `file:${file.relPath}`,
+              section: "files",
+              title: file.basename,
+              subtitle,
+              badges: badges.length > 0 ? badges : undefined,
+              score,
+              filePath: file.relPath,
+              workspace: file.workspace ?? undefined,
+              onSelect: () => {
+                props.onClose(false);
+                props.onOpenFile?.(file.relPath, { pin: false });
+              },
+              onPinSelect: () => {
+                props.onClose(false);
+                props.onOpenFile?.(file.relPath, { pin: true });
+              },
+            };
+          },
+        );
+        out.push({ id: "files", title: "Files", items: fileItems });
+      }
+    }
+
+    // 3. Actions (fed directly from A2 command registry + optional shell extras)
     const execCtx: CommandContext = {
       hasSession: props.hasSession,
       inEditable: false,
@@ -518,13 +780,20 @@ export function CommandPalette(props: CommandPaletteProps) {
       moveSelection(-1);
       return;
     }
-    if (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === "Enter" && !e.ctrlKey && !e.altKey) {
       const targetEl = e.target as HTMLElement | null;
       const isInputOrOption =
         e.target === inputEl || Boolean(targetEl?.closest?.('[role="option"]'));
       if (!isInputOrOption) return;
       const target = activeItem();
       if (!target) return;
+      if (e.metaKey) {
+        if (!target.onPinSelect) return;
+        e.preventDefault();
+        e.stopPropagation();
+        target.onPinSelect();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       target.onSelect();
@@ -566,7 +835,11 @@ export function CommandPalette(props: CommandPaletteProps) {
             data-palette-input
             type="text"
             aria-label="Search"
-            placeholder="Search sessions & actions…"
+            placeholder={
+              props.fetchFiles
+                ? "Search sessions, files & actions…"
+                : "Search sessions & actions…"
+            }
             value={query()}
             onInput={(e) => handleInput(e.currentTarget.value)}
           />
@@ -593,6 +866,18 @@ export function CommandPalette(props: CommandPaletteProps) {
           )}
         </Show>
 
+        <Show when={filesError()}>
+          {(err) => (
+            <div
+              class="palette-files-error"
+              role="status"
+              data-palette-files-error
+            >
+              Files unavailable: {err()}
+            </div>
+          )}
+        </Show>
+
         <div
           ref={listEl}
           id="palette-listbox"
@@ -603,7 +888,11 @@ export function CommandPalette(props: CommandPaletteProps) {
           <Show
             when={sections().length > 0}
             fallback={
-              <p class="palette-empty muted">No matching sessions or actions</p>
+              <p class="palette-empty muted">
+                {props.fetchFiles
+                  ? "No matching sessions, files, or actions"
+                  : "No matching sessions or actions"}
+              </p>
             }
           >
             <For each={sections()}>
@@ -632,11 +921,19 @@ export function CommandPalette(props: CommandPaletteProps) {
                           data-palette-kind={item.section}
                           data-command-id={item.commandId}
                           data-session-id={item.sessionId}
+                          data-file-path={item.filePath}
+                          data-file-workspace={item.workspace}
                           classList={{ chosen: selected() }}
                           onFocus={() => {
                             setActiveItemId(item.id);
                           }}
-                          onClick={() => item.onSelect()}
+                          onClick={(e) => {
+                            if (e.metaKey && item.onPinSelect) {
+                              item.onPinSelect();
+                            } else {
+                              item.onSelect();
+                            }
+                          }}
                         >
                           <span class="palette-item-main">
                             <span class="palette-item-title truncate">
@@ -679,8 +976,13 @@ export function CommandPalette(props: CommandPaletteProps) {
             <kbd>↓</kbd> navigate
           </span>
           <span>
-            <kbd>↵</kbd> run
+            <kbd>↵</kbd> open
           </span>
+          <Show when={indexedFiles().length > 0}>
+            <span>
+              <kbd>⌘↵</kbd> pin file
+            </span>
+          </Show>
           <span>
             <kbd>⎋</kbd> close
           </span>

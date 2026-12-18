@@ -5,6 +5,7 @@ import type {
   ProjectCandidateEntry,
   ThemeCatalogEntry,
 } from "./bridge-contract";
+import type { FsCatalogResponse } from "./responses";
 
 export type PaneKind =
   | "conversation"
@@ -90,6 +91,10 @@ export interface Client {
   revealInFinder?: (path: string) => Promise<void>;
   onNotificationFocus?: (cb: (sessionId: string) => void) => void;
   history?: (query: string) => Promise<HistoricalSessionEntry[]>;
+  fsCatalog?: (
+    session: Session,
+    maxEntries?: number,
+  ) => Promise<FsCatalogResponse>;
   resume?: (host_id: string, session_id: string) => Promise<string>;
   hosts?: () => HostSummary[];
   configure?: (hosts: SshHostInput[]) => Promise<void>;

@@ -38,6 +38,7 @@ import type {
   HistoricalSessionEntry,
   HostSummary,
   ProjectCandidateEntry,
+  SessionWorkbenchState,
   WorkbenchLayout,
 } from "./bridge-contract";
 import {
@@ -199,7 +200,10 @@ export function Shell(p: {
     [projectRoots, setProjectRoots] = createSignal<string[]>(["~/src"]),
     [rootsOpen, setRootsOpen] = createSignal(false),
     [rootsDraft, setRootsDraft] = createSignal("~/src"),
-    [pickerHost, setPickerHost] = createSignal("local");
+    [pickerHost, setPickerHost] = createSignal("local"),
+    [recentFilesByKey, setRecentFilesByKey] = createSignal<
+      Record<string, string[]>
+    >({});
   function setRecordingAction(next?: Action) {
     setRecord(next);
     setRecordingShortcut(next !== undefined);
@@ -223,6 +227,54 @@ export function Shell(p: {
     const h = hostIdOfSession(x);
     const pth = (x.projectPath || x.project || "").replace(/\/+$/, "") || x.project;
     return h + "\0" + pth;
+  }
+  function recentFilesKeyOf(x?: Session): string {
+    if (!x) return "";
+    const h = hostIdOfSession(x);
+    const root = (x.projectPath || "").replace(/\/+$/, "");
+    return h + "\0" + (root || x.id);
+  }
+  function recordRecentFile(x: Session | undefined, relPath: string) {
+    const clean = relPath.replace(/^\/+/, "");
+    const key = recentFilesKeyOf(x);
+    if (!clean || !key) return;
+    const prev =
+      recentFilesByKey()[key] ?? local<string[]>("recent-files:" + key, []);
+    const next = [clean, ...prev.filter((p) => p !== clean)].slice(0, 30);
+    setRecentFilesByKey((map) => ({ ...map, [key]: next }));
+    persist("recent-files:" + key, next);
+  }
+  function recentFilesForSession(x?: Session): string[] {
+    if (!x) return [];
+    const key = recentFilesKeyOf(x);
+    const mru =
+      recentFilesByKey()[key] ?? local<string[]>("recent-files:" + key, []);
+    const wb = local<SessionWorkbenchState | null>("workbench:" + x.id, null);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const pth of mru) {
+      const clean = pth.replace(/^\/+/, "");
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    if (wb?.active_tab_id?.startsWith("fs:")) {
+      const activeRel = wb.active_tab_id.slice(3).replace(/^\/+/, "");
+      if (activeRel && !seen.has(activeRel)) {
+        seen.add(activeRel);
+        out.push(activeRel);
+      }
+    }
+    for (const tab of wb?.tabs ?? []) {
+      if (!tab.id.startsWith("fs:")) continue;
+      const rel = tab.id.slice(3).replace(/^\/+/, "");
+      if (rel && !seen.has(rel)) {
+        seen.add(rel);
+        out.push(rel);
+      }
+    }
+    return out;
   }
   const current = createMemo(
       () => c.sessions().find((x) => x.id === id()) ?? c.sessions()[0],
@@ -1775,6 +1827,12 @@ export function Shell(p: {
             register={(a) => (api = a)}
             renderPane={(pane) => p.render(current()!, pane, () => api)}
             onLayoutChange={setWorkbenchLayout}
+            onRecentFile={(relPath) =>
+              recordRecentFile(
+                c.sessions().find((x) => x.id === sid),
+                relPath,
+              )
+            }
           />
         )}
       </Show>
@@ -1839,8 +1897,18 @@ export function Shell(p: {
             ] satisfies readonly PaletteExtraAction[]
           }
           fetchHistory={c.history}
+          catalogCacheKey={recentFilesKeyOf(current()) || undefined}
+          fetchFiles={
+            c.fsCatalog && current()
+              ? () => c.fsCatalog!(current()!)
+              : undefined
+          }
+          recentFiles={recentFilesForSession(current())}
           onSelectSession={(id) => go(id)}
           onResumeHistory={(entry) => void resumeHistory(entry)}
+          onOpenFile={(relPath, opts) =>
+            api?.openFile(relPath, { pin: opts?.pin })
+          }
           onClose={(restoreFocus) => dialog("", restoreFocus)}
         />
       </Show>

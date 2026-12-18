@@ -85,6 +85,7 @@ export function Workbench(p: {
   register: (api: StripActions) => void;
   renderPane: (pane: Pane) => JSX.Element;
   onLayoutChange?: (layout: WorkbenchLayout) => void;
+  onRecentFile?: (relPath: string) => void;
 }) {
   const sessionId = p.session.id;
   const storageKey = "workbench:" + sessionId;
@@ -308,6 +309,7 @@ export function Workbench(p: {
       { id, kind: openAsArtifact ? "artifact" : "file", title },
       { pin: opts?.pin },
     );
+    p.onRecentFile?.(clean);
   }
 
   function openDiff(opts?: {
@@ -351,6 +353,9 @@ export function Workbench(p: {
   function selectTab(tabId: string) {
     if (!tabs().some((t) => t.id === tabId)) return;
     setActiveTabId(tabId);
+    if (tabId.startsWith("fs:")) {
+      p.onRecentFile?.(tabId.slice(3));
+    }
     if (layout() === "hidden") {
       lastOpenLayout = "split";
       setLayout("split");
@@ -451,6 +456,9 @@ export function Workbench(p: {
     }
     setTabs([...tabs(), restored]);
     setActiveTabId(restored.id);
+    if (restored.id.startsWith("fs:")) {
+      p.onRecentFile?.(restored.id.slice(3));
+    }
     if (layout() === "hidden") {
       lastOpenLayout = "split";
       setLayout("split");

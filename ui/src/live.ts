@@ -1503,6 +1503,33 @@ export async function live(): Promise<Live> {
       });
       return res.entries ?? [];
     },
+    fsCatalog: async (session, maxEntries) => {
+      const isDraft = session.isDraft || session.id.startsWith("new:");
+      if (isDraft) {
+        const hostId = session.hostId || "local";
+        const projectRoot = session.projectPath || "";
+        if (!projectRoot) return { entries: [], truncated: false };
+        const res = await call({
+          type: "fs_catalog",
+          host_id: hostId,
+          project_root: projectRoot,
+          ...(maxEntries ? { max_entries: maxEntries } : {}),
+        });
+        return {
+          entries: Array.isArray(res?.entries) ? res.entries : [],
+          truncated: !!res?.truncated,
+        };
+      }
+      const res = await call({
+        type: "fs_catalog",
+        session_key: session.id,
+        ...(maxEntries ? { max_entries: maxEntries } : {}),
+      });
+      return {
+        entries: Array.isArray(res?.entries) ? res.entries : [],
+        truncated: !!res?.truncated,
+      };
+    },
     resume: async (host_id, session_id) => {
       const res = await call({ type: "resume_session", host_id, session_id });
       const summary = res.session;
