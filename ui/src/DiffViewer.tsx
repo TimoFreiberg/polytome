@@ -18,6 +18,7 @@ import {
   UnfoldVertical,
 } from "lucide-solid";
 import type { JjDiffDocument, JjDiffSpec } from "./bridge-contract";
+import { RpcCallError } from "./transport";
 import { isEditableTarget, isRecordingShortcut } from "./keys";
 import {
   clearPaneScrollLock,
@@ -32,7 +33,13 @@ type DiffViewMode = "unified" | "split";
 type DiffPresetId = "working_copy" | "parent_to_wc" | "trunk_to_wc" | "custom";
 type DiffFetchResult =
   | { ok: true; doc: JjDiffDocument; workspace: string | null }
-  | { ok: false; error: string; workspace: string | null };
+  | {
+      ok: false;
+      error: string;
+      errorCode: string | null;
+      tooLarge: { bytes: number; limitBytes: number } | null;
+      workspace: string | null;
+    };
 
 export interface DiffFilterRequest {
   paths: string[];
@@ -115,6 +122,49 @@ function formatDiffError(err: unknown): string {
   return String(err);
 }
 
+function parseDiffFetchError(err: unknown): {
+  error: string;
+  errorCode: string | null;
+  tooLarge: { bytes: number; limitBytes: number } | null;
+} {
+  const error = formatDiffError(err);
+  let errorCode: string | null = null;
+  let tooLarge: { bytes: number; limitBytes: number } | null = null;
+  if (err instanceof RpcCallError) {
+    errorCode = err.code;
+    if (err.code === "diff_too_large" && err.raw && typeof err.raw === "object") {
+      const raw = err.raw as Record<string, unknown>;
+      if (typeof raw.bytes === "number" && typeof raw.limit_bytes === "number") {
+        tooLarge = { bytes: raw.bytes, limitBytes: raw.limit_bytes };
+      }
+    }
+  } else if (error.startsWith("diff_too_large · ")) {
+    errorCode = "diff_too_large";
+  }
+  return { error, errorCode, tooLarge };
+}
+
+function formatMiB(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function commentLineKey(
+  filePath: string,
+  side: "old" | "new",
+  lineNum: number | null,
+): string {
+  return `${filePath}:${side}:${lineNum ?? ""}`;
+}
+
+type CommentAnchor = {
+  key: string;
+  filePath: string;
+  revLabel: string;
+  side: "old" | "new" | "ctx";
+  lineNumber: number | null;
+  text: string;
+};
+
 type SplitRow = {
   left: DiffLineEntry | null;
   right: DiffLineEntry | null;
@@ -141,6 +191,9 @@ type GapDescriptor = {
 
 const DIFF_MODE_STORAGE_KEY = "pt.diff.mode";
 const EXPAND_STEP = 20;
+const MAX_EXPAND_ALL_GAP = 200;
+const INITIAL_VISIBLE_FILES = 50;
+const VISIBLE_FILES_STEP = 50;
 const NARROW_VIEWPORT_PX = 860;
 const NARROW_CONTAINER_PX = 600;
 
@@ -283,6 +336,8 @@ function isInNonNavigableContext(target: EventTarget | null): boolean {
 export function DiffViewer(p: DocumentProps) {
   let scroller: HTMLDivElement | undefined;
   let revInputEl: HTMLInputElement | undefined;
+  let commentFormEl: HTMLFormElement | undefined;
+  let commentScrollRaf = 0;
   const [preset, setPreset] = createSignal<DiffPresetId>("working_copy");
   const [revision, edit] = createSignal("@");
   const [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" });
@@ -291,7 +346,8 @@ export function DiffViewer(p: DocumentProps) {
   const [filterPaths, setFilterPaths] = createSignal<string[]>([]);
   const [filterBanner, setFilterBanner] = createSignal<string>("");
   const [refreshSeq, setRefreshSeq] = createSignal<number>(0);
-  const [commentingKey, setCommentingKey] = createSignal<string | null>(null);
+  const [commentingAnchor, setCommentingAnchor] =
+    createSignal<CommentAnchor | null>(null);
   const [commentText, setCommentText] = createSignal("");
   const [collapsedFiles, setCollapsedFiles] = createSignal<
     Record<string, boolean>
@@ -308,6 +364,9 @@ export function DiffViewer(p: DocumentProps) {
   const [expandedGaps, setExpandedGaps] = createSignal<
     Record<string, ExpandedGapState>
   >({});
+  const [visibleFileLimit, setVisibleFileLimit] = createSignal<number>(
+    INITIAL_VISIBLE_FILES,
+  );
 
   const fileEls = new Map<string, HTMLElement>();
   const hunkEls = new Map<string, HTMLElement>();
@@ -421,7 +480,7 @@ export function DiffViewer(p: DocumentProps) {
         }
         return {
           ok: false,
-          error: formatDiffError(err),
+          ...parseDiffFetchError(err),
           workspace: reqWorkspace,
         };
       }
@@ -452,6 +511,20 @@ export function DiffViewer(p: DocumentProps) {
     return res && !res.ok ? res.error : null;
   });
 
+  const isDiffTooLarge = createMemo(() => {
+    const res = data();
+    return Boolean(res && !res.ok && res.errorCode === "diff_too_large");
+  });
+
+  const diffTooLargeDetail = createMemo(() => {
+    const res = data();
+    if (!res || res.ok) return "";
+    if (res.tooLarge) {
+      return `This diff exceeds the ${formatMiB(res.tooLarge.limitBytes)} display limit (at least ${formatMiB(res.tooLarge.bytes)}). Compare a narrower revision range or inspect it in a terminal.`;
+    }
+    return res.error;
+  });
+
   usePaneScrollMemory(() => scroller, scrollKey, false);
 
   createEffect(() => {
@@ -461,9 +534,10 @@ export function DiffViewer(p: DocumentProps) {
     setCollapsedFiles({});
     setActiveHunkIndex(-1);
     setActiveFilePath(null);
-    setCommentingKey(null);
+    setCommentingAnchor(null);
     setCommentText("");
     setExpandedGaps({});
+    setVisibleFileLimit(INITIAL_VISIBLE_FILES);
   });
 
   const isNarrow = createMemo(
@@ -485,7 +559,11 @@ export function DiffViewer(p: DocumentProps) {
     writeStoredDiffMode(next);
   }
 
-  function gapDescriptor(file: DiffFileEntry, hi: number): GapDescriptor | null {
+  function gapDescriptor(
+    file: DiffFileEntry,
+    hi: number,
+    stepLimit = EXPAND_STEP,
+  ): GapDescriptor | null {
     const curBounds = file.hunks[hi] ? parseHunkBounds(file.hunks[hi]!) : null;
     if (!curBounds) return null;
     const isDeleted = file.status === "deleted";
@@ -499,7 +577,7 @@ export function DiffViewer(p: DocumentProps) {
       const total = Math.max(0, anchor - 1);
       if (total === 0) return null;
       const remaining = Math.max(0, total - expandedCount);
-      const fetchCount = Math.min(EXPAND_STEP, remaining);
+      const fetchCount = Math.min(stepLimit, remaining);
       const endLine = anchor - 1 - expandedCount;
       const startLine = endLine - fetchCount + 1;
       return {
@@ -523,7 +601,7 @@ export function DiffViewer(p: DocumentProps) {
     const total = Math.max(0, curStart - prevEnd - 1);
     if (total === 0) return null;
     const remaining = Math.max(0, total - expandedCount);
-    const fetchCount = Math.min(EXPAND_STEP, remaining);
+    const fetchCount = Math.min(stepLimit, remaining);
     const startLine = prevEnd + 1 + expandedCount;
     return {
       key,
@@ -539,11 +617,15 @@ export function DiffViewer(p: DocumentProps) {
     };
   }
 
-  async function expandGap(file: DiffFileEntry, hi: number) {
+  async function expandGap(file: DiffFileEntry, hi: number, expandAll = false) {
     if (isStale()) return;
     const loadedDoc = diffDoc();
     if (!loadedDoc) return;
-    const gap = gapDescriptor(file, hi);
+    const gap = gapDescriptor(
+      file,
+      hi,
+      expandAll ? MAX_EXPAND_ALL_GAP : EXPAND_STEP,
+    );
     if (!gap || gap.remaining <= 0) return;
     const current = expandedGaps()[gap.key];
     if (current?.loading) return;
@@ -652,6 +734,11 @@ export function DiffViewer(p: DocumentProps) {
     return list.filter((f) => matches(f.path) || matches(f.old_path));
   });
 
+  const visibleFiles = createMemo(() => files().slice(0, visibleFileLimit()));
+  const remainingFileCount = createMemo(() =>
+    Math.max(0, files().length - visibleFiles().length),
+  );
+
   const totals = createMemo(() => {
     let additions = 0;
     let deletions = 0;
@@ -755,13 +842,18 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   function jumpToFile(path: string) {
+    const fileIndex = files().findIndex((f) => f.path === path);
+    const neededExpand = fileIndex >= visibleFileLimit();
+    if (neededExpand) {
+      setVisibleFileLimit(fileIndex + 1);
+    }
     const wasCollapsed = isFileCollapsed(path);
     if (wasCollapsed) {
       setFileCollapsed(path, false);
     }
     setActiveFilePath(path);
     const run = () => scrollTargetIntoView(fileEls.get(path), "file");
-    if (wasCollapsed) {
+    if (wasCollapsed || neededExpand) {
       requestAnimationFrame(run);
     } else {
       run();
@@ -782,32 +874,97 @@ export function DiffViewer(p: DocumentProps) {
     setActiveHunkIndex(nextIdx);
     setActiveFilePath(target.filePath);
 
+    const neededExpand = target.fileIndex >= visibleFileLimit();
+    if (neededExpand) {
+      setVisibleFileLimit(target.fileIndex + 1);
+    }
     const wasCollapsed = isFileCollapsed(target.filePath);
     if (wasCollapsed) {
       setFileCollapsed(target.filePath, false);
     }
     const scrollToTarget = () =>
       scrollTargetIntoView(hunkEls.get(target.id), "hunk");
-    if (wasCollapsed) {
+    if (wasCollapsed || neededExpand) {
       requestAnimationFrame(scrollToTarget);
     } else {
       scrollToTarget();
     }
   }
 
+  function ensureCommentFormInView(
+    formEl: HTMLFormElement | undefined = commentFormEl,
+  ) {
+    const container = scroller;
+    if (!container || !formEl || !formEl.isConnected) return;
+    clearPaneScrollLock(scrollKey());
+    formEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const containerRect = container.getBoundingClientRect();
+    let usableBottom = containerRect.bottom - 12;
+    const scope = container.closest(".workbench") ?? document;
+    const composeFab = scope.querySelector<HTMLElement>(
+      "[data-floating-composer-toggle], .float-button",
+    );
+    if (composeFab) {
+      const fabRect = composeFab.getBoundingClientRect();
+      if (
+        fabRect.width > 0 &&
+        fabRect.height > 0 &&
+        fabRect.top > containerRect.top
+      ) {
+        usableBottom = Math.min(usableBottom, fabRect.top - 12);
+      }
+    }
+    const formRect = formEl.getBoundingClientRect();
+    if (formRect.bottom > usableBottom) {
+      container.scrollTop += formRect.bottom - usableBottom;
+    } else if (formRect.top < containerRect.top + 12) {
+      container.scrollTop -= containerRect.top + 12 - formRect.top;
+    }
+  }
+
+  function scheduleEnsureCommentFormInView(
+    formEl: HTMLFormElement | undefined = commentFormEl,
+  ) {
+    if (commentScrollRaf) cancelAnimationFrame(commentScrollRaf);
+    commentScrollRaf = requestAnimationFrame(() => {
+      commentScrollRaf = 0;
+      ensureCommentFormInView(formEl ?? commentFormEl);
+    });
+  }
+
+  createEffect(() => {
+    const mode = effectiveMode();
+    const anchor = commentingAnchor();
+    if (mode && anchor) {
+      scheduleEnsureCommentFormInView();
+    }
+  });
+
   onMount(() => {
     const onResize = () => {
       setViewportWidth(window.innerWidth);
       if (scroller) setContainerWidth(scroller.clientWidth);
+      if (commentingAnchor()) {
+        scheduleEnsureCommentFormInView();
+      }
     };
     window.addEventListener("resize", onResize);
-    onCleanup(() => window.removeEventListener("resize", onResize));
+    onCleanup(() => {
+      window.removeEventListener("resize", onResize);
+      if (commentScrollRaf) {
+        cancelAnimationFrame(commentScrollRaf);
+        commentScrollRaf = 0;
+      }
+    });
 
     if (scroller && typeof ResizeObserver !== "undefined") {
       setContainerWidth(scroller.clientWidth);
       const ro = new ResizeObserver((entries) => {
         const width = entries[0]?.contentRect.width ?? scroller?.clientWidth ?? 0;
         setContainerWidth(width);
+        if (commentingAnchor()) {
+          scheduleEnsureCommentFormInView();
+        }
       });
       ro.observe(scroller);
       onCleanup(() => ro.disconnect());
@@ -828,13 +985,13 @@ export function DiffViewer(p: DocumentProps) {
     onCleanup(() => window.removeEventListener("keydown", onKeyDown));
   });
 
-  function openCommentBox(lineKey: string) {
+  function openCommentBox(anchor: CommentAnchor) {
     if (isStale()) return;
-    if (commentingKey() === lineKey) {
-      setCommentingKey(null);
+    if (commentingAnchor()?.key === anchor.key) {
+      setCommentingAnchor(null);
       setCommentText("");
     } else {
-      setCommentingKey(lineKey);
+      setCommentingAnchor(anchor);
       setCommentText("");
       window.dispatchEvent(
         new CustomEvent("pt-pin-tab", {
@@ -872,7 +1029,7 @@ export function DiffViewer(p: DocumentProps) {
         },
       }),
     );
-    setCommentingKey(null);
+    setCommentingAnchor(null);
     setCommentText("");
   }
 
@@ -883,11 +1040,23 @@ export function DiffViewer(p: DocumentProps) {
   ) {
     return (
       <form
+        ref={(el) => {
+          commentFormEl = el;
+          onCleanup(() => {
+            if (commentFormEl === el) commentFormEl = undefined;
+          });
+          scheduleEnsureCommentFormInView(el);
+        }}
         class="diff-comment-form row"
         data-diff-comment-form
         onSubmit={(ev) => submitLineComment(ev, shortLabel, origin, text)}
       >
         <input
+          ref={(el) => {
+            queueMicrotask(() => {
+              if (el.isConnected) el.focus({ preventScroll: true });
+            });
+          }}
           type="text"
           class="fill"
           aria-label={`Line comment for ${shortLabel}`}
@@ -898,7 +1067,7 @@ export function DiffViewer(p: DocumentProps) {
             if (ev.key === "Escape") {
               ev.preventDefault();
               ev.stopPropagation();
-              setCommentingKey(null);
+              setCommentingAnchor(null);
               setCommentText("");
             }
           }}
@@ -910,7 +1079,7 @@ export function DiffViewer(p: DocumentProps) {
         <button
           type="button"
           onClick={() => {
-            setCommentingKey(null);
+            setCommentingAnchor(null);
             setCommentText("");
           }}
         >
@@ -984,7 +1153,14 @@ export function DiffViewer(p: DocumentProps) {
                 aria-label={`Comment on ${meta!.shortLabel}`}
                 onClick={(ev) => {
                   ev.stopPropagation();
-                  openCommentBox(lineKey);
+                  openCommentBox({
+                    key: lineKey,
+                    filePath,
+                    revLabel,
+                    side,
+                    lineNumber: lineNum,
+                    text: ln().text,
+                  });
                 }}
               >
                 +
@@ -1001,7 +1177,6 @@ export function DiffViewer(p: DocumentProps) {
 
   function renderDiffLines(
     lines: () => DiffLineEntry[],
-    scopeKey: string,
     filePath: string,
     revLabel: string,
   ) {
@@ -1010,14 +1185,28 @@ export function DiffViewer(p: DocumentProps) {
         when={effectiveMode() === "split"}
         fallback={
           <For each={lines()}>
-            {(l, li) => {
+            {(l) => {
               const lineClass = l.kind === "context" ? "ctx" : l.kind;
               const side =
                 l.kind === "del" ? "old" : l.kind === "add" ? "new" : "ctx";
               const lineNum =
                 l.kind === "del" ? l.old_line : (l.new_line ?? l.old_line);
               const { origin, shortLabel } = lineMeta(filePath, revLabel, side, lineNum);
-              const lineKey = `${loadedWorkspace() ?? ""}:${revLabel}:${filePath}:${scopeKey}:${side}:${li()}`;
+              const keySide: "old" | "new" =
+                l.kind === "del" ? "old" : l.new_line != null ? "new" : "old";
+              const lineKey = commentLineKey(filePath, keySide, lineNum);
+              const altOldKey =
+                l.kind === "context" && l.old_line != null
+                  ? commentLineKey(filePath, "old", l.old_line)
+                  : null;
+              const activeAnchor = () => {
+                const a = commentingAnchor();
+                if (!a) return null;
+                if (a.key === lineKey || (altOldKey !== null && a.key === altOldKey)) {
+                  return a;
+                }
+                return null;
+              };
               return (
                 <>
                   <div
@@ -1035,7 +1224,16 @@ export function DiffViewer(p: DocumentProps) {
                       aria-label={`Comment on ${shortLabel}`}
                       onClick={(ev) => {
                         ev.stopPropagation();
-                        openCommentBox(lineKey);
+                        openCommentBox(
+                          activeAnchor() ?? {
+                            key: lineKey,
+                            filePath,
+                            revLabel,
+                            side,
+                            lineNumber: lineNum,
+                            text: l.text,
+                          },
+                        );
                       }}
                     >
                       +
@@ -1046,8 +1244,20 @@ export function DiffViewer(p: DocumentProps) {
                     </span>
                     <span class="diff-text">{l.text}</span>
                   </div>
-                  <Show when={commentingKey() === lineKey}>
-                    {renderCommentForm(shortLabel, origin, l.text)}
+                  <Show when={activeAnchor()} keyed>
+                    {(anchor) => {
+                      const meta = lineMeta(
+                        anchor.filePath,
+                        anchor.revLabel,
+                        anchor.side,
+                        anchor.lineNumber,
+                      );
+                      return renderCommentForm(
+                        meta.shortLabel,
+                        meta.origin,
+                        anchor.text,
+                      );
+                    }}
                   </Show>
                 </>
               );
@@ -1057,22 +1267,21 @@ export function DiffViewer(p: DocumentProps) {
       >
         <div class="diff-split-table" data-diff-split-table>
           <For each={buildSplitRows(lines())}>
-            {(row, ri) => {
-              const leftKey = `${loadedWorkspace() ?? ""}:${revLabel}:${filePath}:${scopeKey}:split-old:${ri()}`;
-              const rightKey = `${loadedWorkspace() ?? ""}:${revLabel}:${filePath}:${scopeKey}:split-new:${ri()}`;
-              const activeCell = () => {
-                const k = commentingKey();
-                if (row.left && k === leftKey) {
-                  return {
-                    ...lineMeta(filePath, revLabel, "old", row.left.old_line),
-                    text: row.left.text,
-                  };
-                }
-                if (row.right && k === rightKey) {
-                  return {
-                    ...lineMeta(filePath, revLabel, "new", row.right.new_line),
-                    text: row.right.text,
-                  };
+            {(row) => {
+              const leftKey = row.left
+                ? commentLineKey(filePath, "old", row.left.old_line)
+                : "";
+              const rightKey = row.right
+                ? commentLineKey(filePath, "new", row.right.new_line)
+                : "";
+              const activeAnchor = () => {
+                const a = commentingAnchor();
+                if (!a) return null;
+                if (
+                  (row.left && a.key === leftKey) ||
+                  (row.right && a.key === rightKey)
+                ) {
+                  return a;
                 }
                 return null;
               };
@@ -1082,10 +1291,20 @@ export function DiffViewer(p: DocumentProps) {
                     {renderSplitCell("left", row.left, leftKey, filePath, revLabel)}
                     {renderSplitCell("right", row.right, rightKey, filePath, revLabel)}
                   </div>
-                  <Show when={activeCell()}>
-                    {(cell) =>
-                      renderCommentForm(cell().shortLabel, cell().origin, cell().text)
-                    }
+                  <Show when={activeAnchor()} keyed>
+                    {(anchor) => {
+                      const meta = lineMeta(
+                        anchor.filePath,
+                        anchor.revLabel,
+                        anchor.side,
+                        anchor.lineNumber,
+                      );
+                      return renderCommentForm(
+                        meta.shortLabel,
+                        meta.origin,
+                        anchor.text,
+                      );
+                    }}
                   </Show>
                 </>
               );
@@ -1232,10 +1451,25 @@ export function DiffViewer(p: DocumentProps) {
         <Show
           when={!diffError()}
           fallback={
-            <div class="diff-error" data-diff-error role="alert">
-              <div class="diff-error-title">Diff failed</div>
-              <pre class="diff-error-detail mono">{diffError()}</pre>
-            </div>
+            <Show
+              when={isDiffTooLarge()}
+              fallback={
+                <div class="diff-error" data-diff-error role="alert">
+                  <div class="diff-error-title">Diff failed</div>
+                  <pre class="diff-error-detail mono">{diffError()}</pre>
+                </div>
+              }
+            >
+              <div
+                class="diff-error diff-too-large"
+                data-diff-error
+                data-diff-too-large
+                role="alert"
+              >
+                <div class="diff-error-title">Diff too large to display</div>
+                <p class="diff-error-detail">{diffTooLargeDetail()}</p>
+              </div>
+            </Show>
           }
         >
           <Show when={diffDoc()}>
@@ -1384,10 +1618,22 @@ export function DiffViewer(p: DocumentProps) {
                             <span class="diff-file-item-path mono truncate">
                               {label}
                             </span>
-                            <span class="diff-counts mono">
-                              <span class="diff-add">+{counts.additions}</span>{" "}
-                              <span class="diff-del">−{counts.deletions}</span>
-                            </span>
+                            <Show
+                              when={f.is_binary}
+                              fallback={
+                                <span class="diff-counts mono">
+                                  <span class="diff-add">+{counts.additions}</span>{" "}
+                                  <span class="diff-del">−{counts.deletions}</span>
+                                </span>
+                              }
+                            >
+                              <span
+                                class="diff-binary-badge mono"
+                                data-diff-binary-badge
+                              >
+                                Binary
+                              </span>
+                            </Show>
                           </button>
                         );
                       }}
@@ -1396,7 +1642,7 @@ export function DiffViewer(p: DocumentProps) {
                 </Show>
 
                 <For
-                  each={files()}
+                  each={visibleFiles()}
                   fallback={
                     <p
                       class={isFiltered() ? "muted" : undefined}
@@ -1450,130 +1696,207 @@ export function DiffViewer(p: DocumentProps) {
                           <span class="diff-file-path mono truncate">
                             {label}
                           </span>
-                          <span class="diff-counts mono">
-                            <span class="diff-add">+{counts.additions}</span>{" "}
-                            <span class="diff-del">−{counts.deletions}</span>
-                          </span>
+                          <Show
+                            when={f.is_binary}
+                            fallback={
+                              <span class="diff-counts mono">
+                                <span class="diff-add">+{counts.additions}</span>{" "}
+                                <span class="diff-del">−{counts.deletions}</span>
+                              </span>
+                            }
+                          >
+                            <span
+                              class="diff-binary-badge mono"
+                              data-diff-binary-badge
+                            >
+                              Binary
+                            </span>
+                          </Show>
                         </button>
 
                         <Show when={!collapsed()}>
                           <div class="diff-file-body" data-diff-file-body={f.path}>
-                            <For each={f.hunks}>
-                              {(h, hi) => {
-                                const hunkId = () => `${fi()}:${hi()}`;
-                                const isActiveHunk = () =>
-                                  activeHunkId() === hunkId();
-                                const gap = () => gapDescriptor(f, hi());
-                                const gapState = () => {
-                                  const g = gap();
-                                  return g ? expandedGaps()[g.key] : undefined;
-                                };
-                                const renderExpanderBar = () => {
-                                  const g = gap();
-                                  if (!g || g.remaining <= 0) return null;
-                                  const state = gapState();
-                                  const count = g.fetchCount;
-                                  const label = state?.loading
-                                    ? "Loading context…"
-                                    : `Show ${count} more ${count === 1 ? "line" : "lines"}`;
-                                  return (
-                                    <div class="diff-expand-wrap">
-                                      <button
-                                        type="button"
-                                        class="diff-expand-bar"
-                                        data-diff-expand={g.key}
-                                        disabled={state?.loading}
-                                        onClick={() => void expandGap(f, hi())}
-                                      >
-                                        <UnfoldVertical />
-                                        <span>{label}</span>
-                                      </button>
-                                      <Show when={state?.error}>
-                                        {(err) => (
-                                          <span
-                                            class="diff-expand-error error"
-                                            data-diff-expand-error
-                                          >
-                                            {err()}
-                                          </span>
-                                        )}
-                                      </Show>
-                                    </div>
-                                  );
-                                };
-                                const renderExpandedBlock = () => {
-                                  const state = gapState();
-                                  if (!state || state.lines.length === 0)
-                                    return null;
-                                  return (
-                                    <pre
-                                      class="diff-hunk diff-expanded-context"
-                                      data-diff-expanded-context={`${f.path}:${hi()}`}
-                                    >
-                                      {renderDiffLines(
-                                        () => state.lines,
-                                        `ctx:${hi()}`,
-                                        f.path,
-                                        d().spec_label,
-                                      )}
-                                    </pre>
-                                  );
-                                };
-                                return (
-                                  <>
-                                    <Show when={gap()?.direction === "up"}>
-                                      {renderExpanderBar()}
-                                      {renderExpandedBlock()}
-                                    </Show>
-                                    <Show when={gap()?.direction === "down"}>
-                                      {renderExpandedBlock()}
-                                      {renderExpanderBar()}
-                                    </Show>
-                                    <pre
-                                      class="diff-hunk"
-                                      classList={{
-                                        "active-hunk": isActiveHunk(),
-                                        "is-split": effectiveMode() === "split",
-                                      }}
-                                      data-diff-hunk-id={hunkId()}
-                                      data-active-hunk={
-                                        isActiveHunk() ? "true" : undefined
-                                      }
-                                      data-origin={
-                                        loadedWorkspace()
-                                          ? `.workspaces/${loadedWorkspace()}/${f.path} ${h.header}`
-                                          : `${f.path} ${h.header}`
-                                      }
-                                      ref={(el) => {
-                                        const id = hunkId();
-                                        hunkEls.set(id, el);
-                                        onCleanup(() => {
-                                          if (hunkEls.get(id) === el) {
-                                            hunkEls.delete(id);
+                            <Show
+                              when={f.is_binary}
+                              fallback={
+                                <For each={f.hunks}>
+                                  {(h, hi) => {
+                                    const hunkId = () => `${fi()}:${hi()}`;
+                                    const isActiveHunk = () =>
+                                      activeHunkId() === hunkId();
+                                    const gap = () => gapDescriptor(f, hi());
+                                    const gapState = () => {
+                                      const g = gap();
+                                      return g ? expandedGaps()[g.key] : undefined;
+                                    };
+                                    const renderExpanderBar = () => {
+                                      const g = gap();
+                                      if (!g || g.remaining <= 0) return null;
+                                      const state = gapState();
+                                      const count = g.fetchCount;
+                                      const showStep = g.remaining > EXPAND_STEP;
+                                      const showExpandAll = g.remaining <= MAX_EXPAND_ALL_GAP;
+                                      const stepLabel = state?.loading
+                                        ? "Loading context…"
+                                        : `Show ${count} more ${count === 1 ? "line" : "lines"}`;
+                                      const expandAllLabel =
+                                        state?.loading && !showStep
+                                          ? "Loading context…"
+                                          : `Expand all (${g.remaining} ${g.remaining === 1 ? "line" : "lines"})`;
+                                      return (
+                                        <div class="diff-expand-wrap">
+                                          <div class="diff-expand-actions">
+                                            <Show when={showStep}>
+                                              <button
+                                                type="button"
+                                                class="diff-expand-bar"
+                                                data-diff-expand={g.key}
+                                                disabled={state?.loading}
+                                                onClick={() => void expandGap(f, hi(), false)}
+                                              >
+                                                <UnfoldVertical />
+                                                <span>{stepLabel}</span>
+                                              </button>
+                                            </Show>
+                                            <Show when={showExpandAll}>
+                                              <button
+                                                type="button"
+                                                class="diff-expand-bar diff-expand-all"
+                                                data-diff-expand-all={g.key}
+                                                disabled={state?.loading}
+                                                onClick={() => void expandGap(f, hi(), true)}
+                                              >
+                                                <Show when={!showStep}>
+                                                  <UnfoldVertical />
+                                                </Show>
+                                                <span>{expandAllLabel}</span>
+                                              </button>
+                                            </Show>
+                                          </div>
+                                          <Show when={state?.error}>
+                                            {(err) => (
+                                              <span
+                                                class="diff-expand-error error"
+                                                data-diff-expand-error
+                                              >
+                                                {err()}
+                                              </span>
+                                            )}
+                                          </Show>
+                                        </div>
+                                      );
+                                    };
+                                    const renderExpandedBlock = () => {
+                                      const state = gapState();
+                                      if (!state || state.lines.length === 0)
+                                        return null;
+                                      return (
+                                        <pre
+                                          class="diff-hunk diff-expanded-context"
+                                          data-diff-expanded-context={`${f.path}:${hi()}`}
+                                        >
+                                          {renderDiffLines(
+                                            () => state.lines,
+                                            f.path,
+                                            d().spec_label,
+                                          )}
+                                        </pre>
+                                      );
+                                    };
+                                    return (
+                                      <>
+                                        <Show when={gap()?.direction === "up"}>
+                                          {renderExpanderBar()}
+                                          {renderExpandedBlock()}
+                                        </Show>
+                                        <Show when={gap()?.direction === "down"}>
+                                          {renderExpandedBlock()}
+                                          {renderExpanderBar()}
+                                        </Show>
+                                        <pre
+                                          class="diff-hunk"
+                                          classList={{
+                                            "active-hunk": isActiveHunk(),
+                                            "is-split": effectiveMode() === "split",
+                                          }}
+                                          data-diff-hunk-id={hunkId()}
+                                          data-active-hunk={
+                                            isActiveHunk() ? "true" : undefined
                                           }
-                                        });
-                                      }}
-                                    >
-                                      <span class="muted diff-hunk-header">
-                                        {h.header}
-                                      </span>
-                                      {renderDiffLines(
-                                        () => h.lines,
-                                        h.header,
-                                        f.path,
-                                        d().spec_label,
-                                      )}
-                                    </pre>
-                                  </>
-                                );
-                              }}
-                            </For>
+                                          data-origin={
+                                            loadedWorkspace()
+                                              ? `.workspaces/${loadedWorkspace()}/${f.path} ${h.header}`
+                                              : `${f.path} ${h.header}`
+                                          }
+                                          ref={(el) => {
+                                            const id = hunkId();
+                                            hunkEls.set(id, el);
+                                            onCleanup(() => {
+                                              if (hunkEls.get(id) === el) {
+                                                hunkEls.delete(id);
+                                              }
+                                            });
+                                          }}
+                                        >
+                                          <span class="muted diff-hunk-header">
+                                            {h.header}
+                                          </span>
+                                          {renderDiffLines(
+                                            () => h.lines,
+                                            f.path,
+                                            d().spec_label,
+                                          )}
+                                        </pre>
+                                      </>
+                                    );
+                                  }}
+                                </For>
+                              }
+                            >
+                              <div
+                                class="diff-binary-body muted"
+                                data-diff-binary-body={f.path}
+                              >
+                                Binary file — diff not shown
+                              </div>
+                            </Show>
                           </div>
                         </Show>
                       </section>
                     );
                   }}
                 </For>
+                <Show when={remainingFileCount() > 0}>
+                  <div class="diff-more-files" data-diff-more-files>
+                    <button
+                      type="button"
+                      class="diff-tool-btn"
+                      data-diff-show-more-files
+                      onClick={() =>
+                        setVisibleFileLimit((n) => n + VISIBLE_FILES_STEP)
+                      }
+                    >
+                      Show {Math.min(VISIBLE_FILES_STEP, remainingFileCount())}{" "}
+                      more{" "}
+                      {Math.min(VISIBLE_FILES_STEP, remainingFileCount()) === 1
+                        ? "file"
+                        : "files"}
+                    </button>
+                    <Show when={remainingFileCount() > VISIBLE_FILES_STEP}>
+                      <button
+                        type="button"
+                        class="diff-tool-btn"
+                        data-diff-show-all-files
+                        onClick={() => setVisibleFileLimit(files().length)}
+                      >
+                        Show all {files().length} files
+                      </button>
+                    </Show>
+                    <span class="muted">
+                      Showing {visibleFiles().length} of {files().length} files
+                    </span>
+                  </div>
+                </Show>
               </>
             )}
           </Show>

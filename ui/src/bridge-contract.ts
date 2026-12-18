@@ -475,6 +475,7 @@ export interface JjDiffDocument {
     status: "added" | "modified" | "deleted" | "renamed";
     additions: number;
     deletions: number;
+    is_binary?: boolean;
     hunks: Array<{
       header: string;
       lines: Array<{

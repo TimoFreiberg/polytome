@@ -372,11 +372,11 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     await expect(multiHunk).not.toContainText("padB4");
 
     // Expand the second gap first so f2-normal.png shows the toolbar toggle, Hunk 1,
-    // the visible "Show 8 more lines" bar for gap 1, Hunk 2, AND expanded context lines together.
-    const gap1Btn = multiHunk.locator('[data-diff-expand="src/multi_hunk.ts:1"]');
-    const gap2Btn = multiHunk.locator('[data-diff-expand="src/multi_hunk.ts:2"]');
-    await expect(gap1Btn).toContainText("Show 8 more lines");
-    await expect(gap2Btn).toContainText("Show 8 more lines");
+    // the visible "Expand all (8 lines)" bar for gap 1, Hunk 2, AND expanded context lines together.
+    const gap1Btn = multiHunk.locator('[data-diff-expand-all="src/multi_hunk.ts:1"]');
+    const gap2Btn = multiHunk.locator('[data-diff-expand-all="src/multi_hunk.ts:2"]');
+    await expect(gap1Btn).toContainText("Expand all (8 lines)");
+    await expect(gap2Btn).toContainText("Expand all (8 lines)");
 
     await gap2Btn.click();
     await expect(gap2Btn).toHaveCount(0);
@@ -687,8 +687,8 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     const wsMulti = diffPane.locator('[data-diff-file="src/multi_hunk.ts"]');
     await expect(wsMulti).toContainText("alpha-ws-a");
     await expect(wsMulti).not.toContainText("padA4");
-    const wsGap1 = wsMulti.locator('[data-diff-expand="src/multi_hunk.ts:1"]');
-    await expect(wsGap1).toContainText("Show 8 more lines");
+    const wsGap1 = wsMulti.locator('[data-diff-expand-all="src/multi_hunk.ts:1"]');
+    await expect(wsGap1).toContainText("Expand all (8 lines)");
     await wsGap1.click();
     await expect(wsGap1).toHaveCount(0);
     await expect(wsMulti).toContainText("padA4");
@@ -791,6 +791,601 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     await presetSelect.selectOption("working_copy");
     await expect(errorBanner).toHaveCount(0);
     await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic comment draft, and diff_too_large", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-h4-diff-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const runJj = (args: string[], cwd: string, env: NodeJS.ProcessEnv) => {
+    const res = spawnSync("jj", ["--no-pager", ...args], {
+      cwd,
+      env,
+      encoding: "utf8",
+    });
+    if (res.status !== 0) {
+      throw new Error(`jj ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+    }
+  };
+
+  try {
+    repo = await createFixtureRepo();
+
+    // Commit a 62-line file so we can create a 54-line gap between two hunks in @.
+    const baseMediumLines = Array.from(
+      { length: 62 },
+      (_, idx) => `export const gapLine${idx + 1} = ${idx + 1};`,
+    );
+    const mediumPath = join(repo.repoDir, "src", "medium_gap.ts");
+    await writeFile(mediumPath, `${baseMediumLines.join("\n")}\n`);
+    runJj(["commit", "-m", "add medium_gap fixture"], repo.repoDir, repo.jjEnv);
+
+    // Edit line 1 and line 62 so hunk 1 covers lines 1..4 and hunk 2 covers lines 59..62 (54-line hidden gap).
+    const editedMediumLines = [...baseMediumLines];
+    editedMediumLines[0] = "export const gapLine1 = 101; // edited";
+    editedMediumLines[61] = "export const gapLine62 = 162; // edited";
+    await writeFile(mediumPath, `${editedMediumLines.join("\n")}\n`);
+
+    // Add a binary file with NUL bytes so git diff emits `Binary files ... differ`.
+    await mkdir(join(repo.repoDir, "assets"), { recursive: true });
+    await writeFile(
+      join(repo.repoDir, "assets", "pixel.bin"),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x01, 0x02, 0xff]),
+    );
+
+    // Add 53 small files so total changed files = 55 (> 50 initial file cap).
+    const batchDir = join(repo.repoDir, "batch");
+    await mkdir(batchDir, { recursive: true });
+    await Promise.all(
+      Array.from({ length: 53 }, (_, i) =>
+        writeFile(
+          join(batchDir, `file_${String(i).padStart(2, "0")}.txt`),
+          `batch file ${i}\n`,
+        ),
+      ),
+    );
+
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0h4dif-hardening",
+        "--title",
+        "H4 Diff Hardening",
+        "--scenario",
+        "file-tools",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    await nextLine(fixture, "pt-sim-fixture");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "H4 Diff Hardening", exact: true }).click();
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    await page.locator('[data-open-pane="jj"]').dblclick();
+    const diffPane = page.locator('[data-pane="jj"]');
+    const diffViewer = diffPane.locator("[data-diff-viewer]");
+    await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+
+    // Maximize right sidebar so Split mode has >600px container width.
+    await page.locator("[data-right-sidebar-zoom]").click();
+
+    // 1. >50 file list cap: initially only 50 file cards mount, with a "Show N more files" button.
+    await expect(diffPane.locator("[data-diff-file-item]")).toHaveCount(55);
+    await expect(diffPane.locator("[data-diff-file]")).toHaveCount(50);
+    const showMoreBtn = diffPane.locator("[data-diff-show-more-files]");
+    await expect(showMoreBtn).toBeVisible();
+    await expect(showMoreBtn).toContainText("Show 5 more files");
+    await showMoreBtn.click();
+    await expect(diffPane.locator("[data-diff-file]")).toHaveCount(55);
+    await expect(diffPane.locator("[data-diff-more-files]")).toHaveCount(0);
+
+    // 2. Binary file renders "Binary" badge and explicit binary body instead of empty +0 -0.
+    const binaryNavItem = diffPane.locator('[data-diff-file-item="assets/pixel.bin"]');
+    await expect(binaryNavItem.locator("[data-diff-binary-badge]")).toHaveText("Binary");
+    const binaryCard = diffPane.locator('[data-diff-file="assets/pixel.bin"]');
+    await expect(binaryCard.locator("[data-diff-binary-badge]")).toHaveText("Binary");
+    await expect(binaryCard.locator('[data-diff-binary-body="assets/pixel.bin"]')).toContainText(
+      "Binary file",
+    );
+
+    // 3. "Expand all" button next to 20-line step button for <=200-line gap.
+    const mediumCard = diffPane.locator('[data-diff-file="src/medium_gap.ts"]');
+    await expect(mediumCard).toBeVisible();
+    const stepExpandBtn = mediumCard.locator('[data-diff-expand="src/medium_gap.ts:1"]');
+    const expandAllBtn = mediumCard.locator('[data-diff-expand-all="src/medium_gap.ts:1"]');
+    await expect(stepExpandBtn).toContainText("Show 20 more lines");
+    await expect(expandAllBtn).toContainText("Expand all (54 lines)");
+    await expandAllBtn.click();
+    await expect(stepExpandBtn).toHaveCount(0);
+    await expect(expandAllBtn).toHaveCount(0);
+    await expect(mediumCard).toContainText("gapLine30");
+
+    // 4. Mode-agnostic inline comment key preserves open comment form + draft across
+    //    Unified <-> Split toggle and narrow (<600px) resize fallback.
+    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+
+    const addedLine = mediumCard.locator(".diff-line.add").first();
+    await addedLine.locator("[data-diff-comment-btn]").click({ force: true });
+    const commentForm = diffPane.locator("[data-diff-comment-form]");
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Keep draft across mode switches");
+
+    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+    await expect(commentForm).toBeVisible();
+    await expect(commentForm.locator("input")).toHaveValue("Keep draft across mode switches");
+
+    // Verify at 1340x870 maximized that the remounted comment form scrolls cleanly above the
+    // floating Compose button so neither "Cancel" nor "Add to prompt" is obscured, and
+    // clicking Cancel closes the form instead of hitting the floating Compose button.
+    const floatingComposeBtn = page.locator("[data-floating-composer-toggle]");
+    await expect(floatingComposeBtn).toBeVisible();
+    const assertCommentActionsHittable = async () => {
+      const addBtn = commentForm.getByRole("button", { name: "Add to prompt" });
+      const cancelBtn = commentForm.getByRole("button", { name: "Cancel" });
+      await expect
+        .poll(async () => {
+          const [addHit, cancelHit] = await Promise.all([
+            addBtn.evaluate((el) => {
+              const r = el.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return !!hit && el.contains(hit);
+            }),
+            cancelBtn.evaluate((el) => {
+              const r = el.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return !!hit && el.contains(hit);
+            }),
+          ]);
+          return addHit && cancelHit;
+        })
+        .toBe(true);
+    };
+    await assertCommentActionsHittable();
+    await commentForm.getByRole("button", { name: "Cancel" }).click();
+    await expect(commentForm).toHaveCount(0);
+    await expect(floatingComposeBtn).toBeVisible();
+
+    // Re-open in Unified and switch to Split to continue draft preservation across narrow/wide resize.
+    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+    await addedLine.locator("[data-diff-comment-btn]").click({ force: true });
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Keep draft across mode switches");
+    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+    await expect(commentForm).toBeVisible();
+    await expect(commentForm.locator("input")).toHaveValue("Keep draft across mode switches");
+    await assertCommentActionsHittable();
+
+    // Narrow viewport triggers auto-Unified fallback while preserving draft.
+    await page.setViewportSize({ width: 760, height: 520 });
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+    await expect(commentForm).toBeVisible();
+    await expect(commentForm.locator("input")).toHaveValue("Keep draft across mode switches");
+    await expect
+      .poll(async () => {
+        const [formBox, scrollerBox] = await Promise.all([
+          commentForm.boundingBox(),
+          diffViewer.boundingBox(),
+        ]);
+        if (!formBox || !scrollerBox) return false;
+        return (
+          formBox.y >= scrollerBox.y - 1 &&
+          formBox.y + formBox.height <= scrollerBox.y + scrollerBox.height + 1 &&
+          formBox.y >= 0 &&
+          formBox.y + formBox.height <= 520
+        );
+      })
+      .toBe(true);
+
+    // Widening restores Split mode while still preserving draft.
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+    await expect(commentForm).toBeVisible();
+    await expect(commentForm.locator("input")).toHaveValue("Keep draft across mode switches");
+
+    await commentForm.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(commentForm).toHaveCount(0);
+
+    // Unmaximize right sidebar to verify reference chip in composer.
+    await page.locator("[data-right-sidebar-zoom]").click();
+    await expect(composer.locator(".chip").first()).toContainText("src/medium_gap.ts");
+
+    // 5. diff_too_large ceiling (>4 MiB) renders clear standalone state and recovers when removed.
+    const hugePath = join(repo.repoDir, "src", "huge_generated.txt");
+    await writeFile(hugePath, `${"x".repeat(1023)}\n`.repeat(4600));
+    await diffPane.getByRole("button", { name: "Compare" }).click();
+
+    const tooLargeBanner = diffPane.locator("[data-diff-too-large]");
+    await expect(tooLargeBanner).toBeVisible({ timeout: 15_000 });
+    await expect(tooLargeBanner).toContainText("Diff too large to display");
+    await expect(tooLargeBanner).toContainText("4.0 MiB");
+
+    await rm(hugePath, { force: true });
+    await diffPane.getByRole("button", { name: "Compare" }).click();
+    await expect(tooLargeBanner).toHaveCount(0);
+    await expect(diffPane.locator('[data-diff-file-item="assets/pixel.bin"]')).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("H4: old-side context comment anchor, same-row Split side switching, and Expand all gap boundaries (1, 20, 21, 200, 201)", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-h4-boundaries-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const runJj = (args: string[], cwd: string, env: NodeJS.ProcessEnv) => {
+    const res = spawnSync("jj", ["--no-pager", ...args], {
+      cwd,
+      env,
+      encoding: "utf8",
+    });
+    if (res.status !== 0) {
+      throw new Error(`jj ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+    }
+  };
+
+  try {
+    repo = await createFixtureRepo();
+
+    // 1. Fixture file with unequal old_line / new_line on a context line:
+    //    inserting a line before line 1 shifts old line 2 to new line 3.
+    const shiftPath = join(repo.repoDir, "src", "shifted_ctx.ts");
+    await writeFile(
+      shiftPath,
+      [
+        "export const line1 = 1;",
+        "export const anchorCtxLine = 2;",
+        "export const line3 = 3;",
+        "export const line4 = 4;",
+        "",
+      ].join("\n"),
+    );
+
+    // 2. Gap boundary fixture files:
+    //    With 3 lines of unified context, editing line 1 and line N produces
+    //    hunk 1 (1..4) and hunk 2 ((N-3)..N), leaving a hidden gap of exactly N - 8 lines.
+    const gapSizes = [1, 20, 21, 200, 201] as const;
+    for (const gapSize of gapSizes) {
+      const total = gapSize + 8;
+      const lines = Array.from(
+        { length: total },
+        (_, idx) => `export const g${gapSize}_line${idx + 1} = ${idx + 1};`,
+      );
+      await writeFile(
+        join(repo.repoDir, "src", `gap_${String(gapSize).padStart(3, "0")}.ts`),
+        `${lines.join("\n")}\n`,
+      );
+    }
+
+    runJj(["commit", "-m", "add shifted_ctx and gap boundary fixtures"], repo.repoDir, repo.jjEnv);
+
+    // Edit shifted_ctx.ts to prepend one line so context line `anchorCtxLine` has old_line=2, new_line=3.
+    await writeFile(
+      shiftPath,
+      [
+        "export const insertedHeader = 0;",
+        "export const line1 = 1;",
+        "export const anchorCtxLine = 2;",
+        "export const line3 = 3;",
+        "export const line4 = 4;",
+        "",
+      ].join("\n"),
+    );
+
+    // Edit first and last line of each gap boundary file.
+    for (const gapSize of gapSizes) {
+      const total = gapSize + 8;
+      const lines = Array.from(
+        { length: total },
+        (_, idx) => `export const g${gapSize}_line${idx + 1} = ${idx + 1};`,
+      );
+      lines[0] = `export const g${gapSize}_line1 = 1001; // edited`;
+      lines[total - 1] = `export const g${gapSize}_line${total} = 2002; // edited`;
+      await writeFile(
+        join(repo.repoDir, "src", `gap_${String(gapSize).padStart(3, "0")}.ts`),
+        `${lines.join("\n")}\n`,
+      );
+    }
+
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0h4bnd-checks",
+        "--title",
+        "H4 Boundary Checks",
+        "--scenario",
+        "file-tools",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    await nextLine(fixture, "pt-sim-fixture");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "H4 Boundary Checks", exact: true }).click();
+    await expect(page.locator("[data-composer]")).toBeVisible();
+
+    await page.locator('[data-open-pane="jj"]').dblclick();
+    const diffPane = page.locator('[data-pane="jj"]');
+    const diffViewer = diffPane.locator("[data-diff-viewer]");
+    await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+
+    // Maximize right sidebar so Split mode has >600px container width.
+    await page.locator("[data-right-sidebar-zoom]").click();
+
+    // A. Verify old-side context anchor (old L2, while new side is L3) is preserved when
+    //    resizing narrow into Unified fallback and submitting the comment there.
+    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+
+    const shiftCard = diffPane.locator('[data-diff-file="src/shifted_ctx.ts"]');
+    await expect(shiftCard).toBeVisible();
+
+    // Confirm the context row has old_line=2 on left and new_line=3 on right.
+    const oldL2Cell = shiftCard.locator(
+      '.diff-split-cell.left.ctx[data-diff-side="old"][data-diff-line="2"]',
+    );
+    await expect(oldL2Cell).toBeVisible();
+    await expect(oldL2Cell).toContainText("anchorCtxLine");
+    const pairedNewL3Cell = shiftCard.locator(
+      '.diff-split-cell.right.ctx[data-diff-side="new"][data-diff-line="3"]',
+    );
+    await expect(pairedNewL3Cell).toContainText("anchorCtxLine");
+
+    // Capture pt-insert-reference events dispatched on window.
+    await page.evaluate(() => {
+      const captured: Array<{ title: string; anchor: string; note: string; text: string }> = [];
+      (window as unknown as Record<string, unknown>).__ptCapturedRefs = captured;
+      window.addEventListener("pt-insert-reference", (ev) => {
+        const detail = (ev as CustomEvent).detail;
+        if (detail?.reference) {
+          captured.push({
+            title: detail.reference.title,
+            anchor: detail.reference.anchor,
+            note: detail.reference.note,
+            text: detail.reference.text,
+          });
+        }
+      });
+    });
+
+    await oldL2Cell.locator("[data-diff-comment-btn]").click({ force: true });
+    const commentForm = shiftCard.locator("[data-diff-comment-form]");
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Preserve old L2 anchor across resize");
+
+    // Resize narrow so DiffViewer falls back to Unified mode while form is open.
+    await page.setViewportSize({ width: 760, height: 520 });
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+    await expect(commentForm).toBeVisible();
+    await expect(commentForm.locator("input")).toHaveValue("Preserve old L2 anchor across resize");
+    await expect(commentForm.locator("input")).toHaveAttribute(
+      "aria-label",
+      /src\/shifted_ctx\.ts \(old L2 · /,
+    );
+    await expect
+      .poll(async () => {
+        const [formBox, scrollerBox] = await Promise.all([
+          commentForm.boundingBox(),
+          diffViewer.boundingBox(),
+        ]);
+        if (!formBox || !scrollerBox) return false;
+        return (
+          formBox.y >= scrollerBox.y - 1 &&
+          formBox.y + formBox.height <= scrollerBox.y + scrollerBox.height + 1 &&
+          formBox.y >= 0 &&
+          formBox.y + formBox.height <= 520
+        );
+      })
+      .toBe(true);
+
+    // Submit while in Unified fallback and assert the exact original old L2 anchor was emitted.
+    await commentForm.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(commentForm).toHaveCount(0);
+
+    const capturedRefs = await page.evaluate(
+      () =>
+        (window as unknown as Record<string, Array<{ title: string; anchor: string; note: string; text: string }>>)
+          .__ptCapturedRefs,
+    );
+    expect(capturedRefs).toHaveLength(1);
+    expect(capturedRefs[0]!.anchor).toContain("src/shifted_ctx.ts old L2");
+    expect(capturedRefs[0]!.title).toContain("src/shifted_ctx.ts (old L2 · ");
+    expect(capturedRefs[0]!.note).toBe("Preserve old L2 anchor across resize");
+    expect(capturedRefs[0]!.text).toContain("anchorCtxLine");
+
+    // Restore wide viewport (back to Split mode) for same-row side-switch and gap boundary checks.
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+
+    // A2. Direct side switch on a Split context row (old L2 -> paired new L3 without closing).
+    await oldL2Cell.locator("[data-diff-comment-btn]").click({ force: true });
+    await expect(commentForm).toBeVisible();
+    const ctxCommentInput = commentForm.locator("input");
+    await expect(ctxCommentInput).toHaveAttribute(
+      "aria-label",
+      /src\/shifted_ctx\.ts \(old L2 · /,
+    );
+    await expect(ctxCommentInput).toBeFocused();
+    await ctxCommentInput.fill("Draft on old L2");
+
+    await pairedNewL3Cell.hover();
+    await pairedNewL3Cell.locator("[data-diff-comment-btn]").click();
+    await expect(commentForm).toBeVisible();
+    await expect(ctxCommentInput).toHaveAttribute(
+      "aria-label",
+      /src\/shifted_ctx\.ts \(new L3 · /,
+    );
+    await expect(ctxCommentInput).toHaveValue("");
+    await expect(ctxCommentInput).toBeFocused();
+    await page.keyboard.type("note: switched to new L3 on context row");
+    await expect(ctxCommentInput).toHaveValue("note: switched to new L3 on context row");
+    await expect(diffPane.locator('[data-active-hunk="true"]')).toHaveCount(0);
+    await commentForm.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(commentForm).toHaveCount(0);
+
+    // A3. Direct side switch on a Split replacement row (old del L1 -> paired new add L1 without closing).
+    const gap1Card = diffPane.locator('[data-diff-file="src/gap_001.ts"]');
+    const gap1ReplaceRow = gap1Card.locator("[data-diff-split-row]").first();
+    const gap1DelCell = gap1ReplaceRow.locator(
+      '.diff-split-cell.left.del[data-diff-side="old"][data-diff-line="1"]',
+    );
+    const gap1AddCell = gap1ReplaceRow.locator(
+      '.diff-split-cell.right.add[data-diff-side="new"][data-diff-line="1"]',
+    );
+    await expect(gap1DelCell).toContainText("g1_line1 = 1;");
+    await expect(gap1AddCell).toContainText("g1_line1 = 1001; // edited");
+
+    const gap1Form = gap1Card.locator("[data-diff-comment-form]");
+    const gap1CommentInput = gap1Form.locator("input");
+    await gap1DelCell.locator("[data-diff-comment-btn]").click({ force: true });
+    await expect(gap1Form).toBeVisible();
+    await expect(gap1CommentInput).toHaveAttribute(
+      "aria-label",
+      /src\/gap_001\.ts \(old L1 · /,
+    );
+    await expect(gap1CommentInput).toBeFocused();
+    await gap1CommentInput.fill("Draft on deleted line");
+
+    await gap1AddCell.hover();
+    await gap1AddCell.locator("[data-diff-comment-btn]").click();
+    await expect(gap1Form).toBeVisible();
+    await expect(gap1CommentInput).toHaveAttribute(
+      "aria-label",
+      /src\/gap_001\.ts \(new L1 · /,
+    );
+    await expect(gap1CommentInput).toHaveValue("");
+    await expect(gap1CommentInput).toBeFocused();
+    await page.keyboard.type("note: switched to new L1 on replacement row");
+    await expect(gap1CommentInput).toHaveValue("note: switched to new L1 on replacement row");
+    await expect(diffPane.locator('[data-active-hunk="true"]')).toHaveCount(0);
+    await gap1Form.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(gap1Form).toHaveCount(0);
+
+    const allCapturedRefs = await page.evaluate(
+      () =>
+        (window as unknown as Record<string, Array<{ title: string; anchor: string; note: string; text: string }>>)
+          .__ptCapturedRefs,
+    );
+    expect(allCapturedRefs).toHaveLength(3);
+    expect(allCapturedRefs[1]!.anchor).toContain("src/shifted_ctx.ts new L3");
+    expect(allCapturedRefs[1]!.title).toContain("src/shifted_ctx.ts (new L3 · ");
+    expect(allCapturedRefs[1]!.note).toBe("note: switched to new L3 on context row");
+    expect(allCapturedRefs[1]!.text).toContain("anchorCtxLine");
+
+    expect(allCapturedRefs[2]!.anchor).toContain("src/gap_001.ts new L1");
+    expect(allCapturedRefs[2]!.title).toContain("src/gap_001.ts (new L1 · ");
+    expect(allCapturedRefs[2]!.note).toBe("note: switched to new L1 on replacement row");
+    expect(allCapturedRefs[2]!.text).toContain("g1_line1 = 1001; // edited");
+    expect(allCapturedRefs[2]!.text).not.toContain("g1_line1 = 1;");
+
+    // B. Verify Expand all boundaries for gaps of 1, 20, 21, 200, and 201 lines.
+    // Gap 1: only "Expand all (1 line)" (no 20-line step button), expands in one click.
+    await expect(gap1Card.locator('[data-diff-expand="src/gap_001.ts:1"]')).toHaveCount(0);
+    const gap1All = gap1Card.locator('[data-diff-expand-all="src/gap_001.ts:1"]');
+    await expect(gap1All).toHaveText("Expand all (1 line)");
+    await gap1All.click();
+    await expect(gap1All).toHaveCount(0);
+    await expect(gap1Card).toContainText("g1_line5");
+
+    // Gap 20: only "Expand all (20 lines)" (no 20-line step button), expands in one click.
+    const gap20Card = diffPane.locator('[data-diff-file="src/gap_020.ts"]');
+    await expect(gap20Card.locator('[data-diff-expand="src/gap_020.ts:1"]')).toHaveCount(0);
+    const gap20All = gap20Card.locator('[data-diff-expand-all="src/gap_020.ts:1"]');
+    await expect(gap20All).toHaveText("Expand all (20 lines)");
+    await gap20All.click();
+    await expect(gap20All).toHaveCount(0);
+    await expect(gap20Card).toContainText("g20_line14");
+
+    // Gap 21: both "Show 20 more lines" and "Expand all (21 lines)".
+    const gap21Card = diffPane.locator('[data-diff-file="src/gap_021.ts"]');
+    await expect(gap21Card.locator('[data-diff-expand="src/gap_021.ts:1"]')).toHaveText(
+      "Show 20 more lines",
+    );
+    await expect(gap21Card.locator('[data-diff-expand-all="src/gap_021.ts:1"]')).toHaveText(
+      "Expand all (21 lines)",
+    );
+
+    // Gap 200: both "Show 20 more lines" and "Expand all (200 lines)".
+    const gap200Card = diffPane.locator('[data-diff-file="src/gap_200.ts"]');
+    await expect(gap200Card.locator('[data-diff-expand="src/gap_200.ts:1"]')).toHaveText(
+      "Show 20 more lines",
+    );
+    await expect(gap200Card.locator('[data-diff-expand-all="src/gap_200.ts:1"]')).toHaveText(
+      "Expand all (200 lines)",
+    );
+
+    // Gap 201: only "Show 20 more lines" (no "Expand all" button).
+    const gap201Card = diffPane.locator('[data-diff-file="src/gap_201.ts"]');
+    await expect(gap201Card.locator('[data-diff-expand="src/gap_201.ts:1"]')).toHaveText(
+      "Show 20 more lines",
+    );
+    await expect(gap201Card.locator('[data-diff-expand-all="src/gap_201.ts:1"]')).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   } finally {

@@ -53,6 +53,24 @@ pub trait SshRunner: Send + Sync {
         command: &'a str,
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>>;
 
+    fn run_command_bounded<'a>(
+        &'a self,
+        alias: &'a str,
+        command: &'a str,
+        max_stdout_bytes: usize,
+    ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+        Box::pin(async move {
+            let output = self.run_command(alias, command).await?;
+            if output.stdout.len() > max_stdout_bytes {
+                return Err(FleetError::DiffTooLarge {
+                    bytes: output.stdout.len(),
+                    limit_bytes: max_stdout_bytes,
+                });
+            }
+            Ok(output)
+        })
+    }
+
     fn open_tunnel<'a>(
         &'a self,
         alias: &'a str,
@@ -142,6 +160,24 @@ impl AsyncWrite for SystemTunnel {
     }
 }
 
+pub(crate) async fn run_ssh_command_bounded(
+    ssh_bin: &std::path::Path,
+    alias: &str,
+    command: &str,
+    max_stdout_bytes: usize,
+) -> Result<SshOutput, FleetError> {
+    validate_ssh_alias(alias)?;
+    let mut cmd = tokio::process::Command::new(ssh_bin);
+    apply_augmented_path(&mut cmd);
+    cmd.args(["-o", "BatchMode=yes", alias, command]);
+    let output = crate::jj::run_command_stdout_bounded(&mut cmd, "ssh", max_stdout_bytes).await?;
+    Ok(SshOutput {
+        status: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
 /// Default runner that spawns the system `ssh` client in `BatchMode=yes`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSshRunner;
@@ -166,6 +202,23 @@ impl SshRunner for SystemSshRunner {
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             })
+        })
+    }
+
+    fn run_command_bounded<'a>(
+        &'a self,
+        alias: &'a str,
+        command: &'a str,
+        max_stdout_bytes: usize,
+    ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+        Box::pin(async move {
+            run_ssh_command_bounded(
+                std::path::Path::new("ssh"),
+                alias,
+                command,
+                max_stdout_bytes,
+            )
+            .await
         })
     }
 

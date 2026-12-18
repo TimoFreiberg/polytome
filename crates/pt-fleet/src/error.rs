@@ -28,4 +28,6 @@ pub enum FleetError {
     Spawn(String),
     #[error("ssh error: {0}")]
     Ssh(String),
+    #[error("diff output exceeds size limit ({bytes} bytes > {limit_bytes} bytes)")]
+    DiffTooLarge { bytes: usize, limit_bytes: usize },
 }

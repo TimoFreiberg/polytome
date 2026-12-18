@@ -2387,7 +2387,7 @@ input.jj-rev-input,
   font-size: 12px;
 }
 .workbench[data-workbench-layout="full"] .diff-viewer {
-  padding-bottom: 64px;
+  padding-bottom: 84px;
 }
 @media (max-width: 900px) {
   .workbench[data-workbench-layout="full"] {
@@ -2406,7 +2406,7 @@ input.jj-rev-input,
     box-shadow: none;
   }
   .workbench[data-workbench-layout="full"] .diff-viewer {
-    padding-bottom: 12px;
+    padding-bottom: 24px;
   }
   .diff-viewer { padding-top: 4px; }
   .diff-file-list { max-height: 92px; }
@@ -2492,6 +2492,32 @@ input.jj-rev-input,
 .diff-file-chevron svg.lucide { width: 14px; height: 14px; }
 .diff-file-path { flex: 1; min-width: 0; font-weight: 500; }
 .diff-file-body { padding: 0; }
+.diff-binary-badge {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--rail);
+  color: var(--mut);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.diff-binary-body {
+  padding: 10px 14px;
+  font-size: 12px;
+}
+.diff-more-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--box);
+  font-size: 12px;
+}
 .document .diff-file-body pre.diff-hunk {
   margin: 0;
   padding: 6px 0;
@@ -2599,8 +2625,13 @@ input.jj-rev-input,
   border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   background: color-mix(in srgb, var(--rail) 75%, transparent);
 }
+.diff-expand-actions {
+  display: flex;
+  align-items: stretch;
+}
 .diff-expand-bar {
   display: flex;
+  flex: 1;
   align-items: center;
   justify-content: center;
   gap: 6px;
@@ -2611,6 +2642,12 @@ input.jj-rev-input,
   background: transparent;
   color: var(--diff-hunk);
   font-size: 11.5px;
+}
+.diff-expand-bar + .diff-expand-bar.diff-expand-all {
+  flex: none;
+  width: auto;
+  padding: 4px 12px;
+  border-left: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
 }
 .diff-expand-bar:hover:not(:disabled) {
   background: color-mix(in srgb, var(--diff-hunk) 10%, transparent);

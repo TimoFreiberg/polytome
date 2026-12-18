@@ -920,6 +920,8 @@ pub struct JjDiffFile {
     pub status: DiffFileStatus,
     pub additions: u32,
     pub deletions: u32,
+    #[serde(default)]
+    pub is_binary: bool,
     pub hunks: Vec<JjDiffHunk>,
 }
 

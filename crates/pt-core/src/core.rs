@@ -570,6 +570,22 @@ fn fleet_error_to_rpc(error: FleetError) -> RpcError {
         }
         FleetError::Spawn(message) => rpc_error("spawn_failed", message),
         FleetError::Ssh(message) => rpc_error("ssh_error", message),
+        FleetError::DiffTooLarge { bytes, limit_bytes } => {
+            let limit_mib = limit_bytes as f64 / (1024.0 * 1024.0);
+            let bytes_mib = bytes as f64 / (1024.0 * 1024.0);
+            RpcError {
+                code: "diff_too_large".to_string(),
+                message: format!(
+                    "Diff exceeds the {limit_mib:.1} MiB display limit ({bytes_mib:.1} MiB+)."
+                ),
+                http_status: None,
+                retryable: Some(false),
+                raw: Some(json!({
+                    "bytes": bytes,
+                    "limit_bytes": limit_bytes,
+                })),
+            }
+        }
         FleetError::Io(error) => rpc_error("io_error", error.to_string()),
         FleetError::Json(error) => rpc_error("json_error", error.to_string()),
     }

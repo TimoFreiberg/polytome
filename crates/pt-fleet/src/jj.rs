@@ -11,6 +11,10 @@ use pt_bridge::{
 /// Maximum number of lines returned by a single `jj_file_lines` request.
 pub const MAX_JJ_FILE_LINES_PER_REQUEST: u32 = 200;
 
+/// Maximum diff stdout size (4 MiB) before returning `FleetError::DiffTooLarge`.
+pub const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DIFF_STDERR_BYTES: usize = 256 * 1024;
+
 /// Git's well-known empty tree SHA-1, used when JJ's virtual root commit (`0000...`) is the diff base.
 const GIT_EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -438,6 +442,7 @@ struct FileBuilder {
     status: Option<DiffFileStatus>,
     additions: u32,
     deletions: u32,
+    is_binary: bool,
     hunks: Vec<JjDiffHunk>,
 }
 
@@ -471,6 +476,7 @@ fn flush_file(
             status,
             additions: builder.additions,
             deletions: builder.deletions,
+            is_binary: builder.is_binary,
             hunks: builder.hunks,
         });
     }
@@ -602,6 +608,10 @@ pub fn parse_git_unified_diff(spec_label: impl Into<String>, raw_diff: &str) -> 
         } else if let Some(new) = line.strip_prefix("copy to ") {
             file.path = decode_git_path(new.trim());
             file.status = Some(DiffFileStatus::Renamed);
+        } else if (line.starts_with("Binary files ") && line.ends_with(" differ"))
+            || line == "GIT binary patch"
+        {
+            file.is_binary = true;
         } else if let Some(path_part) = line.strip_prefix("--- ") {
             let path = decode_git_path(path_part.trim());
             if path == "/dev/null" {
@@ -667,6 +677,94 @@ fn working_copy_diff_mode(spec: &JjDiffSpec) -> Option<WorkingCopyDiffMode> {
     }
 }
 
+pub(crate) async fn run_command_stdout_bounded(
+    command: &mut tokio::process::Command,
+    label: &str,
+    max_stdout_bytes: usize,
+) -> Result<std::process::Output, FleetError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| FleetError::Spawn(format!("{label}: {error}")))?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| FleetError::Spawn(format!("{label}: stdout pipe unavailable")))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| FleetError::Spawn(format!("{label}: stderr pipe unavailable")))?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut stderr = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stderr_pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stderr.len() < MAX_DIFF_STDERR_BYTES {
+                        let remaining = MAX_DIFF_STDERR_BYTES - stderr.len();
+                        stderr.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        stderr
+    });
+
+    let mut stdout = Vec::new();
+    let mut chunk = [0u8; 32 * 1024];
+    let mut total_read: usize = 0;
+    let mut exceeded = false;
+    loop {
+        match stdout_pipe.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                total_read = total_read.saturating_add(n);
+                if total_read > max_stdout_bytes {
+                    exceeded = true;
+                    break;
+                }
+                stdout.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) => {
+                stderr_task.abort();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(FleetError::Io(err));
+            }
+        }
+    }
+
+    if exceeded {
+        drop(stdout_pipe);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        stderr_task.abort();
+        return Err(FleetError::DiffTooLarge {
+            bytes: total_read,
+            limit_bytes: max_stdout_bytes,
+        });
+    }
+
+    let status = child.wait().await.map_err(FleetError::Io)?;
+    let stderr = stderr_task.await.unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 async fn run_jj_ro(repo_path: &Path, args: &[String]) -> Result<std::process::Output, FleetError> {
     let jj_bin = resolve_executable(Path::new("jj"), "jj");
     let mut command = tokio::process::Command::new(&jj_bin);
@@ -677,6 +775,18 @@ async fn run_jj_ro(repo_path: &Path, args: &[String]) -> Result<std::process::Ou
         .output()
         .await
         .map_err(|error| FleetError::Spawn(format!("jj: {error}")))
+}
+
+async fn run_jj_ro_bounded(
+    repo_path: &Path,
+    args: &[String],
+    max_stdout_bytes: usize,
+) -> Result<std::process::Output, FleetError> {
+    let jj_bin = resolve_executable(Path::new("jj"), "jj");
+    let mut command = tokio::process::Command::new(&jj_bin);
+    apply_augmented_path(&mut command);
+    command.args(args).current_dir(repo_path);
+    run_command_stdout_bounded(&mut command, "jj", max_stdout_bytes).await
 }
 
 fn git_command_failed(args: &[&str], out: &std::process::Output) -> FleetError {
@@ -752,6 +862,8 @@ async fn is_full_sparse_working_copy(repo_path: &Path, repo_str: &str) -> Result
     Ok(stdout == ".\n" || stdout == ".\r\n" || stdout == ".")
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn run_isolated_working_copy_git_diff_with_bin(
     git_bin: &Path,
     repo_path: &Path,
@@ -760,6 +872,30 @@ async fn run_isolated_working_copy_git_diff_with_bin(
     wc_snapshot_oid: &str,
     reverse: bool,
     paths: Option<&[String]>,
+) -> Result<String, FleetError> {
+    run_isolated_working_copy_git_diff_with_limit(
+        git_bin,
+        repo_path,
+        real_git_dir,
+        base_oid,
+        wc_snapshot_oid,
+        reverse,
+        paths,
+        MAX_DIFF_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_isolated_working_copy_git_diff_with_limit(
+    git_bin: &Path,
+    repo_path: &Path,
+    real_git_dir: &Path,
+    base_oid: &str,
+    wc_snapshot_oid: &str,
+    reverse: bool,
+    paths: Option<&[String]>,
+    max_diff_bytes: usize,
 ) -> Result<String, FleetError> {
     // Diff `base_oid` against the live working tree (seeded from `wc_snapshot_oid`, i.e. `@`,
     // NOT `base_oid`) using a fully isolated temp GIT_DIR (empty config, alternates pointing
@@ -824,7 +960,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
 
     let mut attr_config = std::ffi::OsString::from("core.attributesFile=");
     attr_config.push(temp_attributes.as_os_str());
-    let run_git = |git_args: &[&str]| {
+    let build_git_cmd = |git_args: &[&str]| {
         let mut cmd = tokio::process::Command::new(git_bin);
         apply_augmented_path(&mut cmd);
         cmd.arg("-c")
@@ -844,8 +980,12 @@ async fn run_isolated_working_copy_git_diff_with_bin(
             .env("GIT_INDEX_FILE", &tmp_index)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .current_dir(repo_path)
-            .output()
+            .current_dir(repo_path);
+        cmd
+    };
+    let run_git = |git_args: &[&str]| {
+        let mut cmd = build_git_cmd(git_args);
+        async move { cmd.output().await }
     };
 
     // Discover nested JJ workspaces so `git add -A` excludes them via `:(top,literal,exclude)`
@@ -977,9 +1117,8 @@ async fn run_isolated_working_copy_git_diff_with_bin(
         diff_args.push(":(exclude).jj");
     }
 
-    let diff_out = run_git(&diff_args)
-        .await
-        .map_err(|err| FleetError::Spawn(format!("git: {err}")))?;
+    let mut diff_cmd = build_git_cmd(&diff_args);
+    let diff_out = run_command_stdout_bounded(&mut diff_cmd, "git", max_diff_bytes).await?;
     if !diff_out.status.success() {
         return Err(git_command_failed(&diff_args, &diff_out));
     }
@@ -1035,6 +1174,7 @@ async fn try_readonly_working_copy_git_diff(
     other_rev: &str,
     reverse: bool,
     paths: Option<&[String]>,
+    max_diff_bytes: usize,
 ) -> Result<Option<String>, FleetError> {
     // 1. Resolve both the comparison endpoint (`other_rev`) and the current workspace
     //    snapshot (`@`) without snapshotting the working copy.
@@ -1081,7 +1221,7 @@ async fn try_readonly_working_copy_git_diff(
     // 3. Once a Git backend is confirmed, any staging/diff failure surfaces directly as an error
     //    rather than silently falling back to a stale JJ snapshot.
     let git_bin = resolve_executable(Path::new("git"), "git");
-    let raw = run_isolated_working_copy_git_diff_with_bin(
+    let raw = run_isolated_working_copy_git_diff_with_limit(
         &git_bin,
         repo_path,
         Path::new(&git_dir),
@@ -1089,6 +1229,7 @@ async fn try_readonly_working_copy_git_diff(
         &wc_snapshot_oid,
         reverse,
         paths,
+        max_diff_bytes,
     )
     .await?;
     Ok(Some(raw))
@@ -1130,6 +1271,15 @@ pub async fn get_jj_diff(
     spec: &JjDiffSpec,
     paths: Option<&[String]>,
 ) -> Result<JjDiffDocument, FleetError> {
+    get_jj_diff_with_limit(repo_cwd, spec, paths, MAX_DIFF_BYTES).await
+}
+
+async fn get_jj_diff_with_limit(
+    repo_cwd: impl AsRef<Path>,
+    spec: &JjDiffSpec,
+    paths: Option<&[String]>,
+    max_diff_bytes: usize,
+) -> Result<JjDiffDocument, FleetError> {
     let repo_path = repo_cwd.as_ref();
     let repo_str = repo_path
         .to_str()
@@ -1147,6 +1297,7 @@ pub async fn get_jj_diff(
                 &from_rev,
                 false,
                 paths,
+                max_diff_bytes,
             )
             .await?
             {
@@ -1160,6 +1311,7 @@ pub async fn get_jj_diff(
                 &to_rev,
                 true,
                 paths,
+                max_diff_bytes,
             )
             .await?
             {
@@ -1168,7 +1320,7 @@ pub async fn get_jj_diff(
         }
         None => {}
     }
-    let output = run_jj_ro(repo_path, &args).await?;
+    let output = run_jj_ro_bounded(repo_path, &args, max_diff_bytes).await?;
     if !output.status.success() {
         return Err(FleetError::CommandFailed {
             command: format!("jj {}", args.join(" ")),
@@ -1191,14 +1343,43 @@ pub async fn get_jj_diff_remote(
     spec: &JjDiffSpec,
     paths: Option<&[String]>,
 ) -> Result<JjDiffDocument, FleetError> {
+    get_jj_diff_remote_with_limit(
+        runner,
+        alias,
+        repo_cwd,
+        workspace,
+        spec,
+        paths,
+        MAX_DIFF_BYTES,
+    )
+    .await
+}
+
+async fn get_jj_diff_remote_with_limit(
+    runner: &dyn SshRunner,
+    alias: &str,
+    repo_cwd: &str,
+    workspace: Option<&str>,
+    spec: &JjDiffSpec,
+    paths: Option<&[String]>,
+    max_diff_bytes: usize,
+) -> Result<JjDiffDocument, FleetError> {
     let sub_args = build_diff_subcommand_args(spec, paths)?;
     let command = build_remote_jj_command(repo_cwd, workspace, &sub_args)?;
-    let output = runner.run_command(alias, &command).await?;
+    let output = runner
+        .run_command_bounded(alias, &command, max_diff_bytes)
+        .await?;
     if output.status != Some(0) {
         return Err(FleetError::CommandFailed {
             command: format!("ssh {alias} jj diff"),
             status: output.status,
             stderr: output.stderr.trim().to_string(),
+        });
+    }
+    if output.stdout.len() > max_diff_bytes {
+        return Err(FleetError::DiffTooLarge {
+            bytes: output.stdout.len(),
+            limit_bytes: max_diff_bytes,
         });
     }
     let mut doc = parse_git_unified_diff(snapshot_spec_label(spec), &output.stdout);
@@ -1667,6 +1848,257 @@ mod tests {
             std::fs::read_to_string(&sentinel).expect("read sentinel"),
             "do-not-touch",
             "sentinel file inside pre-existing directory must remain untouched"
+        );
+    }
+
+    #[test]
+    fn parse_git_unified_diff_detects_binary_files_and_git_binary_patch() {
+        let raw = "\
+diff --git a/assets/logo.png b/assets/logo.png
+new file mode 100644
+index 0000000..1111111
+Binary files /dev/null and b/assets/logo.png differ
+diff --git a/assets/icon.ico b/assets/icon.ico
+index 2222222..3333333 100644
+GIT binary patch
+literal 4
+LcmZQzU|<0R00031
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/app.ts b/src/app.ts
+index 4444444..5555555 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1,1 +1,1 @@
+-const oldVal = 1;
++const newVal = 2;
+";
+        let doc = parse_git_unified_diff("working copy (@)", raw);
+        assert_eq!(doc.files.len(), 3);
+
+        let logo = &doc.files[0];
+        assert_eq!(logo.path, "assets/logo.png");
+        assert_eq!(logo.status, DiffFileStatus::Added);
+        assert!(logo.is_binary, "Binary files ... differ must set is_binary");
+        assert!(logo.hunks.is_empty());
+
+        let icon = &doc.files[1];
+        assert_eq!(icon.path, "assets/icon.ico");
+        assert_eq!(icon.status, DiffFileStatus::Modified);
+        assert!(icon.is_binary, "GIT binary patch must set is_binary");
+        assert!(icon.hunks.is_empty());
+
+        let text = &doc.files[2];
+        assert_eq!(text.path, "src/app.ts");
+        assert!(!text.is_binary, "text diff must have is_binary=false");
+        assert_eq!(text.additions, 1);
+        assert_eq!(text.deletions, 1);
+    }
+
+    #[tokio::test]
+    async fn remote_diff_enforces_byte_ceiling() {
+        struct LargeStdoutRunner(String);
+
+        impl SshRunner for LargeStdoutRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                let stdout = self.0.clone();
+                Box::pin(async move {
+                    Ok(SshOutput {
+                        status: Some(0),
+                        stdout,
+                        stderr: String::new(),
+                    })
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::InvalidArgument("stub".to_string())) })
+            }
+        }
+
+        let runner = LargeStdoutRunner("x".repeat(2048));
+        let err = get_jj_diff_remote_with_limit(
+            &runner,
+            "remote-box",
+            "/srv/repo",
+            None,
+            &JjDiffSpec::WorkingCopy,
+            None,
+            1024,
+        )
+        .await
+        .expect_err("expected DiffTooLarge when remote diff exceeds limit");
+        match err {
+            FleetError::DiffTooLarge { bytes, limit_bytes } => {
+                assert_eq!(bytes, 2048);
+                assert_eq!(limit_bytes, 1024);
+            }
+            other => panic!("expected FleetError::DiffTooLarge, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_git_diff_enforces_bounded_stdout_ceiling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDiffDir::new().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let real_git_objects = temp.path().join("real-git").join("objects");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        std::fs::create_dir_all(&real_git_objects).expect("real objects dir");
+        let real_git_dir = temp.path().join("real-git");
+
+        let stub = temp.path().join("huge-diff-git");
+        let script = format!(
+            "#!/bin/sh\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -c) shift 2 ;;\n\
+                 *) break ;;\n\
+               esac\n\
+             done\n\
+             subcmd=\"$1\"\n\
+             if [ \"$subcmd\" = \"write-tree\" ]; then\n\
+               echo \"{GIT_EMPTY_TREE_OID}\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$subcmd\" = \"diff\" ]; then\n\
+               head -c 65536 /dev/zero | tr '\\0' 'a'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n"
+        );
+        std::fs::write(&stub, script).expect("write stub git");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub git");
+
+        let err = run_isolated_working_copy_git_diff_with_limit(
+            &stub,
+            &repo,
+            &real_git_dir,
+            GIT_EMPTY_TREE_OID,
+            GIT_EMPTY_TREE_OID,
+            false,
+            None,
+            1024,
+        )
+        .await
+        .expect_err("expected DiffTooLarge when git diff stdout exceeds limit");
+        match err {
+            FleetError::DiffTooLarge { bytes, limit_bytes } => {
+                assert!(bytes > 1024, "expected observed bytes > 1024, got {bytes}");
+                assert_eq!(limit_bytes, 1024);
+            }
+            other => panic!("expected FleetError::DiffTooLarge, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_ssh_diff_streams_and_terminates_child_on_byte_ceiling() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        struct ScriptSshRunner(PathBuf);
+
+        impl SshRunner for ScriptSshRunner {
+            fn run_command<'a>(
+                &'a self,
+                _alias: &'a str,
+                _command: &'a str,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                Box::pin(async {
+                    panic!("get_jj_diff_remote_with_limit must use run_command_bounded");
+                })
+            }
+
+            fn run_command_bounded<'a>(
+                &'a self,
+                alias: &'a str,
+                command: &'a str,
+                max_stdout_bytes: usize,
+            ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+                let bin = self.0.clone();
+                Box::pin(async move {
+                    crate::ssh::run_ssh_command_bounded(&bin, alias, command, max_stdout_bytes)
+                        .await
+                })
+            }
+
+            fn open_tunnel<'a>(
+                &'a self,
+                _alias: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<Box<dyn TunnelStream>, FleetError>> {
+                Box::pin(async { Err(FleetError::InvalidArgument("stub".to_string())) })
+            }
+        }
+
+        let temp = TempDiffDir::new().expect("temp dir");
+        let pid_file = temp.path().join("ssh.pid");
+        let fake_ssh = temp.path().join("fake-ssh");
+        let chunk = "a".repeat(256);
+        let script = format!(
+            "#!/bin/sh\n\
+             echo $$ > '{}'\n\
+             printf 'stderr noise\\n' >&2\n\
+             while :; do\n\
+               printf '{chunk}\\n'\n\
+             done\n",
+            pid_file.display()
+        );
+        std::fs::write(&fake_ssh, script).expect("write fake ssh");
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ssh");
+
+        let runner = ScriptSshRunner(fake_ssh);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            get_jj_diff_remote_with_limit(
+                &runner,
+                "remote-box",
+                "/srv/repo",
+                None,
+                &JjDiffSpec::WorkingCopy,
+                None,
+                1024,
+            ),
+        )
+        .await
+        .expect("bounded remote SSH diff must return promptly instead of hanging");
+
+        match res.expect_err("expected DiffTooLarge when remote SSH stdout exceeds limit") {
+            FleetError::DiffTooLarge { bytes, limit_bytes } => {
+                assert!(bytes > 1024, "expected observed bytes > 1024, got {bytes}");
+                assert_eq!(limit_bytes, 1024);
+            }
+            other => panic!("expected FleetError::DiffTooLarge, got {other:?}"),
+        }
+
+        let pid_str = std::fs::read_to_string(&pid_file)
+            .expect("fake ssh should have written its pid")
+            .trim()
+            .to_string();
+        assert!(!pid_str.is_empty(), "pid file must not be empty");
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid_str])
+            .status()
+            .expect("run kill -0")
+            .success();
+        assert!(
+            !alive,
+            "fake ssh child pid {pid_str} must be terminated and reaped after exceeding limit"
         );
     }
 }

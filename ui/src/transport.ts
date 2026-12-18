@@ -108,9 +108,23 @@ export function openExternalUrl(url: string) {
   }
   window.open(url, "_blank", "noopener,noreferrer");
 }
+export class RpcCallError extends Error {
+  readonly code: string;
+  readonly raw?: unknown;
+  constructor(code: string, message: string, raw?: unknown) {
+    super(code + " · " + message);
+    this.name = "RpcCallError";
+    this.code = code;
+    this.raw = raw;
+  }
+}
 function unwrap<T>(result: RpcEnvelopeResult<T>) {
   if (!result.ok)
-    throw new Error(result.error.code + " · " + result.error.message);
+    throw new RpcCallError(
+      result.error.code,
+      result.error.message,
+      result.error.raw,
+    );
   return result.data;
 }
 export async function connect(
