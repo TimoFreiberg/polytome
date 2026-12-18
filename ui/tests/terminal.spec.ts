@@ -84,6 +84,40 @@ async function typeInTerminal(page: Page, cmd: string) {
   await page.keyboard.press("Enter");
 }
 
+async function listTerminals(
+  page: Page,
+  sessionKey: string,
+): Promise<Array<{ terminal_id: string }>> {
+  return page.evaluate(async (key) => {
+    const token = sessionStorage.getItem("pt_token");
+    const endpoint = new URL("/api/bridge", location.href);
+    endpoint.protocol = "ws:";
+    if (token) endpoint.searchParams.set("token", token);
+    const ws = new WebSocket(endpoint);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(new Error("ws open failed"));
+      });
+      return await new Promise<Array<{ terminal_id: string }>>((resolve, reject) => {
+        ws.onmessage = (ev) => {
+          const msg = JSON.parse(String(ev.data));
+          if (msg.id !== 1) return;
+          if (!msg.res?.ok) {
+            reject(new Error(msg.res?.error?.message ?? "terminal_list failed"));
+            return;
+          }
+          resolve(msg.res.data?.terminals ?? []);
+        };
+        ws.onerror = () => reject(new Error("ws error"));
+        ws.send(JSON.stringify({ id: 1, req: { type: "terminal_list", session_key: key } }));
+      });
+    } finally {
+      ws.close();
+    }
+  }, sessionKey);
+}
+
 test("Terminal tab: ⌘J round-trip, workspaces switcher, resize, session persistence, 50k burst, and archive teardown", async ({
   page,
 }) => {
@@ -217,6 +251,71 @@ test("Terminal tab: ⌘J round-trip, workspaces switcher, resize, session persis
     stopChild(host);
     stopChild(simAlpha);
     stopChild(simBeta);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("Draft session terminal is closed when draft is discarded", async ({ page }) => {
+  test.setTimeout(60_000);
+  test.skip(!hostBinary, "Set PT_HOST");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-t2-draft-terminal-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  const homeDir = join(runtimeDir, "home");
+  await Promise.all([mkdir(dataDir), mkdir(stateDir), mkdir(homeDir)]);
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    const started = await startHost(stateDir, dataDir, homeDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl);
+
+    // Create a draft session pointed at the temp fixture repo.
+    await page.getByRole("button", { name: "New session" }).first().click();
+    const pickerInput = page.locator("[data-modal-primary]");
+    await expect(pickerInput).toBeVisible({ timeout: 10_000 });
+    await pickerInput.fill(repo.repoDir);
+    await pickerInput.press("Enter");
+
+    // Open Terminal in the draft session and verify it is alive.
+    const terminalLauncher = page.locator('[data-open-pane="terminal"]');
+    await expect(terminalLauncher).toBeVisible({ timeout: 10_000 });
+    await terminalLauncher.click();
+    const pane = page.locator("[data-terminal-pane]");
+    await expect(pane).toBeVisible();
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+
+    const draftKey = await pane.getAttribute("data-terminal-session-key");
+    const draftTermId = await pane.getAttribute("data-terminal-id");
+    expect(draftKey).toMatch(/^new:/);
+    expect(draftTermId).toBeTruthy();
+
+    await typeInTerminal(page, "printf 'DRAFT_TERM_OK\\n'");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("DRAFT_TERM_OK");
+
+    const liveBefore = await listTerminals(page, draftKey!);
+    expect(liveBefore.map((t) => t.terminal_id)).toContain(draftTermId);
+
+    // Discard the draft and assert via terminal_list that 0 live terminals remain for the draft key.
+    const draftRow = page.locator(".session").filter({ hasText: "New conversation" }).first();
+    await draftRow.hover();
+    await page.getByTitle("Archive New conversation").click();
+    await expect(draftRow).toHaveCount(0, { timeout: 10_000 });
+
+    await expect
+      .poll(async () => (await listTerminals(page, draftKey!)).length, { timeout: 10_000 })
+      .toBe(0);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
     await repo?.cleanup();
     await rm(runtimeDir, { recursive: true, force: true });
   }

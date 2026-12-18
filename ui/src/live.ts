@@ -13,6 +13,10 @@ import type {
 } from "./bridge-contract";
 import type { ArchiveSessionResponse } from "./responses";
 import { connect, setExternalOpener, type Rpc } from "./transport";
+import {
+  disposeSessionTerminal,
+  pruneSessionTerminals,
+} from "./TerminalPane";
 import { applyKeyOverrides, setKeySync } from "./keys";
 import {
   cloneDraftBasePayload,
@@ -433,6 +437,16 @@ export async function live(): Promise<Live> {
   const replace = (id: string, v: SessionViewSnapshot) =>
     set(id, reconcile(v, { key: null, merge: true }));
   let rpcRef: Rpc | undefined;
+  let readDraftIds = (): string[] => [];
+  const pruneStaleSessionTerminals = () => {
+    const retained = new Set<string>();
+    for (const s of rows.sessions) retained.add(s.session_key);
+    for (const a of rows.archive) retained.add(a.session_key);
+    for (const id of readDraftIds()) retained.add(id);
+    for (const id of pendingArchives.keys()) retained.add(id);
+    for (const id of stoppingArchives.keys()) retained.add(id);
+    pruneSessionTerminals(retained, rpcRef);
+  };
   let notificationFocusCb: ((sessionId: string) => void) | undefined;
   const notifiedTags = new Set<string>();
   const prevSessionActivity = new Map<
@@ -788,6 +802,7 @@ export async function live(): Promise<Live> {
             }
           });
           notifyArchiveSettled(settled);
+          pruneStaleSessionTerminals();
         });
 
         const subPromise =
@@ -852,6 +867,7 @@ export async function live(): Promise<Live> {
       update("sessions", reconcile(fleet.sessions, { key: "session_key" }));
       update("archive", fleet.archive);
       notifyArchiveSettled(fleet.settled);
+      pruneStaleSessionTerminals();
       return;
     }
     if (e.type === "prompt_acknowledged") {
@@ -914,6 +930,7 @@ export async function live(): Promise<Live> {
       (draftPayloadHasContent(d.id).nonEmpty || !!d.explicitTitle),
   );
   const [drafts, setDrafts] = createSignal<RuntimeDraftSession[]>(initialDrafts);
+  readDraftIds = () => drafts().map((d) => d.id);
   function persistDraftSessions(list: RuntimeDraftSession[] = drafts()) {
     const clean: StoredDraftSession[] = list
       .filter((d) => draftPayloadHasContent(d.id).nonEmpty || !!d.explicitTitle)
@@ -1104,6 +1121,7 @@ export async function live(): Promise<Live> {
     if (!info.nonEmpty) {
       const next = drafts().filter((d) => d.id !== draftId);
       setDrafts(next);
+      disposeSessionTerminal(draftId, call);
       removeDraftStorage(draftId);
       persistDraftSessions(next);
     } else {
@@ -1306,6 +1324,7 @@ export async function live(): Promise<Live> {
 
       // Remove the lazy draft row from live drafts() and notify Shell (only transitions active view if still viewing draftId!).
       setDrafts((prev) => prev.filter((d) => d.id !== draftId));
+      disposeSessionTerminal(draftId, call);
       promotedCb?.(draftId, realKey);
 
       if (configError) {
@@ -1501,6 +1520,7 @@ export async function live(): Promise<Live> {
         if (draft && draft.launching) throw Error("Session is still starting.");
         const next = drafts().filter((d) => d.id !== id);
         setDrafts(next);
+        disposeSessionTerminal(id, call);
         removeDraftStorage(id);
         persistDraftSessions(next);
         return "stopped";
@@ -1604,6 +1624,7 @@ export async function live(): Promise<Live> {
               ? archive
               : [...archive.filter((x) => x.session_key !== id), obs.entry],
           );
+          pruneStaleSessionTerminals();
           return "stopped";
         }
         // obs.state === "stopping": fall through to register this exact token in stoppingArchives.
@@ -1631,6 +1652,7 @@ export async function live(): Promise<Live> {
           !incomingKeys.has(x.session_key),
       );
       update("archive", [...keptPending, ...incoming]);
+      pruneStaleSessionTerminals();
       if (entry.archived.stop_outcome === "stopping") {
         stoppingArchives.set(id, {
           undoToken: entry.archived.undo_token,
@@ -1654,6 +1676,7 @@ export async function live(): Promise<Live> {
         sessions: r.sessions.filter((s) => !pendingArchives.has(s.session_key)),
         archive: r.archived_recent,
       });
+      pruneStaleSessionTerminals();
     },
     start: async (path, host) => {
       const result = await call({

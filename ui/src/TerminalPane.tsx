@@ -15,6 +15,7 @@ import type { Pane } from "./model";
 import {
   decodeStreamBytes,
   subscribeStream,
+  type Rpc,
   type StreamSubscription,
 } from "./transport";
 import {
@@ -52,11 +53,37 @@ interface SessionTerminalEntry {
   streamSub: StreamSubscription | null;
   generation: number;
   client: Live;
+  disposeRoot: () => void;
 }
 
 type TerminalViewportEl = HTMLDivElement & { __ptGetTerminalText?: () => string };
 
 const sessionTerminals = new Map<string, SessionTerminalEntry>();
+
+export function disposeSessionTerminal(sessionKey: string, rpc?: Rpc) {
+  const entry = sessionTerminals.get(sessionKey);
+  if (!entry) return;
+  sessionTerminals.delete(sessionKey);
+  entry.generation += 1;
+  entry.streamSub?.unsubscribe();
+  entry.streamSub = null;
+  const tid = entry.terminalId();
+  entry.setTerminalId(null);
+  if (tid) {
+    const call = rpc ?? entry.client.call;
+    void call({ type: "terminal_close", terminal_id: tid }).catch(() => {});
+  }
+  entry.handle.dispose();
+  entry.disposeRoot();
+}
+
+export function pruneSessionTerminals(retainedKeys: Set<string>, rpc?: Rpc) {
+  for (const key of [...sessionTerminals.keys()]) {
+    if (!retainedKeys.has(key)) {
+      disposeSessionTerminal(key, rpc);
+    }
+  }
+}
 
 function targetMeta(client: Live, sessionKey: string) {
   const summary = client.summary(sessionKey);
@@ -77,7 +104,7 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
     existing.client = client;
     return existing;
   }
-  const entry = createRoot(() => {
+  const entry = createRoot((disposeRoot) => {
     const [status, setStatus] = createSignal<TerminalStatus>("idle");
     const [terminalId, setTerminalId] = createSignal<string | null>(null);
     const [cwd, setCwd] = createSignal("");
@@ -91,7 +118,7 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
       sessionKey, handle, status, setStatus, terminalId, setTerminalId,
       cwd, setCwd, resolvedCwd, setResolvedCwd, cols, setCols, rows, setRows,
       closedReason, setClosedReason, errorDetail, setErrorDetail,
-      streamSub: null, generation: 0, client,
+      streamSub: null, generation: 0, client, disposeRoot,
     };
     handle.onData((data) => {
       const tid = created.terminalId();
@@ -259,6 +286,7 @@ export function TerminalPane(p: { client: Live; view: SessionViewSnapshot; pane:
     <div
       class="terminal-pane"
       data-terminal-pane
+      data-terminal-session-key={sessionKey}
       data-terminal-status={entry.status()}
       data-terminal-id={entry.terminalId() ?? ""}
       data-terminal-cols={entry.cols()}

@@ -149,6 +149,13 @@ export function createTerminalHandle(): TerminalHandle {
     resizeCbs.forEach((cb) => cb({ cols, rows }));
   });
 
+  function unloadWebgl() {
+    if (!webgl) return;
+    const addon = webgl;
+    webgl = null;
+    try { addon.dispose(); } catch { /* ignore */ }
+  }
+
   function tryLoadWebgl() {
     if (webgl || disposed) return;
     try {
@@ -211,8 +218,9 @@ export function createTerminalHandle(): TerminalHandle {
       if (!opened) {
         opened = true;
         term.open(hostEl);
-        tryLoadWebgl();
-      } else if (term.rows > 0) {
+      }
+      tryLoadWebgl();
+      if (term.rows > 0) {
         term.refresh(0, term.rows - 1);
       }
       updateTheme();
@@ -235,6 +243,7 @@ export function createTerminalHandle(): TerminalHandle {
     },
     unmount() {
       stopObservers();
+      unloadWebgl();
       containerEl = null;
       hostEl.remove();
     },
@@ -277,8 +286,7 @@ export function createTerminalHandle(): TerminalHandle {
       resizeCbs.clear();
       dataDisp.dispose();
       resizeDisp.dispose();
-      try { webgl?.dispose(); } catch { /* ignore */ }
-      webgl = null;
+      unloadWebgl();
       hostEl.remove();
       term.dispose();
     },
