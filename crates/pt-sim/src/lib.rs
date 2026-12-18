@@ -102,6 +102,7 @@ pub struct SimConfig {
     pub mcp: Vec<Value>,
     pub plugins: Vec<PluginStatusEntry>,
     pub history: Vec<PublicHistoryItemV1>,
+    pub seeded_turns: Vec<(String, ScriptedTurn)>,
     pub session_starred: bool,
 }
 
@@ -147,6 +148,11 @@ impl SimConfig {
 
     pub fn with_daemon_epoch(mut self, epoch: impl Into<String>) -> Self {
         self.daemon_epoch = Some(epoch.into());
+        self
+    }
+
+    pub fn with_seeded_turn(mut self, user_prompt: impl Into<String>, turn: ScriptedTurn) -> Self {
+        self.seeded_turns.push((user_prompt.into(), turn));
         self
     }
 }
@@ -390,6 +396,45 @@ impl ScriptedInterrogative {
     }
 }
 
+/// One line in a Polytoken v0.10.4 `DiffPreviewContent` (`event-schema.json` / `openapi.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptedDiffPreviewLine {
+    Added(String),
+    Removed(String),
+    Context(String),
+    Hunk { old_start: u32, old_len: u32, new_start: u32, new_len: u32 },
+}
+
+/// Bounded diff preview matching Polytoken v0.10.4 `DiffPreviewContent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptedDiffPreview {
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub new_path: String,
+    pub lines: Vec<ScriptedDiffPreviewLine>,
+    #[serde(default)]
+    pub omitted_line_count: u32,
+}
+
+impl ScriptedDiffPreview {
+    pub fn new(summary: impl Into<String>, new_path: impl Into<String>) -> Self {
+        Self { summary: summary.into(), old_path: None, new_path: new_path.into(), lines: Vec::new(), omitted_line_count: 0 }
+    }
+    pub fn with_old_path(mut self, old_path: impl Into<String>) -> Self { self.old_path = Some(old_path.into()); self }
+    pub fn with_lines(mut self, lines: Vec<ScriptedDiffPreviewLine>) -> Self { self.lines = lines; self }
+    pub fn with_omitted_line_count(mut self, omitted: u32) -> Self { self.omitted_line_count = omitted; self }
+}
+
+/// Persisted/live display content matching Polytoken v0.10.4 `ToolLiveDisplayContent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptedLiveDisplay {
+    DiffPreview(ScriptedDiffPreview),
+    Text(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct ScriptedToolCall {
     pub call_id: Option<String>,
@@ -397,27 +442,40 @@ pub struct ScriptedToolCall {
     pub input: Value,
     pub result: String,
     pub is_error: bool,
+    pub write_target: Option<String>,
+    pub live_display: Option<ScriptedLiveDisplay>,
 }
 
 impl ScriptedToolCall {
     pub fn new(name: impl Into<String>, input: Value, result: impl Into<String>) -> Self {
-        Self {
-            call_id: None,
-            name: name.into(),
-            input,
-            result: result.into(),
-            is_error: false,
-        }
+        Self { call_id: None, name: name.into(), input, result: result.into(), is_error: false, write_target: None, live_display: None }
+    }
+    pub fn with_id(mut self, call_id: impl Into<String>) -> Self { self.call_id = Some(call_id.into()); self }
+    pub fn with_error(mut self, is_error: bool) -> Self { self.is_error = is_error; self }
+    pub fn with_write_target(mut self, write_target: impl Into<String>) -> Self { self.write_target = Some(write_target.into()); self }
+    pub fn with_diff_preview(mut self, preview: ScriptedDiffPreview) -> Self { self.live_display = Some(ScriptedLiveDisplay::DiffPreview(preview)); self }
+    pub fn with_live_display(mut self, display: ScriptedLiveDisplay) -> Self { self.live_display = Some(display); self }
+
+    pub fn file_write(path: impl Into<String>, content: impl Into<String>, write_target: impl Into<String>, preview: ScriptedDiffPreview) -> Self {
+        let (path, content) = (path.into(), content.into());
+        Self::new("file_write", json!({ "path": path, "content": content }), format!("Wrote {} bytes to {path}", content.len()))
+            .with_write_target(write_target).with_diff_preview(preview)
     }
 
-    pub fn with_id(mut self, call_id: impl Into<String>) -> Self {
-        self.call_id = Some(call_id.into());
-        self
+    pub fn file_edit(path: impl Into<String>, old_string: impl Into<String>, new_string: impl Into<String>, write_target: impl Into<String>, preview: ScriptedDiffPreview) -> Self {
+        let summary = preview.summary.clone();
+        Self::new("file_edit_search_replace", json!({ "path": path.into(), "old_string": old_string.into(), "new_string": new_string.into() }), summary)
+            .with_write_target(write_target).with_diff_preview(preview)
     }
 
-    pub fn with_error(mut self, is_error: bool) -> Self {
-        self.is_error = is_error;
-        self
+    pub fn file_delete(path: impl Into<String>, write_target: impl Into<String>, preview: ScriptedDiffPreview) -> Self {
+        let path = path.into();
+        Self::new("file_delete", json!({ "path": path }), format!("Deleted {path}"))
+            .with_write_target(write_target).with_diff_preview(preview)
+    }
+
+    pub fn pushd(path: impl Into<String>, result: impl Into<String>) -> Self {
+        Self::new("pushd", json!({ "path": path.into() }), result)
     }
 }
 
@@ -706,6 +764,12 @@ impl Drop for CompanionProcess {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SimToolResultMeta {
+    write_target: Option<String>,
+    live_display: Option<ScriptedLiveDisplay>,
+}
+
 struct SimState {
     session_id: String,
     version: String,
@@ -764,6 +828,7 @@ struct SimState {
     pending_interrogatives: BTreeMap<String, PendingInterrogative>,
     last_interrogative_response: Option<(String, Value)>,
     history: Vec<PublicHistoryItemV1>,
+    tool_result_meta: HashMap<String, SimToolResultMeta>,
     next_raw_index: u64,
     history_checkpoints: HashMap<String, HistoryCheckpoint>,
     checkpoint_counter: u64,
@@ -1336,6 +1401,7 @@ impl SimController {
             );
         }
 
+        let mut tool_result_blocks = Vec::new();
         for (tool_index, call) in script.tool_calls.iter().enumerate() {
             let call_id = call
                 .call_id
@@ -1390,21 +1456,37 @@ impl SimController {
                     },
                 )),
             );
+            if call.name == "pushd" && !call.is_error {
+                apply_pushd_cwd(&mut st, &call.input);
+            }
+            let content_full = call
+                .live_display
+                .as_ref()
+                .and_then(|display| serde_json::to_value(display).ok());
+            if call.write_target.is_some() || call.live_display.is_some() {
+                st.tool_result_meta.insert(
+                    call_id.clone(),
+                    SimToolResultMeta {
+                        write_target: call.write_target.clone(),
+                        live_display: call.live_display.clone(),
+                    },
+                );
+            }
             emit_event_locked(
                 &mut st,
                 tx,
                 DaemonEvent::ToolResult(ToolResultDaemonEvent {
                     call_id: call_id.clone(),
                     content: Some(call.result.clone()),
-                    content_full: None,
+                    content_full,
                     is_error: Some(call.is_error),
                     prompt_id: prompt_id.clone(),
                     subagent_handle: None,
-                    write_target: None,
+                    write_target: call.write_target.clone(),
                     unknown_fields: BTreeMap::new(),
                 }),
             );
-            let tool_result_block = PublicBlockV1::ToolResult(PublicToolResultBlockV1 {
+            tool_result_blocks.push(PublicBlockV1::ToolResult(PublicToolResultBlockV1 {
                 tool_use_id: call_id,
                 is_error: Some(call.is_error),
                 content: vec![PublicToolResultContentV1::Text(
@@ -1415,26 +1497,52 @@ impl SimController {
                     },
                 )],
                 unknown_fields: BTreeMap::new(),
-            });
-            let first_idx = push_history_item_locked(
-                &mut st,
-                PublicHistoryBodyV1::ToolResult(PublicToolResultBodyV1 {
-                    results: vec![tool_result_block],
-                    unknown_fields: BTreeMap::new(),
-                }),
-                Some(prompt_id.clone()),
-            );
-            emit_sync_locked(
-                &mut st,
-                tx,
-                json_record(&SyncRecordKindV1::HistoryAppended(
-                    HistoryAppendedSyncRecord {
-                        count: 1,
-                        first_raw_index: first_idx,
+            }));
+        }
+
+        if !tool_result_blocks.is_empty() {
+            if !assistant_blocks.is_empty() {
+                let first_idx = push_history_item_locked(
+                    &mut st,
+                    PublicHistoryBodyV1::AssistantMessage(PublicAssistantMessageBodyV1 {
+                        blocks: std::mem::take(&mut assistant_blocks),
                         unknown_fields: BTreeMap::new(),
-                    },
-                )),
-            );
+                    }),
+                    Some(prompt_id.clone()),
+                );
+                emit_sync_locked(
+                    &mut st,
+                    tx,
+                    json_record(&SyncRecordKindV1::HistoryAppended(
+                        HistoryAppendedSyncRecord {
+                            count: 1,
+                            first_raw_index: first_idx,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                    )),
+                );
+            }
+            for tool_result_block in tool_result_blocks {
+                let first_idx = push_history_item_locked(
+                    &mut st,
+                    PublicHistoryBodyV1::ToolResult(PublicToolResultBodyV1 {
+                        results: vec![tool_result_block],
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                    Some(prompt_id.clone()),
+                );
+                emit_sync_locked(
+                    &mut st,
+                    tx,
+                    json_record(&SyncRecordKindV1::HistoryAppended(
+                        HistoryAppendedSyncRecord {
+                            count: 1,
+                            first_raw_index: first_idx,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                    )),
+                );
+            }
         }
 
         if let Some(final_prose) = script.final_prose.clone().filter(|text| !text.is_empty()) {
@@ -1854,7 +1962,20 @@ impl SimController {
     pub fn set_history(&self, items: Vec<PublicHistoryItemV1>) {
         let mut st = self.shared.state();
         st.history = items;
+        st.tool_result_meta.clear();
         st.next_raw_index = st.history.len() as u64;
+    }
+
+    /// Seeds a completed scripted turn directly into session history (both public
+    /// `GET /history?checkpoint=...` and internal `GET /history` with `write_target` +
+    /// `live_display`) for reopened-session testing without running a live SSE turn.
+    pub fn seed_completed_turn(
+        &self,
+        user_prompt: impl Into<String>,
+        script: ScriptedTurn,
+    ) -> String {
+        let mut st = self.shared.state();
+        seed_completed_turn_locked(&mut st, user_prompt.into(), &script)
     }
 }
 
@@ -2073,6 +2194,7 @@ impl SimDaemon {
             pending_interrogatives: BTreeMap::new(),
             last_interrogative_response: None,
             history: config.history,
+            tool_result_meta: HashMap::new(),
             next_raw_index: history_len,
             history_checkpoints: HashMap::new(),
             checkpoint_counter: 0,
@@ -2104,6 +2226,9 @@ impl SimDaemon {
             written_record_path: None,
             companion,
         };
+        for (user_prompt, turn) in &config.seeded_turns {
+            seed_completed_turn_locked(&mut state, user_prompt.clone(), turn);
+        }
         for plugin in &config.plugins {
             let name = plugin.name.clone();
             state.plugins.push(plugin.clone());
@@ -2861,13 +2986,210 @@ struct HistoryQuery {
     limit: Option<u64>,
 }
 
+fn apply_pushd_cwd(st: &mut SimState, input: &Value) {
+    if let Some(raw_path) = input.get("path").and_then(Value::as_str) {
+        let p = Path::new(raw_path);
+        let resolved = if p.is_absolute() { p.to_path_buf() } else { Path::new(&st.cwd).join(p) };
+        st.cwd = resolved.to_string_lossy().into_owned();
+    }
+}
+
+fn seed_completed_turn_locked(st: &mut SimState, user_prompt: String, script: &ScriptedTurn) -> String {
+    st.turn_generation += 1;
+    let generation = st.turn_generation;
+    let prompt_id = Uuid::new_v4().to_string();
+    st.last_prompt_id = Some(prompt_id.clone());
+
+    push_history_item_locked(
+        st,
+        PublicHistoryBodyV1::UserMessage(PublicUserMessageBodyV1 {
+            content: bounded_text(&user_prompt),
+            kind: None,
+            attachments: Vec::new(),
+            unknown_fields: BTreeMap::new(),
+        }),
+        Some(prompt_id.clone()),
+    );
+
+    let mut assistant_blocks = Vec::new();
+    let pre_prose = script.prose_chunks.concat();
+    if !pre_prose.is_empty() {
+        assistant_blocks.push(PublicBlockV1::Text(PublicTextBlockV1 {
+            text: bounded_text(&pre_prose),
+            presentation: None,
+            unknown_fields: BTreeMap::new(),
+        }));
+    }
+
+    let mut tool_results = Vec::new();
+    for (idx, call) in script.tool_calls.iter().enumerate() {
+        let call_id = call.call_id.clone().unwrap_or_else(|| format!("call-{generation}-{idx}"));
+        assistant_blocks.push(PublicBlockV1::ToolUse(PublicToolUseBlockV1 {
+            id: call_id.clone(),
+            name: call.name.clone(),
+            input: PublicBoundedJsonV1 {
+                value: call.input.clone(),
+                truncated: false,
+                handle: None,
+                unknown_fields: BTreeMap::new(),
+            },
+            unknown_fields: BTreeMap::new(),
+        }));
+        if call.name == "pushd" && !call.is_error {
+            apply_pushd_cwd(st, &call.input);
+        }
+        if call.write_target.is_some() || call.live_display.is_some() {
+            st.tool_result_meta.insert(
+                call_id.clone(),
+                SimToolResultMeta {
+                    write_target: call.write_target.clone(),
+                    live_display: call.live_display.clone(),
+                },
+            );
+        }
+        tool_results.push(PublicBlockV1::ToolResult(PublicToolResultBlockV1 {
+            tool_use_id: call_id,
+            is_error: Some(call.is_error),
+            content: vec![PublicToolResultContentV1::Text(PublicToolResultTextContentV1 {
+                text: bounded_text(&call.result),
+                presentation: None,
+                unknown_fields: BTreeMap::new(),
+            })],
+            unknown_fields: BTreeMap::new(),
+        }));
+    }
+
+    if !assistant_blocks.is_empty() {
+        push_history_item_locked(
+            st,
+            PublicHistoryBodyV1::AssistantMessage(PublicAssistantMessageBodyV1 {
+                blocks: assistant_blocks,
+                unknown_fields: BTreeMap::new(),
+            }),
+            Some(prompt_id.clone()),
+        );
+    }
+    for block in tool_results {
+        push_history_item_locked(
+            st,
+            PublicHistoryBodyV1::ToolResult(PublicToolResultBodyV1 {
+                results: vec![block],
+                unknown_fields: BTreeMap::new(),
+            }),
+            Some(prompt_id.clone()),
+        );
+    }
+    if let Some(final_prose) = script.final_prose.clone().filter(|t| !t.is_empty()) {
+        st.last_assistant_text = Some(final_prose.clone());
+        push_history_item_locked(
+            st,
+            PublicHistoryBodyV1::AssistantMessage(PublicAssistantMessageBodyV1 {
+                blocks: vec![PublicBlockV1::Text(PublicTextBlockV1 {
+                    text: bounded_text(&final_prose),
+                    presentation: None,
+                    unknown_fields: BTreeMap::new(),
+                })],
+                unknown_fields: BTreeMap::new(),
+            }),
+            Some(prompt_id.clone()),
+        );
+    }
+    if !script.skip_turn_outcome {
+        push_history_item_locked(
+            st,
+            PublicHistoryBodyV1::TurnOutcomeV1(PublicTurnOutcomeBodyV1 {
+                prompt_id: prompt_id.clone(),
+                outcome: script.outcome.clone().unwrap_or_else(|| "completed".to_string()),
+                ended_at: script.ended_at.clone().unwrap_or_else(now_rfc3339),
+                superseded_by: script.superseded_by.clone(),
+                unknown_fields: BTreeMap::new(),
+            }),
+            Some(prompt_id.clone()),
+        );
+    }
+    prompt_id
+}
+
+fn projected_history_snapshot(st: &SimState, offset: u64, limit: Option<u64>) -> Value {
+    let mut projected = Vec::new();
+    for item in &st.history {
+        let prompt_id = item.prompt_id.clone().unwrap_or_default();
+        let emitted_at = item.emitted_at.clone().unwrap_or_else(now_rfc3339);
+        match &item.body {
+            PublicHistoryBodyV1::UserMessage(body) => {
+                let idx = projected.len() as u64;
+                projected.push(json!({
+                    "type": "user", "projected_index": idx, "item_id": format!("item-{idx}"),
+                    "raw_history_index": item.raw_index, "prompt_id": prompt_id,
+                    "content": body.content.text, "emitted_at": emitted_at,
+                }));
+            }
+            PublicHistoryBodyV1::AssistantMessage(body) => {
+                let idx = projected.len() as u64;
+                let blocks: Vec<Value> = body.blocks.iter().filter_map(|b| match b {
+                    PublicBlockV1::Text(t) => Some(json!({ "text": t.text.text })),
+                    PublicBlockV1::ToolUse(u) => Some(json!({ "tool_use": { "id": u.id, "name": u.name, "input": u.input.value } })),
+                    _ => None,
+                }).collect();
+                projected.push(json!({
+                    "type": "assistant", "projected_index": idx, "item_id": format!("item-{idx}"),
+                    "raw_history_index": item.raw_index, "prompt_id": prompt_id,
+                    "blocks": blocks, "emitted_at": emitted_at,
+                }));
+            }
+            PublicHistoryBodyV1::ToolResult(body) => {
+                for block in &body.results {
+                    if let PublicBlockV1::ToolResult(result) = block {
+                        let idx = projected.len() as u64;
+                        let text = result.content.iter().filter_map(|c| match c {
+                            PublicToolResultContentV1::Text(t) => Some(t.text.text.as_str()),
+                            _ => None,
+                        }).collect::<Vec<_>>().join("\n");
+                        let meta = st.tool_result_meta.get(&result.tool_use_id);
+                        projected.push(json!({
+                            "type": "tool_result", "projected_index": idx, "item_id": format!("item-{idx}"),
+                            "raw_history_index": item.raw_index, "prompt_id": prompt_id,
+                            "call_id": result.tool_use_id, "content": { "text": text },
+                            "is_error": result.is_error,
+                            "write_target": meta.and_then(|m| m.write_target.clone()),
+                            "live_display": meta.and_then(|m| m.live_display.as_ref()).and_then(|d| serde_json::to_value(d).ok()),
+                            "emitted_at": emitted_at,
+                        }));
+                    }
+                }
+            }
+            PublicHistoryBodyV1::TurnOutcomeV1(body) => {
+                let idx = projected.len() as u64;
+                projected.push(json!({
+                    "type": "turn_outcome_v1", "projected_index": idx, "item_id": format!("item-{idx}"),
+                    "raw_history_index": item.raw_index, "prompt_id": body.prompt_id,
+                    "outcome": body.outcome, "ended_at": body.ended_at, "superseded_by": body.superseded_by,
+                }));
+            }
+            _ => {}
+        }
+    }
+    let total = projected.len() as u64;
+    let start = (offset as usize).min(projected.len());
+    let end = limit.map_or(projected.len(), |l| start.saturating_add(l as usize).min(projected.len()));
+    json!({
+        "session_id": st.session_id, "history_revision": st.history.len() as u64,
+        "total_projected_items": total, "offset": offset, "limit": limit, "items": &projected[start..end],
+    })
+}
+
 async fn get_history(
     State(shared): State<Arc<SimShared>>,
     Query(query): Query<HistoryQuery>,
 ) -> Response {
     let mut st = shared.state();
-    let total = st.history.len() as u64;
     let explicit_offset = query.offset.unwrap_or(0);
+    if query.checkpoint.is_none() {
+        let snapshot = projected_history_snapshot(&st, explicit_offset, query.limit);
+        return json_response(StatusCode::OK, &snapshot);
+    }
+
+    let total = st.history.len() as u64;
     let limit = query.limit.unwrap_or(50).max(1);
 
     let (checkpoint_id, base_offset) = match query.checkpoint.as_deref() {
@@ -6361,5 +6683,86 @@ mod tests {
         assert!(!page2["items"].as_array().expect("page2 items").is_empty());
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scripted_file_tools_emit_write_target_and_diff_preview_live_and_reopened() {
+        let write_preview = ScriptedDiffPreview::new("Created generated.md (+2 -0)", "generated.md")
+            .with_lines(vec![
+                ScriptedDiffPreviewLine::Hunk { old_start: 0, old_len: 0, new_start: 1, new_len: 2 },
+                ScriptedDiffPreviewLine::Added("# Workspace A".to_string()),
+                ScriptedDiffPreviewLine::Added("Created in workspace a.".to_string()),
+            ]);
+        let edit_preview = ScriptedDiffPreview::new("Edited notes.md (+1 -1)", "notes.md")
+            .with_old_path("notes.md")
+            .with_lines(vec![
+                ScriptedDiffPreviewLine::Context("# Notes".to_string()),
+                ScriptedDiffPreviewLine::Removed("old".to_string()),
+                ScriptedDiffPreviewLine::Added("new".to_string()),
+            ]);
+        let delete_preview = ScriptedDiffPreview::new("Deleted src/obsolete.ts (+0 -1)", "src/obsolete.ts")
+            .with_old_path("src/obsolete.ts")
+            .with_lines(vec![ScriptedDiffPreviewLine::Removed("export const obsolete = true;".to_string())]);
+
+        let turn = ScriptedTurn::new()
+            .with_prose_chunks(vec!["Updating files in workspace a.\n".to_string()])
+            .with_tool_calls(vec![
+                ScriptedToolCall::pushd(".workspaces/a", "Changed directory to /tmp/repo/.workspaces/a").with_id("call-pushd"),
+                ScriptedToolCall::file_write("generated.md", "# Workspace A\n", "/tmp/repo/.workspaces/a/generated.md", write_preview.clone()).with_id("call-write"),
+                ScriptedToolCall::file_edit("notes.md", "old", "new", "/tmp/repo/.workspaces/a/notes.md", edit_preview.clone()).with_id("call-edit"),
+                ScriptedToolCall::file_delete("src/obsolete.ts", "/tmp/repo/src/obsolete.ts", delete_preview.clone()).with_id("call-delete"),
+            ])
+            .with_final_prose("Finished writing, editing, and deleting files.");
+
+        let handle = SimDaemon::start(SimConfig::new().with_project_path("/tmp/repo")).await.expect("start");
+        handle.controller().enqueue_scripted_turn(turn.clone());
+
+        let client = reqwest::Client::new();
+        let sse_resp = auth_get(&client, &handle, "/events").send().await.expect("sse");
+        let _ = auth_post(&client, &handle, "/prompt").json(&json!({"content": "Run"})).send().await.expect("prompt");
+
+        let frames = read_sse_until(sse_resp, |items| items.iter().any(|i| i.contains("\"turn_outcome_v1\""))).await;
+        let mut live: BTreeMap<String, ToolResultDaemonEvent> = BTreeMap::new();
+        for frame in &frames {
+            let decoded = decode_strict::<DaemonEventEnvelope>(WireStreamKind::DaemonEvent, frame).expect("decode");
+            assert!(decoded.is_clean(), "wire diagnostics: {:?}", decoded.diagnostics);
+            if let DaemonEvent::ToolResult(tr) = decoded.value.event {
+                live.insert(tr.call_id.clone(), tr);
+            }
+        }
+        assert_eq!(live.len(), 4);
+        assert_eq!(live["call-pushd"].write_target, None);
+        assert_eq!(live["call-write"].write_target.as_deref(), Some("/tmp/repo/.workspaces/a/generated.md"));
+        assert_eq!(live["call-write"].content_full, Some(json!({ "diff_preview": write_preview })));
+        assert_eq!(live["call-edit"].write_target.as_deref(), Some("/tmp/repo/.workspaces/a/notes.md"));
+        assert_eq!(live["call-edit"].content_full, Some(json!({ "diff_preview": edit_preview })));
+        assert_eq!(live["call-delete"].write_target.as_deref(), Some("/tmp/repo/src/obsolete.ts"));
+        assert_eq!(live["call-delete"].content_full, Some(json!({ "diff_preview": delete_preview })));
+
+        let state: Value = auth_get(&client, &handle, "/state").send().await.unwrap().json().await.unwrap();
+        assert_eq!(state["cwd"], "/tmp/repo/.workspaces/a");
+
+        let pub_page: Value = auth_get(&client, &handle, "/history?checkpoint=fresh&limit=50").send().await.unwrap().json().await.unwrap();
+        let decoded_pub = decode_strict::<PublicHistoryPageV1>(WireStreamKind::History, &pub_page.to_string()).expect("pub");
+        assert!(decoded_pub.is_clean());
+        let first_asst = decoded_pub.value.items.iter().position(|i| matches!(i.body, PublicHistoryBodyV1::AssistantMessage(_))).unwrap();
+        let first_tr = decoded_pub.value.items.iter().position(|i| matches!(i.body, PublicHistoryBodyV1::ToolResult(_))).unwrap();
+        assert!(first_asst < first_tr);
+
+        let projected: Value = auth_get(&client, &handle, "/history").send().await.unwrap().json().await.unwrap();
+        let tr_by_id: BTreeMap<&str, &Value> = projected["items"].as_array().unwrap().iter()
+            .filter(|i| i["type"] == "tool_result")
+            .map(|i| (i["call_id"].as_str().unwrap(), i))
+            .collect();
+        assert_eq!(tr_by_id["call-write"]["write_target"], "/tmp/repo/.workspaces/a/generated.md");
+        assert_eq!(tr_by_id["call-edit"]["live_display"], json!({ "diff_preview": edit_preview }));
+        assert_eq!(tr_by_id["call-delete"]["write_target"], "/tmp/repo/src/obsolete.ts");
+        assert!(tr_by_id["call-pushd"]["write_target"].is_null());
+        handle.shutdown().await;
+
+        let seeded = SimDaemon::start(SimConfig::new().with_project_path("/tmp/repo").with_seeded_turn("Run", turn)).await.unwrap();
+        let seeded_proj: Value = auth_get(&client, &seeded, "/history").send().await.unwrap().json().await.unwrap();
+        assert_eq!(seeded_proj["items"].as_array().unwrap().iter().filter(|i| i["type"] == "tool_result" && i["live_display"]["diff_preview"].is_object()).count(), 3);
+        seeded.shutdown().await;
     }
 }

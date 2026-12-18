@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use pt_sim::{
-    ScriptedInterrogative, ScriptedToolCall, ScriptedTurn, SimConfig, SimController, SimDaemon,
+    ScriptedDiffPreview, ScriptedDiffPreviewLine, ScriptedInterrogative, ScriptedToolCall,
+    ScriptedTurn, SimConfig, SimController, SimDaemon,
 };
 use pt_wire::{AskUserQuestion, AskUserQuestionMode, AskUserQuestionOption, PluginStatusEntry};
 use serde_json::{json, Value};
@@ -24,6 +25,8 @@ struct Args {
     session_id: Option<String>,
     #[arg(long)]
     title: Option<String>,
+    #[arg(long, default_value = "default")]
+    scenario: String,
 }
 
 const MODEL: &str = "anthropic/claude-sonnet-4.5";
@@ -227,6 +230,39 @@ fn scripted_turn() -> ScriptedTurn {
         .with_cache_warm_result(MODEL, "warm")
 }
 
+fn file_tools_turn(project_dir: &Path) -> ScriptedTurn {
+    let ws_a = project_dir.join(".workspaces").join("a");
+    let write_preview = ScriptedDiffPreview::new("Created generated.md (+2 -0)", "generated.md")
+        .with_lines(vec![
+            ScriptedDiffPreviewLine::Hunk { old_start: 0, old_len: 0, new_start: 1, new_len: 2 },
+            ScriptedDiffPreviewLine::Added("# Generated in Workspace A".to_string()),
+            ScriptedDiffPreviewLine::Added("Scripted file_write output.".to_string()),
+        ]);
+    let edit_preview = ScriptedDiffPreview::new("Edited notes.md (+1 -1)", "notes.md")
+        .with_old_path("notes.md")
+        .with_lines(vec![
+            ScriptedDiffPreviewLine::Context("# Notes (workspace a)".to_string()),
+            ScriptedDiffPreviewLine::Removed("Status: draft".to_string()),
+            ScriptedDiffPreviewLine::Added("Status: updated via scripted edit".to_string()),
+        ]);
+    let delete_preview =
+        ScriptedDiffPreview::new("Deleted src/obsolete.ts (+0 -1)", "src/obsolete.ts")
+            .with_old_path("src/obsolete.ts")
+            .with_lines(vec![ScriptedDiffPreviewLine::Removed("export const obsolete = true;".to_string())]);
+
+    ScriptedTurn::new()
+        .with_prose_chunks(vec!["Switching into `.workspaces/a` and applying scripted file changes.\n\n".to_string()])
+        .with_tool_calls(vec![
+            ScriptedToolCall::pushd(".workspaces/a", format!("Changed directory to {}", ws_a.display())).with_id("call-pushd-a"),
+            ScriptedToolCall::file_write("generated.md", "# Generated in Workspace A\n", ws_a.join("generated.md").to_string_lossy(), write_preview).with_id("call-write-generated"),
+            ScriptedToolCall::file_edit("notes.md", "Status: draft", "Status: updated via scripted edit", ws_a.join("notes.md").to_string_lossy(), edit_preview).with_id("call-edit-notes"),
+            ScriptedToolCall::file_delete("src/obsolete.ts", project_dir.join("src").join("obsolete.ts").to_string_lossy(), delete_preview).with_id("call-delete-obsolete"),
+        ])
+        .with_final_prose("## File tool summary\n\n- Switched to `.workspaces/a` via `pushd`.\n- Created `generated.md`, updated `notes.md`, and deleted `src/obsolete.ts`.\n")
+        .with_outcome("completed")
+        .with_cache_warm_result(MODEL, "warm")
+}
+
 fn interview_request() -> ScriptedInterrogative {
     let questions = vec![
         AskUserQuestion {
@@ -282,7 +318,7 @@ fn interview_request() -> ScriptedInterrogative {
     }
 }
 
-fn handle_admin(controller: &SimController, line: &str) {
+fn handle_admin(controller: &SimController, project_dir: &Path, line: &str) {
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => {
@@ -299,6 +335,9 @@ fn handle_admin(controller: &SimController, line: &str) {
                 "docs/wave4-plan.md",
                 "Wave 4 UI hardening",
             ));
+        }
+        Some("enqueue_file_tools_turn") => {
+            controller.enqueue_scripted_turn(file_tools_turn(project_dir));
         }
         Some("emit_unknown_event") => {
             controller.emit_raw_daemon_event_json(json!({
@@ -354,7 +393,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     controller.register_plugin_with_html("metrics-plugin", METRICS_PLUGIN_HTML);
     controller.register_surface("metrics-plugin", "overview", "index.html");
-    controller.enqueue_scripted_turn(scripted_turn());
+    match args.scenario.as_str() {
+        "file-tools" => controller.enqueue_scripted_turn(file_tools_turn(&project_dir)),
+        _ => controller.enqueue_scripted_turn(scripted_turn()),
+    }
 
     let startup = json!({
         "session_id": session_id,
@@ -364,8 +406,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "commands": [
                 "register_interview",
                 "register_plan_handoff",
+                "enqueue_file_tools_turn",
                 "emit_unknown_event"
             ],
+            "scenario": args.scenario,
             "session_dir": session_dir.to_string_lossy(),
             "title": title
         }
@@ -394,7 +438,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     while let Some(line) = rx.recv().await {
-        handle_admin(&controller, &line);
+        handle_admin(&controller, &project_dir, &line);
     }
 
     handle.shutdown().await;
