@@ -461,10 +461,11 @@ export function Shell(p: {
     }
   }
   async function jumpToSearchHit(hit: ConversationSearchHit) {
-    const existing = c.sessions().find(
-      (s) => s.id === hit.session_key || s.sessionId === hit.session_id,
-    );
-    const targetKey = existing?.id ?? hit.session_key;
+    const targetKey =
+      hit.session_key && hit.session_key.includes(":")
+        ? hit.session_key
+        : `local:${hit.session_id}`;
+    const existing = c.sessions().find((s) => s.id === targetKey);
     requestTranscriptJump({
       sessionKey: targetKey,
       turnIndex: hit.turn_index,

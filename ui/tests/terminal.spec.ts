@@ -340,6 +340,8 @@ test("Terminal hardening (H2): reload reattach with scrollback, overflow banner,
   page.on("pageerror", (err) => pageErrors.push(String(err)));
 
   let injectOverflow: ((dropped: number) => void) | null = null;
+  let injectBytes: ((seq: number, text: string) => void) | null = null;
+  let lastAttachScrollbackSeq = 0;
   await page.routeWebSocket(/\/api\/bridge/, (ws) => {
     const server = ws.connectToServer();
     ws.onMessage((msg) => {
@@ -360,6 +362,18 @@ test("Terminal hardening (H2): reload reattach with scrollback, overflow banner,
                 }),
               );
             };
+            injectBytes = (seq: number, text: string) => {
+              ws.send(
+                JSON.stringify({
+                  stream_id: streamId,
+                  frame: {
+                    kind: "bytes",
+                    seq,
+                    data_base64: Buffer.from(text, "utf8").toString("base64"),
+                  },
+                }),
+              );
+            };
           }
         } catch {
           // ignore non-JSON
@@ -368,6 +382,16 @@ test("Terminal hardening (H2): reload reattach with scrollback, overflow banner,
       server.send(msg);
     });
     server.onMessage((msg) => {
+      if (typeof msg === "string") {
+        try {
+          const parsed = JSON.parse(msg);
+          if (typeof parsed.res?.data?.scrollback_seq === "number") {
+            lastAttachScrollbackSeq = parsed.res.data.scrollback_seq;
+          }
+        } catch {
+          // ignore non-JSON
+        }
+      }
       ws.send(msg);
     });
   });
@@ -410,9 +434,18 @@ test("Terminal hardening (H2): reload reattach with scrollback, overflow banner,
     await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("RELOAD_SCROLLBACK_H2_OK");
     expect((await listTerminals(page, "local:h2-alpha")).length).toBe(1);
 
+    // Delayed frames with seq <= scrollback_seq arriving after attach resolves must be dropped.
+    expect(lastAttachScrollbackSeq).toBeGreaterThan(0);
+    expect(injectBytes).not.toBeNull();
+    injectBytes!(lastAttachScrollbackSeq, "STALE_DUPLICATE_SEQ_EQUAL\r\n");
+    injectBytes!(Math.max(0, lastAttachScrollbackSeq - 1), "STALE_DUPLICATE_SEQ_OLDER\r\n");
+
     // Live interaction still works after reattach.
     await typeInTerminal(page, "printf 'POST_RELOAD_LIVE_OK\\n'");
     await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("POST_RELOAD_LIVE_OK");
+    const afterStaleInjection = await terminalText(page);
+    expect(afterStaleInjection).not.toContain("STALE_DUPLICATE_SEQ_EQUAL");
+    expect(afterStaleInjection).not.toContain("STALE_DUPLICATE_SEQ_OLDER");
 
     // 2. Overflow frame surfaces non-blocking inline banner with dismiss button.
     expect(injectOverflow).not.toBeNull();

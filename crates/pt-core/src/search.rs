@@ -12,6 +12,10 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 use pt_bridge::{ConversationSearchHit, SearchConversationsResponse};
+use pt_wire::{
+    PublicAttributionV1, PublicBlockV1, PublicHistoryBodyV1, PublicHistoryItemV1,
+    UnknownWireReason, WireStreamKind, WireStrict,
+};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 
@@ -44,6 +48,12 @@ struct ParsedMessage {
     prompt_id: Option<String>,
     role: String,
     content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedLog {
+    messages: Vec<ParsedMessage>,
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -314,7 +324,12 @@ fn sync_index(conn: &mut Connection, sessions_v1_dir: &Path) -> anyhow::Result<V
             if let Some(warn) =
                 index_single_session(conn, session_id, &session_dir, &log_path, prev)?
             {
-                warnings.push(warn);
+                warnings.extend(
+                    warn.lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string),
+                );
             }
         }
     }
@@ -537,7 +552,8 @@ fn index_single_session(
     };
 
     match parse_log_jsonl(session_id, raw) {
-        Ok(messages) => {
+        Ok(parsed) => {
+            let warning = (!parsed.warnings.is_empty()).then(|| parsed.warnings.join("\n"));
             let tx = conn.transaction()?;
             tx.execute(
                 "DELETE FROM search_messages WHERE session_id = ?1",
@@ -549,7 +565,7 @@ fn index_single_session(
                         (session_id, title, project_cwd, turn_index, prompt_id, role, content)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )?;
-                for msg in &messages {
+                for msg in &parsed.messages {
                     insert.execute(params![
                         session_id,
                         meta.title,
@@ -564,7 +580,7 @@ fn index_single_session(
             tx.execute(
                 "INSERT OR REPLACE INTO indexed_sessions
                     (session_id, title, project_cwd, file_size, mtime_ns, format_size, format_mtime_ns, content_hash, warning)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     session_id,
                     meta.title,
@@ -574,10 +590,11 @@ fn index_single_session(
                     format_size,
                     format_mtime_ns,
                     content_hash,
+                    warning.as_deref(),
                 ],
             )?;
             tx.commit()?;
-            Ok(None)
+            Ok(warning)
         }
         Err(warn) => {
             store_session_warning(
@@ -671,11 +688,37 @@ fn ensure_turn_index(
     idx
 }
 
+const KNOWN_LOG_ENVELOPE_KEYS: &[&str] = &[
+    "attribution",
+    "committed_at",
+    "index",
+    "lineage",
+    "message",
+    "prompt_id",
+    "public_payload",
+];
+
+fn collect_unknown_object_keys(
+    obj: &serde_json::Map<String, Value>,
+    known_keys: &[&str],
+) -> Vec<String> {
+    let mut unknown: Vec<String> = obj
+        .keys()
+        .filter(|k| !known_keys.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    unknown.sort();
+    unknown
+}
+
 /// Parse Polytoken v0.10.4 `sessions-v1/<session_id>/log.jsonl` records (`PublicHistoryItemV1`
 /// envelopes) into searchable user & assistant messages with transcript-accurate `turn_index`
-/// and `prompt_id`. Returns `Err(warning)` on malformed JSON or unrecognized envelope shapes.
-fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<Vec<ParsedMessage>, String> {
+/// and `prompt_id`. Validates the strict `v0.10.4` schema and surfaces unknown variants or
+/// unexpected extra fields as inspectable warnings (with `session_id`, 1-based line number, and
+/// field/variant details). Returns `Err(warning)` on malformed JSON or broken envelope shapes.
+fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<ParsedLog, String> {
     let mut messages: Vec<ParsedMessage> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut turn_order: Vec<String> = Vec::new();
     let mut turn_index_by_id: HashMap<String, u64> = HashMap::new();
 
@@ -695,7 +738,33 @@ fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<Vec<ParsedMessage>, St
         };
 
         // Unwrap Polytoken v0.10.4 `public_payload` envelope (or direct `PublicHistoryItemV1`).
-        let item = if let Some(payload) = obj.get("public_payload") {
+        let item_val = if let Some(payload) = obj.get("public_payload") {
+            for key in collect_unknown_object_keys(obj, KNOWN_LOG_ENVELOPE_KEYS) {
+                warnings.push(format!(
+                    "session {session_id}: log.jsonl line {line_no}: unknown log envelope field \"{key}\""
+                ));
+            }
+            if let Some(attr_val) = obj.get("attribution") {
+                match serde_json::from_value::<PublicAttributionV1>(attr_val.clone()) {
+                    Ok(attr) => {
+                        for diag in attr.collect_wire_diagnostics(WireStreamKind::History, "", None)
+                        {
+                            if diag.reason == UnknownWireReason::UnhandledFields {
+                                let fields = diag.unhandled_field_paths.join(", ");
+                                warnings.push(format!(
+                                    "session {session_id}: log.jsonl line {line_no}: unknown attribution field(s) [{fields}]"
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "session {session_id}: log.jsonl line {line_no}: invalid log envelope attribution: {err}"
+                        ));
+                    }
+                }
+            }
+
             let Some(payload_obj) = payload.as_object() else {
                 return Err(format!(
                     "session {session_id}: malformed public_payload on line {line_no} (expected JSON object)"
@@ -707,14 +776,26 @@ fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<Vec<ParsedMessage>, St
                 ));
             };
             match state {
-                "non_public" => continue,
+                "non_public" => {
+                    for key in collect_unknown_object_keys(payload_obj, &["state"]) {
+                        warnings.push(format!(
+                            "session {session_id}: log.jsonl line {line_no}: unknown public_payload field \"{key}\""
+                        ));
+                    }
+                    continue;
+                }
                 "present" => {
-                    let Some(item_obj) = payload_obj.get("item").and_then(Value::as_object) else {
+                    for key in collect_unknown_object_keys(payload_obj, &["state", "item"]) {
+                        warnings.push(format!(
+                            "session {session_id}: log.jsonl line {line_no}: unknown public_payload field \"{key}\""
+                        ));
+                    }
+                    let Some(item_val) = payload_obj.get("item").filter(|v| v.is_object()) else {
                         return Err(format!(
                             "session {session_id}: missing public_payload.item on line {line_no}"
                         ));
                     };
-                    item_obj
+                    item_val.clone()
                 }
                 other => {
                     return Err(format!(
@@ -723,40 +804,59 @@ fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<Vec<ParsedMessage>, St
                 }
             }
         } else if obj.get("body").and_then(Value::as_object).is_some() {
-            obj
+            val
         } else {
             return Err(format!(
                 "session {session_id}: unrecognized log.jsonl record on line {line_no} (missing public_payload)"
             ));
         };
 
-        let Some(body) = item.get("body").and_then(Value::as_object) else {
-            return Err(format!(
-                "session {session_id}: missing PublicHistoryItemV1 body on line {line_no}"
-            ));
-        };
-        let Some(body_type) = body.get("type").and_then(Value::as_str) else {
-            return Err(format!(
-                "session {session_id}: missing PublicHistoryItemV1 body.type on line {line_no}"
-            ));
-        };
+        let item: PublicHistoryItemV1 = serde_json::from_value(item_val).map_err(|err| {
+            format!("session {session_id}: invalid PublicHistoryItemV1 on line {line_no}: {err}")
+        })?;
 
-        let raw_index = item.get("raw_index").and_then(Value::as_u64);
+        for diag in
+            item.collect_wire_diagnostics(WireStreamKind::History, "", item.emitted_at.as_deref())
+        {
+            match diag.reason {
+                UnknownWireReason::UnknownVariant => {
+                    let kind = diag.wire_type.as_deref().unwrap_or("<missing type>");
+                    warnings.push(format!(
+                        "session {session_id}: log.jsonl line {line_no}: unknown history variant \"{kind}\""
+                    ));
+                }
+                UnknownWireReason::UnhandledFields => {
+                    let context = diag.wire_type.as_deref().unwrap_or("PublicHistoryItemV1");
+                    let fields = diag.unhandled_field_paths.join(", ");
+                    warnings.push(format!(
+                        "session {session_id}: log.jsonl line {line_no}: unknown field(s) [{fields}] in {context}"
+                    ));
+                }
+                UnknownWireReason::DecodeError => {
+                    warnings.push(format!(
+                        "session {session_id}: log.jsonl line {line_no}: decode error in PublicHistoryItemV1"
+                    ));
+                }
+            }
+        }
+
+        let raw_index = item.raw_index;
         let prompt_id = item
-            .get("prompt_id")
-            .and_then(Value::as_str)
+            .prompt_id
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        match body_type {
-            "user_message" => {
-                let turn_id = prompt_id.clone().unwrap_or_else(|| match raw_index {
-                    Some(ri) => format!("turn-{ri}"),
-                    None => format!("line-{line_no}"),
-                });
-                let turn_index = ensure_turn_index(&mut turn_order, &mut turn_index_by_id, &turn_id);
-                if let Some(text) = body.get("content").and_then(extract_text_from_value) {
+        match &item.body {
+            PublicHistoryBodyV1::UserMessage(user) => {
+                let turn_id = prompt_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{raw_index}"));
+                let turn_index =
+                    ensure_turn_index(&mut turn_order, &mut turn_index_by_id, &turn_id);
+                let text = user.content.text.trim();
+                if !text.is_empty() {
                     if let Some(existing) = prompt_id.as_ref().and_then(|pid| {
                         messages.iter_mut().find(|m| {
                             m.role == "user"
@@ -765,31 +865,40 @@ fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<Vec<ParsedMessage>, St
                         })
                     }) {
                         existing.content.push('\n');
-                        existing.content.push_str(&text);
+                        existing.content.push_str(text);
                     } else {
                         messages.push(ParsedMessage {
                             turn_index,
                             prompt_id,
                             role: "user".to_string(),
-                            content: text,
+                            content: text.to_string(),
                         });
                     }
                 }
             }
-            "assistant_message" => {
-                let turn_id = prompt_id.clone().unwrap_or_else(|| match raw_index {
-                    Some(ri) => format!("turn-{ri}"),
-                    None => turn_order
-                        .last()
-                        .cloned()
-                        .unwrap_or_else(|| format!("line-{line_no}")),
-                });
-                let turn_index = ensure_turn_index(&mut turn_order, &mut turn_index_by_id, &turn_id);
-                if let Some(text) = body
-                    .get("blocks")
-                    .or_else(|| body.get("content"))
-                    .and_then(extract_text_from_value)
-                {
+            PublicHistoryBodyV1::AssistantMessage(assistant) => {
+                let turn_id = prompt_id
+                    .clone()
+                    .unwrap_or_else(|| format!("turn-{raw_index}"));
+                let turn_index =
+                    ensure_turn_index(&mut turn_order, &mut turn_index_by_id, &turn_id);
+                let parts: Vec<&str> = assistant
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        PublicBlockV1::Text(t) => {
+                            let trimmed = t.text.text.trim();
+                            (!trimmed.is_empty()).then_some(trimmed)
+                        }
+                        PublicBlockV1::Thinking(_)
+                        | PublicBlockV1::ToolUse(_)
+                        | PublicBlockV1::ToolResult(_)
+                        | PublicBlockV1::Image(_)
+                        | PublicBlockV1::Unknown(_) => None,
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    let text = parts.join("\n");
                     if let Some(existing) = prompt_id.as_ref().and_then(|pid| {
                         messages.iter_mut().find(|m| {
                             m.role == "assistant"
@@ -809,43 +918,30 @@ fn parse_log_jsonl(session_id: &str, raw: &str) -> Result<Vec<ParsedMessage>, St
                     }
                 }
             }
-            _ => {
-                // Non-message public history items (tool_result, facet_switch, model_switch,
-                // turn_outcome, system_notice, compaction_summary, etc.) are skipped cleanly.
-            }
+            // Recognized Polytoken v0.10.4 non-message history items (skipped cleanly, 0 warnings).
+            PublicHistoryBodyV1::ToolResult(_)
+            | PublicHistoryBodyV1::FacetSwitch(_)
+            | PublicHistoryBodyV1::ModelSwitch(_)
+            | PublicHistoryBodyV1::McpServerSwitch(_)
+            | PublicHistoryBodyV1::ModelOptionsChanged(_)
+            | PublicHistoryBodyV1::ContextCleared(_)
+            | PublicHistoryBodyV1::Compaction(_)
+            | PublicHistoryBodyV1::SystemReminder(_)
+            | PublicHistoryBodyV1::NotificationBatch(_)
+            | PublicHistoryBodyV1::SubagentSpawn(_)
+            | PublicHistoryBodyV1::SubagentComplete(_)
+            | PublicHistoryBodyV1::SessionLifecycle(_)
+            | PublicHistoryBodyV1::PluginCard(_)
+            | PublicHistoryBodyV1::ClassifierDecision(_)
+            | PublicHistoryBodyV1::ImageReference(_)
+            | PublicHistoryBodyV1::LocalCommand(_)
+            | PublicHistoryBodyV1::TurnOutcomeV1(_) => {}
+            // Unknown history variant: warning already recorded via `collect_wire_diagnostics`.
+            PublicHistoryBodyV1::Unknown(_) => {}
         }
     }
 
-    Ok(messages)
-}
-
-fn extract_text_from_value(val: &Value) -> Option<String> {
-    match val {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        }
-        Value::Object(map) => {
-            if let Some(t) = map.get("type").and_then(Value::as_str) {
-                if t != "text" && t != "output_text" && t != "input_text" {
-                    return None;
-                }
-            }
-            map.get("text").and_then(extract_text_from_value)
-        }
-        Value::Array(items) => {
-            let parts: Vec<String> = items
-                .iter()
-                .filter_map(extract_text_from_value)
-                .collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join("\n"))
-            }
-        }
-        _ => None,
-    }
+    Ok(ParsedLog { messages, warnings })
 }
 
 /// Build a safe FTS5 MATCH expression with prefix matching per whitespace token.
@@ -1271,5 +1367,215 @@ mod tests {
         assert!(!res3.warnings.iter().any(|w| w.contains("sess-future")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_log_jsonl_surfaces_inspectable_warnings_for_unknown_types_blocks_and_fields() {
+        let mut unknown_envelope = user_record(0, "p-1", "Valid user prompt topaz_marker");
+        unknown_envelope
+            .as_object_mut()
+            .unwrap()
+            .insert("envelope_extra_v9".to_string(), json!("unexpected"));
+        unknown_envelope["public_payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert("payload_extra_v9".to_string(), json!(42));
+
+        let unknown_body = envelope_present(
+            1,
+            "p-1",
+            json!({
+                "type": "quantum_checkpoint_v99",
+                "qubits": 128
+            }),
+        );
+
+        let unknown_block_and_field = assistant_record(
+            2,
+            "p-1",
+            json!([
+                {
+                    "type": "text",
+                    "text": { "text": "Assistant answer topaz_marker", "truncated": false },
+                    "block_extra_v9": true
+                },
+                {
+                    "type": "audio_waveform_v1",
+                    "duration_ms": 1200
+                }
+            ]),
+        );
+
+        let mut unknown_item_and_body_fields = envelope_present(
+            3,
+            "p-2",
+            json!({
+                "type": "session_lifecycle",
+                "kind": "created",
+                "lifecycle_extra_v9": "surprise"
+            }),
+        );
+        unknown_item_and_body_fields["public_payload"]["item"]
+            .as_object_mut()
+            .unwrap()
+            .insert("item_extra_v9".to_string(), json!("surprise"));
+
+        let raw = [
+            unknown_envelope,
+            unknown_body,
+            unknown_block_and_field,
+            unknown_item_and_body_fields,
+        ]
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_log_jsonl("sess-drift", &raw).expect("parses with warnings");
+        assert_eq!(parsed.messages.len(), 2);
+        assert!(
+            parsed.warnings.iter().any(|w| {
+                w.contains("sess-drift")
+                    && w.contains("line 1")
+                    && w.contains("envelope_extra_v9")
+            }),
+            "missing outer envelope field warning: {:?}",
+            parsed.warnings
+        );
+        assert!(
+            parsed.warnings.iter().any(|w| {
+                w.contains("sess-drift")
+                    && w.contains("line 1")
+                    && w.contains("payload_extra_v9")
+            }),
+            "missing public_payload field warning: {:?}",
+            parsed.warnings
+        );
+        assert!(
+            parsed.warnings.iter().any(|w| {
+                w.contains("sess-drift")
+                    && w.contains("line 2")
+                    && w.contains("quantum_checkpoint_v99")
+            }),
+            "missing unknown body variant warning: {:?}",
+            parsed.warnings
+        );
+        assert!(
+            parsed.warnings.iter().any(|w| {
+                w.contains("sess-drift")
+                    && w.contains("line 3")
+                    && w.contains("audio_waveform_v1")
+            }),
+            "missing unknown assistant block warning: {:?}",
+            parsed.warnings
+        );
+        assert!(
+            parsed.warnings.iter().any(|w| {
+                w.contains("sess-drift")
+                    && w.contains("line 3")
+                    && w.contains("block_extra_v9")
+            }),
+            "missing unknown block field warning: {:?}",
+            parsed.warnings
+        );
+        assert!(
+            parsed.warnings.iter().any(|w| {
+                w.contains("sess-drift")
+                    && w.contains("line 4")
+                    && w.contains("item_extra_v9")
+                    && w.contains("lifecycle_extra_v9")
+            }),
+            "missing unknown item/body field warning: {:?}",
+            parsed.warnings
+        );
+
+        // Also verify ConversationSearchIndex::search surfaces the warnings while indexing valid text.
+        let (root, state_dir, data_dir) = temp_dirs("schema-drift");
+        write_session(
+            &data_dir,
+            "sess-drift",
+            "Schema drift session",
+            "/tmp/drift",
+            Some(r#"{"format_version":1}"#),
+            &[
+                envelope_present(
+                    0,
+                    "p-1",
+                    json!({
+                        "type": "user_message",
+                        "content": { "text": "Searchable topaz_marker", "truncated": false }
+                    }),
+                ),
+                envelope_present(
+                    1,
+                    "p-1",
+                    json!({
+                        "type": "quantum_checkpoint_v99",
+                        "qubits": 64
+                    }),
+                ),
+            ],
+        );
+        let index = ConversationSearchIndex::new(&state_dir, &data_dir);
+        let res = index.search("topaz_marker", None).expect("search succeeds");
+        assert_eq!(res.hits.len(), 1);
+        assert!(
+            res.warnings.iter().any(|w| {
+                w.contains("sess-drift")
+                    && w.contains("line 2")
+                    && w.contains("quantum_checkpoint_v99")
+            }),
+            "expected surfaced search warning, got: {:?}",
+            res.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_log_jsonl_valid_v0_10_4_records_produce_zero_warnings() {
+        let mut lifecycle = envelope_present(
+            0,
+            "p-0",
+            json!({
+                "type": "session_lifecycle",
+                "kind": "created"
+            }),
+        );
+        lifecycle.as_object_mut().unwrap().insert(
+            "message".to_string(),
+            json!({
+                "type": "session_lifecycle",
+                "kind": "created",
+                "session_id": "0jy9zb-gecko"
+            }),
+        );
+        let raw = [
+            lifecycle,
+            envelope_non_public(1),
+            user_record(2, "p-1", "Hello world"),
+            assistant_record(
+                3,
+                "p-1",
+                json!([
+                    { "type": "thinking", "text": { "text": "plan", "truncated": false } },
+                    { "type": "text", "text": { "text": "Done.", "truncated": false } },
+                    { "type": "tool_use", "id": "tu-1", "name": "read", "input": { "value": {}, "truncated": false } }
+                ]),
+            ),
+            tool_result_record(4, "p-1"),
+        ]
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let parsed = parse_log_jsonl("sess-clean", &raw).expect("valid v0.10.4 log parses");
+        assert_eq!(parsed.messages.len(), 2);
+        assert!(
+            parsed.warnings.is_empty(),
+            "valid v0.10.4 records must produce 0 warnings, got: {:?}",
+            parsed.warnings
+        );
     }
 }

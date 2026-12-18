@@ -363,16 +363,21 @@ export function CommandPalette(props: CommandPaletteProps) {
   );
   const [textWarnings, setTextWarnings] = createSignal<readonly string[]>([]);
   const [textError, setTextError] = createSignal<string | null>(null);
+  const [warningsExpanded, setWarningsExpanded] = createSignal(false);
 
   let dialogEl: HTMLDivElement | undefined;
   let inputEl: HTMLInputElement | undefined;
   let listEl: HTMLDivElement | undefined;
+  let diagnosticsEl: HTMLDivElement | undefined;
+  let warningWrapEl: HTMLDivElement | undefined;
+  let warningsListEl: HTMLDivElement | undefined;
   let historySeq = 0;
   let filesSeq = 0;
   let textSeq = 0;
   let historyTimer: number | undefined;
   let textTimer: number | undefined;
   let scrollRaf: number | undefined;
+  let warningRevealRaf: number | undefined;
   let lastPointerX: number | null = null;
   let lastPointerY: number | null = null;
   let keyboardNavigating = false;
@@ -520,6 +525,9 @@ export function CommandPalette(props: CommandPaletteProps) {
     if (historyTimer !== undefined) window.clearTimeout(historyTimer);
     if (textTimer !== undefined) window.clearTimeout(textTimer);
     if (scrollRaf !== undefined) window.cancelAnimationFrame(scrollRaf);
+    if (warningRevealRaf !== undefined) {
+      window.cancelAnimationFrame(warningRevealRaf);
+    }
     historySeq += 1;
     filesSeq += 1;
     textSeq += 1;
@@ -640,8 +648,19 @@ export function CommandPalette(props: CommandPaletteProps) {
                 tone: "warn",
               });
             }
-            const subtitle =
-              file.dirPath || (file.duplicateBasename ? "repo root" : undefined);
+            let subtitle: string | undefined;
+            if (file.workspace) {
+              const wsPrefix = `.workspaces/${file.workspace}`;
+              if (file.dirPath.startsWith(`${wsPrefix}/`)) {
+                subtitle = file.dirPath.slice(wsPrefix.length + 1);
+              } else if (file.dirPath && file.dirPath !== wsPrefix) {
+                subtitle = file.dirPath;
+              }
+            } else {
+              subtitle =
+                file.dirPath ||
+                (file.duplicateBasename ? "repo root" : undefined);
+            }
             return {
               id: `file:${file.relPath}`,
               section: "files",
@@ -791,6 +810,9 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   const scheduleScrollActiveIntoView = (idx: number) => {
     if (scrollRaf !== undefined) window.cancelAnimationFrame(scrollRaf);
+    if (warningRevealRaf !== undefined) {
+      window.cancelAnimationFrame(warningRevealRaf);
+    }
     scrollRaf = window.requestAnimationFrame(() => {
       scrollRaf = undefined;
       scrollActiveIntoView(idx);
@@ -836,6 +858,39 @@ export function CommandPalette(props: CommandPaletteProps) {
     ).filter((el) => el.tabIndex >= 0 && !el.hasAttribute("disabled"));
   };
 
+  const toggleWarningsExpanded = () => {
+    const next = !warningsExpanded();
+    setWarningsExpanded(next);
+    if (warningRevealRaf !== undefined) {
+      window.cancelAnimationFrame(warningRevealRaf);
+      warningRevealRaf = undefined;
+    }
+    if (next) {
+      warningRevealRaf = window.requestAnimationFrame(() => {
+        warningRevealRaf = undefined;
+        if (!diagnosticsEl) return;
+        const diagRect = diagnosticsEl.getBoundingClientRect();
+        if (warningWrapEl) {
+          const wrapRect = warningWrapEl.getBoundingClientRect();
+          diagnosticsEl.scrollTop = Math.max(
+            0,
+            diagnosticsEl.scrollTop + (wrapRect.top - diagRect.top),
+          );
+        }
+        if (warningsListEl) {
+          const listRect = warningsListEl.getBoundingClientRect();
+          const minVisibleTop = diagRect.bottom - 36;
+          if (listRect.top > minVisibleTop) {
+            diagnosticsEl.scrollTop = Math.max(
+              0,
+              diagnosticsEl.scrollTop + (listRect.top - diagRect.top),
+            );
+          }
+        }
+      });
+    }
+  };
+
   const handleKeyDown = (e: KeyboardEvent) => {
     if (e.isComposing) return;
     if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -861,9 +916,58 @@ export function CommandPalette(props: CommandPaletteProps) {
       props.onClose(true);
       return;
     }
+    const targetEl = e.target as HTMLElement | null;
+    const inDiagnostics = Boolean(
+      targetEl?.closest?.("[data-palette-diagnostics]"),
+    );
+    if (inDiagnostics && targetEl?.closest?.("[data-palette-warnings-list]")) {
+      const scroller = warningsListEl;
+      if (scroller && scroller.scrollHeight > scroller.clientHeight) {
+        const maxTop = scroller.scrollHeight - scroller.clientHeight;
+        const step = 28;
+        const page = Math.max(40, scroller.clientHeight - 16);
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          e.stopPropagation();
+          scroller.scrollTop = Math.min(maxTop, scroller.scrollTop + step);
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          e.stopPropagation();
+          scroller.scrollTop = Math.max(0, scroller.scrollTop - step);
+          return;
+        }
+        if (e.key === "PageDown") {
+          e.preventDefault();
+          e.stopPropagation();
+          scroller.scrollTop = Math.min(maxTop, scroller.scrollTop + page);
+          return;
+        }
+        if (e.key === "PageUp") {
+          e.preventDefault();
+          e.stopPropagation();
+          scroller.scrollTop = Math.max(0, scroller.scrollTop - page);
+          return;
+        }
+        if (e.key === "Home") {
+          e.preventDefault();
+          e.stopPropagation();
+          scroller.scrollTop = 0;
+          return;
+        }
+        if (e.key === "End") {
+          e.preventDefault();
+          e.stopPropagation();
+          scroller.scrollTop = maxTop;
+          return;
+        }
+      }
+    }
     if (
-      e.key === "ArrowDown" ||
-      (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "n")
+      !inDiagnostics &&
+      (e.key === "ArrowDown" ||
+        (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "n"))
     ) {
       e.preventDefault();
       e.stopPropagation();
@@ -871,8 +975,9 @@ export function CommandPalette(props: CommandPaletteProps) {
       return;
     }
     if (
-      e.key === "ArrowUp" ||
-      (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "p")
+      !inDiagnostics &&
+      (e.key === "ArrowUp" ||
+        (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === "p"))
     ) {
       e.preventDefault();
       e.stopPropagation();
@@ -880,7 +985,6 @@ export function CommandPalette(props: CommandPaletteProps) {
       return;
     }
     if (e.key === "Enter" && !e.ctrlKey && !e.altKey) {
-      const targetEl = e.target as HTMLElement | null;
       const isInputOrOption =
         e.target === inputEl || Boolean(targetEl?.closest?.('[role="option"]'));
       if (!isInputOrOption) return;
@@ -914,7 +1018,9 @@ export function CommandPalette(props: CommandPaletteProps) {
           const target = e.target as HTMLElement | null;
           if (
             target === inputEl ||
-            target?.closest('[data-palette-close], button[aria-label="Close"]')
+            target?.closest(
+              '[data-palette-close], button[aria-label="Close"], [data-palette-diagnostics], [data-palette-warnings-toggle], [data-palette-warnings-list]',
+            )
           ) {
             return;
           }
@@ -953,42 +1059,95 @@ export function CommandPalette(props: CommandPaletteProps) {
           </button>
         </div>
 
-        <Show when={historyError()}>
-          {(err) => (
-            <div
-              class="palette-history-error"
-              role="status"
-              data-palette-history-error
-            >
-              History unavailable: {err()}
-            </div>
-          )}
-        </Show>
-
-        <Show when={filesError()}>
-          {(err) => (
-            <div
-              class="palette-files-error"
-              role="status"
-              data-palette-files-error
-            >
-              Files unavailable: {err()}
-            </div>
-          )}
-        </Show>
-
-        <Show when={textError() || textWarnings().length > 0}>
+        <Show
+          when={
+            historyError() ||
+            filesError() ||
+            textError() ||
+            textWarnings().length > 0
+          }
+        >
           <div
-            class="palette-search-warning"
-            role="status"
-            data-palette-search-warning
+            ref={diagnosticsEl}
+            class="palette-diagnostics"
+            data-palette-diagnostics
           >
-            <Show when={textError()}>
-              {(err) => <div>Search unavailable: {err()}</div>}
+            <Show when={historyError()}>
+              {(err) => (
+                <div
+                  class="palette-history-error"
+                  role="status"
+                  data-palette-history-error
+                >
+                  History unavailable: {err()}
+                </div>
+              )}
             </Show>
-            <For each={textWarnings()}>
-              {(warn) => <div>Search index warning: {warn}</div>}
-            </For>
+
+            <Show when={filesError()}>
+              {(err) => (
+                <div
+                  class="palette-files-error"
+                  role="status"
+                  data-palette-files-error
+                >
+                  Files unavailable: {err()}
+                </div>
+              )}
+            </Show>
+
+            <Show when={textError() || textWarnings().length > 0}>
+              <div
+                ref={warningWrapEl}
+                class="palette-search-warning"
+                role="status"
+                data-palette-search-warning
+              >
+                <Show when={textError()}>
+                  {(err) => (
+                    <div class="palette-warning-error">
+                      Search unavailable: {err()}
+                    </div>
+                  )}
+                </Show>
+                <Show when={textWarnings().length > 0}>
+                  <div class="palette-warning-summary">
+                    <span class="palette-warning-summary-text truncate">
+                      {textWarnings().length === 1
+                        ? `Search index warning: ${textWarnings()[0]}`
+                        : `${textWarnings().length} search indexing warnings`}
+                    </span>
+                    <button
+                      type="button"
+                      class="palette-warning-toggle"
+                      data-palette-warnings-toggle
+                      aria-expanded={warningsExpanded()}
+                      onClick={() => toggleWarningsExpanded()}
+                    >
+                      {warningsExpanded() ? "Hide" : "Show details"}
+                    </button>
+                  </div>
+                  <Show when={warningsExpanded()}>
+                    <div
+                      ref={warningsListEl}
+                      class="palette-warning-list scroll"
+                      data-palette-warnings-list
+                      tabIndex={0}
+                      role="region"
+                      aria-label="Search indexing warnings"
+                    >
+                      <For each={textWarnings()}>
+                        {(warn) => (
+                          <div class="palette-warning-item">
+                            Search index warning: {warn}
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                </Show>
+              </div>
+            </Show>
           </div>
         </Show>
 

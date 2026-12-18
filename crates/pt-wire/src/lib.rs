@@ -21,11 +21,11 @@ mod tests {
     use crate::compat::{check_compatibility, DriftKind, LoadedSchemas};
 
     #[test]
-    fn inventory_counts_match_polytoken_0_10_3() {
+    fn inventory_counts_match_polytoken_0_10_4() {
         assert_eq!(DAEMON_OPENAPI_ROUTES.len(), 68);
         assert_eq!(OUTPOST_OPENAPI_ROUTES.len(), 26);
         assert_eq!(SYNC_RECORD_SCHEMAS.len(), 39);
-        assert_eq!(DAEMON_EVENT_SCHEMAS.len(), 82);
+        assert_eq!(DAEMON_EVENT_SCHEMAS.len(), 83);
         assert_eq!(FLEET_EVENT_SCHEMAS.len(), 9);
         assert_eq!(builtin_tools().len(), 37);
         assert_eq!(builtin_slash_commands().len(), 29);
@@ -237,13 +237,13 @@ mod tests {
     }
 
     #[test]
-    fn check_compat_passes_live_0_10_3_and_fails_on_synthetic_mutations() {
+    fn check_compat_passes_live_0_10_4_and_fails_on_synthetic_mutations() {
         let bin = Path::new("/Users/timo/.nix-profile/bin/polytoken");
         let live = LoadedSchemas::from_polytoken_bin(bin).expect("loads live polytoken schemas");
         let report = check_compatibility(&live).expect("evaluates compatibility");
         assert!(
             report.is_compatible(),
-            "expected 0 drifts on Polytoken 0.10.3, got:\n{}",
+            "expected 0 drifts on Polytoken 0.10.4, got:\n{}",
             report.format_human()
         );
 

@@ -1759,8 +1759,6 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
             global_config.to_str().expect("global config path"),
             "--auth-dir",
             auth.to_str().expect("auth path"),
-            "--session-id",
-            "000001-test",
             "--credential-file",
             credential_path.to_str().expect("credential path"),
         ])
@@ -1781,8 +1779,11 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
         if let Some(status) = child.try_wait().expect("try_wait") {
             panic!("daemon exited before becoming ready: {status}");
         }
-        if let Ok(Some(discovered)) = provider.discover_session_by_id("000001-test").await {
-            if discovered.summary.lifecycle == SessionLifecycleState::Live {
+        if let Ok(sessions) = provider.discover_sessions().await {
+            if let Some(discovered) = sessions
+                .into_iter()
+                .find(|s| s.summary.lifecycle == SessionLifecycleState::Live)
+            {
                 break discovered;
             }
         }
@@ -1794,9 +1795,10 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
     };
     let wait_handle = tokio::spawn(async move { child.wait().await });
 
-    assert_eq!(discovered.summary.session_id, "000001-test");
+    let session_id = discovered.summary.session_id.clone();
+    assert!(!session_id.is_empty());
     assert_eq!(discovered.summary.host_id, "local");
-    assert_eq!(discovered.summary.session_key, "local:000001-test");
+    assert_eq!(discovered.summary.session_key, format!("local:{session_id}"));
     let session_key = discovered.summary.session_key.clone();
     let client = discovered.daemon_client().expect("daemon client");
 
@@ -1921,7 +1923,7 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
     pid_guard.disarm();
 
     let after_stop = provider
-        .discover_session_by_id("000001-test")
+        .discover_session_by_id(&session_id)
         .await
         .expect("discover after stop")
         .expect("session files remain");

@@ -986,6 +986,7 @@ test("N2: Files section disambiguates workspaces, ranks recently opened first, a
       ok: true,
       entries: [
         { rel_path: ".workspaces/a/notes.md", workspace: "a" },
+        { rel_path: ".workspaces/a/src/helper.ts", workspace: "a" },
         { rel_path: ".workspaces/b/notes.md", workspace: "b" },
         { rel_path: "README.md", workspace: null },
         { rel_path: "notes.md", workspace: null },
@@ -1008,6 +1009,16 @@ test("N2: Files section disambiguates workspaces, ranks recently opened first, a
   await expect(wsANotes).toBeVisible();
   await expect(rootNotes).toContainText("repo root");
   await expect(wsANotes.locator(".palette-badge", { hasText: ".workspaces/a" })).toBeVisible();
+  // Workspace-root files show workspace once in the badge and omit the duplicate subtitle.
+  await expect(wsANotes.locator(".palette-item-sub")).toHaveCount(0);
+
+  // Nested workspace files show only the additional subdirectory path in the subtitle.
+  await input.fill("helper.ts");
+  const wsAHelper = filesSection.locator('[data-file-path=".workspaces/a/src/helper.ts"]');
+  await expect(wsAHelper).toBeVisible();
+  await expect(wsAHelper.locator(".palette-badge", { hasText: ".workspaces/a" })).toBeVisible();
+  await expect(wsAHelper.locator(".palette-item-sub")).toHaveText("src");
+  await input.fill("notes.md");
 
   // Repo root copy ranks first before any file is opened; Enter opens it as a preview tab.
   await expect(filesSection.locator(".palette-item").first()).toHaveAttribute("data-file-path", "notes.md");
@@ -1123,4 +1134,888 @@ test("N2: 5,000-file catalog ranks and updates palette DOM in under 100ms", asyn
   }
   expect(timings[1]!.topPath).toBe("packages/mod_99/needle_target.ts");
   expect(timings[2]!.topPath).toBe(".workspaces/ws-7/packages/mod_99/needle_target.ts");
+});
+
+test("REQ-126 regression: 40 search schema warnings stay bounded so input and results stay visible at 1340x870 and 760x520", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const warnings = Array.from(
+    { length: 40 },
+    (_, i) =>
+      `session future-${String(i + 1).padStart(2, "0")}: unsupported log format_version ${90 + i}`,
+  );
+  const sessionA = {
+    session_key: "local:alpha",
+    session_id: "alpha",
+    host_id: "local",
+    title: "Alpha live session",
+    project_name: "atlas",
+    project_path: "/repo/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (!req?.type) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "list_historical_sessions") {
+        data = { sessions: [] };
+      } else if (req.type === "fs_catalog") {
+        data = { entries: [] };
+      } else if (req.type === "search_conversations") {
+        data = {
+          hits: [
+            {
+              session_id: "alpha",
+              session_key: "local:alpha",
+              title: "Alpha live session",
+              project_cwd: "/repo/atlas",
+              turn_index: 0,
+              prompt_id: "p-1",
+              role: "user",
+              snippet: "Inspect cobalt_warning_target telemetry pipeline",
+              matched_text: "cobalt_warning_target",
+            },
+          ],
+          warnings,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  for (const vp of [
+    { width: 1340, height: 870 },
+    { width: 760, height: 520 },
+  ]) {
+    await p.setViewportSize(vp);
+    await p.goto("/?pt_token=test");
+    await expect(p.locator(".session", { hasText: "Alpha live session" })).toBeVisible();
+
+    await p.keyboard.press("Meta+KeyK");
+    const palette = p.locator("[data-command-palette]");
+    await expect(palette).toBeVisible();
+
+    const input = palette.locator("[data-palette-input]");
+    await input.fill("cobalt_warning_target");
+
+    const warningBanner = palette.locator("[data-palette-search-warning]");
+    const toggleBtn = palette.locator("[data-palette-warnings-toggle]");
+    const resultsList = palette.locator("#palette-listbox");
+    const firstResult = palette.locator('[data-palette-section="text"] .palette-item').first();
+
+    await expect(warningBanner).toBeVisible();
+    await expect(warningBanner).toContainText("40 search indexing warnings");
+    await expect(toggleBtn).toHaveText("Show details");
+    await expect(palette.locator("[data-palette-warnings-list]")).toHaveCount(0);
+    await expect(firstResult).toBeVisible();
+
+    // Collapsed state: input, warning summary, and first result are all in viewport,
+    // and results region height stays well above 120px.
+    await expect(input).toBeInViewport();
+    await expect(warningBanner).toBeInViewport();
+    await expect(firstResult).toBeInViewport();
+    const collapsedResultsBox = await resultsList.boundingBox();
+    expect(collapsedResultsBox?.height ?? 0).toBeGreaterThan(120);
+
+    // Expand diagnostics: list is bounded/scrollable, and input + summary + first result stay visible.
+    await toggleBtn.click();
+    await expect(toggleBtn).toHaveText("Hide");
+    const warningList = palette.locator("[data-palette-warnings-list]");
+    await expect(warningList).toBeVisible();
+    await expect(warningList).toContainText("future-01");
+
+    const listMetrics = await warningList.evaluate((el) => ({
+      clientHeight: el.clientHeight,
+      scrollHeight: el.scrollHeight,
+    }));
+    expect(listMetrics.clientHeight).toBeLessThanOrEqual(120);
+    expect(listMetrics.scrollHeight).toBeGreaterThan(listMetrics.clientHeight);
+
+    await expect(input).toBeInViewport();
+    await expect(warningBanner).toBeInViewport();
+    await expect(firstResult).toBeInViewport();
+    const expandedResultsBox = await resultsList.boundingBox();
+    expect(expandedResultsBox?.height ?? 0).toBeGreaterThan(120);
+  }
+});
+
+test("REQ-126 regression: jumpToSearchHit matches host-qualified local session_key and never jumps to an SSH session sharing the bare ID", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1340, height: 870 });
+
+  const resumeCalls: Array<{ host_id: string; session_id: string }> = [];
+  const subscribedKeys: string[] = [];
+
+  const sessionAlpha = {
+    session_key: "local:alpha",
+    session_id: "alpha",
+    host_id: "local",
+    title: "Alpha workspace",
+    project_name: "atlas",
+    project_path: "/repo/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+  const sessionSshShared = {
+    session_key: "ssh:mini:shared-42",
+    session_id: "shared-42",
+    host_id: "ssh:mini",
+    remote_host_label: "mini",
+    title: "Remote SSH build",
+    project_name: "atlas",
+    project_path: "/remote/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+  const sessionLocalShared = {
+    session_key: "local:shared-42",
+    session_id: "shared-42",
+    host_id: "local",
+    title: "Archived local audit",
+    project_name: "atlas",
+    project_path: "/repo/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (!req?.type) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionAlpha, sessionSshShared],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        subscribedKeys.push(req.session_key);
+        const isLocalShared = req.session_key === "local:shared-42";
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: isLocalShared
+            ? [
+                {
+                  kind: "turn",
+                  turn_id: "t-local-0",
+                  prompt_id: "p-local-42",
+                  user_prompt: { text: "Verify cobalt_shared_needle on local host" },
+                  pre_answer_prose: [],
+                  activity_groups: [],
+                  final_answer_markdown: "Confirmed cobalt_shared_needle locally.",
+                  completion: { state: "completed_collapsed", duration_ms: 400 },
+                },
+              ]
+            : [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "list_historical_sessions") {
+        data = { sessions: [] };
+      } else if (req.type === "fs_catalog") {
+        data = { entries: [] };
+      } else if (req.type === "search_conversations") {
+        data = {
+          hits: [
+            {
+              session_id: "shared-42",
+              session_key: "local:shared-42",
+              title: "Archived local audit",
+              project_cwd: "/repo/atlas",
+              turn_index: 0,
+              prompt_id: "p-local-42",
+              role: "user",
+              snippet: "Verify cobalt_shared_needle on local host",
+              matched_text: "cobalt_shared_needle",
+            },
+          ],
+          warnings: [],
+        };
+      } else if (req.type === "resume_session") {
+        resumeCalls.push({ host_id: req.host_id, session_id: req.session_id });
+        data = { session: sessionLocalShared };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Alpha workspace" })).toBeVisible();
+  await expect(p.locator(".session", { hasText: "Remote SSH build" })).toBeVisible();
+  await expect(p.locator(".session.chosen")).toContainText("Alpha workspace");
+
+  // 1. Local session is archived (not live), while SSH session shares bare id "shared-42".
+  // Selecting the Text hit must resume & open local:shared-42, never ssh:mini:shared-42.
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+  await palette.locator("[data-palette-input]").fill("cobalt_shared_needle");
+  const hitRow = palette.locator('[data-palette-section="text"] .palette-item').first();
+  await expect(hitRow).toContainText("Archived local audit");
+  await hitRow.click();
+
+  await expect(palette).toHaveCount(0);
+  expect(resumeCalls).toEqual([{ host_id: "local", session_id: "shared-42" }]);
+  await expect(p.locator(".session.chosen")).toContainText("Archived local audit");
+  await expect(p.locator(".session.chosen")).not.toContainText("Remote SSH build");
+  await expect(
+    p.locator('article[data-turn][data-search-highlight="true"].turn-search-highlight'),
+  ).toBeVisible();
+  expect(subscribedKeys).not.toContain("ssh:mini:shared-42");
+
+  // 2. Now both ssh:mini:shared-42 and local:shared-42 are live.
+  // Switch back to Alpha and select the search hit again: it must jump directly to local:shared-42
+  // without re-resuming and without selecting ssh:mini:shared-42.
+  await p.locator(".session", { hasText: "Alpha workspace" }).click();
+  await expect(p.locator(".session.chosen")).toContainText("Alpha workspace");
+
+  await p.keyboard.press("Meta+KeyK");
+  await expect(palette).toBeVisible();
+  await palette.locator("[data-palette-input]").fill("cobalt_shared_needle");
+  await expect(hitRow).toContainText("Archived local audit");
+  await hitRow.click();
+
+  await expect(palette).toHaveCount(0);
+  expect(resumeCalls).toHaveLength(1);
+  await expect(p.locator(".session.chosen")).toContainText("Archived local audit");
+  await expect(p.locator(".session.chosen")).not.toContainText("Remote SSH build");
+  expect(subscribedKeys).not.toContain("ssh:mini:shared-42");
+});
+
+test("REQ-129 regression: single long search warning provides Show details toggle to inspect full wrapped text while keeping results visible", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const longWarning =
+    "Session future-single-99: unknown log format_version 99 encountered while parsing /Users/operator/workspace/polytoken-gui/data/sessions-v1/future-single-99/log.jsonl with unrecognized schema field telemetry_envelope_v99_diagnostic_payload_marker";
+  const sessionA = {
+    session_key: "local:alpha",
+    session_id: "alpha",
+    host_id: "local",
+    title: "Alpha live session",
+    project_name: "atlas",
+    project_path: "/repo/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (!req?.type) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "list_historical_sessions") {
+        data = { sessions: [] };
+      } else if (req.type === "fs_catalog") {
+        data = { entries: [] };
+      } else if (req.type === "search_conversations") {
+        data = {
+          hits: [
+            {
+              session_id: "alpha",
+              session_key: "local:alpha",
+              title: "Alpha live session",
+              project_cwd: "/repo/atlas",
+              turn_index: 0,
+              prompt_id: "p-1",
+              role: "user",
+              snippet: "Inspect cobalt_single_warning_target telemetry pipeline",
+              matched_text: "cobalt_single_warning_target",
+            },
+          ],
+          warnings: [longWarning],
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  for (const vp of [
+    { width: 1340, height: 870 },
+    { width: 760, height: 520 },
+  ]) {
+    await p.setViewportSize(vp);
+    await p.goto("/?pt_token=test");
+    await expect(p.locator(".session", { hasText: "Alpha live session" })).toBeVisible();
+
+    await p.keyboard.press("Meta+KeyK");
+    const palette = p.locator("[data-command-palette]");
+    await expect(palette).toBeVisible();
+
+    const input = palette.locator("[data-palette-input]");
+    await input.fill("cobalt_single_warning_target");
+
+    const warningBanner = palette.locator("[data-palette-search-warning]");
+    const summaryText = palette.locator(".palette-warning-summary-text");
+    const toggleBtn = palette.locator("[data-palette-warnings-toggle]");
+    const resultsList = palette.locator("#palette-listbox");
+    const firstResult = palette.locator('[data-palette-section="text"] .palette-item').first();
+
+    await expect(warningBanner).toBeVisible();
+    await expect(summaryText).toContainText("future-single-99");
+    await expect(toggleBtn).toHaveText("Show details");
+    await expect(palette.locator("[data-palette-warnings-list]")).toHaveCount(0);
+    await expect(firstResult).toBeVisible();
+
+    // Collapsed 1-line preview overflows horizontally (truncated), proving why the toggle is needed.
+    const collapsedOverflow = await summaryText.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(collapsedOverflow.scrollWidth).toBeGreaterThan(collapsedOverflow.clientWidth);
+
+    // Expanding reveals the full wrapped diagnostic text without horizontal clipping,
+    // while keeping results visible in viewport.
+    await toggleBtn.click();
+    await expect(toggleBtn).toHaveText("Hide");
+    const warningList = palette.locator("[data-palette-warnings-list]");
+    await expect(warningList).toBeVisible();
+    await expect(warningList).toContainText("telemetry_envelope_v99_diagnostic_payload_marker");
+
+    const expandedMetrics = await warningList.evaluate((el) => ({
+      clientHeight: el.clientHeight,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(expandedMetrics.clientHeight).toBeLessThanOrEqual(120);
+    expect(expandedMetrics.scrollWidth).toBeLessThanOrEqual(expandedMetrics.clientWidth + 1);
+
+    await expect(input).toBeInViewport();
+    await expect(warningList).toBeInViewport();
+    await expect(firstResult).toBeInViewport();
+    const expandedResultsBox = await resultsList.boundingBox();
+    expect(expandedResultsBox?.height ?? 0).toBeGreaterThan(120);
+  }
+});
+
+test("REQ-132 regression: workbench bar stays single-row 44px with unclipped clickable launchers at 920x620 and 901x620 split widths", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  for (const vp of [
+    { width: 920, height: 620 },
+    { width: 901, height: 620 },
+  ]) {
+    await p.setViewportSize(vp);
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    // Open a pane to enter split mode above the 900px full-layout breakpoint.
+    const header = p.locator(".workbench-bar");
+    const launchers = p.locator(".workbench-launchers");
+    await expect(header).toBeVisible();
+    await expect(launchers).toBeVisible();
+
+    const integrationBtn = launchers.getByRole("button", { name: "Integration tests" });
+    await expect(integrationBtn).toBeVisible();
+    await integrationBtn.click();
+    await expect(p.locator("[data-workbench]")).toHaveAttribute("data-workbench-layout", "split");
+
+    const headerBox = await header.boundingBox();
+    expect(headerBox).not.toBeNull();
+    expect(headerBox!.height).toBeLessThanOrEqual(46);
+
+    const metrics = await launchers.evaluate((container) => {
+      const cRect = container.getBoundingClientRect();
+      const buttons = Array.from(container.querySelectorAll<HTMLElement>(".wb-launcher")).map((btn) => {
+        const r = btn.getBoundingClientRect();
+        return {
+          text: btn.textContent?.trim() ?? "",
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          width: r.width,
+          height: r.height,
+        };
+      });
+      return {
+        scrollWidth: container.scrollWidth,
+        clientWidth: container.clientWidth,
+        containerLeft: cRect.left,
+        containerRight: cRect.right,
+        buttons,
+      };
+    });
+
+    expect(metrics.buttons.length).toBeGreaterThanOrEqual(4);
+    expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth + 1);
+    for (const btn of metrics.buttons) {
+      expect(btn.width).toBeGreaterThan(0);
+      expect(btn.height).toBeGreaterThan(0);
+      expect(btn.left).toBeGreaterThanOrEqual(metrics.containerLeft - 1);
+      expect(btn.right).toBeLessThanOrEqual(metrics.containerRight + 1);
+      expect(btn.top).toBeGreaterThanOrEqual(headerBox!.y - 1);
+      expect(btn.bottom).toBeLessThanOrEqual(headerBox!.y + headerBox!.height + 1);
+    }
+
+    // Verify launchers remain clickable in compact single-row mode.
+    const loaderBtn = launchers.getByRole("button", { name: "loader.rs" });
+    await expect(loaderBtn).toBeVisible();
+    await loaderBtn.click();
+    await expect(loaderBtn).toHaveAttribute("aria-pressed", "true");
+  }
+});
+
+test("REQ-132 regression: combined bounded palette diagnostics keep results and footer visible at 760x520", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  await p.setViewportSize({ width: 760, height: 520 });
+
+  const sessionA = {
+    session_key: "local:alpha",
+    session_id: "alpha",
+    host_id: "local",
+    title: "Alpha live session",
+    project_name: "atlas",
+    project_path: "/repo/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+
+  const warnings40 = Array.from({ length: 40 }, (_, i) => {
+    const idx = String(i + 1).padStart(2, "0");
+    return `Session future-${idx}: unknown log format_version ${90 + i} while indexing /repo/atlas/sessions/future-${idx}/log.jsonl`;
+  });
+
+  const hits6 = Array.from({ length: 6 }, (_, i) => ({
+    session_id: "alpha",
+    session_key: "local:alpha",
+    title: `Alpha live session hit ${i + 1}`,
+    project_cwd: "/repo/atlas",
+    turn_index: i,
+    prompt_id: `p-${i + 1}`,
+    role: "user",
+    snippet: `Inspect cobalt_combined_diag_target match #${i + 1}`,
+    matched_text: "cobalt_combined_diag_target",
+  }));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (req.type === "list_historical_sessions") {
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: false,
+              error: {
+                code: "history_unavailable",
+                message: "index database locked by concurrent writer",
+              },
+            },
+          }),
+        );
+        return;
+      }
+      if (req.type === "fs_catalog") {
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: false,
+              error: {
+                code: "fs_catalog_failed",
+                message: "workspace directory permission denied",
+              },
+            },
+          }),
+        );
+        return;
+      }
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: { active_model: "Model", permission_monitor: "ask", active_facet: "execute" },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "search_conversations") {
+        data = {
+          hits: hits6,
+          warnings: warnings40,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Alpha live session" })).toBeVisible();
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+
+  const input = palette.locator("[data-palette-input]");
+  await input.fill("cobalt_combined_diag_target");
+
+  const diagnostics = palette.locator("[data-palette-diagnostics]");
+  await expect(diagnostics).toBeVisible();
+  await expect(diagnostics.locator("[data-palette-history-error]")).toContainText("History unavailable:");
+  await expect(diagnostics.locator("[data-palette-files-error]")).toContainText("Files unavailable:");
+
+  const warningBanner = diagnostics.locator("[data-palette-search-warning]");
+  await expect(warningBanner).toContainText("40 search indexing warnings");
+
+  const toggleBtn = diagnostics.locator("[data-palette-warnings-toggle]");
+  await toggleBtn.scrollIntoViewIfNeeded();
+  await toggleBtn.click();
+  await expect(toggleBtn).toHaveText("Hide");
+
+  const warningsList = diagnostics.locator("[data-palette-warnings-list]");
+  await expect(warningsList).toBeVisible();
+  const firstWarningItem = warningsList.locator(".palette-warning-item").first();
+  await expect(firstWarningItem).toBeVisible();
+
+  // Wait for requestAnimationFrame reveal scroll so the expanded warning text is immediately visible.
+  await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  const diagBox = await diagnostics.boundingBox();
+  const firstItemBox = await firstWarningItem.boundingBox();
+  expect(diagBox).not.toBeNull();
+  expect(firstItemBox).not.toBeNull();
+  expect(diagBox!.height).toBeLessThanOrEqual(90);
+  expect(firstItemBox!.y).toBeGreaterThanOrEqual(diagBox!.y - 1);
+  expect(firstItemBox!.y).toBeLessThan(diagBox!.y + diagBox!.height - 8);
+
+  // Keyboard Tab from "Hide" focuses the scrollable warning list, Arrow/Page scrolls it,
+  // and Tab moves on without trapping focus.
+  await toggleBtn.focus();
+  await p.keyboard.press("Tab");
+  await expect(warningsList).toBeFocused();
+  const scrollBefore = await warningsList.evaluate((el) => el.scrollTop);
+  await p.keyboard.press("PageDown");
+  await p.keyboard.press("ArrowDown");
+  const scrollAfter = await warningsList.evaluate((el) => el.scrollTop);
+  expect(scrollAfter).toBeGreaterThan(scrollBefore);
+  await p.keyboard.press("Tab");
+  await expect(input).toBeFocused();
+
+  const resultsList = palette.locator("#palette-listbox");
+  const textResults = palette.locator('[data-palette-section="text"] .palette-item');
+  await expect(textResults).toHaveCount(6);
+
+  const bodyBox = await resultsList.boundingBox();
+  const firstResultBox = await textResults.nth(0).boundingBox();
+  const secondResultBox = await textResults.nth(1).boundingBox();
+  const footerBox = await palette.locator(".palette-foot").boundingBox();
+
+  expect(bodyBox).not.toBeNull();
+  expect(firstResultBox).not.toBeNull();
+  expect(secondResultBox).not.toBeNull();
+  expect(footerBox).not.toBeNull();
+
+  // At least 2 selectable results must fit completely inside .palette-body.
+  expect(firstResultBox!.y).toBeGreaterThanOrEqual(bodyBox!.y - 1);
+  expect(secondResultBox!.y + secondResultBox!.height).toBeLessThanOrEqual(
+    bodyBox!.y + bodyBox!.height + 1,
+  );
+
+  // Footer must remain completely visible within the 760x520 viewport.
+  expect(footerBox!.height).toBeGreaterThan(0);
+  expect(footerBox!.y + footerBox!.height).toBeLessThanOrEqual(520);
+});
+
+test("REQ-135 regression: 16-launcher session uses accessible overflow menu without clipping or crushing title at 920x620 and 901x620", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const sessionA = {
+    session_key: "local:dense",
+    session_id: "dense-session-42",
+    host_id: "local",
+    title: "Dense production rollout session",
+    project_name: "atlas",
+    project_path: "/repo/atlas",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+    lifecycle: "live",
+  };
+
+  // 15 attachments (Files + Plan + 6 jobs + 4 artifacts + 1 surface + JJ diff + Terminal)
+  // + Overview = 16 total workbench launchers.
+  const jobs6 = Array.from({ length: 6 }, (_, i) => ({
+    handle: `job-${i + 1}`,
+    label: `Worker Job ${i + 1}`,
+    job_kind: i % 2 === 0 ? "background" : "subagent",
+    state: "running",
+  }));
+  const artifacts4 = Array.from({ length: 4 }, (_, i) => ({
+    artifact_key: `art-${i + 1}`,
+    path: `reports/report-${i + 1}.md`,
+    title: `Report ${i + 1}`,
+    kind: "markdown",
+  }));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (!req?.type) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: {
+            active_plan: { title: "Rollout Plan", content: "# Plan" },
+            jobs: jobs6,
+            todos: [],
+            surfaces: [{ plugin: "preview", surface_id: "Live Preview" }],
+            flags: [],
+            artifacts: artifacts4,
+          },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "fs_list") {
+        data = {
+          rel_path: req.rel_path ?? "",
+          entries: [
+            {
+              name: "README.md",
+              rel_path: "README.md",
+              kind: "file",
+              size: 42,
+            },
+          ],
+        };
+      } else if (req.type === "fs_catalog") {
+        data = { entries: [] };
+      } else if (req.type === "list_historical_sessions") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  for (const vp of [
+    { width: 920, height: 620 },
+    { width: 901, height: 620 },
+  ]) {
+    await p.setViewportSize(vp);
+    await p.goto("/?pt_token=test");
+    await expect(
+      p.locator(".session", { hasText: "Dense production rollout session" }),
+    ).toBeVisible();
+
+    const header = p.locator(".workbench-bar");
+    const launchers = p.locator(".workbench-launchers");
+    const titleSpan = header.locator(".wb-bar-head > span.truncate");
+    await expect(header).toBeVisible();
+    await expect(launchers).toBeVisible();
+
+    // Open an inline pane to enter split mode above the 900px full-layout breakpoint.
+    const filesBtn = launchers.locator('[data-open-pane="files"]');
+    await expect(filesBtn).toBeVisible();
+    await filesBtn.click();
+    await expect(p.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "split",
+    );
+    const filesPane = p.locator("[data-files-pane]");
+    await expect(filesPane).toBeVisible();
+    await expect(filesPane.locator("[data-fs-error]")).toHaveCount(0);
+    await expect(filesPane).toContainText("README.md");
+
+    // Wait for ResizeObserver to settle after split mode narrows .workbench-bar.
+    const overflowBtn = launchers.locator("[data-wb-launcher-overflow]");
+    await expect(overflowBtn).toBeVisible();
+    await expect(overflowBtn).toHaveAttribute("aria-haspopup", "menu");
+    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
+
+    const headerBox = await header.boundingBox();
+    const titleBox = await titleSpan.boundingBox();
+    expect(headerBox).not.toBeNull();
+    expect(titleBox).not.toBeNull();
+    expect(headerBox!.height).toBeLessThanOrEqual(46);
+    expect(titleBox!.width).toBeGreaterThanOrEqual(60);
+
+    const clipMetrics = await header.evaluate((barEl) => {
+      const lEl = barEl.querySelector<HTMLElement>(".workbench-launchers")!;
+      return {
+        barScrollWidth: barEl.scrollWidth,
+        barClientWidth: barEl.clientWidth,
+        launchersScrollWidth: lEl.scrollWidth,
+        launchersClientWidth: lEl.clientWidth,
+      };
+    });
+    expect(clipMetrics.barScrollWidth).toBeLessThanOrEqual(
+      clipMetrics.barClientWidth + 1,
+    );
+    expect(clipMetrics.launchersScrollWidth).toBeLessThanOrEqual(
+      clipMetrics.launchersClientWidth + 1,
+    );
+
+    // Overview remains directly visible and unclipped.
+    await expect(launchers.locator("[data-overview-trigger]")).toBeVisible();
+
+    // Keyboard-only overflow menu navigation: Enter -> focus first item -> Escape returns focus.
+    const menu = p.locator("[data-wb-launcher-menu]");
+    await overflowBtn.focus();
+    await expect(overflowBtn).toBeFocused();
+    await p.keyboard.press("Enter");
+    await expect(menu).toBeVisible();
+    await expect(overflowBtn).toHaveAttribute("aria-expanded", "true");
+    const menuItems = menu.locator('[role="menuitem"]');
+    await expect(menuItems.first()).toBeFocused();
+
+    await p.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
+    await expect(overflowBtn).toBeFocused();
+
+    // ArrowDown reopens and focuses first item; ArrowDown moves to second; Enter activates it.
+    await p.keyboard.press("ArrowDown");
+    await expect(menu).toBeVisible();
+    await expect(menuItems.first()).toBeFocused();
+    await p.keyboard.press("ArrowDown");
+    const secondItem = menuItems.nth(1);
+    await expect(secondItem).toBeFocused();
+    const secondPaneId = await secondItem.getAttribute("data-open-pane");
+    expect(secondPaneId).toBeTruthy();
+    await p.keyboard.press("Enter");
+    await expect(menu).toHaveCount(0);
+    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator(`[data-tab-id="${secondPaneId}"]`)).toBeVisible();
+
+    // ArrowUp opens on last item; Tab closes menu without leaving it orphaned.
+    await overflowBtn.focus();
+    await p.keyboard.press("ArrowUp");
+    await expect(menu).toBeVisible();
+    await expect(menuItems.last()).toBeFocused();
+    await p.keyboard.press("Tab");
+    await expect(menu).toHaveCount(0);
+    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
+
+    // Open the overflow menu by click and select the last overflowed launcher ("Terminal").
+    await overflowBtn.click();
+    await expect(overflowBtn).toHaveAttribute("aria-expanded", "true");
+    await expect(menu).toBeVisible();
+    await expect(menu).toHaveAttribute("role", "menu");
+
+    const menuBox = await menu.boundingBox();
+    expect(menuBox).not.toBeNull();
+    expect(menuBox!.x).toBeGreaterThanOrEqual(0);
+    expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(vp.width);
+    expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(vp.height);
+
+    const terminalItem = menu.getByRole("menuitem", { name: "Terminal" });
+    await expect(terminalItem).toBeVisible();
+    await terminalItem.click();
+
+    await expect(menu).toHaveCount(0);
+    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator('[data-tab-id="terminal"]')).toBeVisible();
+  }
 });

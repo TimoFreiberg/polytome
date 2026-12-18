@@ -868,6 +868,15 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    async fn wait_for_pid_esrch(pid: u32, label: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while is_pid_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_pid_esrch(pid, label);
+    }
+
     async fn wait_for_pidfile(path: &Path) -> u32 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
@@ -990,37 +999,44 @@ mod tests {
     async fn close_terminates_background_jobs_including_trapped_hup_and_term() {
         let (root, home) = (temp_dir("bg-jobs"), temp_dir("bg-jobs-home"));
         let hub = StreamHub::new();
-        let mgr = PtyManager::new(hub);
+        let mgr = PtyManager::new(hub.clone());
         mgr.set_env_overrides(isolated_env(&home));
 
         // Case 1: standard background job (`sleep 60 &`).
         let pidfile1 = root.join("bg1.pid");
         let t1 = mgr.create("local:bg-1", &root, None, None, None).expect("t1");
         let shell_pid1 = mgr.pid(&t1.terminal_id).expect("shell pid 1");
-        mgr.write(&t1.terminal_id, b"sleep 60 & echo $! > bg1.pid\r")
-            .expect("write bg1");
+        let mut sub1 = hub.subscribe(t1.stream_name.clone());
+        mgr.write(
+            &t1.terminal_id,
+            b"sleep 60 & echo $! > bg1.pid.tmp && mv bg1.pid.tmp bg1.pid && printf '%s%s\\n' '__BG1_' 'READY__'\r",
+        )
+        .expect("write bg1");
+        read_until(&mut sub1, "__BG1_READY__").await;
         let bg_pid1 = wait_for_pidfile(&pidfile1).await;
         assert!(is_pid_alive(shell_pid1) && is_pid_alive(bg_pid1));
 
         mgr.close(&t1.terminal_id).expect("close t1");
-        assert_pid_esrch(shell_pid1, "shell1");
-        assert_pid_esrch(bg_pid1, "bg1");
+        wait_for_pid_esrch(shell_pid1, "shell1").await;
+        wait_for_pid_esrch(bg_pid1, "bg1").await;
 
         // Case 2: shell and background job both ignore SIGHUP and SIGTERM.
         let pidfile2 = root.join("bg2.pid");
         let t2 = mgr.create("local:bg-2", &root, None, None, None).expect("t2");
         let shell_pid2 = mgr.pid(&t2.terminal_id).expect("shell pid 2");
+        let mut sub2 = hub.subscribe(t2.stream_name.clone());
         mgr.write(
             &t2.terminal_id,
-            b"trap '' HUP TERM; sleep 60 & echo $! > bg2.pid\r",
+            b"trap '' HUP TERM; sleep 60 & echo $! > bg2.pid.tmp && mv bg2.pid.tmp bg2.pid && printf '%s%s\\n' '__BG2_' 'READY__'\r",
         )
         .expect("write bg2");
+        read_until(&mut sub2, "__BG2_READY__").await;
         let bg_pid2 = wait_for_pidfile(&pidfile2).await;
         assert!(is_pid_alive(shell_pid2) && is_pid_alive(bg_pid2));
 
         mgr.close(&t2.terminal_id).expect("close t2");
-        assert_pid_esrch(shell_pid2, "shell2");
-        assert_pid_esrch(bg_pid2, "bg2");
+        wait_for_pid_esrch(shell_pid2, "shell2").await;
+        wait_for_pid_esrch(bg_pid2, "bg2").await;
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&home);

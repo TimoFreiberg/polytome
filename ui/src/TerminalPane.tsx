@@ -239,12 +239,19 @@ async function startTerminal(
       const existing = [...listed.terminals].reverse().find((t) => t.alive);
       if (existing) {
         let buffering = true;
+        let minLiveSeq = 0;
         const buffered: StreamFrame[] = [];
         const sub = subscribeStream(existing.stream_name, (frame) => {
           if (entry.generation !== gen) return;
           if (buffering) {
             buffered.push(frame);
           } else {
+            if (
+              (frame.kind === "bytes" || frame.kind === "overflow") &&
+              frame.seq <= minLiveSeq
+            ) {
+              return;
+            }
             applyTerminalFrame(entry, gen, frame);
           }
         });
@@ -278,11 +285,12 @@ async function startTerminal(
             entry.setCols(attached.terminal.cols);
             entry.setRows(attached.terminal.rows);
             entry.setStatus("running");
+            minLiveSeq = attached.scrollback_seq;
             buffering = false;
             for (const frame of buffered) {
               if (
                 (frame.kind === "bytes" || frame.kind === "overflow") &&
-                frame.seq <= attached.scrollback_seq
+                frame.seq <= minLiveSeq
               ) {
                 continue;
               }

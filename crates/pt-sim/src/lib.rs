@@ -3978,6 +3978,7 @@ async fn post_title(
         &mut st,
         &shared.live_tx,
         DaemonEvent::SessionTitleChanged(SessionTitleChangedDaemonEvent {
+            fallback_reason: None,
             source: if overridden {
                 "operator".to_string()
             } else {
