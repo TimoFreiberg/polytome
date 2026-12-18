@@ -660,7 +660,12 @@ def _format_multiline_field(prefix: str, text: str) -> list[str]:
     return out
 
 
-def format_finding_record(result: dict[str, Any]) -> str:
+def format_finding_record(
+    result: dict[str, Any],
+    *,
+    reviewer_label: str | None = None,
+    provisional: bool = False,
+) -> str:
     req_id = result["req_id"]
     verdict = result["verdict"]
     tip = result["tip"].strip()
@@ -671,10 +676,20 @@ def format_finding_record(result: dict[str, Any]) -> str:
     lines = [
         f"## {req_id} · {verdict}",
         f"Tip: {tip}",
-        *_format_multiline_field("Summary: ", summary),
-        "",
-        "Evidence:",
     ]
+    if reviewer_label:
+        lines.append(f"Reviewer: {_sanitize_rendered_line(reviewer_label)}")
+    if provisional:
+        lines.append(
+            "Provisional: true (approved by fallback reviewer; requires follow-up Astra review once Codex usage resets)"
+        )
+    lines.extend(
+        [
+            *_format_multiline_field("Summary: ", summary),
+            "",
+            "Evidence:",
+        ]
+    )
     for ev in evidence:
         lines.extend(_format_multiline_field("- ", ev))
 
@@ -1075,6 +1090,71 @@ def pick_next_request(
     return None
 
 
+USAGE_LIMIT_RE = re.compile(
+    r"(?:hit your usage limit|usage limit|rate limit exceeded|quota exceeded|too many requests|\b429\b)",
+    re.IGNORECASE,
+)
+
+
+def is_usage_limit_error(stdout: str, stderr: str) -> bool:
+    return bool(USAGE_LIMIT_RE.search(stderr) or USAGE_LIMIT_RE.search(stdout))
+
+
+def has_fallback_configured(args: argparse.Namespace) -> bool:
+    return bool(args.fallback_polytoken_model or args.fallback_worker_cmd)
+
+
+def build_fallback_argv(
+    args: argparse.Namespace,
+    *,
+    schema_path: Path,
+) -> tuple[list[str], str, bool]:
+    """Return (argv, reviewer_label, stdout_is_result_json)."""
+    if args.fallback_worker_cmd:
+        label = f"fallback ({args.fallback_worker_cmd[0]})"
+        return list(args.fallback_worker_cmd), label, False
+    model = args.fallback_polytoken_model
+    argv = [
+        args.polytoken_bin,
+        "exec",
+        "--model",
+        model,
+        "--output-schema",
+        str(schema_path),
+    ]
+    return argv, f"fallback (polytoken exec · {model})", True
+
+
+def record_pending_rereview(
+    rereview_path: Path,
+    *,
+    req_id: str,
+    base: str,
+    tip: str,
+    reviewer: str,
+) -> None:
+    data: dict[str, Any] = {"pending": []}
+    if rereview_path.exists():
+        try:
+            loaded = json.loads(rereview_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("pending"), list):
+                data = loaded
+        except (OSError, json.JSONDecodeError):
+            pass
+    entries = [e for e in data["pending"] if not (isinstance(e, dict) and e.get("req_id") == req_id)]
+    entries.append(
+        {
+            "req_id": req_id,
+            "base": base,
+            "tip": tip,
+            "reviewer": reviewer,
+            "recorded_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+    )
+    data["pending"] = entries
+    atomic_write_json(rereview_path, data)
+
+
 def build_worker_argv(
     args: argparse.Namespace,
     worker_cmd: list[str],
@@ -1121,6 +1201,7 @@ def process_request(
     stop_file: Path,
     deadline_ts: float | None,
     req: dict[str, Any],
+    fallback_state: dict[str, float] | None = None,
 ) -> tuple[str, dict[str, Any], int | None]:
     """Process one pending request.
 
@@ -1260,55 +1341,134 @@ def process_request(
         schema_path=schema_path,
     )
 
-    try:
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            cwd=str(workdir),
-            start_new_session=True,
+    def _run_once(run_argv: list[str]) -> tuple[int | None, str, str, bool, bool, int, str]:
+        """Spawn and wait for one worker attempt.
+
+        Returns (returncode, stdout, stderr, timed_out, group_gone, pgid, spawn_error).
+        """
+        try:
+            proc = subprocess.Popen(
+                run_argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=str(workdir),
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return None, "", "", False, True, -1, str(exc)
+
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = proc.pid
+        inflight_record["pid"] = proc.pid
+        inflight_record["pgid"] = pgid
+        atomic_write_json(inflight_path, inflight_record)
+
+        timed_out = False
+        group_gone = True
+        w_stdout = ""
+        w_stderr = ""
+        term_grace = min(2.0, max(0.2, args.worker_timeout * 0.5))
+        try:
+            w_stdout, w_stderr = proc.communicate(input=brief, timeout=args.worker_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            group_gone = terminate_process_group(proc, pgid=pgid, term_grace=term_grace)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            return None, w_stdout, w_stderr, True, group_gone, pgid, ""
+
+        if _is_pgid_alive(pgid):
+            group_gone = terminate_process_group(proc, pgid=pgid, term_grace=term_grace)
+            if not group_gone:
+                return proc.returncode, w_stdout, w_stderr, False, False, pgid, ""
+
+        return proc.returncode, w_stdout, w_stderr, False, True, pgid, ""
+
+    use_fallback = False
+    stdout_is_result_json = False
+    reviewer_label: str | None = (
+        f"primary (codex exec · {args.model})" if args.live_codex else None
+    )
+
+    fb_state = fallback_state if fallback_state is not None else {"until": 0.0}
+    if has_fallback_configured(args) and time.monotonic() < fb_state.get("until", 0.0):
+        argv, reviewer_label, stdout_is_result_json = build_fallback_argv(
+            args, schema_path=schema_path
         )
-    except OSError as exc:
+        use_fallback = True
+
+    rc, worker_stdout, worker_stderr, timed_out, group_gone, pgid, spawn_err = _run_once(argv)
+
+    # Automatic fallback on primary out-of-usage / quota error
+    if (
+        not use_fallback
+        and not spawn_err
+        and not timed_out
+        and group_gone
+        and rc not in (None, 0)
+        and has_fallback_configured(args)
+        and is_usage_limit_error(worker_stdout, worker_stderr)
+    ):
+        fb_state["until"] = time.monotonic() + max(0.0, args.fallback_cooldown)
+        fb_argv, fb_label, fb_stdout_json = build_fallback_argv(args, schema_path=schema_path)
+        bw.emit(
+            {
+                "status": "fallback_triggered",
+                "req_id": req_id,
+                "reason": "primary_usage_limit",
+                "fallback": fb_label,
+                "cooldown_s": args.fallback_cooldown,
+                "board_dir": str(board_dir),
+            },
+            stream=sys.stderr,
+        )
+        stop_info = bw.check_stop(stop_file, deadline_ts)
+        if stop_info is not None:
+            status, reason = stop_info
+            try:
+                inflight_path.unlink()
+            except OSError:
+                pass
+            return (
+                status,
+                {
+                    "status": status,
+                    "reason": reason,
+                    "req_id": req_id,
+                    "aborted_publication": True,
+                    "board_dir": str(board_dir),
+                },
+                3,
+            )
+        use_fallback = True
+        reviewer_label = fb_label
+        stdout_is_result_json = fb_stdout_json
+        rc, worker_stdout, worker_stderr, timed_out, group_gone, pgid, spawn_err = _run_once(
+            fb_argv
+        )
+
+    if spawn_err:
         entry = record_blocked(
             blocked_path,
             req_id=req_id,
             req_sha256=req_sha,
             reason="worker_spawn_failed",
-            detail=str(exc),
+            detail=spawn_err,
         )
         try:
             inflight_path.unlink()
         except OSError:
             pass
         return ("blocked", {"status": "blocked", **entry}, None)
-
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = proc.pid
-    inflight_record["pid"] = proc.pid
-    inflight_record["pgid"] = pgid
-    atomic_write_json(inflight_path, inflight_record)
-
-    # 6. Wait for worker completion with timeout and full process-group cleanup
-    timed_out = False
-    group_gone = True
-    worker_stderr = ""
-    term_grace = min(2.0, max(0.2, args.worker_timeout * 0.5))
-    try:
-        _, worker_stderr = proc.communicate(input=brief, timeout=args.worker_timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        group_gone = terminate_process_group(proc, pgid=pgid, term_grace=term_grace)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
 
     if timed_out:
         if not group_gone:
@@ -1340,22 +1500,19 @@ def process_request(
             pass
         return ("blocked", {"status": "blocked", **entry}, None)
 
-    # Normal exit: ensure no straggler descendants remain in the worker's process group
-    if _is_pgid_alive(pgid):
-        group_gone = terminate_process_group(proc, pgid=pgid, term_grace=term_grace)
-        if not group_gone:
-            entry = record_blocked(
-                blocked_path,
-                req_id=req_id,
-                req_sha256=req_sha,
-                reason="worker_group_alive",
-                detail=f"worker process group pgid={pgid} remained alive after SIGKILL",
-                recovery=(
-                    "Terminate the surviving reviewer worker process group before clearing "
-                    "reviewer-inflight.json and reusing the review workspace."
-                ),
-            )
-            return ("blocked", {"status": "blocked", **entry}, 2)
+    if not group_gone:
+        entry = record_blocked(
+            blocked_path,
+            req_id=req_id,
+            req_sha256=req_sha,
+            reason="worker_group_alive",
+            detail=f"worker process group pgid={pgid} remained alive after SIGKILL",
+            recovery=(
+                "Terminate the surviving reviewer worker process group before clearing "
+                "reviewer-inflight.json and reusing the review workspace."
+            ),
+        )
+        return ("blocked", {"status": "blocked", **entry}, 2)
 
     # 7. Pre-publication rescan for STOP / deadline before validating/publishing
     stop_info = bw.check_stop(stop_file, deadline_ts)
@@ -1378,19 +1535,24 @@ def process_request(
         )
 
     # 8. Check worker exit code, verify workspace isolation, and validate strict JSON output
-    if proc.returncode != 0:
+    if rc != 0:
+        err_tail = worker_stderr.strip()[-600:] if worker_stderr.strip() else worker_stdout.strip()[-600:]
         entry = record_blocked(
             blocked_path,
             req_id=req_id,
             req_sha256=req_sha,
             reason="worker_nonzero_exit",
-            detail=f"worker exited with code {proc.returncode}: {worker_stderr.strip()[:300]}",
+            detail=f"worker exited with code {rc}: {err_tail}",
         )
         try:
             inflight_path.unlink()
         except OSError:
             pass
         return ("blocked", {"status": "blocked", **entry}, None)
+
+    if stdout_is_result_json and worker_stdout.strip():
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(worker_stdout, encoding="utf-8")
 
     if not args.skip_jj_check:
         ws_clean, ws_err = verify_review_workspace_clean(workdir, tip_commit)
@@ -1508,7 +1670,12 @@ def process_request(
         )
 
     # 10. Round-trip parse verification & atomic publication to REVIEW_FINDINGS.md, THEN clear inflight state
-    record_text = format_finding_record(validated)
+    provisional = bool(use_fallback and validated["verdict"] == "APPROVED")
+    record_text = format_finding_record(
+        validated,
+        reviewer_label=reviewer_label,
+        provisional=provisional,
+    )
     published_ok, pub_err = publish_finding_atomic_verified(
         board_dir / "REVIEW_FINDINGS.md",
         record_text,
@@ -1529,22 +1696,33 @@ def process_request(
             pass
         return ("blocked", {"status": "blocked", **entry}, None)
 
+    if provisional:
+        record_pending_rereview(
+            desktop_dir / "pending-astra-rereview.json",
+            req_id=req_id,
+            base=base_commit,
+            tip=tip_commit,
+            reviewer=reviewer_label or "fallback",
+        )
+
     try:
         inflight_path.unlink()
     except OSError:
         pass
 
-    return (
-        "published",
-        {
-            "status": "published",
-            "req_id": req_id,
-            "tip": tip_commit,
-            "verdict": validated["verdict"],
-            "board_dir": str(board_dir),
-        },
-        None,
-    )
+    pub_payload: dict[str, Any] = {
+        "status": "published",
+        "req_id": req_id,
+        "tip": tip_commit,
+        "verdict": validated["verdict"],
+        "board_dir": str(board_dir),
+    }
+    if reviewer_label:
+        pub_payload["reviewer"] = reviewer_label
+    if provisional:
+        pub_payload["provisional"] = True
+
+    return ("published", pub_payload, None)
 
 
 def split_argv(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -1584,6 +1762,28 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Allow loopback/network access in workspace-write sandbox via -c sandbox_workspace_write.network_access=true (default: true).",
+    )
+    parser.add_argument(
+        "--fallback-polytoken-model",
+        default=None,
+        help="Fallback polytoken exec model when primary hits a usage/quota limit (marks approvals provisional).",
+    )
+    parser.add_argument(
+        "--polytoken-bin",
+        default="polytoken",
+        help="Path to polytoken binary for --fallback-polytoken-model (default: polytoken).",
+    )
+    parser.add_argument(
+        "--fallback-worker-cmd",
+        nargs="+",
+        default=None,
+        help="Trusted fallback worker argv (for testing fallback behavior without paid calls).",
+    )
+    parser.add_argument(
+        "--fallback-cooldown",
+        type=float,
+        default=300.0,
+        help="Seconds to route directly to fallback after a primary usage-limit error before re-probing primary (default: 300).",
     )
     parser.add_argument(
         "--schema-path",
@@ -1810,6 +2010,7 @@ def main(raw_argv: list[str] | None = None) -> int:
             bw.emit(recon_payload, stream=sys.stderr)
 
         jobs_processed = 0
+        fallback_state: dict[str, float] = {"until": 0.0}
         start = time.monotonic()
         last_heartbeat = start
 
@@ -1874,6 +2075,7 @@ def main(raw_argv: list[str] | None = None) -> int:
                     stop_file=stop_file,
                     deadline_ts=deadline_ts,
                     req=next_req,
+                    fallback_state=fallback_state,
                 )
                 bw.emit(payload)
                 if exit_override is not None:

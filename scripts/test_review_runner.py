@@ -1488,6 +1488,104 @@ Path({str(launches)!r}).write_text("launched\\n")
             self.assertEqual(blocked_path.read_text(encoding="utf-8"), bad_schema)
             self.assertFalse(launches.exists())
 
+    def test_18_usage_limit_triggers_fallback_provisional_approval_and_tail_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            board = init_board(root / "board")
+            base_id = "a" * 40
+            tip_id = "b" * 40
+
+            primary_quota = write_worker_script(
+                root,
+                "primary_quota.py",
+                """
+import sys
+sys.stderr.write("WARNING: " + ("x" * 400) + "\\n")
+sys.stderr.write("ERROR: You've hit your usage limit. Try again at 5:33 PM.\\n")
+sys.exit(1)
+""",
+            )
+            primary_other_err = write_worker_script(
+                root,
+                "primary_other_err.py",
+                """
+import sys
+sys.stderr.write("WARNING: " + ("y" * 400) + "\\n")
+sys.stderr.write("REAL_TAIL_ERROR_MARKER_42\\n")
+sys.exit(1)
+""",
+            )
+            fallback_ok = write_worker_script(
+                root,
+                "fallback_ok.py",
+                """
+import json, os
+from pathlib import Path
+result = {
+    "req_id": os.environ["PT_REVIEW_REQ_ID"],
+    "tip": os.environ["PT_REVIEW_TIP"],
+    "verdict": "APPROVED",
+    "summary": "Fallback review passed.",
+    "evidence": ["checked unit tests"],
+    "findings": [],
+}
+Path(os.environ["PT_REVIEW_RESULT_PATH"]).write_text(json.dumps(result), encoding="utf-8")
+""",
+            )
+
+            # 1. Usage-limit error triggers fallback, marks Provisional: true, records pending-astra-rereview.json
+            (board / "REVIEW_REQUESTS.md").write_text(
+                f"# Review requests\n\n## REQ-910 · quota fallback\nBase: {base_id}..{tip_id}\n<!-- END REQ-910 -->\n",
+                encoding="utf-8",
+            )
+            code1, events1, stderr1 = run_runner(
+                "--once",
+                "--skip-jj-check",
+                "--board-dir",
+                str(board),
+                "--worker-cmd",
+                sys.executable,
+                str(primary_quota),
+                "--fallback-worker-cmd",
+                sys.executable,
+                str(fallback_ok),
+            )
+            self.assertEqual(code1, 0)
+            self.assertEqual(events1[-1]["status"], "published")
+            self.assertTrue(events1[-1].get("provisional"))
+            self.assertIn("fallback_triggered", stderr1)
+            findings_text = (board / "REVIEW_FINDINGS.md").read_text(encoding="utf-8")
+            self.assertIn("Provisional: true", findings_text)
+            self.assertIn("Reviewer: fallback", findings_text)
+            rereview = json.loads(
+                (board / "desktop" / "pending-astra-rereview.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(rereview["pending"]), 1)
+            self.assertEqual(rereview["pending"][0]["req_id"], "REQ-910")
+            self.assertEqual(rereview["pending"][0]["tip"], tip_id)
+
+            # 2. Non-usage-limit exit 1 does NOT trigger fallback and preserves tail of stderr
+            with (board / "REVIEW_REQUESTS.md").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    f"\n## REQ-911 · other error\nBase: {base_id}..{tip_id}\n<!-- END REQ-911 -->\n"
+                )
+            code2, events2, _ = run_runner(
+                "--once",
+                "--skip-jj-check",
+                "--board-dir",
+                str(board),
+                "--worker-cmd",
+                sys.executable,
+                str(primary_other_err),
+                "--fallback-worker-cmd",
+                sys.executable,
+                str(fallback_ok),
+            )
+            self.assertEqual(code2, 0)
+            self.assertEqual(events2[-1]["status"], "blocked")
+            self.assertEqual(events2[-1]["reason"], "worker_nonzero_exit")
+            self.assertIn("REAL_TAIL_ERROR_MARKER_42", events2[-1]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
