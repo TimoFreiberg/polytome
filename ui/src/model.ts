@@ -42,8 +42,10 @@ export type Session = {
   isDraft?: boolean;
   launching?: boolean;
   running: boolean;
+  starred?: boolean;
   waiting?: boolean;
   busy?: boolean;
+  turnInFlight?: boolean;
   risk?: string[];
   unread?: boolean;
   error?: string;
@@ -86,6 +88,9 @@ export interface Client {
   }>;
   pickFolder?: () => Promise<string | null>;
   saveProjectRoots?: (roots: string[]) => Promise<void>;
+  pinnedProjects?: () => string[];
+  setPinnedProjects?: (projects: string[]) => Promise<void>;
+  toggleStar?: (id: string) => Promise<boolean>;
   rename?: (id: string, title: string) => Promise<void>;
   checkLocalPath?: (path: string) => Promise<boolean>;
   revealInFinder?: (path: string) => Promise<void>;

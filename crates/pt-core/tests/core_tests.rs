@@ -308,7 +308,8 @@ async fn bootstrap_streaming_and_durable_client_store() {
             "type": "save_preferences",
             "preferences": {
                 "theme_id": "copper",
-                "keymap_overrides": { "annotate": ["Ctrl+P"] }
+                "keymap_overrides": { "annotate": ["Ctrl+P"] },
+                "pinned_projects": ["local:/tmp/project-b", "local:/tmp/project-a"]
             }
         }))
         .await;
@@ -340,6 +341,10 @@ async fn bootstrap_streaming_and_durable_client_store() {
     assert_eq!(
         boot2["client_store"]["workbench_tabs"]["local:0simcore1"]["active_tab_id"],
         "jj"
+    );
+    assert_eq!(
+        boot2["client_store"]["preferences"]["pinned_projects"],
+        json!(["local:/tmp/project-b", "local:/tmp/project-a"])
     );
     assert_eq!(
         boot2["client_store"]["workbench_tabs"]["local:0simcore1"]["tabs"][0]["scroll_top"],

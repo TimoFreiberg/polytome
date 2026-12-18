@@ -1043,6 +1043,8 @@ pub struct ClientPreferences {
     pub project_roots: Vec<String>,
     #[serde(default)]
     pub recent_projects: Vec<RecentProjectEntry>,
+    #[serde(default)]
+    pub pinned_projects: Vec<String>,
 }
 
 impl Default for ClientPreferences {
@@ -1054,6 +1056,7 @@ impl Default for ClientPreferences {
             ssh_hosts: Vec::new(),
             project_roots: default_project_roots(),
             recent_projects: Vec::new(),
+            pinned_projects: Vec::new(),
         }
     }
 }
@@ -1072,6 +1075,8 @@ pub struct PartialClientPreferences {
     pub project_roots: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_projects: Option<Vec<RecentProjectEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_projects: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

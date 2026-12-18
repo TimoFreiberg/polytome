@@ -345,6 +345,35 @@ small svg.lucide {
 .session button {
   padding: 7px 9px;
 }
+.session .session-pin {
+  position: absolute;
+  right: 30px;
+  opacity: 0;
+  background: var(--sel);
+  color: var(--mut);
+  padding: 5px;
+}
+.session .session-pin svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.session .session-pin.pinned {
+  opacity: 1;
+  background: transparent;
+  color: var(--gold, var(--accent));
+}
+.session .session-pin.pinned svg.lucide {
+  fill: currentColor;
+}
+.session:hover .session-pin,
+.session:focus-within .session-pin,
+.session .session-pin:focus-visible {
+  opacity: 1;
+  background: var(--sel);
+}
+.session .session-pin:hover {
+  color: var(--gold, var(--accent));
+}
 .session .archive {
   position: absolute;
   right: 2px;
@@ -359,9 +388,12 @@ small svg.lucide {
 .archive:hover {
   color: var(--error);
 }
+.session.pinned button.fill {
+  padding-right: 54px;
+}
 .session:hover button.fill,
 .session:focus-within button.fill {
-  padding-right: 30px;
+  padding-right: 56px;
 }
 .empty {
   display: grid;
@@ -1024,18 +1056,83 @@ article img {
   gap: 2px;
   padding-right: 4px;
 }
+.project-head .project-pin,
 .project-head .project-add {
   opacity: 0;
   padding: 4px;
   color: var(--mut);
   flex: none;
 }
+.project-head .project-pin svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.project-head .project-pin.pinned {
+  opacity: 1;
+  color: var(--gold, var(--accent));
+}
+.project-head .project-pin.pinned svg.lucide {
+  fill: currentColor;
+}
+.project-head:hover .project-pin,
+.project-head:focus-within .project-pin,
+.project-head .project-pin:focus-visible,
 .project-head:hover .project-add,
 .project-head:focus-within .project-add,
 .project-head .project-add:focus-visible {
   opacity: 1;
 }
+.project-head .project-pin:hover {
+  color: var(--gold, var(--accent));
+}
 .project-head .project-add:hover {
+  color: var(--fg);
+}
+.sidebar-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0 4px;
+  flex: none;
+}
+.filter-chip {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--mut);
+  gap: 4px;
+  min-width: 0;
+}
+.filter-chip:hover {
+  color: var(--fg);
+  border-color: color-mix(in srgb, var(--fg) 25%, var(--line));
+}
+.filter-chip.active {
+  background: var(--sel);
+  color: var(--fg);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.filter-chip .filter-count {
+  font-size: 10px;
+  opacity: 0.8;
+}
+.sidebar-filter-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 12px 8px;
+  color: var(--mut);
+  font-size: 12px;
+}
+.sidebar-filter-empty button {
+  font-size: 12px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
   color: var(--fg);
 }
 .composer-project {

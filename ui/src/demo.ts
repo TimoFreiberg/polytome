@@ -77,12 +77,35 @@ export function demo(): Client {
     },
   ]);
   const [hidden, hide] = createSignal(local<string[]>("demo-archive", []));
+  const [starredIds, setStarredIds] = createSignal(
+    local<string[]>("demo-starred", []),
+  );
+  const [pinnedProjects, setPinnedProjectsSignal] = createSignal(
+    local<string[]>("demo-pinned-projects", []),
+  );
   function update(ids: string[]) {
     hide(ids);
     persist("demo-archive", ids);
   }
   return {
-    sessions: () => rows().filter((x) => !hidden().includes(x.id)),
+    sessions: () =>
+      rows()
+        .filter((x) => !hidden().includes(x.id))
+        .map((x) => ({ ...x, starred: starredIds().includes(x.id) })),
+    pinnedProjects: () => pinnedProjects(),
+    setPinnedProjects: async (projects) => {
+      setPinnedProjectsSignal(projects);
+      persist("demo-pinned-projects", projects);
+    },
+    toggleStar: async (id) => {
+      const nextStarred = !starredIds().includes(id);
+      const next = nextStarred
+        ? [...starredIds(), id]
+        : starredIds().filter((s) => s !== id);
+      setStarredIds(next);
+      persist("demo-starred", next);
+      return nextStarred;
+    },
     archived: () =>
       [...hidden()]
         .reverse()

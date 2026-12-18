@@ -190,13 +190,18 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     host: x.remote_host_label || x.host_id.replace(/^ssh:/, "") || "local",
     hostId: x.host_id,
     running: x.lifecycle === "live",
+    starred: !!x.starred,
     waiting: !!x.activity?.waiting_interrogative,
     risk: x.archive_risk?.at_risk_items,
     busy:
       !!x.activity?.turn_in_flight ||
       !!x.archive_risk?.requires_double_confirm,
+    turnInFlight:
+      !!x.activity?.turn_in_flight || (x.activity?.active_job_count ?? 0) > 0,
     unread: !!x.activity?.unread_completion,
-    error: x.activity?.discreet_error || undefined,
+    error:
+      x.activity?.discreet_error ||
+      (x.lifecycle === "error" ? "Session error" : undefined),
     warmUntil:
       x.warm_cache?.state === "warm" ? x.warm_cache.expires_at_ms : undefined,
     attachments: attachments(v),
@@ -920,6 +925,9 @@ export async function live(): Promise<Live> {
   const savePrefs: Live["savePrefs"] = async (preferences) => {
     await call({ type: "save_preferences", preferences });
   };
+  const [pinnedProjects, setPinnedProjectsSignal] = createSignal<string[]>(
+    boot.client_store?.preferences?.pinned_projects ?? [],
+  );
   let generation = 0;
   let promotedCb: ((draftId: string, realId: string) => void) | undefined;
   const initialDrafts = local<StoredDraftSession[]>(DRAFT_SESSIONS_KEY, []).filter(
@@ -1408,6 +1416,32 @@ export async function live(): Promise<Live> {
     },
     saveProjectRoots: async (roots) => {
       await savePrefs({ project_roots: roots });
+    },
+    pinnedProjects: () => pinnedProjects(),
+    setPinnedProjects: async (projects) => {
+      const prev = pinnedProjects();
+      setPinnedProjectsSignal(projects);
+      try {
+        await savePrefs({ pinned_projects: projects });
+      } catch (err) {
+        setPinnedProjectsSignal(prev);
+        throw err;
+      }
+    },
+    toggleStar: async (id) => {
+      if (id.startsWith("new:")) return false;
+      const res = await call({ type: "toggle_star", session_key: id });
+      const starred = !!res.starred;
+      update(
+        "sessions",
+        (s) => s.session_key === id,
+        "starred",
+        starred,
+      );
+      if (views[id]) {
+        set(id, "header", "starred", starred);
+      }
+      return starred;
     },
     view: (id) => {
       if (id.startsWith("new:")) {

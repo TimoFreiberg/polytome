@@ -1,0 +1,325 @@
+import { test, expect } from "@playwright/test";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+
+const evidenceDir = process.env.PT_N4_EVIDENCE_DIR;
+const hostBinary = process.env.PT_HOST;
+const simBinary = process.env.PT_SIM_FIXTURE;
+
+function stopChild(child?: ChildProcess) {
+  if (child && child.exitCode === null && !child.signalCode) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
+async function nextLine(child: ChildProcess, label: string): Promise<string> {
+  const lines = createInterface({ input: child.stdout! });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const [line] = await Promise.race([
+      once(lines, "line"),
+      once(child, "exit").then(([code]) => {
+        throw new Error(`${label} exited early (${code})`);
+      }),
+      new Promise<never>((_, rej) => {
+        timer = setTimeout(() => rej(new Error(`${label} timeout`)), 15_000);
+      }),
+    ]);
+    return String(line);
+  } finally {
+    if (timer) clearTimeout(timer);
+    lines.close();
+  }
+}
+
+test.describe("N4 sidebar pinning and activity filters", () => {
+  test("pinning projects & sessions persists across reload and preserves stable order", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    const projectGroups = () =>
+      p
+        .locator("[data-project-group]")
+        .evaluateAll((els) =>
+          els.map((el) => el.getAttribute("data-project-group")),
+        );
+    const sessionIds = () =>
+      p
+        .locator("[data-session-id]")
+        .evaluateAll((els) =>
+          els.map((el) => el.getAttribute("data-session-id")),
+        );
+
+    expect(await projectGroups()).toEqual(["local:atlas", "ssh:mini:rex"]);
+    expect(await sessionIds()).toEqual(["a", "b", "c", "d", "e", "f"]);
+
+    // Pin the second project ("rex") -> moves to the top.
+    await p.locator('[data-project-pin="ssh:mini:rex"]').click();
+    await expect(
+      p.locator('[data-project-group="ssh:mini:rex"]'),
+    ).toHaveAttribute("data-project-pinned", "true");
+    expect(await projectGroups()).toEqual(["ssh:mini:rex", "local:atlas"]);
+
+    // Pin two sessions in "atlas" ("d" then "c") -> pinned sessions sort to top
+    // while preserving their relative source order ("c" before "d").
+    await p.locator('[data-session-pin="d"]').click();
+    await p.locator('[data-session-pin="c"]').click();
+    await expect(p.locator('[data-session-id="c"]')).toHaveAttribute(
+      "data-session-pinned",
+      "true",
+    );
+    await expect(p.locator('[data-session-id="d"]')).toHaveAttribute(
+      "data-session-pinned",
+      "true",
+    );
+    expect(await sessionIds()).toEqual(["e", "f", "c", "d", "a", "b"]);
+
+    // Gate V normal desktop screenshot (1340x870).
+    if (evidenceDir) {
+      await mkdir(evidenceDir, { recursive: true });
+      await p.screenshot({ path: join(evidenceDir, "n4-normal.png") });
+    }
+
+    // Reload and assert both project and session pins persisted.
+    await p.reload();
+    await expect(p.locator(".sidebar")).toBeVisible();
+    expect(await projectGroups()).toEqual(["ssh:mini:rex", "local:atlas"]);
+    expect(await sessionIds()).toEqual(["e", "f", "c", "d", "a", "b"]);
+
+    // Unpin project and sessions -> restores original order.
+    await p.locator('[data-project-pin="ssh:mini:rex"]').click();
+    await p.locator('[data-session-pin="c"]').click();
+    await p.locator('[data-session-pin="d"]').click();
+    expect(await projectGroups()).toEqual(["local:atlas", "ssh:mini:rex"]);
+    expect(await sessionIds()).toEqual(["a", "b", "c", "d", "e", "f"]);
+  });
+
+  test("activity filter chips filter accurately with stable order, empty reset, and narrow layout", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?demo");
+    await expect(p.locator("[data-sidebar-filters]")).toBeVisible();
+
+    const sessionIds = () =>
+      p
+        .locator("[data-session-id]")
+        .evaluateAll((els) =>
+          els.map((el) => el.getAttribute("data-session-id")),
+        );
+    const projectGroups = () =>
+      p
+        .locator("[data-project-group]")
+        .evaluateAll((els) =>
+          els.map((el) => el.getAttribute("data-project-group")),
+        );
+
+    // Pin "d" (Preview server, running) so running sessions in atlas are ordered ["d", "b"].
+    await p.locator('[data-session-pin="d"]').click();
+    expect(await sessionIds()).toEqual(["d", "a", "b", "c", "e", "f"]);
+
+    // Waiting filter -> only "c" (Cache invalidation), empty "rex" group hidden.
+    await p.locator('[data-filter-chip="waiting"]').click();
+    await expect(p.locator('[data-filter-chip="waiting"]')).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await sessionIds()).toEqual(["c"]);
+    expect(await projectGroups()).toEqual(["local:atlas"]);
+
+    // Running filter -> "d" then "b" (strictly preserving pinned/stable order).
+    await p.locator('[data-filter-chip="running"]').click();
+    expect(await sessionIds()).toEqual(["d", "b"]);
+    expect(await projectGroups()).toEqual(["local:atlas"]);
+
+    // Unread filter -> only "e" (Remote shell), empty "atlas" group hidden.
+    await p.locator('[data-filter-chip="unread"]').click();
+    expect(await sessionIds()).toEqual(["e"]);
+    expect(await projectGroups()).toEqual(["ssh:mini:rex"]);
+
+    // Failed filter -> only "f" (Linux runner).
+    await p.locator('[data-filter-chip="failed"]').click();
+    expect(await sessionIds()).toEqual(["f"]);
+    expect(await projectGroups()).toEqual(["ssh:mini:rex"]);
+
+    // Archive "f" so 0 failed sessions remain -> compact empty state + 1-click Show all.
+    await p.getByTitle("Archive Linux runner").click();
+    await p.waitForTimeout(430);
+    await p.getByRole("button", { name: /Stop & archive/ }).click();
+    await expect(p.locator("[data-sidebar-filter-empty]")).toContainText(
+      "No failed sessions",
+    );
+    await p.locator("[data-sidebar-filter-reset]").click();
+    await expect(p.locator('[data-filter-chip="all"]')).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await sessionIds()).toEqual(["d", "a", "b", "c", "e"]);
+
+    // Narrow viewport (760x520): filter chips wrap cleanly without horizontal clipping.
+    await p.setViewportSize({ width: 760, height: 520 });
+    await p.locator('[data-filter-chip="running"]').click();
+    expect(await sessionIds()).toEqual(["d", "b"]);
+    const overflow = await p.evaluate(() => {
+      const filters = document.querySelector("[data-sidebar-filters]");
+      const sidebar = document.querySelector(".sidebar");
+      return {
+        filtersClipped: filters
+          ? filters.scrollWidth > filters.clientWidth + 1
+          : true,
+        sidebarClipped: sidebar
+          ? sidebar.scrollWidth > sidebar.clientWidth + 1
+          : true,
+      };
+    });
+    expect(overflow).toEqual({
+      filtersClipped: false,
+      sidebarClipped: false,
+    });
+
+    // Gate V narrow screenshot (760x520).
+    if (evidenceDir) {
+      await mkdir(evidenceDir, { recursive: true });
+      await p.screenshot({ path: join(evidenceDir, "n4-narrow.png") });
+    }
+  });
+
+  test("live host persists pinned projects and starred sessions across page reload", async ({
+    page: p,
+  }) => {
+    test.setTimeout(90_000);
+    test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+    const runtimeDir = await mkdtemp(join(tmpdir(), "pt-n4-live-"));
+    const dataDir = join(runtimeDir, "data");
+    const stateDir = join(runtimeDir, "state");
+    const projAlpha = join(runtimeDir, "project-alpha");
+    const projBeta = join(runtimeDir, "project-beta");
+    const children: ChildProcess[] = [];
+
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+
+    try {
+      await Promise.all([
+        mkdir(dataDir, { recursive: true }),
+        mkdir(stateDir, { recursive: true }),
+        mkdir(projAlpha, { recursive: true }),
+        mkdir(projBeta, { recursive: true }),
+      ]);
+
+      const spawnSim = async (
+        projectDir: string,
+        sessionId: string,
+        title: string,
+      ) => {
+        const child = spawn(
+          resolve(simBinary!),
+          [
+            "--data-dir",
+            dataDir,
+            "--project-dir",
+            projectDir,
+            "--session-id",
+            sessionId,
+            "--title",
+            title,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] },
+        );
+        children.push(child);
+        await nextLine(child, `pt-sim-fixture(${sessionId})`);
+        return child;
+      };
+
+      await spawnSim(projAlpha, "0n4alpha1", "Alpha one");
+      await spawnSim(projAlpha, "0n4alpha2", "Alpha two");
+      await spawnSim(projBeta, "0n4beta1", "Beta one");
+
+      const host = spawn(
+        resolve(hostBinary!),
+        ["--state-dir", stateDir, "--data-dir", dataDir, "--dist", resolve("dist")],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, PT_NO_BROWSER_OPEN: "1" },
+        },
+      );
+      children.push(host);
+      const bootUrl = await nextLine(host, "pt-headless-host");
+
+      await p.setViewportSize({ width: 1340, height: 870 });
+      await p.goto(bootUrl);
+      await expect(p.locator("[data-session-id]")).toHaveCount(3, {
+        timeout: 15_000,
+      });
+
+      const projectGroups = () =>
+        p
+          .locator("[data-project-group]")
+          .evaluateAll((els) =>
+            els.map((el) => el.getAttribute("data-project-group")),
+          );
+
+      const initialGroups = await projectGroups();
+      expect(initialGroups).toHaveLength(2);
+      const secondGroup = initialGroups[1]!;
+
+      // Pin the second project group -> moves to top.
+      await p.locator(`[data-project-pin="${secondGroup}"]`).click();
+      await expect
+        .poll(projectGroups)
+        .toEqual([secondGroup, initialGroups[0]!]);
+
+      // Pin the second session in project-alpha ("local:0n4alpha2") via toggle_star.
+      const alphaSessionIds = () =>
+        p
+          .locator('[data-session-id^="local:0n4alpha"]')
+          .evaluateAll((els) =>
+            els.map((el) => el.getAttribute("data-session-id")),
+          );
+      const initialAlpha = await alphaSessionIds();
+      expect(initialAlpha).toHaveLength(2);
+      const secondAlpha = initialAlpha[1]!;
+
+      await p.locator(`[data-session-pin="${secondAlpha}"]`).click();
+      await expect
+        .poll(alphaSessionIds)
+        .toEqual([secondAlpha, initialAlpha[0]!]);
+
+      // Full page reload: both project pin (client-store.json) and session star persist.
+      await p.reload();
+      await expect(p.locator("[data-session-id]")).toHaveCount(3, {
+        timeout: 15_000,
+      });
+      expect(await projectGroups()).toEqual([secondGroup, initialGroups[0]!]);
+      expect(await alphaSessionIds()).toEqual([secondAlpha, initialAlpha[0]!]);
+      await expect(
+        p.locator(`[data-project-group="${secondGroup}"]`),
+      ).toHaveAttribute("data-project-pinned", "true");
+      await expect(
+        p.locator(`[data-session-id="${secondAlpha}"]`),
+      ).toHaveAttribute("data-session-pinned", "true");
+    } finally {
+      for (const child of children) stopChild(child);
+      await rm(runtimeDir, { recursive: true, force: true });
+    }
+  });
+});

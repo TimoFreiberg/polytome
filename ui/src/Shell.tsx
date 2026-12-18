@@ -31,6 +31,8 @@ import {
   X,
   ArchiveRestore,
   Copy,
+  Pin,
+  Star,
   Server,
   SlidersHorizontal,
 } from "lucide-solid";
@@ -79,6 +81,25 @@ import { clearSessionFileBuffers, getDirtyFilesForSession } from "./Documents";
 import { Workbench, type StripActions } from "./Workbench";
 import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
 type ThemeVariantPref = "auto" | "dark" | "light";
+type ActivityFilter = "all" | "waiting" | "running" | "unread" | "failed";
+const ACTIVITY_FILTERS: ReadonlyArray<{ id: ActivityFilter; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "waiting", label: "Waiting" },
+  { id: "running", label: "Running" },
+  { id: "unread", label: "Unread" },
+  { id: "failed", label: "Failed" },
+];
+function matchesActivityFilter(x: Session, filter: ActivityFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "waiting") return !!x.waiting;
+  if (filter === "running") {
+    return x.turnInFlight !== undefined
+      ? x.turnInFlight && !x.waiting
+      : !!x.busy && !x.waiting && !x.error;
+  }
+  if (filter === "unread") return !!x.unread;
+  return !!x.error;
+}
 type ThemeOption = {
   id: string;
   title: string;
@@ -187,8 +208,10 @@ export function Shell(p: {
       x: number;
       y: number;
       path: string;
+      groupKey: string;
       canReveal: boolean;
     } | null>(null),
+    [activityFilter, setActivityFilter] = createSignal<ActivityFilter>("all"),
     [renamingId, setRenamingId] = createSignal(""),
     [renameDraft, setRenameDraft] = createSignal(""),
     [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>([]),
@@ -276,18 +299,68 @@ export function Shell(p: {
     }
     return out;
   }
+  function projectPinIdOf(g: string): string {
+    const idx = g.indexOf("\0");
+    return idx >= 0 ? g.slice(0, idx) + ":" + g.slice(idx + 1) : g;
+  }
+  const pinnedProjectList = createMemo(() => c.pinnedProjects?.() ?? []),
+    pinnedProjectSet = createMemo(() => new Set(pinnedProjectList())),
+    isProjectPinned = (g: string) => pinnedProjectSet().has(projectPinIdOf(g));
+  function togglePinProject(g: string) {
+    if (!c.setPinnedProjects) return;
+    const pid = projectPinIdOf(g);
+    const cur = pinnedProjectList();
+    const next = cur.includes(pid)
+      ? cur.filter((p) => p !== pid)
+      : [...cur, pid];
+    void c.setPinnedProjects(next).catch((err) => {
+      note("Could not update pinned projects. " + String(err));
+    });
+  }
+  function togglePinSession(x: Session) {
+    if (!c.toggleStar || x.isDraft) return;
+    void c.toggleStar(x.id).catch((err) => {
+      note("Could not pin session. " + String(err));
+    });
+  }
+  function orderedGroupSessions(
+    g: string,
+    filter: ActivityFilter = activityFilter(),
+  ): Session[] {
+    const inGroup = c.sessions().filter((x) => groupKeyOf(x) === g);
+    const ordered = [
+      ...inGroup.filter((x) => !!x.starred),
+      ...inGroup.filter((x) => !x.starred),
+    ];
+    return filter === "all"
+      ? ordered
+      : ordered.filter((x) => matchesActivityFilter(x, filter));
+  }
   const current = createMemo(
       () => c.sessions().find((x) => x.id === id()) ?? c.sessions()[0],
     ),
-    groups = createMemo(() => [
+    rawGroups = createMemo(() => [
       ...new Set(c.sessions().map((x) => groupKeyOf(x))),
     ]),
+    groups = createMemo(() => {
+      const all = rawGroups();
+      const pinned = pinnedProjectSet();
+      if (pinned.size === 0) return all;
+      return [
+        ...all.filter((g) => pinned.has(projectPinIdOf(g))),
+        ...all.filter((g) => !pinned.has(projectPinIdOf(g))),
+      ];
+    }),
+    filteredGroups = createMemo(() => {
+      const f = activityFilter();
+      const gs = groups();
+      if (f === "all") return gs;
+      return gs.filter((g) => orderedGroupSessions(g, f).length > 0);
+    }),
     visibleSessions = createMemo(() =>
-      groups()
+      filteredGroups()
         .filter((g) => !fold().includes(g))
-        .flatMap((g) =>
-          c.sessions().filter((x) => groupKeyOf(x) === g),
-        ),
+        .flatMap((g) => orderedGroupSessions(g, activityFilter())),
     ),
     themes = createMemo<ThemeOption[]>(() => {
       const list = c.themes?.() ?? [];
@@ -1281,7 +1354,7 @@ export function Shell(p: {
       note("Could not rename session. " + String(err));
     }
   }
-  function onProjectContextMenu(e: MouseEvent, first?: Session) {
+  function onProjectContextMenu(e: MouseEvent, groupKey: string, first?: Session) {
     e.preventDefault();
     e.stopPropagation();
     setCtxMenu(null);
@@ -1290,8 +1363,8 @@ export function Shell(p: {
     const actualPath = first.projectPath || first.project;
     if (!actualPath) return;
     const x = Math.max(8, Math.min(e.clientX, innerWidth - 230));
-    const y = Math.max(8, Math.min(e.clientY, innerHeight - 110));
-    setProjMenu({ x, y, path: actualPath, canReveal: false });
+    const y = Math.max(8, Math.min(e.clientY, innerHeight - 130));
+    setProjMenu({ x, y, path: actualPath, groupKey, canReveal: false });
     if (hostId === "local") {
       if (c.checkLocalPath) {
         void c
@@ -1630,13 +1703,61 @@ export function Shell(p: {
             <span class="fill" />
             <kbd>{pretty(binding("search"))}</kbd>
           </button>
+          <div
+            class="sidebar-filters"
+            data-sidebar-filters
+            role="tablist"
+            aria-label="Filter sessions by activity"
+          >
+            <For each={ACTIVITY_FILTERS}>
+              {(f) => {
+                const count = () =>
+                  f.id === "all"
+                    ? c.sessions().length
+                    : c
+                        .sessions()
+                        .filter((s) => matchesActivityFilter(s, f.id)).length;
+                return (
+                  <button
+                    type="button"
+                    role="tab"
+                    class="filter-chip"
+                    classList={{ active: activityFilter() === f.id }}
+                    data-filter-chip={f.id}
+                    aria-selected={activityFilter() === f.id}
+                    onClick={() => setActivityFilter(f.id)}
+                  >
+                    <span>{f.label}</span>
+                    <Show when={f.id !== "all" && count() > 0}>
+                      <small class="filter-count">{count()}</small>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
           <div class="fill scroll">
-            <For each={groups()}>
+            <Show
+              when={activityFilter() !== "all" && filteredGroups().length === 0}
+            >
+              <div class="sidebar-filter-empty" data-sidebar-filter-empty>
+                <span>No {activityFilter()} sessions</span>
+                <button
+                  type="button"
+                  data-sidebar-filter-reset
+                  onClick={() => setActivityFilter("all")}
+                >
+                  Show all
+                </button>
+              </div>
+            </Show>
+            <For each={filteredGroups()}>
               {(g) => {
                 const closed = () => fold().includes(g);
-                const groupSessions = () =>
-                  c.sessions().filter((x) => groupKeyOf(x) === g);
+                const groupSessions = () => orderedGroupSessions(g);
                 const firstSession = () => groupSessions()[0];
+                const projPinId = () => projectPinIdOf(g);
+                const pinned = () => isProjectPinned(g);
                 const projName = () =>
                   firstSession()?.project ||
                   g.split("\0")[1]?.split("/").filter(Boolean).at(-1) ||
@@ -1650,8 +1771,11 @@ export function Shell(p: {
                   <>
                     <div
                       class="project-head row"
+                      classList={{ pinned: pinned() }}
+                      data-project-group={projPinId()}
+                      data-project-pinned={pinned() ? "true" : undefined}
                       onContextMenu={(e) =>
-                        onProjectContextMenu(e, firstSession())
+                        onProjectContextMenu(e, g, firstSession())
                       }
                     >
                       <button
@@ -1669,6 +1793,31 @@ export function Shell(p: {
                         {hostBadge() && <small>{hostBadge()}</small>}
                         {closed() ? <ChevronRight /> : <ChevronDown />}
                       </button>
+                      <Show when={c.setPinnedProjects}>
+                        <button
+                          type="button"
+                          class="project-pin"
+                          classList={{ pinned: pinned() }}
+                          data-project-pin={projPinId()}
+                          aria-pressed={pinned()}
+                          title={
+                            pinned()
+                              ? "Unpin " + projName()
+                              : "Pin " + projName()
+                          }
+                          aria-label={
+                            pinned()
+                              ? "Unpin " + projName()
+                              : "Pin " + projName()
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            togglePinProject(g);
+                          }}
+                        >
+                          <Pin />
+                        </button>
+                      </Show>
                       <button
                         type="button"
                         class="project-add"
@@ -1690,9 +1839,12 @@ export function Shell(p: {
                         {(x) => (
                           <div
                             class="session row"
+                            data-session-id={x.id}
+                            data-session-pinned={x.starred ? "true" : undefined}
                             classList={{
                               chosen: current()?.id === x.id,
                               selected: selected().includes(x.id),
+                              pinned: !!x.starred,
                             }}
                             onContextMenu={(e) => onSessionContextMenu(e, x)}
                           >
@@ -1772,6 +1924,31 @@ export function Shell(p: {
                                   if (renamingId() === x.id) setRenamingId("");
                                 }}
                               />
+                            </Show>
+                            <Show when={!x.isDraft && c.toggleStar}>
+                              <button
+                                type="button"
+                                class="session-pin"
+                                classList={{ pinned: !!x.starred }}
+                                data-session-pin={x.id}
+                                aria-pressed={!!x.starred}
+                                title={
+                                  x.starred
+                                    ? "Unpin " + x.title
+                                    : "Pin " + x.title
+                                }
+                                aria-label={
+                                  x.starred
+                                    ? "Unpin " + x.title
+                                    : "Pin " + x.title
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  togglePinSession(x);
+                                }}
+                              >
+                                <Star />
+                              </button>
                             </Show>
                             <button
                               class="archive"
@@ -2369,6 +2546,22 @@ export function Shell(p: {
             role="menu"
             style={{ left: menu().x + "px", top: menu().y + "px" }}
           >
+            <Show when={c.setPinnedProjects}>
+              <button
+                role="menuitem"
+                data-toggle-pin-project
+                onClick={() => {
+                  const gk = menu().groupKey;
+                  setProjMenu(null);
+                  togglePinProject(gk);
+                }}
+              >
+                <Pin />
+                {isProjectPinned(menu().groupKey)
+                  ? "Unpin project"
+                  : "Pin project"}
+              </button>
+            </Show>
             <Show when={menu().canReveal && c.revealInFinder}>
               <button
                 role="menuitem"
