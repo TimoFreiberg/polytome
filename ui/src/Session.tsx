@@ -54,10 +54,18 @@ export function SessionPane(p: {
     };
     onCleanup(
       registerCommandHandlers({
-        facetMenu: () => openPopup("facet"),
-        modelMenu: () => openPopup("model"),
-        mcpMenu: () => openPopup("settings"),
-        annotate: () => window.dispatchEvent(new CustomEvent("pt-point")),
+        facetMenu: () => {
+          openPopup("facet");
+        },
+        modelMenu: () => {
+          openPopup("model");
+        },
+        mcpMenu: () => {
+          openPopup("settings");
+        },
+        annotate: () => {
+          window.dispatchEvent(new CustomEvent("pt-point"));
+        },
       }),
     );
   }

@@ -676,3 +676,30 @@ test("Alt+ArrowLeft/Right route through back/forward command handlers and respec
   await p.keyboard.press("Alt+ArrowRight");
   await expect(p.locator(".session.chosen")).toContainText("Linux runner");
 });
+
+test("Meta+Backslash hides and reopens sidebar with defaultPrevented in both directions", async ({
+  page: p,
+}) => {
+  await expect(p.getByRole("button", { name: "Hide sidebar" })).toBeVisible();
+
+  const dispatchToggleSidebar = () =>
+    p.evaluate(() => {
+      const ev = new KeyboardEvent("keydown", {
+        key: "\\",
+        code: "Backslash",
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.body.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+
+  // Hiding the sidebar must still preventDefault (handler returns void, not false).
+  expect(await dispatchToggleSidebar()).toBe(true);
+  await expect(p.getByRole("button", { name: "Show sidebar" })).toBeVisible();
+
+  // Reopening the sidebar must also preventDefault.
+  expect(await dispatchToggleSidebar()).toBe(true);
+  await expect(p.getByRole("button", { name: "Hide sidebar" })).toBeVisible();
+});

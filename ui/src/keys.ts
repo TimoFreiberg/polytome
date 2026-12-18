@@ -829,6 +829,7 @@ export function dispatchCommandKey(
     return false;
   }
   if (!matched.handler) {
+    if (matched.id === "refer" && ctxWithEvent.hasSession) return false;
     if (builtIn) event.preventDefault();
     return false;
   }

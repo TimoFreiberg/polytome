@@ -1278,9 +1278,15 @@ export function Shell(p: {
       note("Could not stop “" + title + "”. " + event.detail, 10000);
     });
     const disposeCommands = registerCommandHandlers({
-      search: () => dialog("Search sessions"),
-      projectPicker: () => dialog("Open project"),
-      shortcuts: () => dialog("Shortcuts"),
+      search: () => {
+        dialog("Search sessions");
+      },
+      projectPicker: () => {
+        dialog("Open project");
+      },
+      shortcuts: () => {
+        dialog("Shortcuts");
+      },
       restoreArchived: () => {
         const newest = c.archived()[0];
         if (!newest) {
@@ -1297,7 +1303,9 @@ export function Shell(p: {
         }
         startConversationInProject(dest);
       },
-      toggleSidebar: () => toggle(!side()),
+      toggleSidebar: () => {
+        toggle(!side());
+      },
       archive: () => {
         const x = current();
         if (x) void archive(x);
@@ -1350,12 +1358,24 @@ export function Shell(p: {
         );
         if (y) go(y.id);
       },
-      overview: () => api?.action("overview"),
-      zoom: () => api?.action("zoom"),
-      nextPane: () => api?.action("nextPane"),
-      prevPane: () => api?.action("prevPane"),
-      toggleDrawer: () => api?.action("toggleDrawer"),
-      composer: () => api?.action("composer"),
+      overview: () => {
+        api?.action("overview");
+      },
+      zoom: () => {
+        api?.action("zoom");
+      },
+      nextPane: () => {
+        api?.action("nextPane");
+      },
+      prevPane: () => {
+        api?.action("prevPane");
+      },
+      toggleDrawer: () => {
+        api?.action("toggleDrawer");
+      },
+      composer: () => {
+        api?.action("composer");
+      },
     });
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);

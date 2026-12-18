@@ -7887,3 +7887,29 @@ test("A2 point: refer only consumes Alt+KeyR when a selection or handler handles
     handledPrevented: true,
   });
 });
+
+test("A2 point: active interview lets Alt+KeyR pass through in Your answer textarea", async ({
+  page: p,
+}) => {
+  await host(p, true);
+  await p.getByText("Blue").click();
+  await p.getByText("Next", { exact: true }).click();
+  const answer = p.getByLabel("Your answer");
+  await expect(answer).toBeVisible();
+  await expect(p.locator("[data-composer]")).toHaveCount(0);
+
+  await answer.focus();
+  await expect(answer).toBeFocused();
+  const prevented = await answer.evaluate((el) => {
+    const ev = new KeyboardEvent("keydown", {
+      key: "r",
+      code: "KeyR",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    el.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  expect(prevented).toBe(false);
+});
