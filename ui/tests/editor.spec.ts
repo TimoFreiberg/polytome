@@ -172,7 +172,7 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
       )
       .toBeGreaterThan(10);
 
-    // Open Markdown file and verify lazy Markdown grammar + highlighted tokens.
+    // Open Markdown file, switch to Source mode, and verify lazy Markdown grammar + highlighted tokens.
     await page.evaluate(() => {
       window.dispatchEvent(
         new CustomEvent("pt-open-file", {
@@ -181,6 +181,7 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
       );
     });
     await expect(page.locator('[data-file-path="docs/guide.md"]')).toBeVisible();
+    await page.locator('[data-md-mode="source"]').click();
     await expect(page.locator("[data-cm-editor]")).toHaveAttribute(
       "data-cm-lang",
       "markdown",

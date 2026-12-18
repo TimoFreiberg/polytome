@@ -2019,3 +2019,40 @@ input.jj-rev-input,
 .file-save-btn { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; font-size: 11.5px; border: 1px solid var(--line); border-radius: var(--radius); }
 .file-save-btn svg.lucide { width: 12.5px; height: 12.5px; }
 .file-save-btn:disabled { opacity: 0.45; cursor: default; }
+
+/* Read-only rendered Markdown view & mode switcher (Slice D3) */
+.md-mode-switch { flex: none; display: inline-flex; align-items: center; padding: 2px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); gap: 2px; }
+.md-mode-btn { padding: 2px 8px; font-size: 11.5px; border-radius: calc(var(--radius) - 2px); color: var(--mut); }
+.md-mode-btn.chosen { color: var(--gold); background: var(--sel); }
+.md-view { flex: 1; min-height: 0; min-width: 0; background: var(--bg); }
+.md-view-inner { max-width: 760px; margin: 0 auto; padding: 22px 24px 40px; font-size: 14.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.md-frontmatter { margin: 0 0 18px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--rail); }
+.md-frontmatter > summary { padding: 6px 10px; font-size: 12px; font-weight: 600; color: var(--mut); user-select: none; }
+.md-frontmatter-code { margin: 0; padding: 10px 12px; border-top: 1px solid var(--line); border-radius: 0 0 var(--radius) var(--radius); background: var(--bg); font-size: 12px; line-height: 1.5; color: var(--fg); }
+.md-body h1 { font-size: 1.55em; margin: 0.3em 0 0.55em; padding-bottom: 0.25em; border-bottom: 1px solid var(--line); }
+.md-body h2 { font-size: 1.28em; margin: 1.15em 0 0.45em; }
+.md-body h3 { font-size: 1.1em; margin: 1em 0 0.35em; }
+.md-body hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
+.md-body ul, .md-body ol { padding-left: 1.5em; margin: 0 0 0.9em; }
+.md-body ul.md-task-list { list-style: none; padding-left: 0.2em; }
+.md-body li.md-task-item { display: flex; align-items: baseline; gap: 8px; margin: 4px 0; }
+.md-body input.md-task-checkbox { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--gold); opacity: 0.9; pointer-events: none; transform: translateY(2px); }
+.md-body table { width: max-content; max-width: 100%; margin: 12px 0; border: 1px solid var(--line); border-radius: var(--radius); }
+.md-body thead { background: var(--rail); }
+.md-body th { font-weight: 600; text-align: left; }
+.md-body th.md-align-left, .md-body td.md-align-left { text-align: left; }
+.md-body th.md-align-center, .md-body td.md-align-center { text-align: center; }
+.md-body th.md-align-right, .md-body td.md-align-right { text-align: right; }
+.md-body img.md-img { max-width: 100%; height: auto; display: block; margin: 12px 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--box); }
+.md-body .md-img-blocked { display: inline-block; padding: 2px 7px; border: 1px dashed var(--line); border-radius: var(--radius); font-size: 12px; }
+.md-body blockquote.md-callout { margin: 12px 0; padding: 10px 14px; border-left: 3px solid var(--info); border-radius: 0 var(--radius) var(--radius) 0; background: color-mix(in srgb, var(--info) 9%, var(--rail)); }
+.md-body blockquote.md-callout > p:last-child { margin-bottom: 0; }
+.md-body .md-callout-title { font-size: 12px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; margin-bottom: 4px; color: var(--info); }
+.md-body blockquote.md-callout-tip { border-left-color: var(--success); background: color-mix(in srgb, var(--success) 9%, var(--rail)); }
+.md-body blockquote.md-callout-tip .md-callout-title { color: var(--success); }
+.md-body blockquote.md-callout-important { border-left-color: var(--goal-accent); background: color-mix(in srgb, var(--goal-accent) 10%, var(--rail)); }
+.md-body blockquote.md-callout-important .md-callout-title { color: var(--goal-accent); }
+.md-body blockquote.md-callout-warning { border-left-color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--rail)); }
+.md-body blockquote.md-callout-warning .md-callout-title { color: var(--warning); }
+.md-body blockquote.md-callout-caution { border-left-color: var(--error); background: color-mix(in srgb, var(--error) 10%, var(--rail)); }
+.md-body blockquote.md-callout-caution .md-callout-title { color: var(--error); }

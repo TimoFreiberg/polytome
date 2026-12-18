@@ -25,6 +25,7 @@ import { TerminalPane } from "./TerminalPane";
 import { Code2, Eye, RefreshCw, Save, Square, X } from "lucide-solid";
 import { FileTree, fsTarget } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
+import { MarkdownView, isMarkdownRelPath } from "./MarkdownView";
 import {
   ImageViewer,
   formatFileSize,
@@ -1273,6 +1274,10 @@ function FileViewer(
   const [editorHandle, setEditorHandle] = createSignal<
     CodeEditorHandle | undefined
   >(undefined);
+  const [mdScroller, setMdScroller] = createSignal<HTMLElement | undefined>(
+    undefined,
+  );
+  const [mdMode, setMdMode] = createSignal<"read" | "source">("read");
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
   const [externalChange, setExternalChange] = createSignal(false);
@@ -1291,6 +1296,8 @@ function FileViewer(
     return !!r && !r.best;
   };
   const alternatives = () => resolution()?.alternatives ?? [];
+  const isMarkdown = () => isMarkdownRelPath(p.relPath);
+  const isReadMode = () => isMarkdown() && mdMode() === "read";
 
   createEffect(() => {
     void resolution()?.seq;
@@ -1370,7 +1377,11 @@ function FileViewer(
     return computeLineDiff(conflict.diskContent, displayedContent());
   });
 
-  usePaneScrollMemory(() => editorHandle()?.scroller, scrollKey, false);
+  usePaneScrollMemory(
+    () => (isReadMode() ? mdScroller() : editorHandle()?.scroller),
+    scrollKey,
+    false,
+  );
 
   const jumpTarget = () => fileJumpMap()[scrollKey()];
 
@@ -1672,12 +1683,37 @@ function FileViewer(
 
   createEffect(() => {
     const loaded = loadedData();
-    const handle = editorHandle();
     const target = jumpTarget();
-    if (!loaded || !handle || !target) return;
+    if (!loaded || !target) return;
+    if (isReadMode()) {
+      setMdMode("source");
+      return;
+    }
+    const handle = editorHandle();
+    if (!handle) return;
     consumeFileJumpLine(scrollKey(), target.seq);
     scrollToLine(target.line);
   });
+
+  function openLinkedFile(
+    relPath: string,
+    opts?: { line?: number; pin?: boolean },
+  ) {
+    if (p.api) {
+      p.api().openFile(relPath, opts);
+    } else {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", {
+          detail: {
+            session_key: p.view.session_key,
+            rel_path: relPath,
+            line: opts?.line,
+            pin: opts?.pin,
+          },
+        }),
+      );
+    }
+  }
 
   function submitGoto(e: Event) {
     e.preventDefault();
@@ -1759,21 +1795,52 @@ function FileViewer(
               </span>
             )}
           </Show>
-          <form class="file-goto" data-file-goto-form onSubmit={submitGoto}>
-            <input
-              type="number"
-              min="1"
-              class="mono file-goto-input"
-              data-file-goto-input
-              aria-label="Go to line"
-              placeholder="Line"
-              value={gotoInput()}
-              onInput={(e) => setGotoInput(e.currentTarget.value)}
-            />
-            <button type="submit" title="Jump to line">
-              Go
-            </button>
-          </form>
+          <Show when={isMarkdown()}>
+            <div
+              class="md-mode-switch"
+              role="group"
+              aria-label="Markdown view mode"
+              data-md-mode-switch
+            >
+              <button
+                type="button"
+                class="md-mode-btn"
+                classList={{ chosen: mdMode() === "read" }}
+                aria-pressed={mdMode() === "read"}
+                data-md-mode="read"
+                onClick={() => setMdMode("read")}
+              >
+                Read
+              </button>
+              <button
+                type="button"
+                class="md-mode-btn"
+                classList={{ chosen: mdMode() === "source" }}
+                aria-pressed={mdMode() === "source"}
+                data-md-mode="source"
+                onClick={() => setMdMode("source")}
+              >
+                Source
+              </button>
+            </div>
+          </Show>
+          <Show when={!isReadMode()}>
+            <form class="file-goto" data-file-goto-form onSubmit={submitGoto}>
+              <input
+                type="number"
+                min="1"
+                class="mono file-goto-input"
+                data-file-goto-input
+                aria-label="Go to line"
+                placeholder="Line"
+                value={gotoInput()}
+                onInput={(e) => setGotoInput(e.currentTarget.value)}
+              />
+              <button type="submit" title="Jump to line">
+                Go
+              </button>
+            </form>
+          </Show>
           <Show when={p.onPreviewArtifact}>
             <button
               type="button"
@@ -1786,18 +1853,20 @@ function FileViewer(
               <span>Preview artifact</span>
             </button>
           </Show>
-          <button
-            type="button"
-            class="file-save-btn"
-            classList={{ primary: isDirty() }}
-            data-file-save
-            disabled={!isDirty() || saving()}
-            title="Save file (⌘S)"
-            onClick={() => void handleSave()}
-          >
-            <Save />
-            <span>{saving() ? "Saving…" : "Save"}</span>
-          </button>
+          <Show when={!isReadMode() || isDirty()}>
+            <button
+              type="button"
+              class="file-save-btn"
+              classList={{ primary: isDirty() }}
+              data-file-save
+              disabled={!isDirty() || saving()}
+              title="Save file (⌘S)"
+              onClick={() => void handleSave()}
+            >
+              <Save />
+              <span>{saving() ? "Saving…" : "Save"}</span>
+            </button>
+          </Show>
           <button
             type="button"
             class="ft-refresh"
@@ -1992,16 +2061,30 @@ function FileViewer(
               </div>
             }
           >
-            <CodeEditor
-              content={displayedContent()}
-              relPath={p.relPath}
-              readOnly={false}
-              activeLine={activeLine()}
-              onChange={handleEditorChange}
-              onSave={() => void handleSave()}
-              onReady={(handle) => setEditorHandle(handle)}
-              onCleanupView={() => setEditorHandle(undefined)}
-            />
+            <Show
+              when={isReadMode()}
+              fallback={
+                <CodeEditor
+                  content={displayedContent()}
+                  relPath={p.relPath}
+                  readOnly={false}
+                  activeLine={activeLine()}
+                  onChange={handleEditorChange}
+                  onSave={() => void handleSave()}
+                  onReady={(handle) => setEditorHandle(handle)}
+                  onCleanupView={() => setEditorHandle(undefined)}
+                />
+              }
+            >
+              <MarkdownView
+                content={displayedContent()}
+                relPath={p.relPath}
+                client={p.client}
+                view={p.view}
+                onOpenFile={openLinkedFile}
+                onScrollerReady={setMdScroller}
+              />
+            </Show>
           </Show>
         </Show>
       </Show>
