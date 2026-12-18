@@ -25,7 +25,7 @@ import {
   type Pane,
   type Session,
 } from "./model";
-import { seedPaneScroll, subscribePaneScroll } from "./Documents";
+import { seedPaneScroll, setFileJumpLine, subscribePaneScroll } from "./Documents";
 import {
   MAX_CLOSED_TABS,
   RightSidebar,
@@ -36,6 +36,7 @@ import {
 } from "./RightSidebar";
 export type WorkbenchActions = {
   open: (pane: Pane, opts?: { pin?: boolean }) => void;
+  openFile: (relPath: string, opts?: { line?: number; pin?: boolean }) => void;
   pinTab: (tabId: string) => void;
   pinActiveTab: () => void;
   reopenClosedTab: () => boolean;
@@ -194,7 +195,7 @@ export function Workbench(p: {
       focusChatComposer();
       return;
     }
-    const pin = !!opts?.pin;
+    const pin = !!opts?.pin || pane.id === "files";
     const cur = tabs();
     const existing = cur.find((t) => t.id === pane.id);
     if (!existing) {
@@ -231,16 +232,31 @@ export function Workbench(p: {
       setClosedTabs(closedTabs().filter((t) => t.id !== pane.id));
     }
     const wasHidden = layout() === "hidden";
+    const prevActive = activeTabId();
     setActiveTabId(pane.id);
     if (wasHidden) {
       lastOpenLayout = "split";
       setLayout("split");
-      if (!pin) {
-        justOpenedFromHidden = { paneId: pane.id, at: performance.now() };
-      }
+    }
+    if (!pin && (wasHidden || (prevActive === "files" && pane.id !== "files"))) {
+      justOpenedFromHidden = { paneId: pane.id, at: performance.now() };
     }
     setFloatingComposer(false);
     flushPersistNow();
+  }
+
+  function openFile(
+    relPath: string,
+    opts?: { line?: number; pin?: boolean },
+  ) {
+    const clean = relPath.replace(/^\/+/, "");
+    if (!clean) return;
+    const id = `fs:${clean}`;
+    const title = clean.split("/").at(-1) || clean;
+    if (opts?.line && opts.line > 0) {
+      setFileJumpLine(sessionId, id, opts.line);
+    }
+    openPane({ id, kind: "file", title }, { pin: opts?.pin });
   }
 
   function pinTab(tabId: string) {
@@ -499,10 +515,25 @@ export function Workbench(p: {
       if (detail.session_key && detail.session_key !== sessionId) return;
       pinTab(detail.pane_id);
     };
+    const onOpenFileEvent = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          session_key?: string;
+          rel_path?: string;
+          line?: number;
+          pin?: boolean;
+        }>
+      ).detail;
+      if (!detail?.rel_path) return;
+      if (detail.session_key && detail.session_key !== sessionId) return;
+      openFile(detail.rel_path, { line: detail.line, pin: detail.pin });
+    };
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pt-pin-tab", onPinTabEvent);
+    window.addEventListener("pt-open-file", onOpenFileEvent);
     p.register({
       open: (pane, opts) => openPane(pane, opts),
+      openFile,
       pinTab,
       pinActiveTab,
       reopenClosedTab,
@@ -530,6 +561,7 @@ export function Workbench(p: {
       unsubScroll();
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pt-pin-tab", onPinTabEvent);
+      window.removeEventListener("pt-open-file", onOpenFileEvent);
       clearTimeout(copyTimer);
       if (pendingScrollFlush) {
         flushPersistNow();
@@ -616,7 +648,10 @@ export function Workbench(p: {
             >
               <For each={availablePanes()}>
                 {(pane) => {
-                  const Icon = iconForTabKind(paneKindToTabKind(pane.kind));
+                  const Icon = iconForTabKind(
+                    paneKindToTabKind(pane.kind),
+                    pane.id,
+                  );
                   const isOpen = () => tabs().some((t) => t.id === pane.id);
                   const isActive = () =>
                     isSidebarOpen() && activeTabId() === pane.id;

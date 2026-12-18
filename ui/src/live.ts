@@ -143,9 +143,9 @@ export interface Live extends Client {
   ) => Promise<void>;
 }
 function attachments(v?: SessionViewSnapshot): Pane[] {
-  if (!v) return [];
+  const out: Pane[] = [{ id: "files", kind: "file", title: "Files" }];
+  if (!v) return out;
   const a = v.attached;
-  const out: Pane[] = [];
   if (a.active_plan)
     out.push({
       id: "plan",
@@ -1058,7 +1058,7 @@ export async function live(): Promise<Live> {
       launching: !!d.launching,
       running: !!d.launching,
       busy: !!d.launching,
-      attachments: [],
+      attachments: [{ id: "files", kind: "file", title: "Files" }],
     };
   }
   const stable = new Map<string, Session>();

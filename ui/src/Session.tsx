@@ -103,7 +103,7 @@ export function SessionPane(p: {
         {(v) => (
           <Show
             when={p.pane.kind === "conversation"}
-            fallback={<Document client={c} view={v()} pane={p.pane} />}
+            fallback={<Document client={c} view={v()} pane={p.pane} api={p.api} />}
           >
             <div class="chat">
               <Show when={stopped()}>

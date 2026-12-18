@@ -1,0 +1,309 @@
+import { For, Show, createEffect, createMemo, createSignal, untrack } from "solid-js";
+import {
+  ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen, GitBranch,
+  Image as ImageIcon, RefreshCw,
+} from "lucide-solid";
+import type { SessionViewSnapshot } from "./bridge-contract";
+import type { FsEntry } from "./responses";
+import type { Live } from "./live";
+import { isImageRelPath, isUnsupportedRemoteError } from "./ImageViewer";
+
+export type FsRpcTarget = { session_key?: string; host_id?: string; project_root?: string };
+
+export function fsTarget(client: Live, view: SessionViewSnapshot): FsRpcTarget {
+  const summary = client.summary(view.session_key);
+  const hostId = summary?.host_id ?? "local";
+  const projectRoot = summary?.project_path || view.header.project_cwd || view.header.cwd || "";
+  return client.isDraft(view.session_key)
+    ? { host_id: hostId, project_root: projectRoot }
+    : { session_key: view.session_key };
+}
+
+type TreeRow = {
+  key: string;
+  label: string;
+  relPath: string;
+  kind: "group" | "dir" | "file" | "symlink";
+  depth: number;
+  parentKey: string | null;
+  expanded: boolean;
+  loading: boolean;
+  isWorkspaceRoot?: boolean;
+};
+
+const HIDDEN_VCS_DIRS = new Set([".git", ".jj"]);
+const WORKSPACES_KEY = "__workspaces__";
+const savedTreeState = new Map<
+  string,
+  { expanded: Record<string, boolean>; selectedKey: string | null }
+>();
+
+export function FileTree(p: {
+  client: Live;
+  view: SessionViewSnapshot;
+  onOpenFile: (relPath: string, opts?: { pin?: boolean }) => void;
+}) {
+  const getTargetInfo = () => {
+    const summary = p.client.summary(p.view.session_key);
+    const hostId = summary?.host_id ?? "local";
+    const projectRoot = summary?.project_path || p.view.header.project_cwd || p.view.header.cwd || "";
+    const target: FsRpcTarget = p.client.isDraft(p.view.session_key)
+      ? { host_id: hostId, project_root: projectRoot }
+      : { session_key: p.view.session_key };
+    return { sig: `${p.view.session_key}\0${hostId}\0${projectRoot}`, projectRoot, target };
+  };
+  const initialSaved = savedTreeState.get(getTargetInfo().sig);
+  const [entriesByDir, setEntriesByDir] = createSignal<Record<string, FsEntry[]>>({});
+  const [expanded, setExpanded] = createSignal<Record<string, boolean>>(
+    initialSaved ? { ...initialSaved.expanded } : { [WORKSPACES_KEY]: true },
+  );
+  const [loadingDirs, setLoadingDirs] = createSignal<Record<string, boolean>>({});
+  const [selectedKey, setSelectedKey] = createSignal<string | null>(
+    initialSaved?.selectedKey ?? null,
+  );
+  const [hasWorkspaces, setHasWorkspaces] = createSignal(false);
+  const [remoteUnsupported, setRemoteUnsupported] = createSignal(false);
+  const [rootError, setRootError] = createSignal("");
+
+  let treeEl: HTMLDivElement | undefined;
+  let loadSeq = 0;
+
+  const targetSig = createMemo(getTargetInfo);
+
+  async function fetchDir(relPath: string, seq: number): Promise<FsEntry[] | null> {
+    setLoadingDirs((prev) => ({ ...prev, [relPath]: true }));
+    try {
+      const res = await p.client.call({ type: "fs_list", ...targetSig().target, rel_path: relPath });
+      if (seq !== loadSeq) return null;
+      setEntriesByDir((prev) => ({ ...prev, [relPath]: res.entries }));
+      return res.entries;
+    } catch (err) {
+      if (seq !== loadSeq) return null;
+      if (isUnsupportedRemoteError(err)) setRemoteUnsupported(true);
+      else if (relPath === "") setRootError(String(err));
+      return null;
+    } finally {
+      if (seq === loadSeq) {
+        setLoadingDirs((prev) => {
+          if (!prev[relPath]) return prev;
+          const { [relPath]: _, ...rest } = prev;
+          return rest;
+        });
+      }
+    }
+  }
+
+  async function loadRoot(preserveExpanded = false) {
+    const seq = ++loadSeq;
+    const saved = savedTreeState.get(targetSig().sig);
+    const nextExpanded = preserveExpanded
+      ? untrack(() => expanded())
+      : saved
+        ? { ...saved.expanded }
+        : { [WORKSPACES_KEY]: true };
+    setRemoteUnsupported(false);
+    setRootError("");
+    if (!preserveExpanded) {
+      setEntriesByDir({});
+      setExpanded(nextExpanded);
+      setSelectedKey(saved?.selectedKey ?? null);
+      setHasWorkspaces(false);
+    }
+    const rootEntries = await fetchDir("", seq);
+    if (seq !== loadSeq || !rootEntries) return;
+    const wsDir = rootEntries.find((e) => e.name === ".workspaces" && e.kind === "dir");
+    setHasWorkspaces(!!wsDir);
+    if (wsDir && nextExpanded[WORKSPACES_KEY] !== false) {
+      await fetchDir(".workspaces", seq);
+    }
+    for (const [key, isOpen] of Object.entries(nextExpanded)) {
+      if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces") void fetchDir(key, seq);
+    }
+  }
+
+  createEffect(() => {
+    targetSig().sig;
+    void loadRoot(false);
+  });
+
+  createEffect(() => {
+    const sig = targetSig().sig;
+    savedTreeState.set(sig, { expanded: expanded(), selectedKey: selectedKey() });
+  });
+
+  const rows = createMemo<TreeRow[]>(() => {
+    const map = entriesByDir(), exp = expanded(), loading = loadingDirs();
+    const out: TreeRow[] = [];
+    const walk = (dirPath: string, depth: number, parentKey: string | null, skipWs: boolean) => {
+      for (const entry of map[dirPath] ?? []) {
+        if (HIDDEN_VCS_DIRS.has(entry.name) || (skipWs && entry.name === ".workspaces")) continue;
+        const isOpen = entry.kind === "dir" && !!exp[entry.rel_path];
+        out.push({
+          key: entry.rel_path, label: entry.name, relPath: entry.rel_path,
+          kind: entry.kind, depth, parentKey, expanded: isOpen, loading: !!loading[entry.rel_path],
+        });
+        if (isOpen) walk(entry.rel_path, depth + 1, entry.rel_path, false);
+      }
+    };
+    walk("", 0, null, true);
+    if (hasWorkspaces()) {
+      const wsOpen = !!exp[WORKSPACES_KEY];
+      out.push({
+        key: WORKSPACES_KEY, label: "Workspaces", relPath: ".workspaces",
+        kind: "group", depth: 0, parentKey: null, expanded: wsOpen, loading: !!loading[".workspaces"],
+      });
+      if (wsOpen) {
+        for (const ws of (map[".workspaces"] ?? []).filter((e) => e.kind === "dir" && !HIDDEN_VCS_DIRS.has(e.name))) {
+          const isOpen = !!exp[ws.rel_path];
+          out.push({
+            key: ws.rel_path, label: ws.name, relPath: ws.rel_path, kind: "dir",
+            depth: 1, parentKey: WORKSPACES_KEY, expanded: isOpen, loading: !!loading[ws.rel_path],
+            isWorkspaceRoot: true,
+          });
+          if (isOpen) walk(ws.rel_path, 2, ws.rel_path, false);
+        }
+      }
+    }
+    return out;
+  });
+
+  function selectRow(key: string) {
+    setSelectedKey(key);
+    requestAnimationFrame(() => {
+      treeEl?.querySelector<HTMLElement>(`[data-tree-key="${CSS.escape(key)}"]`)
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+  }
+
+  function setDirExpanded(row: TreeRow, open: boolean) {
+    setExpanded((prev) => ({ ...prev, [row.key]: open }));
+    if (open) {
+      const dir = row.kind === "group" ? ".workspaces" : row.relPath;
+      if (!entriesByDir()[dir] && !loadingDirs()[dir]) void fetchDir(dir, loadSeq);
+    }
+  }
+
+  function onTreeKeyDown(e: KeyboardEvent) {
+    const list = rows();
+    if (!list.length) return;
+    const idx = selectedKey() ? list.findIndex((r) => r.key === selectedKey()) : -1;
+    const cur = idx >= 0 ? list[idx] : undefined;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      selectRow(list[Math.min(list.length - 1, idx < 0 ? 0 : idx + 1)].key);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      selectRow(list[idx <= 0 ? 0 : idx - 1].key);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      selectRow(list[0].key);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      selectRow(list[list.length - 1].key);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      if (!cur) return selectRow(list[0].key);
+      if (cur.kind === "dir" || cur.kind === "group") {
+        if (!cur.expanded) setDirExpanded(cur, true);
+        else if (idx + 1 < list.length && list[idx + 1].parentKey === cur.key) selectRow(list[idx + 1].key);
+      }
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (!cur) return;
+      if ((cur.kind === "dir" || cur.kind === "group") && cur.expanded) setDirExpanded(cur, false);
+      else if (cur.parentKey) selectRow(cur.parentKey);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (!cur) return selectRow(list[0].key);
+      if (cur.kind === "dir" || cur.kind === "group") setDirExpanded(cur, !cur.expanded);
+      else p.onOpenFile(cur.relPath, { pin: e.shiftKey });
+    }
+  }
+
+  const rootName = () => {
+    const r = targetSig().projectRoot.replace(/\/+$/, "");
+    return r.split("/").filter(Boolean).at(-1) || r || "Project";
+  };
+
+  return (
+    <div class="file-tree-pane" data-files-pane>
+      <div class="file-bar ft-head">
+        <span class="file-path mono truncate" title={targetSig().projectRoot}>{rootName()}</span>
+        <button type="button" class="ft-refresh" title="Refresh files" aria-label="Refresh files" onClick={() => void loadRoot(true)}>
+          <RefreshCw />
+        </button>
+      </div>
+      <Show
+        when={!remoteUnsupported()}
+        fallback={<div class="fs-notice" data-fs-remote-notice><p class="muted">Not available over SSH yet</p></div>}
+      >
+        <Show
+          when={!rootError()}
+          fallback={<div class="fs-notice" data-fs-error><p class="error">{rootError()}</p><button type="button" onClick={() => void loadRoot(false)}>Retry</button></div>}
+        >
+          <div class="file-tree scroll" ref={treeEl} role="tree" tabIndex={0} aria-label="Project files" data-file-tree onKeyDown={onTreeKeyDown}>
+            <Show when={rows().length > 0} fallback={<p class="muted fs-notice">{loadingDirs()[""] ? "Loading files…" : "No files"}</p>}>
+              <For each={rows()}>
+                {(row) => {
+                  const isSelected = () => selectedKey() === row.key;
+                  const isExpandable = row.kind === "dir" || row.kind === "group";
+                  return (
+                    <div
+                      class="ft-row"
+                      classList={{ selected: isSelected(), "ft-group": row.kind === "group", "ft-dir": row.kind === "dir" }}
+                      role="treeitem"
+                      aria-level={row.depth + 1}
+                      aria-selected={isSelected()}
+                      aria-expanded={isExpandable ? row.expanded : undefined}
+                      data-tree-key={row.key}
+                      data-tree-kind={row.kind}
+                      data-tree-path={row.relPath}
+                      data-selected={isSelected() ? "true" : undefined}
+                      data-workspaces-group={row.key === WORKSPACES_KEY ? "true" : undefined}
+                      style={{ "padding-left": `${10 + row.depth * 14}px` }}
+                      onClick={() => {
+                        treeEl?.focus({ preventScroll: true });
+                        setSelectedKey(row.key);
+                        if (isExpandable) setDirExpanded(row, !row.expanded);
+                        else p.onOpenFile(row.relPath, { pin: false });
+                      }}
+                      onDblClick={(e) => {
+                        if (isExpandable) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        p.onOpenFile(row.relPath, { pin: true });
+                      }}
+                    >
+                      <span class="ft-chev">
+                        <Show when={isExpandable}>
+                          <Show when={row.expanded} fallback={<ChevronRight />}><ChevronDown /></Show>
+                        </Show>
+                      </span>
+                      <span class="ft-icon">
+                        <Show
+                          when={row.kind === "group" || row.isWorkspaceRoot}
+                          fallback={
+                            <Show
+                              when={row.kind === "dir"}
+                              fallback={<Show when={isImageRelPath(row.relPath)} fallback={<FileCode2 />}><ImageIcon /></Show>}
+                            >
+                              <Show when={row.expanded} fallback={<Folder />}><FolderOpen /></Show>
+                            </Show>
+                          }
+                        >
+                          <GitBranch />
+                        </Show>
+                      </span>
+                      <span class="truncate">{row.label}</span>
+                      <Show when={row.loading}><span class="muted ft-loading">…</span></Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </Show>
+          </div>
+        </Show>
+      </Show>
+    </div>
+  );
+}

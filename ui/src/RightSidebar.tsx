@@ -12,6 +12,7 @@ import {
   Bot,
   FileCode2,
   FileText,
+  FolderTree,
   GitCompare,
   ListChecks,
   Maximize2,
@@ -69,7 +70,8 @@ export function tabKindToPaneKind(kind: WorkbenchTabKind): PaneKind {
   return kind;
 }
 
-export function iconForTabKind(kind: WorkbenchTabKind) {
+export function iconForTabKind(kind: WorkbenchTabKind, tabId?: string) {
+  if (tabId === "files") return FolderTree;
   switch (kind) {
     case "job":
       return Terminal;
@@ -261,7 +263,7 @@ export function RightSidebar(p: {
         <div class="rs-tabs" ref={tabsEl}>
           <For each={p.tabs}>
             {(tab) => {
-              const Icon = iconForTabKind(tab.kind);
+              const Icon = iconForTabKind(tab.kind, tab.id);
               const isActive = () => p.activeTabId === tab.id;
               return (
                 <div
@@ -357,7 +359,10 @@ export function RightSidebar(p: {
               <div class="rs-quick-list">
                 <For each={p.availablePanes}>
                   {(pane) => {
-                    const Icon = iconForTabKind(paneKindToTabKind(pane.kind));
+                    const Icon = iconForTabKind(
+                      paneKindToTabKind(pane.kind),
+                      pane.id,
+                    );
                     return (
                       <button
                         type="button"

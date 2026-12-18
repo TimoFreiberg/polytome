@@ -1,5 +1,6 @@
 import {
   createEffect,
+  createMemo,
   createSignal,
   createResource,
   For,
@@ -9,18 +10,46 @@ import {
 } from "solid-js";
 import type { Live } from "./live";
 import type { Pane } from "./model";
+import type { WorkbenchActions } from "./Workbench";
 import type {
   SessionViewSnapshot,
   JjDiffSpec,
 } from "./bridge-contract";
 import { Transcript, Markdown, Json } from "./Transcript";
 import { RefreshCw, Square } from "lucide-solid";
+import { FileTree, fsTarget } from "./FileTree";
+import {
+  ImageViewer,
+  formatFileSize,
+  isImageRelPath,
+  isUnsupportedRemoteError,
+} from "./ImageViewer";
 
 export type DocumentProps = {
   view: SessionViewSnapshot;
   pane: Pane;
   client: Live;
+  api?: () => WorkbenchActions;
 };
+
+type FileJumpTarget = { line: number; seq: number };
+const [fileJumpMap, setFileJumpMap] = createSignal<
+  Record<string, FileJumpTarget>
+>({});
+let fileJumpSeq = 0;
+
+export function setFileJumpLine(
+  sessionKey: string,
+  paneId: string,
+  line?: number,
+) {
+  if (!line || !Number.isFinite(line) || line < 1) return;
+  const key = `${sessionKey}\0${paneId}`;
+  setFileJumpMap((prev) => ({
+    ...prev,
+    [key]: { line: Math.floor(line), seq: ++fileJumpSeq },
+  }));
+}
 
 const savedPaneScroll = new Map<
   string,
@@ -706,6 +735,187 @@ function TodosDoc(p: DocumentProps) {
   );
 }
 
+function splitFileLines(content: string): string[] {
+  if (!content) return [""];
+  const raw = content.split(/\r?\n/);
+  if (raw.length > 1 && raw[raw.length - 1] === "") raw.pop();
+  return raw;
+}
+
+function formatFileReadError(err: unknown, relPath: string): string {
+  const msg = String(err ?? "");
+  if (msg.includes("binary_file")) {
+    return `Binary file cannot be displayed as text: ${relPath}`;
+  }
+  if (msg.includes("not_found")) {
+    return `File not found: ${relPath}`;
+  }
+  if (msg.includes("file_too_large")) {
+    return msg.replace(/^Error:\s*file_too_large\s*·\s*/, "");
+  }
+  return msg;
+}
+
+function FileViewer(p: DocumentProps & { relPath: string }) {
+  let scroller: HTMLDivElement | undefined;
+  const [activeLine, setActiveLine] = createSignal<number | null>(null);
+  const [gotoInput, setGotoInput] = createSignal("");
+  let handledJumpSeq = 0;
+
+  const requestKey = () => ({
+    ...fsTarget(p.client, p.view),
+    rel_path: p.relPath,
+  });
+
+  const [data, { refetch }] = createResource(requestKey, (req) =>
+    p.client.call({ type: "fs_read", ...req }),
+  );
+
+  const loadedData = () => (data.state === "ready" ? data() : undefined);
+
+  const lines = createMemo(() => {
+    const res = loadedData();
+    return res ? splitFileLines(res.content) : [];
+  });
+
+  const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
+  usePaneScrollMemory(() => scroller, scrollKey, false);
+
+  const jumpTarget = () => fileJumpMap()[scrollKey()];
+
+  function scrollToLine(line: number) {
+    const total = lines().length;
+    if (total === 0) return;
+    const clamped = Math.max(1, Math.min(total, Math.floor(line)));
+    setActiveLine(clamped);
+    setGotoInput(String(clamped));
+    const apply = () => {
+      const targetEl = scroller?.querySelector<HTMLElement>(
+        `[data-file-line="${clamped}"]`,
+      );
+      if (!targetEl || !scroller) return;
+      targetEl.scrollIntoView({ block: "center", inline: "nearest" });
+      savedPaneScroll.set(scrollKey(), {
+        top: scroller.scrollTop,
+        follow: false,
+      });
+      notifyPaneScroll(scrollKey(), scroller.scrollTop);
+    };
+    requestAnimationFrame(() => {
+      apply();
+      requestAnimationFrame(apply);
+    });
+  }
+
+  createEffect(() => {
+    const loaded = loadedData();
+    const target = jumpTarget();
+    if (!loaded || !target || target.seq === handledJumpSeq) return;
+    handledJumpSeq = target.seq;
+    scrollToLine(target.line);
+  });
+
+  function submitGoto(e: Event) {
+    e.preventDefault();
+    const n = Number(gotoInput().trim());
+    if (!Number.isFinite(n) || n < 1) return;
+    setFileJumpLine(p.view.session_key, p.pane.id, n);
+  }
+
+  return (
+    <div class="file-viewer" data-file-viewer data-file-path={p.relPath}>
+      <div class="file-bar">
+        <span class="file-path mono truncate" title={p.relPath}>
+          {p.relPath}
+        </span>
+        <Show when={loadedData()}>
+          {(res) => (
+            <span class="file-meta muted">
+              {lines().length} lines · {formatFileSize(res().size)}
+            </span>
+          )}
+        </Show>
+        <form class="file-goto" data-file-goto-form onSubmit={submitGoto}>
+          <input
+            type="number"
+            min="1"
+            class="mono file-goto-input"
+            data-file-goto-input
+            aria-label="Go to line"
+            placeholder="Line"
+            value={gotoInput()}
+            onInput={(e) => setGotoInput(e.currentTarget.value)}
+          />
+          <button type="submit" title="Jump to line">
+            Go
+          </button>
+        </form>
+        <button
+          type="button"
+          class="ft-refresh"
+          title="Refresh file"
+          aria-label="Refresh file"
+          onClick={() => void refetch()}
+        >
+          <RefreshCw />
+        </button>
+      </div>
+      <div class="scroll file-scroll" ref={scroller} data-file-scroller>
+        <Show
+          when={!data.error}
+          fallback={
+            <div class="fs-notice" data-fs-error>
+              <Show
+                when={isUnsupportedRemoteError(data.error)}
+                fallback={
+                  <>
+                    <p class="error">
+                      {formatFileReadError(data.error, p.relPath)}
+                    </p>
+                    <button type="button" onClick={() => void refetch()}>
+                      Retry
+                    </button>
+                  </>
+                }
+              >
+                <p class="muted" data-fs-remote-notice>
+                  Not available over SSH yet
+                </p>
+              </Show>
+            </div>
+          }
+        >
+          <Show
+            when={loadedData()}
+            fallback={<p class="muted fs-notice">Loading file…</p>}
+          >
+            <div class="file-code-view mono" role="document">
+              <For each={lines()}>
+                {(line, idx) => {
+                  const lineNum = () => idx() + 1;
+                  const isTarget = () => activeLine() === lineNum();
+                  return (
+                    <div
+                      class="file-line"
+                      classList={{ "file-line-target": isTarget() }}
+                      data-file-line={lineNum()}
+                      data-file-line-active={isTarget() ? "true" : undefined}
+                      data-origin={`${p.relPath} L${lineNum()}`}
+                    >
+                      <span class="file-ln">{lineNum()}</span>
+                      <span class="file-code">{line || " "}</span>
+                    </div>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
 export function Document(p: DocumentProps) {
   switch (p.pane.kind) {
     case "plan":
@@ -720,8 +930,26 @@ export function Document(p: DocumentProps) {
     case "surface":
     case "artifact":
       return <Artifact {...p} />;
-    case "file":
-      return <div class="document muted">File viewer coming soon ({p.pane.title})</div>;
+    case "file": {
+      if (p.pane.id === "files") {
+        return (
+          <FileTree
+            client={p.client}
+            view={p.view}
+            onOpenFile={(relPath, opts) => p.api?.().openFile(relPath, opts)}
+          />
+        );
+      }
+      if (p.pane.id.startsWith("fs:")) {
+        const relPath = p.pane.id.slice(3);
+        return isImageRelPath(relPath) ? (
+          <ImageViewer client={p.client} view={p.view} relPath={relPath} />
+        ) : (
+          <FileViewer {...p} relPath={relPath} />
+        );
+      }
+      return <div class="document muted">Unsupported file pane ({p.pane.title})</div>;
+    }
     case "terminal":
       return <div class="document muted">Integrated terminal coming soon ({p.pane.title})</div>;
     default:
