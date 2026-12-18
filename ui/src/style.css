@@ -1555,10 +1555,24 @@ input.jj-rev-input,
   color: var(--gold);
   background: var(--sel);
 }
-.wb-session-id {
-  flex: none;
-  padding: 5px;
+.workbench-bar .wb-session-id {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 140px;
+  padding: 3px 6px;
+  gap: 4px;
+  font-size: 11.5px;
   color: var(--mut);
+}
+.workbench-bar .wb-session-id svg.lucide {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.workbench-bar .wb-session-id code {
+  font-family: "JetBrains Mono Variable", ui-monospace, monospace;
+  font-size: 11px;
+  min-width: 0;
 }
 .right-sidebar {
   flex: 0 1 46%;

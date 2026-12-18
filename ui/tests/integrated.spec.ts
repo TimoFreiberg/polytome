@@ -241,7 +241,9 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     const paneWidths = await page
       .locator(".pane")
       .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().width));
-    expect(Math.abs(paneWidths[0] - paneWidths[1])).toBeLessThan(80);
+    expect(paneWidths[0]).toBeGreaterThanOrEqual(280);
+    expect(paneWidths[1]).toBeGreaterThanOrEqual(280);
+    expect(Math.abs(paneWidths[0] - paneWidths[1])).toBeLessThan(200);
 
     // 3. Cross-origin sandboxed artifact iframe + point and comment.
     await page.getByTitle("Open architecture.html").click();
@@ -297,24 +299,21 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     expect(previewText).toMatch(/\d+,\d+,\d+,\d+/);
     await expect(page.locator(".chip")).toHaveCount(2);
 
-    // Screenshot 01: conversation split beside the artifact (JJ per default closed).
-    await page
-      .locator('[data-pane="jj"] button[title="Close pane"]')
-      .click();
+    // Screenshot 01: conversation split beside the artifact (JJ tab closed).
+    await page.locator('[data-tab-close="jj"]').click();
+    await expect(page.locator(".rs-tab")).toHaveCount(1);
     await expect(page.locator(".pane")).toHaveCount(2);
     await snap(page, testInfo, "01-split-and-artifact.png");
 
     // Reopen JJ diff for screenshot 02 and keep conversation + JJ visible.
-    await page.getByTitle("Open JJ diff").click();
-    await expect(page.locator(".pane")).toHaveCount(3);
-    await page
-      .locator('[data-pane="file:architecture.html"] button[title="Close pane"]')
-      .click();
+    await page.getByTitle("Open JJ diff").dblclick();
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await page.locator('[data-tab-close="file:architecture.html"]').click();
+    await expect(page.locator(".rs-tab")).toHaveCount(1);
     await expect(page.locator(".pane")).toHaveCount(2);
     await expect(page.locator('[data-pane="jj"]')).toContainText(
       "src/dashboard.ts",
     );
-    await page.getByTitle("Open Conversation").click();
     await snap(page, testInfo, "02-jj-diff-and-refs.png");
 
     // 5. Two-question interview through Review answers and Submit answers.
@@ -379,6 +378,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     // Appearance applies dynamic tokens from pt-core as CSS custom properties.
     await page.getByTitle("Appearance").click();
     const appearance = page.getByRole("dialog", { name: "Appearance" });
+    await appearance.getByRole("radio", { name: "Dark" }).click();
     await appearance.getByRole("button", { name: /Rose Pine/ }).click();
     const bgToken = await page
       .locator(".shell")

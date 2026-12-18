@@ -601,6 +601,9 @@ export function Workbench(p: {
                   <Show when={copiedId()} fallback={<Copy />}>
                     <Check />
                   </Show>
+                  <code class="truncate">
+                    {copiedId() ? "Copied" : sid()}
+                  </code>
                 </button>
               )}
             </Show>
