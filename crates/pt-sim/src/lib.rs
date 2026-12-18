@@ -6290,7 +6290,12 @@ mod tests {
 
     #[tokio::test]
     async fn write_session_files_creates_0600_credential_and_discoverable_record() {
-        let handle = SimDaemon::start(SimConfig::default().with_session_id("0simtest-case"))
+        let session_id = "0s1m00-case";
+        assert!(
+            is_valid_v0_10_4_session_id(session_id),
+            "test session_id `{session_id}` must match v0.10.4 OpenAPI SessionId pattern"
+        );
+        let handle = SimDaemon::start(SimConfig::default().with_session_id(session_id))
             .await
             .expect("starts simulator");
         let root = std::env::temp_dir().join(format!("pt-sim-test-{}", Uuid::new_v4().simple()));
@@ -6299,7 +6304,7 @@ mod tests {
         let session_dir = handle
             .write_session_files(&root)
             .expect("writes session files");
-        assert_eq!(session_dir, root.join("0simtest-case"));
+        assert_eq!(session_dir, root.join("0s1m00-case"));
         assert!(session_dir.join("session.json").exists());
 
         let credential_path = session_dir.join("credential.json");
@@ -6325,7 +6330,7 @@ mod tests {
             &std::fs::read_to_string(session_dir.join("record.json")).expect("record"),
         )
         .expect("record json");
-        assert_eq!(record["session_id"], "0simtest-case");
+        assert_eq!(record["session_id"], "0s1m00-case");
         assert_eq!(record["port"], handle.addr().port());
         assert_eq!(
             record["credential_file_path"],
@@ -6336,7 +6341,7 @@ mod tests {
             &std::fs::read_to_string(session_dir.join("session.json")).expect("session"),
         )
         .expect("session json");
-        assert_eq!(session["session_id"], "0simtest-case");
+        assert_eq!(session["session_id"], "0s1m00-case");
         assert_eq!(session["version"], 2);
 
         let _ = std::fs::remove_dir_all(&root);
