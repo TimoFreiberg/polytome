@@ -7,6 +7,7 @@ import { registerCommandHandlers } from "./keys";
 import { Composer } from "./Composer";
 import { SessionFooter } from "./Controls";
 import { Transcript } from "./Transcript";
+import { openResolvedFileLink } from "./Documents";
 import { Interview } from "./Interview";
 import { Document } from "./Documents";
 export function SessionPane(p: {
@@ -167,14 +168,12 @@ export function SessionPane(p: {
                             prompt_id: promptId,
                             candidates: [candidate],
                           });
-                          const best = res.matches[0]?.best;
-                          if (best) {
-                            p.api().openFile(best.rel_path, {
-                              line: best.line ?? undefined,
-                            });
-                          }
+                          openResolvedFileLink(
+                            res.matches[0],
+                            p.api().openFile,
+                          );
                         } catch {
-                          // Ignore unresolvable or remote-unsupported links silently in E2.
+                          // Ignore unresolvable or remote-unsupported links.
                         }
                       }}
                       rewind={async (target_id) => {

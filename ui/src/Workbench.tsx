@@ -11,6 +11,7 @@ import {
 } from "solid-js";
 import { Check, Copy, MessageSquare, X } from "lucide-solid";
 import type {
+  ResolvedTranscriptPath,
   SessionWorkbenchState,
   WorkbenchLayout,
   WorkbenchTabState,
@@ -31,6 +32,7 @@ import {
   saveFileBuffer,
   seedPaneScroll,
   setFileJumpLine,
+  setFileResolution,
   subscribePaneScroll,
 } from "./Documents";
 import {
@@ -43,7 +45,14 @@ import {
 } from "./RightSidebar";
 export type WorkbenchActions = {
   open: (pane: Pane, opts?: { pin?: boolean }) => void;
-  openFile: (relPath: string, opts?: { line?: number; pin?: boolean }) => void;
+  openFile: (
+    relPath: string,
+    opts?: {
+      line?: number;
+      pin?: boolean;
+      resolution?: ResolvedTranscriptPath | null;
+    },
+  ) => void;
   pinTab: (tabId: string) => void;
   pinActiveTab: () => void;
   reopenClosedTab: () => boolean;
@@ -262,12 +271,17 @@ export function Workbench(p: {
 
   function openFile(
     relPath: string,
-    opts?: { line?: number; pin?: boolean },
+    opts?: {
+      line?: number;
+      pin?: boolean;
+      resolution?: ResolvedTranscriptPath | null;
+    },
   ) {
     const clean = relPath.replace(/^\/+/, "");
     if (!clean) return;
     const id = `fs:${clean}`;
     const title = clean.split("/").at(-1) || clean;
+    setFileResolution(sessionId, id, opts?.resolution ?? null);
     if (opts?.line && opts.line > 0) {
       setFileJumpLine(sessionId, id, opts.line);
     }
@@ -582,11 +596,16 @@ export function Workbench(p: {
           rel_path?: string;
           line?: number;
           pin?: boolean;
+          resolution?: ResolvedTranscriptPath | null;
         }>
       ).detail;
       if (!detail?.rel_path) return;
       if (detail.session_key && detail.session_key !== sessionId) return;
-      openFile(detail.rel_path, { line: detail.line, pin: detail.pin });
+      openFile(detail.rel_path, {
+        line: detail.line,
+        pin: detail.pin,
+        resolution: detail.resolution ?? null,
+      });
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape" && pendingCloseTab() && !closeSaveBusy()) {

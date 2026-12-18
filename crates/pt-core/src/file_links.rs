@@ -284,6 +284,33 @@ pub async fn resolve_transcript_paths(
     Ok(ResolveTranscriptPathsResponse { matches })
 }
 
+fn find_retained_diff_preview(ctx: &ResolveCtx<'_>, rel_path: &str) -> Option<DiffPreviewSummary> {
+    for originating_only in [true, false] {
+        if originating_only && ctx.turn_index.is_none() && ctx.prompt_id.is_none() {
+            continue;
+        }
+        for entry in ctx.evidence.iter().rev() {
+            if entry.diff_preview.is_none() {
+                continue;
+            }
+            if originating_only {
+                if !matches_originating_turn(entry, ctx.turn_index, ctx.prompt_id) {
+                    continue;
+                }
+            } else if ctx.turn_index.is_some_and(|ti| entry.turn_index > ti) {
+                continue;
+            }
+            let Some(rel) = relative_under_root(ctx.canon_root, ctx.raw_root, &entry.abs_path) else {
+                continue;
+            };
+            if rel == rel_path {
+                return entry.diff_preview.clone();
+            }
+        }
+    }
+    None
+}
+
 fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
     let Some(parsed) = parse_candidate(raw) else {
         return resolved(raw, None, Vec::new());
@@ -296,7 +323,8 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
             return resolved(raw, Some(make_target(rel, canon, line, col, FileLinkSource::Explicit, ws)), Vec::new());
         }
         if let Some(rel) = relative_under_root(ctx.canon_root, ctx.raw_root, &parsed.path) {
-            if let Some(fb) = try_deleted_workspace_fallback(raw, ctx.canon_root, &rel, line, col, None) {
+            let preview = find_retained_diff_preview(ctx, &rel);
+            if let Some(fb) = try_deleted_workspace_fallback(raw, ctx.canon_root, &rel, line, col, preview) {
                 return fb;
             }
         }
@@ -324,7 +352,8 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
         if let Some((rel, canon, ws)) = resolve_live_file(ctx.canon_root, &ctx.canon_root.join(query)) {
             return resolved(raw, Some(make_target(rel, canon, line, col, FileLinkSource::Explicit, ws)), Vec::new());
         }
-        if let Some(fb) = try_deleted_workspace_fallback(raw, ctx.canon_root, query, line, col, None) {
+        let preview = find_retained_diff_preview(ctx, query);
+        if let Some(fb) = try_deleted_workspace_fallback(raw, ctx.canon_root, query, line, col, preview) {
             return fb;
         }
     }
@@ -373,7 +402,20 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
             if !matches_query(&rel, query) {
                 continue;
             }
-            if entry.kind != EvidenceKind::Delete {
+            if entry.kind == EvidenceKind::Delete {
+                if originating_only
+                    && resolve_live_file(ctx.canon_root, &ctx.canon_root.join(&rel)).is_none()
+                {
+                    return ResolvedTranscriptPath {
+                        candidate: raw.to_string(),
+                        best: None,
+                        alternatives: Vec::new(),
+                        fallback_banner: Some("File no longer exists".to_string()),
+                        deleted_workspace: strip_workspace_prefix(&rel).map(|(ws, _)| ws.to_string()),
+                        retained_diff_preview: entry.diff_preview.clone(),
+                    };
+                }
+            } else {
                 if let Some((live_rel, canon, ws)) = resolve_live_file(ctx.canon_root, &ctx.canon_root.join(&rel)) {
                     let alts = build_alts(&live_rel);
                     return resolved(raw, Some(make_target(live_rel, canon, line, col, source, ws)), alts);
@@ -537,13 +579,70 @@ mod tests {
             lines: vec![DiffPreviewLineSummary::Added { text: "hi".into() }],
         });
         std::fs::remove_dir_all(root.join(".workspaces/a")).unwrap();
-        let fb = resolve_transcript_paths("local", &root, &[edit_ev], Some(0), Some("p0"), &["notes.md".into()]).await.unwrap();
-        let m = &fb.matches[0];
-        assert_eq!(m.best.as_ref().unwrap().rel_path, "notes.md");
-        assert_eq!(m.best.as_ref().unwrap().source, FileLinkSource::WorkspaceFallback);
-        assert_eq!(m.deleted_workspace.as_deref(), Some("a"));
-        assert_eq!(m.fallback_banner.as_deref(), Some("Opened from repo root; workspace removed"));
-        assert!(m.retained_diff_preview.is_some());
+        let fb = resolve_transcript_paths(
+            "local",
+            &root,
+            &[edit_ev.clone()],
+            Some(0),
+            Some("p0"),
+            &["notes.md".into(), ".workspaces/a/notes.md".into()],
+        )
+        .await
+        .unwrap();
+        for m in &fb.matches {
+            assert_eq!(m.best.as_ref().unwrap().rel_path, "notes.md");
+            assert_eq!(m.best.as_ref().unwrap().source, FileLinkSource::WorkspaceFallback);
+            assert_eq!(m.deleted_workspace.as_deref(), Some("a"));
+            assert_eq!(m.fallback_banner.as_deref(), Some("Opened from repo root; workspace removed"));
+            assert!(m.retained_diff_preview.is_some());
+        }
+
+        // Deleting root notes.md too yields missing-everywhere + retained DiffPreview.
+        std::fs::remove_file(root.join("notes.md")).unwrap();
+        let missing = resolve_transcript_paths(
+            "local",
+            &root,
+            &[edit_ev],
+            Some(0),
+            Some("p0"),
+            &["notes.md".into(), ".workspaces/a/notes.md".into()],
+        )
+        .await
+        .unwrap();
+        for m in &missing.matches {
+            assert!(m.best.is_none());
+            assert_eq!(m.deleted_workspace.as_deref(), Some("a"));
+            assert_eq!(m.fallback_banner.as_deref(), Some("File no longer exists"));
+            assert!(m.retained_diff_preview.is_some());
+        }
+
+        // Originating-turn Delete returns missing + retained DiffPreview even if another workspace has a copy.
+        std::fs::create_dir_all(root.join(".workspaces/b/src")).unwrap();
+        std::fs::write(root.join(".workspaces/b/src/obsolete.ts"), "export const obsolete = true;\n").unwrap();
+        let mut del_ev = ev(1, "p1", EvidenceKind::Delete, canon.join("src/obsolete.ts"));
+        del_ev.diff_preview = Some(DiffPreviewSummary {
+            summary: "Deleted src/obsolete.ts (+0 -1)".into(),
+            old_path: Some("src/obsolete.ts".into()),
+            new_path: "src/obsolete.ts".into(),
+            added_lines: 0,
+            removed_lines: 1,
+            omitted_line_count: 0,
+            lines: vec![DiffPreviewLineSummary::Removed { text: "export const obsolete = true;".into() }],
+        });
+        let del_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[del_ev],
+            Some(1),
+            Some("p1"),
+            &["src/obsolete.ts".into()],
+        )
+        .await
+        .unwrap();
+        let dm = &del_res.matches[0];
+        assert!(dm.best.is_none());
+        assert_eq!(dm.fallback_banner.as_deref(), Some("File no longer exists"));
+        assert!(dm.retained_diff_preview.is_some());
 
         let err = resolve_transcript_paths("ssh:mac-mini", Path::new("/srv/repo"), &[], None, None, &["notes.md".into()]).await.unwrap_err();
         assert!(matches!(err, HostFsError::UnsupportedRemote(ref h) if h == "ssh:mac-mini"));

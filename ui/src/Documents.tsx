@@ -13,7 +13,10 @@ import type { Live } from "./live";
 import type { Pane } from "./model";
 import type { WorkbenchActions } from "./Workbench";
 import type {
+  DiffPreviewSummary,
   FsWatchEvent,
+  ResolvedFileTarget,
+  ResolvedTranscriptPath,
   SessionViewSnapshot,
   JjDiffSpec,
 } from "./bridge-contract";
@@ -86,6 +89,73 @@ export type FileBufferEntry = {
   readLatest?: () => Promise<{ content: string; sha256: string } | null>;
 };
 
+export type FileResolutionMeta = ResolvedTranscriptPath & { seq: number };
+const [fileResolutionMap, setFileResolutionMap] = createSignal<
+  Record<string, FileResolutionMeta>
+>({});
+let fileResolutionSeq = 0;
+
+export function setFileResolution(
+  sessionKey: string,
+  paneId: string,
+  resolution?: ResolvedTranscriptPath | null,
+) {
+  const key = `${sessionKey}\0${paneId}`;
+  setFileResolutionMap((prev) => {
+    if (!resolution) {
+      if (!(key in prev)) return prev;
+      const { [key]: _, ...rest } = prev;
+      return rest;
+    }
+    return { ...prev, [key]: { ...resolution, seq: ++fileResolutionSeq } };
+  });
+}
+
+export function openResolvedFileLink(
+  match: ResolvedTranscriptPath | undefined,
+  openFile: (
+    relPath: string,
+    opts?: {
+      line?: number;
+      pin?: boolean;
+      resolution?: ResolvedTranscriptPath | null;
+    },
+  ) => void,
+): boolean {
+  if (!match) return false;
+  if (match.best) {
+    openFile(match.best.rel_path, {
+      line: match.best.line ?? undefined,
+      resolution: match,
+    });
+    return true;
+  }
+  if (
+    match.fallback_banner ||
+    match.retained_diff_preview ||
+    match.deleted_workspace
+  ) {
+    const raw =
+      match.retained_diff_preview?.new_path ||
+      match.candidate
+        .trim()
+        .replace(/^[`"'<]+|[`"'>]+$/g, "")
+        .replace(/:\d+(?::\d+)?$/, "");
+    const clean = raw.replace(/^\/+/, "");
+    if (clean) {
+      openFile(clean, { resolution: match });
+      return true;
+    }
+  }
+  return false;
+}
+
+function workspaceNameForRel(rel: string): string | null {
+  if (!rel.startsWith(".workspaces/")) return null;
+  const rest = rel.slice(".workspaces/".length);
+  const slash = rest.indexOf("/");
+  return slash > 0 ? rest.slice(0, slash) : null;
+}
 const [dirtyFiles, setDirtyFiles] = createSignal<Record<string, boolean>>({});
 const [fileBuffers, setFileBuffers] = createSignal<Record<string, FileBufferEntry>>({});
 
@@ -828,18 +898,18 @@ function Job(p: DocumentProps) {
                           session_key,
                           candidates: [candidate],
                         });
-                        const best = res.matches[0]?.best;
-                        if (best) {
+                        openResolvedFileLink(res.matches[0], (rel_path, opts) => {
                           window.dispatchEvent(
                             new CustomEvent("pt-open-file", {
                               detail: {
                                 session_key,
-                                rel_path: best.rel_path,
-                                line: best.line ?? undefined,
+                                rel_path,
+                                line: opts?.line,
+                                resolution: opts?.resolution ?? null,
                               },
                             }),
                           );
-                        }
+                        });
                       } catch {
                         // Ignore unresolvable or remote-unsupported links.
                       }
@@ -1030,6 +1100,53 @@ function formatFileReadError(err: unknown, relPath: string): string {
   return msg;
 }
 
+function RetainedDiffPreviewView(p: { preview: DiffPreviewSummary }) {
+  return (
+    <div class="retained-diff-preview" data-retained-diff-preview>
+      <div class="retained-diff-head">
+        <span class="retained-diff-summary">{p.preview.summary}</span>
+        <span class="retained-diff-counts mono">
+          <span class="diff-add">+{p.preview.added_lines}</span>{" "}
+          <span class="diff-del">−{p.preview.removed_lines}</span>
+        </span>
+      </div>
+      <pre class="retained-diff-lines mono">
+        <For each={p.preview.lines}>
+          {(line) => {
+            if (line.kind === "hunk") {
+              return (
+                <div class="diff-line hunk muted">
+                  @@ -{line.old_start},{line.old_len} +{line.new_start},
+                  {line.new_len} @@
+                </div>
+              );
+            }
+            const cls =
+              line.kind === "added"
+                ? "add"
+                : line.kind === "removed"
+                  ? "del"
+                  : "ctx";
+            const sign =
+              line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
+            return (
+              <div class={`diff-line ${cls}`} data-retained-diff-line={cls}>
+                <span class="sign">{sign}</span>
+                <span class="diff-text">{line.text}</span>
+              </div>
+            );
+          }}
+        </For>
+      </pre>
+      <Show when={p.preview.omitted_line_count > 0}>
+        <p class="muted retained-diff-omitted">
+          … {p.preview.omitted_line_count} more lines omitted
+        </p>
+      </Show>
+    </div>
+  );
+}
+
 function FileViewer(p: DocumentProps & { relPath: string }) {
   const [editorHandle, setEditorHandle] = createSignal<
     CodeEditorHandle | undefined
@@ -1040,11 +1157,55 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   const [saving, setSaving] = createSignal(false);
   const [saveError, setSaveError] = createSignal("");
   const [compareOpen, setCompareOpen] = createSignal(false);
+  const [altsOpen, setAltsOpen] = createSignal(false);
+  const [bannerDismissed, setBannerDismissed] = createSignal(false);
+  const [showRetainedDiff, setShowRetainedDiff] = createSignal(false);
+  let altsWrapEl: HTMLDivElement | undefined;
 
-  const requestKey = () => ({
-    ...fsTarget(p.client, p.view),
-    rel_path: p.relPath,
+  const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
+  const resolution = () => fileResolutionMap()[scrollKey()];
+  const isMissingFile = () => {
+    const r = resolution();
+    return !!r && !r.best;
+  };
+  const alternatives = () => resolution()?.alternatives ?? [];
+
+  createEffect(() => {
+    void resolution()?.seq;
+    void p.relPath;
+    setAltsOpen(false);
+    setBannerDismissed(false);
+    setShowRetainedDiff(false);
   });
+
+  createEffect(() => {
+    if (!altsOpen()) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (altsWrapEl && !altsWrapEl.contains(ev.target as Node)) {
+        setAltsOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        setAltsOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    onCleanup(() => {
+      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    });
+  });
+
+  const requestKey = () =>
+    isMissingFile()
+      ? null
+      : {
+          ...fsTarget(p.client, p.view),
+          rel_path: p.relPath,
+        };
 
   const bufKey = () => fileStateKey(p.view.session_key, p.pane.id);
   const dirtyKey = () => fileStateKey(p.view.session_key, p.relPath);
@@ -1087,10 +1248,41 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
     return computeLineDiff(conflict.diskContent, displayedContent());
   });
 
-  const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
   usePaneScrollMemory(() => editorHandle()?.scroller, scrollKey, false);
 
   const jumpTarget = () => fileJumpMap()[scrollKey()];
+
+  function selectAlternative(alt: ResolvedFileTarget) {
+    setAltsOpen(false);
+    const cur = resolution();
+    const prevBest: ResolvedFileTarget = cur?.best ?? {
+      rel_path: p.relPath,
+      abs_path: p.relPath,
+      line: null,
+      col: null,
+      source: "catalog",
+      workspace: workspaceNameForRel(p.relPath),
+    };
+    const seen = new Set<string>([alt.rel_path]);
+    const nextAlts: ResolvedFileTarget[] = [];
+    for (const item of [prevBest, ...(cur?.alternatives ?? [])]) {
+      if (seen.has(item.rel_path)) continue;
+      seen.add(item.rel_path);
+      nextAlts.push(item);
+    }
+    const nextRes: ResolvedTranscriptPath = {
+      candidate: cur?.candidate ?? alt.rel_path,
+      best: alt,
+      alternatives: nextAlts,
+      fallback_banner: null,
+      deleted_workspace: null,
+      retained_diff_preview: null,
+    };
+    p.api?.().openFile(alt.rel_path, {
+      line: alt.line ?? undefined,
+      resolution: nextRes,
+    });
+  }
 
   function applyContentPreservingScroll(res: Awaited<ReturnType<typeof p.client.call<{ type: "fs_read"; rel_path: string }>>>) {
     const prevTop = editorHandle()?.scroller?.scrollTop ?? 0;
@@ -1105,6 +1297,7 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
 
   function makeBufferHelpers() {
     const req = untrack(requestKey);
+    if (!req) return {};
     return {
       save: (content: string, expectedSha256: string | null) =>
         p.client.call({
@@ -1168,11 +1361,13 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   async function refreshConflictFromDisk(key: string) {
     const req = untrack(requestKey);
     let conflict: SaveConflictState = { diskContent: "", currentHash: null, deleted: true };
-    try {
-      const latest = await p.client.call({ type: "fs_read", ...req });
-      conflict = { diskContent: latest.content, currentHash: latest.sha256, deleted: false };
-    } catch {
-      // File may have been deleted on disk.
+    if (req) {
+      try {
+        const latest = await p.client.call({ type: "fs_read", ...req });
+        conflict = { diskContent: latest.content, currentHash: latest.sha256, deleted: false };
+      } catch {
+        // File may have been deleted on disk.
+      }
     }
     const curBuf = untrack(buffer);
     const disk = untrack(loadedData);
@@ -1199,6 +1394,7 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
     if (!disk && !curBuf) return;
     const content = curBuf?.content ?? disk?.content ?? "";
     const req = untrack(requestKey);
+    if (!req) return;
     const key = untrack(bufKey);
     setSaving(true);
     clearSaveError();
@@ -1246,6 +1442,7 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
 
   async function handleExternalChange() {
     const req = untrack(requestKey), current = untrack(loadedData);
+    if (!req) return;
     const curBuf = untrack(buffer);
     const baselineSha = curBuf?.baseSha256 ?? current?.sha256;
     try {
@@ -1275,7 +1472,9 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   }
 
   async function handleExternalReload() {
-    try { applyContentPreservingScroll(await p.client.call({ type: "fs_read", ...untrack(requestKey) })); }
+    const req = untrack(requestKey);
+    if (!req) return;
+    try { applyContentPreservingScroll(await p.client.call({ type: "fs_read", ...req })); }
     catch { void refetch(); }
     setExternalChange(false);
     setCompareOpen(false);
@@ -1297,8 +1496,10 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   });
 
   createEffect(() => {
-    const { rel_path, ...target } = requestKey();
+    const req = requestKey();
     setExternalChange(false);
+    if (!req) return;
+    const { rel_path, ...target } = req;
     let disposed = false, watchId: string | null = null, sub: StreamSubscription | null = null;
     void p.client.call({ type: "fs_watch_start", ...target, paths: [rel_path] })
       .then((res) => {
@@ -1374,53 +1575,137 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
         <span class="file-path mono truncate" title={p.relPath}>
           {p.relPath}
         </span>
-        <Show when={loadedData()}>
-          {(res) => (
-            <span class="file-meta muted">
-              {lineCount()} lines · {formatFileSize(res().size)}
-            </span>
-          )}
+        <Show when={alternatives().length > 0}>
+          <div class="file-alts" ref={altsWrapEl}>
+            <button
+              type="button"
+              class="file-alts-toggle"
+              data-file-alternatives-toggle
+              aria-haspopup="menu"
+              aria-expanded={altsOpen()}
+              onClick={() => setAltsOpen((v) => !v)}
+            >
+              <span>
+                {alternatives().length === 1
+                  ? "1 other location"
+                  : `${alternatives().length} other locations`}
+              </span>
+              <span aria-hidden="true">▾</span>
+            </button>
+            <Show when={altsOpen()}>
+              <div
+                class="file-alts-menu"
+                data-file-alternatives-menu
+                role="menu"
+                aria-label="Other matching file locations"
+              >
+                <For each={alternatives()}>
+                  {(alt) => {
+                    const ws = alt.workspace ?? workspaceNameForRel(alt.rel_path);
+                    return (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="file-alt-item"
+                        data-file-alternative={alt.rel_path}
+                        onClick={() => selectAlternative(alt)}
+                      >
+                        <span class="mono truncate">{alt.rel_path}</span>
+                        <Show when={ws}>
+                          {(w) => (
+                            <span
+                              class="file-ws-badge mono"
+                              data-workspace-badge={w()}
+                            >
+                              .workspaces/{w()}
+                            </span>
+                          )}
+                        </Show>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+          </div>
         </Show>
-        <form class="file-goto" data-file-goto-form onSubmit={submitGoto}>
-          <input
-            type="number"
-            min="1"
-            class="mono file-goto-input"
-            data-file-goto-input
-            aria-label="Go to line"
-            placeholder="Line"
-            value={gotoInput()}
-            onInput={(e) => setGotoInput(e.currentTarget.value)}
-          />
-          <button type="submit" title="Jump to line">
-            Go
+        <Show when={!isMissingFile()}>
+          <Show when={loadedData()}>
+            {(res) => (
+              <span class="file-meta muted">
+                {lineCount()} lines · {formatFileSize(res().size)}
+              </span>
+            )}
+          </Show>
+          <form class="file-goto" data-file-goto-form onSubmit={submitGoto}>
+            <input
+              type="number"
+              min="1"
+              class="mono file-goto-input"
+              data-file-goto-input
+              aria-label="Go to line"
+              placeholder="Line"
+              value={gotoInput()}
+              onInput={(e) => setGotoInput(e.currentTarget.value)}
+            />
+            <button type="submit" title="Jump to line">
+              Go
+            </button>
+          </form>
+          <button
+            type="button"
+            class="file-save-btn"
+            classList={{ primary: isDirty() }}
+            data-file-save
+            disabled={!isDirty() || saving()}
+            title="Save file (⌘S)"
+            onClick={() => void handleSave()}
+          >
+            <Save />
+            <span>{saving() ? "Saving…" : "Save"}</span>
           </button>
-        </form>
-        <button
-          type="button"
-          class="file-save-btn"
-          classList={{ primary: isDirty() }}
-          data-file-save
-          disabled={!isDirty() || saving()}
-          title="Save file (⌘S)"
-          onClick={() => void handleSave()}
-        >
-          <Save />
-          <span>{saving() ? "Saving…" : "Save"}</span>
-        </button>
-        <button
-          type="button"
-          class="ft-refresh"
-          title="Refresh file"
-          aria-label="Refresh file"
-          onClick={() => {
-            if (isDirty()) void handleExternalChange();
-            else void refetch();
-          }}
-        >
-          <RefreshCw />
-        </button>
+          <button
+            type="button"
+            class="ft-refresh"
+            title="Refresh file"
+            aria-label="Refresh file"
+            onClick={() => {
+              if (isDirty()) void handleExternalChange();
+              else void refetch();
+            }}
+          >
+            <RefreshCw />
+          </button>
+        </Show>
       </div>
+      <Show
+        when={
+          !isMissingFile() &&
+          resolution()?.fallback_banner &&
+          !bannerDismissed()
+        }
+      >
+        <div
+          class="file-fallback-banner"
+          data-workspace-fallback-banner
+          role="status"
+        >
+          <span class="file-fallback-msg">{resolution()!.fallback_banner}</span>
+          <Show when={resolution()?.deleted_workspace}>
+            {(ws) => <span class="file-ws-badge mono">.workspaces/{ws()}</span>}
+          </Show>
+          <button
+            type="button"
+            class="file-banner-dismiss"
+            data-dismiss-fallback-banner
+            title="Dismiss notice"
+            aria-label="Dismiss notice"
+            onClick={() => setBannerDismissed(true)}
+          >
+            <X />
+          </button>
+        </div>
+      </Show>
       <Show when={displayedSaveError()}>
         <div class="file-error-banner" data-save-error role="alert">
           <span class="error">{displayedSaveError()}</span>
@@ -1490,7 +1775,7 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
           </pre>
         </div>
       </Show>
-      <Show when={externalChange() && !saveConflict()}>
+      <Show when={!isMissingFile() && externalChange() && !saveConflict()}>
         <div class="file-external-banner" data-external-change-banner role="status">
           <span class="file-external-msg">Changed on disk</span>
           <span class="muted">·</span>
@@ -1500,49 +1785,90 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
         </div>
       </Show>
       <Show
-        when={!data.error}
+        when={!isMissingFile()}
         fallback={
           <div class="scroll file-scroll">
-            <div class="fs-notice" data-fs-error>
-              <Show
-                when={isUnsupportedRemoteError(data.error)}
-                fallback={
+            <div class="fs-notice file-missing-notice" data-file-missing-notice>
+              <p class="file-missing-title">
+                {resolution()?.fallback_banner || "File no longer exists"}
+              </p>
+              <Show when={resolution()?.deleted_workspace}>
+                {(ws) => (
+                  <p class="muted file-missing-sub">
+                    Workspace <code class="mono">.workspaces/{ws()}</code> was
+                    removed and no copy exists at the repository root.
+                  </p>
+                )}
+              </Show>
+              <Show when={resolution()?.retained_diff_preview}>
+                {(preview) => (
                   <>
-                    <p class="error">
-                      {formatFileReadError(data.error, p.relPath)}
-                    </p>
-                    <button type="button" onClick={() => void refetch()}>
-                      Retry
+                    <button
+                      type="button"
+                      class="file-retained-diff-btn"
+                      data-open-retained-diff
+                      aria-expanded={showRetainedDiff()}
+                      onClick={() => setShowRetainedDiff((v) => !v)}
+                    >
+                      {showRetainedDiff()
+                        ? "Hide retained diff preview"
+                        : "View retained diff preview"}
                     </button>
+                    <Show when={showRetainedDiff()}>
+                      <RetainedDiffPreviewView preview={preview()} />
+                    </Show>
                   </>
-                }
-              >
-                <p class="muted" data-fs-remote-notice>
-                  Not available over SSH yet
-                </p>
+                )}
               </Show>
             </div>
           </div>
         }
       >
         <Show
-          when={loadedData()}
+          when={!data.error}
           fallback={
             <div class="scroll file-scroll">
-              <p class="muted fs-notice">Loading file…</p>
+              <div class="fs-notice" data-fs-error>
+                <Show
+                  when={isUnsupportedRemoteError(data.error)}
+                  fallback={
+                    <>
+                      <p class="error">
+                        {formatFileReadError(data.error, p.relPath)}
+                      </p>
+                      <button type="button" onClick={() => void refetch()}>
+                        Retry
+                      </button>
+                    </>
+                  }
+                >
+                  <p class="muted" data-fs-remote-notice>
+                    Not available over SSH yet
+                  </p>
+                </Show>
+              </div>
             </div>
           }
         >
-          <CodeEditor
-            content={displayedContent()}
-            relPath={p.relPath}
-            readOnly={false}
-            activeLine={activeLine()}
-            onChange={handleEditorChange}
-            onSave={() => void handleSave()}
-            onReady={(handle) => setEditorHandle(handle)}
-            onCleanupView={() => setEditorHandle(undefined)}
-          />
+          <Show
+            when={loadedData()}
+            fallback={
+              <div class="scroll file-scroll">
+                <p class="muted fs-notice">Loading file…</p>
+              </div>
+            }
+          >
+            <CodeEditor
+              content={displayedContent()}
+              relPath={p.relPath}
+              readOnly={false}
+              activeLine={activeLine()}
+              onChange={handleEditorChange}
+              onSave={() => void handleSave()}
+              onReady={(handle) => setEditorHandle(handle)}
+              onCleanupView={() => setEditorHandle(undefined)}
+            />
+          </Show>
         </Show>
       </Show>
     </div>
@@ -1575,10 +1901,17 @@ export function Document(p: DocumentProps) {
       }
       if (p.pane.id.startsWith("fs:")) {
         const relPath = p.pane.id.slice(3);
-        return isImageRelPath(relPath) ? (
-          <ImageViewer client={p.client} view={p.view} relPath={relPath} />
-        ) : (
-          <FileViewer {...p} relPath={relPath} />
+        const isMissing = () => {
+          const res = fileResolutionMap()[`${p.view.session_key}\0${p.pane.id}`];
+          return !!res && !res.best;
+        };
+        return (
+          <Show
+            when={isImageRelPath(relPath) && !isMissing()}
+            fallback={<FileViewer {...p} relPath={relPath} />}
+          >
+            <ImageViewer client={p.client} view={p.view} relPath={relPath} />
+          </Show>
         );
       }
       return <div class="document muted">Unsupported file pane ({p.pane.title})</div>;

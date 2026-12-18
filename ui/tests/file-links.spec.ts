@@ -204,3 +204,164 @@ test("E2: transcript file links resolve workspace write_target, jump to line, sk
     await repo?.cleanup();
   }
 });
+
+test("E3: ambiguity location chooser, deleted workspace auto-fallback, and missing-file retained diff preview", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-e3-file-links-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const evidenceDir = "/Users/timo/src/polytoken-gui/.workspaces/msgboard/desktop/evidence";
+  await mkdir(evidenceDir, { recursive: true });
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0e3lnk-file-links",
+        "--title",
+        "E3 Fallback & Chooser",
+        "--scenario",
+        "file-tools",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    const startup = JSON.parse(await nextLine(fixture, "pt-sim-fixture"));
+    expect(startup.admin_info.scenario).toBe("file-tools");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "E3 Fallback & Chooser", exact: true }).click();
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // Turn 1: scripted file-tools turn edits .workspaces/a/notes.md & deletes src/obsolete.ts.
+    await composer.click();
+    await composer.fill("Run file tools turn");
+    await composer.press("Enter");
+    await expect(page.getByText("File tool summary")).toBeVisible({ timeout: 20_000 });
+
+    // Turn 2: explicit workspace path link so we test both bare & explicit deleted-workspace fallback.
+    fixture.stdin!.write(
+      JSON.stringify({
+        cmd: "enqueue_prose_turn",
+        prose: "Explicit workspace reference: `.workspaces/a/notes.md`.",
+      }) + "\n",
+    );
+    await composer.click();
+    await composer.fill("Mention explicit workspace path");
+    await composer.press("Enter");
+    await expect(page.locator('[data-file-link=".workspaces/a/notes.md"]')).toBeVisible({
+      timeout: 20_000,
+    });
+
+    const draftText = "E3 draft stays untouched";
+    await composer.click();
+    await composer.fill(draftText);
+    await expect(composer).toHaveText(draftText);
+
+    // 1. Tie chooser: bare `notes.md` opens .workspaces/a/notes.md with "N other locations ▾".
+    const bareNotesLink = page.locator('[data-file-link="notes.md"]').first();
+    await bareNotesLink.click();
+    await expect(page.locator('[data-file-path=".workspaces/a/notes.md"]')).toBeVisible({
+      timeout: 15_000,
+    });
+    const altsToggle = page.locator("[data-file-alternatives-toggle]");
+    await expect(altsToggle).toBeVisible();
+    await expect(altsToggle).toContainText(/other location/);
+
+    await altsToggle.click();
+    const altsMenu = page.locator("[data-file-alternatives-menu]");
+    await expect(altsMenu).toBeVisible();
+    const wsBAlt = altsMenu.locator('[data-file-alternative=".workspaces/b/notes.md"]');
+    await expect(wsBAlt).toBeVisible();
+    await expect(wsBAlt.locator('[data-workspace-badge="b"]')).toBeVisible();
+
+    await wsBAlt.click();
+    await expect(page.locator('[data-file-path=".workspaces/b/notes.md"]')).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(altsMenu).toHaveCount(0);
+
+    // 2. Deleted workspace auto-fallback: rm -rf .workspaces/a mid-session, then click `notes.md`.
+    await rm(repo.workspaces.a, { recursive: true, force: true });
+    await bareNotesLink.click();
+    await expect(page.locator('[data-file-path="notes.md"]')).toBeVisible({ timeout: 15_000 });
+    const fbBanner = page.locator("[data-workspace-fallback-banner]");
+    await expect(fbBanner).toBeVisible();
+    await expect(fbBanner).toContainText("Opened from repo root; workspace removed");
+
+    // Capture normal (1340x870) evidence screenshot showing fallback banner + ambiguity chooser.
+    await page.screenshot({ path: join(evidenceDir, "e3-normal.png") });
+
+    // Dismiss banner, then verify explicit `.workspaces/a/notes.md` also falls back fresh.
+    await page.locator("[data-dismiss-fallback-banner]").click();
+    await expect(fbBanner).toHaveCount(0);
+
+    await page.locator('[data-file-link=".workspaces/a/notes.md"]').first().click();
+    await expect(page.locator('[data-file-path="notes.md"]')).toBeVisible({ timeout: 15_000 });
+    await expect(fbBanner).toBeVisible();
+    await expect(fbBanner).toContainText("Opened from repo root; workspace removed");
+
+    // 3a. Deleted file from file-tools turn (`src/obsolete.ts`) -> missing notice + retained DiffPreview.
+    await page.locator('[data-file-link="src/obsolete.ts"]').first().click();
+    const missingNotice = page.locator("[data-file-missing-notice]");
+    await expect(missingNotice).toBeVisible({ timeout: 15_000 });
+    await expect(missingNotice).toContainText("File no longer exists");
+    const diffBtn = page.locator("[data-open-retained-diff]");
+    await expect(diffBtn).toBeVisible();
+    await diffBtn.click();
+    const diffPreview = page.locator("[data-retained-diff-preview]");
+    await expect(diffPreview).toBeVisible();
+    await expect(diffPreview).toContainText("Deleted src/obsolete.ts");
+    await expect(diffPreview).toContainText("export const obsolete = true;");
+
+    // 3b. Delete root `notes.md` too -> bare `notes.md` now shows missing everywhere + retained edit diff.
+    await rm(repo.files.rootNotes, { force: true });
+    await bareNotesLink.click();
+    await expect(missingNotice).toBeVisible({ timeout: 15_000 });
+    await expect(missingNotice).toContainText("File no longer exists");
+    await expect(diffBtn).toBeVisible();
+    await diffBtn.click();
+    await expect(diffPreview).toBeVisible();
+    await expect(diffPreview).toContainText("Edited notes.md");
+    await expect(diffPreview).toContainText("Status: updated via scripted edit");
+
+    // Capture narrow (760x520) evidence screenshot showing missing-file notice + retained diff preview.
+    await page.setViewportSize({ width: 760, height: 520 });
+    await expect(diffPreview).toBeVisible();
+    await page.screenshot({ path: join(evidenceDir, "e3-narrow.png") });
+
+    // Restore width briefly to verify composer draft is still intact.
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await expect(composer).toHaveText(draftText);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await rm(runtimeDir, { recursive: true, force: true });
+    await repo?.cleanup();
+  }
+});
