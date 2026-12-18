@@ -52,6 +52,7 @@ import {
   isBuiltInCommand,
   isEditableTarget,
   isReservedChord,
+  reservedChordTitle,
   setRecordingShortcut,
   type Action,
   type CommandContext,
@@ -1067,12 +1068,15 @@ export function Shell(p: {
           setRecordError("");
         } else {
           const conflictId = findBindingConflict(a, k);
-          const conflictTitle = conflictId
-            ? getCommand(conflictId)?.title || conflictId
-            : "";
+          const reserved = isReservedChord(k);
+          const conflictTitle = reserved
+            ? reservedChordTitle(k) || conflictId || ""
+            : conflictId
+              ? getCommand(conflictId)?.title || conflictId
+              : "";
           setRecordError(
             conflictTitle
-              ? isReservedChord(k)
+              ? reserved
                 ? `${pretty(k)} is reserved for “${conflictTitle}”.`
                 : `${pretty(k)} is already bound to “${conflictTitle}”.`
               : `${pretty(k)} cannot be bound.`,

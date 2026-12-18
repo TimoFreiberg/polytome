@@ -7167,3 +7167,120 @@ test("A2 point: executeCommand refer inserts reference and shortcut recorder blo
   await p.keyboard.press("Escape");
   await expect(p.locator("body")).not.toHaveClass(/pointing/);
 });
+
+test("A2 point: capture-phase annotate and refer hotkeys route through registered command handlers", async ({
+  page: p,
+}) => {
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply(view);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+  await expect(p.locator(".markdown p").first()).toBeVisible();
+
+  // Register replacement handlers for annotate and refer.
+  await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    const state = {
+      annotateCalls: 0,
+      referCalls: 0,
+      dispose: () => {},
+    };
+    state.dispose = keys.registerCommandHandlers({
+      annotate: () => {
+        state.annotateCalls += 1;
+      },
+      refer: () => {
+        state.referCalls += 1;
+      },
+    });
+    (window as unknown as { __pointOverride?: typeof state }).__pointOverride =
+      state;
+
+    // Select transcript text so default refer would insert a chip if bypassed.
+    const target = document.querySelector<HTMLElement>(".markdown p");
+    if (target) {
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+  });
+
+  // Pressing annotate (Meta+Shift+KeyA), dedicated pointing chord, and refer (Alt+KeyR)
+  // invokes replacement handlers once each without toggling pointing or inserting a chip.
+  await p.keyboard.press("Meta+Shift+KeyA");
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+  await p.keyboard.press("Meta+Alt+Shift+KeyP");
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+  await p.keyboard.press("Alt+KeyR");
+  await expect(composer.locator(".chip")).toHaveCount(0);
+
+  // Meta+Digit1 must NOT trigger pointing mode or the annotate handler.
+  await p.keyboard.press("Meta+Digit1");
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+
+  const counts = await p.evaluate(() => {
+    const state = (
+      window as unknown as {
+        __pointOverride?: {
+          annotateCalls: number;
+          referCalls: number;
+          dispose: () => void;
+        };
+      }
+    ).__pointOverride;
+    return {
+      annotateCalls: state?.annotateCalls ?? -1,
+      referCalls: state?.referCalls ?? -1,
+    };
+  });
+  expect(counts).toEqual({ annotateCalls: 2, referCalls: 1 });
+
+  // Disposing the replacement handlers restores default pointing and refer behavior.
+  await p.evaluate(() => {
+    (
+      window as unknown as {
+        __pointOverride?: { dispose: () => void };
+      }
+    ).__pointOverride?.dispose();
+    const target = document.querySelector<HTMLElement>(".markdown p");
+    if (target) {
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+  });
+
+  await p.keyboard.press("Meta+Shift+KeyA");
+  await expect(p.locator("body")).toHaveClass(/pointing/);
+  await p.keyboard.press("Escape");
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+
+  await p.keyboard.press("Alt+KeyR");
+  await expect(composer.locator(".chip")).toHaveCount(1);
+});

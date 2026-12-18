@@ -91,14 +91,46 @@ export const defaults = Object.fromEntries(
   BUILTIN_COMMANDS.map((cmd) => [cmd.id, cmd.defaultKeys[0]]),
 ) as { readonly [K in Action]: string };
 
-export const RESERVED_CHORDS = [
+const POINTING_RESERVED_CHORDS = [
   "Meta+Alt+Shift+KeyP",
   "Ctrl+Alt+Shift+KeyP",
 ] as const;
 
-const RESERVED_CHORD_OWNERS: ReadonlyMap<string, Action> = new Map(
-  RESERVED_CHORDS.map((chord) => [chord, "annotate"]),
-);
+const SESSION_SELECT_RESERVED_CHORDS = [
+  "Meta+Digit1",
+  "Meta+Digit2",
+  "Meta+Digit3",
+  "Meta+Digit4",
+  "Meta+Digit5",
+  "Meta+Digit6",
+  "Meta+Digit7",
+  "Meta+Digit8",
+  "Meta+Digit9",
+] as const;
+
+const HISTORY_NAV_RESERVED_CHORDS = [
+  "Alt+ArrowLeft",
+  "Alt+ArrowRight",
+] as const;
+
+export const RESERVED_CHORDS = [
+  ...POINTING_RESERVED_CHORDS,
+  ...SESSION_SELECT_RESERVED_CHORDS,
+  ...HISTORY_NAV_RESERVED_CHORDS,
+] as const;
+
+const RESERVED_CHORD_OWNERS: ReadonlyMap<string, string> = new Map([
+  ...POINTING_RESERVED_CHORDS.map((chord) => [chord, "annotate"] as const),
+  ...SESSION_SELECT_RESERVED_CHORDS.map(
+    (chord) => [chord, "selectSession"] as const,
+  ),
+  ["Alt+ArrowLeft", "back"],
+  ["Alt+ArrowRight", "forward"],
+]);
+
+const RESERVED_OWNER_TITLES: ReadonlyMap<string, string> = new Map([
+  ["selectSession", "Select visible session 1–9"],
+]);
 
 const STORAGE_KEY = "keys.bindings.v1";
 const ACTIONS: readonly Action[] = BUILTIN_COMMANDS.map((cmd) => cmd.id);
@@ -309,6 +341,19 @@ function normalizeChord(chord: string): string | null {
 export function isReservedChord(chord: string): boolean {
   const normalized = normalizeChord(chord);
   return normalized !== null && RESERVED_CHORD_OWNERS.has(normalized);
+}
+
+export function reservedChordOwner(chord: string): string | undefined {
+  const normalized = normalizeChord(chord);
+  return normalized === null ? undefined : RESERVED_CHORD_OWNERS.get(normalized);
+}
+
+export function reservedChordTitle(chord: string): string | undefined {
+  const owner = reservedChordOwner(chord);
+  if (owner === undefined) return undefined;
+  return (
+    getCommand(owner)?.title ?? RESERVED_OWNER_TITLES.get(owner) ?? owner
+  );
 }
 
 export function findDuplicateBindings(

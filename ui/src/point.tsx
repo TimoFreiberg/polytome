@@ -1,10 +1,13 @@
 import { createSignal, onMount, onCleanup, Show } from "solid-js";
 import {
   chordOf,
+  executeCommand,
+  isEditableTarget,
   isRecordingShortcut,
-  isReservedChord,
   keyAction,
   registerCommandHandlers,
+  reservedChordOwner,
+  type CommandContext,
 } from "./keys";
 import type { Live } from "./live";
 export type Reference = {
@@ -191,11 +194,21 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     }
     return false;
   }
+  function commandContext(e: KeyboardEvent): CommandContext {
+    return {
+      hasSession: true,
+      inEditable: isEditableTarget(e.target),
+      modalOpen: !!document.querySelector(".modal"),
+      event: e,
+    };
+  }
   function key(e: KeyboardEvent) {
     if (isRecordingShortcut()) return;
     const a = keyAction(e);
     const isDedicatedPointHotkey =
-      !e.repeat && !e.isComposing && isReservedChord(chordOf(e));
+      !e.repeat &&
+      !e.isComposing &&
+      reservedChordOwner(chordOf(e)) === "annotate";
     if (e.key === "Escape" && (hit() || enabled())) {
       set();
       mode(false);
@@ -204,13 +217,18 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       return;
     }
     if (a === "annotate" || isDedicatedPointHotkey) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      mode(!enabled());
+      if (executeCommand("annotate", commandContext(e))) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      } else if (isDedicatedPointHotkey) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        mode(!enabled());
+      }
       return;
     }
     if (a === "refer") {
-      if (referSelection()) {
+      if (executeCommand("refer", commandContext(e))) {
         e.preventDefault();
         e.stopImmediatePropagation();
       }

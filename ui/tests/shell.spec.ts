@@ -374,7 +374,21 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
   });
 
   expect(result).toEqual({
-    reservedChords: ["Meta+Alt+Shift+KeyP", "Ctrl+Alt+Shift+KeyP"],
+    reservedChords: [
+      "Meta+Alt+Shift+KeyP",
+      "Ctrl+Alt+Shift+KeyP",
+      "Meta+Digit1",
+      "Meta+Digit2",
+      "Meta+Digit3",
+      "Meta+Digit4",
+      "Meta+Digit5",
+      "Meta+Digit6",
+      "Meta+Digit7",
+      "Meta+Digit8",
+      "Meta+Digit9",
+      "Alt+ArrowLeft",
+      "Alt+ArrowRight",
+    ],
     rebindMeta: false,
     rebindCtrl: false,
     rebindAnnotate: false,
@@ -429,6 +443,120 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
   await p.keyboard.press("Escape");
 
   // Original Search binding remains intact.
+  await p.keyboard.press("Meta+KeyK");
+  await expect(p.getByRole("dialog")).toContainText("Search sessions");
+  await p.keyboard.press("Escape");
+});
+
+test("Meta+Digit1-9 and Alt+ArrowLeft/Right are reserved across registry, overrides, persistence, and Shortcuts modal", async ({
+  page: p,
+}) => {
+  const digits = Array.from({ length: 9 }, (_, i) => `Meta+Digit${i + 1}`);
+
+  // 1. Registry, rebind, findBindingConflict, registerCommand, and applyKeyOverrides.
+  const result = await p.evaluate(async (digitChords) => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+
+    const rebindDigits = digitChords.map((chord) => keys.rebind("search", chord));
+    const conflictDigits = digitChords.map((chord) =>
+      keys.findBindingConflict("search", chord),
+    );
+    const registerDigitsThrew = digitChords.map((chord, idx) => {
+      try {
+        keys.registerCommand({
+          id: `test.reservedDigit${idx + 1}`,
+          title: `Reserved digit ${idx + 1}`,
+          category: "General",
+          defaultKeys: [chord],
+        });
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    const overrideSearchAfterDigits = digitChords.map((chord) => {
+      keys.applyKeyOverrides({ search: [chord] });
+      return keys.binding("search");
+    });
+
+    const rebindAltLeft = keys.rebind("search", "Alt+ArrowLeft");
+    const rebindAltRight = keys.rebind("search", "Alt+ArrowRight");
+    const conflictAltLeft = keys.findBindingConflict("search", "Alt+ArrowLeft");
+    const conflictAltRight = keys.findBindingConflict(
+      "search",
+      "Alt+ArrowRight",
+    );
+
+    return {
+      allRebindFalse: rebindDigits.every((ok) => ok === false),
+      allConflictSelectSession: conflictDigits.every(
+        (id) => id === "selectSession",
+      ),
+      allRegisterThrew: registerDigitsThrew.every((threw) => threw === true),
+      allOverridesRejected: overrideSearchAfterDigits.every(
+        (b) => b === "Meta+KeyK",
+      ),
+      rebindAltLeft,
+      rebindAltRight,
+      conflictAltLeft,
+      conflictAltRight,
+    };
+  }, digits);
+
+  expect(result).toEqual({
+    allRebindFalse: true,
+    allConflictSelectSession: true,
+    allRegisterThrew: true,
+    allOverridesRejected: true,
+    rebindAltLeft: false,
+    rebindAltRight: false,
+    conflictAltLeft: "back",
+    conflictAltRight: "forward",
+  });
+
+  // 2. Persisted localStorage with Meta+Digit1 sanitizes back to defaults.
+  await p.evaluate(() => {
+    localStorage.setItem(
+      "keys.bindings.v1",
+      JSON.stringify({ search: "Meta+Digit1" }),
+    );
+  });
+  await p.reload();
+  await p.keyboard.press("Meta+Slash");
+  await expect(p.getByRole("dialog")).toContainText("Shortcuts");
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText("⌘K");
+
+  // 3. Shortcuts modal recorder rejects Meta+Digit1, Meta+Digit9, and Alt+ArrowLeft.
+  await p.locator('[data-command-id="search"]').click();
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await p.keyboard.press("Meta+Digit1");
+  await expect(p.locator("[data-shortcut-error]")).toHaveText(
+    "⌘1 is reserved for “Select visible session 1–9”.",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+
+  await p.keyboard.press("Meta+Digit9");
+  await expect(p.locator("[data-shortcut-error]")).toHaveText(
+    "⌘9 is reserved for “Select visible session 1–9”.",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+
+  await p.keyboard.press("Alt+ArrowLeft");
+  await expect(p.locator("[data-shortcut-error]")).toHaveText(
+    "⌥← is reserved for “Navigate back”.",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+
+  await p.keyboard.press("Escape");
   await p.keyboard.press("Meta+KeyK");
   await expect(p.getByRole("dialog")).toContainText("Search sessions");
   await p.keyboard.press("Escape");
