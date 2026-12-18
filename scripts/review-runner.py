@@ -763,9 +763,17 @@ def build_review_brief(
         "claimed acceptance criteria, tests, guardrails, and edge cases independently.\n"
         "2. Run independent checks and treat missing required evidence or unverified "
         "acceptance criteria as a blocker (CHANGES_REQUESTED), never APPROVED.\n"
-        "3. Leave the isolated review workspace clean (do not modify tracked or untracked files).\n"
-        "4. Do NOT edit REVIEW_REQUESTS.md or REVIEW_FINDINGS.md directly.\n"
-        "5. Return ONLY a JSON object matching the required output schema "
+        "3. For UI slices (when Gate V screenshots or UI changes are present), visually "
+        "inspect the normal (1340x870) and narrow (760x520) screenshots and compare "
+        "against Codex desktop polish and docs/ux.md (reference capture at "
+        ".workspaces/msgboard/desktop/codex-reference.png if present). Flag concrete "
+        "visual or UX differences that make Polytoken GUI noticeably less polished than "
+        "Codex (spacing/padding rhythm, alignment, truncation, border noise, visual "
+        "hierarchy, empty states, narrow-width legibility) — a 1:1 copy is not required, "
+        "but high visual craft is.\n"
+        "4. Leave the isolated review workspace clean (do not modify tracked or untracked files).\n"
+        "5. Do NOT edit REVIEW_REQUESTS.md or REVIEW_FINDINGS.md directly.\n"
+        "6. Return ONLY a JSON object matching the required output schema "
         f"({schema_path.name}):\n"
         f'   - "req_id": "{req_id}"\n'
         f'   - "tip": "{tip}"\n'
@@ -773,7 +781,7 @@ def build_review_brief(
         '   - "summary": concise verdict summary\n'
         '   - "evidence": non-empty list of concrete checks/files verified\n'
         '   - "findings": list of actionable issues (MUST be empty if APPROVED; MUST be non-empty if CHANGES_REQUESTED)\n'
-        "6. Never include board headings (`## REQ-...`) or `<!-- END REQ-... -->` markers in any field.\n"
+        "7. Never include board headings (`## REQ-...`) or `<!-- END REQ-... -->` markers in any field.\n"
     )
 
 
