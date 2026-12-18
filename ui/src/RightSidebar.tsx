@@ -1,4 +1,13 @@
-import { For, Show, createMemo, untrack, type JSX } from "solid-js";
+import {
+  For,
+  Show,
+  createEffect,
+  createMemo,
+  onCleanup,
+  onMount,
+  untrack,
+  type JSX,
+} from "solid-js";
 import {
   Bot,
   FileCode2,
@@ -124,6 +133,34 @@ export function RightSidebar(p: {
   const activeTab = createMemo(() =>
     p.tabs.find((t) => t.id === p.activeTabId) ?? null,
   );
+  let tabsEl: HTMLDivElement | undefined;
+
+  const scrollActiveTabIntoView = (activeId: string | null) => {
+    const container = tabsEl;
+    if (!container || !activeId) return;
+    const target = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-tab-id]"),
+    ).find((el) => el.dataset.tabId === activeId);
+    target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  };
+
+  createEffect(() => {
+    const activeId = p.activeTabId;
+    const count = p.tabs.length;
+    if (!activeId || count === 0) return;
+    scrollActiveTabIntoView(activeId);
+    const rafId = requestAnimationFrame(() => scrollActiveTabIntoView(activeId));
+    onCleanup(() => cancelAnimationFrame(rafId));
+  });
+
+  onMount(() => {
+    if (!tabsEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      scrollActiveTabIntoView(p.activeTabId);
+    });
+    ro.observe(tabsEl);
+    onCleanup(() => ro.disconnect());
+  });
 
   return (
     <aside
@@ -132,7 +169,7 @@ export function RightSidebar(p: {
       aria-label="Right sidebar"
     >
       <div class="rs-tabbar" role="tablist" aria-label="Open tabs">
-        <div class="rs-tabs">
+        <div class="rs-tabs" ref={tabsEl}>
           <For each={p.tabs}>
             {(tab) => {
               const Icon = iconForTabKind(tab.kind);

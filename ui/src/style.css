@@ -1721,10 +1721,18 @@ input.jj-rev-input,
   align-items: center;
   gap: 4px;
   overflow-x: auto;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
 }
 .rs-tabs::-webkit-scrollbar {
-  display: none;
+  height: 4px;
+}
+.rs-tabs::-webkit-scrollbar-track {
+  background: transparent;
+}
+.rs-tabs::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 999px;
 }
 .rs-tab {
   flex: 0 0 auto;

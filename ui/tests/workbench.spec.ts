@@ -260,17 +260,37 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
       await page.screenshot({ path: join(evidenceDir, "b1-normal.png") });
     }
 
+    async function assertActiveTabVisible(tabId: string) {
+      const activeTab = page.locator(`[data-tab-id="${tabId}"]`);
+      await expect(activeTab).toHaveClass(/active/);
+      await expect
+        .poll(async () => {
+          const tabsBox = await page.locator(".rs-tabs").boundingBox();
+          const tabBox = await activeTab.boundingBox();
+          if (!tabsBox || !tabBox) return false;
+          return (
+            tabBox.x >= tabsBox.x - 1 &&
+            tabBox.x + tabBox.width <= tabsBox.x + tabsBox.width + 1
+          );
+        })
+        .toBe(true);
+    }
+
     await page.setViewportSize({ width: 760, height: 520 });
     await page.waitForTimeout(150);
     await assertLaunchersUnclipped();
+    await assertActiveTabVisible("jj");
+    // Verify launchers remain clickable by mouse at narrow width without horizontal scrolling
+    // and that the active right-sidebar tab stays scrolled into view inside .rs-tabs.
+    await jobLauncher.click();
+    await assertActiveTabVisible(jobId!);
+    await artifactLauncher.click();
+    await assertActiveTabVisible(artifactId!);
+    await diffLauncher.click();
+    await assertActiveTabVisible("jj");
     if (evidenceDir && browserName === "webkit") {
       await page.screenshot({ path: join(evidenceDir, "b1-narrow.png") });
     }
-    // Verify launchers remain clickable by mouse at narrow width without horizontal scrolling.
-    await jobLauncher.click();
-    await expect(page.locator(`[data-tab-id="${jobId}"]`)).toHaveClass(/active/);
-    await diffLauncher.click();
-    await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
 
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.waitForTimeout(150);
