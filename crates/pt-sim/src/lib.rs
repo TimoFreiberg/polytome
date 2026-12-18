@@ -2012,7 +2012,7 @@ impl SimDaemon {
         let session_id = config
             .session_id
             .clone()
-            .unwrap_or_else(|| "0sim00-sim".to_string());
+            .unwrap_or_else(|| "0s1m00-sim".to_string());
         let project_path = config
             .project_path
             .clone()
@@ -3203,9 +3203,10 @@ fn projected_history_snapshot(st: &SimState, offset: u64, limit: Option<u64>) ->
     let total = projected.len() as u64;
     let start = (offset as usize).min(projected.len());
     let end = limit.map_or(projected.len(), |l| start.saturating_add(l as usize).min(projected.len()));
+    let effective_limit = limit.unwrap_or(total);
     json!({
         "session_id": st.session_id, "history_revision": st.history.len() as u64,
-        "total_projected_items": total, "offset": offset, "limit": limit, "items": &projected[start..end],
+        "total_projected_items": total, "offset": offset, "limit": effective_limit, "items": &projected[start..end],
     })
 }
 
@@ -6901,6 +6902,76 @@ mod tests {
         assert_eq!(outcome["type"], "turn_outcome_v1");
         assert_eq!(outcome["outcome"], "completed");
         assert!(outcome["ended_at"].as_str().is_some());
+
+        assert!(
+            is_valid_v0_10_4_session_id(&snapshot_resp.session_id),
+            "default session_id `{}` must match v0.10.4 OpenAPI SessionId pattern",
+            snapshot_resp.session_id
+        );
+
+        handle.shutdown().await;
+    }
+
+    /// Matches the upstream Polytoken v0.10.4 OpenAPI `SessionId` pattern:
+    /// `^[0-9abcdefghjkmnpqrstvwxyz]{6}-[a-z][a-z0-9_]*(?:-[a-z][a-z0-9_]*)?$`
+    fn is_valid_v0_10_4_session_id(id: &str) -> bool {
+        const PREFIX_ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+        let is_slug = |seg: &str| {
+            let mut bytes = seg.bytes();
+            matches!(bytes.next(), Some(b'a'..=b'z'))
+                && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+        };
+        let mut parts = id.split('-');
+        let Some(prefix) = parts.next() else {
+            return false;
+        };
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        let second = parts.next();
+        if parts.next().is_some() {
+            return false;
+        }
+        prefix.len() == 6
+            && prefix.bytes().all(|b| PREFIX_ALPHABET.contains(&b))
+            && is_slug(first)
+            && second.is_none_or(is_slug)
+    }
+
+    #[tokio::test]
+    async fn default_projected_history_decodes_as_snapshot_with_valid_session_id() {
+        let turn = ScriptedTurn::new().with_final_prose("Default history check.");
+        let handle = SimDaemon::start(
+            SimConfig::new()
+                .with_project_path("/tmp/repo")
+                .with_seeded_turn("Check default history", turn),
+        )
+        .await
+        .expect("start");
+        let client = reqwest::Client::new();
+
+        // Request GET /history with no limit query param and decode into pt_wire::SessionHistorySnapshot.
+        let snapshot: pt_wire::SessionHistorySnapshot = auth_get(&client, &handle, "/history")
+            .send()
+            .await
+            .expect("default history snapshot")
+            .json()
+            .await
+            .expect("decode default SessionHistorySnapshot");
+        assert!(
+            snapshot.unknown_fields.is_empty(),
+            "unexpected top-level fields: {:?}",
+            snapshot.unknown_fields
+        );
+        assert!(
+            is_valid_v0_10_4_session_id(&snapshot.session_id),
+            "default session_id `{}` must match v0.10.4 OpenAPI SessionId pattern",
+            snapshot.session_id
+        );
+        assert_eq!(snapshot.offset, 0);
+        assert_eq!(snapshot.limit, snapshot.total_projected_items);
+        assert_eq!(snapshot.items.len(), snapshot.total_projected_items as usize);
+        assert_eq!(snapshot.items.len(), 3);
 
         handle.shutdown().await;
     }

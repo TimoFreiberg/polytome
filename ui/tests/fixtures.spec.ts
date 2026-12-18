@@ -109,7 +109,7 @@ test("shared fixture repo builder and scripted pt-sim file-tools turn work live 
       resolve(simBinary!),
       [
         "--data-dir", dataDir, "--project-dir", repo.repoDir,
-        "--session-id", "a3-fixture-smoke", "--title", "A3 File Tools Smoke",
+        "--session-id", "0a3fxt-fixture-smoke", "--title", "A3 File Tools Smoke",
         "--scenario", "file-tools",
       ],
       { stdio: ["pipe", "pipe", "pipe"] },
@@ -142,6 +142,10 @@ test("shared fixture repo builder and scripted pt-sim file-tools turn work live 
     });
     expect(projRes.status()).toBe(200);
     const projected = await projRes.json();
+    expect(projected.session_id).toMatch(
+      /^[0-9abcdefghjkmnpqrstvwxyz]{6}-[a-z][a-z0-9_]*(?:-[a-z][a-z0-9_]*)?$/,
+    );
+    expect(typeof projected.limit).toBe("number");
     const byId = new Map(
       (projected.items as Array<Record<string, unknown>>)
         .filter((i) => i.type === "tool_result")

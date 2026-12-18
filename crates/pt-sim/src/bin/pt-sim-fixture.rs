@@ -363,7 +363,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session_id = args
         .session_id
         .clone()
-        .unwrap_or_else(|| "0fixture-wave4".to_string());
+        .unwrap_or_else(|| "0fxtr0-wave4".to_string());
     let title = args
         .title
         .clone()
