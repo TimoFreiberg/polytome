@@ -3,7 +3,7 @@ import type { SessionViewSnapshot } from "./bridge-contract";
 import type { Live } from "./live";
 import { fsTarget } from "./FileTree";
 
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg"]);
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 
 export function isImageRelPath(relPath: string): boolean {
@@ -28,12 +28,18 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
   const [mode, setMode] = createSignal<"fit" | "zoom">("fit");
   const [scale, setScale] = createSignal(1);
   const [dims, setDims] = createSignal<{ w: number; h: number } | null>(null);
+  const [imgError, setImgError] = createSignal(false);
+  let loadGen = 0;
 
   const [data, { refetch }] = createResource(
     () => ({ ...fsTarget(p.client, p.view), rel_path: p.relPath }),
     async (req) => {
+      const gen = ++loadGen;
       setDims(null);
-      return p.client.call({ type: "fs_read_image", ...req });
+      setImgError(false);
+      const res = await p.client.call({ type: "fs_read_image", ...req });
+      if (gen === loadGen) setImgError(false);
+      return res;
     },
   );
 
@@ -109,20 +115,48 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
           }
         >
           <Show when={loadedData()} fallback={<p class="muted fs-notice">Loading image…</p>}>
-            {(res) => (
-              <img
-                class="img-preview"
-                classList={{ fit: mode() === "fit" }}
-                src={`data:${res().mime};base64,${res().data_base64}`}
-                alt={p.relPath}
-                style={imgStyle()}
-                data-image-el
-                onLoad={(e) => {
-                  const el = e.currentTarget;
-                  if (el.naturalWidth > 0 && el.naturalHeight > 0) setDims({ w: el.naturalWidth, h: el.naturalHeight });
-                }}
-              />
-            )}
+            {(res) => {
+              const gen = loadGen;
+              return (
+                <Show
+                  when={!imgError()}
+                  fallback={
+                    <div class="fs-notice" data-image-error>
+                      <p class="error">Failed to render image</p>
+                      <button
+                        type="button"
+                        data-image-retry
+                        onClick={() => {
+                          void refetch();
+                        }}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  }
+                >
+                  <img
+                    class="img-preview"
+                    classList={{ fit: mode() === "fit" }}
+                    src={`data:${res().mime};base64,${res().data_base64}`}
+                    alt={p.relPath}
+                    style={imgStyle()}
+                    data-image-el
+                    onLoad={(e) => {
+                      if (gen !== loadGen) return;
+                      setImgError(false);
+                      const el = e.currentTarget;
+                      if (el.naturalWidth > 0 && el.naturalHeight > 0) setDims({ w: el.naturalWidth, h: el.naturalHeight });
+                    }}
+                    onError={() => {
+                      if (gen !== loadGen) return;
+                      setDims(null);
+                      setImgError(true);
+                    }}
+                  />
+                </Show>
+              );
+            }}
           </Show>
         </Show>
       </div>

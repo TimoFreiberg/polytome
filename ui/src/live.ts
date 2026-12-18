@@ -1445,6 +1445,41 @@ export async function live(): Promise<Live> {
       }
       return starred;
     },
+    setUnread: async (id, unread) => {
+      if (id.startsWith("new:")) return;
+      const existing = rows.sessions.find((s) => s.session_key === id);
+      const prevUnread = !!existing?.activity?.unread_completion;
+      const prev = prevSessionActivity.get(id);
+      const prevTrackedUnread = prev?.unread;
+      const prevTrackedNotified = prev?.completionNotified;
+      if (prev) {
+        prev.unread = unread;
+        prev.completionNotified = unread;
+      }
+      update(
+        "sessions",
+        (s) => s.session_key === id,
+        "activity",
+        "unread_completion",
+        unread,
+      );
+      try {
+        await call({ type: "set_session_unread", session_key: id, unread });
+      } catch (err) {
+        if (prev) {
+          prev.unread = prevTrackedUnread ?? prevUnread;
+          prev.completionNotified = prevTrackedNotified ?? prevUnread;
+        }
+        update(
+          "sessions",
+          (s) => s.session_key === id,
+          "activity",
+          "unread_completion",
+          prevUnread,
+        );
+        throw err;
+      }
+    },
     view: (id) => {
       if (id.startsWith("new:")) {
         const d = drafts().find((x) => x.id === id);

@@ -1448,6 +1448,10 @@ pub enum BridgeRequest {
     ToggleStar {
         session_key: SessionKey,
     },
+    SetSessionUnread {
+        session_key: SessionKey,
+        unread: bool,
+    },
     ClearContext {
         session_key: SessionKey,
     },

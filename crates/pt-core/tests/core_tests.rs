@@ -157,7 +157,10 @@ async fn bootstrap_streaming_and_durable_client_store() {
     let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
     assert_eq!(boot["app_mode"], "desktop");
     assert_eq!(boot["dev_ui_feedback_enabled"], true);
-    assert_eq!(boot["polytoken_binary_version"], "0.10.4");
+    assert_eq!(
+        boot["polytoken_binary_version"],
+        pt_wire::TARGET_POLYTOKEN_VERSION
+    );
     assert!(boot["hosts"]
         .as_array()
         .expect("hosts")
@@ -1828,8 +1831,21 @@ async fn unattended_inactive_session_updates_interrogative_completion_and_error_
     .await;
     assert_eq!(cleared_error_sessions["sessions"][0]["session_key"], "local:0sima");
 
-    // Opening A clears unread_completion.
+    // Subscribing to A does not unconditionally clear unread_completion; explicit set_session_unread does.
     expect_ok(&core.rpc(json!({ "type": "subscribe_session", "session_key": "local:0sima" })).await);
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert_eq!(boot["sessions"][0]["activity"]["unread_completion"], true);
+
+    expect_ok(&core.rpc(json!({ "type": "set_session_unread", "session_key": "local:0sima", "unread": false })).await);
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert_eq!(boot["sessions"][0]["activity"]["unread_completion"], false);
+
+    // User can explicitly mark a session back as unread and clear it again.
+    expect_ok(&core.rpc(json!({ "type": "set_session_unread", "session_key": "local:0sima", "unread": true })).await);
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert_eq!(boot["sessions"][0]["activity"]["unread_completion"], true);
+
+    expect_ok(&core.rpc(json!({ "type": "set_session_unread", "session_key": "local:0sima", "unread": false })).await);
     let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
     assert_eq!(boot["sessions"][0]["activity"]["unread_completion"], false);
 
@@ -2956,7 +2972,11 @@ async fn fs_rpcs_work_without_daemon_enforce_cas_and_reject_ssh() {
     std::fs::write(repo.join(".gitignore"), "ignored.log\n.workspaces/\n").expect("gitignore");
     std::fs::write(repo.join("src/app.rs"), "fn app() {}\n").expect("app.rs");
     std::fs::write(repo.join("ignored.log"), "secret").expect("ignored");
-    std::fs::write(repo.join("pixel.png"), b"\x89PNG\r\n\x1a\npixel").expect("png");
+    std::fs::write(
+        repo.join("pixel.png"),
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00",
+    )
+    .expect("png");
     std::fs::create_dir_all(repo.join(".workspaces/a")).expect("ws a");
     std::fs::write(repo.join(".workspaces/a/notes.md"), "ws note\n").expect("ws note");
     let _ = std::process::Command::new("jj").args(["git", "init"]).current_dir(&repo).output();

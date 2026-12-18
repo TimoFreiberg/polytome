@@ -94,6 +94,7 @@ export interface Client {
   pinnedProjects?: () => string[];
   setPinnedProjects?: (projects: string[]) => Promise<void>;
   toggleStar?: (id: string) => Promise<boolean>;
+  setUnread?: (id: string, unread: boolean) => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;
   checkLocalPath?: (path: string) => Promise<boolean>;
   revealInFinder?: (path: string) => Promise<void>;

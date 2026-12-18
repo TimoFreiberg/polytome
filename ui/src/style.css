@@ -2476,6 +2476,12 @@ input.jj-rev-input,
 .ft-row:hover { background: color-mix(in srgb, var(--sel) 65%, transparent); }
 .ft-row.selected { background: var(--sel); outline: 1px solid color-mix(in srgb, var(--gold) 55%, transparent); outline-offset: -1px; }
 .ft-row.ft-group { margin-top: 8px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent); font-size: 11.5px; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; color: var(--mut); }
+.ft-row.ft-dir-error { justify-content: flex-start; gap: 8px; cursor: default; font-size: 12px; }
+.ft-row.ft-dir-error .ft-retry-btn { flex: none; padding: 1px 7px; font-size: 11px; border: 1px solid var(--line); border-radius: 4px; background: var(--box); color: var(--fg); cursor: pointer; }
+.ft-row.ft-dir-error .ft-retry-btn:hover { background: var(--sel); }
+.watch-paused-notice { flex: none; display: flex; align-items: center; gap: 6px; padding: 4px 10px; font-size: 11.5px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--rail) 80%, transparent); }
+.sidebar-clear-unreads { align-self: flex-start; margin: 0 8px 4px; padding: 2px 8px; font-size: 11.5px; color: var(--mut); background: transparent; border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.sidebar-clear-unreads:hover { color: var(--fg); background: var(--sel); }
 .ft-chev, .ft-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; color: var(--mut); }
 .ft-chev svg.lucide, .ft-icon svg.lucide { width: 13px; height: 13px; }
 .ft-loading { margin-left: auto; font-size: 11px; }

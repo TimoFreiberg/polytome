@@ -779,6 +779,7 @@ export type BridgeRequest =
   | { type: "set_permission_monitor"; session_key: SessionKey; mode: string }
   | { type: "set_title"; session_key: SessionKey; title: string | null }
   | { type: "toggle_star"; session_key: SessionKey }
+  | { type: "set_session_unread"; session_key: SessionKey; unread: boolean }
   | { type: "clear_context"; session_key: SessionKey }
   | {
       type: "compact_context";

@@ -1405,7 +1405,189 @@ export function Shell(p: {
     if (isEditableEditingKey(e)) return;
     dispatchCommandKey(e, commandContext(e));
   }
+  const isWindowActive = () =>
+    typeof document === "undefined"
+      ? true
+      : document.visibilityState === "visible" && document.hasFocus();
+  const [windowActive, setWindowActive] = createSignal(isWindowActive());
+  const [focusRetrySeq, setFocusRetrySeq] = createSignal(0);
+  const manualUnreadIds = new Set<string>();
+  const autoReadFailedKeys = new Set<string>();
+  const autoReadInFlight = new Set<string>();
+  let prevActiveSessionId = "";
+  let prevFocusRetrySeq = 0;
+  let autoReadAttemptGen = 0;
+
+  const syncWindowActive = () => setWindowActive(isWindowActive());
+  const onWindowFocusOrVisible = () => {
+    const active = isWindowActive();
+    if (active && autoReadFailedKeys.size > 0) {
+      autoReadFailedKeys.clear();
+      if (windowActive()) {
+        setFocusRetrySeq((n) => n + 1);
+      }
+    }
+    setWindowActive(active);
+  };
+
+  async function setSessionUnreadState(id: string, unread: boolean) {
+    if (!c.setUnread || id.startsWith("new:")) return;
+    const hadManual = manualUnreadIds.has(id);
+    if (unread && current()?.id === id) {
+      manualUnreadIds.add(id);
+      autoReadFailedKeys.delete(id);
+    } else if (!unread) {
+      manualUnreadIds.delete(id);
+    }
+    if (!unread) autoReadInFlight.add(id);
+    try {
+      await c.setUnread(id, unread);
+      autoReadFailedKeys.delete(id);
+    } catch (err) {
+      if (hadManual) manualUnreadIds.add(id);
+      else manualUnreadIds.delete(id);
+      if (!unread && !hadManual && current()?.id === id) {
+        autoReadFailedKeys.add(id);
+      }
+      note("Could not update unread state. " + String(err));
+    } finally {
+      if (!unread) autoReadInFlight.delete(id);
+    }
+  }
+
+  async function clearAllUnreads() {
+    if (!c.setUnread) return;
+    const unreadSessions = c.sessions().filter((s) => s.unread && !s.isDraft);
+    if (unreadSessions.length === 0) return;
+    const results = await Promise.allSettled(
+      unreadSessions.map(async (s) => {
+        autoReadInFlight.add(s.id);
+        try {
+          await c.setUnread!(s.id, false);
+          manualUnreadIds.delete(s.id);
+          autoReadFailedKeys.delete(s.id);
+        } catch (err) {
+          if (s.id === current()?.id) {
+            autoReadFailedKeys.add(s.id);
+          }
+          throw err;
+        } finally {
+          autoReadInFlight.delete(s.id);
+        }
+      }),
+    );
+    const failedCount = results.filter((r) => r.status === "rejected").length;
+    if (failedCount > 0) {
+      note(
+        failedCount === unreadSessions.length
+          ? "Could not clear unread sessions."
+          : `Could not clear ${failedCount} of ${unreadSessions.length} unread sessions.`,
+      );
+    }
+  }
+
+  createEffect(() => {
+    const retrySeq = focusRetrySeq();
+    const cur = current();
+    const curId = cur?.id ?? "";
+    if (prevActiveSessionId !== curId || prevFocusRetrySeq !== retrySeq) {
+      autoReadAttemptGen += 1;
+      prevFocusRetrySeq = retrySeq;
+    }
+    if (prevActiveSessionId && prevActiveSessionId !== curId) {
+      manualUnreadIds.delete(prevActiveSessionId);
+      autoReadFailedKeys.delete(prevActiveSessionId);
+    }
+    prevActiveSessionId = curId;
+    if (
+      curId &&
+      !cur?.isDraft &&
+      cur?.unread &&
+      windowActive() &&
+      !manualUnreadIds.has(curId) &&
+      !autoReadFailedKeys.has(curId) &&
+      !autoReadInFlight.has(curId) &&
+      c.setUnread
+    ) {
+      const attemptGen = autoReadAttemptGen;
+      autoReadInFlight.add(curId);
+      void c
+        .setUnread(curId, false)
+        .then(() => {
+          autoReadFailedKeys.delete(curId);
+        })
+        .catch((err) => {
+          if (attemptGen !== autoReadAttemptGen || current()?.id !== curId) {
+            return;
+          }
+          autoReadFailedKeys.add(curId);
+          note("Could not clear unread state. " + String(err));
+        })
+        .finally(() => {
+          autoReadInFlight.delete(curId);
+          if (
+            attemptGen !== autoReadAttemptGen &&
+            current()?.id === curId &&
+            !autoReadFailedKeys.has(curId)
+          ) {
+            setFocusRetrySeq((n) => n + 1);
+          }
+        });
+    }
+  });
+
+  const unreadCount = createMemo(
+    () => c.sessions().filter((s) => s.unread && !s.isDraft).length,
+  );
+
+  const paletteExtraActions = createMemo<readonly PaletteExtraAction[]>(() => {
+    const actions: PaletteExtraAction[] = [
+      {
+        id: "appearance",
+        title: "Appearance & theme",
+        category: "General",
+        keywords: "preferences settings colors dark light",
+        onSelect: () => dialog("Appearance"),
+      },
+      {
+        id: "hosts",
+        title: "Manage hosts",
+        category: "General",
+        keywords: "ssh remote server connection",
+        onSelect: () => dialog("Hosts"),
+      },
+      {
+        id: "archiveHistory",
+        title: "Archived sessions & history",
+        category: "Session",
+        keywords: "stopped resume restore history",
+        onSelect: () => dialog("Archive"),
+      },
+    ];
+    const cur = current();
+    if (cur && !cur.isDraft && c.setUnread) {
+      actions.push({
+        id: "toggleUnread",
+        title: cur.unread ? "Mark session as read" : "Mark as unread",
+        category: "Session",
+        keywords: "unread read notification badge dot",
+        onSelect: () => void setSessionUnreadState(cur.id, !cur.unread),
+      });
+    }
+    if (unreadCount() > 0 && c.setUnread) {
+      actions.push({
+        id: "clearAllUnreads",
+        title: "Clear all unreads",
+        category: "Session",
+        keywords: "mark all read unread notifications clear",
+        onSelect: () => void clearAllUnreads(),
+      });
+    }
+    return actions;
+  });
+
   const blur = () => {
+    syncWindowActive();
     if (confirm() || confirmBatch()) clear();
     setCtxMenu(null);
     setProjMenu(null);
@@ -1672,11 +1854,15 @@ export function Shell(p: {
     });
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
+    window.addEventListener("focus", onWindowFocusOrVisible);
+    document.addEventListener("visibilitychange", onWindowFocusOrVisible);
     window.addEventListener("pointerdown", closeMenu);
     window.addEventListener("pt-open-project-picker", openPickerEvent);
     window.addEventListener("pt-ui-command", onUiCommand);
     onCleanup(() => {
       disposeCommands();
+      window.removeEventListener("focus", onWindowFocusOrVisible);
+      document.removeEventListener("visibilitychange", onWindowFocusOrVisible);
       window.removeEventListener("pt-open-project-picker", openPickerEvent);
       window.removeEventListener("pt-ui-command", onUiCommand);
     });
@@ -1833,6 +2019,16 @@ export function Shell(p: {
               }}
             </For>
           </div>
+          <Show when={unreadCount() > 0 && c.setUnread}>
+            <button
+              type="button"
+              class="sidebar-clear-unreads"
+              data-clear-all-unreads
+              onClick={() => void clearAllUnreads()}
+            >
+              Clear all unreads
+            </button>
+          </Show>
           <div class="fill scroll">
             <Show
               when={activityFilter() !== "all" && filteredGroups().length === 0}
@@ -2148,31 +2344,7 @@ export function Shell(p: {
           sessions={c.sessions()}
           currentSessionId={current()?.id}
           hasSession={!!current()}
-          extraActions={
-            [
-              {
-                id: "appearance",
-                title: "Appearance & theme",
-                category: "General",
-                keywords: "preferences settings colors dark light",
-                onSelect: () => dialog("Appearance"),
-              },
-              {
-                id: "hosts",
-                title: "Manage hosts",
-                category: "General",
-                keywords: "ssh remote server connection",
-                onSelect: () => dialog("Hosts"),
-              },
-              {
-                id: "archiveHistory",
-                title: "Archived sessions & history",
-                category: "Session",
-                keywords: "stopped resume restore history",
-                onSelect: () => dialog("Archive"),
-              },
-            ] satisfies readonly PaletteExtraAction[]
-          }
+          extraActions={paletteExtraActions()}
           fetchHistory={c.history}
           catalogCacheKey={recentFilesKeyOf(current()) || undefined}
           fetchFiles={
@@ -2645,36 +2817,55 @@ export function Shell(p: {
         </div>
       </Show>
       <Show when={ctxMenu()}>
-        {(menu) => (
-          <div
-            class="context-menu"
-            role="menu"
-            style={{ left: menu().x + "px", top: menu().y + "px" }}
-          >
-            <button
-              role="menuitem"
-              disabled={!!pending()}
-              onClick={() => void archiveBatch(menu().ids)}
+        {(menu) => {
+          const singleSession = () =>
+            menu().ids.length === 1
+              ? c.sessions().find((s) => s.id === menu().ids[0])
+              : undefined;
+          return (
+            <div
+              class="context-menu"
+              role="menu"
+              style={{ left: menu().x + "px", top: menu().y + "px" }}
             >
-              <Archive />
-              {menu().ids.length > 1
-                ? "Archive " + menu().ids.length + " sessions"
-                : "Archive session"}
-            </button>
-            <Show when={menu().ids.length > 1}>
+              <Show when={singleSession() && !singleSession()!.isDraft && c.setUnread}>
+                <button
+                  role="menuitem"
+                  data-ctx-toggle-unread
+                  onClick={() => {
+                    const target = singleSession();
+                    setCtxMenu(null);
+                    if (target) void setSessionUnreadState(target.id, !target.unread);
+                  }}
+                >
+                  {singleSession()!.unread ? "Mark as read" : "Mark as unread"}
+                </button>
+              </Show>
               <button
                 role="menuitem"
-                onClick={() => {
-                  setSelected([]);
-                  setCtxMenu(null);
-                }}
+                disabled={!!pending()}
+                onClick={() => void archiveBatch(menu().ids)}
               >
-                <X />
-                Clear selection
+                <Archive />
+                {menu().ids.length > 1
+                  ? "Archive " + menu().ids.length + " sessions"
+                  : "Archive session"}
               </button>
-            </Show>
-          </div>
-        )}
+              <Show when={menu().ids.length > 1}>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setSelected([]);
+                    setCtxMenu(null);
+                  }}
+                >
+                  <X />
+                  Clear selection
+                </button>
+              </Show>
+            </div>
+          );
+        }}
       </Show>
       <Show when={projMenu()}>
         {(menu) => (

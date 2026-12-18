@@ -88,6 +88,24 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
     Menu::with_items(app, &[&app_menu, &edit_menu, &window_menu])
 }
 
+fn is_allowed_main_navigation(url: &tauri::Url, dev_origin: Option<&tauri::Url>) -> bool {
+    let is_packaged = match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost") && url.port().is_none(),
+        "http" | "https" => url.host_str() == Some("tauri.localhost") && url.port().is_none(),
+        _ => false,
+    };
+    if is_packaged {
+        return true;
+    }
+    if let Some(dev) = dev_origin {
+        return dev.host_str().is_some()
+            && url.scheme() == dev.scheme()
+            && url.host_str() == dev.host_str()
+            && url.port_or_known_default() == dev.port_or_known_default();
+    }
+    false
+}
+
 fn main() {
     tauri::Builder::default()
         .menu(build_app_menu)
@@ -100,7 +118,21 @@ fn main() {
             let core = Arc::new(tauri::async_runtime::block_on(Core::new())?);
             let mut rx = core.subscribe();
             app.manage(core);
-            let window = app.get_webview_window("main").expect("main webview");
+            let win_cfg = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .cloned()
+                .expect("main window config");
+            let dev_origin = cfg!(debug_assertions)
+                .then(|| app.config().build.dev_url.clone())
+                .flatten();
+            let window = tauri::WebviewWindowBuilder::from_config(app, &win_cfg)?
+                .on_navigation(move |url| is_allowed_main_navigation(url, dev_origin.as_ref()))
+                .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+                .build()?;
             tauri::async_runtime::spawn(async move {
                 loop {
                     let event = match rx.recv().await {
@@ -181,5 +213,75 @@ mod tests {
                 "generated ACL permission {perm} does not allow command {cmd}; got {allowed_cmds:?}"
             );
         }
+    }
+
+    #[test]
+    fn main_webview_navigation_guard_allows_only_app_origins() {
+        let dev_localhost = tauri::Url::parse("http://localhost:5187").expect("valid dev url");
+        let dev_loopback = tauri::Url::parse("http://127.0.0.1:5187").expect("valid dev url");
+
+        for allowed in [
+            "tauri://localhost/",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/",
+        ] {
+            let url = tauri::Url::parse(allowed).expect("valid url");
+            assert!(
+                super::is_allowed_main_navigation(&url, None),
+                "should allow packaged origin {allowed}"
+            );
+            assert!(
+                super::is_allowed_main_navigation(&url, Some(&dev_localhost)),
+                "should allow packaged origin {allowed} with dev origin"
+            );
+        }
+
+        // Configured dev origin matches exact scheme + host + port only.
+        for (allowed, dev) in [
+            ("http://localhost:5187/", &dev_localhost),
+            ("http://localhost:5187/index.html", &dev_localhost),
+            ("http://127.0.0.1:5187/", &dev_loopback),
+        ] {
+            let url = tauri::Url::parse(allowed).expect("valid url");
+            assert!(
+                super::is_allowed_main_navigation(&url, Some(dev)),
+                "should allow configured dev origin {allowed}"
+            );
+            assert!(
+                !super::is_allowed_main_navigation(&url, None),
+                "should deny dev origin {allowed} when no dev origin is configured"
+            );
+        }
+
+        for denied in [
+            "tauri://evil",
+            "tauri://evil/index.html",
+            "http://localhost:9999/",
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.1:5187/",
+            "https://localhost:5187/",
+            "http://tauri.localhost:9999/",
+            "https://example.com/",
+            "http://evil.example.com/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "https://localhost/",
+        ] {
+            let url = tauri::Url::parse(denied).expect("valid url");
+            assert!(
+                !super::is_allowed_main_navigation(&url, Some(&dev_localhost)),
+                "should deny {denied} with dev_localhost"
+            );
+            assert!(
+                !super::is_allowed_main_navigation(&url, None),
+                "should deny {denied} with no dev origin"
+            );
+        }
+
+        let config: Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        assert_eq!(config["app"]["windows"][0]["create"], Value::Bool(false));
     }
 }

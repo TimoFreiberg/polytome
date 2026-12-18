@@ -21,6 +21,7 @@ use crate::ssh::BoxFuture;
 
 pub const DEFAULT_MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
 pub const DEFAULT_MAX_CATALOG_ENTRIES: usize = 20_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -360,6 +361,580 @@ fn local_read_text(root: &Path, rel_path: &str, max_bytes: Option<usize>) -> Res
     Ok(FsReadResponse { rel_path: rel_str, content, sha256, size, truncated: false })
 }
 
+fn check_image_dimensions(width: u32, height: u32, rel_str: &str) -> Result<(), HostFsError> {
+    if width == 0 || height == 0 {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: invalid image dimensions ({width}x{height})"
+        )));
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: image dimensions {width}x{height} exceed limit of {MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_jpeg_header(bytes: &[u8], rel_str: &str) -> Result<(), HostFsError> {
+    if bytes.len() < 3 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: invalid JPEG signature"
+        )));
+    }
+    let mut pos = 2usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            return Err(HostFsError::UnsupportedImageFormat(format!(
+                "{rel_str}: truncated JPEG segment"
+            )));
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return Err(HostFsError::UnsupportedImageFormat(format!(
+                "{rel_str}: invalid JPEG segment length"
+            )));
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            if seg_len < 8 {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid JPEG SOF segment length"
+                )));
+            }
+            let num_components = bytes[pos + 7];
+            if num_components == 0 || seg_len != 8 + 3 * usize::from(num_components) {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid JPEG SOF component table"
+                )));
+            }
+            let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+            check_image_dimensions(width, height, rel_str)?;
+            return Ok(());
+        }
+        pos += seg_len;
+    }
+    Err(HostFsError::UnsupportedImageFormat(format!(
+        "{rel_str}: truncated JPEG header (missing SOF)"
+    )))
+}
+
+fn validate_webp_header(bytes: &[u8], rel_str: &str) -> Result<(), HostFsError> {
+    if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: invalid WebP signature"
+        )));
+    }
+    let (width, height) = match &bytes[12..16] {
+        b"VP8 " => {
+            if bytes.len() < 30 || bytes[23..26] != [0x9D, 0x01, 0x2A] {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid WebP VP8 header"
+                )));
+            }
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            (w, h)
+        }
+        b"VP8L" => {
+            if bytes.len() < 25 || bytes[20] != 0x2F {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid WebP VP8L header"
+                )));
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        }
+        b"VP8X" => {
+            if bytes.len() < 30 {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid WebP VP8X header"
+                )));
+            }
+            let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            (w, h)
+        }
+        _ => {
+            return Err(HostFsError::UnsupportedImageFormat(format!(
+                "{rel_str}: unsupported WebP chunk"
+            )));
+        }
+    };
+    check_image_dimensions(width, height, rel_str)
+}
+
+fn decode_xml_attr_value<'a>(
+    raw: &'a str,
+    rel_str: &str,
+) -> Result<std::borrow::Cow<'a, str>, HostFsError> {
+    if !raw.contains('&') {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        let Some(semi) = after_amp.find(';') else {
+            return Err(HostFsError::UnsupportedImageFormat(format!(
+                "{rel_str}: malformed XML entity reference in SVG attribute"
+            )));
+        };
+        let entity = &after_amp[..semi];
+        if let Some(num_str) = entity.strip_prefix('#') {
+            let code = if let Some(hex) =
+                num_str.strip_prefix('x').or_else(|| num_str.strip_prefix('X'))
+            {
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(HostFsError::UnsupportedImageFormat(format!(
+                        "{rel_str}: invalid hex character reference in SVG attribute"
+                    )));
+                }
+                u32::from_str_radix(hex, 16).map_err(|_| {
+                    HostFsError::UnsupportedImageFormat(format!(
+                        "{rel_str}: out-of-range hex character reference in SVG attribute"
+                    ))
+                })?
+            } else {
+                if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HostFsError::UnsupportedImageFormat(format!(
+                        "{rel_str}: invalid decimal character reference in SVG attribute"
+                    )));
+                }
+                num_str.parse::<u32>().map_err(|_| {
+                    HostFsError::UnsupportedImageFormat(format!(
+                        "{rel_str}: out-of-range decimal character reference in SVG attribute"
+                    ))
+                })?
+            };
+            if code == 0 {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: NUL character reference in SVG attribute"
+                )));
+            }
+            let ch = char::from_u32(code).ok_or_else(|| {
+                HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid Unicode scalar value in SVG attribute"
+                ))
+            })?;
+            out.push(ch);
+        } else {
+            match entity {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ => {
+                    return Err(HostFsError::UnsupportedImageFormat(format!(
+                        "{rel_str}: unsupported XML entity '&{entity};' in SVG attribute"
+                    )));
+                }
+            }
+        }
+        rest = &after_amp[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+fn parse_svg_length(
+    raw: &str,
+    label: &str,
+    rel_str: &str,
+    allow_units: bool,
+) -> Result<Option<f64>, HostFsError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if allow_units && s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut has_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: invalid SVG {label} value '{s}'"
+        )));
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let mut exp_digits = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            exp_digits = true;
+            i += 1;
+        }
+        if !exp_digits {
+            i = exp_start;
+        }
+    }
+    let num = s[..i].parse::<f64>().map_err(|_| {
+        HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: invalid SVG {label} number '{s}'"
+        ))
+    })?;
+    if !num.is_finite() || num < 0.0 {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: invalid SVG {label} value {num}"
+        )));
+    }
+    let unit = s[i..].trim();
+    if unit.is_empty() {
+        return Ok(Some(num));
+    }
+    if !allow_units {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: unexpected unit '{unit}' in SVG {label}"
+        )));
+    }
+    let px = match unit.to_ascii_lowercase().as_str() {
+        "px" => num,
+        "in" => num * 96.0,
+        "cm" => num * (96.0 / 2.54),
+        "mm" => num * (96.0 / 25.4),
+        "q" => num * (96.0 / 101.6),
+        "pt" => num * (96.0 / 72.0),
+        "pc" => num * 16.0,
+        "%" => {
+            if num > 100.0 {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: SVG {label} {num}% exceeds 100%"
+                )));
+            }
+            return Ok(None);
+        }
+        _ => {
+            return Err(HostFsError::UnsupportedImageFormat(format!(
+                "{rel_str}: unsupported SVG {label} unit '{unit}'"
+            )));
+        }
+    };
+    Ok(Some(px))
+}
+
+fn check_svg_dimension(val: f64, label: &str, rel_str: &str) -> Result<(), HostFsError> {
+    if !val.is_finite() || val < 0.0 || val > MAX_IMAGE_DIMENSION as f64 {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: SVG {label} {val} exceeds limit of {MAX_IMAGE_DIMENSION}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_svg_root_dimensions(svg_rest: &str, rel_str: &str) -> Result<(), HostFsError> {
+    let bytes = svg_rest.as_bytes();
+    let mut i = 4; // skip verified ASCII "<svg"
+    let mut closed = false;
+    let mut svg_width: Option<f64> = None;
+    let mut svg_height: Option<f64> = None;
+    let mut svg_viewbox: Option<(f64, f64)> = None;
+    let mut seen_width = false;
+    let mut seen_height = false;
+    let mut seen_viewbox = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'>' {
+            closed = true;
+            break;
+        }
+        if bytes[i] == b'/' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'>' {
+                closed = true;
+                break;
+            }
+            continue;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let name = &bytes[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val_bytes = if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let slice = &bytes[val_start..i];
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+            }
+            slice
+        } else {
+            let val_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'>' | b'/')
+            {
+                i += 1;
+            }
+            &bytes[val_start..i]
+        };
+
+        let Ok(val_str) = std::str::from_utf8(val_bytes) else {
+            continue;
+        };
+        if name == b"width" {
+            if seen_width {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: duplicate width attribute in <svg>"
+                )));
+            }
+            seen_width = true;
+            let decoded = decode_xml_attr_value(val_str, rel_str)?;
+            if let Some(w) = parse_svg_length(&decoded, "width", rel_str, true)? {
+                check_svg_dimension(w, "width", rel_str)?;
+                svg_width = Some(w);
+            }
+        } else if name == b"height" {
+            if seen_height {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: duplicate height attribute in <svg>"
+                )));
+            }
+            seen_height = true;
+            let decoded = decode_xml_attr_value(val_str, rel_str)?;
+            if let Some(h) = parse_svg_length(&decoded, "height", rel_str, true)? {
+                check_svg_dimension(h, "height", rel_str)?;
+                svg_height = Some(h);
+            }
+        } else if name == b"viewBox" {
+            if seen_viewbox {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: duplicate viewBox attribute in <svg>"
+                )));
+            }
+            seen_viewbox = true;
+            let decoded = decode_xml_attr_value(val_str, rel_str)?;
+            let nums: Vec<&str> = decoded
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .collect();
+            if nums.len() >= 4 {
+                let vb_w = parse_svg_length(nums[2], "viewBox width", rel_str, false)?;
+                if let Some(w) = vb_w {
+                    check_svg_dimension(w, "viewBox width", rel_str)?;
+                }
+                let vb_h = parse_svg_length(nums[3], "viewBox height", rel_str, false)?;
+                if let Some(h) = vb_h {
+                    check_svg_dimension(h, "viewBox height", rel_str)?;
+                }
+                if let (Some(w), Some(h)) = (vb_w, vb_h) {
+                    svg_viewbox = Some((w, h));
+                }
+            }
+        }
+    }
+    if !closed {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: malformed <svg> opening tag"
+        )));
+    }
+    if let Some((vb_w, vb_h)) = svg_viewbox.filter(|&(w, h)| w > 0.0 && h > 0.0) {
+        match (svg_width, svg_height) {
+            (Some(w), None) => {
+                let inferred_h = w * (vb_h / vb_w);
+                check_svg_dimension(inferred_h, "inferred height", rel_str)?;
+            }
+            (None, Some(h)) => {
+                let inferred_w = h * (vb_w / vb_h);
+                check_svg_dimension(inferred_w, "inferred width", rel_str)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_svg_payload(bytes: &[u8], rel_str: &str) -> Result<(), HostFsError> {
+    if bytes.contains(&0) {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: invalid SVG payload"
+        )));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        HostFsError::UnsupportedImageFormat(format!("{rel_str}: SVG is not valid UTF-8"))
+    })?;
+    let mut rest = text.trim_start_matches('\u{FEFF}').trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: malformed XML declaration in SVG"
+                )));
+            };
+            rest = after[end + 2..].trim_start();
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: malformed XML comment in SVG"
+                )));
+            };
+            rest = after[end + 3..].trim_start();
+        } else if rest
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!DOCTYPE"))
+        {
+            let Some(end) = rest.find('>') else {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: malformed DOCTYPE in SVG"
+                )));
+            };
+            rest = rest[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let has_svg_root = rest
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<svg"))
+        && rest
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(*b, b'>' | b'/'));
+    if !has_svg_root {
+        return Err(HostFsError::UnsupportedImageFormat(format!(
+            "{rel_str}: payload does not start with an <svg> root element"
+        )));
+    }
+    validate_svg_root_dimensions(rest, rel_str)
+}
+
+fn validate_image_payload(mime: &str, bytes: &[u8], rel_str: &str) -> Result<(), HostFsError> {
+    match mime {
+        "image/png" => {
+            if bytes.len() < 24
+                || &bytes[0..8] != b"\x89PNG\r\n\x1a\n"
+                || &bytes[12..16] != b"IHDR"
+            {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid PNG signature or IHDR header"
+                )));
+            }
+            let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            check_image_dimensions(width, height, rel_str)
+        }
+        "image/jpeg" => validate_jpeg_header(bytes, rel_str),
+        "image/gif" => {
+            if bytes.len() < 10
+                || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a"))
+            {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid GIF signature"
+                )));
+            }
+            let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+            let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+            check_image_dimensions(width, height, rel_str)
+        }
+        "image/webp" => validate_webp_header(bytes, rel_str),
+        "image/bmp" => {
+            if bytes.len() < 26 || &bytes[0..2] != b"BM" {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid BMP signature"
+                )));
+            }
+            let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+            let (width, height) = if dib_size == 12 {
+                (
+                    u16::from_le_bytes([bytes[18], bytes[19]]) as u32,
+                    u16::from_le_bytes([bytes[20], bytes[21]]) as u32,
+                )
+            } else if dib_size >= 40 {
+                (
+                    i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs(),
+                    i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs(),
+                )
+            } else {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: unsupported BMP DIB header"
+                )));
+            };
+            check_image_dimensions(width, height, rel_str)
+        }
+        "image/x-icon" => {
+            if bytes.len() < 22 || bytes[0..4] != [0x00, 0x00, 0x01, 0x00] {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: invalid ICO signature"
+                )));
+            }
+            let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+            if count == 0 {
+                return Err(HostFsError::UnsupportedImageFormat(format!(
+                    "{rel_str}: ICO contains no images"
+                )));
+            }
+            Ok(())
+        }
+        "image/svg+xml" => validate_svg_payload(bytes, rel_str),
+        _ => Err(HostFsError::UnsupportedImageFormat(rel_str.to_string())),
+    }
+}
+
 fn local_read_image(root: &Path, rel_path: &str, max_bytes: Option<usize>) -> Result<FsReadImageResponse, HostFsError> {
     let canon_root = canonicalize_root(root)?;
     let clean_rel = parse_rel_path(rel_path, false)?;
@@ -370,10 +945,13 @@ fn local_read_image(root: &Path, rel_path: &str, max_bytes: Option<usize>) -> Re
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
         Some("svg") => "image/svg+xml",
         _ => return Err(HostFsError::UnsupportedImageFormat(rel_str)),
     };
     let bytes = read_bounded(&canon_target, max_bytes.unwrap_or(DEFAULT_MAX_IMAGE_BYTES))?;
+    validate_image_payload(mime, &bytes, &rel_str)?;
     Ok(FsReadImageResponse {
         rel_path: rel_str,
         mime: mime.to_string(),
@@ -675,7 +1253,11 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "ignored.log\ntarget/\n.workspaces/\n").unwrap();
         std::fs::write(root.join("bin.dat"), b"\x00\x01hello").unwrap();
         std::fs::write(root.join("big.txt"), "a".repeat(200)).unwrap();
-        std::fs::write(root.join("logo.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        std::fs::write(
+            root.join("logo.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00",
+        )
+        .unwrap();
         std::fs::write(root.join("icon.svg"), b"<svg></svg>").unwrap();
         std::fs::write(root.join("ignored.log"), "skip").unwrap();
         std::fs::create_dir_all(root.join("target")).unwrap();
@@ -982,6 +1564,205 @@ mod tests {
             assert!(matches!(fs.write_text_cas(&root, "sneaky.txt", "pwn", None).await, Err(HostFsError::PathOutsideRoot(_))));
         }
         assert_eq!(std::fs::read_to_string(root.join(".git/config")).unwrap(), "[core]\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn read_image_validates_magic_bytes_and_dimensions() {
+        let root = temp_dir("img-magic");
+        let fs = LocalHostFs;
+
+        // Valid minimal images for all supported formats.
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        std::fs::write(root.join("ok.png"), &png).unwrap();
+
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x02, 0x00, 0x03, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        std::fs::write(root.join("ok.jpg"), jpeg).unwrap();
+
+        let gif = b"GIF89a\x02\x00\x02\x00\x00\x00\x00;";
+        std::fs::write(root.join("ok.gif"), gif).unwrap();
+
+        let mut webp_vp8l = Vec::new();
+        webp_vp8l.extend_from_slice(b"RIFF\x14\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00");
+        std::fs::write(root.join("ok.webp"), &webp_vp8l).unwrap();
+
+        let mut bmp = vec![0u8; 26];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&16i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&16i32.to_le_bytes());
+        std::fs::write(root.join("ok.bmp"), &bmp).unwrap();
+
+        let mut ico = vec![0u8; 22];
+        ico[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0x00]);
+        ico[4..6].copy_from_slice(&1u16.to_le_bytes());
+        std::fs::write(root.join("ok.ico"), &ico).unwrap();
+
+        std::fs::write(root.join("ok.svg"), b"<?xml version=\"1.0\"?>\n<!-- icon --><svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+
+        assert_eq!(fs.read_image(&root, "ok.png", None).await.unwrap().mime, "image/png");
+        assert_eq!(fs.read_image(&root, "ok.jpg", None).await.unwrap().mime, "image/jpeg");
+        assert_eq!(fs.read_image(&root, "ok.gif", None).await.unwrap().mime, "image/gif");
+        assert_eq!(fs.read_image(&root, "ok.webp", None).await.unwrap().mime, "image/webp");
+        assert_eq!(fs.read_image(&root, "ok.bmp", None).await.unwrap().mime, "image/bmp");
+        assert_eq!(fs.read_image(&root, "ok.ico", None).await.unwrap().mime, "image/x-icon");
+        assert_eq!(fs.read_image(&root, "ok.svg", None).await.unwrap().mime, "image/svg+xml");
+
+        // Mismatched / corrupt payloads are rejected.
+        std::fs::write(root.join("text-as.png"), b"not a png file at all").unwrap();
+        std::fs::write(root.join("trunc.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+        std::fs::write(root.join("png-as.jpg"), &png).unwrap();
+        std::fs::write(root.join("trunc-3b.jpg"), [0xFF, 0xD8, 0xFF]).unwrap();
+        std::fs::write(root.join("trunc-no-sof.jpg"), [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02]).unwrap();
+        std::fs::write(
+            root.join("sof-missing-nf.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x07, 0x08, 0x00, 0x01, 0x00, 0x01],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("sof-zero-nf.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 0x08, 0x00, 0x01, 0x00, 0x01, 0x00],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("sof-trunc-comp.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01],
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("sof-short-seglen.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0A, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11],
+        )
+        .unwrap();
+        std::fs::write(root.join("bad.gif"), b"GIF00a\x01\x00\x01\x00").unwrap();
+        std::fs::write(root.join("bad.webp"), b"RIFF\x10\x00\x00\x00WEBPNOPE\x00\x00\x00\x00").unwrap();
+        std::fs::write(root.join("html-as.svg"), b"<html><body>nope</body></html>").unwrap();
+
+        for bad in [
+            "text-as.png",
+            "trunc.png",
+            "png-as.jpg",
+            "trunc-3b.jpg",
+            "trunc-no-sof.jpg",
+            "sof-missing-nf.jpg",
+            "sof-zero-nf.jpg",
+            "sof-trunc-comp.jpg",
+            "sof-short-seglen.jpg",
+            "bad.gif",
+            "bad.webp",
+            "html-as.svg",
+        ] {
+            assert!(
+                matches!(fs.read_image(&root, bad, None).await, Err(HostFsError::UnsupportedImageFormat(_))),
+                "expected {bad} to be rejected"
+            );
+        }
+
+        // Oversized dimensions (> 16384) are rejected.
+        let mut huge_png = png.clone();
+        huge_png[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+        std::fs::write(root.join("huge.png"), &huge_png).unwrap();
+        assert!(matches!(
+            fs.read_image(&root, "huge.png", None).await,
+            Err(HostFsError::UnsupportedImageFormat(_))
+        ));
+
+        let huge_gif = [
+            b'G', b'I', b'F', b'8', b'9', b'a', 0x01, 0x50, // width = 20481
+            0x01, 0x00,
+        ];
+        std::fs::write(root.join("huge.gif"), huge_gif).unwrap();
+        assert!(matches!(
+            fs.read_image(&root, "huge.gif", None).await,
+            Err(HostFsError::UnsupportedImageFormat(_))
+        ));
+
+        // Multi-byte UTF-8 inputs where byte offsets 4 and 9 fall inside a char must not panic.
+        for (name, payload) in [
+            ("utf8-offset4.svg", b"abc\xc3\xa9".as_slice()),
+            ("utf8-offset9.svg", b"abcdefgh\xc3\xa9".as_slice()),
+            ("utf8-multi.svg", b"\xc3\xa9\xc3\xa9\xc3\xa9".as_slice()),
+        ] {
+            std::fs::write(root.join(name), payload).unwrap();
+            assert!(
+                matches!(
+                    fs.read_image(&root, name, None).await,
+                    Err(HostFsError::UnsupportedImageFormat(_))
+                ),
+                "expected {name} to return UnsupportedImageFormat without panicking"
+            );
+        }
+
+        // SVG dimensions: <= 16384px allowed, > 16384px rejected across width, height, viewBox,
+        // absolute CSS/SVG units, and XML character references.
+        for (name, payload) in [
+            (
+                "svg-max-ok.svg",
+                b"<svg width=\"16384\" height=\"16384\" viewBox=\"0 0 16384 16384\"/>".as_slice(),
+            ),
+            ("svg-10in-ok.svg", b"<svg width=\"10in\" height=\"10in\"/>".as_slice()),
+            ("svg-16384px-ok.svg", b"<svg width=\"16384px\" height=\"100px\"/>".as_slice()),
+            ("svg-100pct-ok.svg", b"<svg width=\"100%\" height=\"100%\"/>".as_slice()),
+            (
+                "svg-inferred-w-ok.svg",
+                b"<svg height=\"100\" viewBox=\"0 0 100 1\"/>".as_slice(),
+            ),
+        ] {
+            std::fs::write(root.join(name), payload).unwrap();
+            assert_eq!(
+                fs.read_image(&root, name, None).await.unwrap().mime,
+                "image/svg+xml",
+                "expected {name} to be accepted"
+            );
+        }
+
+        for (name, payload) in [
+            ("svg-huge-w.svg", b"<svg width=\"16385\" height=\"100\"/>".as_slice()),
+            ("svg-huge-h.svg", b"<svg width=\"100\" height=\"16385\"/>".as_slice()),
+            ("svg-huge-vb-w.svg", b"<svg viewBox=\"0 0 16385 100\"/>".as_slice()),
+            ("svg-huge-vb-h.svg", b"<svg viewBox=\"0 0 100 16385\"/>".as_slice()),
+            ("svg-200in.svg", b"<svg width=\"200in\" height=\"100\"/>".as_slice()),
+            ("svg-dec-entity.svg", b"<svg width=\"1638&#53;\" height=\"100\"/>".as_slice()),
+            ("svg-hex-entity.svg", b"<svg width=\"1638&#x35;\" height=\"100\"/>".as_slice()),
+            ("svg-bad-entity.svg", b"<svg width=\"100&bogus;\" height=\"100\"/>".as_slice()),
+            ("svg-bad-unit.svg", b"<svg width=\"10em\" height=\"100\"/>".as_slice()),
+            ("svg-huge-pct.svg", b"<svg width=\"200%\" height=\"100\"/>".as_slice()),
+            (
+                "svg-inferred-w-huge.svg",
+                b"<svg height=\"100\" viewBox=\"0 0 1000 1\"/>".as_slice(),
+            ),
+            (
+                "svg-inferred-h-huge.svg",
+                b"<svg width=\"100\" viewBox=\"0 0 1 1000\"/>".as_slice(),
+            ),
+            (
+                "svg-viewbox-case-bypass.svg",
+                b"<svg height=\"100\" viewBox=\"0 0 1000 1\" viewbox=\"0 0 1 1\"/>".as_slice(),
+            ),
+            (
+                "svg-dup-viewbox.svg",
+                b"<svg height=\"100\" viewBox=\"0 0 1000 1\" viewBox=\"0 0 1 1\"/>".as_slice(),
+            ),
+        ] {
+            std::fs::write(root.join(name), payload).unwrap();
+            assert!(
+                matches!(
+                    fs.read_image(&root, name, None).await,
+                    Err(HostFsError::UnsupportedImageFormat(_))
+                ),
+                "expected {name} to be rejected for exceeding MAX_IMAGE_DIMENSION or invalid SVG length"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

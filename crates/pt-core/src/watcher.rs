@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::stream_hub::StreamHub;
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(120);
+pub const MAX_PENDING_WATCH_PATHS: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum WatcherError {
@@ -138,14 +139,21 @@ impl FsWatcherManager {
         let mut watches = self.watches.lock().expect("watcher lock");
         let active = watches.get_mut(watch_id).ok_or_else(|| WatcherError::WatchNotFound(watch_id.into()))?;
         let resolved = resolve_scope(&active.canon_root, paths)?;
-        for old_dir in active.os_dirs.difference(&resolved.os_dirs) {
-            let _ = active.watcher.unwatch(old_dir);
-        }
-        for new_dir in resolved.os_dirs.difference(&active.os_dirs) {
-            active.watcher.watch(new_dir, RecursiveMode::NonRecursive)
-                .map_err(|e| WatcherError::Notify(format!("{}: {e}", new_dir.display())))?;
-        }
-        active.os_dirs = resolved.os_dirs;
+        sync_os_dirs(
+            &mut active.watcher,
+            &mut active.os_dirs,
+            &resolved.os_dirs,
+            |watcher, old_dir| match watcher.unwatch(old_dir) {
+                Ok(()) => Ok(()),
+                Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            },
+            |watcher, new_dir| {
+                watcher
+                    .watch(new_dir, RecursiveMode::NonRecursive)
+                    .map_err(|e| e.to_string())
+            },
+        )?;
         let mut scope = active.scope.lock().expect("watch scope lock");
         scope.watched_dirs = resolved.watched_dirs;
         scope.watched_files = resolved.watched_files;
@@ -173,6 +181,32 @@ impl FsWatcherManager {
 
 impl Drop for FsWatcherManager {
     fn drop(&mut self) { let _ = self.stop_all(); }
+}
+
+fn sync_os_dirs<T, U, W>(
+    target: &mut T,
+    os_dirs: &mut HashSet<PathBuf>,
+    desired: &HashSet<PathBuf>,
+    mut unwatch: U,
+    mut watch: W,
+) -> Result<(), WatcherError>
+where
+    U: FnMut(&mut T, &Path) -> Result<(), String>,
+    W: FnMut(&mut T, &Path) -> Result<(), String>,
+{
+    let to_remove: Vec<PathBuf> = os_dirs.difference(desired).cloned().collect();
+    for old_dir in to_remove {
+        unwatch(target, &old_dir)
+            .map_err(|e| WatcherError::Notify(format!("{}: {e}", old_dir.display())))?;
+        os_dirs.remove(&old_dir);
+    }
+    let to_add: Vec<PathBuf> = desired.difference(os_dirs).cloned().collect();
+    for new_dir in to_add {
+        watch(target, &new_dir)
+            .map_err(|e| WatcherError::Notify(format!("{}: {e}", new_dir.display())))?;
+        os_dirs.insert(new_dir);
+    }
+    Ok(())
 }
 
 fn canonicalize_root(root: &Path) -> Result<PathBuf, WatcherError> {
@@ -271,7 +305,15 @@ fn merge_kind(prev: Option<FsWatchEventKind>, next: FsWatchEventKind) -> FsWatch
 }
 
 fn fold_event(event: Event, scope: &WatchScope, pending: &mut BTreeMap<String, FsWatchEventKind>, rescan: &mut bool) {
-    if event.need_rescan() { *rescan = true; }
+    if *rescan {
+        pending.clear();
+        return;
+    }
+    if event.need_rescan() {
+        *rescan = true;
+        pending.clear();
+        return;
+    }
     let base_kind = match event.kind {
         EventKind::Access(_) => return,
         EventKind::Create(_) => Some(FsWatchEventKind::Created),
@@ -300,6 +342,11 @@ fn fold_event(event: Event, scope: &WatchScope, pending: &mut BTreeMap<String, F
         if is_dir && !in_file && !in_dir && kind == FsWatchEventKind::Changed { continue; }
         let merged = merge_kind(pending.get(&rel_path).copied(), kind);
         pending.insert(rel_path, merged);
+        if pending.len() > MAX_PENDING_WATCH_PATHS {
+            pending.clear();
+            *rescan = true;
+            return;
+        }
     }
 }
 
@@ -338,6 +385,7 @@ fn run_debounce_loop(rx: mpsc::Receiver<WorkerMsg>, scope: Arc<StdMutex<WatchSco
         match msg {
             WorkerMsg::Stop => break,
             WorkerMsg::Rescan => {
+                pending.clear();
                 rescan = true;
                 deadline.get_or_insert_with(|| Instant::now() + debounce);
             }
@@ -493,5 +541,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&state_dir);
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn burst_cap_exceeded_clears_pending_and_sets_rescan() {
+        let root = temp_dir("burst-cap");
+        let scope = WatchScope {
+            canon_root: root.clone(),
+            watched_dirs: HashSet::from([String::new()]),
+            watched_files: HashSet::new(),
+        };
+        let mut pending = BTreeMap::new();
+        let mut rescan = false;
+
+        // Exactly MAX_PENDING_WATCH_PATHS distinct paths stays under cap.
+        let paths_at_cap: Vec<PathBuf> = (0..MAX_PENDING_WATCH_PATHS)
+            .map(|i| root.join(format!("file-{i}.txt")))
+            .collect();
+        fold_event(
+            Event {
+                kind: EventKind::Create(notify::event::CreateKind::File),
+                paths: paths_at_cap,
+                attrs: Default::default(),
+            },
+            &scope,
+            &mut pending,
+            &mut rescan,
+        );
+        assert!(!rescan);
+        assert_eq!(pending.len(), MAX_PENDING_WATCH_PATHS);
+
+        // One more distinct path exceeds MAX_PENDING_WATCH_PATHS -> clears pending and sets rescan.
+        fold_event(
+            Event {
+                kind: EventKind::Create(notify::event::CreateKind::File),
+                paths: vec![root.join("overflow.txt")],
+                attrs: Default::default(),
+            },
+            &scope,
+            &mut pending,
+            &mut rescan,
+        );
+        assert!(rescan);
+        assert!(pending.is_empty());
+
+        // Subsequent events while rescan is already true keep pending empty.
+        fold_event(
+            Event {
+                kind: EventKind::Create(notify::event::CreateKind::File),
+                paths: vec![root.join("after-overflow.txt")],
+                attrs: Default::default(),
+            },
+            &scope,
+            &mut pending,
+            &mut rescan,
+        );
+        assert!(rescan);
+        assert!(pending.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_os_dirs_updates_atomically_on_partial_watch_failure() {
+        let keep = PathBuf::from("/proj/keep");
+        let old = PathBuf::from("/proj/old");
+        let ok_new = PathBuf::from("/proj/ok_new");
+        let bad_new = PathBuf::from("/proj/bad_new");
+
+        let mut os_dirs = HashSet::from([keep.clone(), old.clone()]);
+        let desired = HashSet::from([keep.clone(), ok_new.clone(), bad_new.clone()]);
+
+        let mut state = (Vec::new(), Vec::new());
+        let res = sync_os_dirs(
+            &mut state,
+            &mut os_dirs,
+            &desired,
+            |(unwatched, _), d| {
+                unwatched.push(d.to_path_buf());
+                Ok(())
+            },
+            |(_, watched), d| {
+                if d == bad_new.as_path() {
+                    Err("inotify limit reached".into())
+                } else {
+                    watched.push(d.to_path_buf());
+                    Ok(())
+                }
+            },
+        );
+        let (unwatched, watched) = state;
+        assert!(matches!(res, Err(WatcherError::Notify(_))));
+        assert_eq!(unwatched, vec![old.clone()]);
+        assert!(!os_dirs.contains(&old), "unwatched dir must be removed from os_dirs");
+        assert!(os_dirs.contains(&keep), "retained dir must remain in os_dirs");
+        assert!(!os_dirs.contains(&bad_new), "failed dir must not be inserted into os_dirs");
+        // Every dir that succeeded in watch() must be present in os_dirs (in sync with OS watcher).
+        for w in &watched {
+            assert!(os_dirs.contains(w));
+        }
+    }
+
+    #[test]
+    fn sync_os_dirs_preserves_os_dirs_on_partial_unwatch_failure() {
+        let keep = PathBuf::from("/proj/keep");
+        let ok_old = PathBuf::from("/proj/ok_old");
+        let bad_old = PathBuf::from("/proj/bad_old");
+        let new_dir = PathBuf::from("/proj/new_dir");
+
+        let mut os_dirs = HashSet::from([keep.clone(), ok_old.clone(), bad_old.clone()]);
+        let desired = HashSet::from([keep.clone(), new_dir.clone()]);
+
+        let mut state = (Vec::new(), Vec::new());
+        let res = sync_os_dirs(
+            &mut state,
+            &mut os_dirs,
+            &desired,
+            |(unwatched, _), d| {
+                if d == bad_old.as_path() {
+                    Err("unwatch failed".into())
+                } else {
+                    unwatched.push(d.to_path_buf());
+                    Ok(())
+                }
+            },
+            |(_, watched), d| {
+                watched.push(d.to_path_buf());
+                Ok(())
+            },
+        );
+        let (unwatched, watched) = state;
+        assert!(matches!(res, Err(WatcherError::Notify(_))));
+        assert!(os_dirs.contains(&keep), "retained dir must remain in os_dirs");
+        assert!(os_dirs.contains(&bad_old), "failed unwatch dir must remain in os_dirs");
+        for u in &unwatched {
+            assert!(!os_dirs.contains(u), "successfully unwatched dir must be removed from os_dirs");
+        }
+        assert!(watched.is_empty(), "watch must not run after unwatch fails");
+        assert!(!os_dirs.contains(&new_dir));
     }
 }

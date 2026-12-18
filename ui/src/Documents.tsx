@@ -1855,11 +1855,16 @@ function FileViewer(
     });
   });
 
+  const [watchPaused, setWatchPaused] = createSignal(false);
+  const [watchRetrySeq, setWatchRetrySeq] = createSignal(0);
+
   createEffect(() => {
     const req = requestKey();
+    watchRetrySeq();
     syncSeq += 1;
     clearDeferredSyncTimer();
     setExternalChange(false);
+    setWatchPaused(false);
     if (!req) return;
     const { rel_path, ...target } = req;
     let disposed = false, watchId: string | null = null, sub: StreamSubscription | null = null;
@@ -1867,6 +1872,7 @@ function FileViewer(
       .then((res) => {
         if (disposed) { void p.client.call({ type: "fs_watch_stop", watch_id: res.watch_id }).catch(() => {}); return; }
         watchId = res.watch_id;
+        setWatchPaused(false);
         sub = subscribeStream(res.stream_name, (frame) => {
           if (disposed) return;
           if (frame.kind === "overflow") return scheduleExternalChange();
@@ -1877,7 +1883,10 @@ function FileViewer(
           }
         });
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (disposed) return;
+        if (!isUnsupportedRemoteError(err)) setWatchPaused(true);
+      });
     onCleanup(() => {
       disposed = true;
       clearDeferredSyncTimer();
@@ -2290,6 +2299,23 @@ function FileViewer(
               )}
             </For>
           </pre>
+        </div>
+      </Show>
+      <Show when={!isMissingFile() && watchPaused()}>
+        <div class="watch-paused-notice" data-watch-paused-notice role="status">
+          <span class="muted">Watch paused</span>
+          <span class="muted">·</span>
+          <button
+            type="button"
+            class="file-external-btn"
+            data-watch-paused-refresh
+            onClick={() => {
+              setWatchRetrySeq((n) => n + 1);
+              void handleExternalChange();
+            }}
+          >
+            Refresh
+          </button>
         </div>
       </Show>
       <Show when={!isMissingFile() && externalChange() && !saveConflict()}>

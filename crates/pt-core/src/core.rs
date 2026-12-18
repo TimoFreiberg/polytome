@@ -444,7 +444,7 @@ impl Core {
                 ));
             }
         };
-        match dispatch(&self.inner, parsed).await {
+        match Box::pin(dispatch(&self.inner, parsed)).await {
             Ok(data) => ok_envelope(data),
             Err(error) => error_envelope(error),
         }
@@ -2086,12 +2086,17 @@ pub(crate) async fn proxy_plugin_http(
 async fn update_runtime_summary(
     inner: &Arc<Inner>,
     session_key: &str,
-    summary: SessionSummary,
+    mut summary: SessionSummary,
 ) -> bool {
     let mut fleet = inner.fleet.lock().await;
     let Some(runtime) = fleet.sessions.get_mut(session_key) else {
         return false;
     };
+    if summary.activity.turn_in_flight {
+        summary.activity.unread_completion = false;
+    } else {
+        summary.activity.unread_completion |= runtime.summary.activity.unread_completion;
+    }
     if runtime.summary == summary {
         return false;
     }
@@ -2679,24 +2684,6 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             encode(response)
         }
         BridgeRequest::SubscribeSession { session_key } => {
-            {
-                let mut cleared_unread = false;
-                {
-                    let mut fleet = inner.fleet.lock().await;
-                    if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
-                        tracker.unread_completion = false;
-                    }
-                    if let Some(rt) = fleet.sessions.get_mut(&session_key) {
-                        if rt.summary.activity.unread_completion {
-                            rt.summary.activity.unread_completion = false;
-                            cleared_unread = true;
-                        }
-                    }
-                }
-                if cleared_unread {
-                    inner.emit_sessions_updated().await;
-                }
-            }
             let runtime = current_runtime(inner, &session_key).await?;
             if runtime.summary.lifecycle == SessionLifecycleState::Live {
                 let existing_snapshot = inner.subscriptions.lock().ok().and_then(|subscriptions| {
@@ -2727,10 +2714,41 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
         }
         BridgeRequest::UnsubscribeSession { session_key } => {
-            if let Some(seed) = stop_subscription_returning_seed(inner, &session_key) {
-                inner.fleet.lock().await.bg_trackers.insert(session_key.clone(), seed);
+            if let Some(mut seed) = stop_subscription_returning_seed(inner, &session_key) {
+                let mut fleet = inner.fleet.lock().await;
+                if let Some(rt) = fleet.sessions.get(&session_key) {
+                    seed.unread_completion = rt.summary.activity.unread_completion;
+                }
+                fleet.bg_trackers.insert(session_key.clone(), seed);
             }
             encode(UnsubscribeSessionResponse { unsubscribed: true })
+        }
+        BridgeRequest::SetSessionUnread {
+            session_key,
+            unread,
+        } => {
+            let changed = {
+                let mut fleet = inner.fleet.lock().await;
+                let Some(rt) = fleet.sessions.get_mut(&session_key) else {
+                    return Err(rpc_error(
+                        "unknown_session",
+                        format!("unknown session: {session_key}"),
+                    ));
+                };
+                let mut changed = false;
+                if rt.summary.activity.unread_completion != unread {
+                    rt.summary.activity.unread_completion = unread;
+                    changed = true;
+                }
+                if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
+                    tracker.unread_completion = unread;
+                }
+                changed
+            };
+            if changed {
+                inner.emit_sessions_updated().await;
+            }
+            encode(json!({ "applied": true, "unread": unread }))
         }
         BridgeRequest::LoadOlderHistory {
             session_key,
