@@ -1240,6 +1240,64 @@ article img {
   font-size: 12px;
   padding: 2px 4px;
 }
+.prompt-history-search {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  background: var(--bg);
+  border: 1px solid var(--line-focus, var(--line));
+  border-radius: 6px;
+  font-size: 12px;
+}
+.prompt-history-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.prompt-history-label {
+  color: var(--accent, var(--gold));
+  font-weight: 600;
+  flex: none;
+}
+.prompt-history-input {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  outline: none;
+}
+.prompt-history-input:focus {
+  border-color: var(--accent, var(--gold));
+}
+.prompt-history-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.prompt-history-notice {
+  font-size: 11px;
+  color: var(--warning, var(--gold));
+  background: color-mix(in srgb, var(--warning, var(--gold)) 10%, transparent);
+  padding: 3px 6px;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+.prompt-history-preview {
+  max-height: 72px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--box, var(--bg)) 60%, transparent);
+  cursor: pointer;
+}
 .draft-badge {
   padding: 0 5px;
   border-radius: 4px;

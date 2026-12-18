@@ -47,6 +47,7 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::evidence::merge_reopened_evidence;
+use crate::prompt_history::{ensure_local_host, PromptHistoryStore};
 use crate::pty::{PtyError, PtyManager};
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
 use crate::search::ConversationSearchIndex;
@@ -158,6 +159,10 @@ impl Core {
         let pty = Arc::new(PtyManager::new(streams.clone()));
         let watcher = Arc::new(FsWatcherManager::new(streams.clone()));
         let search = Arc::new(ConversationSearchIndex::new(&state_dir, &data_dir));
+        let prompt_history = PromptHistoryStore::from_core_dirs(
+            options.polytoken_data_dir_override.as_deref(),
+            config_dir.as_deref(),
+        );
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
             dev_ui_feedback_enabled: options.dev_ui_feedback_enabled,
@@ -174,6 +179,7 @@ impl Core {
             pty,
             watcher,
             search,
+            prompt_history,
             fleet: AsyncMutex::new(FleetState {
                 order: initial_order,
                 sessions: HashMap::new(),
@@ -283,6 +289,7 @@ pub(crate) struct Inner {
     pty: Arc<PtyManager>,
     watcher: Arc<FsWatcherManager>,
     search: Arc<ConversationSearchIndex>,
+    prompt_history: PromptHistoryStore,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     sandbox: SandboxState,
@@ -2214,6 +2221,12 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     )
                     .await
                     .map_err(fleet_error_to_rpc)?;
+                if let Some(prompt) = initial_prompt
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    let _ = inner.prompt_history.append(&canonical, prompt);
+                }
                 match inner
                     .local
                     .discover_session_by_id(&summary.session_id)
@@ -2564,9 +2577,24 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .collect::<Vec<_>>();
             let accepted = connection
                 .client
-                .prompt(text, image_parts)
+                .prompt(text.clone(), image_parts)
                 .await
                 .map_err(client_error_to_rpc)?;
+            if !text.trim().is_empty() {
+                let local_project = {
+                    let fleet = inner.fleet.lock().await;
+                    fleet
+                        .sessions
+                        .get(&session_key)
+                        .filter(|rt| rt.summary.host_id == "local")
+                        .map(|rt| rt.summary.project_path.clone())
+                        .filter(|p| !p.trim().is_empty())
+                };
+                if let Some(project_path) = local_project {
+                    let expanded = expand_tilde_local(&project_path);
+                    let _ = inner.prompt_history.append(&expanded, &text);
+                }
+            }
             let disposition = if accepted.queued_item.is_some() {
                 PromptDisposition::Queued
             } else {
@@ -3600,6 +3628,45 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     raw: None,
                 })?;
             encode(response)
+        }
+        BridgeRequest::GetPromptHistory {
+            project_path,
+            host_id,
+        } => {
+            ensure_local_host(host_id.as_deref())?;
+            let trimmed = project_path.trim();
+            if trimmed.is_empty() {
+                return Err(rpc_error(
+                    "invalid_argument",
+                    "project_path must not be empty",
+                ));
+            }
+            let expanded = expand_tilde_local(trimmed);
+            let store = inner.prompt_history.clone();
+            let resp = tokio::task::spawn_blocking(move || store.read(&expanded))
+                .await
+                .map_err(|err| rpc_error("internal_error", err.to_string()))?;
+            encode(resp)
+        }
+        BridgeRequest::AppendPromptHistory {
+            project_path,
+            text,
+            host_id,
+        } => {
+            ensure_local_host(host_id.as_deref())?;
+            let trimmed = project_path.trim();
+            if trimmed.is_empty() {
+                return Err(rpc_error(
+                    "invalid_argument",
+                    "project_path must not be empty",
+                ));
+            }
+            let expanded = expand_tilde_local(trimmed);
+            let store = inner.prompt_history.clone();
+            let resp = tokio::task::spawn_blocking(move || store.append(&expanded, &text))
+                .await
+                .map_err(|err| rpc_error("internal_error", err.to_string()))??;
+            encode(resp)
         }
     }
 }

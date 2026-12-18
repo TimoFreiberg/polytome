@@ -82,16 +82,24 @@ export function Composer(p: {
       p.client.putStore("prompt_drafts", sessionKey, value);
   let el!: HTMLDivElement,
     file!: HTMLInputElement,
+    historySearchInputEl: HTMLInputElement | undefined,
     range: Range | undefined,
     peekTimer: number | undefined,
     historyIdx = -1,
     isMounted = true,
     stashedDraft: DraftPayload | null = null,
+    reverseSearchStash: DraftBasePayload | null = null,
+    reverseSearchReqSeq = 0,
     applyingHistory = false;
   const [images, setImages] = createSignal<DraftImage[]>(initial.images),
     [localSent, setLocalSent] = createSignal<string[]>(
       local<string[]>(histKey, []),
     ),
+    [sharedHistory, setSharedHistory] = createSignal<string[]>([]),
+    [reverseSearchOpen, setReverseSearchOpen] = createSignal(false),
+    [reverseSearchQuery, setReverseSearchQuery] = createSignal(""),
+    [reverseSearchIdx, setReverseSearchIdx] = createSignal(0),
+    [historyNotice, setHistoryNotice] = createSignal<string | null>(null),
     [status, info] = createSignal(""),
     [sending, wait] = createSignal(false),
     [suggestions, suggest] = createSignal<string[]>([]),
@@ -423,6 +431,111 @@ export function Composer(p: {
     }
     return out;
   }
+  function reverseSearchEntries(): string[] {
+    const ordered = [...sharedHistory(), ...promptHistory()];
+    const seen = new Set<string>();
+    const newestFirst: string[] = [];
+    for (let i = ordered.length - 1; i >= 0; i -= 1) {
+      const text = ordered[i]?.trim();
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
+      newestFirst.push(text);
+    }
+    return newestFirst;
+  }
+  function reverseSearchMatches(): string[] {
+    const q = reverseSearchQuery().trim().toLowerCase();
+    const all = reverseSearchEntries();
+    if (!q) return all;
+    return all.filter((entry) => entry.toLowerCase().includes(q));
+  }
+  function currentReverseMatch(): string | undefined {
+    const matches = reverseSearchMatches();
+    if (!matches.length) return undefined;
+    const idx = Math.min(reverseSearchIdx(), matches.length - 1);
+    return matches[idx];
+  }
+  function cycleReverseSearch(step: 1 | -1) {
+    const matches = reverseSearchMatches();
+    if (!matches.length) return;
+    setReverseSearchIdx((idx) => (idx + step + matches.length) % matches.length);
+  }
+  function openReverseSearch() {
+    if (reverseSearchOpen()) {
+      cycleReverseSearch(1);
+      requestAnimationFrame(() => historySearchInputEl?.focus());
+      return;
+    }
+    reverseSearchStash = cloneDraftBasePayload({
+      parts: parts(),
+      images: images(),
+    });
+    updateSuggestions([]);
+    setReverseSearchQuery("");
+    setReverseSearchIdx(0);
+    setHistoryNotice(null);
+    setReverseSearchOpen(true);
+    requestAnimationFrame(() => historySearchInputEl?.focus());
+    const pm = projectMeta();
+    const reqSeq = ++reverseSearchReqSeq;
+    if (pm.path && pm.hostId === "local") {
+      void call({
+        type: "get_prompt_history",
+        project_path: pm.path,
+        host_id: pm.hostId,
+      })
+        .then((res) => {
+          if (!isMounted || reqSeq !== reverseSearchReqSeq) return;
+          setSharedHistory(res.entries ?? []);
+          setHistoryNotice(res.notice ?? null);
+        })
+        .catch(() => {
+          // Fall back cleanly to local session history.
+        });
+    }
+  }
+  function resetReverseSearchState() {
+    reverseSearchReqSeq += 1;
+    reverseSearchStash = null;
+    setReverseSearchOpen(false);
+    setReverseSearchQuery("");
+    setReverseSearchIdx(0);
+    setHistoryNotice(null);
+  }
+  function acceptReverseSearch() {
+    const matched = currentReverseMatch();
+    const stash = reverseSearchStash;
+    resetReverseSearchState();
+    if (matched !== undefined) {
+      const preservedChips = (stash?.parts ?? []).filter(
+        (part) => typeof part !== "string",
+      );
+      const nextParts: DraftPart[] = preservedChips.length
+        ? [matched, " ", ...preservedChips]
+        : [matched];
+      applyDraftToDom(
+        {
+          parts: nextParts,
+          images: stash ? [...stash.images] : [...images()],
+        },
+        true,
+      );
+      save();
+    } else if (stash) {
+      applyDraftToDom(stash, false);
+      save();
+    }
+    requestAnimationFrame(() => el?.focus());
+  }
+  function cancelReverseSearch() {
+    const stash = reverseSearchStash;
+    resetReverseSearchState();
+    if (stash) {
+      applyDraftToDom(stash, false);
+      save();
+    }
+    requestAnimationFrame(() => el?.focus());
+  }
   function applyDraftToDom(payload: DraftPayload, suppressAutocomplete = true) {
     applyingHistory = true;
     setSuppressSuggest(suppressAutocomplete);
@@ -590,6 +703,7 @@ export function Composer(p: {
     range = undefined;
     historyIdx = -1;
     stashedDraft = null;
+    resetReverseSearchState();
     pasteUndoStack = [];
     setSuppressSuggest(false);
     refs.clear();
@@ -650,6 +764,7 @@ export function Composer(p: {
       if (!opts?.preserveDom) {
         historyIdx = -1;
         stashedDraft = null;
+        resetReverseSearchState();
         pasteUndoStack = [];
         setSuppressSuggest(false);
         setStashedForRecall(
@@ -719,6 +834,11 @@ export function Composer(p: {
         e.target.closest(".settings, input, textarea, select")
       )
         return;
+      if (reverseSearchOpen()) {
+        e.preventDefault();
+        cancelReverseSearch();
+        return;
+      }
       if (suggestions().length) {
         e.preventDefault();
         suggest([]);
@@ -1444,6 +1564,7 @@ export function Composer(p: {
   }
   async function sendGuiFeedback() {
     if (sending() || !p.client.boot.dev_ui_feedback_enabled) return;
+    resetReverseSearchState();
     syncContent();
     const raw = content();
     const draft = crypto.randomUUID();
@@ -1467,6 +1588,7 @@ export function Composer(p: {
   }
   async function send() {
     if (sending()) return;
+    resetReverseSearchState();
     syncContent();
     const raw = content(),
       text = raw.trim();
@@ -1548,6 +1670,7 @@ export function Composer(p: {
       }
       historyIdx = -1;
       stashedDraft = null;
+      resetReverseSearchState();
       pasteUndoStack = [];
       reconcileAcceptedDraft(id, draft, writeDraftStore);
     } catch (e) {
@@ -1709,15 +1832,157 @@ export function Composer(p: {
           )}
         </For>
       </div>
+      <Show when={reverseSearchOpen()}>
+        <div
+          class="prompt-history-search"
+          data-prompt-history-search
+          role="region"
+          aria-label="Prompt history search"
+        >
+          <div class="prompt-history-search-row">
+            <span class="prompt-history-label">History</span>
+            <input
+              ref={historySearchInputEl}
+              type="text"
+              class="prompt-history-input"
+              data-prompt-history-input
+              aria-label="Search prompt history"
+              placeholder="Filter previous prompts…"
+              value={reverseSearchQuery()}
+              onInput={(e) => {
+                setReverseSearchQuery(e.currentTarget.value);
+                setReverseSearchIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.isComposing) return;
+                if (
+                  e.ctrlKey &&
+                  !e.metaKey &&
+                  !e.altKey &&
+                  !e.shiftKey &&
+                  e.code === "KeyR"
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cycleReverseSearch(1);
+                  return;
+                }
+                if (
+                  e.ctrlKey &&
+                  !e.metaKey &&
+                  !e.altKey &&
+                  !e.shiftKey &&
+                  e.code === "KeyS"
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cycleReverseSearch(-1);
+                  return;
+                }
+                if (
+                  e.key === "Escape" ||
+                  (e.ctrlKey &&
+                    !e.metaKey &&
+                    !e.altKey &&
+                    !e.shiftKey &&
+                    (e.code === "KeyG" || e.code === "KeyC"))
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelReverseSearch();
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  cycleReverseSearch(1);
+                  return;
+                }
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  cycleReverseSearch(-1);
+                  return;
+                }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  acceptReverseSearch();
+                  return;
+                }
+                if (
+                  e.key === "ArrowRight" &&
+                  e.currentTarget.selectionStart === e.currentTarget.value.length &&
+                  e.currentTarget.selectionEnd === e.currentTarget.value.length
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  acceptReverseSearch();
+                }
+              }}
+            />
+            <span class="prompt-history-count muted" data-prompt-history-count>
+              {(() => {
+                const total = reverseSearchMatches().length;
+                if (!total) return "0/0";
+                const idx = Math.min(reverseSearchIdx(), total - 1);
+                return `${idx + 1}/${total}`;
+              })()}
+            </span>
+            <button
+              type="button"
+              title="Accept match (Enter)"
+              data-prompt-history-accept
+              disabled={currentReverseMatch() === undefined}
+              onClick={acceptReverseSearch}
+            >
+              Use
+            </button>
+            <button
+              type="button"
+              title="Cancel and restore draft (Esc)"
+              data-prompt-history-cancel
+              onClick={cancelReverseSearch}
+            >
+              <X />
+            </button>
+          </div>
+          <Show when={historyNotice()}>
+            {(notice) => (
+              <div
+                class="prompt-history-notice"
+                data-prompt-history-notice
+                title={notice()}
+              >
+                {notice()}
+              </div>
+            )}
+          </Show>
+          <div
+            class="prompt-history-preview"
+            data-prompt-history-preview
+            classList={{ muted: currentReverseMatch() === undefined }}
+            onClick={() => {
+              if (currentReverseMatch() !== undefined) acceptReverseSearch();
+            }}
+          >
+            {currentReverseMatch() ?? "No matching prompts"}
+          </div>
+        </div>
+      </Show>
       <div
         data-composer
         contenteditable="true"
         role="textbox"
         aria-label="Message session"
         ref={el}
+        onFocus={() => {
+          if (!applyingHistory && reverseSearchOpen()) {
+            resetReverseSearchState();
+          }
+        }}
         onInput={() => {
           setSuppressSuggest(false);
           if (!applyingHistory) {
+            if (reverseSearchOpen()) resetReverseSearchState();
             historyIdx = -1;
             stashedDraft = null;
           }
@@ -1731,6 +1996,18 @@ export function Composer(p: {
         }}
         onKeyDown={(e) => {
           if (e.isComposing) return;
+          if (
+            e.ctrlKey &&
+            !e.metaKey &&
+            !e.altKey &&
+            !e.shiftKey &&
+            e.code === "KeyR"
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            openReverseSearch();
+            return;
+          }
           if (
             (e.metaKey || e.ctrlKey) &&
             !e.shiftKey &&

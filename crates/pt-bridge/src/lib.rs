@@ -1694,6 +1694,17 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    GetPromptHistory {
+        project_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<HostId>,
+    },
+    AppendPromptHistory {
+        project_path: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<HostId>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2339,6 +2350,29 @@ pub struct TerminalListResponse {
 }
 
 // ============================================================================
+// 8c. SHARED UPSTREAM PROMPT HISTORY
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PromptHistoryResponse {
+    #[serde(default)]
+    pub entries: Vec<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendPromptHistoryResponse {
+    pub appended: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+// ============================================================================
 // 9. BULK STREAMING CHANNEL (`StreamHub`)
 // ============================================================================
 
@@ -2591,6 +2625,17 @@ mod tests {
             json!({
                 "type": "terminal_list",
                 "session_key": "local:0ge5z3-crate"
+            }),
+            json!({
+                "type": "get_prompt_history",
+                "project_path": "/Users/timo/src/polytoken-gui",
+                "host_id": "local"
+            }),
+            json!({
+                "type": "append_prompt_history",
+                "project_path": "/Users/timo/src/polytoken-gui",
+                "text": "Inspect prompt history",
+                "host_id": "local"
             }),
         ];
 

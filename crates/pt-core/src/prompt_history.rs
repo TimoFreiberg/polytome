@@ -1,0 +1,765 @@
+//! Shared upstream Polytoken (`v0.10.4`+) per-project prompt history store.
+//!
+//! Layout & wire format (matching `polytoken-cli/src/tui/prompt_history.rs`):
+//! - Base directory: `<config_dir>/prompt_history/`
+//! - Per-project directory: `<base_dir>/<project_dir_key>/`
+//! - Prompt file: `prompt_prompt.txt` (newline-delimited JSON objects of [`PromptHistoryRecordV2`])
+//!
+//! Durability & safety invariants:
+//! - Writes acquire an exclusive advisory lock on a sibling `.prompt_prompt.txt.lock` file,
+//!   re-read the current file, merge the new entry, write a sibling temporary file in the same
+//!   directory, sync it, set `0o600` permissions on Unix, and atomically `fs::rename` into place.
+//! - **Fail-closed:** if an existing `prompt_prompt.txt` contains invalid UTF-8, invalid JSON, or
+//!   unknown fields, both `read` and `append` refuse to overwrite it and return `read_only: true`
+//!   with an inspectable `notice`, leaving the on-disk bytes untouched.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use pt_bridge::{AppendPromptHistoryResponse, PromptHistoryResponse, RpcError};
+pub use pt_wire::prompt_history::{
+    project_history_key, PromptHistoryKind, PromptHistoryRecordV2, PROMPT_HISTORY_DIR_NAME,
+    PROMPT_HISTORY_FILE_NAME,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+const PROMPT_HISTORY_LOCK_NAME: &str = ".prompt_prompt.txt.lock";
+
+/// Default maximum persisted prompt history entries per kind (matches upstream `tui.history.max_entries`).
+pub const DEFAULT_MAX_PROMPT_HISTORY_ENTRIES: usize = 1_000;
+
+#[derive(Debug, Clone)]
+pub struct PromptHistoryStore {
+    base_dir: Option<PathBuf>,
+    max_entries: usize,
+}
+
+impl PromptHistoryStore {
+    pub fn new(base_dir: Option<PathBuf>) -> Self {
+        Self {
+            base_dir,
+            max_entries: DEFAULT_MAX_PROMPT_HISTORY_ENTRIES,
+        }
+    }
+
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
+        self
+    }
+
+    pub fn from_core_dirs(
+        polytoken_data_dir_override: Option<&Path>,
+        polytoken_config_dir: Option<&Path>,
+    ) -> Self {
+        Self::new(resolve_prompt_history_base_dir(
+            polytoken_data_dir_override,
+            polytoken_config_dir,
+        ))
+    }
+
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.base_dir.as_deref()
+    }
+
+    /// Resolve the canonical per-project `prompt_prompt.txt` path.
+    pub fn history_file_path(&self, project_path: &Path) -> Option<PathBuf> {
+        let base = self.base_dir.as_ref()?;
+        let normalized = canonicalize_if_exists(project_path);
+        let key = project_history_key(&normalized);
+        Some(base.join(key).join(PROMPT_HISTORY_FILE_NAME))
+    }
+
+    fn readable_history_file_path(&self, project_path: &Path) -> Option<PathBuf> {
+        let base = self.base_dir.as_ref()?;
+        let canonical = canonicalize_if_exists(project_path);
+        let canonical_file = base
+            .join(project_history_key(&canonical))
+            .join(PROMPT_HISTORY_FILE_NAME);
+        if canonical_file.exists() || canonical == project_path {
+            return Some(canonical_file);
+        }
+        let raw_file = base
+            .join(project_history_key(project_path))
+            .join(PROMPT_HISTORY_FILE_NAME);
+        if raw_file.exists() {
+            Some(raw_file)
+        } else {
+            Some(canonical_file)
+        }
+    }
+
+    /// Read shared per-project prompt history (oldest -> newest).
+    /// Fail-closed: unparseable files return `read_only: true` with an inspectable `notice`.
+    pub fn read(&self, project_path: &Path) -> PromptHistoryResponse {
+        let Some(file_path) = self.readable_history_file_path(project_path) else {
+            return PromptHistoryResponse {
+                entries: Vec::new(),
+                read_only: true,
+                notice: Some("Prompt history directory is unavailable.".to_string()),
+            };
+        };
+        match read_and_parse_v2(&file_path) {
+            ReadOutcome::Missing => PromptHistoryResponse {
+                entries: Vec::new(),
+                read_only: false,
+                notice: None,
+            },
+            ReadOutcome::Parsed(records) => {
+                let mut entries: Vec<String> = Vec::with_capacity(records.len());
+                for rec in records {
+                    if rec.kind != PromptHistoryKind::Prompt {
+                        continue;
+                    }
+                    if rec.text.trim().is_empty() {
+                        continue;
+                    }
+                    if entries.last().map(String::as_str) != Some(rec.text.as_str()) {
+                        entries.push(rec.text);
+                    }
+                }
+                PromptHistoryResponse {
+                    entries,
+                    read_only: false,
+                    notice: None,
+                }
+            }
+            ReadOutcome::Unparseable(reason) => PromptHistoryResponse {
+                entries: Vec::new(),
+                read_only: true,
+                notice: Some(read_only_notice(&file_path, &reason)),
+            },
+        }
+    }
+
+    /// Append a prompt entry using lock + re-read + merge + atomic sibling temp-file rename.
+    /// Blank prompts and consecutive duplicates are ignored.
+    /// Fail-closed: if the existing file is unparseable, refuses to overwrite and returns `read_only: true`.
+    pub fn append(&self, project_path: &Path, text: &str) -> Result<AppendPromptHistoryResponse, RpcError> {
+        if text.trim().is_empty() {
+            return Ok(AppendPromptHistoryResponse {
+                appended: false,
+                read_only: false,
+                notice: None,
+            });
+        }
+        let Some(file_path) = self.history_file_path(project_path) else {
+            return Ok(AppendPromptHistoryResponse {
+                appended: false,
+                read_only: true,
+                notice: Some("Prompt history directory is unavailable.".to_string()),
+            });
+        };
+        let Some(parent) = file_path.parent() else {
+            return Err(RpcError {
+                code: "io_error".to_string(),
+                message: "prompt history path has no parent directory".to_string(),
+                http_status: None,
+                retryable: Some(false),
+                raw: None,
+            });
+        };
+        fs::create_dir_all(parent).map_err(|err| io_rpc_error("create prompt history dir", err))?;
+
+        let lock_path = parent.join(PROMPT_HISTORY_LOCK_NAME);
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| io_rpc_error("open prompt history lock", err))?;
+        lock_file
+            .lock()
+            .map_err(|err| io_rpc_error("lock prompt history", err))?;
+
+        let mut records = match read_and_parse_v2(&file_path) {
+            ReadOutcome::Missing => Vec::new(),
+            ReadOutcome::Parsed(existing) => existing,
+            ReadOutcome::Unparseable(reason) => {
+                return Ok(AppendPromptHistoryResponse {
+                    appended: false,
+                    read_only: true,
+                    notice: Some(read_only_notice(&file_path, &reason)),
+                });
+            }
+        };
+
+        if records
+            .last()
+            .is_some_and(|last| last.kind == PromptHistoryKind::Prompt && last.text == text)
+        {
+            return Ok(AppendPromptHistoryResponse {
+                appended: false,
+                read_only: false,
+                notice: None,
+            });
+        }
+
+        let next_seq = records
+            .iter()
+            .map(|r| r.seq)
+            .max()
+            .map_or(0, |s| s.saturating_add(1));
+        records.push(PromptHistoryRecordV2 {
+            text: text.to_string(),
+            kind: PromptHistoryKind::Prompt,
+            command_shared: None,
+            seq: next_seq,
+        });
+        trim_records_per_kind(&mut records, self.max_entries);
+
+        let payload = serialize_v2_records(&records)?;
+        atomic_write_sibling(parent, &file_path, &payload)?;
+
+        Ok(AppendPromptHistoryResponse {
+            appended: true,
+            read_only: false,
+            notice: None,
+        })
+    }
+}
+
+/// Trim persisted history records per [`PromptHistoryKind`] to at most `max_entries` newest
+/// records, preserving chronological order.
+fn trim_records_per_kind(records: &mut Vec<PromptHistoryRecordV2>, max_entries: usize) {
+    if max_entries == 0 {
+        records.clear();
+        return;
+    }
+    let mut prompt_count = 0usize;
+    let mut command_count = 0usize;
+    let mut slash_count = 0usize;
+    let mut keep = vec![false; records.len()];
+    for (idx, rec) in records.iter().enumerate().rev() {
+        let count = match rec.kind {
+            PromptHistoryKind::Prompt => &mut prompt_count,
+            PromptHistoryKind::Command => &mut command_count,
+            PromptHistoryKind::Slash => &mut slash_count,
+        };
+        if *count < max_entries {
+            *count += 1;
+            keep[idx] = true;
+        }
+    }
+    let mut keep_iter = keep.into_iter();
+    records.retain(|_| keep_iter.next().unwrap_or(false));
+}
+
+/// Resolve `<config_dir>/prompt_history` while keeping isolated test/headless runs strictly
+/// separated from the operator's `~/.config/polytoken`.
+///
+/// - When `polytoken_data_dir_override` is `Some` (isolated test/headless run), always resolve
+///   from the isolated `polytoken_config_dir` (or sibling `config` directory) and never read
+///   ambient `POLYTOKEN_CONFIG_PATH` / `POLYTOKEN_CONFIG_DIR`.
+/// - When `polytoken_data_dir_override` is `None` (normal operator run), follow upstream
+///   Polytoken precedence: `POLYTOKEN_CONFIG_PATH` (literal config root, no `/polytoken` suffix)
+///   -> `XDG_CONFIG_HOME/polytoken` -> `HOME/.config/polytoken`.
+pub fn resolve_prompt_history_base_dir(
+    polytoken_data_dir_override: Option<&Path>,
+    polytoken_config_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if polytoken_data_dir_override.is_some() {
+        return resolve_prompt_history_base_dir_with_env(
+            polytoken_data_dir_override,
+            polytoken_config_dir,
+            None,
+            None,
+            None,
+        );
+    }
+    let config_path = std::env::var("POLYTOKEN_CONFIG_PATH").ok();
+    let xdg_config_home = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var_os("HOME");
+    resolve_prompt_history_base_dir_with_env(
+        None,
+        polytoken_config_dir,
+        config_path.as_deref(),
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn resolve_prompt_history_base_dir_with_env(
+    polytoken_data_dir_override: Option<&Path>,
+    polytoken_config_dir: Option<&Path>,
+    polytoken_config_path: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(data_dir) = polytoken_data_dir_override {
+        if let Some(cfg) = polytoken_config_dir {
+            return Some(cfg.join(PROMPT_HISTORY_DIR_NAME));
+        }
+        let isolated_cfg = data_dir
+            .parent()
+            .map(|p| p.join("config"))
+            .unwrap_or_else(|| data_dir.join("config"));
+        return Some(isolated_cfg.join(PROMPT_HISTORY_DIR_NAME));
+    }
+
+    if let Some(explicit) = polytoken_config_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(explicit).join(PROMPT_HISTORY_DIR_NAME));
+    }
+    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(xdg)
+                .join("polytoken")
+                .join(PROMPT_HISTORY_DIR_NAME),
+        );
+    }
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("polytoken")
+                .join(PROMPT_HISTORY_DIR_NAME),
+        );
+    }
+    polytoken_config_dir.map(|cfg| cfg.join(PROMPT_HISTORY_DIR_NAME))
+}
+
+/// Validate that a prompt history request targets the local host.
+pub fn ensure_local_host(host_id: Option<&str>) -> Result<(), RpcError> {
+    let host = host_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("local");
+    if host != "local" {
+        return Err(RpcError {
+            code: "unsupported_remote".to_string(),
+            message: format!("Prompt history is not available over SSH yet ({host})"),
+            http_status: None,
+            retryable: Some(false),
+            raw: Some(json!({ "host_id": host })),
+        });
+    }
+    Ok(())
+}
+
+/// Sanitize a project directory path into Polytoken's per-project history directory key.
+///
+/// Delegates to [`pt_wire::prompt_history::project_history_key`] for exact upstream parity.
+pub fn project_dir_key(project_path: &Path) -> String {
+    project_history_key(project_path)
+}
+
+fn read_only_notice(file_path: &Path, reason: &str) -> String {
+    let file_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(PROMPT_HISTORY_FILE_NAME);
+    format!("{file_name} is read-only ({reason}).")
+}
+
+fn canonicalize_if_exists(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+enum ReadOutcome {
+    Missing,
+    Parsed(Vec<PromptHistoryRecordV2>),
+    Unparseable(String),
+}
+
+fn read_and_parse_v2(path: &Path) -> ReadOutcome {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == ErrorKind::NotFound => return ReadOutcome::Missing,
+        Err(err) => return ReadOutcome::Unparseable(format!("read failed: {err}")),
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => return ReadOutcome::Unparseable(format!("invalid UTF-8: {err}")),
+    };
+    match parse_v2_file(&text) {
+        Ok(records) => ReadOutcome::Parsed(records),
+        Err(reason) => ReadOutcome::Unparseable(reason),
+    }
+}
+
+pub fn parse_v2_file(raw: &str) -> Result<Vec<PromptHistoryRecordV2>, String> {
+    let mut records = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: PromptHistoryRecordV2 = serde_json::from_str(line)
+            .map_err(|err| format!("line {}: {err}", idx + 1))?;
+        records.push(rec);
+    }
+    Ok(records)
+}
+
+pub fn serialize_v2_records(records: &[PromptHistoryRecordV2]) -> Result<Vec<u8>, RpcError> {
+    let mut out = Vec::new();
+    for rec in records {
+        let line = serde_json::to_string(rec).map_err(|err| RpcError {
+            code: "serialization_error".to_string(),
+            message: err.to_string(),
+            http_status: None,
+            retryable: Some(false),
+            raw: None,
+        })?;
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+fn atomic_write_sibling(parent: &Path, target: &Path, payload: &[u8]) -> Result<(), RpcError> {
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        PROMPT_HISTORY_FILE_NAME,
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut tmp_file = create_private_temp_file(&tmp_path)?;
+        tmp_file.write_all(payload)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io_rpc_error("atomic write prompt history", err));
+    }
+    Ok(())
+}
+
+fn create_private_temp_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn io_rpc_error(action: &str, err: std::io::Error) -> RpcError {
+    RpcError {
+        code: "io_error".to_string(),
+        message: format!("{action}: {err}"),
+        http_status: None,
+        retryable: Some(false),
+        raw: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-prompt-history-{label}-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn upstream_v0104_byte_level_fixture_compatibility() {
+        assert_eq!(project_dir_key(Path::new("/Users/timo")), "Users_timo");
+        assert_eq!(
+            project_dir_key(Path::new("/Users/timo/.local/share/polytoken")),
+            "Users_timo_.local_share_polytoken"
+        );
+        assert_eq!(
+            project_dir_key(Path::new("/Users/timo/src/pantoken/.workspaces/issue-43")),
+            "Users_timo_src_pantoken_.workspaces_issue-43"
+        );
+        assert_eq!(
+            project_dir_key(Path::new("/Users/timo/projects/foo_")),
+            "Users_timo_projects_foo"
+        );
+        assert_eq!(
+            project_dir_key(Path::new("/Users/timo/My  Project")),
+            "Users_timo_My_Project"
+        );
+        assert_eq!(project_dir_key(Path::new("/tmp/a//b")), "tmp_a_b");
+        assert_eq!(project_dir_key(Path::new("/")), "root");
+
+        let root = temp_dir("compat");
+        let project = root.join("demo-repo");
+        fs::create_dir_all(&project).unwrap();
+        let store = PromptHistoryStore::new(Some(root.join("prompt_history")));
+
+        // Seed exact upstream Polytoken v0.10.4 NDJSON bytes.
+        let expected_bytes = concat!(
+            "{\"text\":\"Inspect crate layout\",\"kind\":\"prompt\",\"seq\":0}\n",
+            "{\"text\":\"Add Ctrl+R search\\nwith multiline\",\"kind\":\"prompt\",\"seq\":1}\n"
+        );
+        let file_path = store.history_file_path(&project).unwrap();
+        fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        fs::write(&file_path, expected_bytes).unwrap();
+
+        let read_res = store.read(&project);
+        assert!(!read_res.read_only);
+        assert!(read_res.notice.is_none());
+        assert_eq!(
+            read_res.entries,
+            vec![
+                "Inspect crate layout".to_string(),
+                "Add Ctrl+R search\nwith multiline".to_string(),
+            ]
+        );
+
+        // Append a new entry and verify exact byte-level format on disk.
+        let app = store.append(&project, "Run cargo clippy").unwrap();
+        assert!(app.appended);
+        assert!(!app.read_only);
+        assert!(app.notice.is_none());
+
+        let on_disk = fs::read_to_string(&file_path).unwrap();
+        let expected_after = format!(
+            "{}{}",
+            expected_bytes,
+            "{\"text\":\"Run cargo clippy\",\"kind\":\"prompt\",\"seq\":2}\n"
+        );
+        assert_eq!(on_disk, expected_after);
+
+        // Consecutive duplicate and blank prompts are ignored without mutating the file.
+        let dup = store.append(&project, "Run cargo clippy").unwrap();
+        assert!(!dup.appended);
+        let blank = store.append(&project, "   \n\t  ").unwrap();
+        assert!(!blank.appended);
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), expected_after);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_appends_lose_zero_entries_and_stay_valid() {
+        let root = temp_dir("concurrent");
+        let project = root.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let store = Arc::new(PromptHistoryStore::new(Some(root.join("prompt_history"))));
+
+        let threads: Vec<_> = (0..4)
+            .map(|worker| {
+                let store = Arc::clone(&store);
+                let project = project.clone();
+                std::thread::spawn(move || {
+                    for i in 0..15 {
+                        let msg = format!("worker-{worker}-prompt-{i}");
+                        let res = store.append(&project, &msg).expect("append succeeds");
+                        assert!(res.appended);
+                        assert!(!res.read_only);
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().expect("thread joins cleanly");
+        }
+
+        let res = store.read(&project);
+        assert!(!res.read_only);
+        assert!(res.notice.is_none());
+        assert_eq!(res.entries.len(), 60);
+
+        let set: HashSet<String> = res.entries.into_iter().collect();
+        assert_eq!(set.len(), 60);
+        for worker in 0..4 {
+            for i in 0..15 {
+                assert!(set.contains(&format!("worker-{worker}-prompt-{i}")));
+            }
+        }
+
+        // Verify raw file has valid strictly increasing seq values.
+        let raw = fs::read_to_string(store.history_file_path(&project).unwrap()).unwrap();
+        let parsed = parse_v2_file(&raw).expect("valid NDJSON");
+        assert_eq!(parsed.len(), 60);
+        for (i, rec) in parsed.iter().enumerate() {
+            assert_eq!(rec.seq, i as u64);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unparseable_or_unknown_format_fails_closed_read_only_without_touching_file() {
+        let root = temp_dir("corrupt");
+        let project = root.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let store = PromptHistoryStore::new(Some(root.join("prompt_history")));
+        let file_path = store.history_file_path(&project).unwrap();
+        fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+
+        // Case 1: corrupt JSON bytes
+        let corrupt_bytes = b"{\"text\":\"ok\",\"kind\":\"prompt\",\"seq\":0}\n{not valid json\n";
+        fs::write(&file_path, corrupt_bytes).unwrap();
+
+        let read_res = store.read(&project);
+        assert!(read_res.read_only);
+        assert!(read_res.entries.is_empty());
+        let notice = read_res.notice.as_deref().expect("read-only notice");
+        assert!(notice.starts_with("prompt_prompt.txt is read-only (line 2:"));
+        assert!(!notice.contains(&file_path.display().to_string()));
+
+        let append_res = store.append(&project, "Do not overwrite").unwrap();
+        assert!(!append_res.appended);
+        assert!(append_res.read_only);
+        assert!(append_res.notice.is_some());
+        assert_eq!(fs::read(&file_path).unwrap(), corrupt_bytes);
+
+        // Case 2: unknown future schema field fails closed (deny_unknown_fields)
+        let unknown_v3 = b"{\"text\":\"future\",\"kind\":\"prompt\",\"seq\":0,\"v3_meta\":true}\n";
+        fs::write(&file_path, unknown_v3).unwrap();
+        let read_v3 = store.read(&project);
+        assert!(read_v3.read_only);
+        assert!(read_v3.notice.is_some());
+        let append_v3 = store.append(&project, "Do not overwrite v3").unwrap();
+        assert!(!append_v3.appended);
+        assert!(append_v3.read_only);
+        assert_eq!(fs::read(&file_path).unwrap(), unknown_v3);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ssh_host_returns_unsupported_remote() {
+        assert!(ensure_local_host(None).is_ok());
+        assert!(ensure_local_host(Some("local")).is_ok());
+        let err = ensure_local_host(Some("ssh:mac-mini")).unwrap_err();
+        assert_eq!(err.code, "unsupported_remote");
+        assert!(err.message.contains("SSH"));
+    }
+
+    #[test]
+    fn isolated_override_ignores_ambient_config_env() {
+        let data_dir = Path::new("/tmp/pt-isolated/data");
+        let isolated_cfg = Path::new("/tmp/pt-isolated/config");
+
+        let resolved_with_cfg = resolve_prompt_history_base_dir_with_env(
+            Some(data_dir),
+            Some(isolated_cfg),
+            Some("/ambient/polytoken-config-path"),
+            Some("/ambient/xdg"),
+            Some(std::ffi::OsStr::new("/ambient/home")),
+        );
+        assert_eq!(
+            resolved_with_cfg,
+            Some(PathBuf::from("/tmp/pt-isolated/config/prompt_history"))
+        );
+
+        let resolved_without_cfg = resolve_prompt_history_base_dir_with_env(
+            Some(data_dir),
+            None,
+            Some("/ambient/polytoken-config-path"),
+            Some("/ambient/xdg"),
+            Some(std::ffi::OsStr::new("/ambient/home")),
+        );
+        assert_eq!(
+            resolved_without_cfg,
+            Some(PathBuf::from("/tmp/pt-isolated/config/prompt_history"))
+        );
+    }
+
+    #[test]
+    fn non_isolated_honors_polytoken_config_path_literally_and_xdg_fallback() {
+        // POLYTOKEN_CONFIG_PATH is used literally without appending `polytoken`.
+        let resolved_explicit = resolve_prompt_history_base_dir_with_env(
+            None,
+            Some(Path::new("/ignored/fallback")),
+            Some("/custom/config-root"),
+            Some("/xdg/config"),
+            Some(std::ffi::OsStr::new("/Users/tester")),
+        );
+        assert_eq!(
+            resolved_explicit,
+            Some(PathBuf::from("/custom/config-root/prompt_history"))
+        );
+
+        // Falls back to XDG_CONFIG_HOME/polytoken when POLYTOKEN_CONFIG_PATH is unset/blank.
+        let resolved_xdg = resolve_prompt_history_base_dir_with_env(
+            None,
+            None,
+            Some("   "),
+            Some("/xdg/config"),
+            Some(std::ffi::OsStr::new("/Users/tester")),
+        );
+        assert_eq!(
+            resolved_xdg,
+            Some(PathBuf::from("/xdg/config/polytoken/prompt_history"))
+        );
+
+        // Falls back to HOME/.config/polytoken when both POLYTOKEN_CONFIG_PATH and XDG_CONFIG_HOME are unset.
+        let resolved_home = resolve_prompt_history_base_dir_with_env(
+            None,
+            None,
+            None,
+            None,
+            Some(std::ffi::OsStr::new("/Users/tester")),
+        );
+        assert_eq!(
+            resolved_home,
+            Some(PathBuf::from(
+                "/Users/tester/.config/polytoken/prompt_history"
+            ))
+        );
+    }
+
+    #[test]
+    fn append_trims_oldest_entries_per_kind_beyond_max_entries() {
+        assert_eq!(DEFAULT_MAX_PROMPT_HISTORY_ENTRIES, 1_000);
+
+        let root = temp_dir("retention");
+        let project = root.join("repo");
+        fs::create_dir_all(&project).unwrap();
+        let store = PromptHistoryStore::new(Some(root.join("prompt_history"))).with_max_entries(3);
+        let file_path = store.history_file_path(&project).unwrap();
+        fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+
+        // Seed existing prompt + command records to verify trimming is applied per kind.
+        let seeded = concat!(
+            "{\"text\":\"cmd-1\",\"kind\":\"command\",\"seq\":0}\n",
+            "{\"text\":\"prompt-1\",\"kind\":\"prompt\",\"seq\":1}\n",
+            "{\"text\":\"cmd-2\",\"kind\":\"command\",\"seq\":2}\n",
+            "{\"text\":\"prompt-2\",\"kind\":\"prompt\",\"seq\":3}\n"
+        );
+        fs::write(&file_path, seeded).unwrap();
+
+        for i in 3..=5 {
+            let res = store.append(&project, &format!("prompt-{i}")).unwrap();
+            assert!(res.appended);
+            assert!(!res.read_only);
+        }
+
+        let read_res = store.read(&project);
+        assert!(!read_res.read_only);
+        assert_eq!(
+            read_res.entries,
+            vec![
+                "prompt-3".to_string(),
+                "prompt-4".to_string(),
+                "prompt-5".to_string(),
+            ]
+        );
+
+        // Verify persisted file retained the 2 command records and only the newest 3 prompt records in order.
+        let raw = fs::read_to_string(&file_path).unwrap();
+        let parsed = parse_v2_file(&raw).expect("valid NDJSON");
+        let summary: Vec<(PromptHistoryKind, &str)> =
+            parsed.iter().map(|r| (r.kind, r.text.as_str())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (PromptHistoryKind::Command, "cmd-1"),
+                (PromptHistoryKind::Command, "cmd-2"),
+                (PromptHistoryKind::Prompt, "prompt-3"),
+                (PromptHistoryKind::Prompt, "prompt-4"),
+                (PromptHistoryKind::Prompt, "prompt-5"),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

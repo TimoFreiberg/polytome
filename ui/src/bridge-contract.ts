@@ -1002,6 +1002,17 @@ export type BridgeRequest =
       type: "search_conversations";
       query: string;
       limit?: number;
+    }
+  | {
+      type: "get_prompt_history";
+      project_path: string;
+      host_id?: HostId;
+    }
+  | {
+      type: "append_prompt_history";
+      project_path: string;
+      text: string;
+      host_id?: HostId;
     };
 
 export type BridgeEvent =

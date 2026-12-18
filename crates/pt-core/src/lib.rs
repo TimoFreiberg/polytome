@@ -4,6 +4,7 @@
 pub(crate) mod core;
 pub mod evidence;
 pub mod file_links;
+pub mod prompt_history;
 pub mod pty;
 pub mod sandbox;
 pub mod search;

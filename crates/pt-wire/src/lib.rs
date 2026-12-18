@@ -2,10 +2,12 @@
 
 pub mod compat;
 pub mod generated;
+pub mod prompt_history;
 pub mod strict;
 pub mod types;
 
 pub use generated::*;
+pub use prompt_history::*;
 pub use strict::*;
 pub use types::*;
 

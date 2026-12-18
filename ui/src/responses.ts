@@ -301,6 +301,18 @@ export interface SearchConversationsResponse {
   warnings: string[];
 }
 
+export interface PromptHistoryResponse {
+  entries: string[];
+  read_only: boolean;
+  notice?: string | null;
+}
+
+export interface AppendPromptHistoryResponse {
+  appended: boolean;
+  read_only: boolean;
+  notice?: string | null;
+}
+
 export interface BridgeResponseMap {
   get_bootstrap: BootstrapSnapshot;
   configure_ssh_hosts: { hosts: HostSummary[] };
@@ -376,6 +388,8 @@ export interface BridgeResponseMap {
   session_evidence: SessionEvidenceResponse;
   resolve_transcript_paths: ResolveTranscriptPathsResponse;
   search_conversations: SearchConversationsResponse;
+  get_prompt_history: PromptHistoryResponse;
+  append_prompt_history: AppendPromptHistoryResponse;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =
