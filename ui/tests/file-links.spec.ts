@@ -265,12 +265,13 @@ test("E3: ambiguity location chooser, deleted workspace auto-fallback, and missi
     await composer.press("Enter");
     await expect(page.getByText("File tool summary")).toBeVisible({ timeout: 20_000 });
 
-    // Turn 2: explicit workspace path link + absolute workspace-only path link (no retained diff).
+    // Turn 2: explicit workspace path link + absolute workspace-only path link (no retained diff) + deleted repo-root absolute path link.
     const absMissingLink = `${repo.repoDir}/.workspaces/a/only_in_a.md`;
+    const absDeletedRootLink = `${repo.repoDir}/src/obsolete.ts`;
     fixture.stdin!.write(
       JSON.stringify({
         cmd: "enqueue_prose_turn",
-        prose: `Explicit workspace reference: \`.workspaces/a/notes.md\`, and absolute missing path: \`${absMissingLink}\`.`,
+        prose: `Explicit workspace reference: \`.workspaces/a/notes.md\`, absolute missing path: \`${absMissingLink}\`, and deleted root absolute path: \`${absDeletedRootLink}\`.`,
       }) + "\n",
     );
     await composer.click();
@@ -369,6 +370,15 @@ test("E3: ambiguity location chooser, deleted workspace auto-fallback, and missi
     });
     await expect(missingNotice).toBeVisible();
     await expect(missingNotice).toContainText("File no longer exists");
+
+    // Verify absolute link to deleted repo-root file renders clean rel_path, missing notice, and retained diff button.
+    await page.locator(`[data-file-link="${absDeletedRootLink}"]`).first().click();
+    await expect(page.locator('[data-file-path="src/obsolete.ts"]')).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(missingNotice).toBeVisible();
+    await expect(missingNotice).toContainText("File no longer exists");
+    await expect(diffBtn).toBeVisible();
     await expect(composer).toHaveText(draftText);
     expect(pageErrors).toEqual([]);
   } finally {

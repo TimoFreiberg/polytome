@@ -326,11 +326,22 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
         if let Some((rel, canon, ws)) = resolve_live_file(ctx.canon_root, Path::new(&parsed.path)) {
             return resolved(raw, Some(make_target(rel, canon, line, col, FileLinkSource::Explicit, ws)), Vec::new());
         }
-        if let Some(rel) = relative_under_root(ctx.canon_root, ctx.raw_root, &parsed.path) {
+        if let Some(rel) = relative_under_root(ctx.canon_root, ctx.raw_root, &parsed.path)
+            .filter(|r| !r.is_empty())
+        {
             let preview = find_retained_diff_preview(ctx, &rel);
-            if let Some(fb) = try_deleted_workspace_fallback(raw, ctx.canon_root, &rel, line, col, preview) {
+            if let Some(fb) = try_deleted_workspace_fallback(raw, ctx.canon_root, &rel, line, col, preview.clone()) {
                 return fb;
             }
+            return ResolvedTranscriptPath {
+                candidate: raw.to_string(),
+                best: None,
+                alternatives: Vec::new(),
+                rel_path: Some(rel),
+                fallback_banner: Some("File no longer exists".to_string()),
+                deleted_workspace: None,
+                retained_diff_preview: preview,
+            };
         }
         return resolved(raw, None, Vec::new());
     }
@@ -723,6 +734,25 @@ mod tests {
         assert_eq!(am.deleted_workspace.as_deref(), Some("a"));
         assert_eq!(am.fallback_banner.as_deref(), Some("File no longer exists"));
         assert!(am.retained_diff_preview.is_none());
+
+        // Absolute path to a deleted repo-root file returns clean rel_path + missing banner + retained DiffPreview.
+        let abs_deleted_root = canon.join("src/obsolete.ts").to_string_lossy().into_owned();
+        let abs_del_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[del_ev],
+            Some(1),
+            Some("p1"),
+            &[abs_deleted_root],
+        )
+        .await
+        .unwrap();
+        let adm = &abs_del_res.matches[0];
+        assert!(adm.best.is_none());
+        assert_eq!(adm.rel_path.as_deref(), Some("src/obsolete.ts"));
+        assert_eq!(adm.fallback_banner.as_deref(), Some("File no longer exists"));
+        assert!(adm.deleted_workspace.is_none());
+        assert!(adm.retained_diff_preview.is_some());
 
         let err = resolve_transcript_paths("ssh:mac-mini", Path::new("/srv/repo"), &[], None, None, &["notes.md".into()]).await.unwrap_err();
         assert!(matches!(err, HostFsError::UnsupportedRemote(ref h) if h == "ssh:mac-mini"));
