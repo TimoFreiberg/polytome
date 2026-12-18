@@ -249,6 +249,14 @@ function Diff(p: DocumentProps) {
                                         } else {
                                           setCommentingKey(lineKey);
                                           setCommentText("");
+                                          window.dispatchEvent(
+                                            new CustomEvent("pt-pin-tab", {
+                                              detail: {
+                                                session_key: p.view.session_key,
+                                                pane_id: p.pane.id,
+                                              },
+                                            }),
+                                          );
                                         }
                                       }}
                                     >

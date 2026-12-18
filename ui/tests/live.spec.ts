@@ -3863,7 +3863,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
   await p.locator(".session", { hasText: "Alpha Session" }).click();
 
   // 6. Workbench: open JJ diff + Job tabs, single-write resizer drag + double-click reset, double-click tabbar maximize/restore, and per-pane scroll memory!
-  await p.getByTitle("Open JJ diff").click();
+  await p.getByTitle("Open JJ diff").dblclick();
   await p.getByTitle("Open Server logs").click();
   await expect(p.locator(".rs-tab")).toHaveCount(2);
 

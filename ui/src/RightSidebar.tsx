@@ -91,6 +91,26 @@ export function iconForTabKind(kind: WorkbenchTabKind) {
 }
 
 const VALID_LAYOUTS = new Set<WorkbenchLayout>(["hidden", "split", "full"]);
+export const MAX_CLOSED_TABS = 20;
+
+function normalizeTabItem(
+  item: unknown,
+  allowPreview: boolean,
+): WorkbenchTabState | null {
+  if (!item || typeof item !== "object") return null;
+  const rec = item as Record<string, unknown>;
+  const id = typeof rec.id === "string" ? rec.id.trim() : "";
+  const kind = rec.kind as WorkbenchTabKind;
+  if (!id || !VALID_TAB_KINDS.has(kind)) return null;
+  const title =
+    typeof rec.title === "string" && rec.title.trim() ? rec.title : id;
+  const rawScroll = Number(rec.scroll_top);
+  const scroll_top =
+    Number.isFinite(rawScroll) && rawScroll > 0 ? rawScroll : 0;
+  return allowPreview && rec.preview === true
+    ? { id, kind, title, scroll_top, preview: true }
+    : { id, kind, title, scroll_top };
+}
 
 export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -100,20 +120,24 @@ export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
   const rawTabs = Array.isArray(obj.tabs) ? obj.tabs : [];
   const seen = new Set<string>();
   const tabs: WorkbenchTabState[] = [];
+  let previewSeen = false;
   for (const item of rawTabs) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === "string" ? rec.id.trim() : "";
-    const kind = rec.kind as WorkbenchTabKind;
-    if (!id || seen.has(id) || !VALID_TAB_KINDS.has(kind)) continue;
-    seen.add(id);
-    const title =
-      typeof rec.title === "string" && rec.title.trim() ? rec.title : id;
-    const rawScroll = Number(rec.scroll_top);
-    const scroll_top =
-      Number.isFinite(rawScroll) && rawScroll > 0 ? rawScroll : 0;
-    tabs.push({ id, kind, title, scroll_top });
+    const normalized = normalizeTabItem(item, !previewSeen);
+    if (!normalized || seen.has(normalized.id)) continue;
+    seen.add(normalized.id);
+    if (normalized.preview) previewSeen = true;
+    tabs.push(normalized);
   }
+  const rawClosed = Array.isArray(obj.closed_tabs) ? obj.closed_tabs : [];
+  const closedDedup: WorkbenchTabState[] = [];
+  for (const item of rawClosed) {
+    const normalized = normalizeTabItem(item, false);
+    if (!normalized || seen.has(normalized.id)) continue;
+    const prevIdx = closedDedup.findIndex((t) => t.id === normalized.id);
+    if (prevIdx >= 0) closedDedup.splice(prevIdx, 1);
+    closedDedup.push(normalized);
+  }
+  const closed_tabs = closedDedup.slice(-MAX_CLOSED_TABS);
   const rawActive =
     typeof obj.active_tab_id === "string" ? obj.active_tab_id : null;
   const active_tab_id =
@@ -131,7 +155,14 @@ export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
   const rawWidth = Number(obj.split_width);
   const split_width =
     Number.isFinite(rawWidth) && rawWidth >= 200 ? Math.round(rawWidth) : undefined;
-  return { open, layout: rawLayout, split_width, active_tab_id, tabs };
+  return {
+    open,
+    layout: rawLayout,
+    split_width,
+    active_tab_id,
+    tabs,
+    ...(closed_tabs.length > 0 ? { closed_tabs } : {}),
+  };
 }
 
 export function RightSidebar(p: {
@@ -144,8 +175,9 @@ export function RightSidebar(p: {
   resolvePane: (tab: WorkbenchTabState) => Pane;
   renderPane: (pane: Pane) => JSX.Element;
   onSelectTab: (tabId: string) => void;
+  onPinTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
-  onOpenPane: (pane: Pane) => void;
+  onOpenPane: (pane: Pane, opts?: { pin?: boolean }) => void;
   onToggleZoom: () => void;
   onCollapse: () => void;
 }) {
@@ -153,6 +185,8 @@ export function RightSidebar(p: {
     p.tabs.find((t) => t.id === p.activeTabId) ?? null,
   );
   let tabsEl: HTMLDivElement | undefined;
+  let tabbarDblClickArmed = false;
+  const mountedAt = performance.now();
 
   const scrollActiveTabIntoView = (activeId: string | null) => {
     const container = tabsEl;
@@ -202,8 +236,18 @@ export function RightSidebar(p: {
         class="rs-tabbar"
         role="tablist"
         aria-label="Open tabs"
+        onMouseDown={(e) => {
+          const onControl =
+            e.target instanceof Element &&
+            !!e.target.closest("button, input, a, select");
+          if (e.detail <= 1) {
+            tabbarDblClickArmed = !onControl;
+          }
+        }}
         onDblClick={(e) => {
-          if (p.narrow) return;
+          const armed = tabbarDblClickArmed;
+          tabbarDblClickArmed = false;
+          if (!armed || p.narrow || performance.now() - mountedAt < 600) return;
           if (
             e.target instanceof Element &&
             e.target.closest("button, input, a, select")
@@ -222,17 +266,26 @@ export function RightSidebar(p: {
               return (
                 <div
                   class="rs-tab"
-                  classList={{ active: isActive() }}
+                  classList={{ active: isActive(), "rs-tab-preview": !!tab.preview }}
                   data-tab-id={tab.id}
                   data-tab-kind={tab.kind}
+                  data-preview={tab.preview ? "true" : undefined}
                 >
                   <button
                     type="button"
                     role="tab"
                     class="rs-tab-btn"
                     aria-selected={isActive()}
-                    title={tab.title}
+                    title={
+                      tab.preview
+                        ? `${tab.title} (preview — double-click to pin)`
+                        : tab.title
+                    }
                     onClick={() => p.onSelectTab(tab.id)}
+                    onDblClick={(e) => {
+                      e.stopPropagation();
+                      if (tab.preview) p.onPinTab(tab.id);
+                    }}
                   >
                     <Icon />
                     <span class="truncate">{tab.title}</span>
@@ -270,7 +323,10 @@ export function RightSidebar(p: {
                 ? "Restore split view"
                 : "Maximize right sidebar"
             }
-            onClick={() => p.onToggleZoom()}
+            onClick={(e) => {
+              if (e.detail >= 2 && performance.now() - mountedAt < 600) return;
+              p.onToggleZoom();
+            }}
           >
             <Show when={p.layout === "full"} fallback={<Maximize2 />}>
               <Minimize2 />
@@ -283,7 +339,10 @@ export function RightSidebar(p: {
           data-right-sidebar-close
           title="Collapse right sidebar"
           aria-label="Collapse right sidebar"
-          onClick={() => p.onCollapse()}
+          onClick={(e) => {
+            if (e.detail >= 2 && performance.now() - mountedAt < 600) return;
+            p.onCollapse();
+          }}
         >
           <PanelRightClose />
         </button>
@@ -305,6 +364,10 @@ export function RightSidebar(p: {
                         class="rs-quick-btn"
                         data-quick-open-pane={pane.id}
                         onClick={() => p.onOpenPane(pane)}
+                        onDblClick={(e) => {
+                          e.preventDefault();
+                          p.onOpenPane(pane, { pin: true });
+                        }}
                       >
                         <Icon />
                         <span class="truncate">{pane.title}</span>

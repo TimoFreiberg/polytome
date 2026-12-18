@@ -1734,6 +1734,10 @@ input.jj-rev-input,
   width: 13.5px;
   height: 13.5px;
 }
+.rs-tab[data-preview="true"] .rs-tab-btn > span,
+.rs-tab-preview .rs-tab-btn > span {
+  font-style: italic;
+}
 .rs-tab-close {
   flex: none;
   padding: 4px;

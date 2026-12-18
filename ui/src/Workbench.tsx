@@ -27,6 +27,7 @@ import {
 } from "./model";
 import { seedPaneScroll, subscribePaneScroll } from "./Documents";
 import {
+  MAX_CLOSED_TABS,
   RightSidebar,
   iconForTabKind,
   normalizeWorkbenchState,
@@ -34,7 +35,10 @@ import {
   tabKindToPaneKind,
 } from "./RightSidebar";
 export type WorkbenchActions = {
-  open: (pane: Pane) => void;
+  open: (pane: Pane, opts?: { pin?: boolean }) => void;
+  pinTab: (tabId: string) => void;
+  pinActiveTab: () => void;
+  reopenClosedTab: () => boolean;
   action: (a: Action) => void;
   cycleLayout: () => void;
 };
@@ -66,6 +70,9 @@ export function Workbench(p: {
   const initialLayout: WorkbenchLayout =
     initial.layout ?? (initial.open ? "split" : "hidden");
   const [tabs, setTabs] = createSignal<WorkbenchTabState[]>(initial.tabs);
+  const [closedTabs, setClosedTabs] = createSignal<WorkbenchTabState[]>(
+    initial.closed_tabs ?? [],
+  );
   const [activeTabId, setActiveTabId] = createSignal<string | null>(
     initial.active_tab_id ?? null,
   );
@@ -89,6 +96,7 @@ export function Workbench(p: {
   let scrollPersistTimer: number | undefined;
   let pendingScrollFlush = false;
   let stopResizeDrag: (() => void) | undefined;
+  let justOpenedFromHidden: { paneId: string; at: number } | null = null;
 
   const effectiveLayout = createMemo<WorkbenchLayout>(() => {
     const raw = layout();
@@ -115,12 +123,14 @@ export function Workbench(p: {
         : (currentTabs[0]?.id ?? null);
     const curLayout = layout();
     const width = splitWidth();
+    const curClosed = closedTabs();
     return {
       open: curLayout !== "hidden",
       layout: curLayout,
       ...(width ? { split_width: width } : {}),
       active_tab_id: validActive,
       tabs: currentTabs,
+      ...(curClosed.length > 0 ? { closed_tabs: curClosed } : {}),
     };
   }
 
@@ -176,7 +186,7 @@ export function Workbench(p: {
     flushPersistNow();
   }
 
-  function openPane(pane: Pane) {
+  function openPane(pane: Pane, opts?: { pin?: boolean }) {
     if (pane.id === "chat" || pane.kind === "conversation") {
       if (isFull()) {
         setFloatingComposer(true);
@@ -184,29 +194,72 @@ export function Workbench(p: {
       focusChatComposer();
       return;
     }
-    const existing = tabs().find((t) => t.id === pane.id);
+    const pin = !!opts?.pin;
+    const cur = tabs();
+    const existing = cur.find((t) => t.id === pane.id);
     if (!existing) {
       const nextTab: WorkbenchTabState = {
         id: pane.id,
         kind: paneKindToTabKind(pane.kind),
         title: pane.title,
         scroll_top: scrollTops.get(pane.id) ?? 0,
+        ...(pin ? {} : { preview: true }),
       };
-      setTabs([...tabs(), nextTab]);
-    } else if (pane.title && existing.title !== pane.title) {
+      const previewIdx = !pin ? cur.findIndex((t) => t.preview) : -1;
+      if (previewIdx >= 0) {
+        setTabs(cur.map((t, i) => (i === previewIdx ? nextTab : t)));
+      } else {
+        setTabs([...cur, nextTab]);
+      }
+    } else if (
+      (pane.title && existing.title !== pane.title) ||
+      (pin && existing.preview)
+    ) {
       setTabs(
-        tabs().map((t) =>
-          t.id === pane.id ? { ...t, title: pane.title } : t,
-        ),
+        cur.map((t) => {
+          if (t.id !== pane.id) return t;
+          const { preview: _, ...rest } = t;
+          return {
+            ...rest,
+            title: pane.title || t.title,
+            ...(!pin && t.preview ? { preview: true } : {}),
+          };
+        }),
       );
     }
+    if (closedTabs().some((t) => t.id === pane.id)) {
+      setClosedTabs(closedTabs().filter((t) => t.id !== pane.id));
+    }
+    const wasHidden = layout() === "hidden";
     setActiveTabId(pane.id);
-    if (layout() === "hidden") {
+    if (wasHidden) {
       lastOpenLayout = "split";
       setLayout("split");
+      if (!pin) {
+        justOpenedFromHidden = { paneId: pane.id, at: performance.now() };
+      }
     }
     setFloatingComposer(false);
     flushPersistNow();
+  }
+
+  function pinTab(tabId: string) {
+    const cur = tabs();
+    const target = cur.find((t) => t.id === tabId);
+    if (!target || !target.preview) return;
+    setTabs(
+      cur.map((t) => {
+        if (t.id !== tabId) return t;
+        const { preview: _, ...pinned } = t;
+        return pinned;
+      }),
+    );
+    flushPersistNow();
+  }
+
+  function pinActiveTab() {
+    const id = activeTabId();
+    if (id) pinTab(id);
   }
 
   function selectTab(tabId: string) {
@@ -223,6 +276,18 @@ export function Workbench(p: {
     const cur = tabs();
     const idx = cur.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
+    const closing = cur[idx];
+    const closedEntry: WorkbenchTabState = {
+      id: closing.id,
+      kind: closing.kind,
+      title: closing.title,
+      scroll_top: scrollTops.get(closing.id) ?? closing.scroll_top ?? 0,
+    };
+    const nextClosed = [
+      ...closedTabs().filter((t) => t.id !== closing.id),
+      closedEntry,
+    ].slice(-MAX_CLOSED_TABS);
+    setClosedTabs(nextClosed);
     const next = cur.filter((t) => t.id !== tabId);
     setTabs(next);
     if (next.length === 0) {
@@ -234,6 +299,45 @@ export function Workbench(p: {
       setActiveTabId(fallback?.id ?? null);
     }
     flushPersistNow();
+  }
+
+  function reopenClosedTab(): boolean {
+    const stack = [...closedTabs()];
+    let entry: WorkbenchTabState | undefined;
+    while (stack.length > 0) {
+      const candidate = stack.pop()!;
+      if (!tabs().some((t) => t.id === candidate.id)) {
+        entry = candidate;
+        break;
+      }
+    }
+    if (!entry) {
+      if (stack.length !== closedTabs().length) {
+        setClosedTabs(stack);
+        flushPersistNow();
+      }
+      return false;
+    }
+    setClosedTabs(stack);
+    const restored: WorkbenchTabState = {
+      id: entry.id,
+      kind: entry.kind,
+      title: entry.title,
+      scroll_top: scrollTops.get(entry.id) ?? entry.scroll_top ?? 0,
+    };
+    if (restored.scroll_top > 0) {
+      scrollTops.set(restored.id, restored.scroll_top);
+      seedPaneScroll(sessionId, restored.id, restored.scroll_top);
+    }
+    setTabs([...tabs(), restored]);
+    setActiveTabId(restored.id);
+    if (layout() === "hidden") {
+      lastOpenLayout = "split";
+      setLayout("split");
+    }
+    setFloatingComposer(false);
+    flushPersistNow();
+    return true;
   }
 
   function toggleSidebar() {
@@ -288,7 +392,7 @@ export function Workbench(p: {
 
     setDraggingResize(true);
     const onMove = (ev: PointerEvent) => {
-      if (ev.buttons === 0) {
+      if (ev.isTrusted && ev.buttons === 0) {
         finish();
         return;
       }
@@ -387,9 +491,21 @@ export function Workbench(p: {
     const onPageHide = () => {
       if (pendingScrollFlush) flushPersistNow();
     };
+    const onPinTabEvent = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ session_key?: string; pane_id?: string }>
+      ).detail;
+      if (!detail?.pane_id) return;
+      if (detail.session_key && detail.session_key !== sessionId) return;
+      pinTab(detail.pane_id);
+    };
     window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pt-pin-tab", onPinTabEvent);
     p.register({
-      open: (pane) => openPane(pane),
+      open: (pane, opts) => openPane(pane, opts),
+      pinTab,
+      pinActiveTab,
+      reopenClosedTab,
       cycleLayout,
       action: (a: Action) => {
         if (a === "toggleDrawer") toggleSidebar();
@@ -413,6 +529,7 @@ export function Workbench(p: {
       stopResizeDrag?.();
       unsubScroll();
       window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pt-pin-tab", onPinTabEvent);
       clearTimeout(copyTimer);
       if (pendingScrollFlush) {
         flushPersistNow();
@@ -430,6 +547,17 @@ export function Workbench(p: {
       data-workbench
       data-workbench-layout={effectiveLayout()}
       data-sidebar-open={isSidebarOpen() ? "true" : "false"}
+      onDblClick={(e) => {
+        if (
+          justOpenedFromHidden &&
+          performance.now() - justOpenedFromHidden.at < 600
+        ) {
+          const targetId = justOpenedFromHidden.paneId;
+          justOpenedFromHidden = null;
+          e.preventDefault();
+          pinTab(targetId);
+        }
+      }}
     >
       <section
         class="workbench-main pane"
@@ -499,6 +627,10 @@ export function Workbench(p: {
                       aria-pressed={isActive()}
                       classList={{ open: isOpen(), chosen: isActive() }}
                       onClick={() => openPane(pane)}
+                      onDblClick={(e) => {
+                        e.preventDefault();
+                        openPane(pane, { pin: true });
+                      }}
                     >
                       <Icon />
                       <span class="truncate">{pane.title}</span>
@@ -539,6 +671,7 @@ export function Workbench(p: {
           resolvePane={resolvePane}
           renderPane={p.renderPane}
           onSelectTab={selectTab}
+          onPinTab={pinTab}
           onCloseTab={closeTab}
           onOpenPane={openPane}
           onToggleZoom={toggleZoom}

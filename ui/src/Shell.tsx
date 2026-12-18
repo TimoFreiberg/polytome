@@ -1302,6 +1302,7 @@ export function Shell(p: {
         dialog("Shortcuts");
       },
       restoreArchived: () => {
+        if (current() && api?.reopenClosedTab()) return;
         const newest = c.archived()[0];
         if (!newest) {
           note("No recently archived sessions");

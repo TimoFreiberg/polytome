@@ -55,7 +55,7 @@ export const BUILTIN_COMMANDS = [
   { id: "projectPicker", title: "Open project", category: "Navigation", defaultKeys: ["Meta+KeyP"] },
   { id: "newSession", title: "New session", category: "Session", defaultKeys: ["Alt+KeyN"] },
   { id: "archive", title: "Stop & archive session", category: "Session", defaultKeys: ["Alt+KeyA"], when: canArchiveFromKeyboard },
-  { id: "restoreArchived", title: "Restore archived session", category: "Session", defaultKeys: ["Meta+Shift+KeyT"] },
+  { id: "restoreArchived", title: "Reopen closed tab or archived session", category: "Session", defaultKeys: ["Meta+Shift+KeyT"] },
   { id: "nextWaiting", title: "Next waiting session", category: "Navigation", defaultKeys: ["Alt+KeyW"], when: requiresSession },
   { id: "nextUnread", title: "Next unread session", category: "Navigation", defaultKeys: ["Alt+KeyU"], when: requiresSession },
   { id: "back", title: "Navigate back", category: "Navigation", defaultKeys: ["Meta+BracketLeft"], when: requiresSession },

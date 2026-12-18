@@ -224,7 +224,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(cacheBadge).toBeVisible({ timeout: 15_000 });
 
     // 2. Real JJ diff opens in the right sidebar split.
-    await page.getByTitle("Open JJ diff").click();
+    await page.getByTitle("Open JJ diff").dblclick();
     await expect(page.locator("[data-right-sidebar]")).toBeVisible();
     await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
     const jjPane = page.locator('[data-pane="jj"]');

@@ -128,6 +128,13 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     };
   }
   function pop(r: Reference, x: number, y: number, editing: boolean) {
+    if (editing && r.pane && r.pane !== "chat") {
+      window.dispatchEvent(
+        new CustomEvent("pt-pin-tab", {
+          detail: { pane_id: r.pane },
+        }),
+      );
+    }
     edit("");
     set({
       r,

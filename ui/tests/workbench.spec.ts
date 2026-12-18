@@ -170,11 +170,11 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     expect(jobId).toBeTruthy();
     expect(artifactId).toBeTruthy();
 
-    await jobLauncher.click();
+    await jobLauncher.dblclick();
     await expect(page.locator("[data-right-sidebar]")).toBeVisible();
     await expect(page.locator(`[data-tab-id="${jobId}"]`)).toHaveClass(/active/);
 
-    await artifactLauncher.click();
+    await artifactLauncher.dblclick();
     await expect(page.locator(`[data-tab-id="${artifactId}"]`)).toHaveClass(
       /active/,
     );
@@ -182,7 +182,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
       timeout: 10_000,
     });
 
-    await diffLauncher.click();
+    await diffLauncher.dblclick();
     await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
     await expect(page.locator(".rs-tab")).toHaveCount(3);
     await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
@@ -756,6 +756,201 @@ test("B2 split resize over HTML artifact iframe follows pointer and does not sti
     expect(Math.abs(afterHoverBox!.width - afterDragBox!.width)).toBeLessThanOrEqual(
       1,
     );
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(simAlpha);
+    await rm(runtimeDir, { recursive: true, force: true });
+    if (repo) {
+      await repo.cleanup();
+    }
+  }
+});
+
+test("B3 preview tab replacement, italic styling, double-click & comment-start pinning, and LIFO reopen closed tabs (Cmd+Shift+T) across reload", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-b3-preview-reopen-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let simAlpha: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    simAlpha = await startFixture(
+      dataDir,
+      repo.repoDir,
+      "0b3aaa-alpha",
+      "Session B3",
+    );
+    simAlpha.stdin?.write(
+      JSON.stringify({
+        cmd: "add_job",
+        handle: "job-b3",
+        kind: "shell",
+        status: "completed",
+        stdout: "b3 job output\nline 2\n",
+      }) + "\n",
+    );
+    await new Promise((r) => setTimeout(r, 150));
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl);
+
+    const alphaRow = page.locator(".session").filter({ hasText: "Session B3" });
+    await expect(alphaRow).toBeVisible({ timeout: 15_000 });
+    await alphaRow.locator("button.fill").click();
+    await expect(page.locator(".session.chosen")).toContainText("Session B3");
+
+    const composer = page.locator('[data-pane="chat"] [data-composer]');
+    await expect(composer).toBeVisible({ timeout: 15_000 });
+    await composer.fill("Run B3 preview and reopen fixture");
+    await page.getByTitle("Send", { exact: true }).click();
+    await expect(page.locator(".duration").first()).toContainText("Worked for", {
+      timeout: 15_000,
+    });
+
+    const jobLauncher = page.locator('[data-open-pane^="job:"]').first();
+    const artifactLauncher = page.locator('[data-open-pane^="file:"]').first();
+    const diffLauncher = page.locator('[data-open-pane="jj"]');
+    await expect(jobLauncher).toBeVisible({ timeout: 10_000 });
+    await expect(artifactLauncher).toBeVisible({ timeout: 10_000 });
+    await expect(diffLauncher).toBeVisible();
+
+    const jobId = (await jobLauncher.getAttribute("data-open-pane"))!;
+    const artifactId = (await artifactLauncher.getAttribute("data-open-pane"))!;
+    expect(jobId).toBeTruthy();
+    expect(artifactId).toBeTruthy();
+
+    // 1. Single-click opens an italicized preview tab (data-preview="true").
+    await jobLauncher.click();
+    const jobTab = page.locator(`[data-tab-id="${jobId}"]`);
+    await expect(jobTab).toHaveClass(/active/);
+    await expect(jobTab).toHaveAttribute("data-preview", "true");
+    expect(
+      await jobTab
+        .locator(".rs-tab-btn > span")
+        .evaluate((el) => getComputedStyle(el).fontStyle),
+    ).toBe("italic");
+    await expect(page.locator(".rs-tab")).toHaveCount(1);
+
+    // 2. Single-clicking a different launcher replaces the single preview tab in place.
+    await artifactLauncher.click();
+    const artifactTab = page.locator(`[data-tab-id="${artifactId}"]`);
+    await expect(artifactTab).toHaveClass(/active/);
+    await expect(artifactTab).toHaveAttribute("data-preview", "true");
+    await expect(page.locator(".rs-tab")).toHaveCount(1);
+    await expect(jobTab).toHaveCount(0);
+
+    // 3. Double-clicking a preview tab in .rs-tabs pins it (non-italic, no data-preview).
+    await artifactTab.locator(".rs-tab-btn").dblclick();
+    await expect(artifactTab).not.toHaveAttribute("data-preview", "true");
+    expect(
+      await artifactTab
+        .locator(".rs-tab-btn > span")
+        .evaluate((el) => getComputedStyle(el).fontStyle),
+    ).toBe("normal");
+
+    // 4. Single-clicking another launcher keeps the pinned tab and opens a new preview tab.
+    await jobLauncher.click();
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await expect(artifactTab).not.toHaveAttribute("data-preview", "true");
+    await expect(jobTab).toHaveClass(/active/);
+    await expect(jobTab).toHaveAttribute("data-preview", "true");
+
+    // Single-clicking JJ diff replaces the preview tab (job) without replacing the pinned tab (artifact).
+    await diffLauncher.click();
+    const diffTab = page.locator('[data-tab-id="jj"]');
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await expect(artifactTab).toBeVisible();
+    await expect(jobTab).toHaveCount(0);
+    await expect(diffTab).toHaveClass(/active/);
+    await expect(diffTab).toHaveAttribute("data-preview", "true");
+
+    // Clicking an already-open tab's launcher activates it without creating duplicates.
+    await artifactLauncher.click();
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await expect(artifactTab).toHaveClass(/active/);
+    await diffLauncher.click();
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await expect(diffTab).toHaveClass(/active/);
+    await expect(diffTab).toHaveAttribute("data-preview", "true");
+
+    // 5. Starting a diff-line comment automatically pins the preview tab!
+    await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await page
+      .locator('.diff-line.add [data-diff-comment-btn]')
+      .first()
+      .click({ force: true });
+    await expect(page.locator("[data-diff-comment-form]")).toBeVisible();
+    await expect(diffTab).not.toHaveAttribute("data-preview", "true");
+    expect(
+      await diffTab
+        .locator(".rs-tab-btn > span")
+        .evaluate((el) => getComputedStyle(el).fontStyle),
+    ).toBe("normal");
+    // Dismiss comment form via Escape.
+    await page.locator("[data-diff-comment-form] input").press("Escape");
+    await expect(page.locator("[data-diff-comment-form]")).toHaveCount(0);
+
+    // 6. Double-clicking a launcher opens and pins it directly.
+    await jobLauncher.dblclick();
+    await expect(page.locator(".rs-tab")).toHaveCount(3);
+    await expect(jobTab).toHaveClass(/active/);
+    await expect(jobTab).not.toHaveAttribute("data-preview", "true");
+
+    // Verify nextPane / prevPane cycles cleanly across all 3 tabs.
+    await page.keyboard.press("Meta+Alt+ArrowLeft");
+    await expect(diffTab).toHaveClass(/active/);
+    await page.keyboard.press("Meta+Alt+ArrowRight");
+    await expect(jobTab).toHaveClass(/active/);
+
+    // 7. Close 3 tabs in known order: artifact -> diff -> job.
+    await page.locator(`[data-tab-close="${artifactId}"]`).click();
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await page.locator('[data-tab-close="jj"]').click();
+    await expect(page.locator(".rs-tab")).toHaveCount(1);
+    await page.locator(`[data-tab-close="${jobId}"]`).click();
+    await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
+
+    // 8. Clear localStorage and reload to prove closed_tabs persisted in pt-core!
+    await page.waitForTimeout(250);
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+
+    const afterReloadRow = page.locator(".session").filter({ hasText: "Session B3" });
+    await expect(afterReloadRow).toBeVisible({ timeout: 15_000 });
+    await afterReloadRow.locator("button.fill").click();
+    await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
+
+    // 9. Reopen all 3 closed tabs in LIFO order via Cmd+Shift+T: job -> diff -> artifact.
+    await page.keyboard.press("Meta+Shift+KeyT");
+    await expect(page.locator("[data-right-sidebar]")).toBeVisible();
+    await expect(page.locator(".rs-tab")).toHaveCount(1);
+    await expect(page.locator(`[data-tab-id="${jobId}"]`)).toHaveClass(/active/);
+
+    await page.keyboard.press("Meta+Shift+KeyT");
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
+    await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
+
+    await page.keyboard.press("Meta+Shift+KeyT");
+    await expect(page.locator(".rs-tab")).toHaveCount(3);
+    await expect(page.locator(`[data-tab-id="${artifactId}"]`)).toHaveClass(/active/);
 
     expect(pageErrors).toEqual([]);
   } finally {

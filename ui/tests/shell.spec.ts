@@ -10,7 +10,7 @@ test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", 
   page: p,
 }) => {
   await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
-  await p.getByTitle("Open startup.html").click();
+  await p.getByTitle("Open startup.html").dblclick();
   await expect(p.locator("[data-right-sidebar]")).toBeVisible();
   await expect(p.locator('[data-tab-id="report"]')).toHaveClass(/active/);
 

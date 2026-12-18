@@ -526,6 +526,7 @@ export interface WorkbenchTabState {
   kind: WorkbenchTabKind;
   title: string;
   scroll_top: number;
+  preview?: boolean;
 }
 
 export type WorkbenchLayout = "hidden" | "split" | "full";
@@ -536,6 +537,7 @@ export interface SessionWorkbenchState {
   split_width?: number;
   active_tab_id?: string | null;
   tabs: WorkbenchTabState[];
+  closed_tabs?: WorkbenchTabState[];
 }
 
 export interface ClientStoreSnapshot {
