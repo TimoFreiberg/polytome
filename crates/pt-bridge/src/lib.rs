@@ -1082,6 +1082,74 @@ pub struct SessionWorkbenchState {
     pub tabs: Vec<WorkbenchTabState>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    Write,
+    Edit,
+    Delete,
+    Read,
+    Cwd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiffPreviewLineSummary {
+    Added {
+        text: String,
+    },
+    Removed {
+        text: String,
+    },
+    Context {
+        text: String,
+    },
+    Hunk {
+        old_start: u64,
+        old_len: u64,
+        new_start: u64,
+        new_len: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffPreviewSummary {
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub new_path: String,
+    #[serde(default)]
+    pub added_lines: u32,
+    #[serde(default)]
+    pub removed_lines: u32,
+    #[serde(default)]
+    pub omitted_line_count: u64,
+    #[serde(default)]
+    pub lines: Vec<DiffPreviewLineSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    pub turn_index: u64,
+    pub kind: EvidenceKind,
+    pub abs_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<DiffPreviewSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionEvidenceResponse {
+    pub session_key: SessionKey,
+    #[serde(default)]
+    pub entries: Vec<EvidenceEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ClientStoreSnapshot {
     #[serde(default)]
@@ -1504,6 +1572,9 @@ pub enum BridgeRequest {
         terminal_id: String,
     },
     TerminalList {
+        session_key: SessionKey,
+    },
+    SessionEvidence {
         session_key: SessionKey,
     },
 }

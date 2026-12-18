@@ -1,14 +1,15 @@
 //! Deterministic projection of daemon wire data into the shared bridge view model.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pt_bridge::{
     ActivityRowKind, ActivePlanSnapshot, ArchiveRiskSummary, ArtifactEntry, ArtifactKind,
     ArtifactSource, BridgeEvent, CatalogFacetEntry, CatalogMcpServerEntry, CatalogModelEntry,
     CatalogModelGroupEntry, CatalogNamedEntry, CatalogPluginEntry, ContextUsageGauge,
-    DeterministicActivityGroup, FlaggedFileEntry, HeaderGoalSummary, HostId, InterrogativeKindTag,
+    DeterministicActivityGroup, DiffPreviewLineSummary, DiffPreviewSummary, EvidenceEntry,
+    EvidenceKind, FlaggedFileEntry, HeaderGoalSummary, HostId, InterrogativeKindTag,
     JobSummary, LifecycleMarkerItem, LifecycleMarkerType, PendingInterrogative, PluginSurfaceEntry,
     QueuedInputPreview, SessionActivitySummary, SessionAttachedState, SessionCatalogState,
     SessionHeaderState, SessionKey, SessionLifecycleState, SessionSummary, SessionViewSnapshot,
@@ -62,6 +63,13 @@ impl SessionMetadata {
     }
 }
 
+/// Per-tool-result metadata extracted from internal projected history (`GET /history`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectedToolResultMeta {
+    pub write_target: Option<String>,
+    pub diff_preview: Option<DiffPreviewSummary>,
+}
+
 /// One full baseline fetch used to replace the reducer state.
 #[derive(Debug, Clone)]
 pub struct BaselineInput {
@@ -70,6 +78,7 @@ pub struct BaselineInput {
     pub daemon_state: Fetched<DaemonCatalogV1>,
     pub history_items: Vec<PublicHistoryItemV1>,
     pub history_diagnostics: Vec<UnknownWireDiagnostic>,
+    pub projected_tool_meta: HashMap<(u64, String), ProjectedToolResultMeta>,
     pub jobs: Vec<JobSummary>,
     pub permission_monitor: Option<String>,
     pub notification_autodrain: Option<bool>,
@@ -699,6 +708,16 @@ impl TurnTracker {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingEvidenceCall {
+    call_id: String,
+    tool_name: String,
+    input: serde_json::Value,
+    prompt_id: Option<String>,
+    turn_index: u64,
+    subagent_id: Option<String>,
+}
+
 pub struct SessionReducer {
     metadata: SessionMetadata,
     daemon_epoch: String,
@@ -730,6 +749,13 @@ pub struct SessionReducer {
     state_refresh_requested: bool,
     jobs_refresh_requested: bool,
     catalog_refresh_requested: bool,
+    evidence: Vec<EvidenceEntry>,
+    evidence_revision: u64,
+    pending_evidence_calls: HashMap<String, PendingEvidenceCall>,
+    projected_tool_meta: HashMap<(u64, String), ProjectedToolResultMeta>,
+    tracked_cwd: String,
+    cwd_stack: Vec<String>,
+    subagent_cwds: HashMap<String, Vec<String>>,
 }
 
 // ============================================================================
@@ -1671,6 +1697,13 @@ fn job_is_active(status: &str) -> bool {
 
 impl SessionReducer {
     pub fn new(metadata: SessionMetadata) -> Self {
+        let initial_cwd = normalize_abs_path(&metadata.project_path, &metadata.project_path)
+            .unwrap_or_else(|| metadata.project_path.clone());
+        let cwd_stack = if initial_cwd.is_empty() {
+            Vec::new()
+        } else {
+            vec![initial_cwd.clone()]
+        };
         Self {
             metadata,
             daemon_epoch: String::new(),
@@ -1702,7 +1735,75 @@ impl SessionReducer {
             state_refresh_requested: false,
             jobs_refresh_requested: false,
             catalog_refresh_requested: false,
+            evidence: Vec::new(),
+            evidence_revision: 0,
+            pending_evidence_calls: HashMap::new(),
+            projected_tool_meta: HashMap::new(),
+            tracked_cwd: initial_cwd,
+            cwd_stack,
+            subagent_cwds: HashMap::new(),
         }
+    }
+
+    pub fn evidence(&self) -> Vec<EvidenceEntry> {
+        self.evidence.clone()
+    }
+
+    pub fn evidence_revision(&self) -> u64 {
+        self.evidence_revision
+    }
+
+    pub fn set_evidence(&mut self, entries: Vec<EvidenceEntry>) {
+        if self.evidence != entries {
+            self.evidence = entries;
+            self.evidence_revision = self.evidence_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn merge_projected_tool_meta(
+        &mut self,
+        meta: HashMap<(u64, String), ProjectedToolResultMeta>,
+    ) {
+        self.projected_tool_meta.extend(meta);
+    }
+
+    pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
+        let mut out = Vec::new();
+        let mut idx = 0u64;
+        for slot in &self.slots {
+            if let TranscriptSlot::Turn(id) = slot {
+                let prompt_id = self
+                    .turns
+                    .get(id)
+                    .and_then(|t| t.prompt_id.clone())
+                    .or_else(|| Some(id.clone()));
+                out.push((idx, prompt_id));
+                idx += 1;
+            }
+        }
+        out
+    }
+
+    fn turn_index_for(&self, turn_id: &str) -> Option<u64> {
+        let mut idx = 0u64;
+        for slot in &self.slots {
+            if let TranscriptSlot::Turn(id) = slot {
+                if id == turn_id {
+                    return Some(idx);
+                }
+                idx += 1;
+            }
+        }
+        None
+    }
+
+    fn latest_turn_index(&self) -> u64 {
+        let count = self
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot, TranscriptSlot::Turn(_)))
+            .count();
+        count.saturating_sub(1) as u64
     }
 
     pub fn set_cache_ttl_ms(&mut self, cache_ttl_ms: i64) {
@@ -2405,6 +2506,7 @@ impl SessionReducer {
             daemon_state,
             history_items,
             history_diagnostics,
+            projected_tool_meta,
             jobs,
             permission_monitor,
             notification_autodrain,
@@ -2468,9 +2570,38 @@ impl SessionReducer {
         self.catalog = Some(catalog_value);
         self.jobs = jobs;
 
+        self.evidence.clear();
+        self.pending_evidence_calls.clear();
+        self.subagent_cwds.clear();
+        self.projected_tool_meta = projected_tool_meta;
+        let initial_replay_cwd = state_value
+            .project_cwd
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| {
+                (!self.metadata.project_path.trim().is_empty())
+                    .then_some(self.metadata.project_path.as_str())
+            })
+            .or(state_value.cwd.as_deref())
+            .unwrap_or("");
+        self.tracked_cwd = normalize_abs_path(initial_replay_cwd, initial_replay_cwd)
+            .unwrap_or_else(|| initial_replay_cwd.to_string());
+        self.cwd_stack = if self.tracked_cwd.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.tracked_cwd.clone()]
+        };
+
         for item in &history_items {
             let _ = self.apply_history_item(item, false, false);
         }
+
+        if let Some(state_cwd) = state_value.cwd.as_deref().filter(|p| !p.trim().is_empty()) {
+            if let Some(norm) = normalize_abs_path(state_cwd, &self.tracked_cwd) {
+                self.tracked_cwd = norm;
+            }
+        }
+        self.evidence_revision = self.evidence_revision.wrapping_add(1);
 
         let active_turn_state = sync_value.turn.as_ref().filter(|t| t.phase != "idle");
         let active_turn_id = active_turn_state.map(|turn_state| {
@@ -2804,6 +2935,19 @@ impl SessionReducer {
                 turn.last_assistant_emitted_ms = emitted_ms;
                 turn.prompt_id = Some(turn_id.clone());
                 turn.apply_history_assistant_blocks(item.raw_index, &body.blocks);
+                let turn_index = self.turn_index_for(&turn_id).unwrap_or(0);
+                for block in &body.blocks {
+                    if let PublicBlockV1::ToolUse(tool_use) = block {
+                        self.record_pending_evidence_call(
+                            tool_use.id.clone(),
+                            tool_use.name.clone(),
+                            tool_use.input.value.clone(),
+                            Some(turn_id.clone()),
+                            turn_index,
+                            None,
+                        );
+                    }
+                }
                 if emit {
                     self.turn_delta_events(&turn_id)
                 } else {
@@ -2829,6 +2973,26 @@ impl SessionReducer {
                     if let PublicBlockV1::ToolResult(result) = block {
                         let (text, is_error) = tool_result_block_parts(result);
                         turn.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
+                    }
+                }
+                for block in &body.results {
+                    if let PublicBlockV1::ToolResult(result) = block {
+                        let is_error = result.is_error.unwrap_or(false);
+                        let (write_target, diff_preview) = match self
+                            .projected_tool_meta
+                            .get(&(item.raw_index, result.tool_use_id.clone()))
+                            .cloned()
+                        {
+                            Some(meta) => (meta.write_target, meta.diff_preview),
+                            None => (None, None),
+                        };
+                        self.resolve_evidence_tool_result(
+                            &result.tool_use_id,
+                            is_error,
+                            write_target.as_deref(),
+                            diff_preview,
+                            None,
+                        );
                     }
                 }
                 if emit {
@@ -3231,6 +3395,9 @@ impl SessionReducer {
                 if let Some(state) = self.state.as_mut() {
                     state.cwd = Some(body.current.clone());
                 }
+                if let Some(norm) = normalize_abs_path(&body.current, &self.tracked_cwd) {
+                    self.tracked_cwd = norm;
+                }
                 events.extend(self.header_updated_event());
             }
             SyncRecordKindV1::ContextChanged(body) => {
@@ -3371,12 +3538,34 @@ impl SessionReducer {
                     self.apply_tool_call_event(event, event_ms);
                     events.extend(self.turn_delta_events(&event.prompt_id));
                 }
+                let turn_index = self
+                    .turn_index_for(&event.prompt_id)
+                    .unwrap_or_else(|| self.latest_turn_index());
+                self.record_pending_evidence_call(
+                    event.call_id.clone(),
+                    event.name.clone(),
+                    event.input.clone().unwrap_or(serde_json::Value::Null),
+                    Some(event.prompt_id.clone()),
+                    turn_index,
+                    event.subagent_handle.clone(),
+                );
             }
             DaemonEvent::ToolResult(event) => {
                 if event.subagent_handle.is_none() {
                     self.apply_tool_result_event(event);
                     events.extend(self.turn_delta_events(&event.prompt_id));
                 }
+                let diff_preview = event
+                    .content_full
+                    .as_ref()
+                    .and_then(parse_diff_preview_value);
+                self.resolve_evidence_tool_result(
+                    &event.call_id,
+                    event.is_error.unwrap_or(false),
+                    event.write_target.as_deref(),
+                    diff_preview,
+                    event.subagent_handle.as_deref(),
+                );
             }
             DaemonEvent::MessageComplete(event) => {
                 if event.subagent_handle.is_none() {
@@ -3623,6 +3812,10 @@ impl SessionReducer {
             }
             DaemonEvent::SessionRewound(event) => {
                 if event.subagent_handle.is_none() {
+                    self.truncate_evidence_on_rewind(
+                        event.rewound_to_index,
+                        event.rewound_to_prompt_id.as_deref(),
+                    );
                     let sequence = envelope.seq.unwrap_or(0);
                     let marker = LifecycleMarkerItem {
                         id: format!("rewound-{}-{sequence}", event.rewound_to_index),
@@ -3698,6 +3891,151 @@ impl SessionReducer {
             event.content.clone(),
             event.is_error.unwrap_or(false),
         );
+    }
+
+    fn record_pending_evidence_call(
+        &mut self,
+        call_id: String,
+        tool_name: String,
+        input: serde_json::Value,
+        prompt_id: Option<String>,
+        turn_index: u64,
+        subagent_id: Option<String>,
+    ) {
+        if classify_tool_evidence_kind(&tool_name).is_some() {
+            self.pending_evidence_calls.insert(
+                call_id.clone(),
+                PendingEvidenceCall { call_id, tool_name, input, prompt_id, turn_index, subagent_id },
+            );
+        }
+    }
+
+    fn resolve_evidence_tool_result(
+        &mut self,
+        call_id: &str,
+        is_error: bool,
+        write_target: Option<&str>,
+        diff_preview: Option<DiffPreviewSummary>,
+        subagent_handle: Option<&str>,
+    ) {
+        if let Some(existing) = self.evidence.iter_mut().find(|e| e.call_id.as_deref() == Some(call_id)) {
+            self.pending_evidence_calls.remove(call_id);
+            if is_error {
+                return;
+            }
+            let mut changed = false;
+            if let Some(norm) = write_target.and_then(|p| normalize_abs_path(p, &self.tracked_cwd)) {
+                if existing.abs_path != norm {
+                    existing.abs_path = norm;
+                    changed = true;
+                }
+            }
+            if existing.diff_preview.is_none() && diff_preview.is_some() {
+                existing.diff_preview = diff_preview;
+                changed = true;
+            }
+            if changed {
+                self.evidence_revision = self.evidence_revision.wrapping_add(1);
+            }
+            return;
+        }
+        let Some(pending) = self.pending_evidence_calls.remove(call_id) else {
+            return;
+        };
+        if is_error {
+            return;
+        }
+        let Some(kind) = classify_tool_evidence_kind(&pending.tool_name) else {
+            return;
+        };
+        let subagent_id = pending.subagent_id.or_else(|| subagent_handle.map(str::to_string));
+        let active_cwd = subagent_id
+            .as_deref()
+            .and_then(|h| self.subagent_cwds.get(h).and_then(|s| s.last()))
+            .cloned()
+            .unwrap_or_else(|| self.tracked_cwd.clone());
+
+        let abs_path = if kind == EvidenceKind::Cwd {
+            let stack = match &subagent_id {
+                Some(h) => self.subagent_cwds.entry(h.clone()).or_insert_with(|| vec![self.tracked_cwd.clone()]),
+                None => &mut self.cwd_stack,
+            };
+            let next = if pending.tool_name == "popd" {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                stack.last().cloned().filter(|p| !p.is_empty())
+            } else {
+                let resolved = extract_tool_evidence_path(&pending.tool_name, &pending.input)
+                    .as_deref()
+                    .and_then(|p| normalize_abs_path(p, &active_cwd));
+                if let Some(ref dir) = resolved {
+                    stack.push(dir.clone());
+                }
+                resolved
+            };
+            if subagent_id.is_none() {
+                if let Some(ref dir) = next {
+                    self.tracked_cwd = dir.clone();
+                }
+            }
+            next
+        } else {
+            write_target
+                .filter(|p| !p.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| extract_tool_evidence_path(&pending.tool_name, &pending.input))
+                .as_deref()
+                .and_then(|p| normalize_abs_path(p, &active_cwd))
+        };
+
+        let Some(abs_path) = abs_path else {
+            return;
+        };
+        self.upsert_evidence_entry(EvidenceEntry {
+            call_id: Some(pending.call_id),
+            prompt_id: pending.prompt_id,
+            turn_index: pending.turn_index,
+            kind,
+            abs_path,
+            diff_preview,
+            subagent_id,
+        });
+    }
+
+    fn upsert_evidence_entry(&mut self, incoming: EvidenceEntry) {
+        if let Some(existing) = self.evidence.iter_mut().find(|existing| {
+            match (&existing.call_id, &incoming.call_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => {
+                    existing.prompt_id == incoming.prompt_id
+                        && existing.turn_index == incoming.turn_index
+                        && existing.kind == incoming.kind
+                        && existing.abs_path == incoming.abs_path
+                        && existing.subagent_id == incoming.subagent_id
+                }
+            }
+        }) {
+            if existing.diff_preview.is_none() && incoming.diff_preview.is_some() {
+                existing.diff_preview = incoming.diff_preview;
+                self.evidence_revision = self.evidence_revision.wrapping_add(1);
+            }
+            return;
+        }
+        self.evidence.push(incoming);
+        self.evidence_revision = self.evidence_revision.wrapping_add(1);
+    }
+
+    fn truncate_evidence_on_rewind(&mut self, rewound_to_index: u64, rewound_to_prompt_id: Option<&str>) {
+        let before = self.evidence.len();
+        if rewound_to_index == 0 {
+            self.evidence.clear();
+        } else if let Some(target_turn) = rewound_to_prompt_id.and_then(|pid| self.turn_index_for(pid)) {
+            self.evidence.retain(|entry| entry.turn_index < target_turn);
+        }
+        if self.evidence.len() != before {
+            self.evidence_revision = self.evidence_revision.wrapping_add(1);
+        }
     }
 
     fn upsert_job_status(&mut self, handle: &str, status: &str) {
@@ -3916,4 +4254,125 @@ pub fn project_subagent_history(
         status: "unknown".to_string(),
         items,
     }
+}
+
+/// Classify a Polytoken v0.10.4 built-in tool name into an `EvidenceKind`.
+/// Explicitly excludes shell tools (`shell_exec`, `shell_monitor`, `shell_service`).
+pub fn classify_tool_evidence_kind(tool_name: &str) -> Option<EvidenceKind> {
+    match tool_name {
+        "file_write" | "scratch_file_write" => Some(EvidenceKind::Write),
+        "file_edit_search_replace"
+        | "file_edit_hashline"
+        | "patch_edit"
+        | "scratch_file_edit_search_replace"
+        | "scratch_file_edit_hashline"
+        | "scratch_patch_edit" => Some(EvidenceKind::Edit),
+        "file_delete" => Some(EvidenceKind::Delete),
+        "file_read"
+        | "file_read_hashline"
+        | "scratch_file_read"
+        | "scratch_file_read_hashline" => Some(EvidenceKind::Read),
+        "pushd" | "popd" => Some(EvidenceKind::Cwd),
+        _ => None,
+    }
+}
+
+fn extract_tool_evidence_path(tool_name: &str, input: &serde_json::Value) -> Option<String> {
+    let keys: &[&str] = match tool_name {
+        "pushd" => &["path", "dir", "directory"],
+        _ => &["path", "file_path", "target_path"],
+    };
+    input_string(input, keys)
+}
+
+/// Lexically normalize `raw` into a clean absolute path using `active_cwd` for relative paths.
+pub fn normalize_abs_path(raw: &str, active_cwd: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    let combined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        let base = active_cwd.trim();
+        if base.is_empty() || !Path::new(base).is_absolute() {
+            return None;
+        }
+        Path::new(base).join(raw_path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in combined.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(normalized.components().next_back(), Some(Component::Normal(_))) {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    let out = normalized.to_string_lossy().to_string();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Parse a Polytoken v0.10.4 `ToolLiveDisplayContent` JSON value into a `DiffPreviewSummary`.
+/// Returns `None` unless the payload explicitly carries a `diff_preview` object.
+pub fn parse_diff_preview_value(value: &serde_json::Value) -> Option<DiffPreviewSummary> {
+    let preview = value.get("diff_preview")?;
+    let summary = preview.get("summary")?.as_str()?.to_string();
+    let new_path = preview.get("new_path")?.as_str()?.to_string();
+    let old_path = preview
+        .get("old_path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let omitted_line_count = preview
+        .get("omitted_line_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut added_lines = 0u32;
+    let mut removed_lines = 0u32;
+    let mut lines = Vec::new();
+    if let Some(raw_lines) = preview.get("lines").and_then(serde_json::Value::as_array) {
+        for raw_line in raw_lines {
+            if let Some(text) = raw_line.get("added").and_then(serde_json::Value::as_str) {
+                added_lines = added_lines.saturating_add(1);
+                lines.push(DiffPreviewLineSummary::Added {
+                    text: text.to_string(),
+                });
+            } else if let Some(text) = raw_line.get("removed").and_then(serde_json::Value::as_str) {
+                removed_lines = removed_lines.saturating_add(1);
+                lines.push(DiffPreviewLineSummary::Removed {
+                    text: text.to_string(),
+                });
+            } else if let Some(text) = raw_line.get("context").and_then(serde_json::Value::as_str) {
+                lines.push(DiffPreviewLineSummary::Context {
+                    text: text.to_string(),
+                });
+            } else if let Some(hunk) = raw_line.get("hunk") {
+                lines.push(DiffPreviewLineSummary::Hunk {
+                    old_start: hunk.get("old_start").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    old_len: hunk.get("old_len").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    new_start: hunk.get("new_start").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    new_len: hunk.get("new_len").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                });
+            }
+        }
+    }
+    Some(DiffPreviewSummary {
+        summary,
+        old_path,
+        new_path,
+        added_lines,
+        removed_lines,
+        omitted_line_count,
+        lines,
+    })
 }

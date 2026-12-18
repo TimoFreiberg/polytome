@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use pt_bridge::{
-    ClientStoreNamespace, ClientStoreSnapshot, PartialClientPreferences, RecentProjectEntry,
-    SshHostConfig,
+    ClientStoreNamespace, ClientStoreSnapshot, EvidenceEntry, PartialClientPreferences,
+    RecentProjectEntry, SshHostConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,35 +49,71 @@ fn atomic_write_0600(target_path: &Path, label: &str, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ClientStoreFile {
+    #[serde(flatten)]
+    snapshot: ClientStoreSnapshot,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    session_evidence: BTreeMap<String, Vec<EvidenceEntry>>,
+}
+
 /// Loads and atomically persists `client-store.json` in the state directory.
 pub struct ClientStore {
     path: PathBuf,
-    snapshot: ClientStoreSnapshot,
+    file: ClientStoreFile,
 }
 
 impl ClientStore {
     /// Load the store from `state_dir`, falling back to defaults when absent.
     pub fn load(state_dir: &Path) -> Result<Self> {
         let path = state_dir.join("client-store.json");
-        let snapshot = match std::fs::read_to_string(&path) {
+        let file = match std::fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str(&raw)
                 .with_context(|| format!("parse client store {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ClientStoreSnapshot::default()
+                ClientStoreFile::default()
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("read client store {}", path.display()));
             }
         };
-        Ok(Self { path, snapshot })
+        Ok(Self { path, file })
     }
 
     pub fn snapshot(&self) -> ClientStoreSnapshot {
-        self.snapshot.clone()
+        self.file.snapshot.clone()
     }
 
     pub fn ssh_hosts(&self) -> Vec<SshHostConfig> {
-        self.snapshot.preferences.ssh_hosts.clone()
+        self.file.snapshot.preferences.ssh_hosts.clone()
+    }
+
+    pub fn session_evidence(&self, session_key: &str) -> Vec<EvidenceEntry> {
+        self.file
+            .session_evidence
+            .get(session_key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_session_evidence(
+        &mut self,
+        session_key: &str,
+        entries: Vec<EvidenceEntry>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            if self.file.session_evidence.remove(session_key).is_none() {
+                return Ok(());
+            }
+        } else {
+            if self.file.session_evidence.get(session_key) == Some(&entries) {
+                return Ok(());
+            }
+            self.file
+                .session_evidence
+                .insert(session_key.to_string(), entries);
+        }
+        self.save()
     }
 
     /// Insert or remove a namespaced entry, then persist the store.
@@ -88,10 +124,10 @@ impl ClientStore {
         value: Option<Value>,
     ) -> Result<()> {
         let map = match namespace {
-            ClientStoreNamespace::PromptDrafts => &mut self.snapshot.prompt_drafts,
-            ClientStoreNamespace::InterviewDrafts => &mut self.snapshot.interview_drafts,
-            ClientStoreNamespace::ViewStrips => &mut self.snapshot.view_strips,
-            ClientStoreNamespace::WorkbenchTabs => &mut self.snapshot.workbench_tabs,
+            ClientStoreNamespace::PromptDrafts => &mut self.file.snapshot.prompt_drafts,
+            ClientStoreNamespace::InterviewDrafts => &mut self.file.snapshot.interview_drafts,
+            ClientStoreNamespace::ViewStrips => &mut self.file.snapshot.view_strips,
+            ClientStoreNamespace::WorkbenchTabs => &mut self.file.snapshot.workbench_tabs,
         };
         match value {
             Some(value) => {
@@ -106,7 +142,7 @@ impl ClientStore {
 
     /// Merge partial preferences into the store, then persist it.
     pub fn save_preferences(&mut self, partial: PartialClientPreferences) -> Result<()> {
-        let preferences = &mut self.snapshot.preferences;
+        let preferences = &mut self.file.snapshot.preferences;
         if let Some(theme_id) = partial.theme_id {
             preferences.theme_id = Some(theme_id);
         }
@@ -140,7 +176,7 @@ impl ClientStore {
         project_name: &str,
         at_ms: i64,
     ) -> Result<()> {
-        let recents = &mut self.snapshot.preferences.recent_projects;
+        let recents = &mut self.file.snapshot.preferences.recent_projects;
         recents.retain(|r| !(r.host_id == host_id && r.project_path == project_path));
         recents.insert(
             0,
@@ -159,7 +195,7 @@ impl ClientStore {
 
     fn save(&self) -> Result<()> {
         let bytes =
-            serde_json::to_vec_pretty(&self.snapshot).context("serialize client store snapshot")?;
+            serde_json::to_vec_pretty(&self.file).context("serialize client store snapshot")?;
         atomic_write_0600(&self.path, "client store", &bytes)
     }
 }
@@ -332,10 +368,24 @@ mod tests {
 
         let mut store = ClientStore::load(&dir).expect("load legacy client store");
         assert!(store.snapshot().workbench_tabs.is_empty());
+        assert!(store.session_evidence("local:abc").is_empty());
         assert_eq!(
             store.snapshot().prompt_drafts["local:abc"]["text"],
             "hello"
         );
+
+        let entry = EvidenceEntry {
+            call_id: Some("call-1".to_string()),
+            prompt_id: Some("p1".to_string()),
+            turn_index: 0,
+            kind: pt_bridge::EvidenceKind::Write,
+            abs_path: "/tmp/repo/a.rs".to_string(),
+            diff_preview: None,
+            subagent_id: None,
+        };
+        store
+            .set_session_evidence("local:abc", vec![entry.clone()])
+            .expect("persist session_evidence");
 
         store
             .put_entry(
@@ -354,6 +404,7 @@ mod tests {
             reloaded.snapshot().workbench_tabs["local:abc"]["active_tab_id"],
             "jj"
         );
+        assert_eq!(reloaded.session_evidence("local:abc"), vec![entry]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

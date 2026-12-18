@@ -12,6 +12,7 @@ import type {
   JobSummary,
   ProjectCandidateEntry,
   SessionCatalogState,
+  SessionEvidenceResponse,
   SessionHeaderState,
   SessionKey,
   SessionSummary,
@@ -344,6 +345,7 @@ export interface BridgeResponseMap {
   terminal_resize: AckResponse;
   terminal_close: AckResponse;
   terminal_list: TerminalListResponse;
+  session_evidence: SessionEvidenceResponse;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

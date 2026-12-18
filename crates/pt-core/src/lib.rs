@@ -2,6 +2,7 @@
 #![allow(clippy::result_large_err)]
 
 pub(crate) mod core;
+pub mod evidence;
 pub mod pty;
 pub mod sandbox;
 pub mod store;

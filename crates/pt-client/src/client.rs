@@ -557,6 +557,26 @@ impl DaemonClient {
         self.get_history(Some("fresh"), None, limit).await
     }
 
+    /// Fetch the internal projected history snapshot (`GET /history` without `checkpoint`),
+    /// which in Polytoken v0.10.4+ retains `write_target` and `live_display` (`DiffPreview`)
+    /// on `tool_result` items.
+    pub async fn get_projected_history(
+        &self,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<pt_wire::SessionHistorySnapshot, ClientError> {
+        let mut pairs = Vec::new();
+        if let Some(offset) = offset {
+            pairs.push(("offset".to_string(), offset.to_string()));
+        }
+        if let Some(limit) = limit {
+            pairs.push(("limit".to_string(), limit.to_string()));
+        }
+        let bytes = self.bytes(Method::GET, "/history", &pairs, None).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|source| ClientError::Decode(format!("GET /history projected snapshot: {source}")))
+    }
+
     pub async fn get_jobs_raw(&self) -> Result<Vec<Value>, ClientError> {
         let value = self.get_value("/jobs", &Vec::new()).await?;
         match value {

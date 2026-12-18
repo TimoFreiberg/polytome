@@ -540,6 +540,45 @@ export interface SessionWorkbenchState {
   closed_tabs?: WorkbenchTabState[];
 }
 
+export type EvidenceKind = "write" | "edit" | "delete" | "read" | "cwd";
+
+export type DiffPreviewLineSummary =
+  | { kind: "added"; text: string }
+  | { kind: "removed"; text: string }
+  | { kind: "context"; text: string }
+  | {
+      kind: "hunk";
+      old_start: number;
+      old_len: number;
+      new_start: number;
+      new_len: number;
+    };
+
+export interface DiffPreviewSummary {
+  summary: string;
+  old_path?: string | null;
+  new_path: string;
+  added_lines: number;
+  removed_lines: number;
+  omitted_line_count: number;
+  lines: DiffPreviewLineSummary[];
+}
+
+export interface EvidenceEntry {
+  call_id?: string | null;
+  prompt_id?: string | null;
+  turn_index: number;
+  kind: EvidenceKind;
+  abs_path: string;
+  diff_preview?: DiffPreviewSummary | null;
+  subagent_id?: string | null;
+}
+
+export interface SessionEvidenceResponse {
+  session_key: SessionKey;
+  entries: EvidenceEntry[];
+}
+
 export interface ClientStoreSnapshot {
   /** Keyed by session_key -> serialized composer text + ReferencePill snapshots */
   prompt_drafts: Record<string, unknown>;
@@ -871,6 +910,10 @@ export type BridgeRequest =
     }
   | {
       type: "terminal_list";
+      session_key: SessionKey;
+    }
+  | {
+      type: "session_evidence";
       session_key: SessionKey;
     };
 

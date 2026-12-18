@@ -1,20 +1,25 @@
 //! Session baseline loading, dual-stream subscription and automatic resynchronization.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pt_bridge::{
-    BridgeEvent, SessionSummary, SessionViewSnapshot, SnapshotReplaceReason, UnknownWireDiagnostic,
+    BridgeEvent, EvidenceEntry, SessionSummary, SessionViewSnapshot, SnapshotReplaceReason,
+    UnknownWireDiagnostic,
 };
 use pt_wire::{
-    DaemonEventEnvelope, PublicHistoryPageV1, SyncRecordV1, SyncRecordKindV1,
+    DaemonEventEnvelope, PublicHistoryBodyV1, PublicHistoryPageV1, SyncRecordKindV1, SyncRecordV1,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::client::{DaemonClient, Fetched};
 use crate::error::ClientError;
-use crate::reducer::{BaselineInput, SessionMetadata, SessionReducer};
+use crate::reducer::{
+    parse_diff_preview_value, BaselineInput, ProjectedToolResultMeta, SessionMetadata,
+    SessionReducer,
+};
 use crate::sse::WireFrame;
 
 /// Foreground subscriber: owns the reducer and can load baselines or ingest frames directly.
@@ -89,6 +94,69 @@ impl SessionSubscriber {
         self.lock_reducer().take_catalog_refresh_request()
     }
 
+    pub fn evidence(&self) -> Vec<EvidenceEntry> {
+        self.lock_reducer().evidence()
+    }
+
+    pub fn evidence_revision(&self) -> u64 {
+        self.lock_reducer().evidence_revision()
+    }
+
+    pub fn set_evidence(&self, entries: Vec<EvidenceEntry>) {
+        self.lock_reducer().set_evidence(entries);
+    }
+
+    pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
+        self.lock_reducer().surviving_turns()
+    }
+
+    async fn fetch_projected_tool_meta(&self) -> HashMap<(u64, String), ProjectedToolResultMeta> {
+        let mut projected_tool_meta = HashMap::new();
+        let mut proj_offset = 0u64;
+        for _ in 0..100 {
+            let Ok(page) = self
+                .client
+                .get_projected_history(Some(proj_offset), Some(500))
+                .await
+            else {
+                break;
+            };
+            let count = page.items.len() as u64;
+            for item in &page.items {
+                if item.get("type").and_then(serde_json::Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(raw_idx) = item.get("raw_history_index").and_then(serde_json::Value::as_u64) else {
+                    continue;
+                };
+                let Some(call_id) = item
+                    .get("call_id")
+                    .or_else(|| item.get("tool_use_id"))
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let write_target = item
+                    .get("write_target")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let diff_preview = item.get("live_display").and_then(parse_diff_preview_value);
+                if write_target.is_some() || diff_preview.is_some() {
+                    projected_tool_meta.insert(
+                        (raw_idx, call_id.to_string()),
+                        ProjectedToolResultMeta { write_target, diff_preview },
+                    );
+                }
+            }
+            proj_offset = proj_offset.saturating_add(count);
+            if count == 0 || proj_offset >= page.total_projected_items {
+                break;
+            }
+        }
+        projected_tool_meta
+    }
+
     pub async fn load_baseline(
         &self,
         reason: SnapshotReplaceReason,
@@ -137,6 +205,8 @@ impl SessionSubscriber {
             }
         }
 
+        let projected_tool_meta = self.fetch_projected_tool_meta().await;
+
         self.client.set_correlation_from_sync(&sync.value);
         let input = BaselineInput {
             sync,
@@ -144,6 +214,7 @@ impl SessionSubscriber {
             daemon_state,
             history_items,
             history_diagnostics,
+            projected_tool_meta,
             jobs,
             permission_monitor,
             notification_autodrain,
@@ -190,6 +261,16 @@ impl SessionSubscriber {
                 value,
                 diagnostics,
             } = page;
+            if value
+                .items
+                .iter()
+                .any(|item| matches!(item.body, PublicHistoryBodyV1::ToolResult(_)))
+            {
+                let meta = self.fetch_projected_tool_meta().await;
+                if !meta.is_empty() {
+                    self.lock_reducer().merge_projected_tool_meta(meta);
+                }
+            }
             events.extend(
                 self.lock_reducer()
                     .apply_history_page_incremental(&value, &diagnostics),
@@ -308,6 +389,18 @@ impl SessionSubscription {
 
     pub fn warm_cache_at(&self, at_ms: i64) -> pt_bridge::WarmCacheStatus {
         self.subscriber.warm_cache_at(at_ms)
+    }
+
+    pub fn evidence(&self) -> Vec<EvidenceEntry> {
+        self.subscriber.evidence()
+    }
+
+    pub fn evidence_revision(&self) -> u64 {
+        self.subscriber.evidence_revision()
+    }
+
+    pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
+        self.subscriber.surviving_turns()
     }
 
     pub fn try_recv(&mut self) -> Option<BridgeEvent> {

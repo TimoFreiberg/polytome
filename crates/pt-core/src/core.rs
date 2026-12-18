@@ -20,8 +20,9 @@ use pt_bridge::{
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
     ProjectCandidateEntry, PromptDisposition, RpcEnvelopeResult, RpcError, SandboxContentKind,
     SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse, SessionActivitySummary,
-    SessionAttachedState, SessionCatalogState, SessionHeaderState, SessionLifecycleState,
-    SessionSearchEntry, SessionSearchEntryKind, SessionSummary, SessionViewSnapshot,
+    SessionAttachedState, SessionCatalogState, SessionEvidenceResponse, SessionHeaderState,
+    SessionLifecycleState, SessionSearchEntry, SessionSearchEntryKind, SessionSummary,
+    SessionViewSnapshot,
     SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse, TerminalListResponse,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
     WarmCacheStatus,
@@ -43,6 +44,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::evidence::merge_reopened_evidence;
 use crate::pty::{PtyError, PtyManager};
 use crate::sandbox::{self, FilePayload, LocalFilePolicy, SandboxState, TicketState, TicketTarget};
 use crate::store::{ClientStore, SidebarMembershipStore};
@@ -1852,6 +1854,29 @@ async fn update_runtime_summary(
     true
 }
 
+fn sync_session_evidence(
+    inner: &Inner,
+    session_key: &str,
+    subscriber: &SessionSubscriber,
+    merge_baseline: bool,
+    is_rewind: bool,
+) {
+    let fresh = subscriber.evidence();
+    let surviving_turns = subscriber.surviving_turns();
+    let Ok(mut store) = inner.store.lock() else {
+        return;
+    };
+    let next = if merge_baseline {
+        let persisted = store.session_evidence(session_key);
+        let merged = merge_reopened_evidence(persisted, fresh, &surviving_turns, is_rewind);
+        subscriber.set_evidence(merged.clone());
+        merged
+    } else {
+        fresh
+    };
+    let _ = store.set_session_evidence(session_key, next);
+}
+
 async fn start_live_subscription(
     inner: &Arc<Inner>,
     session_key: &str,
@@ -1875,6 +1900,14 @@ async fn start_live_subscription(
         .await
         .map_err(client_error_to_rpc)?;
     let subscriber = subscription.subscriber().clone();
+    sync_session_evidence(
+        inner,
+        session_key,
+        &subscriber,
+        true,
+        replace_reason == Some(SnapshotReplaceReason::Rewind),
+    );
+    let mut last_evidence_revision = subscriber.evidence_revision();
     let snapshot = subscription.snapshot();
     let summary = subscription.summary();
     let mut baseline_events = subscription.drain_events();
@@ -1906,6 +1939,22 @@ async fn start_live_subscription(
             };
             let summary = subscription.summary();
             let changed = update_runtime_summary(&inner, &key, summary).await;
+            if let BridgeEvent::SessionSnapshotReplaced { reason, .. } = &event {
+                sync_session_evidence(
+                    &inner,
+                    &key,
+                    subscription.subscriber(),
+                    true,
+                    *reason == SnapshotReplaceReason::Rewind,
+                );
+                last_evidence_revision = subscription.evidence_revision();
+            } else {
+                let rev = subscription.evidence_revision();
+                if rev != last_evidence_revision {
+                    sync_session_evidence(&inner, &key, subscription.subscriber(), false, false);
+                    last_evidence_revision = rev;
+                }
+            }
             inner.emit_event(event);
             if changed {
                 inner.emit_sessions_updated().await;
@@ -3346,6 +3395,26 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         BridgeRequest::TerminalList { session_key } => {
             let terminals = inner.pty.list(&session_key);
             encode(TerminalListResponse { terminals })
+        }
+        BridgeRequest::SessionEvidence { session_key } => {
+            let live_subscriber = inner
+                .subscriptions
+                .lock()
+                .ok()
+                .and_then(|subs| subs.get(&session_key).map(|entry| entry.subscriber.clone()));
+            let entries = if let Some(subscriber) = live_subscriber {
+                subscriber.evidence()
+            } else {
+                inner
+                    .store
+                    .lock()
+                    .map(|store| store.session_evidence(&session_key))
+                    .unwrap_or_default()
+            };
+            encode(SessionEvidenceResponse {
+                session_key,
+                entries,
+            })
         }
     }
 }
