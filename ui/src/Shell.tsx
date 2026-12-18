@@ -50,6 +50,7 @@ import {
   executeCommand,
   dispatchCommandKey,
   isBuiltInCommand,
+  isEditableEditingKey,
   isEditableTarget,
   isReservedChord,
   reservedChordTitle,
@@ -1137,19 +1138,7 @@ export function Shell(p: {
       }
       return;
     }
-    if (
-      inEditable &&
-      !e.metaKey &&
-      !e.ctrlKey &&
-      (e.code.startsWith("Arrow") ||
-        e.code === "Backspace" ||
-        e.code === "Delete" ||
-        e.code === "Home" ||
-        e.code === "End" ||
-        e.code === "PageUp" ||
-        e.code === "PageDown")
-    )
-      return;
+    if (isEditableEditingKey(e)) return;
     dispatchCommandKey(e, commandContext(e));
   }
   const blur = () => {

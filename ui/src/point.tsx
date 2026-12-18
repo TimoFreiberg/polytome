@@ -2,6 +2,7 @@ import { createSignal, onMount, onCleanup, Show } from "solid-js";
 import {
   chordOf,
   executeCommand,
+  isEditableEditingKey,
   isEditableTarget,
   isRecordingShortcut,
   keyAction,
@@ -216,6 +217,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       e.stopImmediatePropagation();
       return;
     }
+    if (isEditableEditingKey(e)) return;
     if (a === "annotate" || isDedicatedPointHotkey) {
       if (executeCommand("annotate", commandContext(e))) {
         e.preventDefault();

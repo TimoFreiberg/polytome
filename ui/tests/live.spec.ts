@@ -7284,3 +7284,154 @@ test("A2 point: capture-phase annotate and refer hotkeys route through registere
   await p.keyboard.press("Alt+KeyR");
   await expect(composer.locator(".chip")).toHaveCount(1);
 });
+
+test("A2 point: rebound editing-key annotate and refer chords preserve composer editing", async ({
+  page: p,
+}) => {
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          sessions: [session],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply(view);
+        return;
+      }
+      reply();
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  const composer = p.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+  await expect(p.locator(".markdown p").first()).toBeVisible();
+
+  await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    keys.rebind("annotate", "Alt+Backspace");
+    keys.rebind("refer", "Alt+Delete");
+
+    const state = {
+      annotateCalls: 0,
+      referCalls: 0,
+      editableDefaultPrevented: [] as Array<{
+        code: string;
+        prevented: boolean;
+      }>,
+      dispose: () => {},
+    };
+    state.dispose = keys.registerCommandHandlers({
+      annotate: () => {
+        state.annotateCalls += 1;
+      },
+      refer: () => {
+        state.referCalls += 1;
+      },
+    });
+    const el = document.querySelector<HTMLElement>("[data-composer]");
+    el?.addEventListener("keydown", (e) => {
+      if (e.altKey && (e.code === "Backspace" || e.code === "Delete")) {
+        state.editableDefaultPrevented.push({
+          code: e.code,
+          prevented: e.defaultPrevented,
+        });
+      }
+    });
+    (
+      window as unknown as { __pointEditableGuard?: typeof state }
+    ).__pointEditableGuard = state;
+  });
+
+  // Focus the contenteditable composer, type three words, and place the caret
+  // between "beta" and " gamma" so Alt+Backspace deletes "beta" and Alt+Delete deletes "gamma".
+  await composer.click();
+  await p.keyboard.type("alpha beta gamma");
+  await expect(composer).toContainText("alpha beta gamma");
+  await p.evaluate(() => {
+    const el = document.querySelector<HTMLElement>("[data-composer]");
+    const node = el?.firstChild;
+    if (!el || !node || node.nodeType !== Node.TEXT_NODE) return;
+    el.focus();
+    const range = document.createRange();
+    range.setStart(node, "alpha beta".length);
+    range.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  });
+
+  await p.keyboard.press("Alt+Backspace");
+  const afterBackspace = await composer.innerText();
+  expect(afterBackspace).toContain("alpha");
+  expect(afterBackspace).not.toContain("beta");
+  expect(afterBackspace).toContain("gamma");
+
+  await p.keyboard.press("Alt+Delete");
+  const afterDelete = await composer.innerText();
+  expect(afterDelete.trim()).toBe("alpha");
+
+  const inEditableState = await p.evaluate(() => {
+    const state = (
+      window as unknown as {
+        __pointEditableGuard?: {
+          annotateCalls: number;
+          referCalls: number;
+          editableDefaultPrevented: Array<{ code: string; prevented: boolean }>;
+        };
+      }
+    ).__pointEditableGuard;
+    return {
+      annotateCalls: state?.annotateCalls ?? -1,
+      referCalls: state?.referCalls ?? -1,
+      editableDefaultPrevented: state?.editableDefaultPrevented ?? [],
+    };
+  });
+  expect(inEditableState).toEqual({
+    annotateCalls: 0,
+    referCalls: 0,
+    editableDefaultPrevented: [
+      { code: "Backspace", prevented: false },
+      { code: "Delete", prevented: false },
+    ],
+  });
+
+  // Non-editing dedicated pointing chord still works while focused in the composer.
+  await p.keyboard.press("Meta+Alt+Shift+KeyP");
+
+  // Moving focus outside any editable target allows the rebound Alt+Backspace
+  // and Alt+Delete shortcuts to invoke annotate and refer.
+  await p.evaluate(() => {
+    (document.activeElement as HTMLElement | null)?.blur();
+  });
+  await p.keyboard.press("Alt+Backspace");
+  await p.keyboard.press("Alt+Delete");
+
+  const afterOutside = await p.evaluate(() => {
+    const state = (
+      window as unknown as {
+        __pointEditableGuard?: {
+          annotateCalls: number;
+          referCalls: number;
+          dispose: () => void;
+        };
+      }
+    ).__pointEditableGuard;
+    const out = {
+      annotateCalls: state?.annotateCalls ?? -1,
+      referCalls: state?.referCalls ?? -1,
+    };
+    state?.dispose();
+    return out;
+  });
+  expect(afterOutside).toEqual({ annotateCalls: 2, referCalls: 1 });
+});

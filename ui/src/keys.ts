@@ -679,6 +679,21 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
+export function isEditableEditingKey(event: KeyboardEvent): boolean {
+  return (
+    isEditableTarget(event.target) &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    (event.code.startsWith("Arrow") ||
+      event.code === "Backspace" ||
+      event.code === "Delete" ||
+      event.code === "Home" ||
+      event.code === "End" ||
+      event.code === "PageUp" ||
+      event.code === "PageDown")
+  );
+}
+
 type KeySync = (overrides: Record<string, string[]>) => void;
 let keySync: KeySync | undefined;
 
