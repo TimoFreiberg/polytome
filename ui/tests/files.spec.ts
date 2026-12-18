@@ -178,6 +178,42 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
       await page.screenshot({ path: join(evidenceDir, "c2-normal.png") });
     }
 
+    // One-time jump-to-line is consumed: scrolling back to top and switching tabs preserves scrollTop = 0.
+    await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>("[data-file-scroller]");
+      if (scroller) {
+        scroller.scrollTop = 0;
+        scroller.dispatchEvent(new Event("scroll"));
+      }
+    });
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => document.querySelector<HTMLElement>("[data-file-scroller]")?.scrollTop ?? -1,
+        ),
+      )
+      .toBe(0);
+    await page.locator('[data-tab-id="files"] .rs-tab-btn').click();
+    await expect(tree).toBeVisible();
+    await page.locator('[data-tab-id="fs:src/long_file.ts"] .rs-tab-btn').click();
+    await expect(page.locator('[data-file-path="src/long_file.ts"]')).toBeVisible();
+    await expect(page.locator('[data-file-line="40"]')).toBeVisible();
+    const scrollAfterReturn = await page.evaluate(
+      () =>
+        new Promise<number>((resolve) => {
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() =>
+              requestAnimationFrame(() => {
+                resolve(
+                  document.querySelector<HTMLElement>("[data-file-scroller]")?.scrollTop ?? -1,
+                );
+              }),
+            ),
+          );
+        }),
+    );
+    expect(scrollAfterReturn).toBe(0);
+
     // Binary file surfaces a clean inline error without crashing.
     await page.evaluate(() => {
       window.dispatchEvent(

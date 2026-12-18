@@ -103,6 +103,7 @@ export function FileTree(p: {
         : { [WORKSPACES_KEY]: true };
     setRemoteUnsupported(false);
     setRootError("");
+    setLoadingDirs({});
     if (!preserveExpanded) {
       setEntriesByDir({});
       setExpanded(nextExpanded);

@@ -51,6 +51,15 @@ export function setFileJumpLine(
   }));
 }
 
+function consumeFileJumpLine(key: string, seq: number) {
+  setFileJumpMap((prev) => {
+    const cur = prev[key];
+    if (!cur || cur.seq !== seq) return prev;
+    const { [key]: _, ...rest } = prev;
+    return rest;
+  });
+}
+
 const savedPaneScroll = new Map<
   string,
   { top: number; follow: boolean }
@@ -760,7 +769,6 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   let scroller: HTMLDivElement | undefined;
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
-  let handledJumpSeq = 0;
 
   const requestKey = () => ({
     ...fsTarget(p.client, p.view),
@@ -810,8 +818,8 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   createEffect(() => {
     const loaded = loadedData();
     const target = jumpTarget();
-    if (!loaded || !target || target.seq === handledJumpSeq) return;
-    handledJumpSeq = target.seq;
+    if (!loaded || !target) return;
+    consumeFileJumpLine(scrollKey(), target.seq);
     scrollToLine(target.line);
   });
 
