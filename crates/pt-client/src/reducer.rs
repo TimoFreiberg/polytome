@@ -757,6 +757,7 @@ pub struct SessionReducer {
     tracked_cwd: String,
     cwd_stack: Vec<String>,
     subagent_cwds: HashMap<String, Vec<String>>,
+    subagent_parent_turns: HashMap<String, (u64, Option<String>)>,
 }
 
 // ============================================================================
@@ -1743,6 +1744,7 @@ impl SessionReducer {
             tracked_cwd: initial_cwd,
             cwd_stack,
             subagent_cwds: HashMap::new(),
+            subagent_parent_turns: HashMap::new(),
         }
     }
 
@@ -1809,6 +1811,62 @@ impl SessionReducer {
             .filter(|slot| matches!(slot, TranscriptSlot::Turn(_)))
             .count();
         count.saturating_sub(1) as u64
+    }
+
+    fn latest_main_turn(&self) -> Option<(u64, Option<String>)> {
+        let mut last: Option<(u64, Option<String>)> = None;
+        let mut idx = 0u64;
+        for slot in &self.slots {
+            if let TranscriptSlot::Turn(id) = slot {
+                let prompt_id = self
+                    .turns
+                    .get(id)
+                    .and_then(|t| t.prompt_id.clone())
+                    .or_else(|| Some(id.clone()));
+                last = Some((idx, prompt_id));
+                idx += 1;
+            }
+        }
+        last
+    }
+
+    fn turn_prompt_id_at(&self, turn_index: u64) -> Option<String> {
+        let mut idx = 0u64;
+        for slot in &self.slots {
+            if let TranscriptSlot::Turn(id) = slot {
+                if idx == turn_index {
+                    return self
+                        .turns
+                        .get(id)
+                        .and_then(|t| t.prompt_id.clone())
+                        .or_else(|| Some(id.clone()));
+                }
+                idx += 1;
+            }
+        }
+        None
+    }
+
+    fn resolve_subagent_parent_turn(
+        &self,
+        subagent_handle: &str,
+        event_prompt_id: &str,
+    ) -> (u64, Option<String>) {
+        if let Some((turn_index, recorded_prompt_id)) =
+            self.subagent_parent_turns.get(subagent_handle)
+        {
+            let prompt_id = recorded_prompt_id
+                .clone()
+                .or_else(|| self.turn_prompt_id_at(*turn_index));
+            return (*turn_index, prompt_id);
+        }
+        if let Some(turn_index) = self.turn_index_for(event_prompt_id) {
+            return (turn_index, self.turn_prompt_id_at(turn_index));
+        }
+        if let Some((turn_index, prompt_id)) = self.latest_main_turn() {
+            return (turn_index, prompt_id);
+        }
+        (0, None)
     }
 
     pub fn set_cache_ttl_ms(&mut self, cache_ttl_ms: i64) {
@@ -2578,6 +2636,7 @@ impl SessionReducer {
         let prior_evidence = std::mem::take(&mut self.evidence);
         self.pending_evidence_calls.clear();
         self.subagent_cwds.clear();
+        self.subagent_parent_turns.clear();
         self.projected_tool_meta = projected_tool_meta;
         let initial_replay_cwd = state_value
             .project_cwd
@@ -3114,10 +3173,16 @@ impl SessionReducer {
                 };
                 self.add_marker(marker.id.clone(), marker, emit)
             }
+            PublicHistoryBodyV1::SubagentSpawn(spawn) => {
+                if let Some(parent_turn) = self.latest_main_turn() {
+                    self.subagent_parent_turns
+                        .insert(spawn.handle.clone(), parent_turn);
+                }
+                Vec::new()
+            }
             PublicHistoryBodyV1::McpServerSwitch(_)
             | PublicHistoryBodyV1::ModelOptionsChanged(_)
             | PublicHistoryBodyV1::NotificationBatch(_)
-            | PublicHistoryBodyV1::SubagentSpawn(_)
             | PublicHistoryBodyV1::SubagentComplete(_)
             | PublicHistoryBodyV1::PluginCard(_)
             | PublicHistoryBodyV1::ClassifierDecision(_)
@@ -3552,14 +3617,20 @@ impl SessionReducer {
                     self.apply_tool_call_event(event, event_ms);
                     events.extend(self.turn_delta_events(&event.prompt_id));
                 }
-                let turn_index = self
-                    .turn_index_for(&event.prompt_id)
-                    .unwrap_or_else(|| self.latest_turn_index());
+                let (turn_index, evidence_prompt_id) =
+                    if let Some(handle) = event.subagent_handle.as_deref() {
+                        self.resolve_subagent_parent_turn(handle, &event.prompt_id)
+                    } else {
+                        let turn_index = self
+                            .turn_index_for(&event.prompt_id)
+                            .unwrap_or_else(|| self.latest_turn_index());
+                        (turn_index, Some(event.prompt_id.clone()))
+                    };
                 self.record_pending_evidence_call(
                     event.call_id.clone(),
                     event.name.clone(),
                     event.input.clone().unwrap_or(serde_json::Value::Null),
-                    Some(event.prompt_id.clone()),
+                    evidence_prompt_id,
                     turn_index,
                     event.subagent_handle.clone(),
                 );
@@ -3852,9 +3923,21 @@ impl SessionReducer {
                 self.state_refresh_requested = true;
                 self.jobs_refresh_requested = true;
             }
-            DaemonEvent::SubagentStarted(_)
-            | DaemonEvent::SubagentCompleted(_)
-            | DaemonEvent::SubagentMessaged(_)
+            DaemonEvent::SubagentStarted(event) => {
+                if let Some(parent_turn) = self.latest_main_turn() {
+                    self.subagent_parent_turns
+                        .insert(event.handle.clone(), parent_turn);
+                }
+                self.jobs_refresh_requested = true;
+            }
+            DaemonEvent::SubagentMessaged(event) => {
+                if let Some(parent_turn) = self.latest_main_turn() {
+                    self.subagent_parent_turns
+                        .insert(event.handle.clone(), parent_turn);
+                }
+                self.jobs_refresh_requested = true;
+            }
+            DaemonEvent::SubagentCompleted(_)
             | DaemonEvent::SubagentModelFailover(_)
             | DaemonEvent::ServiceStateChanged(_) => {
                 self.jobs_refresh_requested = true;
@@ -4051,8 +4134,11 @@ impl SessionReducer {
         let before = self.evidence.len();
         if rewound_to_index == 0 {
             self.evidence.clear();
+            self.subagent_parent_turns.clear();
         } else if let Some(target_turn) = rewound_to_prompt_id.and_then(|pid| self.turn_index_for(pid)) {
             self.evidence.retain(|entry| entry.turn_index < target_turn);
+            self.subagent_parent_turns
+                .retain(|_, (turn_idx, _)| *turn_idx < target_turn);
         }
         if self.evidence.len() != before {
             self.evidence_revision = self.evidence_revision.wrapping_add(1);

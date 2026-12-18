@@ -15,7 +15,10 @@ use pt_sim::{
     ScriptedDiffPreview, ScriptedDiffPreviewLine, ScriptedToolCall, ScriptedTurn, SimConfig,
     SimDaemon,
 };
-use pt_wire::{DaemonEvent, DaemonEventEnvelope, ToolCallDaemonEvent, ToolResultDaemonEvent};
+use pt_wire::{
+    DaemonEvent, DaemonEventEnvelope, SubagentStartedDaemonEvent, ToolCallDaemonEvent,
+    ToolResultDaemonEvent,
+};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -314,6 +317,10 @@ fn subagent_tool_results_are_recorded_and_shell_edits_excluded() {
     assert_eq!(entries[0].kind, EvidenceKind::Edit);
     assert_eq!(entries[0].abs_path, "/tmp/repo/src/lib.rs");
     assert_eq!(entries[0].subagent_id.as_deref(), Some("sub-worker-1"));
+    assert_eq!(
+        entries[0].prompt_id, None,
+        "without a known parent main turn, subagent evidence must not stamp the subagent's own prompt_id"
+    );
     assert_eq!(entries[0].diff_preview.as_ref().map(|d| d.added_lines), Some(1));
 }
 
@@ -605,6 +612,234 @@ async fn resync_preserves_subagent_and_diff_preview_atomically_without_dropping_
             .iter()
             .any(|e| e.call_id.as_deref() == Some("call-live-1") && e.abs_path == live_path),
         "expected concurrent live entry not to be overwritten, got: {final_entries:?}"
+    );
+
+    sim.shutdown().await;
+}
+
+#[tokio::test]
+async fn subagent_with_distinct_prompt_id_stamps_parent_survives_resync_and_drops_on_rewind_reprompt()
+{
+    let project_dir = TempDir::new("sub-parent-pid-repo");
+    let turn0 = ScriptedTurn::new()
+        .with_tool_calls(vec![ScriptedToolCall::new(
+            "file_write",
+            json!({ "path": "t0.rs", "content": "fn t0() {}\n" }),
+            "ok",
+        )
+        .with_id("call-t0")])
+        .with_final_prose("turn 0 done");
+    let turn1 = ScriptedTurn::new()
+        .with_tool_calls(vec![ScriptedToolCall::new(
+            "file_write",
+            json!({ "path": "t1.rs", "content": "fn t1() {}\n" }),
+            "ok",
+        )
+        .with_id("call-t1")])
+        .with_final_prose("turn 1 done");
+    let turn1_reprompt = ScriptedTurn::new()
+        .with_tool_calls(vec![ScriptedToolCall::new(
+            "file_write",
+            json!({ "path": "t1_new.rs", "content": "fn t1_new() {}\n" }),
+            "ok",
+        )
+        .with_id("call-t1-new")])
+        .with_final_prose("turn 1 reprompt done");
+
+    let sim = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0e1subpid-test")
+            .with_project_path(project_dir.path().to_string_lossy()),
+    )
+    .await
+    .expect("start sim");
+    sim.controller().enqueue_scripted_turn(turn0);
+    sim.controller().enqueue_scripted_turn(turn1);
+    sim.controller().enqueue_scripted_turn(turn1_reprompt);
+
+    let client = Arc::new(DaemonClient::new(
+        sim.base_url(),
+        sim.token().to_string().into(),
+    ));
+    for prompt_text in ["run turn 0", "run turn 1"] {
+        let _ = client.prompt(prompt_text, Vec::new()).await.expect("prompt");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let hist = client
+            .get_history(Some("fresh"), None, Some(100))
+            .await
+            .expect("get history");
+        if hist.value.items.len() >= 6 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for 2 turns");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let subscriber = SessionSubscriber::new(
+        client.clone(),
+        SessionMetadata::local(sim.session_id(), project_dir.path().to_string_lossy()),
+    );
+    let _ = subscriber
+        .load_baseline(SnapshotReplaceReason::Initial)
+        .await
+        .expect("initial baseline");
+    let surviving = subscriber.surviving_turns();
+    assert_eq!(surviving.len(), 2, "expected 2 main turns: {surviving:?}");
+    let p1 = surviving[1].1.clone().expect("turn 1 prompt_id");
+
+    // Emit live SubagentStarted + ToolCall + ToolResult where the subagent carries its OWN
+    // distinct PromptId ("p-subagent-v7" != p1), matching real Polytoken subagent behavior.
+    let sub_prompt_id = "p-subagent-v7".to_string();
+    assert_ne!(sub_prompt_id, p1);
+    let sub_path = project_dir
+        .path()
+        .join("sub_worker.rs")
+        .to_string_lossy()
+        .to_string();
+    let env = |seq, event| DaemonEventEnvelope {
+        seq: Some(seq),
+        emitted_at: "2026-12-18T15:10:00Z".to_string(),
+        session_id: sim.session_id().to_string(),
+        event,
+        unknown_fields: Default::default(),
+    };
+    let _ = subscriber.ingest_daemon_event(
+        &env(
+            100,
+            DaemonEvent::SubagentStarted(SubagentStartedDaemonEvent {
+                handle: "sub-worker-v7".to_string(),
+                model: "test-model".to_string(),
+                occurred_at: Some("2026-12-18T15:10:00Z".to_string()),
+                subagent_type: "worker".to_string(),
+                unknown_fields: Default::default(),
+            }),
+        ),
+        &[],
+    );
+    let _ = subscriber.ingest_daemon_event(
+        &env(
+            101,
+            DaemonEvent::ToolCall(ToolCallDaemonEvent {
+                call_id: "call-sub-v7".to_string(),
+                input: Some(json!({ "path": "sub_worker.rs", "content": "fn sub() {}" })),
+                name: "file_write".to_string(),
+                prompt_id: sub_prompt_id.clone(),
+                raw_history_index: None,
+                subagent_handle: Some("sub-worker-v7".to_string()),
+                unknown_fields: Default::default(),
+            }),
+        ),
+        &[],
+    );
+    let _ = subscriber.ingest_daemon_event(
+        &env(
+            102,
+            DaemonEvent::ToolResult(ToolResultDaemonEvent {
+                call_id: "call-sub-v7".to_string(),
+                content: Some("ok".to_string()),
+                content_full: None,
+                is_error: Some(false),
+                prompt_id: sub_prompt_id,
+                subagent_handle: Some("sub-worker-v7".to_string()),
+                write_target: Some(sub_path.clone()),
+                unknown_fields: Default::default(),
+            }),
+        ),
+        &[],
+    );
+
+    // 1. Recorded subagent EvidenceEntry carries the parent main turn's prompt_id and turn_index.
+    let recorded = subscriber.evidence();
+    let sub_entry = recorded
+        .iter()
+        .find(|e| e.call_id.as_deref() == Some("call-sub-v7"))
+        .expect("subagent entry recorded")
+        .clone();
+    assert_eq!(sub_entry.turn_index, 1);
+    assert_eq!(sub_entry.prompt_id.as_deref(), Some(p1.as_str()));
+    assert_eq!(sub_entry.subagent_id.as_deref(), Some("sub-worker-v7"));
+    assert_eq!(sub_entry.abs_path, sub_path);
+
+    // 2. Survives Resync replace_baseline AND Initial replace_baseline + sync_session_evidence merge.
+    let _ = subscriber
+        .resync(SnapshotReplaceReason::Resync)
+        .await
+        .expect("resync");
+    assert!(
+        subscriber
+            .evidence()
+            .iter()
+            .any(|e| e == &sub_entry),
+        "subagent entry must survive Resync replace_baseline: {:?}",
+        subscriber.evidence()
+    );
+
+    let persisted = subscriber.evidence();
+    let reopened = SessionSubscriber::new(
+        client.clone(),
+        SessionMetadata::local(sim.session_id(), project_dir.path().to_string_lossy()),
+    );
+    reopened.seed_evidence(persisted.clone());
+    let _ = reopened
+        .load_baseline(SnapshotReplaceReason::Initial)
+        .await
+        .expect("reopened initial baseline");
+    let after_sync_merge = reopened.merge_evidence_with(|current, surviving_turns| {
+        merge_reopened_evidence(persisted.clone(), current, surviving_turns, false)
+    });
+    assert!(
+        after_sync_merge.iter().any(|e| e == &sub_entry),
+        "subagent entry must survive Initial replace_baseline and sync_session_evidence merge: {after_sync_merge:?}"
+    );
+
+    // 3. Rewind turn 1 and re-prompt with a new turn (p3) at turn_index 1 -> subagent entry is dropped.
+    let _ = client
+        .rewind(Some(&p1), None, Some(vec!["conversation".to_string()]), None)
+        .await
+        .expect("rewind turn 1");
+    let reprompt_resp = client
+        .prompt("run replacement turn 1", Vec::new())
+        .await
+        .expect("re-prompt");
+    let p3 = reprompt_resp.prompt_id;
+    assert_ne!(p3, p1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let hist = client
+            .get_history(Some("fresh"), None, Some(100))
+            .await
+            .expect("get history after reprompt");
+        if hist.value.items.iter().any(|item| {
+            item.prompt_id.as_deref() == Some(p3.as_str())
+        }) && hist.value.items.len() >= 6
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for reprompt turn");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = reopened
+        .resync(SnapshotReplaceReason::Rewind)
+        .await
+        .expect("rewind resync");
+    let after_rewind_merge = reopened.merge_evidence_with(|current, surviving_turns| {
+        merge_reopened_evidence(persisted.clone(), current, surviving_turns, true)
+    });
+    assert!(
+        after_rewind_merge
+            .iter()
+            .all(|e| e.call_id.as_deref() != Some("call-sub-v7")),
+        "subagent entry from rewound turn p1 must be dropped after re-prompt p3: {after_rewind_merge:?}"
+    );
+    assert!(
+        after_rewind_merge
+            .iter()
+            .any(|e| e.call_id.as_deref() == Some("call-t1-new")
+                && e.prompt_id.as_deref() == Some(p3.as_str())),
+        "expected new turn p3 evidence to be present: {after_rewind_merge:?}"
     );
 
     sim.shutdown().await;
