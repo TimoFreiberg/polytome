@@ -635,6 +635,9 @@ fn pty_error_to_rpc(err: PtyError) -> RpcError {
             retryable: Some(false),
             raw: None,
         },
+        PtyError::SessionArchived(key) => {
+            rpc_error("session_archived", format!("session is archived: {key}"))
+        }
         PtyError::PathOutsideRoot(path) => rpc_error("path_outside_root", format!("path escapes project root: {path}")),
         PtyError::InvalidArgument(msg) => rpc_error("invalid_argument", msg),
         PtyError::NotFound(id) => rpc_error("not_found", format!("terminal not found: {id}")),
@@ -649,13 +652,31 @@ async fn resolve_terminal_target(
     host_id: Option<&str>,
     project_root: Option<&str>,
 ) -> Result<PathBuf, RpcError> {
-    let existing = {
+    let (existing, is_archived_in_fleet) = {
         let fleet = inner.fleet.lock().await;
-        fleet
+        let existing = fleet
             .sessions
             .get(session_key)
-            .map(|rt| (rt.summary.host_id.clone(), rt.summary.project_path.clone()))
+            .map(|rt| (rt.summary.host_id.clone(), rt.summary.project_path.clone()));
+        let archived = fleet
+            .archived_recent
+            .iter()
+            .any(|e| e.session_key == session_key)
+            || fleet.stopping_sessions.contains_key(session_key);
+        (existing, archived)
     };
+    if existing.is_none() {
+        let is_archived_in_store = inner
+            .membership
+            .lock()
+            .ok()
+            .is_some_and(|m| m.snapshot().archived.contains_key(session_key));
+        if is_archived_in_fleet || is_archived_in_store {
+            return Err(pty_error_to_rpc(PtyError::SessionArchived(
+                session_key.to_string(),
+            )));
+        }
+    }
     let (host, raw_root) = if let Some(pair) = existing {
         pair
     } else {
@@ -1350,6 +1371,7 @@ async fn commit_scope_and_collect_polls(
                 continue;
             }
             fleet.purge_archived_recent_for_key(&key);
+            inner.pty.unarchive_session(&key);
             re_admitting_archived = true;
         } else if fleet.archived_recent.iter().any(|e| e.session_key == key) {
             continue;
@@ -3453,6 +3475,7 @@ async fn register_session(
         let mut fleet = inner.fleet.lock().await;
         fleet.stopping_sessions.remove(&key);
         fleet.purge_archived_recent_for_key(&key);
+        inner.pty.unarchive_session(&key);
         if fleet.sessions.contains_key(&key) {
             fleet.sessions.insert(key.clone(), runtime);
         } else {
@@ -3692,7 +3715,8 @@ fn spawn_archive_terminate(
                 if !fleet.order.contains(&key) {
                     fleet.order.push(key.clone());
                 }
-                fleet.sessions.insert(key, restored);
+                fleet.sessions.insert(key.clone(), restored);
+                inner.pty.unarchive_session(&key);
                 drop(fleet);
                 inner.emit_sessions_updated().await;
             }
@@ -3821,7 +3845,7 @@ async fn archive_session(
         stop_subscription(inner, session_key);
         let pty = Arc::clone(&inner.pty);
         let key_for_pty = session_key.to_string();
-        let _ = tokio::task::spawn_blocking(move || pty.close_for_session(&key_for_pty)).await;
+        let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
         inner.emit_sessions_updated().await;
         if let Err(err) = persist_result {
             return Err(RpcError {
@@ -3858,7 +3882,7 @@ async fn archive_session(
     stop_subscription(inner, session_key);
     let pty = Arc::clone(&inner.pty);
     let key_for_pty = session_key.to_string();
-    let _ = tokio::task::spawn_blocking(move || pty.close_for_session(&key_for_pty)).await;
+    let _ = tokio::task::spawn_blocking(move || pty.archive_session(&key_for_pty)).await;
     inner.emit_sessions_updated().await;
     spawn_archive_terminate(
         inner,
@@ -3944,6 +3968,7 @@ async fn undo_archive_session(
         )
     };
     stop_subscription(inner, &response.restored_session.session_key);
+    inner.pty.unarchive_session(&response.restored_session.session_key);
     inner.emit_sessions_updated().await;
     if let Err(err) = persist_result {
         return Err(RpcError {

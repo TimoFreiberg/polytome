@@ -5,7 +5,7 @@
 //! (`terminal:<terminal_id>`), and cleanly terminates + reaps the child process
 //! group on close, session archive, or shutdown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,13 +21,17 @@ use crate::stream_hub::StreamHub;
 pub const DEFAULT_PTY_COLS: u16 = 80;
 pub const DEFAULT_PTY_ROWS: u16 = 24;
 const READ_BUF_BYTES: usize = 16 * 1024;
-const TERM_GRACE_PERIOD: Duration = Duration::from_millis(250);
+const HUP_GRACE_PERIOD: Duration = Duration::from_millis(150);
+const TERM_GRACE_PERIOD: Duration = Duration::from_millis(150);
+const KILL_REAP_GRACE_PERIOD: Duration = Duration::from_millis(200);
 const TERM_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Error)]
 pub enum PtyError {
     #[error("integrated terminal is not available over SSH yet ({0})")]
     UnsupportedRemote(String),
+    #[error("session is archived: {0}")]
+    SessionArchived(String),
     #[error("terminal cwd escapes project root: {0}")]
     PathOutsideRoot(String),
     #[error("invalid terminal argument: {0}")]
@@ -40,6 +44,11 @@ pub enum PtyError {
     Io(String),
 }
 
+struct ChildHandle {
+    child: Box<dyn Child + Send + Sync>,
+    reaped: bool,
+}
+
 struct PtySession {
     terminal_id: String,
     session_key: String,
@@ -48,11 +57,11 @@ struct PtySession {
     created_seq: u64,
     size: StdMutex<(u16, u16)>,
     alive: Arc<AtomicBool>,
-    terminating: AtomicBool,
+    terminating: Arc<AtomicBool>,
     pid: Option<u32>,
     master: StdMutex<Option<Box<dyn MasterPty + Send>>>,
     writer: StdMutex<Option<Box<dyn Write + Send>>>,
-    child: Arc<StdMutex<Box<dyn Child + Send + Sync>>>,
+    child: Arc<StdMutex<ChildHandle>>,
     streams: StreamHub,
 }
 
@@ -101,6 +110,20 @@ impl PtySession {
         Ok(())
     }
 
+    fn try_reap_nonblocking(&self) -> bool {
+        let Ok(mut handle) = self.child.try_lock() else {
+            return false;
+        };
+        if handle.reaped {
+            return true;
+        }
+        if matches!(handle.child.try_wait(), Ok(Some(_))) {
+            handle.reaped = true;
+            return true;
+        }
+        false
+    }
+
     fn terminate(&self, reason: &str) {
         if self.terminating.swap(true, Ordering::SeqCst) {
             return;
@@ -108,6 +131,7 @@ impl PtySession {
         self.alive.store(false, Ordering::SeqCst);
         self.streams.close(&self.stream_name, Some(reason.to_string()));
 
+        #[cfg(unix)]
         let pgid = self
             .master
             .lock()
@@ -116,34 +140,115 @@ impl PtySession {
             .and_then(|m| m.process_group_leader());
 
         #[cfg(unix)]
-        signal_process_tree(self.pid, pgid, libc::SIGTERM);
+        let shell_pid = self
+            .pid
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+            .filter(|&p| p > 1);
+
+        let mut reaped = self.try_reap_nonblocking();
+
+        // Phase 1: SIGHUP shell & foreground pgid (if not yet reaped), drop master/writer FDs,
+        // and give the shell a brief grace period to hang up its jobs cleanly.
+        #[cfg(unix)]
+        if !reaped {
+            signal_shell_and_fg(shell_pid, pgid, libc::SIGHUP);
+        }
 
         // Close writer & master FD so the PTY receives HUP and the reader thread unblocks.
         let _ = self.writer.lock().expect("pty writer lock").take();
         let _ = self.master.lock().expect("pty master lock").take();
 
-        let mut child = self.child.lock().expect("pty child lock");
-        let deadline = Instant::now() + TERM_GRACE_PERIOD;
+        let hup_deadline = Instant::now() + HUP_GRACE_PERIOD;
         loop {
-            if matches!(child.try_wait(), Ok(Some(_))) {
+            if !reaped {
+                reaped = self.try_reap_nonblocking();
+            }
+            #[cfg(unix)]
+            let any_members = !session_member_pids(shell_pid, reaped).is_empty();
+            #[cfg(not(unix))]
+            let any_members = false;
+            if reaped && !any_members {
                 return;
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= hup_deadline {
                 break;
             }
             std::thread::sleep(TERM_POLL_INTERVAL);
         }
 
+        // Phase 2: SIGTERM all remaining session members (and shell/pgid if still unreaped).
         #[cfg(unix)]
-        signal_process_tree(self.pid, pgid, libc::SIGKILL);
-        let _ = child.kill();
-        let _ = child.wait();
+        {
+            if !reaped {
+                signal_shell_and_fg(shell_pid, pgid, libc::SIGTERM);
+            }
+            for member in session_member_pids(shell_pid, reaped) {
+                unsafe {
+                    libc::kill(member, libc::SIGTERM);
+                }
+            }
+        }
+
+        let term_deadline = Instant::now() + TERM_GRACE_PERIOD;
+        loop {
+            if !reaped {
+                reaped = self.try_reap_nonblocking();
+            }
+            #[cfg(unix)]
+            let any_members = !session_member_pids(shell_pid, reaped).is_empty();
+            #[cfg(not(unix))]
+            let any_members = false;
+            if reaped && !any_members {
+                return;
+            }
+            if Instant::now() >= term_deadline {
+                break;
+            }
+            std::thread::sleep(TERM_POLL_INTERVAL);
+        }
+
+        // Phase 3: SIGKILL any stubborn survivors (e.g. `nohup` or `trap '' HUP TERM`).
+        #[cfg(unix)]
+        {
+            if !reaped {
+                signal_shell_and_fg(shell_pid, pgid, libc::SIGKILL);
+            }
+            for survivor in session_member_pids(shell_pid, reaped) {
+                unsafe {
+                    libc::kill(survivor, libc::SIGKILL);
+                }
+            }
+        }
+
+        {
+            let mut handle = self.child.lock().expect("pty child lock");
+            if !handle.reaped {
+                let _ = handle.child.kill();
+                let _ = handle.child.wait();
+                handle.reaped = true;
+            }
+        }
+
+        // Wait briefly for SIGKILLed reparented session members to be reaped by init/launchd.
+        #[cfg(unix)]
+        {
+            let kill_deadline = Instant::now() + KILL_REAP_GRACE_PERIOD;
+            while !session_member_pids(shell_pid, true).is_empty()
+                && Instant::now() < kill_deadline
+            {
+                std::thread::sleep(TERM_POLL_INTERVAL);
+            }
+        }
     }
 }
 
 #[cfg(unix)]
-fn signal_process_tree(pid: Option<u32>, pgid: Option<libc::pid_t>, sig: libc::c_int) {
-    if let Some(raw_pid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()) {
+fn signal_shell_and_fg(
+    shell_pid: Option<libc::pid_t>,
+    pgid: Option<libc::pid_t>,
+    sig: libc::c_int,
+) {
+    if let Some(raw_pid) = shell_pid {
         if raw_pid > 1 {
             unsafe {
                 libc::kill(-raw_pid, sig);
@@ -152,7 +257,7 @@ fn signal_process_tree(pid: Option<u32>, pgid: Option<libc::pid_t>, sig: libc::c
         }
     }
     if let Some(raw_pgid) = pgid {
-        if raw_pgid > 1 && pid.and_then(|p| libc::pid_t::try_from(p).ok()) != Some(raw_pgid) {
+        if raw_pgid > 1 && shell_pid != Some(raw_pgid) {
             unsafe {
                 libc::kill(-raw_pgid, sig);
             }
@@ -160,10 +265,69 @@ fn signal_process_tree(pid: Option<u32>, pgid: Option<libc::pid_t>, sig: libc::c
     }
 }
 
+#[cfg(target_os = "macos")]
+fn list_all_pids() -> Vec<libc::pid_t> {
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let capacity = (count as usize).saturating_add(128);
+    let mut pids = vec![0 as libc::pid_t; capacity];
+    let buf_bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    let filled = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), buf_bytes) };
+    if filled <= 0 {
+        return Vec::new();
+    }
+    pids.truncate((filled as usize).min(pids.len()));
+    pids
+}
+
+#[cfg(target_os = "linux")]
+fn list_all_pids() -> Vec<libc::pid_t> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+        .filter(|&pid| pid > 1)
+        .collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn list_all_pids() -> Vec<libc::pid_t> {
+    Vec::new()
+}
+
+/// Collects all live processes belonging to session `sid` (excluding our own process, and
+/// excluding `sid` itself when `exclude_leader` is true to avoid signaling a recycled PID).
+#[cfg(unix)]
+fn session_member_pids(sid: Option<libc::pid_t>, exclude_leader: bool) -> Vec<libc::pid_t> {
+    let Some(target_sid) = sid.filter(|&s| s > 1) else {
+        return Vec::new();
+    };
+    let self_pid = unsafe { libc::getpid() };
+    let mut members = Vec::new();
+    for pid in list_all_pids() {
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        if exclude_leader && pid == target_sid {
+            continue;
+        }
+        let p_sid = unsafe { libc::getsid(pid) };
+        if p_sid == target_sid {
+            members.push(pid);
+        }
+    }
+    members
+}
+
 #[derive(Default)]
 struct PtyState {
     next_seq: u64,
     terminals: HashMap<String, Arc<PtySession>>,
+    archived_sessions: HashSet<String>,
 }
 
 /// Manages session-scoped local PTYs and streams their output over [`StreamHub`].
@@ -198,6 +362,15 @@ impl PtyManager {
         let (cols, rows) = (cols.unwrap_or(DEFAULT_PTY_COLS), rows.unwrap_or(DEFAULT_PTY_ROWS));
         if cols == 0 || rows == 0 {
             return Err(PtyError::InvalidArgument("cols and rows must be > 0".into()));
+        }
+        if self
+            .state
+            .lock()
+            .expect("pty state lock")
+            .archived_sessions
+            .contains(session_key)
+        {
+            return Err(PtyError::SessionArchived(session_key.to_string()));
         }
 
         let resolved_cwd = resolve_contained_cwd(project_root, cwd)?;
@@ -235,34 +408,42 @@ impl PtyManager {
         let terminal_id = format!("term-{}", uuid::Uuid::new_v4());
         let stream_name = format!("terminal:{terminal_id}");
         let alive = Arc::new(AtomicBool::new(true));
-        let child_arc: Arc<StdMutex<Box<dyn Child + Send + Sync>>> = Arc::new(StdMutex::new(child));
+        let terminating = Arc::new(AtomicBool::new(false));
+        let child_arc: Arc<StdMutex<ChildHandle>> =
+            Arc::new(StdMutex::new(ChildHandle { child, reaped: false }));
 
         let session = {
             let mut state = self.state.lock().expect("pty state lock");
-            state.next_seq += 1;
             let entry = Arc::new(PtySession {
                 terminal_id: terminal_id.clone(),
                 session_key: session_key.to_string(),
                 stream_name: stream_name.clone(),
                 cwd: resolved_cwd.to_string_lossy().into_owned(),
-                created_seq: state.next_seq,
+                created_seq: state.next_seq + 1,
                 size: StdMutex::new((cols, rows)),
                 alive: Arc::clone(&alive),
-                terminating: AtomicBool::new(false),
+                terminating: Arc::clone(&terminating),
                 pid,
                 master: StdMutex::new(Some(pair.master)),
                 writer: StdMutex::new(Some(writer)),
                 child: Arc::clone(&child_arc),
                 streams: self.streams.clone(),
             });
+            if state.archived_sessions.contains(session_key) {
+                drop(state);
+                entry.terminate("session_archived");
+                return Err(PtyError::SessionArchived(session_key.to_string()));
+            }
+            state.next_seq += 1;
             state.terminals.insert(terminal_id.clone(), Arc::clone(&entry));
             entry
         };
 
-        let (streams_r, stream_r, alive_r, child_r) = (
+        let (streams_r, stream_r, alive_r, terminating_r, child_r) = (
             self.streams.clone(),
             stream_name,
             Arc::clone(&alive),
+            Arc::clone(&terminating),
             Arc::clone(&child_arc),
         );
         let thread_name = format!("pty-read-{}", &terminal_id[..terminal_id.len().min(13)]);
@@ -276,8 +457,12 @@ impl PtyManager {
             }
             alive_r.store(false, Ordering::SeqCst);
             streams_r.close(&stream_r, Some("eof".to_string()));
-            if let Ok(mut c) = child_r.try_lock() {
-                let _ = c.try_wait();
+            if !terminating_r.load(Ordering::SeqCst) {
+                let mut handle = child_r.lock().expect("pty child lock");
+                if !handle.reaped {
+                    let _ = handle.child.wait();
+                    handle.reaped = true;
+                }
             }
         });
 
@@ -316,6 +501,33 @@ impl PtyManager {
             .collect();
         sessions.sort_by_key(|s| s.created_seq);
         sessions.into_iter().map(|s| s.info()).collect()
+    }
+
+    pub fn archive_session(&self, session_key: &str) -> usize {
+        let to_close: Vec<Arc<PtySession>> = {
+            let mut state = self.state.lock().expect("pty state lock");
+            state.archived_sessions.insert(session_key.to_string());
+            let ids: Vec<String> = state
+                .terminals
+                .iter()
+                .filter(|(_, s)| s.session_key == session_key)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| state.terminals.remove(&id)).collect()
+        };
+        let count = to_close.len();
+        for session in to_close {
+            session.terminate("session_archived");
+        }
+        count
+    }
+
+    pub fn unarchive_session(&self, session_key: &str) {
+        self.state
+            .lock()
+            .expect("pty state lock")
+            .archived_sessions
+            .remove(session_key);
     }
 
     pub fn close_for_session(&self, session_key: &str) -> usize {
@@ -460,6 +672,34 @@ mod tests {
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
+    #[cfg(unix)]
+    fn assert_pid_esrch(pid: u32, label: &str) {
+        let raw = libc::pid_t::try_from(pid).expect("valid pid_t");
+        let rc = unsafe { libc::kill(raw, 0) };
+        let err = std::io::Error::last_os_error().raw_os_error();
+        assert!(
+            rc == -1 && err == Some(libc::ESRCH),
+            "{label} pid {pid} still alive: rc={rc}, err={err:?}"
+        );
+    }
+
+    async fn wait_for_pidfile(path: &Path) -> u32 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                if let Some(line) = contents.lines().next() {
+                    if let Ok(pid) = line.trim().parse::<u32>() {
+                        if pid > 1 {
+                            return pid;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for pidfile {}", path.display());
+    }
+
     async fn read_until(sub: &mut crate::stream_hub::StreamSubscription, needle: &str) -> String {
         let mut out = String::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -558,5 +798,111 @@ mod tests {
         assert!(resolve_contained_cwd(&root, Some(".workspaces/alpha")).unwrap().ends_with(".workspaces/alpha"));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_terminates_background_jobs_including_trapped_hup_and_term() {
+        let (root, home) = (temp_dir("bg-jobs"), temp_dir("bg-jobs-home"));
+        let hub = StreamHub::new();
+        let mgr = PtyManager::new(hub);
+        mgr.set_env_overrides(isolated_env(&home));
+
+        // Case 1: standard background job (`sleep 60 &`).
+        let pidfile1 = root.join("bg1.pid");
+        let t1 = mgr.create("local:bg-1", &root, None, None, None).expect("t1");
+        let shell_pid1 = mgr.pid(&t1.terminal_id).expect("shell pid 1");
+        mgr.write(&t1.terminal_id, b"sleep 60 & echo $! > bg1.pid\r")
+            .expect("write bg1");
+        let bg_pid1 = wait_for_pidfile(&pidfile1).await;
+        assert!(is_pid_alive(shell_pid1) && is_pid_alive(bg_pid1));
+
+        mgr.close(&t1.terminal_id).expect("close t1");
+        assert_pid_esrch(shell_pid1, "shell1");
+        assert_pid_esrch(bg_pid1, "bg1");
+
+        // Case 2: shell and background job both ignore SIGHUP and SIGTERM.
+        let pidfile2 = root.join("bg2.pid");
+        let t2 = mgr.create("local:bg-2", &root, None, None, None).expect("t2");
+        let shell_pid2 = mgr.pid(&t2.terminal_id).expect("shell pid 2");
+        mgr.write(
+            &t2.terminal_id,
+            b"trap '' HUP TERM; sleep 60 & echo $! > bg2.pid\r",
+        )
+        .expect("write bg2");
+        let bg_pid2 = wait_for_pidfile(&pidfile2).await;
+        assert!(is_pid_alive(shell_pid2) && is_pid_alive(bg_pid2));
+
+        mgr.close(&t2.terminal_id).expect("close t2");
+        assert_pid_esrch(shell_pid2, "shell2");
+        assert_pid_esrch(bg_pid2, "bg2");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn archive_session_blocks_create_until_unarchived() {
+        let (root, home) = (temp_dir("arch-block"), temp_dir("arch-block-home"));
+        let hub = StreamHub::new();
+        let mgr = PtyManager::new(hub);
+        mgr.set_env_overrides(isolated_env(&home));
+
+        let t1 = mgr.create("local:sess-arch", &root, None, None, None).expect("t1");
+        let pid1 = mgr.pid(&t1.terminal_id).expect("pid1");
+        assert_eq!(mgr.archive_session("local:sess-arch"), 1);
+        assert!(mgr.list("local:sess-arch").is_empty());
+        #[cfg(unix)]
+        assert_pid_esrch(pid1, "archived shell");
+
+        let err = mgr
+            .create("local:sess-arch", &root, None, None, None)
+            .expect_err("create on archived session must fail");
+        assert!(matches!(err, PtyError::SessionArchived(_)));
+        assert!(mgr.list("local:sess-arch").is_empty());
+
+        mgr.unarchive_session("local:sess-arch");
+        let t2 = mgr
+            .create("local:sess-arch", &root, None, None, None)
+            .expect("create after unarchive");
+        assert_eq!(mgr.list("local:sess-arch").len(), 1);
+        mgr.close(&t2.terminal_id).expect("close t2");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn natural_exit_reaps_child_on_eof_before_close() {
+        let (root, home) = (temp_dir("reap-eof"), temp_dir("reap-eof-home"));
+        let hub = StreamHub::new();
+        let mgr = PtyManager::new(hub.clone());
+        mgr.set_env_overrides(isolated_env(&home));
+
+        let info = mgr.create("local:reap-1", &root, None, None, None).expect("create");
+        let pid = mgr.pid(&info.terminal_id).expect("pid");
+        let mut sub = hub.subscribe(info.stream_name.clone());
+
+        mgr.write(&info.terminal_id, b"exit 0\r").expect("write exit");
+        let mut saw_eof = false;
+        while let Ok(Some(f)) = tokio::time::timeout(Duration::from_secs(3), sub.recv()).await {
+            if matches!(f, StreamFrame::Closed { .. }) {
+                saw_eof = true;
+                break;
+            }
+        }
+        assert!(saw_eof, "expected StreamFrame::Closed on natural exit");
+
+        // Reader thread should reap the exited child without waiting for `close()`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while is_pid_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_pid_esrch(pid, "naturally exited shell");
+
+        mgr.close(&info.terminal_id).expect("close after natural exit");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

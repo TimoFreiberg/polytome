@@ -3082,4 +3082,44 @@ async fn terminal_rpcs_stream_output_teardown_on_archive_and_reject_ssh() {
         let err = std::io::Error::last_os_error().raw_os_error();
         assert!(rc == -1 && err == Some(libc::ESRCH), "pid {pid} still alive: rc={rc} err={err:?}");
     }
+
+    // 4. Creating a terminal for an archived session is rejected (even with project_root),
+    //    spawns zero PTYs, and restoring/unarchiving re-enables terminal creation.
+    let arch_err = core
+        .rpc(json!({
+            "type": "terminal_create",
+            "session_key": "local:0simterm01",
+            "project_root": project_dir.to_string_lossy(),
+        }))
+        .await;
+    assert_eq!(expect_err(&arch_err)["code"], "session_archived");
+    let listed_still_empty = expect_ok(
+        &core
+            .rpc(json!({"type":"terminal_list","session_key":"local:0simterm01"}))
+            .await,
+    )
+    .clone();
+    assert!(listed_still_empty["terminals"].as_array().unwrap().is_empty());
+
+    let undo_token = archived["archived"]["undo_token"]
+        .as_str()
+        .expect("undo_token")
+        .to_string();
+    let _ = expect_ok(
+        &core
+            .rpc(json!({"type":"undo_archive_session","undo_token":undo_token}))
+            .await,
+    );
+    let recreated = expect_ok(
+        &core
+            .rpc(json!({"type":"terminal_create","session_key":"local:0simterm01"}))
+            .await,
+    )
+    .clone();
+    let recreated_id = recreated["terminal_id"].as_str().unwrap().to_string();
+    let _ = expect_ok(
+        &core
+            .rpc(json!({"type":"terminal_close","terminal_id":recreated_id}))
+            .await,
+    );
 }
