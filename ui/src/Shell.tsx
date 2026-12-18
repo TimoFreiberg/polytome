@@ -697,30 +697,24 @@ export function Shell(p: {
       return;
     }
     const dirtyFiles = getDirtyFilesForSession(x.id);
-    if (needsArchiveConfirm(x) || dirtyFiles.length > 0) {
+    const activeRisk = needsArchiveConfirm(x);
+    if (activeRisk || dirtyFiles.length > 0) {
       if (confirm()?.id !== x.id) {
-        const dirtyNote =
+        const dirtyClause =
           dirtyFiles.length === 1
-            ? `unsaved changes in ${dirtyFiles[0]}`
+            ? `unsaved edits in ${dirtyFiles[0]}`
             : dirtyFiles.length > 1
               ? `${dirtyFiles.length} unsaved files`
               : "";
-        const riskParts = [
-          ...(needsArchiveConfirm(x)
-            ? x.risk?.length
-              ? x.risk
-              : ["running daemon"]
-            : []),
-          ...(dirtyNote ? [dirtyNote] : []),
-        ];
-        note(
-          "Archive “" +
+        const message = activeRisk
+          ? "Stop and archive “" +
             x.title +
-            "”? This discards or stops " +
-            riskParts.join(", ") +
-            ".",
-          5000,
-        );
+            "”? This stops " +
+            (x.risk?.join(", ") || "running daemon") +
+            (dirtyClause ? " and discards " + dirtyClause : "") +
+            "."
+          : "Archive “" + x.title + "”? This discards " + dirtyClause + ".";
+        note(message, dirtyFiles.length > 0 ? 5000 : 4000);
         arm(x);
         armedAt = performance.now();
         return;

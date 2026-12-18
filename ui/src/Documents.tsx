@@ -78,6 +78,7 @@ export type FileBufferEntry = {
   dirty: boolean;
   relPath: string;
   conflict?: SaveConflictState;
+  saveError?: string;
   save?: (
     content: string,
     expectedSha256: string | null,
@@ -90,8 +91,10 @@ const [fileBuffers, setFileBuffers] = createSignal<Record<string, FileBufferEntr
 
 export const fileStateKey = (sessionKey: string, paneOrPath: string) =>
   `${sessionKey}\0${paneOrPath}`;
-export const isFileDirty = (key: string) =>
-  !!fileBuffers()[key]?.dirty || !!dirtyFiles()[key];
+export const isFileDirty = (key: string) => {
+  const entry = fileBuffers()[key];
+  return !!entry?.dirty || !!entry?.conflict || !!dirtyFiles()[key];
+};
 export function setFileDirty(key: string, dirty: boolean): void {
   setDirtyFiles((prev) => {
     if (!!prev[key] === dirty) return prev;
@@ -116,7 +119,7 @@ export function getDirtyFilesForSession(sessionKey: string): string[] {
   const prefix = `${sessionKey}\0`;
   const names = new Set<string>();
   for (const [key, entry] of Object.entries(fileBuffers())) {
-    if (key.startsWith(prefix) && entry.dirty) {
+    if (key.startsWith(prefix) && (entry.dirty || !!entry.conflict)) {
       names.add(entry.relPath.split("/").at(-1) || entry.relPath);
     }
   }
@@ -176,9 +179,17 @@ export async function saveFileBuffer(
 ): Promise<"saved" | "conflict" | "error"> {
   const key = fileStateKey(sessionKey, paneId);
   const entry = untrack(() => fileBuffers()[key]);
-  if (!entry || !entry.dirty || !entry.save) {
+  if (!entry || (!entry.dirty && !entry.conflict) || !entry.save) {
     clearFileBuffer(sessionKey, paneId);
     return "saved";
+  }
+  if (entry.saveError) {
+    setFileBuffers((prev) => {
+      const cur = prev[key];
+      if (!cur || !cur.saveError) return prev;
+      const { saveError: _, ...rest } = cur;
+      return { ...prev, [key]: rest };
+    });
   }
   try {
     await entry.save(entry.content, entry.baseSha256);
@@ -198,10 +209,17 @@ export async function saveFileBuffer(
       setFileBuffers((prev) => {
         const cur = prev[key];
         if (!cur) return prev;
-        return { ...prev, [key]: { ...cur, conflict } };
+        const { saveError: _, ...rest } = cur;
+        return { ...prev, [key]: { ...rest, dirty: true, conflict } };
       });
       return "conflict";
     }
+    const message = String(err ?? "Save failed");
+    setFileBuffers((prev) => {
+      const cur = prev[key];
+      if (!cur) return prev;
+      return { ...prev, [key]: { ...cur, saveError: message } };
+    });
     return "error";
   }
 }
@@ -1032,11 +1050,24 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   const dirtyKey = () => fileStateKey(p.view.session_key, p.relPath);
   const buffer = () => fileBuffers()[bufKey()];
   const saveConflict = () => buffer()?.conflict ?? null;
+  const displayedSaveError = () => saveError() || buffer()?.saveError || "";
   const isDirty = () =>
     !!buffer()?.dirty ||
+    !!buffer()?.conflict ||
     isFileDirty(bufKey()) ||
     isFileDirty(dirtyKey()) ||
     isFileDirty(p.relPath);
+
+  function clearSaveError() {
+    setSaveError("");
+    const key = untrack(bufKey);
+    setFileBuffers((prev) => {
+      const cur = prev[key];
+      if (!cur || !cur.saveError) return prev;
+      const { saveError: _, ...rest } = cur;
+      return { ...prev, [key]: rest };
+    });
+  }
 
   const [data, { refetch, mutate }] = createResource(requestKey, (req) =>
     p.client.call({ type: "fs_read", ...req }),
@@ -1113,7 +1144,7 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
     const baseSha256 = existing?.baseSha256 ?? disk.sha256;
     const diskContent = existing?.diskContent ?? disk.content;
     const dirty = nextText !== diskContent;
-    setSaveError("");
+    clearSaveError();
     if (!dirty && !existing?.conflict) {
       clearFileBuffer(p.view.session_key, p.pane.id);
       return;
@@ -1125,7 +1156,7 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
         content: nextText,
         baseSha256,
         diskContent,
-        dirty,
+        dirty: dirty || !!existing?.conflict,
         relPath: p.relPath,
         ...(existing?.conflict ? { conflict: existing.conflict } : {}),
         ...helpers,
@@ -1170,7 +1201,7 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
     const req = untrack(requestKey);
     const key = untrack(bufKey);
     setSaving(true);
-    setSaveError("");
+    clearSaveError();
     try {
       const res = await p.client.call({
         type: "fs_write",
@@ -1390,10 +1421,10 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
           <RefreshCw />
         </button>
       </div>
-      <Show when={saveError()}>
+      <Show when={displayedSaveError()}>
         <div class="file-error-banner" data-save-error role="alert">
-          <span class="error">{saveError()}</span>
-          <button type="button" class="file-external-btn" onClick={() => setSaveError("")}>
+          <span class="error">{displayedSaveError()}</span>
+          <button type="button" class="file-external-btn" onClick={clearSaveError}>
             Dismiss
           </button>
         </div>

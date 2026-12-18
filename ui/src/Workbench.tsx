@@ -340,6 +340,7 @@ export function Workbench(p: {
       return;
     }
     if (pendingCloseTab()?.id === tabId) setPendingCloseTab(null);
+    clearFileBuffer(sessionId, tabId);
     forceCloseTab(tabId);
   }
 

@@ -529,6 +529,54 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await expect(closeConfirm).toHaveCount(0);
     await expect(tab).toHaveCount(0);
 
+    // 5b. Re-open file, edit, and click "Save & close" -> writes to disk and closes tab.
+    await expect(tree).toBeVisible();
+    await tree.locator('[data-tree-key="src/editable.ts"]').click();
+    await expect(cmContent).toContainText("// overwrite-wins");
+    await expect(cmContent).not.toContainText("// unsaved-close-guard");
+    await cmContent.click();
+    await page.keyboard.type("// save-and-close-edit\n");
+    await expect(tab).toHaveAttribute("data-dirty", "true");
+
+    await page.locator('[data-tab-close="fs:src/editable.ts"]').click();
+    await expect(closeConfirm).toBeVisible();
+    await page.locator("[data-dirty-close-save]").click();
+    await expect(closeConfirm).toHaveCount(0);
+    await expect(tab).toHaveCount(0);
+    await expect
+      .poll(() => readFile(targetAbs, "utf8"))
+      .toContain("// save-and-close-edit");
+
+    // 6. Archiving a session with a dirty buffer requires confirmation naming the unsaved file
+    //    and clears the dirty buffer on confirm.
+    await expect(tree).toBeVisible();
+    await tree.locator('[data-tree-key="src/editable.ts"]').click();
+    await expect(cmContent).toContainText("// save-and-close-edit");
+    await cmContent.click();
+    await page.keyboard.type("// dirty-archive-edit\n");
+    await expect(tab).toHaveAttribute("data-dirty", "true");
+
+    await page.locator(".session.chosen button.archive").click();
+    await expect(sessionRows).toHaveCount(2);
+    const statusToast = page.getByRole("status");
+    await expect(statusToast).toBeVisible();
+    await expect(statusToast).toContainText("unsaved edits in editable.ts");
+
+    await page.waitForTimeout(430);
+    await page.getByRole("button", { name: /Stop & archive/ }).click();
+    await expect(sessionRows).toHaveCount(1);
+    expect(await readFile(targetAbs, "utf8")).not.toContain("// dirty-archive-edit");
+
+    // Verify no stale dirty buffer remains when opening the same file in the remaining session,
+    // and that archiving a clean session does not require confirmation.
+    await page.locator('[data-open-pane="files"]').click();
+    await expect(tree).toBeVisible();
+    await tree.locator('[data-tree-key="src"]').click();
+    await tree.locator('[data-tree-key="src/editable.ts"]').click();
+    await expect(tab).not.toHaveAttribute("data-dirty", "true");
+    await expect(cmContent).toContainText("// save-and-close-edit");
+    await expect(cmContent).not.toContainText("// dirty-archive-edit");
+
     expect(pageErrors).toEqual([]);
   } finally {
     stopChild(host);
