@@ -156,6 +156,7 @@ fn resolved(raw: &str, best: Option<ResolvedFileTarget>, alternatives: Vec<Resol
         candidate: raw.to_string(),
         best,
         alternatives,
+        rel_path: None,
         fallback_banner: None,
         deleted_workspace: None,
         retained_diff_preview: None,
@@ -212,18 +213,21 @@ fn try_deleted_workspace_fallback(
     if canon_root.join(".workspaces").join(ws).exists() {
         return None;
     }
-    let (best, banner) = if let Some((root_rel, root_abs, _)) = resolve_live_file(canon_root, &canon_root.join(inner)) {
-        (
-            Some(make_target(root_rel, root_abs, line, col, FileLinkSource::WorkspaceFallback, None)),
-            "Opened from repo root; workspace removed",
-        )
-    } else {
-        (None, "File no longer exists")
-    };
+    let (best, missing_rel, banner) =
+        if let Some((root_rel, root_abs, _)) = resolve_live_file(canon_root, &canon_root.join(inner)) {
+            (
+                Some(make_target(root_rel, root_abs, line, col, FileLinkSource::WorkspaceFallback, None)),
+                None,
+                "Opened from repo root; workspace removed",
+            )
+        } else {
+            (None, Some(rel_path.to_string()), "File no longer exists")
+        };
     Some(ResolvedTranscriptPath {
         candidate: raw.to_string(),
         best,
         alternatives: Vec::new(),
+        rel_path: missing_rel,
         fallback_banner: Some(banner.to_string()),
         deleted_workspace: Some(ws.to_string()),
         retained_diff_preview,
@@ -374,7 +378,7 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
             .collect()
     };
 
-    let mut missing_diff: Option<Option<DiffPreviewSummary>> = None;
+    let mut missing_diff: Option<(String, Option<DiffPreviewSummary>)> = None;
 
     // Priority 2 (originating turn write_target) & Priority 3 (earlier session touch evidence).
     for (source, originating_only) in [
@@ -406,12 +410,26 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
                 if originating_only
                     && resolve_live_file(ctx.canon_root, &ctx.canon_root.join(&rel)).is_none()
                 {
+                    if let Some(mut fb) = try_deleted_workspace_fallback(
+                        raw,
+                        ctx.canon_root,
+                        &rel,
+                        line,
+                        col,
+                        entry.diff_preview.clone(),
+                    ) {
+                        if let Some(ref b) = fb.best {
+                            fb.alternatives = build_alts(&b.rel_path);
+                        }
+                        return fb;
+                    }
                     return ResolvedTranscriptPath {
                         candidate: raw.to_string(),
                         best: None,
                         alternatives: Vec::new(),
+                        rel_path: Some(rel),
                         fallback_banner: Some("File no longer exists".to_string()),
-                        deleted_workspace: strip_workspace_prefix(&rel).map(|(ws, _)| ws.to_string()),
+                        deleted_workspace: None,
                         retained_diff_preview: entry.diff_preview.clone(),
                     };
                 }
@@ -428,7 +446,7 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
                 }
             }
             if missing_diff.is_none() {
-                missing_diff = Some(entry.diff_preview.clone());
+                missing_diff = Some((rel, entry.diff_preview.clone()));
             }
         }
     }
@@ -445,11 +463,12 @@ fn resolve_one(ctx: &ResolveCtx<'_>, raw: &str) -> ResolvedTranscriptPath {
     }
 
     // Priority 5: Missing file with retained diff preview (ready for E3).
-    if let Some(retained_diff_preview) = missing_diff {
+    if let Some((missing_rel, retained_diff_preview)) = missing_diff {
         return ResolvedTranscriptPath {
             candidate: raw.to_string(),
             best: None,
             alternatives: Vec::new(),
+            rel_path: Some(missing_rel),
             fallback_banner: Some("File no longer exists".to_string()),
             deleted_workspace: None,
             retained_diff_preview,
@@ -632,7 +651,7 @@ mod tests {
         let del_res = resolve_transcript_paths(
             "local",
             &root,
-            &[del_ev],
+            &[del_ev.clone()],
             Some(1),
             Some("p1"),
             &["src/obsolete.ts".into()],
@@ -641,8 +660,69 @@ mod tests {
         .unwrap();
         let dm = &del_res.matches[0];
         assert!(dm.best.is_none());
+        assert_eq!(dm.rel_path.as_deref(), Some("src/obsolete.ts"));
+        assert!(dm.deleted_workspace.is_none());
         assert_eq!(dm.fallback_banner.as_deref(), Some("File no longer exists"));
         assert!(dm.retained_diff_preview.is_some());
+
+        // Originating-turn Delete inside a STILL-PRESENT workspace must NOT set deleted_workspace.
+        let mut ws_del_ev = ev(2, "p2", EvidenceKind::Delete, canon.join(".workspaces/b/src/ws_deleted.ts"));
+        ws_del_ev.diff_preview = del_ev.diff_preview.clone();
+        let ws_del_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[ws_del_ev],
+            Some(2),
+            Some("p2"),
+            &["src/ws_deleted.ts".into()],
+        )
+        .await
+        .unwrap();
+        let wdm = &ws_del_res.matches[0];
+        assert!(wdm.best.is_none());
+        assert_eq!(wdm.rel_path.as_deref(), Some(".workspaces/b/src/ws_deleted.ts"));
+        assert!(wdm.deleted_workspace.is_none());
+        assert_eq!(wdm.fallback_banner.as_deref(), Some("File no longer exists"));
+        assert!(wdm.retained_diff_preview.is_some());
+
+        // Originating-turn Delete inside a REMOVED workspace with a live root copy auto-falls back to root.
+        let mut removed_ws_del_ev = ev(3, "p3", EvidenceKind::Delete, canon.join(".workspaces/a/src/long_file.ts"));
+        removed_ws_del_ev.diff_preview = del_ev.diff_preview.clone();
+        let removed_ws_del_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[removed_ws_del_ev],
+            Some(3),
+            Some("p3"),
+            &["long_file.ts".into()],
+        )
+        .await
+        .unwrap();
+        let rwdm = &removed_ws_del_res.matches[0];
+        assert_eq!(rwdm.best.as_ref().unwrap().rel_path, "src/long_file.ts");
+        assert_eq!(rwdm.best.as_ref().unwrap().source, FileLinkSource::WorkspaceFallback);
+        assert_eq!(rwdm.deleted_workspace.as_deref(), Some("a"));
+        assert_eq!(rwdm.fallback_banner.as_deref(), Some("Opened from repo root; workspace removed"));
+        assert!(rwdm.retained_diff_preview.is_some());
+
+        // Absolute path to a missing file in a removed workspace without retained_diff_preview returns clean rel_path.
+        let abs_missing = canon.join(".workspaces/a/only_in_a.md").to_string_lossy().into_owned();
+        let abs_res = resolve_transcript_paths(
+            "local",
+            &root,
+            &[],
+            None,
+            None,
+            &[abs_missing],
+        )
+        .await
+        .unwrap();
+        let am = &abs_res.matches[0];
+        assert!(am.best.is_none());
+        assert_eq!(am.rel_path.as_deref(), Some(".workspaces/a/only_in_a.md"));
+        assert_eq!(am.deleted_workspace.as_deref(), Some("a"));
+        assert_eq!(am.fallback_banner.as_deref(), Some("File no longer exists"));
+        assert!(am.retained_diff_preview.is_none());
 
         let err = resolve_transcript_paths("ssh:mac-mini", Path::new("/srv/repo"), &[], None, None, &["notes.md".into()]).await.unwrap_err();
         assert!(matches!(err, HostFsError::UnsupportedRemote(ref h) if h == "ssh:mac-mini"));

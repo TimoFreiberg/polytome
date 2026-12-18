@@ -121,6 +121,7 @@ export function openResolvedFileLink(
       resolution?: ResolvedTranscriptPath | null;
     },
   ) => void,
+  projectPath?: string | null,
 ): boolean {
   if (!match) return false;
   if (match.best) {
@@ -135,13 +136,18 @@ export function openResolvedFileLink(
     match.retained_diff_preview ||
     match.deleted_workspace
   ) {
-    const raw =
+    let raw =
+      match.rel_path ||
       match.retained_diff_preview?.new_path ||
       match.candidate
         .trim()
         .replace(/^[`"'<]+|[`"'>]+$/g, "")
         .replace(/:\d+(?::\d+)?$/, "");
-    const clean = raw.replace(/^\/+/, "");
+    const normProject = projectPath?.replace(/\/+$/, "");
+    if (normProject && raw.startsWith(`${normProject}/`)) {
+      raw = raw.slice(normProject.length + 1);
+    }
+    const clean = raw.replace(/^\.\//, "").replace(/^\/+/, "");
     if (clean) {
       openFile(clean, { resolution: match });
       return true;
@@ -898,18 +904,26 @@ function Job(p: DocumentProps) {
                           session_key,
                           candidates: [candidate],
                         });
-                        openResolvedFileLink(res.matches[0], (rel_path, opts) => {
-                          window.dispatchEvent(
-                            new CustomEvent("pt-open-file", {
-                              detail: {
-                                session_key,
-                                rel_path,
-                                line: opts?.line,
-                                resolution: opts?.resolution ?? null,
-                              },
-                            }),
-                          );
-                        });
+                        const projectPath =
+                          p.view.header.project_cwd ||
+                          p.view.header.cwd ||
+                          p.client.summary(session_key)?.project_path;
+                        openResolvedFileLink(
+                          res.matches[0],
+                          (rel_path, opts) => {
+                            window.dispatchEvent(
+                              new CustomEvent("pt-open-file", {
+                                detail: {
+                                  session_key,
+                                  rel_path,
+                                  line: opts?.line,
+                                  resolution: opts?.resolution ?? null,
+                                },
+                              }),
+                            );
+                          },
+                          projectPath,
+                        );
                       } catch {
                         // Ignore unresolvable or remote-unsupported links.
                       }

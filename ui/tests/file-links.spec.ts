@@ -220,8 +220,10 @@ test("E3: ambiguity location chooser, deleted workspace auto-fallback, and missi
   const pageErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(String(err)));
 
-  const evidenceDir = "/Users/timo/src/polytoken-gui/.workspaces/msgboard/desktop/evidence";
-  await mkdir(evidenceDir, { recursive: true });
+  const evidenceDir = process.env.PT_E3_EVIDENCE_DIR;
+  if (evidenceDir) {
+    await mkdir(evidenceDir, { recursive: true });
+  }
 
   try {
     repo = await createFixtureRepo();
@@ -263,11 +265,12 @@ test("E3: ambiguity location chooser, deleted workspace auto-fallback, and missi
     await composer.press("Enter");
     await expect(page.getByText("File tool summary")).toBeVisible({ timeout: 20_000 });
 
-    // Turn 2: explicit workspace path link so we test both bare & explicit deleted-workspace fallback.
+    // Turn 2: explicit workspace path link + absolute workspace-only path link (no retained diff).
+    const absMissingLink = `${repo.repoDir}/.workspaces/a/only_in_a.md`;
     fixture.stdin!.write(
       JSON.stringify({
         cmd: "enqueue_prose_turn",
-        prose: "Explicit workspace reference: `.workspaces/a/notes.md`.",
+        prose: `Explicit workspace reference: \`.workspaces/a/notes.md\`, and absolute missing path: \`${absMissingLink}\`.`,
       }) + "\n",
     );
     await composer.click();
@@ -313,8 +316,10 @@ test("E3: ambiguity location chooser, deleted workspace auto-fallback, and missi
     await expect(fbBanner).toBeVisible();
     await expect(fbBanner).toContainText("Opened from repo root; workspace removed");
 
-    // Capture normal (1340x870) evidence screenshot showing fallback banner + ambiguity chooser.
-    await page.screenshot({ path: join(evidenceDir, "e3-normal.png") });
+    // Capture normal (1340x870) evidence screenshot when PT_E3_EVIDENCE_DIR is set.
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "e3-normal.png") });
+    }
 
     // Dismiss banner, then verify explicit `.workspaces/a/notes.md` also falls back fresh.
     await page.locator("[data-dismiss-fallback-banner]").click();
@@ -349,13 +354,21 @@ test("E3: ambiguity location chooser, deleted workspace auto-fallback, and missi
     await expect(diffPreview).toContainText("Edited notes.md");
     await expect(diffPreview).toContainText("Status: updated via scripted edit");
 
-    // Capture narrow (760x520) evidence screenshot showing missing-file notice + retained diff preview.
+    // Capture narrow (760x520) evidence screenshot when PT_E3_EVIDENCE_DIR is set.
     await page.setViewportSize({ width: 760, height: 520 });
     await expect(diffPreview).toBeVisible();
-    await page.screenshot({ path: join(evidenceDir, "e3-narrow.png") });
+    if (evidenceDir) {
+      await page.screenshot({ path: join(evidenceDir, "e3-narrow.png") });
+    }
 
-    // Restore width briefly to verify composer draft is still intact.
+    // Restore width and verify missing absolute-path link (no retained diff) displays clean rel_path.
     await page.setViewportSize({ width: 1340, height: 870 });
+    await page.locator(`[data-file-link="${absMissingLink}"]`).first().click();
+    await expect(page.locator('[data-file-path=".workspaces/a/only_in_a.md"]')).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(missingNotice).toBeVisible();
+    await expect(missingNotice).toContainText("File no longer exists");
     await expect(composer).toHaveText(draftText);
     expect(pageErrors).toEqual([]);
   } finally {

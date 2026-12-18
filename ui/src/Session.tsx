@@ -152,16 +152,17 @@ export function SessionPane(p: {
                       }) => {
                         try {
                           const summary = c.summary(session_key);
+                          const projectPath =
+                            v().header.project_cwd ||
+                            v().header.cwd ||
+                            summary?.project_path;
                           const isDraft = session_key.startsWith("new:");
                           const res = await c.call({
                             type: "resolve_transcript_paths",
                             ...(isDraft
                               ? {
                                   host_id: summary?.host_id ?? "local",
-                                  project_root:
-                                    v().header.project_cwd ||
-                                    v().header.cwd ||
-                                    summary?.project_path,
+                                  project_root: projectPath,
                                 }
                               : { session_key }),
                             turn_index: turnIndex,
@@ -171,6 +172,7 @@ export function SessionPane(p: {
                           openResolvedFileLink(
                             res.matches[0],
                             p.api().openFile,
+                            projectPath,
                           );
                         } catch {
                           // Ignore unresolvable or remote-unsupported links.

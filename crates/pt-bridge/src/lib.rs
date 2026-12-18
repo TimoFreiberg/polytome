@@ -1182,6 +1182,8 @@ pub struct ResolvedTranscriptPath {
     #[serde(default)]
     pub alternatives: Vec<ResolvedFileTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_banner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_workspace: Option<String>,

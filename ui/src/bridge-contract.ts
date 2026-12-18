@@ -600,6 +600,7 @@ export interface ResolvedTranscriptPath {
   candidate: string;
   best?: ResolvedFileTarget | null;
   alternatives: ResolvedFileTarget[];
+  rel_path?: string | null;
   fallback_banner?: string | null;
   deleted_workspace?: string | null;
   retained_diff_preview?: DiffPreviewSummary | null;
