@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use pt_bridge::{ArchiveRiskSummary, JjDiffDocument, JjDiffSpec, SessionSummary, SshHostConfig};
+use pt_bridge::{
+    ArchiveRiskSummary, JjDiffDocument, JjDiffSide, JjDiffSpec, JjFileLinesResponse,
+    SessionSummary, SshHostConfig,
+};
 use pt_client::{DaemonClient, ZeroizingToken};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -21,7 +24,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::archive::HostDaemonPresence;
 use crate::env::{apply_augmented_path, REMOTE_PATH_EXPORT_PREFIX};
 use crate::error::FleetError;
-use crate::jj::{get_jj_diff_remote, shell_quote};
+use crate::jj::{get_jj_diff_remote, jj_file_lines_remote, shell_quote};
 use crate::local::{
     build_session_summary, parse_credential_json, parse_record_value, parse_session_file,
     SessionRecord,
@@ -266,6 +269,7 @@ impl MockRemoteSession {
 struct MockHostState {
     sessions: Vec<MockRemoteSession>,
     jj_diff: Option<String>,
+    jj_files: HashMap<String, String>,
     tunnel_map: HashMap<u16, u16>,
     fail_next_tunnels: usize,
     fail_next_commands: usize,
@@ -277,6 +281,7 @@ struct MockHostState {
 #[derive(Debug, Default)]
 pub struct MockSshRunner {
     hosts: Mutex<HashMap<String, MockHostState>>,
+    recorded_commands: Mutex<Vec<(String, String)>>,
 }
 
 impl MockSshRunner {
@@ -299,6 +304,19 @@ impl MockSshRunner {
 
     pub fn set_jj_diff(&self, alias: &str, raw_diff: impl Into<String>) {
         self.with_host(alias, |host| host.jj_diff = Some(raw_diff.into()));
+    }
+
+    pub fn set_jj_file(&self, alias: &str, path: impl Into<String>, content: impl Into<String>) {
+        self.with_host(alias, |host| {
+            host.jj_files.insert(path.into(), content.into());
+        });
+    }
+
+    pub fn recorded_commands(&self) -> Vec<(String, String)> {
+        self.recorded_commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn set_tunnel_port(&self, alias: &str, remote_port: u16, local_port: u16) {
@@ -409,6 +427,10 @@ impl SshRunner for MockSshRunner {
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
         Box::pin(async move {
             validate_ssh_alias(alias)?;
+            self.recorded_commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((alias.to_string(), command.to_string()));
             let cmd_delay = {
                 let hosts = self
                     .hosts
@@ -482,6 +504,25 @@ impl SshRunner for MockSshRunner {
                     status: Some(0),
                     stdout: render_mock_discovery(&filtered),
                     stderr: String::new(),
+                });
+            }
+            if command.contains("'file' 'show'") {
+                let requested_path = command
+                    .rsplit("'--' ")
+                    .next()
+                    .map(|raw| raw.trim().trim_start_matches('\'').trim_end_matches('\''))
+                    .unwrap_or("");
+                if let Some(content) = host.jj_files.get(requested_path) {
+                    return Ok(SshOutput {
+                        status: Some(0),
+                        stdout: content.clone(),
+                        stderr: String::new(),
+                    });
+                }
+                return Ok(SshOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("No such path: {requested_path}"),
                 });
             }
             if command.contains("--no-pager") {
@@ -1075,6 +1116,26 @@ impl SshHostProvider {
             repo_cwd,
             spec,
             paths,
+        )
+        .await
+    }
+
+    pub async fn jj_file_lines(
+        &self,
+        repo_cwd: &str,
+        spec: &JjDiffSpec,
+        side: JjDiffSide,
+        path: &str,
+        line_range: std::ops::RangeInclusive<u32>,
+    ) -> Result<JjFileLinesResponse, FleetError> {
+        jj_file_lines_remote(
+            self.runner.as_ref(),
+            &self.config.alias,
+            repo_cwd,
+            spec,
+            side,
+            path,
+            line_range,
         )
         .await
     }

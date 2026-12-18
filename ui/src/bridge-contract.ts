@@ -486,6 +486,18 @@ export interface JjDiffDocument {
   }>;
 }
 
+export type JjDiffSide = "old" | "new";
+
+export interface JjFileLinesResponse {
+  path: string;
+  start_line: number;
+  end_line: number;
+  lines: string[];
+  total_lines: number;
+  truncated: boolean;
+  has_more: boolean;
+}
+
 export interface ArtifactSandboxTicket {
   /** Separate untrusted origin/protocol URL with strict CSP and zero IPC access. */
   sandbox_url: string;
@@ -851,6 +863,15 @@ export type BridgeRequest =
       session_key: SessionKey;
       spec: JjDiffSpec;
       paths?: string[];
+    }
+  | {
+      type: "get_jj_file_lines";
+      session_key: SessionKey;
+      spec: JjDiffSpec;
+      side?: JjDiffSide;
+      path: string;
+      start_line: number;
+      end_line: number;
     }
   | { type: "list_feedback_artifacts"; session_key: SessionKey }
   | {

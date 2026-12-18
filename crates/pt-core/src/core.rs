@@ -34,9 +34,10 @@ use pt_client::{
 };
 use pt_fleet::{
     expand_tilde_local, get_jj_diff, host_fs_for_host, inspect_local_daemon_presence,
-    job_is_active, plural, query_live_archive_risk, terminate_and_verify_daemon, ArchiveDecision,
-    DiscoveredSession, FleetError, HostDaemonPresence, HostFsError, LocalHostProvider,
-    LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
+    jj_file_lines, job_is_active, plural, query_live_archive_risk, terminate_and_verify_daemon,
+    ArchiveDecision, DiscoveredSession, FleetError, HostDaemonPresence, HostFsError,
+    LocalHostProvider, LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider,
+    SshRunner, SystemSshRunner,
 };
 use pt_wire::{DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1, SyncSummaryV1};
 use serde::Serialize;
@@ -3220,6 +3221,42 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             };
             encode(document)
         }
+        BridgeRequest::GetJjFileLines {
+            session_key,
+            spec,
+            side,
+            path,
+            start_line,
+            end_line,
+        } => {
+            let runtime = current_runtime(inner, &session_key).await?;
+            let response = if let Some(alias) = &runtime.ssh_alias {
+                let config = ssh_config(inner, alias).await?;
+                let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+                provider
+                    .jj_file_lines(
+                        &runtime.summary.project_path,
+                        &spec,
+                        side,
+                        &path,
+                        start_line..=end_line,
+                    )
+                    .await
+                    .map_err(fleet_error_to_rpc)?
+            } else {
+                jj_file_lines(
+                    Path::new(&runtime.summary.project_path),
+                    &spec,
+                    side,
+                    &path,
+                    start_line,
+                    end_line,
+                )
+                .await
+                .map_err(fleet_error_to_rpc)?
+            };
+            encode(response)
+        }
         BridgeRequest::ListFeedbackArtifacts { session_key } => {
             let connection = connect_session(inner, &session_key).await?;
             let response = connection
@@ -5087,4 +5124,111 @@ async fn search_project_files(
     });
     entries.truncate(max_results);
     Ok(SearchSessionFilesResponse { entries })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pt_fleet::{MockRemoteSession, MockSshRunner};
+
+    #[tokio::test]
+    async fn ssh_get_jj_file_lines_validates_host_config_and_rejects_removed_host() {
+        let base = std::env::temp_dir().join(format!(
+            "pt-core-ssh-jj-lines-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&data_dir).expect("data_dir");
+
+        let mock_ssh = Arc::new(MockSshRunner::new());
+        mock_ssh.add_session(
+            "box-jj",
+            MockRemoteSession::new("0simjj", "/remote/repo", 4123, "tok-jj"),
+        );
+        mock_ssh.set_jj_file(
+            "box-jj",
+            "src/app.rs",
+            "line 1\nline 2\nline 3\nline 4\nline 5\n",
+        );
+
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                ..CoreOptions::default()
+            },
+            mock_ssh.clone(),
+        )
+        .await
+        .expect("core");
+
+        let cfg = core
+            .rpc(json!({
+                "type": "configure_ssh_hosts",
+                "hosts": [{ "alias": "box-jj" }]
+            }))
+            .await;
+        assert_eq!(cfg["ok"], true, "configure_ssh_hosts failed: {cfg}");
+
+        // 1. Valid configured SSH host succeeds via `jj file show`.
+        let ok = core
+            .rpc(json!({
+                "type": "get_jj_file_lines",
+                "session_key": "ssh:box-jj:0simjj",
+                "spec": { "kind": "working_copy" },
+                "side": "new",
+                "path": "src/app.rs",
+                "start_line": 2,
+                "end_line": 4
+            }))
+            .await;
+        assert_eq!(ok["ok"], true, "get_jj_file_lines failed: {ok}");
+        assert_eq!(ok["data"]["path"], "src/app.rs");
+        assert_eq!(ok["data"]["start_line"], 2);
+        assert_eq!(ok["data"]["end_line"], 4);
+        assert_eq!(ok["data"]["lines"], json!(["line 2", "line 3", "line 4"]));
+        assert_eq!(ok["data"]["total_lines"], 5);
+        assert_eq!(ok["data"]["has_more"], true);
+        assert_eq!(ok["data"]["truncated"], false);
+
+        let file_show_calls_before = mock_ssh
+            .recorded_commands()
+            .into_iter()
+            .filter(|(alias, cmd)| alias == "box-jj" && cmd.contains("'file' 'show'"))
+            .count();
+        assert_eq!(file_show_calls_before, 1);
+
+        // 2. Removing the SSH host from configured hosts rejects stale session requests
+        //    with `unknown_host` without spawning `ssh`.
+        core.inner.fleet.lock().await.ssh_hosts.clear();
+        let err = core
+            .rpc(json!({
+                "type": "get_jj_file_lines",
+                "session_key": "ssh:box-jj:0simjj",
+                "spec": { "kind": "working_copy" },
+                "side": "new",
+                "path": "src/app.rs",
+                "start_line": 1,
+                "end_line": 2
+            }))
+            .await;
+        assert_eq!(err["ok"], false, "expected unknown_host error, got: {err}");
+        assert_eq!(err["error"]["code"], "unknown_host");
+
+        let file_show_calls_after = mock_ssh
+            .recorded_commands()
+            .into_iter()
+            .filter(|(alias, cmd)| alias == "box-jj" && cmd.contains("'file' 'show'"))
+            .count();
+        assert_eq!(
+            file_show_calls_after, 1,
+            "must not spawn ssh when host config is removed"
+        );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

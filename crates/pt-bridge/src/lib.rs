@@ -935,6 +935,28 @@ pub struct JjDiffDocument {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum JjDiffSide {
+    Old,
+    New,
+}
+
+fn default_jj_diff_side_new() -> JjDiffSide {
+    JjDiffSide::New
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JjFileLinesResponse {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub lines: Vec<String>,
+    pub total_lines: u32,
+    pub truncated: bool,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SandboxContentKind {
     Html,
     PluginSurface,
@@ -1532,6 +1554,15 @@ pub enum BridgeRequest {
         spec: JjDiffSpec,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<String>>,
+    },
+    GetJjFileLines {
+        session_key: SessionKey,
+        spec: JjDiffSpec,
+        #[serde(default = "default_jj_diff_side_new")]
+        side: JjDiffSide,
+        path: String,
+        start_line: u32,
+        end_line: u32,
     },
     ListFeedbackArtifacts {
         session_key: SessionKey,

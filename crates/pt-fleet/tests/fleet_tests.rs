@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pt_bridge::{
-    ArchiveSessionResponse, ArtifactKind, DiffFileStatus, DiffLineKind, JjDiffSpec,
+    ArchiveSessionResponse, ArtifactKind, DiffFileStatus, DiffLineKind, JjDiffSide, JjDiffSpec,
     SessionLifecycleState, SshHostConfig, VfsNodeKind,
 };
 use pt_fleet::{
-    get_jj_diff, FleetManager, LocalHostProvider, MockRemoteSession, MockSshRunner, SshHostProvider,
-    DEFAULT_POLYTOKEN_BIN,
+    get_jj_diff, jj_file_lines, FleetManager, LocalHostProvider, MockRemoteSession, MockSshRunner,
+    SshHostProvider, DEFAULT_POLYTOKEN_BIN, MAX_JJ_FILE_LINES_PER_REQUEST,
 };
 use pt_sim::{ScriptedInterrogative, ScriptedTurn, SimConfig, SimDaemon};
 use serde_json::json;
@@ -405,6 +405,24 @@ async fn mock_ssh_discovery_keeps_tokens_in_memory_and_forwards_tunnels() {
     assert_eq!(file.hunks[0].lines[2].kind, DiffLineKind::Add);
     assert_eq!(file.hunks[0].lines[2].new_line, Some(2));
 
+    // Remote jj file show routes through SshRunner and slices the requested line range.
+    mock.set_jj_file("testhost", "a.txt", "line1\nline2\nline3\nline4\nline5\n");
+    let slice = provider
+        .jj_file_lines(
+            "/remote/project",
+            &JjDiffSpec::WorkingCopy,
+            JjDiffSide::New,
+            "a.txt",
+            2..=4,
+        )
+        .await
+        .expect("remote jj file lines");
+    assert_eq!(slice.path, "a.txt");
+    assert_eq!(slice.lines, vec!["line2", "line3", "line4"]);
+    assert_eq!(slice.total_lines, 5);
+    assert!(slice.has_more);
+    assert!(!slice.truncated);
+
     handle.shutdown().await;
 }
 
@@ -643,6 +661,120 @@ async fn jj_diff_real_repository_working_copy_revision_and_range() {
     .await
     .expect_err("unsafe path rejected");
     assert!(matches!(error, pt_fleet::FleetError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
+    let temp = TempDir::new("jj-file-lines");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+
+    let base_content: String = (1..=250).map(|i| format!("base-line-{i}\n")).collect();
+    std::fs::write(repo.join("src/long.txt"), &base_content).expect("write base");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["describe", "-m", "base"]).await;
+    run_jj(&repo, &["new"]).await;
+
+    let updated_content: String = (1..=250)
+        .map(|i| {
+            if i == 10 {
+                "updated-line-10\n".to_string()
+            } else {
+                format!("base-line-{i}\n")
+            }
+        })
+        .collect();
+    std::fs::write(repo.join("src/long.txt"), &updated_content).expect("write updated");
+
+    // Happy path: new side working copy slice
+    let slice_new = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 9, 12)
+        .await
+        .expect("new slice");
+    assert_eq!(slice_new.path, "src/long.txt");
+    assert_eq!(slice_new.start_line, 9);
+    assert_eq!(slice_new.end_line, 12);
+    assert_eq!(slice_new.total_lines, 250);
+    assert!(!slice_new.truncated);
+    assert!(slice_new.has_more);
+    assert_eq!(
+        slice_new.lines,
+        vec!["base-line-9", "updated-line-10", "base-line-11", "base-line-12"]
+    );
+
+    // Old side of working copy reads parent (@-)
+    let slice_old = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::Old, "src/long.txt", 10, 10)
+        .await
+        .expect("old slice");
+    assert_eq!(slice_old.lines, vec!["base-line-10"]);
+
+    // Clamping at EOF
+    let clamped = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 248, 300)
+        .await
+        .expect("eof clamp");
+    assert_eq!(clamped.start_line, 248);
+    assert_eq!(clamped.end_line, 250);
+    assert_eq!(clamped.lines, vec!["base-line-248", "base-line-249", "base-line-250"]);
+    assert!(!clamped.truncated);
+    assert!(!clamped.has_more);
+
+    // Beyond EOF returns empty slice cleanly
+    let past_eof = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 300, 310)
+        .await
+        .expect("past eof");
+    assert!(past_eof.lines.is_empty());
+    assert_eq!(past_eof.total_lines, 250);
+    assert!(!past_eof.has_more);
+
+    // Per-request line cap (200 lines)
+    let capped = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 1, 250)
+        .await
+        .expect("capped slice");
+    assert_eq!(capped.lines.len() as u32, MAX_JJ_FILE_LINES_PER_REQUEST);
+    assert_eq!(capped.end_line, MAX_JJ_FILE_LINES_PER_REQUEST);
+    assert!(capped.truncated);
+    assert!(capped.has_more);
+
+    // Missing file and invalid revspec return CommandFailed
+    let missing = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/does_not_exist.txt", 1, 5)
+        .await
+        .expect_err("missing file error");
+    assert!(matches!(missing, pt_fleet::FleetError::CommandFailed { .. }));
+
+    let bad_rev = jj_file_lines(
+        &repo,
+        &JjDiffSpec::Revision { rev: "nonexistent_rev_xyz".to_string() },
+        JjDiffSide::New,
+        "src/long.txt",
+        1,
+        5,
+    )
+    .await
+    .expect_err("bad rev error");
+    assert!(matches!(bad_rev, pt_fleet::FleetError::CommandFailed { .. }));
+
+    // Path traversal, absolute path, flag-like path, NUL byte, and invalid ranges rejected
+    for bad_path in ["../secret.txt", "src/../secret.txt", "/etc/passwd", "-r", "bad\0path", ""] {
+        let err = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, bad_path, 1, 5)
+            .await
+            .expect_err("bad path rejected");
+        assert!(
+            matches!(err, pt_fleet::FleetError::InvalidArgument(_)),
+            "expected InvalidArgument for {bad_path:?}, got {err:?}"
+        );
+    }
+    for (s, e) in [(0, 5), (5, 4)] {
+        let err = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", s, e)
+            .await
+            .expect_err("bad range rejected");
+        assert!(matches!(err, pt_fleet::FleetError::InvalidArgument(_)));
+    }
 }
 
 #[test]

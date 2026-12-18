@@ -14,6 +14,7 @@ import {
   ChevronUp,
   ChevronsDownUp,
   ChevronsUpDown,
+  UnfoldVertical,
 } from "lucide-solid";
 import type { JjDiffDocument, JjDiffSpec } from "./bridge-contract";
 import { isEditableTarget, isRecordingShortcut } from "./keys";
@@ -24,6 +25,107 @@ import {
 } from "./Documents";
 
 type DiffFileEntry = JjDiffDocument["files"][number];
+type DiffHunkEntry = DiffFileEntry["hunks"][number];
+type DiffLineEntry = DiffHunkEntry["lines"][number];
+type DiffViewMode = "unified" | "split";
+
+type SplitRow = {
+  left: DiffLineEntry | null;
+  right: DiffLineEntry | null;
+};
+
+type ExpandedGapState = {
+  lines: DiffLineEntry[];
+  loading: boolean;
+  error: string | null;
+};
+
+type GapDescriptor = {
+  key: string;
+  direction: "up" | "down";
+  remaining: number;
+  fetchCount: number;
+  startLine: number;
+  endLine: number;
+  oldBase: number | null;
+  newBase: number | null;
+  side: "old" | "new";
+  path: string;
+};
+
+const DIFF_MODE_STORAGE_KEY = "pt.diff.mode";
+const EXPAND_STEP = 20;
+const NARROW_VIEWPORT_PX = 860;
+const NARROW_CONTAINER_PX = 600;
+
+function readStoredDiffMode(): DiffViewMode {
+  try {
+    return window.localStorage.getItem(DIFF_MODE_STORAGE_KEY) === "split"
+      ? "split"
+      : "unified";
+  } catch {
+    return "unified";
+  }
+}
+
+function writeStoredDiffMode(mode: DiffViewMode): void {
+  try {
+    window.localStorage.setItem(DIFF_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
+function parseHunkBounds(hunk: DiffHunkEntry): {
+  oldStart: number;
+  oldEnd: number;
+  newStart: number;
+  newEnd: number;
+} | null {
+  const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(hunk.header);
+  if (!m) return null;
+  const oldStart = Number(m[1]);
+  const oldCount = m[2] !== undefined ? Number(m[2]) : 1;
+  const newStart = Number(m[3]);
+  const newCount = m[4] !== undefined ? Number(m[4]) : 1;
+  return {
+    oldStart,
+    oldEnd: oldCount === 0 ? oldStart : oldStart + oldCount - 1,
+    newStart,
+    newEnd: newCount === 0 ? newStart : newStart + newCount - 1,
+  };
+}
+
+function buildSplitRows(lines: DiffLineEntry[]): SplitRow[] {
+  const rows: SplitRow[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (line.kind === "context") {
+      rows.push({ left: line, right: line });
+      i += 1;
+      continue;
+    }
+    const dels: DiffLineEntry[] = [];
+    const adds: DiffLineEntry[] = [];
+    while (i < lines.length && lines[i]!.kind === "del") {
+      dels.push(lines[i]!);
+      i += 1;
+    }
+    while (i < lines.length && lines[i]!.kind === "add") {
+      adds.push(lines[i]!);
+      i += 1;
+    }
+    const count = Math.max(dels.length, adds.length);
+    for (let j = 0; j < count; j += 1) {
+      rows.push({
+        left: dels[j] ?? null,
+        right: adds[j] ?? null,
+      });
+    }
+  }
+  return rows;
+}
 
 type HunkRef = {
   id: string;
@@ -103,6 +205,16 @@ export function DiffViewer(p: DocumentProps) {
   >({});
   const [activeHunkIndex, setActiveHunkIndex] = createSignal<number>(-1);
   const [activeFilePath, setActiveFilePath] = createSignal<string | null>(null);
+  const [preferredMode, setPreferredMode] = createSignal<DiffViewMode>(
+    readStoredDiffMode(),
+  );
+  const [viewportWidth, setViewportWidth] = createSignal<number>(
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const [containerWidth, setContainerWidth] = createSignal<number>(0);
+  const [expandedGaps, setExpandedGaps] = createSignal<
+    Record<string, ExpandedGapState>
+  >({});
 
   const fileEls = new Map<string, HTMLElement>();
   const hunkEls = new Map<string, HTMLElement>();
@@ -127,7 +239,145 @@ export function DiffViewer(p: DocumentProps) {
     setActiveFilePath(null);
     setCommentingKey(null);
     setCommentText("");
+    setExpandedGaps({});
   });
+
+  const isNarrow = createMemo(
+    () =>
+      viewportWidth() < NARROW_VIEWPORT_PX ||
+      (containerWidth() > 0 && containerWidth() < NARROW_CONTAINER_PX),
+  );
+
+  const effectiveMode = createMemo<DiffViewMode>(() =>
+    preferredMode() === "split" && !isNarrow() ? "split" : "unified",
+  );
+
+  const narrowFallback = createMemo(
+    () => preferredMode() === "split" && isNarrow(),
+  );
+
+  function selectMode(next: DiffViewMode) {
+    setPreferredMode(next);
+    writeStoredDiffMode(next);
+  }
+
+  function gapDescriptor(file: DiffFileEntry, hi: number): GapDescriptor | null {
+    const curBounds = file.hunks[hi] ? parseHunkBounds(file.hunks[hi]!) : null;
+    if (!curBounds) return null;
+    const isDeleted = file.status === "deleted";
+    const key = `${file.path}:${hi}`;
+    const expandedCount = expandedGaps()[key]?.lines.length ?? 0;
+    const side: "old" | "new" = isDeleted ? "old" : "new";
+    const path = isDeleted ? (file.old_path ?? file.path) : file.path;
+
+    if (hi === 0) {
+      const anchor = isDeleted ? curBounds.oldStart : curBounds.newStart;
+      const total = Math.max(0, anchor - 1);
+      if (total === 0) return null;
+      const remaining = Math.max(0, total - expandedCount);
+      const fetchCount = Math.min(EXPAND_STEP, remaining);
+      const endLine = anchor - 1 - expandedCount;
+      const startLine = endLine - fetchCount + 1;
+      return {
+        key,
+        direction: "up",
+        remaining,
+        fetchCount,
+        startLine,
+        endLine,
+        oldBase: isDeleted ? startLine : startLine + (curBounds.oldStart - curBounds.newStart),
+        newBase: isDeleted ? null : startLine,
+        side,
+        path,
+      };
+    }
+
+    const prevBounds = file.hunks[hi - 1] ? parseHunkBounds(file.hunks[hi - 1]!) : null;
+    if (!prevBounds) return null;
+    const curStart = isDeleted ? curBounds.oldStart : curBounds.newStart;
+    const prevEnd = isDeleted ? prevBounds.oldEnd : prevBounds.newEnd;
+    const total = Math.max(0, curStart - prevEnd - 1);
+    if (total === 0) return null;
+    const remaining = Math.max(0, total - expandedCount);
+    const fetchCount = Math.min(EXPAND_STEP, remaining);
+    const startLine = prevEnd + 1 + expandedCount;
+    return {
+      key,
+      direction: "down",
+      remaining,
+      fetchCount,
+      startLine,
+      endLine: startLine + fetchCount - 1,
+      oldBase: prevBounds.oldEnd + 1 + expandedCount,
+      newBase: isDeleted ? null : startLine,
+      side,
+      path,
+    };
+  }
+
+  async function expandGap(file: DiffFileEntry, hi: number) {
+    const gap = gapDescriptor(file, hi);
+    if (!gap || gap.remaining <= 0) return;
+    const current = expandedGaps()[gap.key];
+    if (current?.loading) return;
+    const requestSpec = spec();
+
+    setExpandedGaps((prev) => ({
+      ...prev,
+      [gap.key]: {
+        lines: prev[gap.key]?.lines ?? [],
+        loading: true,
+        error: null,
+      },
+    }));
+
+    try {
+      const res = await p.client.call({
+        type: "get_jj_file_lines",
+        session_key: p.view.session_key,
+        spec: requestSpec,
+        side: gap.side,
+        path: gap.path,
+        start_line: gap.startLine,
+        end_line: gap.endLine,
+      });
+      if (spec() !== requestSpec) return;
+      const fetched: DiffLineEntry[] = res.lines.map((text, idx) => ({
+        kind: "context",
+        old_line:
+          gap.oldBase != null && gap.oldBase + idx > 0
+            ? gap.oldBase + idx
+            : null,
+        new_line: gap.newBase != null ? gap.newBase + idx : null,
+        text,
+      }));
+      setExpandedGaps((prev) => {
+        const existing = prev[gap.key]?.lines ?? [];
+        const merged =
+          gap.direction === "up"
+            ? [...fetched, ...existing]
+            : [...existing, ...fetched];
+        return {
+          ...prev,
+          [gap.key]: {
+            lines: merged,
+            loading: false,
+            error: null,
+          },
+        };
+      });
+    } catch (err) {
+      if (spec() !== requestSpec) return;
+      setExpandedGaps((prev) => ({
+        ...prev,
+        [gap.key]: {
+          lines: prev[gap.key]?.lines ?? [],
+          loading: false,
+          error: String(err),
+        },
+      }));
+    }
+  }
 
   const files = createMemo(() => data()?.files ?? []);
 
@@ -275,6 +525,23 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   onMount(() => {
+    const onResize = () => {
+      setViewportWidth(window.innerWidth);
+      if (scroller) setContainerWidth(scroller.clientWidth);
+    };
+    window.addEventListener("resize", onResize);
+    onCleanup(() => window.removeEventListener("resize", onResize));
+
+    if (scroller && typeof ResizeObserver !== "undefined") {
+      setContainerWidth(scroller.clientWidth);
+      const ro = new ResizeObserver((entries) => {
+        const width = entries[0]?.contentRect.width ?? scroller?.clientWidth ?? 0;
+        setContainerWidth(width);
+      });
+      ro.observe(scroller);
+      onCleanup(() => ro.disconnect());
+    }
+
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || ev.isComposing) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
@@ -290,6 +557,266 @@ export function DiffViewer(p: DocumentProps) {
     onCleanup(() => window.removeEventListener("keydown", onKeyDown));
   });
 
+  function openCommentBox(lineKey: string) {
+    if (commentingKey() === lineKey) {
+      setCommentingKey(null);
+      setCommentText("");
+    } else {
+      setCommentingKey(lineKey);
+      setCommentText("");
+      window.dispatchEvent(
+        new CustomEvent("pt-pin-tab", {
+          detail: {
+            session_key: p.view.session_key,
+            pane_id: p.pane.id,
+          },
+        }),
+      );
+    }
+  }
+
+  function submitLineComment(
+    ev: Event,
+    shortLabel: string,
+    origin: string,
+    text: string,
+  ) {
+    ev.preventDefault();
+    const note = commentText().trim();
+    if (!note) return;
+    window.dispatchEvent(
+      new CustomEvent("pt-insert-reference", {
+        detail: {
+          session_key: p.view.session_key,
+          reference: {
+            uid: crypto.randomUUID(),
+            title: shortLabel,
+            text,
+            note,
+            pane: p.pane.id,
+            anchor: origin,
+          },
+        },
+      }),
+    );
+    setCommentingKey(null);
+    setCommentText("");
+  }
+
+  function renderCommentForm(
+    shortLabel: string,
+    origin: string,
+    text: string,
+  ) {
+    return (
+      <form
+        class="diff-comment-form row"
+        data-diff-comment-form
+        onSubmit={(ev) => submitLineComment(ev, shortLabel, origin, text)}
+      >
+        <input
+          type="text"
+          class="fill"
+          aria-label={`Line comment for ${shortLabel}`}
+          placeholder={`Comment on ${shortLabel}…`}
+          value={commentText()}
+          onInput={(ev) => setCommentText(ev.currentTarget.value)}
+          onKeyDown={(ev) => {
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              setCommentingKey(null);
+              setCommentText("");
+            }
+          }}
+          autofocus
+        />
+        <button type="submit" class="primary">
+          Add to prompt
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setCommentingKey(null);
+            setCommentText("");
+          }}
+        >
+          Cancel
+        </button>
+      </form>
+    );
+  }
+
+  function lineMeta(
+    filePath: string,
+    revLabel: string,
+    side: "old" | "new" | "ctx",
+    lineNum: number | null,
+  ) {
+    const lnPart = lineNum != null ? ` L${lineNum}` : "";
+    return {
+      origin: `${revLabel} · ${filePath} ${side}${lnPart}`,
+      shortLabel: `${filePath} (${side}${lnPart} · ${revLabel})`,
+    };
+  }
+
+  function renderSplitCell(
+    col: "left" | "right",
+    line: DiffLineEntry | null,
+    lineKey: string,
+    filePath: string,
+    revLabel: string,
+  ) {
+    const side: "old" | "new" = col === "left" ? "old" : "new";
+    const lineNum = col === "left" ? (line?.old_line ?? null) : (line?.new_line ?? null);
+    const meta = line ? lineMeta(filePath, revLabel, side, lineNum) : null;
+    const cls = !line
+      ? "empty"
+      : col === "left"
+        ? line.kind === "del"
+          ? "del"
+          : "ctx"
+        : line.kind === "add"
+          ? "add"
+          : "ctx";
+    const sign = !line
+      ? " "
+      : col === "left"
+        ? line.kind === "del"
+          ? "-"
+          : " "
+        : line.kind === "add"
+          ? "+"
+          : " ";
+    return (
+      <div
+        class={`diff-split-cell ${col} ${cls}`}
+        data-origin={meta?.origin}
+        data-diff-side={line ? side : undefined}
+        data-diff-line={line ? (lineNum ?? "") : undefined}
+      >
+        <Show when={line}>
+          {(ln) => (
+            <>
+              <button
+                type="button"
+                class="diff-comment-btn"
+                data-diff-comment-btn
+                title={`Comment on ${meta!.shortLabel}`}
+                aria-label={`Comment on ${meta!.shortLabel}`}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  openCommentBox(lineKey);
+                }}
+              >
+                +
+              </button>
+              <span class="ln">{lineNum ?? ""}</span>
+              <span class="sign">{sign}</span>
+              <span class="diff-text">{ln().text}</span>
+            </>
+          )}
+        </Show>
+      </div>
+    );
+  }
+
+  function renderDiffLines(
+    lines: () => DiffLineEntry[],
+    scopeKey: string,
+    filePath: string,
+    revLabel: string,
+  ) {
+    return (
+      <Show
+        when={effectiveMode() === "split"}
+        fallback={
+          <For each={lines()}>
+            {(l, li) => {
+              const lineClass = l.kind === "context" ? "ctx" : l.kind;
+              const side =
+                l.kind === "del" ? "old" : l.kind === "add" ? "new" : "ctx";
+              const lineNum =
+                l.kind === "del" ? l.old_line : (l.new_line ?? l.old_line);
+              const { origin, shortLabel } = lineMeta(filePath, revLabel, side, lineNum);
+              const lineKey = `${revLabel}:${filePath}:${scopeKey}:${side}:${li()}`;
+              return (
+                <>
+                  <div
+                    class={`diff-line ${lineClass}`}
+                    data-origin={origin}
+                    data-diff-side={side}
+                    data-diff-line={lineNum ?? ""}
+                  >
+                    <button
+                      type="button"
+                      class="diff-comment-btn"
+                      data-diff-comment-btn
+                      title={`Comment on ${shortLabel}`}
+                      aria-label={`Comment on ${shortLabel}`}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        openCommentBox(lineKey);
+                      }}
+                    >
+                      +
+                    </button>
+                    <span class="ln">{lineNum ?? ""}</span>
+                    <span class="sign">
+                      {l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}
+                    </span>
+                    <span class="diff-text">{l.text}</span>
+                  </div>
+                  <Show when={commentingKey() === lineKey}>
+                    {renderCommentForm(shortLabel, origin, l.text)}
+                  </Show>
+                </>
+              );
+            }}
+          </For>
+        }
+      >
+        <div class="diff-split-table" data-diff-split-table>
+          <For each={buildSplitRows(lines())}>
+            {(row, ri) => {
+              const leftKey = `${revLabel}:${filePath}:${scopeKey}:split-old:${ri()}`;
+              const rightKey = `${revLabel}:${filePath}:${scopeKey}:split-new:${ri()}`;
+              const activeCell = () => {
+                const k = commentingKey();
+                if (row.left && k === leftKey) {
+                  return {
+                    ...lineMeta(filePath, revLabel, "old", row.left.old_line),
+                    text: row.left.text,
+                  };
+                }
+                if (row.right && k === rightKey) {
+                  return {
+                    ...lineMeta(filePath, revLabel, "new", row.right.new_line),
+                    text: row.right.text,
+                  };
+                }
+                return null;
+              };
+              return (
+                <>
+                  <div class="diff-split-row" data-diff-split-row>
+                    {renderSplitCell("left", row.left, leftKey, filePath, revLabel)}
+                    {renderSplitCell("right", row.right, rightKey, filePath, revLabel)}
+                  </div>
+                  <Show when={activeCell()}>
+                    {(cell) =>
+                      renderCommentForm(cell().shortLabel, cell().origin, cell().text)
+                    }
+                  </Show>
+                </>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+    );
+  }
+
   function submit(e: Event) {
     e.preventDefault();
     const rev = revision().trim();
@@ -304,7 +831,14 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   return (
-    <div class="scroll document diff-viewer" ref={scroller} data-diff-viewer>
+    <div
+      class="scroll document diff-viewer"
+      ref={scroller}
+      data-diff-viewer
+      data-diff-preferred-mode={preferredMode()}
+      data-diff-effective-mode={effectiveMode()}
+      data-diff-narrow-fallback={narrowFallback() ? "true" : "false"}
+    >
       <div class="doc-inner">
         <form class="row diff-rev-form" onSubmit={submit}>
           <input
@@ -341,6 +875,44 @@ export function DiffViewer(p: DocumentProps) {
                   </div>
                   <Show when={files().length > 0}>
                     <div class="diff-toolbar-actions">
+                      <div
+                        class="diff-mode-toggle"
+                        role="group"
+                        aria-label="Diff layout"
+                        data-diff-mode-toggle
+                      >
+                        <button
+                          type="button"
+                          class="diff-mode-btn"
+                          classList={{ active: preferredMode() === "unified" }}
+                          data-diff-mode-btn="unified"
+                          aria-pressed={preferredMode() === "unified"}
+                          onClick={() => selectMode("unified")}
+                        >
+                          Unified
+                        </button>
+                        <button
+                          type="button"
+                          class="diff-mode-btn"
+                          classList={{
+                            active: preferredMode() === "split",
+                            fallback: narrowFallback(),
+                          }}
+                          data-diff-mode-btn="split"
+                          aria-pressed={preferredMode() === "split"}
+                          title={
+                            narrowFallback()
+                              ? "Split view uses Unified automatically in narrow layouts"
+                              : "Side-by-side diff"
+                          }
+                          onClick={() => selectMode("split")}
+                        >
+                          Split
+                          <Show when={narrowFallback()}>
+                            <span class="diff-mode-auto"> (auto)</span>
+                          </Show>
+                        </button>
+                      </div>
                       <div class="diff-hunk-nav" role="group" aria-label="Hunk navigation">
                         <button
                           type="button"
@@ -488,181 +1060,104 @@ export function DiffViewer(p: DocumentProps) {
                                 const hunkId = () => `${fi()}:${hi()}`;
                                 const isActiveHunk = () =>
                                   activeHunkId() === hunkId();
+                                const gap = () => gapDescriptor(f, hi());
+                                const gapState = () => {
+                                  const g = gap();
+                                  return g ? expandedGaps()[g.key] : undefined;
+                                };
+                                const renderExpanderBar = () => {
+                                  const g = gap();
+                                  if (!g || g.remaining <= 0) return null;
+                                  const state = gapState();
+                                  const count = g.fetchCount;
+                                  const label = state?.loading
+                                    ? "Loading context…"
+                                    : `Show ${count} more ${count === 1 ? "line" : "lines"}`;
+                                  return (
+                                    <div class="diff-expand-wrap">
+                                      <button
+                                        type="button"
+                                        class="diff-expand-bar"
+                                        data-diff-expand={g.key}
+                                        disabled={state?.loading}
+                                        onClick={() => void expandGap(f, hi())}
+                                      >
+                                        <UnfoldVertical />
+                                        <span>{label}</span>
+                                      </button>
+                                      <Show when={state?.error}>
+                                        {(err) => (
+                                          <span
+                                            class="diff-expand-error error"
+                                            data-diff-expand-error
+                                          >
+                                            {err()}
+                                          </span>
+                                        )}
+                                      </Show>
+                                    </div>
+                                  );
+                                };
+                                const renderExpandedBlock = () => {
+                                  const state = gapState();
+                                  if (!state || state.lines.length === 0)
+                                    return null;
+                                  return (
+                                    <pre
+                                      class="diff-hunk diff-expanded-context"
+                                      data-diff-expanded-context={`${f.path}:${hi()}`}
+                                    >
+                                      {renderDiffLines(
+                                        () => state.lines,
+                                        `ctx:${hi()}`,
+                                        f.path,
+                                        d().spec_label,
+                                      )}
+                                    </pre>
+                                  );
+                                };
                                 return (
-                                  <pre
-                                    class="diff-hunk"
-                                    classList={{ "active-hunk": isActiveHunk() }}
-                                    data-diff-hunk-id={hunkId()}
-                                    data-active-hunk={
-                                      isActiveHunk() ? "true" : undefined
-                                    }
-                                    data-origin={f.path + " " + h.header}
-                                    ref={(el) => {
-                                      const id = hunkId();
-                                      hunkEls.set(id, el);
-                                      onCleanup(() => {
-                                        if (hunkEls.get(id) === el) {
-                                          hunkEls.delete(id);
-                                        }
-                                      });
-                                    }}
-                                  >
-                                    <span class="muted diff-hunk-header">
-                                      {h.header}
-                                    </span>
-                                    <For each={h.lines}>
-                                      {(l, li) => {
-                                        const lineClass =
-                                          l.kind === "context" ? "ctx" : l.kind;
-                                        const side =
-                                          l.kind === "del"
-                                            ? "old"
-                                            : l.kind === "add"
-                                              ? "new"
-                                              : "ctx";
-                                        const lineNum =
-                                          l.kind === "del"
-                                            ? l.old_line
-                                            : (l.new_line ?? l.old_line);
-                                        const revLabel = d().spec_label;
-                                        const origin =
-                                          `${revLabel} · ${f.path} ${side}` +
-                                          (lineNum != null ? ` L${lineNum}` : "");
-                                        const shortLabel =
-                                          `${f.path} (${side}` +
-                                          (lineNum != null ? ` L${lineNum}` : "") +
-                                          ` · ${revLabel})`;
-                                        const lineKey = `${revLabel}:${f.path}:${h.header}:${side}:${li()}`;
-                                        const isCommenting = () =>
-                                          commentingKey() === lineKey;
-                                        return (
-                                          <>
-                                            <div
-                                              class={`diff-line ${lineClass}`}
-                                              data-origin={origin}
-                                              data-diff-side={side}
-                                              data-diff-line={lineNum ?? ""}
-                                            >
-                                              <button
-                                                type="button"
-                                                class="diff-comment-btn"
-                                                data-diff-comment-btn
-                                                title={`Comment on ${shortLabel}`}
-                                                aria-label={`Comment on ${shortLabel}`}
-                                                onClick={(ev) => {
-                                                  ev.stopPropagation();
-                                                  if (isCommenting()) {
-                                                    setCommentingKey(null);
-                                                    setCommentText("");
-                                                  } else {
-                                                    setCommentingKey(lineKey);
-                                                    setCommentText("");
-                                                    window.dispatchEvent(
-                                                      new CustomEvent(
-                                                        "pt-pin-tab",
-                                                        {
-                                                          detail: {
-                                                            session_key:
-                                                              p.view.session_key,
-                                                            pane_id: p.pane.id,
-                                                          },
-                                                        },
-                                                      ),
-                                                    );
-                                                  }
-                                                }}
-                                              >
-                                                +
-                                              </button>
-                                              <span class="ln">
-                                                {lineNum ?? ""}
-                                              </span>
-                                              <span class="sign">
-                                                {l.kind === "add"
-                                                  ? "+"
-                                                  : l.kind === "del"
-                                                    ? "-"
-                                                    : " "}
-                                              </span>
-                                              <span class="diff-text">
-                                                {l.text}
-                                              </span>
-                                            </div>
-                                            <Show when={isCommenting()}>
-                                              <form
-                                                class="diff-comment-form row"
-                                                data-diff-comment-form
-                                                onSubmit={(ev) => {
-                                                  ev.preventDefault();
-                                                  const note =
-                                                    commentText().trim();
-                                                  if (!note) return;
-                                                  window.dispatchEvent(
-                                                    new CustomEvent(
-                                                      "pt-insert-reference",
-                                                      {
-                                                        detail: {
-                                                          session_key:
-                                                            p.view.session_key,
-                                                          reference: {
-                                                            uid: crypto.randomUUID(),
-                                                            title: shortLabel,
-                                                            text: l.text,
-                                                            note,
-                                                            pane: p.pane.id,
-                                                            anchor: origin,
-                                                          },
-                                                        },
-                                                      },
-                                                    ),
-                                                  );
-                                                  setCommentingKey(null);
-                                                  setCommentText("");
-                                                }}
-                                              >
-                                                <input
-                                                  type="text"
-                                                  class="fill"
-                                                  aria-label={`Line comment for ${shortLabel}`}
-                                                  placeholder={`Comment on ${shortLabel}…`}
-                                                  value={commentText()}
-                                                  onInput={(ev) =>
-                                                    setCommentText(
-                                                      ev.currentTarget.value,
-                                                    )
-                                                  }
-                                                  onKeyDown={(ev) => {
-                                                    if (ev.key === "Escape") {
-                                                      ev.preventDefault();
-                                                      ev.stopPropagation();
-                                                      setCommentingKey(null);
-                                                      setCommentText("");
-                                                    }
-                                                  }}
-                                                  autofocus
-                                                />
-                                                <button
-                                                  type="submit"
-                                                  class="primary"
-                                                >
-                                                  Add to prompt
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  onClick={() => {
-                                                    setCommentingKey(null);
-                                                    setCommentText("");
-                                                  }}
-                                                >
-                                                  Cancel
-                                                </button>
-                                              </form>
-                                            </Show>
-                                          </>
-                                        );
+                                  <>
+                                    <Show when={gap()?.direction === "up"}>
+                                      {renderExpanderBar()}
+                                      {renderExpandedBlock()}
+                                    </Show>
+                                    <Show when={gap()?.direction === "down"}>
+                                      {renderExpandedBlock()}
+                                      {renderExpanderBar()}
+                                    </Show>
+                                    <pre
+                                      class="diff-hunk"
+                                      classList={{
+                                        "active-hunk": isActiveHunk(),
+                                        "is-split": effectiveMode() === "split",
                                       }}
-                                    </For>
-                                  </pre>
+                                      data-diff-hunk-id={hunkId()}
+                                      data-active-hunk={
+                                        isActiveHunk() ? "true" : undefined
+                                      }
+                                      data-origin={f.path + " " + h.header}
+                                      ref={(el) => {
+                                        const id = hunkId();
+                                        hunkEls.set(id, el);
+                                        onCleanup(() => {
+                                          if (hunkEls.get(id) === el) {
+                                            hunkEls.delete(id);
+                                          }
+                                        });
+                                      }}
+                                    >
+                                      <span class="muted diff-hunk-header">
+                                        {h.header}
+                                      </span>
+                                      {renderDiffLines(
+                                        () => h.lines,
+                                        h.header,
+                                        f.path,
+                                        d().spec_label,
+                                      )}
+                                    </pre>
+                                  </>
                                 );
                               }}
                             </For>

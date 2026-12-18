@@ -9,6 +9,7 @@ import type {
   HistoricalSessionEntry,
   HostSummary,
   JjDiffDocument,
+  JjFileLinesResponse,
   JobSummary,
   ProjectCandidateEntry,
   ResolveTranscriptPathsResponse,
@@ -336,6 +337,7 @@ export interface BridgeResponseMap {
   read_attachment: ReadAttachmentResponse;
   open_artifact_ticket: ArtifactSandboxTicket;
   get_jj_diff: JjDiffDocument;
+  get_jj_file_lines: JjFileLinesResponse;
   list_feedback_artifacts: FeedbackArtifactListResponse;
   submit_feedback_report: { submitted: true };
   put_client_store_entry: { saved: true };

@@ -3,8 +3,12 @@
 use std::path::Path;
 
 use pt_bridge::{
-    DiffFileStatus, DiffLineKind, JjDiffDocument, JjDiffFile, JjDiffHunk, JjDiffLine, JjDiffSpec,
+    DiffFileStatus, DiffLineKind, JjDiffDocument, JjDiffFile, JjDiffHunk, JjDiffLine, JjDiffSide,
+    JjDiffSpec, JjFileLinesResponse,
 };
+
+/// Maximum number of lines returned by a single `jj_file_lines` request.
+pub const MAX_JJ_FILE_LINES_PER_REQUEST: u32 = 200;
 
 use crate::env::{apply_augmented_path, resolve_executable, REMOTE_PATH_EXPORT_PREFIX};
 use crate::error::FleetError;
@@ -459,4 +463,192 @@ pub async fn get_jj_diff_remote(
         });
     }
     Ok(parse_git_unified_diff(spec_label(spec), &output.stdout))
+}
+
+fn validate_repo_rel_path(path: &str) -> Result<String, FleetError> {
+    let path = validate_operand(path, "file path")?;
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(FleetError::InvalidArgument(
+            "file path must be repository-relative".to_string(),
+        ));
+    }
+    let mut has_normal = false;
+    for component in Path::new(&path).components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::CurDir => {
+                return Err(FleetError::InvalidArgument(
+                    "file path must not contain traversal or absolute components".to_string(),
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(FleetError::InvalidArgument(
+            "file path must not be empty".to_string(),
+        ));
+    }
+    Ok(path)
+}
+
+fn resolve_file_show_rev(spec: &JjDiffSpec, side: JjDiffSide) -> Result<String, FleetError> {
+    match (spec, side) {
+        (JjDiffSpec::WorkingCopy, JjDiffSide::New) => Ok("@".to_string()),
+        (JjDiffSpec::WorkingCopy, JjDiffSide::Old) => Ok("@-".to_string()),
+        (JjDiffSpec::Revision { rev }, JjDiffSide::New) => validate_operand(rev, "revision"),
+        (JjDiffSpec::Revision { rev }, JjDiffSide::Old) => {
+            let valid = validate_operand(rev, "revision")?;
+            Ok(format!("parents({valid})"))
+        }
+        (JjDiffSpec::Range { to, .. }, JjDiffSide::New) => {
+            validate_operand(to, "range end revision")
+        }
+        (JjDiffSpec::Range { from, .. }, JjDiffSide::Old) => {
+            validate_operand(from, "range start revision")
+        }
+    }
+}
+
+fn build_file_show_args(
+    repo_cwd: &str,
+    spec: &JjDiffSpec,
+    side: JjDiffSide,
+    path: &str,
+) -> Result<(Vec<String>, String), FleetError> {
+    let repo = validate_operand(repo_cwd, "repository path")?;
+    let rev = resolve_file_show_rev(spec, side)?;
+    let rel_path = validate_repo_rel_path(path)?;
+    let args = vec![
+        "--no-pager".to_string(),
+        "-R".to_string(),
+        repo,
+        "file".to_string(),
+        "show".to_string(),
+        "-r".to_string(),
+        rev,
+        "--".to_string(),
+        rel_path.clone(),
+    ];
+    Ok((args, rel_path))
+}
+
+fn slice_file_lines(
+    path: String,
+    content: &str,
+    start_line: u32,
+    end_line: u32,
+) -> Result<JjFileLinesResponse, FleetError> {
+    if start_line == 0 || end_line == 0 || end_line < start_line {
+        return Err(FleetError::InvalidArgument(format!(
+            "invalid line range {start_line}..={end_line}"
+        )));
+    }
+    let all_lines: Vec<String> = content
+        .lines()
+        .map(|line| line.trim_end_matches('\r').to_string())
+        .collect();
+    let total_lines = u32::try_from(all_lines.len()).unwrap_or(u32::MAX);
+    if total_lines == 0 || start_line > total_lines {
+        return Ok(JjFileLinesResponse {
+            path,
+            start_line,
+            end_line: start_line.saturating_sub(1),
+            lines: Vec::new(),
+            total_lines,
+            truncated: false,
+            has_more: false,
+        });
+    }
+    let effective_end = start_line
+        .saturating_add(MAX_JJ_FILE_LINES_PER_REQUEST - 1)
+        .min(end_line);
+    let clamped_end = effective_end.min(total_lines);
+    let lines = all_lines[(start_line - 1) as usize..clamped_end as usize].to_vec();
+    let truncated = effective_end < end_line && clamped_end < total_lines;
+    let has_more = clamped_end < total_lines;
+    Ok(JjFileLinesResponse {
+        path,
+        start_line,
+        end_line: clamped_end,
+        lines,
+        total_lines,
+        truncated,
+        has_more,
+    })
+}
+
+/// Read a bounded 1-based inclusive line slice of a file via `jj file show`.
+pub async fn jj_file_lines(
+    repo_cwd: impl AsRef<Path>,
+    spec: &JjDiffSpec,
+    side: JjDiffSide,
+    path: &str,
+    start_line: u32,
+    end_line: u32,
+) -> Result<JjFileLinesResponse, FleetError> {
+    if start_line == 0 || end_line == 0 || end_line < start_line {
+        return Err(FleetError::InvalidArgument(format!(
+            "invalid line range {start_line}..={end_line}"
+        )));
+    }
+    let repo_path = repo_cwd.as_ref();
+    let repo_str = repo_path
+        .to_str()
+        .ok_or_else(|| FleetError::InvalidArgument("repository path is not UTF-8".to_string()))?;
+    let (args, rel_path) = build_file_show_args(repo_str, spec, side, path)?;
+    let jj_bin = resolve_executable(Path::new("jj"), "jj");
+    let mut command = tokio::process::Command::new(&jj_bin);
+    apply_augmented_path(&mut command);
+    let output = command
+        .args(&args)
+        .current_dir(repo_path)
+        .output()
+        .await
+        .map_err(|error| FleetError::Spawn(format!("jj: {error}")))?;
+    if !output.status.success() {
+        return Err(FleetError::CommandFailed {
+            command: format!("jj {}", args.join(" ")),
+            status: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    slice_file_lines(rel_path, &stdout, start_line, end_line)
+}
+
+/// Read a bounded 1-based inclusive line slice of a file on a remote host via [`SshRunner`].
+pub async fn jj_file_lines_remote(
+    runner: &dyn SshRunner,
+    alias: &str,
+    repo_cwd: &str,
+    spec: &JjDiffSpec,
+    side: JjDiffSide,
+    path: &str,
+    line_range: std::ops::RangeInclusive<u32>,
+) -> Result<JjFileLinesResponse, FleetError> {
+    let (start_line, end_line) = (*line_range.start(), *line_range.end());
+    if start_line == 0 || end_line == 0 || end_line < start_line {
+        return Err(FleetError::InvalidArgument(format!(
+            "invalid line range {start_line}..={end_line}"
+        )));
+    }
+    let (args, rel_path) = build_file_show_args(repo_cwd, spec, side, path)?;
+    let mut command = String::from(REMOTE_PATH_EXPORT_PREFIX);
+    command.push_str("jj");
+    for arg in &args {
+        command.push(' ');
+        command.push_str(&shell_quote(arg));
+    }
+    let output = runner.run_command(alias, &command).await?;
+    if output.status != Some(0) {
+        return Err(FleetError::CommandFailed {
+            command: format!("ssh {alias} jj file show"),
+            status: output.status,
+            stderr: output.stderr.trim().to_string(),
+        });
+    }
+    slice_file_lines(rel_path, &output.stdout, start_line, end_line)
 }

@@ -286,3 +286,220 @@ test("F1: diff file list with status & counts, click-to-scroll, collapse-all, n/
     await rm(runtimeDir, { recursive: true, force: true });
   }
 });
+
+test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallback, context expansion, and split commenting", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-f2-diff-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0f2dif-split-context",
+        "--title",
+        "F2 Split Diff",
+        "--scenario",
+        "file-tools",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    await nextLine(fixture, "pt-sim-fixture");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "F2 Split Diff", exact: true }).click();
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    await page.locator('[data-open-pane="jj"]').dblclick();
+    const diffPane = page.locator('[data-pane="jj"]');
+    const diffViewer = diffPane.locator("[data-diff-viewer]");
+    await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+
+    // 1. In a narrow docked sidebar (<600px), choosing Split auto-falls back to Unified.
+    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-preferred-mode", "split");
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+    await expect(diffViewer).toHaveAttribute("data-diff-narrow-fallback", "true");
+
+    // Maximizing the right sidebar gives Split view a wide readable container.
+    const zoomBtn = page.locator("[data-right-sidebar-zoom]");
+    await zoomBtn.click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+    await expect(diffViewer).toHaveAttribute("data-diff-narrow-fallback", "false");
+    await expect(diffPane.locator("[data-diff-split-table]").first()).toBeVisible();
+
+    // Reloading preserves both the maximized sidebar layout and Split preference.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "F2 Split Diff", exact: true }).click();
+    await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+    await expect(diffViewer).toHaveAttribute("data-diff-preferred-mode", "split");
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+
+    // 2. Context expansion in src/multi_hunk.ts via get_jj_file_lines.
+    // Collapse earlier small files so src/multi_hunk.ts sits directly below the toolbar & file list.
+    await diffPane.locator('[data-diff-file-toggle="src/added.ts"]').click();
+    await diffPane.locator('[data-diff-file-toggle="src/modified.ts"]').click();
+
+    const multiHunk = diffPane.locator('[data-diff-file="src/multi_hunk.ts"]');
+    await expect(multiHunk).toBeVisible();
+    await expect(multiHunk).not.toContainText("padA4");
+    await expect(multiHunk).not.toContainText("padB4");
+
+    // Expand the second gap first so f2-normal.png shows the toolbar toggle, Hunk 1,
+    // the visible "Show 8 more lines" bar for gap 1, Hunk 2, AND expanded context lines together.
+    const gap1Btn = multiHunk.locator('[data-diff-expand="src/multi_hunk.ts:1"]');
+    const gap2Btn = multiHunk.locator('[data-diff-expand="src/multi_hunk.ts:2"]');
+    await expect(gap1Btn).toContainText("Show 8 more lines");
+    await expect(gap2Btn).toContainText("Show 8 more lines");
+
+    await gap2Btn.click();
+    await expect(gap2Btn).toHaveCount(0);
+    await expect(multiHunk).toContainText("padB4");
+    await expect(multiHunk).toContainText("padB11");
+    const expandedGap2 = multiHunk.locator('[data-diff-expanded-context="src/multi_hunk.ts:2"]');
+    const splitGap2NewLines = await expandedGap2
+      .locator(".diff-split-cell.right")
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-diff-line")));
+    expect(splitGap2NewLines).toEqual(["21", "22", "23", "24", "25", "26", "27", "28"]);
+
+    // Optional Gate V evidence screenshot at normal width (1340x870):
+    // shows Unified | Split toggle, readable Split diff with expanded context, and visible "Show 8 more lines" bar.
+    const evidenceDir = process.env.PT_F2_EVIDENCE_DIR;
+    const scroller = diffPane.locator(".scroll.document");
+    if (evidenceDir) {
+      await mkdir(evidenceDir, { recursive: true });
+      await scroller.evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      await page.screenshot({ path: join(evidenceDir, "f2-normal.png") });
+    }
+
+    // Now expand the first gap as well and verify exact displayed data-diff-line numbers (lines 6..13).
+    await gap1Btn.click();
+    await expect(gap1Btn).toHaveCount(0);
+    await expect(multiHunk).toContainText("padA4");
+    await expect(multiHunk).toContainText("padA11");
+
+    const expandedGap1 = multiHunk.locator('[data-diff-expanded-context="src/multi_hunk.ts:1"]');
+    const splitGap1OldLines = await expandedGap1
+      .locator(".diff-split-cell.left")
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-diff-line")));
+    const splitGap1NewLines = await expandedGap1
+      .locator(".diff-split-cell.right")
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-diff-line")));
+    expect(splitGap1OldLines).toEqual(["6", "7", "8", "9", "10", "11", "12", "13"]);
+    expect(splitGap1NewLines).toEqual(["6", "7", "8", "9", "10", "11", "12", "13"]);
+
+    // 3. Per-line commenting in Side-by-Side mode: old (.del), new (.add), and expanded context line.
+    const commentForm = diffPane.locator("[data-diff-comment-form]");
+
+    const splitDelCell = multiHunk.locator(".diff-split-cell.del").first();
+    await splitDelCell.locator("[data-diff-comment-btn]").click({ force: true });
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Keep old constant documented");
+    await commentForm.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(commentForm).toHaveCount(0);
+
+    const splitAddCell = multiHunk.locator(".diff-split-cell.add").first();
+    await splitAddCell.locator("[data-diff-comment-btn]").click({ force: true });
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Verify new constant value");
+    await commentForm.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(commentForm).toHaveCount(0);
+
+    const splitExpandedCell = expandedGap1.locator(".diff-split-cell.right").first();
+    await expect(splitExpandedCell).toHaveAttribute("data-diff-line", "6");
+    await splitExpandedCell.locator("[data-diff-comment-btn]").click({ force: true });
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Check expanded split context");
+    await commentForm.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(commentForm).toHaveCount(0);
+
+    // Switch to Unified mode: verify expanded context line numbers and commenting on expanded context line.
+    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+    await expect(multiHunk).toContainText("padA4");
+    await expect(multiHunk).toContainText("padB4");
+    const unifiedGap1Lines = await expandedGap1
+      .locator(".diff-line.ctx")
+      .evaluateAll((els) => els.map((el) => el.getAttribute("data-diff-line")));
+    expect(unifiedGap1Lines).toEqual(["6", "7", "8", "9", "10", "11", "12", "13"]);
+
+    const unifiedExpandedLine = expandedGap1.locator(".diff-line.ctx").first();
+    await unifiedExpandedLine.locator("[data-diff-comment-btn]").click({ force: true });
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Check expanded unified context");
+    await commentForm.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(commentForm).toHaveCount(0);
+
+    // Switch back to Split and unmaximize right sidebar to verify all 4 reference chips in the composer.
+    await diffPane.locator('[data-diff-mode-btn="split"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+    await zoomBtn.click();
+
+    const chips = composer.locator(".chip");
+    await expect(chips).toHaveCount(4);
+    await expect(chips.nth(0)).toContainText("src/multi_hunk.ts");
+    await expect(chips.nth(0)).toContainText("old L");
+    await expect(chips.nth(1)).toContainText("src/multi_hunk.ts");
+    await expect(chips.nth(1)).toContainText("new L");
+    await expect(chips.nth(2)).toContainText("src/multi_hunk.ts");
+    await expect(chips.nth(2)).toContainText("new L6");
+    await expect(chips.nth(3)).toContainText("src/multi_hunk.ts");
+    await expect(chips.nth(3)).toContainText("ctx L6");
+
+    // 4. Narrow width (760x520) automatically falls back to Unified while preserving Split preference.
+    await page.setViewportSize({ width: 760, height: 520 });
+    await expect(diffViewer).toHaveAttribute("data-diff-preferred-mode", "split");
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+    await expect(diffViewer).toHaveAttribute("data-diff-narrow-fallback", "true");
+    await expect(diffPane.locator("[data-diff-split-table]")).toHaveCount(0);
+    await expect(multiHunk).toContainText("padA4");
+
+    if (evidenceDir) {
+      await scroller.evaluate((el) => {
+        el.scrollTop = 65;
+      });
+      await page.screenshot({ path: join(evidenceDir, "f2-narrow.png") });
+    }
+
+    // Widening back and maximizing restores Split mode automatically.
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await zoomBtn.click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+    await expect(diffViewer).toHaveAttribute("data-diff-narrow-fallback", "false");
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
