@@ -160,15 +160,24 @@ export async function connect(
     }
   };
   ws.onclose = () => {
-    for (const r of pending.values())
-      r.fail(Error("Bridge disconnected. Check session before retrying."));
-    for (const [id, entry] of streamHandlers.entries()) {
+    for (const r of Array.from(pending.values())) {
+      try {
+        r.fail(Error("Bridge disconnected. Check session before retrying."));
+      } catch {
+        // Isolate pending RPC failure handling so stream cleanup and bridge failure still run.
+      }
+    }
+    for (const [id, entry] of Array.from(streamHandlers.entries())) {
       streamHandlers.delete(id);
-      entry.handle({
-        kind: "closed",
-        seq: entry.lastSeq + 1,
-        reason: "bridge_disconnected",
-      });
+      try {
+        entry.handle({
+          kind: "closed",
+          seq: entry.lastSeq + 1,
+          reason: "bridge_disconnected",
+        });
+      } catch {
+        // Isolate subscriber errors so remaining streams and bridge failure still run.
+      }
     }
     failure("Bridge disconnected. Reload to reconnect.");
   };
