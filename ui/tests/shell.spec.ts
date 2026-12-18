@@ -561,3 +561,72 @@ test("Meta+Digit1-9 and Alt+ArrowLeft/Right are reserved across registry, overri
   await expect(p.getByRole("dialog")).toContainText("Search sessions");
   await p.keyboard.press("Escape");
 });
+
+test("Alt+ArrowLeft/Right route through back/forward command handlers and respect editable targets", async ({
+  page: p,
+}) => {
+  const initialSession = (
+    await p.locator(".session.chosen").textContent()
+  )?.trim();
+  expect(initialSession).toBeTruthy();
+
+  // Navigate to a second session so back/forward history is populated.
+  await p.getByText("Linux runner").click();
+  await expect(p.locator(".session.chosen")).toContainText("Linux runner");
+
+  // Register replacement handlers for back and forward.
+  await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    const calls: string[] = [];
+    const dispose = keys.registerCommandHandlers({
+      back: () => calls.push("back"),
+      forward: () => calls.push("forward"),
+    });
+    const w = window as unknown as {
+      __navCalls?: string[];
+      __disposeNav?: () => void;
+    };
+    w.__navCalls = calls;
+    w.__disposeNav = dispose;
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  });
+
+  // Outside an editable target, Alt+ArrowLeft/Right invoke the replacement handlers.
+  await p.keyboard.press("Alt+ArrowLeft");
+  await p.keyboard.press("Alt+ArrowRight");
+  expect(
+    await p.evaluate(
+      () => (window as unknown as { __navCalls?: string[] }).__navCalls,
+    ),
+  ).toEqual(["back", "forward"]);
+  await expect(p.locator(".session.chosen")).toContainText("Linux runner");
+
+  // Inside an editable target, Alt+ArrowLeft/Right do NOT invoke the handlers.
+  const composer = p.locator("textarea").first();
+  await expect(composer).toBeVisible();
+  await composer.focus();
+  await p.keyboard.press("Alt+ArrowLeft");
+  await p.keyboard.press("Alt+ArrowRight");
+  expect(
+    await p.evaluate(
+      () => (window as unknown as { __navCalls?: string[] }).__navCalls,
+    ),
+  ).toEqual(["back", "forward"]);
+
+  // Disposing the replacement restores default back/forward navigation.
+  await p.evaluate(() => {
+    const w = window as unknown as { __disposeNav?: () => void };
+    w.__disposeNav?.();
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  });
+
+  await p.keyboard.press("Alt+ArrowLeft");
+  await expect(p.locator(".session.chosen")).not.toContainText("Linux runner");
+  await p.keyboard.press("Alt+ArrowRight");
+  await expect(p.locator(".session.chosen")).toContainText("Linux runner");
+});

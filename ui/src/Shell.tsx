@@ -1126,8 +1126,15 @@ export function Shell(p: {
       (e.code === "ArrowLeft" || e.code === "ArrowRight") &&
       !inEditable
     ) {
-      e.preventDefault();
-      navigate(e.code === "ArrowLeft" ? -1 : 1);
+      if (
+        !e.repeat &&
+        executeCommand(
+          e.code === "ArrowLeft" ? "back" : "forward",
+          commandContext(e),
+        )
+      ) {
+        e.preventDefault();
+      }
       return;
     }
     if (
