@@ -1944,8 +1944,11 @@ input.jj-rev-input,
   }
 }
 
-/* File tree, read-only file viewer & inline image viewer (Slice C2) */
-.file-tree-pane, .file-viewer, .image-viewer { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+/* File tree, read-only file viewer, inline image viewer & isolated artifact viewer */
+.file-tree-pane, .file-viewer, .image-viewer, .artifact-viewer { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.artifact-viewer iframe { flex: 1; min-height: 0; width: 100%; border: 0; }
+.artifact-toggle-btn, .artifact-refresh-btn { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; font-size: 11.5px; white-space: nowrap; }
+.artifact-toggle-btn svg, .artifact-refresh-btn svg { width: 12px; height: 12px; }
 .file-bar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--rail); min-width: 0; }
 .file-path { flex: 1 1 80px; min-width: 0; font-size: 12px; color: var(--fg); }
 .file-alts { position: relative; flex: none; }

@@ -22,7 +22,7 @@ import type {
 } from "./bridge-contract";
 import { Transcript, Markdown, Json } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
-import { RefreshCw, Save, Square, X } from "lucide-solid";
+import { Code2, Eye, RefreshCw, Save, Square, X } from "lucide-solid";
 import { FileTree, fsTarget } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 import {
@@ -39,6 +39,30 @@ export type DocumentProps = {
   client: Live;
   api?: () => WorkbenchActions;
 };
+
+export function isHtmlRelPath(relPath: string): boolean {
+  return /\.(?:html?|xhtml)$/i.test(relPath);
+}
+
+const [htmlSourceMode, setHtmlSourceModeMap] = createSignal<
+  Record<string, boolean>
+>({});
+
+export function setHtmlSourceMode(
+  sessionKey: string,
+  paneId: string,
+  source: boolean,
+) {
+  const key = `${sessionKey}\0${paneId}`;
+  setHtmlSourceModeMap((prev) => {
+    if (!!prev[key] === source) return prev;
+    if (!source) {
+      const { [key]: _, ...rest } = prev;
+      return rest;
+    }
+    return { ...prev, [key]: true };
+  });
+}
 
 type FileJumpTarget = { line: number; seq: number };
 const [fileJumpMap, setFileJumpMap] = createSignal<
@@ -954,16 +978,44 @@ function Job(p: DocumentProps) {
   );
 }
 
-function Artifact(p: DocumentProps) {
+function Artifact(
+  p: DocumentProps & { relPath?: string; onViewSource?: () => void },
+) {
   let frameEl: HTMLIFrameElement | undefined;
-  const scrollKey = `${p.view.session_key}\0${p.pane.id}`;
-  const a = p.view.attached,
-    f = a.artifacts.find((x) => "file:" + x.artifact_key === p.pane.id),
-    s = a.surfaces.find(
+  const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
+  const attachedFile = () =>
+    p.view.attached.artifacts.find((x) => "file:" + x.artifact_key === p.pane.id);
+  const attachedSurface = () =>
+    p.view.attached.surfaces.find(
       (x) => "surface:" + x.plugin + ":" + x.surface_id === p.pane.id,
     );
-  const [ticket, { refetch }] = createResource(async () => {
-    if (!s && !f) throw Error("Artifact unavailable");
+  const artifactPath = () => p.relPath ?? attachedFile()?.path ?? "";
+  const sourceRelPath = () => {
+    if (p.relPath) return p.relPath;
+    const raw = attachedFile()?.path;
+    if (!raw || !isHtmlRelPath(raw)) return null;
+    const projectPath = (
+      p.view.header.project_cwd ||
+      p.view.header.cwd ||
+      p.client.summary(p.view.session_key)?.project_path ||
+      ""
+    ).replace(/\/+$/, "");
+    if (!raw.startsWith("/")) return raw.replace(/^\.\//, "");
+    if (projectPath && raw.startsWith(`${projectPath}/`)) {
+      return raw.slice(projectPath.length + 1);
+    }
+    return null;
+  };
+  const targetKey = () => {
+    const s = attachedSurface();
+    if (s) return `surface:${s.plugin}:${s.surface_id}:${s.http_path}`;
+    const path = artifactPath();
+    return path ? `file:${path}` : null;
+  };
+  const [ticket, { refetch }] = createResource(targetKey, async () => {
+    const s = attachedSurface();
+    const path = artifactPath();
+    if (!s && !path) throw Error("Artifact unavailable");
     const target = s
       ? {
           kind: "plugin_surface" as const,
@@ -971,7 +1023,7 @@ function Artifact(p: DocumentProps) {
           surface_id: s.surface_id,
           http_path: s.http_path,
         }
-      : { kind: "file" as const, path: f!.path };
+      : { kind: "file" as const, path };
     const t = await p.client.call({
       type: "open_artifact_ticket",
       session_key: p.view.session_key,
@@ -997,26 +1049,69 @@ function Artifact(p: DocumentProps) {
         frameEl.dataset.nonce &&
         e.data.frame_nonce === frameEl.dataset.nonce
       ) {
+        const key = scrollKey();
         const top = Number(e.data.top) || 0;
-        savedPaneScroll.set(scrollKey, {
+        savedPaneScroll.set(key, {
           top,
           follow: !!e.data.follow,
         });
-        notifyPaneScroll(scrollKey, top);
+        notifyPaneScroll(key, top);
       }
     };
     window.addEventListener("message", onMessage);
     onCleanup(() => window.removeEventListener("message", onMessage));
   });
+  const canViewSource = () =>
+    !!p.onViewSource || (!!sourceRelPath() && !!p.api);
+  function handleViewSource() {
+    if (p.onViewSource) {
+      p.onViewSource();
+      return;
+    }
+    const rel = sourceRelPath();
+    if (rel && p.api) {
+      p.api().openFile(rel, { line: 1 });
+    }
+  }
   return (
-    <>
-      <button onClick={() => refetch()}>
-        <RefreshCw />
-        Refresh
-      </button>
+    <div
+      class="artifact-viewer"
+      data-artifact-viewer
+      data-artifact-path={artifactPath() || undefined}
+    >
+      <div class="file-bar artifact-bar">
+        <span
+          class="file-path mono truncate"
+          title={artifactPath() || p.pane.title}
+        >
+          {artifactPath() || p.pane.title}
+        </span>
+        <Show when={canViewSource()}>
+          <button
+            type="button"
+            class="artifact-toggle-btn"
+            data-artifact-view-source
+            title="View HTML source in editor"
+            onClick={handleViewSource}
+          >
+            <Code2 />
+            <span>View source</span>
+          </button>
+        </Show>
+        <button
+          type="button"
+          class="artifact-refresh-btn"
+          data-artifact-refresh
+          title="Refresh artifact from disk"
+          onClick={() => void refetch()}
+        >
+          <RefreshCw />
+          <span>Refresh</span>
+        </button>
+      </div>
       <Show
         when={!ticket.error}
-        fallback={<p class="error">{String(ticket.error)}</p>}
+        fallback={<p class="error fs-notice">{String(ticket.error)}</p>}
       >
         <Show when={ticket()}>
           {(t) => (
@@ -1026,10 +1121,11 @@ function Artifact(p: DocumentProps) {
               sandbox="allow-scripts"
               referrerpolicy="no-referrer"
               class="fill"
+              data-artifact-frame
               data-nonce={t().frame_nonce}
               src={t().sandbox_url}
               onLoad={() => {
-                const saved = savedPaneScroll.get(scrollKey);
+                const saved = savedPaneScroll.get(scrollKey());
                 if (saved && saved.top > 0) {
                   frameEl?.contentWindow?.postMessage(
                     {
@@ -1040,12 +1136,22 @@ function Artifact(p: DocumentProps) {
                     "*",
                   );
                 }
+                if (document.body.classList.contains("pointing")) {
+                  frameEl?.contentWindow?.postMessage(
+                    {
+                      kind: "pt_point_mode",
+                      enabled: true,
+                      frame_nonce: t().frame_nonce,
+                    },
+                    "*",
+                  );
+                }
               }}
             />
           )}
         </Show>
       </Show>
-    </>
+    </div>
   );
 }
 
@@ -1161,7 +1267,9 @@ function RetainedDiffPreviewView(p: { preview: DiffPreviewSummary }) {
   );
 }
 
-function FileViewer(p: DocumentProps & { relPath: string }) {
+function FileViewer(
+  p: DocumentProps & { relPath: string; onPreviewArtifact?: () => void },
+) {
   const [editorHandle, setEditorHandle] = createSignal<
     CodeEditorHandle | undefined
   >(undefined);
@@ -1666,6 +1774,18 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
               Go
             </button>
           </form>
+          <Show when={p.onPreviewArtifact}>
+            <button
+              type="button"
+              class="artifact-toggle-btn"
+              data-artifact-preview
+              title="Preview isolated HTML artifact"
+              onClick={() => p.onPreviewArtifact?.()}
+            >
+              <Eye />
+              <span>Preview artifact</span>
+            </button>
+          </Show>
           <button
             type="button"
             class="file-save-btn"
@@ -1889,6 +2009,40 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   );
 }
 
+function HtmlArtifactPane(p: DocumentProps & { relPath: string }) {
+  const key = () => `${p.view.session_key}\0${p.pane.id}`;
+  const isSource = () => !!htmlSourceMode()[key()];
+  const isMissing = () => {
+    const res = fileResolutionMap()[key()];
+    return !!res && !res.best;
+  };
+  const canPreview = () => !isMissing() && !p.client.isDraft(p.view.session_key);
+  return (
+    <Show
+      when={!isSource() && canPreview()}
+      fallback={
+        <FileViewer
+          {...p}
+          relPath={p.relPath}
+          onPreviewArtifact={
+            canPreview()
+              ? () => setHtmlSourceMode(p.view.session_key, p.pane.id, false)
+              : undefined
+          }
+        />
+      }
+    >
+      <Artifact
+        {...p}
+        relPath={p.relPath}
+        onViewSource={() =>
+          setHtmlSourceMode(p.view.session_key, p.pane.id, true)
+        }
+      />
+    </Show>
+  );
+}
+
 export function Document(p: DocumentProps) {
   switch (p.pane.kind) {
     case "plan":
@@ -1902,6 +2056,9 @@ export function Document(p: DocumentProps) {
       return <Diff {...p} />;
     case "surface":
     case "artifact":
+      if (p.pane.id.startsWith("fs:")) {
+        return <HtmlArtifactPane {...p} relPath={p.pane.id.slice(3)} />;
+      }
       return <Artifact {...p} />;
     case "file": {
       if (p.pane.id === "files") {
@@ -1915,6 +2072,9 @@ export function Document(p: DocumentProps) {
       }
       if (p.pane.id.startsWith("fs:")) {
         const relPath = p.pane.id.slice(3);
+        if (isHtmlRelPath(relPath)) {
+          return <HtmlArtifactPane {...p} relPath={relPath} />;
+        }
         const isMissing = () => {
           const res = fileResolutionMap()[`${p.view.session_key}\0${p.pane.id}`];
           return !!res && !res.best;

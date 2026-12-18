@@ -28,11 +28,13 @@ import {
 } from "./model";
 import {
   clearFileBuffer,
+  isHtmlRelPath,
   isTabDirty,
   saveFileBuffer,
   seedPaneScroll,
   setFileJumpLine,
   setFileResolution,
+  setHtmlSourceMode,
   subscribePaneScroll,
 } from "./Documents";
 import {
@@ -238,14 +240,17 @@ export function Workbench(p: {
       }
     } else if (
       (pane.title && existing.title !== pane.title) ||
+      existing.kind !== paneKindToTabKind(pane.kind) ||
       (pin && existing.preview)
     ) {
+      const nextKind = paneKindToTabKind(pane.kind);
       setTabs(
         cur.map((t) => {
           if (t.id !== pane.id) return t;
           const { preview: _, ...rest } = t;
           return {
             ...rest,
+            kind: nextKind,
             title: pane.title || t.title,
             ...(!pin && t.preview ? { preview: true } : {}),
           };
@@ -285,7 +290,17 @@ export function Workbench(p: {
     if (opts?.line && opts.line > 0) {
       setFileJumpLine(sessionId, id, opts.line);
     }
-    openPane({ id, kind: "file", title }, { pin: opts?.pin });
+    const isMissing = !!opts?.resolution && !opts.resolution.best;
+    const isHtml = isHtmlRelPath(clean);
+    const openAsArtifact =
+      isHtml && !isMissing && !opts?.line && !sessionId.startsWith("new:");
+    if (isHtml) {
+      setHtmlSourceMode(sessionId, id, !openAsArtifact);
+    }
+    openPane(
+      { id, kind: openAsArtifact ? "artifact" : "file", title },
+      { pin: opts?.pin },
+    );
   }
 
   function pinTab(tabId: string) {

@@ -920,3 +920,240 @@ fn hex_value(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("pt-sandbox-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn spawn_test_sandbox() -> (String, SandboxState, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = SandboxState::new(port);
+        let ctx = SandboxContext {
+            tickets: state.tickets(),
+            core: Weak::new(),
+        };
+        let handle = tokio::spawn(serve(listener, ctx));
+        (format!("http://127.0.0.1:{port}"), state, handle)
+    }
+
+    fn html_ticket(policy: LocalFilePolicy, overlay: bool) -> TicketState {
+        TicketState {
+            frame_nonce: "nonce-test".to_string(),
+            enable_pointing_overlay: overlay,
+            target: TicketTarget::File {
+                payload: FilePayload::Local(policy),
+                layout: FileLayout::Html,
+            },
+        }
+    }
+
+    fn assert_security_headers(headers: &reqwest::header::HeaderMap) {
+        let csp = headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("CSP header");
+        for directive in [
+            "default-src 'none'",
+            "connect-src 'none'",
+            "form-action 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+        ] {
+            assert!(csp.contains(directive), "missing {directive} in {csp}");
+        }
+        assert_eq!(headers.get(header::REFERRER_POLICY).unwrap(), "no-referrer");
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    }
+
+    #[tokio::test]
+    async fn containment_allows_repo_workspace_and_scratch_with_fresh_reads() {
+        let tmp = TestDir::new();
+        let project = tmp.path().join("project");
+        let ws_a = project.join(".workspaces/a");
+        let sessions_v1 = tmp.path().join("data/sessions-v1");
+        let scratch = sessions_v1.join("sid-1/scratch");
+        let state_dir = tmp.path().join("state");
+        for dir in [&ws_a, &scratch, &state_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let root_html = project.join("artifact.html");
+        let ws_html = ws_a.join("artifact.html");
+        let scratch_html = scratch.join("report.html");
+        std::fs::write(&root_html, "<html><body><h1>Root v1</h1></body></html>").unwrap();
+        std::fs::write(&ws_html, "<html><body><h1>Workspace A</h1></body></html>").unwrap();
+        std::fs::write(ws_a.join("style.css"), "body { color: #111; }").unwrap();
+        std::fs::write(&scratch_html, "<html><body><h1>Scratch</h1></body></html>").unwrap();
+
+        let c_project = std::fs::canonicalize(&project).unwrap();
+        let c_ws_a = std::fs::canonicalize(&ws_a).unwrap();
+        let c_scratch = std::fs::canonicalize(&scratch).unwrap();
+        let deny = vec![
+            std::fs::canonicalize(&state_dir).unwrap(),
+            std::fs::canonicalize(&sessions_v1).unwrap(),
+        ];
+        let main_roots = vec![c_project.clone(), c_scratch.clone()];
+        let mk = |path, sub_root, overlay| {
+            html_ticket(
+                LocalFilePolicy {
+                    path,
+                    main_roots: main_roots.clone(),
+                    subasset_roots: vec![sub_root],
+                    deny_prefixes: deny.clone(),
+                    scratch_root: Some(c_scratch.clone()),
+                },
+                overlay,
+            )
+        };
+
+        let (base, state, handle) = spawn_test_sandbox().await;
+        state.insert("t-root".into(), mk(root_html.clone(), c_project, true));
+        state.insert("t-ws".into(), mk(ws_html, c_ws_a, true));
+        state.insert("t-scratch".into(), mk(scratch_html, c_scratch.clone(), false));
+
+        let client = reqwest::Client::new();
+
+        // 1. Repo root artifact + CSP/security headers + pointing script injection
+        let res = client.get(format!("{base}/sandbox/t-root/index.html")).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_security_headers(res.headers());
+        let body = res.text().await.unwrap();
+        assert!(body.contains("Root v1") && body.contains("pt_sandbox_point"));
+
+        // 2. Editing on disk reflects immediately on next fetch
+        std::fs::write(&root_html, "<html><body><h1>Root v2</h1></body></html>").unwrap();
+        let body2 = client.get(format!("{base}/sandbox/t-root/index.html")).send().await.unwrap().text().await.unwrap();
+        assert!(body2.contains("Root v2"));
+
+        // 3. .workspaces/a artifact and relative subasset
+        let ws_res = client.get(format!("{base}/sandbox/t-ws/index.html")).send().await.unwrap();
+        assert_eq!(ws_res.status(), StatusCode::OK);
+        assert_security_headers(ws_res.headers());
+        assert!(ws_res.text().await.unwrap().contains("Workspace A"));
+
+        let css_res = client.get(format!("{base}/sandbox/t-ws/style.css")).send().await.unwrap();
+        assert_eq!(css_res.status(), StatusCode::OK);
+        assert_security_headers(css_res.headers());
+        assert!(css_res.text().await.unwrap().contains("color: #111"));
+
+        // 4. Scratch artifact allowed even though sessions-v1 is in deny_prefixes
+        let sc_res = client.get(format!("{base}/sandbox/t-scratch/index.html")).send().await.unwrap();
+        assert_eq!(sc_res.status(), StatusCode::OK);
+        assert_security_headers(sc_res.headers());
+        let sc_body = sc_res.text().await.unwrap();
+        assert!(sc_body.contains("Scratch") && !sc_body.contains("pt_sandbox_point"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn containment_rejects_traversal_symlinks_outside_roots_and_credentials() {
+        let tmp = TestDir::new();
+        let project = tmp.path().join("project");
+        let ws_a = project.join(".workspaces/a");
+        let sessions_v1 = tmp.path().join("data/sessions-v1");
+        let scratch = sessions_v1.join("sid-1/scratch");
+        let other_session = sessions_v1.join("sid-2");
+        let state_dir = tmp.path().join("state");
+        let outside = tmp.path().join("outside");
+        for dir in [&ws_a, &scratch, &other_session, &state_dir, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let outside_html = outside.join("secret.html");
+        let outside_txt = outside.join("secret.txt");
+        std::fs::write(&outside_html, "<html><body>TOP SECRET</body></html>").unwrap();
+        std::fs::write(&outside_txt, "SECRET_TOKEN").unwrap();
+        std::fs::write(project.join("root-secret.txt"), "ROOT_ONLY").unwrap();
+        std::fs::write(project.join("credential.json"), r#"{"token":"x"}"#).unwrap();
+        std::fs::write(other_session.join("log.jsonl"), "{}\n").unwrap();
+
+        let ws_html = ws_a.join("artifact.html");
+        std::fs::write(&ws_html, "<html><body>ok</body></html>").unwrap();
+
+        // Symlinks attempting to escape allowed roots
+        let root_escape_link = project.join("escape.html");
+        symlink(&outside_html, &root_escape_link).unwrap();
+        let ws_escape_link = ws_a.join("escape.html");
+        symlink(&outside_html, &ws_escape_link).unwrap();
+        symlink(&outside_txt, ws_a.join("leak.txt")).unwrap();
+
+        let c_project = std::fs::canonicalize(&project).unwrap();
+        let c_ws_a = std::fs::canonicalize(&ws_a).unwrap();
+        let c_scratch = std::fs::canonicalize(&scratch).unwrap();
+        let deny = vec![
+            std::fs::canonicalize(&state_dir).unwrap(),
+            std::fs::canonicalize(&sessions_v1).unwrap(),
+        ];
+        let main_roots = vec![c_project.clone(), c_scratch.clone()];
+        let mk_policy = |path, sub_root| LocalFilePolicy {
+            path,
+            main_roots: main_roots.clone(),
+            subasset_roots: vec![sub_root],
+            deny_prefixes: deny.clone(),
+            scratch_root: Some(c_scratch.clone()),
+        };
+
+        let ws_policy = mk_policy(ws_html, c_ws_a.clone());
+        assert!(matches!(
+            resolve_subasset(&ws_policy, "../../root-secret.txt"),
+            Err(SubassetError::Denied)
+        ));
+        assert!(matches!(
+            resolve_subasset(&ws_policy, "..\\..\\root-secret.txt"),
+            Err(SubassetError::Denied)
+        ));
+
+        let (base, state, handle) = spawn_test_sandbox().await;
+        state.insert("t-ws".into(), html_ticket(ws_policy, true));
+        state.insert("t-root-symlink".into(), html_ticket(mk_policy(root_escape_link, c_project.clone()), true));
+        state.insert("t-ws-symlink".into(), html_ticket(mk_policy(ws_escape_link, c_ws_a), true));
+        state.insert("t-outside".into(), html_ticket(mk_policy(outside_html, c_project.clone()), true));
+        state.insert("t-other-session".into(), html_ticket(mk_policy(other_session.join("log.jsonl"), c_project.clone()), true));
+        state.insert("t-cred".into(), html_ticket(mk_policy(project.join("credential.json"), c_project), true));
+
+        let client = reqwest::Client::new();
+
+        // Encoded traversal (`..%2f`) and symlink subasset escape must be 403 Forbidden
+        for sub in ["..%2f..%2froot-secret.txt", "leak.txt"] {
+            let res = client.get(format!("{base}/sandbox/t-ws/{sub}")).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "expected 403 for {sub}");
+            assert_security_headers(res.headers());
+        }
+
+        // Main file symlink escapes, outside root, other session, and credential.json must all be 403
+        for ticket in ["t-root-symlink", "t-ws-symlink", "t-outside", "t-other-session", "t-cred"] {
+            let res = client.get(format!("{base}/sandbox/{ticket}/index.html")).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "expected 403 for {ticket}");
+            assert_security_headers(res.headers());
+        }
+
+        // Unknown ticket must be 404 with security headers
+        let unknown = client.get(format!("{base}/sandbox/no-such-ticket/index.html")).send().await.unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_security_headers(unknown.headers());
+
+        handle.abort();
+    }
+}
