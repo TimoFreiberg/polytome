@@ -83,3 +83,145 @@ test("switch session via fuzzy search and persist shortcut", async ({
   await p.keyboard.press("Alt+KeyS");
   await expect(p.getByRole("dialog")).toBeVisible();
 });
+test("duplicate-binding guard rejects conflicts in UI, persistence, and registry", async ({
+  page: p,
+}) => {
+  // 1. UI Shortcuts modal rejects rebinding to an already-bound chord.
+  await p.keyboard.press("Meta+Slash");
+  await expect(p.getByRole("dialog")).toContainText("Shortcuts");
+  await p.locator('[data-command-id="search"]').click();
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await p.keyboard.press("Meta+KeyP");
+  await expect(p.locator("[data-shortcut-error]")).toContainText(
+    "Open project",
+  );
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText(
+    "Press shortcut…",
+  );
+  await p.keyboard.press("Escape");
+
+  // Original bindings remain intact after rejected duplicate rebind.
+  await p.keyboard.press("Meta+KeyP");
+  await expect(p.getByRole("dialog")).toContainText("Open project");
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("Meta+KeyK");
+  await expect(p.getByRole("dialog")).toContainText("Search sessions");
+  await p.keyboard.press("Escape");
+
+  // 2. Persisted duplicate bindings in localStorage sanitize back to defaults.
+  await p.evaluate(() => {
+    localStorage.setItem(
+      "keys.bindings.v1",
+      JSON.stringify({ search: "Meta+KeyP", projectPicker: "Meta+KeyP" }),
+    );
+  });
+  await p.reload();
+  await p.keyboard.press("Meta+Slash");
+  await expect(p.locator('[data-command-id="search"] kbd')).toHaveText("⌘K");
+  await expect(p.locator('[data-command-id="projectPicker"] kbd')).toHaveText(
+    "⌘P",
+  );
+  await p.keyboard.press("Escape");
+
+  // 3. Registry-level duplicate-binding guards and dynamic command lifecycle.
+  const registryResult = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    const builtinConflicts = keys.findDuplicateBindings(keys.BUILTIN_COMMANDS);
+
+    let assertThrew = false;
+    try {
+      keys.assertUniqueDefaultBindings([
+        { id: "a", defaultKeys: ["Meta+KeyK"] },
+        { id: "b", defaultKeys: ["Meta+KeyK"] },
+      ]);
+    } catch {
+      assertThrew = true;
+    }
+
+    let registerDupKeyThrew = false;
+    try {
+      keys.registerCommand({
+        id: "test.dupKey",
+        title: "Dup key",
+        category: "General",
+        defaultKeys: ["Meta+KeyK"],
+      });
+    } catch {
+      registerDupKeyThrew = true;
+    }
+
+    let ran = 0;
+    const dispose = keys.registerCommand({
+      id: "test.custom",
+      title: "Custom test command",
+      category: "General",
+      defaultKeys: ["Alt+Shift+KeyQ"],
+      handler: () => {
+        ran += 1;
+      },
+    });
+
+    let registerDupIdThrew = false;
+    try {
+      keys.registerCommand({
+        id: "test.custom",
+        title: "Dup id",
+        category: "General",
+        defaultKeys: ["Alt+Shift+KeyW"],
+      });
+    } catch {
+      registerDupIdThrew = true;
+    }
+
+    const listedBefore = keys
+      .listCommands()
+      .some((c) => c.id === "test.custom");
+    const rebindAgainstDynamic = keys.rebind("search", "Alt+Shift+KeyQ");
+    const conflictId = keys.findBindingConflict("search", "Meta+KeyP");
+    const rebindAgainstBuiltin = keys.rebind("search", "Meta+KeyP");
+    const executed = keys.executeCommand("test.custom", {
+      hasSession: true,
+      inEditable: false,
+      modalOpen: false,
+    });
+
+    keys.applyKeyOverrides({ search: ["Meta+KeyP"] });
+    const searchAfterCollidingOverride = keys.binding("search");
+
+    dispose();
+    const listedAfter = keys.listCommands().some((c) => c.id === "test.custom");
+
+    return {
+      builtinConflicts: builtinConflicts.length,
+      assertThrew,
+      registerDupKeyThrew,
+      registerDupIdThrew,
+      listedBefore,
+      listedAfter,
+      rebindAgainstDynamic,
+      conflictId,
+      rebindAgainstBuiltin,
+      executed,
+      ran,
+      searchAfterCollidingOverride,
+    };
+  });
+
+  expect(registryResult).toEqual({
+    builtinConflicts: 0,
+    assertThrew: true,
+    registerDupKeyThrew: true,
+    registerDupIdThrew: true,
+    listedBefore: true,
+    listedAfter: false,
+    rebindAgainstDynamic: false,
+    conflictId: "projectPicker",
+    rebindAgainstBuiltin: false,
+    executed: true,
+    ran: 1,
+    searchAfterCollidingOverride: "Meta+KeyK",
+  });
+});

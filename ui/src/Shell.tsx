@@ -40,12 +40,18 @@ import type {
 import {
   binding,
   pretty,
-  defaults,
   chordOf,
   rebind,
   resetKeys,
-  keyAction,
+  listCommands,
+  getCommand,
+  findBindingConflict,
+  registerCommandHandlers,
+  executeCommand,
+  dispatchCommandKey,
+  isEditableTarget,
   type Action,
+  type CommandContext,
 } from "./keys";
 import {
   type Client,
@@ -150,6 +156,7 @@ export function Shell(p: {
   const [modal, setModal] = createSignal(""),
     [query, search] = createSignal(""),
     [record, setRecord] = createSignal<Action>(),
+    [recordError, setRecordError] = createSignal(""),
     [pending, stop] = createSignal(""),
     [alert, notify] = createSignal(""),
     [undo, allow] = createSignal(""),
@@ -395,6 +402,7 @@ export function Shell(p: {
     }
     setModal(t);
     setRecord(undefined);
+    setRecordError("");
     search("");
     setModalKbdIdx(0);
     setHostNote("");
@@ -992,63 +1000,18 @@ export function Shell(p: {
       });
     });
   });
+  function commandContext(event?: KeyboardEvent): CommandContext {
+    return {
+      hasSession: !!current(),
+      inEditable: isEditableTarget(
+        event ? event.target : document.activeElement,
+      ),
+      modalOpen: !!modal(),
+      event,
+    };
+  }
   function act(a: Action) {
-    if (a === "search") return dialog("Search sessions");
-    if (a === "projectPicker") return dialog("Open project");
-    if (a === "shortcuts") return dialog("Shortcuts");
-    if (a === "restoreArchived") {
-      const newest = c.archived()[0];
-      if (!newest) {
-        note("No recently archived sessions");
-        return;
-      }
-      return void restore(newest.id);
-    }
-    if (a === "newSession") {
-      const dest = destinationFromSession(current());
-      if (!dest) return dialog("Open project");
-      return startConversationInProject(dest);
-    }
-    if (a === "toggleSidebar") return toggle(!side());
-    const x = current();
-    if (!x) return;
-    if (a === "archive") return archive(x);
-    if (a === "back" || a === "forward") {
-      navigate(a === "back" ? -1 : 1);
-      return;
-    }
-    if (a === "prevSession" || a === "nextSession") {
-      const list = visibleSessions();
-      if (!list.length) return;
-      const idx = list.findIndex((r) => r.id === x.id);
-      const delta = a === "nextSession" ? 1 : -1;
-      const target =
-        idx < 0
-          ? list[delta > 0 ? 0 : list.length - 1]
-          : list[(idx + delta + list.length) % list.length];
-      if (target && target.id !== x.id) go(target.id);
-      return;
-    }
-    if (a === "nextWaiting" || a === "nextUnread") {
-      let rows = c.sessions(),
-        i = rows.indexOf(x),
-        y = [...rows.slice(i + 1), ...rows.slice(0, i)].find((r) =>
-          a === "nextWaiting" ? r.waiting : r.unread,
-        );
-      if (y) go(y.id);
-      return;
-    }
-    if (a === "facetMenu" || a === "modelMenu" || a === "mcpMenu") {
-      const kind =
-        a === "facetMenu" ? "facet" : a === "modelMenu" ? "model" : "settings";
-      window.dispatchEvent(
-        new CustomEvent("pt-session-popup", {
-          detail: { session_key: x.id, kind, toggle: true },
-        }),
-      );
-      return;
-    }
-    api?.action(a);
+    executeCommand(a, commandContext());
   }
   function key(e: KeyboardEvent) {
     if (e.isComposing || e.defaultPrevented) return;
@@ -1090,7 +1053,22 @@ export function Shell(p: {
     if (a) {
       e.preventDefault();
       let k = chordOf(e);
-      if (k && !e.repeat && rebind(a, k)) setRecord(undefined);
+      if (k && !e.repeat) {
+        if (rebind(a, k)) {
+          setRecord(undefined);
+          setRecordError("");
+        } else {
+          const conflictId = findBindingConflict(a, k);
+          const conflictTitle = conflictId
+            ? getCommand(conflictId)?.title || conflictId
+            : "";
+          setRecordError(
+            conflictTitle
+              ? `${pretty(k)} is already bound to “${conflictTitle}”.`
+              : `${pretty(k)} cannot be bound.`,
+          );
+        }
+      }
       return;
     }
     if (modal()) {
@@ -1125,11 +1103,7 @@ export function Shell(p: {
       if (target) go(target.id);
       return;
     }
-    const inEditable =
-      e.target instanceof Element &&
-      !!e.target.closest(
-        'textarea, input, select, [contenteditable="true"], [contenteditable=""]',
-      );
+    const inEditable = isEditableTarget(e.target);
     if (
       e.altKey &&
       !e.metaKey &&
@@ -1155,11 +1129,7 @@ export function Shell(p: {
         e.code === "PageDown")
     )
       return;
-    let action = keyAction(e);
-    if (!action || e.defaultPrevented) return;
-    if (action === "archive" && inEditable && !e.metaKey && !e.ctrlKey) return;
-    e.preventDefault();
-    act(action);
+    dispatchCommandKey(e, commandContext(e));
   }
   const blur = () => {
     if (confirm() || confirmBatch()) clear();
@@ -1301,12 +1271,93 @@ export function Shell(p: {
         c.sessions().find((s) => s.id === event.id)?.title || "session";
       note("Could not stop “" + title + "”. " + event.detail, 10000);
     });
+    const disposeCommands = registerCommandHandlers({
+      search: () => dialog("Search sessions"),
+      projectPicker: () => dialog("Open project"),
+      shortcuts: () => dialog("Shortcuts"),
+      restoreArchived: () => {
+        const newest = c.archived()[0];
+        if (!newest) {
+          note("No recently archived sessions");
+          return;
+        }
+        void restore(newest.id);
+      },
+      newSession: () => {
+        const dest = destinationFromSession(current());
+        if (!dest) {
+          dialog("Open project");
+          return;
+        }
+        startConversationInProject(dest);
+      },
+      toggleSidebar: () => toggle(!side()),
+      archive: () => {
+        const x = current();
+        if (x) void archive(x);
+      },
+      back: () => {
+        if (current()) navigate(-1);
+      },
+      forward: () => {
+        if (current()) navigate(1);
+      },
+      prevSession: () => {
+        const x = current();
+        if (!x) return;
+        const list = visibleSessions();
+        if (!list.length) return;
+        const idx = list.findIndex((r) => r.id === x.id);
+        const target =
+          idx < 0
+            ? list[list.length - 1]
+            : list[(idx - 1 + list.length) % list.length];
+        if (target && target.id !== x.id) go(target.id);
+      },
+      nextSession: () => {
+        const x = current();
+        if (!x) return;
+        const list = visibleSessions();
+        if (!list.length) return;
+        const idx = list.findIndex((r) => r.id === x.id);
+        const target =
+          idx < 0 ? list[0] : list[(idx + 1) % list.length];
+        if (target && target.id !== x.id) go(target.id);
+      },
+      nextWaiting: () => {
+        const x = current();
+        if (!x) return;
+        const rows = c.sessions();
+        const i = rows.indexOf(x);
+        const y = [...rows.slice(i + 1), ...rows.slice(0, i)].find(
+          (r) => r.waiting,
+        );
+        if (y) go(y.id);
+      },
+      nextUnread: () => {
+        const x = current();
+        if (!x) return;
+        const rows = c.sessions();
+        const i = rows.indexOf(x);
+        const y = [...rows.slice(i + 1), ...rows.slice(0, i)].find(
+          (r) => r.unread,
+        );
+        if (y) go(y.id);
+      },
+      overview: () => api?.action("overview"),
+      zoom: () => api?.action("zoom"),
+      nextPane: () => api?.action("nextPane"),
+      prevPane: () => api?.action("prevPane"),
+      toggleDrawer: () => api?.action("toggleDrawer"),
+      composer: () => api?.action("composer"),
+    });
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
     window.addEventListener("pointerdown", closeMenu);
     window.addEventListener("pt-open-project-picker", openPickerEvent);
     window.addEventListener("pt-ui-command", onUiCommand);
     onCleanup(() => {
+      disposeCommands();
       window.removeEventListener("pt-open-project-picker", openPickerEvent);
       window.removeEventListener("pt-ui-command", onUiCommand);
     });
@@ -1754,13 +1805,27 @@ export function Shell(p: {
               </Show>
             </Show>
             <Show when={modal() === "Shortcuts"}>
-              <For each={Object.keys(defaults) as Action[]}>
-                {(a) => (
-                  <button class="result" onClick={() => setRecord(a)}>
-                    {a.replace(/[A-Z]/g, (l) => " " + l.toLowerCase())}
+              <Show when={recordError()}>
+                <p class="muted" data-shortcut-error>
+                  {recordError()}
+                </p>
+              </Show>
+              <For each={listCommands()}>
+                {(cmd) => (
+                  <button
+                    class="result"
+                    data-command-id={cmd.id}
+                    onClick={() => {
+                      setRecord(cmd.id as Action);
+                      setRecordError("");
+                    }}
+                  >
+                    {cmd.title}
                     <span class="fill" />
                     <kbd>
-                      {record() === a ? "Press shortcut…" : pretty(binding(a))}
+                      {record() === cmd.id
+                        ? "Press shortcut…"
+                        : pretty(cmd.keys[0] ?? "")}
                     </kbd>
                   </button>
                 )}
@@ -1769,6 +1834,7 @@ export function Shell(p: {
                 onClick={() => {
                   resetKeys();
                   setRecord(undefined);
+                  setRecordError("");
                 }}
               >
                 Reset shortcuts

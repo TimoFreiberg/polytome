@@ -3,6 +3,7 @@ import type { Live } from "./live";
 import type { StripActions } from "./Strip";
 import type { Pane } from "./model";
 import type { Rpc } from "./transport";
+import { registerCommandHandlers } from "./keys";
 import { Composer } from "./Composer";
 import { SessionFooter } from "./Controls";
 import { Transcript } from "./Transcript";
@@ -42,7 +43,24 @@ export function SessionPane(p: {
     }
     return c.call(req as never);
   }) as Rpc;
-  if (p.pane.id === "chat") onCleanup(c.subscribe(session_key));
+  if (p.pane.id === "chat") {
+    onCleanup(c.subscribe(session_key));
+    const openPopup = (kind: "facet" | "model" | "settings") => {
+      window.dispatchEvent(
+        new CustomEvent("pt-session-popup", {
+          detail: { session_key, kind, toggle: true },
+        }),
+      );
+    };
+    onCleanup(
+      registerCommandHandlers({
+        facetMenu: () => openPopup("facet"),
+        modelMenu: () => openPopup("model"),
+        mcpMenu: () => openPopup("settings"),
+        annotate: () => window.dispatchEvent(new CustomEvent("pt-point")),
+      }),
+    );
+  }
   const [browse, toggle] = createSignal(false),
     [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal("");

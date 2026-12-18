@@ -1,33 +1,82 @@
 import { createSignal } from "solid-js";
 
-export const defaults = {
-  search: "Meta+KeyK",
-  projectPicker: "Meta+KeyP",
-  newSession: "Alt+KeyN",
-  archive: "Alt+KeyA",
-  restoreArchived: "Meta+Shift+KeyT",
-  nextWaiting: "Alt+KeyW",
-  nextUnread: "Alt+KeyU",
-  back: "Meta+BracketLeft",
-  forward: "Meta+BracketRight",
-  prevSession: "Meta+Shift+BracketLeft",
-  nextSession: "Meta+Shift+BracketRight",
-  overview: "Alt+KeyO",
-  zoom: "Alt+KeyZ",
-  nextPane: "Meta+Alt+ArrowRight",
-  prevPane: "Meta+Alt+ArrowLeft",
-  toggleSidebar: "Meta+Backslash",
-  toggleDrawer: "Meta+Shift+KeyD",
-  annotate: "Meta+Shift+KeyA",
-  refer: "Alt+KeyR",
-  composer: "Alt+KeyM",
-  facetMenu: "Meta+Shift+KeyF",
-  modelMenu: "Meta+Shift+KeyM",
-  mcpMenu: "Meta+Shift+KeyS",
-  shortcuts: "Meta+Slash",
-} as const;
+export type CommandCategory =
+  | "Navigation"
+  | "Session"
+  | "Workspace"
+  | "Controls"
+  | "Annotations"
+  | "General";
 
-export type Action = keyof typeof defaults;
+export interface CommandContext {
+  readonly hasSession: boolean;
+  readonly inEditable: boolean;
+  readonly modalOpen: boolean;
+  readonly event?: KeyboardEvent;
+}
+
+export type CommandWhen = (ctx: CommandContext) => boolean;
+export type CommandHandler = (ctx: CommandContext) => void;
+
+export interface CommandSpec<Id extends string = string> {
+  readonly id: Id;
+  readonly title: string;
+  readonly category: CommandCategory;
+  readonly defaultKeys: readonly string[];
+  readonly when?: CommandWhen;
+  readonly handler?: CommandHandler;
+}
+
+export interface RegisteredCommand {
+  readonly id: string;
+  readonly title: string;
+  readonly category: CommandCategory;
+  readonly defaultKeys: readonly string[];
+  readonly keys: readonly string[];
+  readonly when?: CommandWhen;
+  readonly handler?: CommandHandler;
+}
+
+export interface KeymapConflict {
+  readonly chord: string;
+  readonly existingId: string;
+  readonly conflictingId: string;
+}
+
+const requiresSession: CommandWhen = (ctx) => ctx.hasSession;
+
+const canArchiveFromKeyboard: CommandWhen = (ctx) =>
+  ctx.hasSession &&
+  (!ctx.inEditable || !ctx.event || ctx.event.metaKey || ctx.event.ctrlKey);
+
+export const BUILTIN_COMMANDS = [
+  { id: "search", title: "Search sessions", category: "Navigation", defaultKeys: ["Meta+KeyK"] },
+  { id: "projectPicker", title: "Open project", category: "Navigation", defaultKeys: ["Meta+KeyP"] },
+  { id: "newSession", title: "New session", category: "Session", defaultKeys: ["Alt+KeyN"] },
+  { id: "archive", title: "Stop & archive session", category: "Session", defaultKeys: ["Alt+KeyA"], when: canArchiveFromKeyboard },
+  { id: "restoreArchived", title: "Restore archived session", category: "Session", defaultKeys: ["Meta+Shift+KeyT"] },
+  { id: "nextWaiting", title: "Next waiting session", category: "Navigation", defaultKeys: ["Alt+KeyW"], when: requiresSession },
+  { id: "nextUnread", title: "Next unread session", category: "Navigation", defaultKeys: ["Alt+KeyU"], when: requiresSession },
+  { id: "back", title: "Navigate back", category: "Navigation", defaultKeys: ["Meta+BracketLeft"], when: requiresSession },
+  { id: "forward", title: "Navigate forward", category: "Navigation", defaultKeys: ["Meta+BracketRight"], when: requiresSession },
+  { id: "prevSession", title: "Previous session", category: "Navigation", defaultKeys: ["Meta+Shift+BracketLeft"], when: requiresSession },
+  { id: "nextSession", title: "Next session", category: "Navigation", defaultKeys: ["Meta+Shift+BracketRight"], when: requiresSession },
+  { id: "overview", title: "Toggle pane overview", category: "Workspace", defaultKeys: ["Alt+KeyO"], when: requiresSession },
+  { id: "zoom", title: "Maximize or restore pane", category: "Workspace", defaultKeys: ["Alt+KeyZ"], when: requiresSession },
+  { id: "nextPane", title: "Next pane", category: "Workspace", defaultKeys: ["Meta+Alt+ArrowRight"], when: requiresSession },
+  { id: "prevPane", title: "Previous pane", category: "Workspace", defaultKeys: ["Meta+Alt+ArrowLeft"], when: requiresSession },
+  { id: "toggleSidebar", title: "Toggle sidebar", category: "Workspace", defaultKeys: ["Meta+Backslash"] },
+  { id: "toggleDrawer", title: "Toggle drawer", category: "Workspace", defaultKeys: ["Meta+Shift+KeyD"], when: requiresSession },
+  { id: "annotate", title: "Toggle pointing mode", category: "Annotations", defaultKeys: ["Meta+Shift+KeyA"], when: requiresSession },
+  { id: "refer", title: "Add selection reference", category: "Annotations", defaultKeys: ["Alt+KeyR"], when: requiresSession },
+  { id: "composer", title: "Focus composer", category: "Workspace", defaultKeys: ["Alt+KeyM"], when: requiresSession },
+  { id: "facetMenu", title: "Switch facet", category: "Controls", defaultKeys: ["Meta+Shift+KeyF"], when: requiresSession },
+  { id: "modelMenu", title: "Switch model & effort", category: "Controls", defaultKeys: ["Meta+Shift+KeyM"], when: requiresSession },
+  { id: "mcpMenu", title: "Session settings", category: "Controls", defaultKeys: ["Meta+Shift+KeyS"], when: requiresSession },
+  { id: "shortcuts", title: "Keyboard shortcuts", category: "General", defaultKeys: ["Meta+Slash"] },
+] as const satisfies readonly CommandSpec[];
+
+export type Action = (typeof BUILTIN_COMMANDS)[number]["id"];
 
 type KeyMap = Record<Action, string>;
 type Modifier = "Meta" | "Ctrl" | "Alt" | "Shift";
@@ -37,8 +86,13 @@ interface ParsedChord {
   code: string;
 }
 
+export const defaults = Object.fromEntries(
+  BUILTIN_COMMANDS.map((cmd) => [cmd.id, cmd.defaultKeys[0]]),
+) as { readonly [K in Action]: string };
+
 const STORAGE_KEY = "keys.bindings.v1";
-const ACTIONS = Object.keys(defaults) as Action[];
+const ACTIONS: readonly Action[] = BUILTIN_COMMANDS.map((cmd) => cmd.id);
+const ACTION_SET = new Set<string>(ACTIONS);
 const MODIFIER_ORDER: readonly Modifier[] = ["Meta", "Ctrl", "Alt", "Shift"];
 
 const MODIFIER_CODES = new Set([
@@ -242,6 +296,52 @@ function normalizeChord(chord: string): string | null {
   return formatChord(parsed.modifiers, parsed.code);
 }
 
+export function findDuplicateBindings(
+  specs: readonly Pick<CommandSpec, "id" | "defaultKeys">[],
+): KeymapConflict[] {
+  const seen = new Map<string, string>();
+  const conflicts: KeymapConflict[] = [];
+  for (const spec of specs) {
+    for (const raw of spec.defaultKeys) {
+      const normalized = normalizeChord(raw);
+      if (normalized === null) {
+        throw new Error(
+          `Invalid default keybinding "${raw}" for command "${spec.id}"`,
+        );
+      }
+      const existingId = seen.get(normalized);
+      if (existingId !== undefined) {
+        conflicts.push({
+          chord: normalized,
+          existingId,
+          conflictingId: spec.id,
+        });
+      } else {
+        seen.set(normalized, spec.id);
+      }
+    }
+  }
+  return conflicts;
+}
+
+export function assertUniqueDefaultBindings(
+  specs: readonly Pick<CommandSpec, "id" | "defaultKeys">[],
+): void {
+  const conflicts = findDuplicateBindings(specs);
+  if (conflicts.length > 0) {
+    const first = conflicts[0]!;
+    throw new Error(
+      `Duplicate default keybinding "${first.chord}" shared by "${first.existingId}" and "${first.conflictingId}"`,
+    );
+  }
+}
+
+assertUniqueDefaultBindings(BUILTIN_COMMANDS);
+
+function isAction(id: string): id is Action {
+  return ACTION_SET.has(id);
+}
+
 function readStoredKeys(): string | null {
   try {
     if (typeof localStorage === "undefined") return null;
@@ -251,10 +351,10 @@ function readStoredKeys(): string | null {
   }
 }
 
-function persistKeys(keys: KeyMap): void {
+function persistKeys(nextKeys: KeyMap): void {
   try {
     if (typeof localStorage === "undefined") return;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(nextKeys));
   } catch {
     // Storage may be unavailable or full; in-memory bindings still apply.
   }
@@ -317,6 +417,167 @@ function loadKeys(): KeyMap {
 }
 
 const [keys, setKeys] = createSignal<KeyMap>(loadKeys());
+const [extraCommands, setExtraCommands] = createSignal<readonly CommandSpec[]>(
+  [],
+);
+
+interface HandlerEntry {
+  readonly token: symbol;
+  readonly handler: CommandHandler;
+}
+
+const handlerStacks = new Map<string, HandlerEntry[]>();
+
+function topHandler(id: string): CommandHandler | undefined {
+  const stack = handlerStacks.get(id);
+  if (!stack || stack.length === 0) return undefined;
+  return stack[stack.length - 1]?.handler;
+}
+
+function activeKeysFor(spec: CommandSpec, current: KeyMap): readonly string[] {
+  if (isAction(spec.id)) return [current[spec.id]];
+  return spec.defaultKeys;
+}
+
+function allCommandSpecs(): readonly CommandSpec[] {
+  const extra = extraCommands();
+  return extra.length === 0
+    ? BUILTIN_COMMANDS
+    : [...BUILTIN_COMMANDS, ...extra];
+}
+
+export function registerCommand(spec: CommandSpec): () => void {
+  const existing = allCommandSpecs();
+  if (existing.some((cmd) => cmd.id === spec.id)) {
+    throw new Error(`Duplicate command id "${spec.id}"`);
+  }
+
+  const normalizedKeys: string[] = [];
+  const seenInSpec = new Set<string>();
+  const current = keys();
+  for (const raw of spec.defaultKeys) {
+    const normalized = normalizeChord(raw);
+    if (normalized === null) {
+      throw new Error(
+        `Invalid default keybinding "${raw}" for command "${spec.id}"`,
+      );
+    }
+    if (seenInSpec.has(normalized)) {
+      throw new Error(
+        `Duplicate default keybinding "${normalized}" in command "${spec.id}"`,
+      );
+    }
+    seenInSpec.add(normalized);
+    for (const cmd of existing) {
+      if (
+        cmd.defaultKeys.includes(normalized) ||
+        activeKeysFor(cmd, current).includes(normalized)
+      ) {
+        throw new Error(
+          `Duplicate keybinding "${normalized}" shared by "${cmd.id}" and "${spec.id}"`,
+        );
+      }
+    }
+    normalizedKeys.push(normalized);
+  }
+
+  const normalizedSpec: CommandSpec = {
+    ...spec,
+    defaultKeys: normalizedKeys,
+  };
+  setExtraCommands((prev) => [...prev, normalizedSpec]);
+  const disposeHandler = spec.handler
+    ? registerCommandHandlers({ [spec.id]: spec.handler })
+    : undefined;
+
+  return () => {
+    disposeHandler?.();
+    setExtraCommands((prev) => prev.filter((cmd) => cmd !== normalizedSpec));
+  };
+}
+
+export function registerCommandHandlers(
+  handlers: Partial<Record<Action, CommandHandler>> &
+    Record<string, CommandHandler | undefined>,
+): () => void {
+  const entries: Array<{ id: string; token: symbol }> = [];
+  for (const [id, handler] of Object.entries(handlers)) {
+    if (!handler) continue;
+    const token = Symbol(id);
+    const stack = handlerStacks.get(id) ?? [];
+    stack.push({ token, handler });
+    handlerStacks.set(id, stack);
+    entries.push({ id, token });
+  }
+
+  return () => {
+    for (const { id, token } of entries) {
+      const stack = handlerStacks.get(id);
+      if (!stack) continue;
+      const idx = stack.findIndex((entry) => entry.token === token);
+      if (idx >= 0) stack.splice(idx, 1);
+      if (stack.length === 0) handlerStacks.delete(id);
+    }
+  };
+}
+
+export function listCommands(ctx?: CommandContext): RegisteredCommand[] {
+  const current = keys();
+  const out: RegisteredCommand[] = [];
+  for (const spec of allCommandSpecs()) {
+    if (ctx && spec.when && !spec.when(ctx)) continue;
+    out.push({
+      id: spec.id,
+      title: spec.title,
+      category: spec.category,
+      defaultKeys: spec.defaultKeys,
+      keys: activeKeysFor(spec, current),
+      when: spec.when,
+      handler: topHandler(spec.id),
+    });
+  }
+  return out;
+}
+
+export function getCommand(id: string): RegisteredCommand | undefined {
+  const spec = allCommandSpecs().find((cmd) => cmd.id === id);
+  if (!spec) return undefined;
+  return {
+    id: spec.id,
+    title: spec.title,
+    category: spec.category,
+    defaultKeys: spec.defaultKeys,
+    keys: activeKeysFor(spec, keys()),
+    when: spec.when,
+    handler: topHandler(spec.id),
+  };
+}
+
+export function canExecuteCommand(id: string, ctx: CommandContext): boolean {
+  const spec = allCommandSpecs().find((cmd) => cmd.id === id);
+  if (!spec) return false;
+  if (spec.when && !spec.when(ctx)) return false;
+  return topHandler(id) !== undefined;
+}
+
+export function executeCommand(id: string, ctx: CommandContext): boolean {
+  const spec = allCommandSpecs().find((cmd) => cmd.id === id);
+  if (!spec) return false;
+  if (spec.when && !spec.when(ctx)) return false;
+  const handler = topHandler(id);
+  if (!handler) return false;
+  handler(ctx);
+  return true;
+}
+
+export function isEditableTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    !!target.closest(
+      'textarea, input, select, [contenteditable="true"], [contenteditable=""]',
+    )
+  );
+}
 
 type KeySync = (overrides: Record<string, string[]>) => void;
 let keySync: KeySync | undefined;
@@ -326,7 +587,8 @@ export function keyOverrides(): Record<string, string[]> {
   const current = keys();
   const overrides: Record<string, string[]> = {};
   for (const action of ACTIONS) {
-    if (current[action] !== defaults[action]) overrides[action] = [current[action]];
+    if (current[action] !== defaults[action])
+      overrides[action] = [current[action]];
   }
   return overrides;
 }
@@ -337,12 +599,16 @@ export function applyKeyOverrides(
 ): void {
   const next = cloneDefaults();
   const used = new Set<string>();
+  const extraChords = new Set(
+    extraCommands().flatMap((cmd) => cmd.defaultKeys),
+  );
   for (const action of ACTIONS) {
     const chord = overrides?.[action]?.[0];
     const normalized = chord ? normalizeChord(chord) : null;
     if (
       normalized !== null &&
       !used.has(normalized) &&
+      !extraChords.has(normalized) &&
       !ACTIONS.some(
         (other) => other !== action && next[other] === normalized,
       )
@@ -374,35 +640,82 @@ export function chordOf(event: KeyboardEvent): string {
   return formatChord(modifiers, code);
 }
 
-export function keyAction(event: KeyboardEvent): Action | undefined {
+export function matchCommand(
+  event: KeyboardEvent,
+): RegisteredCommand | undefined {
   if (event.repeat || event.isComposing) return undefined;
 
   const chord = chordOf(event);
   if (chord === "") return undefined;
 
   const current = keys();
-  for (const action of ACTIONS) {
-    if (current[action] === chord) return action;
+  for (const spec of allCommandSpecs()) {
+    const active = activeKeysFor(spec, current);
+    if (active.includes(chord)) {
+      return {
+        id: spec.id,
+        title: spec.title,
+        category: spec.category,
+        defaultKeys: spec.defaultKeys,
+        keys: active,
+        when: spec.when,
+        handler: topHandler(spec.id),
+      };
+    }
   }
 
   return undefined;
+}
+
+export function keyAction(event: KeyboardEvent): Action | undefined {
+  const matched = matchCommand(event);
+  if (!matched || !isAction(matched.id)) return undefined;
+  return matched.id;
+}
+
+export function dispatchCommandKey(
+  event: KeyboardEvent,
+  ctx: CommandContext,
+): boolean {
+  if (event.defaultPrevented) return false;
+  const matched = matchCommand(event);
+  if (!matched) return false;
+  const ctxWithEvent: CommandContext = ctx.event ? ctx : { ...ctx, event };
+  if (matched.when && !matched.when(ctxWithEvent)) return false;
+  if (!matched.handler) return false;
+  event.preventDefault();
+  matched.handler(ctxWithEvent);
+  return true;
 }
 
 export function binding(action: Action): string {
   return keys()[action];
 }
 
+export function findBindingConflict(
+  action: Action,
+  chord: string,
+): string | undefined {
+  const normalized = normalizeChord(chord);
+  if (normalized === null) return undefined;
+
+  const current = keys();
+  for (const spec of allCommandSpecs()) {
+    if (spec.id === action) continue;
+    if (activeKeysFor(spec, current).includes(normalized)) return spec.id;
+  }
+  return undefined;
+}
+
 export function rebind(action: Action, chord: string): boolean {
-  if (!ACTIONS.includes(action)) return false;
+  if (!isAction(action)) return false;
 
   const normalized = normalizeChord(chord);
   if (normalized === null) return false;
 
-  const current = keys();
-  for (const other of ACTIONS) {
-    if (other !== action && current[other] === normalized) return false;
-  }
+  if (findBindingConflict(action, normalized) !== undefined) return false;
 
+  const current = keys();
   if (current[action] === normalized) return true;
 
   const next: KeyMap = { ...current };
