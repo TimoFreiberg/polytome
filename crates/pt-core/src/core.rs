@@ -13,7 +13,7 @@ use pt_bridge::{
     ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
     BridgeRequest, CheckLocalPathResponse, CompactContextResponse, ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
-    ExportSessionHtmlResponse, GoalControlAction,
+    ExportSessionHtmlResponse, FsTarget, GoalControlAction,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
     ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
@@ -30,10 +30,10 @@ use pt_client::{
     ZeroizingToken,
 };
 use pt_fleet::{
-    expand_tilde_local, get_jj_diff, inspect_local_daemon_presence, job_is_active, plural,
-    query_live_archive_risk, terminate_and_verify_daemon, ArchiveDecision, DiscoveredSession,
-    FleetError, HostDaemonPresence, LocalHostProvider, LocalTunnel, SessionRecord,
-    SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
+    expand_tilde_local, get_jj_diff, host_fs_for_host, inspect_local_daemon_presence,
+    job_is_active, plural, query_live_archive_risk, terminate_and_verify_daemon, ArchiveDecision,
+    DiscoveredSession, FleetError, HostDaemonPresence, HostFsError, LocalHostProvider,
+    LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
 };
 use pt_wire::{DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1, SyncSummaryV1};
 use serde::Serialize;
@@ -533,6 +533,77 @@ fn fleet_error_to_rpc(error: FleetError) -> RpcError {
         FleetError::Io(error) => rpc_error("io_error", error.to_string()),
         FleetError::Json(error) => rpc_error("json_error", error.to_string()),
     }
+}
+
+fn host_fs_error_to_rpc(error: HostFsError) -> RpcError {
+    match error {
+        HostFsError::UnsupportedRemote(host_id) => RpcError {
+            code: "unsupported_remote".to_string(),
+            message: format!("Filesystem operations are not available over SSH yet ({host_id})"),
+            http_status: None,
+            retryable: Some(false),
+            raw: Some(json!({ "host_id": host_id })),
+        },
+        HostFsError::PathOutsideRoot(path) => {
+            rpc_error("path_outside_root", format!("path escapes project root: {path}"))
+        }
+        HostFsError::InvalidPath(msg) => rpc_error("invalid_path", msg),
+        HostFsError::NotFound(path) => rpc_error("not_found", format!("path not found: {path}")),
+        HostFsError::NotADirectory(path) => {
+            rpc_error("not_a_directory", format!("not a directory: {path}"))
+        }
+        HostFsError::NotAFile(path) => rpc_error("not_a_file", format!("not a file: {path}")),
+        HostFsError::BinaryFile(path) => rpc_error(
+            "binary_file",
+            format!("binary file cannot be read as UTF-8 text: {path}"),
+        ),
+        HostFsError::FileTooLarge { size, max_bytes } => RpcError {
+            code: "file_too_large".to_string(),
+            message: format!("file size {size} exceeds limit of {max_bytes} bytes"),
+            http_status: None,
+            retryable: Some(false),
+            raw: Some(json!({ "size": size, "max_bytes": max_bytes })),
+        },
+        HostFsError::UnsupportedImageFormat(path) => rpc_error(
+            "unsupported_image_format",
+            format!("unsupported image format: {path}"),
+        ),
+        HostFsError::FileConflict { current_hash } => RpcError {
+            code: "file_conflict".to_string(),
+            message: "File changed on disk before save".to_string(),
+            http_status: Some(409),
+            retryable: Some(false),
+            raw: Some(json!({ "current_hash": current_hash })),
+        },
+        HostFsError::Io(err) => rpc_error("io_error", err.to_string()),
+    }
+}
+
+async fn resolve_fs_target(
+    inner: &Arc<Inner>,
+    target: &FsTarget,
+) -> Result<(Box<dyn pt_fleet::HostFs>, PathBuf), RpcError> {
+    let (host, raw_root) = if let Some(key) = target.session_key.as_deref() {
+        let rt = current_runtime(inner, key).await?;
+        (rt.summary.host_id, rt.summary.project_path)
+    } else {
+        let host = target.host_id.clone().unwrap_or_else(|| "local".to_string());
+        let root = target
+            .project_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                rpc_error("invalid_argument", "either session_key or project_root is required")
+            })?;
+        (host, root.to_string())
+    };
+    let root = if host == "local" {
+        expand_tilde_local(&raw_root)
+    } else {
+        PathBuf::from(&raw_root)
+    };
+    Ok((host_fs_for_host(&host), root))
 }
 
 fn ok_envelope(data: Value) -> Value {
@@ -3046,6 +3117,58 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             encode(SubmitGuiFeedbackResponse {
                 saved_path: target_path.to_string_lossy().into_owned(),
             })
+        }
+        BridgeRequest::FsList { target, rel_path } => {
+            let (fs, root) = resolve_fs_target(inner, &target).await?;
+            encode(fs.list(&root, &rel_path).await.map_err(host_fs_error_to_rpc)?)
+        }
+        BridgeRequest::FsRead {
+            target,
+            rel_path,
+            max_bytes,
+        } => {
+            let (fs, root) = resolve_fs_target(inner, &target).await?;
+            let resp = fs
+                .read_text(&root, &rel_path, max_bytes.map(|v| v as usize))
+                .await
+                .map_err(host_fs_error_to_rpc)?;
+            encode(resp)
+        }
+        BridgeRequest::FsWrite {
+            target,
+            rel_path,
+            content,
+            expected_sha256,
+        } => {
+            let (fs, root) = resolve_fs_target(inner, &target).await?;
+            let resp = fs
+                .write_text_cas(&root, &rel_path, &content, expected_sha256.as_deref())
+                .await
+                .map_err(host_fs_error_to_rpc)?;
+            encode(resp)
+        }
+        BridgeRequest::FsReadImage {
+            target,
+            rel_path,
+            max_bytes,
+        } => {
+            let (fs, root) = resolve_fs_target(inner, &target).await?;
+            let resp = fs
+                .read_image(&root, &rel_path, max_bytes.map(|v| v as usize))
+                .await
+                .map_err(host_fs_error_to_rpc)?;
+            encode(resp)
+        }
+        BridgeRequest::FsCatalog {
+            target,
+            max_entries,
+        } => {
+            let (fs, root) = resolve_fs_target(inner, &target).await?;
+            let resp = fs
+                .catalog(&root, max_entries.map(|v| v as usize))
+                .await
+                .map_err(host_fs_error_to_rpc)?;
+            encode(resp)
         }
     }
 }

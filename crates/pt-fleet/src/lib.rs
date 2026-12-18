@@ -4,6 +4,7 @@ pub mod archive;
 pub mod env;
 pub mod error;
 pub mod fleet;
+pub mod host_fs;
 pub mod jj;
 pub mod local;
 pub mod ssh;
@@ -19,6 +20,10 @@ pub use env::{
 };
 pub use error::FleetError;
 pub use fleet::FleetManager;
+pub use host_fs::{
+    host_fs_for_host, sha256_hex, HostFs, HostFsError, LocalHostFs, RemoteHostFs,
+    DEFAULT_MAX_CATALOG_ENTRIES, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_TEXT_BYTES,
+};
 pub use jj::{get_jj_diff, get_jj_diff_remote, parse_git_unified_diff};
 pub use local::{
     parse_credential_json, read_credential_token, DiscoveredSession, LocalHostProvider,

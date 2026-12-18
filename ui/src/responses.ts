@@ -216,6 +216,53 @@ export interface EffectiveToolsBridgeResponse {
   plan: unknown;
 }
 
+export type FsEntryKind = "file" | "dir" | "symlink";
+
+export interface FsEntry {
+  name: string;
+  rel_path: string;
+  kind: FsEntryKind;
+  size: number;
+  mtime_ms?: number | null;
+}
+
+export interface FsListResponse {
+  rel_path: string;
+  entries: FsEntry[];
+}
+
+export interface FsReadResponse {
+  rel_path: string;
+  content: string;
+  sha256: string;
+  size: number;
+  truncated: boolean;
+}
+
+export interface FsWriteResponse {
+  rel_path: string;
+  sha256: string;
+  size: number;
+}
+
+export interface FsReadImageResponse {
+  rel_path: string;
+  mime: string;
+  data_base64: string;
+  sha256: string;
+  size: number;
+}
+
+export interface FsCatalogEntry {
+  rel_path: string;
+  workspace?: string | null;
+}
+
+export interface FsCatalogResponse {
+  entries: FsCatalogEntry[];
+  truncated: boolean;
+}
+
 export interface BridgeResponseMap {
   get_bootstrap: BootstrapSnapshot;
   configure_ssh_hosts: { hosts: HostSummary[] };
@@ -274,6 +321,11 @@ export interface BridgeResponseMap {
   put_client_store_entry: { saved: true };
   save_preferences: { saved: true };
   submit_gui_feedback: { saved_path: string };
+  fs_list: FsListResponse;
+  fs_read: FsReadResponse;
+  fs_write: FsWriteResponse;
+  fs_read_image: FsReadImageResponse;
+  fs_catalog: FsCatalogResponse;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

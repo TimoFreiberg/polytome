@@ -2917,3 +2917,59 @@ light:
     assert_eq!(qa["light_tokens"]["bg"], "#fcfaf5");
     assert_eq!(qa["light_tokens"]["accent"], "#a0442a");
 }
+
+#[tokio::test]
+async fn fs_rpcs_work_without_daemon_enforce_cas_and_reject_ssh() {
+    let temp = TempDir::new("fs-rpcs");
+    let (state_dir, data_dir, repo) = (
+        temp.path().join("state"),
+        temp.path().join("data"),
+        temp.path().join("repo"),
+    );
+    std::fs::create_dir_all(repo.join("src")).expect("create repo");
+    std::fs::write(repo.join(".gitignore"), "ignored.log\n.workspaces/\n").expect("gitignore");
+    std::fs::write(repo.join("src/app.rs"), "fn app() {}\n").expect("app.rs");
+    std::fs::write(repo.join("ignored.log"), "secret").expect("ignored");
+    std::fs::write(repo.join("pixel.png"), b"\x89PNG\r\n\x1a\npixel").expect("png");
+    std::fs::create_dir_all(repo.join(".workspaces/a")).expect("ws a");
+    std::fs::write(repo.join(".workspaces/a/notes.md"), "ws note\n").expect("ws note");
+    let _ = std::process::Command::new("jj").args(["git", "init"]).current_dir(&repo).output();
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir)).await.expect("core");
+    let root = repo.to_string_lossy().to_string();
+
+    let listed = expect_ok(&core.rpc(json!({"type":"fs_list","host_id":"local","project_root":root,"rel_path":""})).await).clone();
+    assert!(listed["entries"].as_array().unwrap().iter().any(|e| e["name"] == "src" && e["kind"] == "dir"));
+
+    let read = expect_ok(&core.rpc(json!({"type":"fs_read","host_id":"local","project_root":root,"rel_path":"src/app.rs"})).await).clone();
+    let hash1 = read["sha256"].as_str().unwrap().to_string();
+    assert_eq!(read["content"], "fn app() {}\n");
+
+    let wrote = expect_ok(&core.rpc(json!({
+        "type":"fs_write","host_id":"local","project_root":root,"rel_path":"src/app.rs",
+        "content":"fn app() { println!(\"hi\"); }\n","expected_sha256":hash1
+    })).await).clone();
+    let hash2 = wrote["sha256"].as_str().unwrap().to_string();
+
+    let conflict = core.rpc(json!({
+        "type":"fs_write","host_id":"local","project_root":root,"rel_path":"src/app.rs",
+        "content":"clobber","expected_sha256":hash1
+    })).await;
+    let err = expect_err(&conflict);
+    assert_eq!(err["code"], "file_conflict");
+    assert_eq!(err["raw"]["current_hash"], hash2);
+    assert_eq!(std::fs::read_to_string(repo.join("src/app.rs")).unwrap(), "fn app() { println!(\"hi\"); }\n");
+
+    let img = expect_ok(&core.rpc(json!({"type":"fs_read_image","host_id":"local","project_root":root,"rel_path":"pixel.png"})).await).clone();
+    assert_eq!(img["mime"], "image/png");
+
+    let cat = expect_ok(&core.rpc(json!({"type":"fs_catalog","host_id":"local","project_root":root})).await).clone();
+    let rels: Vec<&str> = cat["entries"].as_array().unwrap().iter().filter_map(|e| e["rel_path"].as_str()).collect();
+    assert!(rels.contains(&"src/app.rs") && rels.contains(&".workspaces/a/notes.md") && !rels.contains(&"ignored.log"));
+
+    let trav = core.rpc(json!({"type":"fs_read","host_id":"local","project_root":root,"rel_path":"../outside.txt"})).await;
+    assert_eq!(expect_err(&trav)["code"], "path_outside_root");
+
+    let ssh = core.rpc(json!({"type":"fs_list","host_id":"ssh:mac-mini","project_root":"/srv/repo","rel_path":""})).await;
+    assert_eq!(expect_err(&ssh)["code"], "unsupported_remote");
+}

@@ -773,6 +773,45 @@ export type BridgeRequest =
       type: "submit_gui_feedback";
       text: string;
       context?: string | null;
+    }
+  | {
+      type: "fs_list";
+      session_key?: SessionKey;
+      host_id?: HostId;
+      project_root?: string;
+      rel_path?: string;
+    }
+  | {
+      type: "fs_read";
+      session_key?: SessionKey;
+      host_id?: HostId;
+      project_root?: string;
+      rel_path: string;
+      max_bytes?: number;
+    }
+  | {
+      type: "fs_write";
+      session_key?: SessionKey;
+      host_id?: HostId;
+      project_root?: string;
+      rel_path: string;
+      content: string;
+      expected_sha256?: string | null;
+    }
+  | {
+      type: "fs_read_image";
+      session_key?: SessionKey;
+      host_id?: HostId;
+      project_root?: string;
+      rel_path: string;
+      max_bytes?: number;
+    }
+  | {
+      type: "fs_catalog";
+      session_key?: SessionKey;
+      host_id?: HostId;
+      project_root?: string;
+      max_entries?: number;
     };
 
 export type BridgeEvent =

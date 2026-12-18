@@ -5,12 +5,15 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
+ignore = "0.4"
 libc = "0.2"
 pt-bridge = { path = "../pt-bridge" }
 pt-client = { path = "../pt-client" }
 pt-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true

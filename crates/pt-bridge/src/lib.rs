@@ -1406,6 +1406,40 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
     },
+    FsList {
+        #[serde(flatten)]
+        target: FsTarget,
+        #[serde(default)]
+        rel_path: String,
+    },
+    FsRead {
+        #[serde(flatten)]
+        target: FsTarget,
+        rel_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    FsWrite {
+        #[serde(flatten)]
+        target: FsTarget,
+        rel_path: String,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<String>,
+    },
+    FsReadImage {
+        #[serde(flatten)]
+        target: FsTarget,
+        rel_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    FsCatalog {
+        #[serde(flatten)]
+        target: FsTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_entries: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1914,6 +1948,82 @@ pub struct SubmitGuiFeedbackResponse {
 }
 
 // ============================================================================
+// 8. HOST FILESYSTEM (`HostFs`)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<SessionKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsEntryKind {
+    File,
+    Dir,
+    Symlink,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub kind: FsEntryKind,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListResponse {
+    pub rel_path: String,
+    pub entries: Vec<FsEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsReadResponse {
+    pub rel_path: String,
+    pub content: String,
+    pub sha256: String,
+    pub size: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWriteResponse {
+    pub rel_path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsReadImageResponse {
+    pub rel_path: String,
+    pub mime: String,
+    pub data_base64: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsCatalogEntry {
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsCatalogResponse {
+    pub entries: Vec<FsCatalogEntry>,
+    pub truncated: bool,
+}
+
+// ============================================================================
 // 9. BULK STREAMING CHANNEL (`StreamHub`)
 // ============================================================================
 
@@ -2089,6 +2199,37 @@ mod tests {
                 "namespace": "interview_drafts",
                 "key": "local:0ge5z3-crate:int-1",
                 "value": null
+            }),
+            json!({
+                "type": "fs_list",
+                "host_id": "local",
+                "project_root": "/tmp/repo",
+                "rel_path": "src"
+            }),
+            json!({
+                "type": "fs_read",
+                "session_key": "local:0ge5z3-crate",
+                "rel_path": "README.md",
+                "max_bytes": 65536
+            }),
+            json!({
+                "type": "fs_write",
+                "host_id": "local",
+                "project_root": "/tmp/repo",
+                "rel_path": "notes.md",
+                "content": "hello",
+                "expected_sha256": "abc123"
+            }),
+            json!({
+                "type": "fs_read_image",
+                "session_key": "local:0ge5z3-crate",
+                "rel_path": "logo.png"
+            }),
+            json!({
+                "type": "fs_catalog",
+                "host_id": "local",
+                "project_root": "/tmp/repo",
+                "max_entries": 5000
             }),
         ];
 
