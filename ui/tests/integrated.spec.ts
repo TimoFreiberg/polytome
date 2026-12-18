@@ -223,10 +223,10 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     );
     await expect(cacheBadge).toBeVisible({ timeout: 15_000 });
 
-    // 2. Real JJ diff opens as the second pane in a 50/50 split; drawer stays expanded under cursor.
+    // 2. Real JJ diff opens in the right sidebar split.
     await page.getByTitle("Open JJ diff").click();
-    await expect(page.locator(".pane")).toHaveCount(2);
-    await expect(page.locator(".drawer")).toHaveClass(/full/);
+    await expect(page.locator("[data-right-sidebar]")).toBeVisible();
+    await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
     const jjPane = page.locator('[data-pane="jj"]');
     await expect(jjPane).toContainText("src/dashboard.ts", { timeout: 15_000 });
     expect(await jjPane.locator(".add").count()).toBeGreaterThan(0);
@@ -245,7 +245,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
 
     // 3. Cross-origin sandboxed artifact iframe + point and comment.
     await page.getByTitle("Open architecture.html").click();
-    await expect(page.locator(".pane")).toHaveCount(3);
+    await expect(page.locator(".rs-tab")).toHaveCount(2);
     const artifactPane = page.locator('[data-pane="file:architecture.html"]');
     const iframe = artifactPane.locator("iframe");
     await expect(iframe).toHaveAttribute("sandbox", "allow-scripts");

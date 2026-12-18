@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, Show, ErrorBoundary } from "solid-js";
 import type { Live } from "./live";
-import type { StripActions } from "./Strip";
+import type { StripActions } from "./Workbench";
 import type { Pane } from "./model";
 import type { Rpc } from "./transport";
 import { registerCommandHandlers } from "./keys";

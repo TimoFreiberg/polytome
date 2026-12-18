@@ -15,6 +15,8 @@ import {
   SquarePen,
   PanelLeft,
   PanelRight,
+  Columns2,
+  Maximize2,
   ArrowLeft,
   ArrowRight,
   ChevronRight,
@@ -36,6 +38,7 @@ import type {
   HistoricalSessionEntry,
   HostSummary,
   ProjectCandidateEntry,
+  WorkbenchLayout,
 } from "./bridge-contract";
 import {
   binding,
@@ -329,7 +332,8 @@ export function Shell(p: {
   }
   const [navStack, setNavStack] = createSignal<string[]>([]),
     [navIndex, setNavIndex] = createSignal(-1),
-    [rightDrawerOpen, setRightDrawerOpen] = createSignal(false);
+    [workbenchLayout, setWorkbenchLayout] =
+      createSignal<WorkbenchLayout>("hidden");
   let modalReturnEl: HTMLElement | null = null,
     modalReturnRange: Range | null = null,
     api: StripActions,
@@ -1045,12 +1049,22 @@ export function Shell(p: {
         dialog("", true);
         return;
       }
-      const paneBtn =
-        document.querySelector<HTMLButtonElement>('[title="Close overview"]') ??
-        document.querySelector<HTMLButtonElement>('[title="Restore panes"]');
-      if (paneBtn) {
+      if (document.querySelector(".pin, .foot-pop, .diff-comment-form")) {
+        return;
+      }
+      const closeFloatingBtn = document.querySelector<HTMLButtonElement>(
+        "[data-floating-composer-close]",
+      );
+      if (closeFloatingBtn) {
         e.preventDefault();
-        paneBtn.click();
+        e.stopPropagation();
+        closeFloatingBtn.click();
+        return;
+      }
+      if (document.querySelector('[data-workbench-layout="full"]')) {
+        e.preventDefault();
+        e.stopPropagation();
+        api?.action("zoom");
         return;
       }
       if (selected().length > 0) {
@@ -1443,18 +1457,52 @@ export function Shell(p: {
         <Show when={current()}>
           <div class="chrome chrome-right">
             <button
+              type="button"
+              data-layout-cycle
+              data-layout-state={workbenchLayout()}
+              title={
+                workbenchLayout() === "hidden"
+                  ? "Cycle layout (Hidden)"
+                  : workbenchLayout() === "split"
+                    ? "Cycle layout (Split)"
+                    : "Cycle layout (Full)"
+              }
+              aria-label={
+                workbenchLayout() === "hidden"
+                  ? "Cycle layout (Hidden)"
+                  : workbenchLayout() === "split"
+                    ? "Cycle layout (Split)"
+                    : "Cycle layout (Full)"
+              }
+              onClick={() => api?.cycleLayout()}
+            >
+              <Show
+                when={workbenchLayout() === "full"}
+                fallback={
+                  <Show
+                    when={workbenchLayout() === "split"}
+                    fallback={<PanelRight />}
+                  >
+                    <Columns2 />
+                  </Show>
+                }
+              >
+                <Maximize2 />
+              </Show>
+            </button>
+            <button
               data-toggle-drawer
               title={
-                rightDrawerOpen()
+                workbenchLayout() !== "hidden"
                   ? "Collapse right sidebar"
                   : "Expand right sidebar"
               }
               aria-label={
-                rightDrawerOpen()
+                workbenchLayout() !== "hidden"
                   ? "Collapse right sidebar"
                   : "Expand right sidebar"
               }
-              aria-expanded={rightDrawerOpen()}
+              aria-expanded={workbenchLayout() !== "hidden"}
               onClick={() => api?.action("toggleDrawer")}
             >
               <PanelRight />
@@ -1670,7 +1718,7 @@ export function Shell(p: {
             client={c}
             register={(a) => (api = a)}
             renderPane={(pane) => p.render(current()!, pane, () => api)}
-            onSidebarOpenChange={setRightDrawerOpen}
+            onLayoutChange={setWorkbenchLayout}
           />
         )}
       </Show>

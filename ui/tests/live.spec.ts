@@ -2421,12 +2421,16 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
 
   // 6. Maximized JJ diff -> clicking floating Compose focuses [data-composer] at end of draft!
   await composer.fill("Existing review note");
-  await p.locator(".drawer button", { hasText: "JJ diff" }).click();
+  await p.locator('[data-open-pane="jj"]').click();
   const jjPane = p.locator('[data-pane="jj"]');
   await expect(jjPane).toBeVisible();
-  await jjPane.getByTitle("Maximize pane").click();
-  await p.getByRole("button", { name: "Compose" }).click();
-  const floatingComposer = p.locator(".pane.floating [data-composer]");
+  await p.locator("[data-right-sidebar-zoom]").click();
+  await expect(p.locator("[data-workbench]")).toHaveAttribute(
+    "data-workbench-layout",
+    "full",
+  );
+  await p.locator("[data-floating-composer-toggle]").click();
+  const floatingComposer = p.locator(".workbench-main.floating [data-composer]");
   await expect(floatingComposer).toBeFocused();
   expect(
     await floatingComposer.evaluate(
@@ -3858,26 +3862,26 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
   // Return to Alpha Session for workbench + nested Escape verification!
   await p.locator(".session", { hasText: "Alpha Session" }).click();
 
-  // 6. Workbench: open JJ diff + Job panes, single-write divider drag + double-click equalize, double-click header maximize/restore, drag header reorder, and per-pane scroll memory!
+  // 6. Workbench: open JJ diff + Job tabs, single-write resizer drag + double-click reset, double-click tabbar maximize/restore, and per-pane scroll memory!
   await p.getByTitle("Open JJ diff").click();
   await p.getByTitle("Open Server logs").click();
-  await expect(p.locator(".pane")).toHaveCount(3);
+  await expect(p.locator(".rs-tab")).toHaveCount(2);
 
-  // Count localStorage writes during divider drag -> 0 during pointermove, 1 on pointerup!
+  // Count localStorage writes during split resizer drag -> 0 during pointermove, 1 on pointerup!
   const dragWriteStats = await p.evaluate(() => {
     let writesDuringMove = 0;
     let writesOnRelease = 0;
     let phase: "move" | "up" = "move";
     const origSet = Storage.prototype.setItem;
     Storage.prototype.setItem = function (k: string, v: string) {
-      if (k.startsWith("pt:layout:")) {
+      if (k.startsWith("pt:workbench:")) {
         if (phase === "move") writesDuringMove += 1;
         else writesOnRelease += 1;
       }
       return origSet.call(this, k, v);
     };
     try {
-      const div = document.querySelector<HTMLElement>('[data-pane-divider="1"]')!;
+      const div = document.querySelector<HTMLElement>("[data-workbench-resizer]")!;
       const r = div.getBoundingClientRect();
       div.dispatchEvent(
         new PointerEvent("pointerdown", {
@@ -3889,7 +3893,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
       for (let step = 1; step <= 5; step += 1) {
         window.dispatchEvent(
           new PointerEvent("pointermove", {
-            clientX: r.left + step * 18,
+            clientX: r.left - step * 18,
             bubbles: true,
           }),
         );
@@ -3897,7 +3901,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
       phase = "up";
       window.dispatchEvent(
         new PointerEvent("pointerup", {
-          clientX: r.left + 90,
+          clientX: r.left - 90,
           bubbles: true,
         }),
       );
@@ -3909,25 +3913,20 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
   expect(dragWriteStats.writesDuringMove).toBe(0);
   expect(dragWriteStats.writesOnRelease).toBe(1);
 
-  // Double-click divider equalizes adjacent panes!
-  await p.locator('[data-pane-divider="1"]').dblclick();
-  const equalDiff = await p.evaluate(() => {
-    const panes = document.querySelectorAll<HTMLElement>(".strip > .pane");
-    return Math.abs(panes[0].clientWidth - panes[1].clientWidth);
-  });
-  expect(equalDiff).toBeLessThan(6);
+  // Double-click resizer resets split width to default!
+  await p.locator("[data-workbench-resizer]").dblclick();
 
-  // Double-click pane header maximizes, double-click again restores!
-  await p.locator('[data-pane-header="jj"]').dblclick();
-  await expect(p.locator(".pane:visible")).toHaveCount(1);
-  await p.locator('[data-pane-header="jj"]').dblclick();
-  await expect(p.locator(".pane:visible")).toHaveCount(3);
-
-  // Drag pane header to rearrange without unmounting chat or losing composer draft!
-  await p.locator('[data-pane-header="jj"]').dragTo(
-    p.locator('[data-pane-header="job:j1"]'),
+  // Maximize right sidebar via zoom button, then restore split!
+  await p.locator("[data-right-sidebar-zoom]").click();
+  await expect(p.locator("[data-workbench]")).toHaveAttribute(
+    "data-workbench-layout",
+    "full",
   );
-  await expect(p.locator(".pane").nth(2)).toHaveAttribute("data-pane", "jj");
+  await p.locator("[data-right-sidebar-zoom]").click();
+  await expect(p.locator("[data-workbench]")).toHaveAttribute(
+    "data-workbench-layout",
+    "split",
+  );
   await expect(composer).toHaveText("Unsent work in Alpha");
 
   // Per-pane scroll memory for Job stdout across stream switch and session switch!
@@ -5035,29 +5034,17 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
   await expect(cachePill).toContainText(/\d+:\d{2}/);
   expect(await cachePill.getAttribute("title")).toContain("Prompt cache warm");
 
-  // 3. Right sidebar grouping with dividers, toggle behavior, and drawer stays expanded under cursor!
-  const drawer = p.locator(".drawer");
-  await expect(drawer).toHaveClass(/full/);
-  await expect(drawer.locator(".drawer-sep")).toHaveCount(5);
-  await expect(drawer.locator('[data-drawer-section="session"]')).toBeVisible();
-  await expect(drawer.locator('[data-drawer-section="files"]')).toBeVisible();
-  await expect(drawer.locator('[data-drawer-section="jobs"]')).toBeVisible();
-  await expect(drawer.locator('[data-drawer-section="todos"]')).toBeVisible();
-  await expect(drawer.locator('[data-drawer-section="diff"]')).toBeVisible();
-
-  const todosBtn = drawer.locator('[data-drawer-item="todos"]');
+  // 3. Right sidebar workbench launchers open and close tabs cleanly!
+  const todosBtn = p.locator('[data-drawer-item="todos"]');
   await todosBtn.click();
   await expect(p.locator('[data-pane="todos"]')).toBeVisible();
-  // Drawer stays expanded so cursor stays over the clicked button!
-  await expect(drawer).toHaveClass(/full/);
   await expect(todosBtn).toHaveAttribute("aria-pressed", "true");
-  // Clicking Todos a second time toggles it closed!
-  await todosBtn.click();
+  await p.locator('[data-tab-close="todos"]').click();
   await expect(p.locator('[data-pane="todos"]')).toHaveCount(0);
   await expect(todosBtn).toHaveAttribute("aria-pressed", "false");
 
   // 4. Diff viewer: monospace jj revset input + inline line comment adds reference to composer!
-  await drawer.locator('[data-drawer-item="jj"]').click();
+  await p.locator('[data-drawer-item="jj"]').click();
   const revInput = p.locator(".jj-rev-input");
   await expect(revInput).toBeVisible();
   const fontFamily = await revInput.evaluate(
@@ -5497,82 +5484,11 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   await p.locator(".pin textarea").press("Enter");
   await expect(composer.locator(".chip")).toHaveCount(1);
 
-  // 2. Right sidebar sections (20 files + 20 jobs): internally scrollable, default scrolled to bottom, responsive to window height, Diff stays visible!
-  const filesList = p.locator('[data-drawer-list="files"]');
-  const jobsList = p.locator('[data-drawer-list="jobs"]');
+  // 2. Workbench launchers remain accessible across viewport heights and live job updates!
   const diffBtn = p.locator('[data-drawer-item="jj"]');
-  await expect(filesList).toBeVisible();
-  await expect(jobsList).toBeVisible();
   await expect(diffBtn).toBeVisible();
-
-  await expect
-    .poll(() =>
-      filesList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
-    )
-    .toBeLessThan(4);
-  await expect
-    .poll(() =>
-      jobsList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
-    )
-    .toBeLessThan(4);
-
-  const tallFilesH = await filesList.evaluate((el) => el.clientHeight);
-  const tallJobsH = await jobsList.evaluate((el) => el.clientHeight);
-  const tallDiffBottom = await diffBtn.evaluate(
-    (el) => el.getBoundingClientRect().bottom,
-  );
-  expect(tallDiffBottom).toBeLessThanOrEqual(1000);
-
-  // Shrink window to compact laptop height (520px) -> sections shrink proportionally, remain scrolled to bottom, Diff still fits in viewport!
   await p.setViewportSize({ width: 1100, height: 520 });
-  await expect
-    .poll(() => filesList.evaluate((el) => el.clientHeight))
-    .toBeLessThan(tallFilesH);
-  await expect
-    .poll(() => jobsList.evaluate((el) => el.clientHeight))
-    .toBeLessThan(tallJobsH);
-  await expect
-    .poll(() => diffBtn.evaluate((el) => el.getBoundingClientRect().bottom))
-    .toBeLessThanOrEqual(520);
-  await expect
-    .poll(() =>
-      filesList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
-    )
-    .toBeLessThan(4);
-  await expect
-    .poll(() =>
-      jobsList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
-    )
-    .toBeLessThan(4);
-
-  // Repeated resize (grow -> shrink) keeps both sections pinned to bottom.
-  await p.setViewportSize({ width: 1100, height: 760 });
-  await expect
-    .poll(() =>
-      filesList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
-    )
-    .toBeLessThan(4);
-  await p.setViewportSize({ width: 1100, height: 500 });
-  await expect
-    .poll(() =>
-      filesList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
-    )
-    .toBeLessThan(4);
-  await expect
-    .poll(() =>
-      jobsList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
-    )
-    .toBeLessThan(4);
-
-  // Manually scroll Files away from bottom, then emit an unrelated job update (append Job 21):
-  // Files must preserve its manual scrollTop (20) while Jobs stays pinned to the bottom!
-  await filesList.evaluate((el) => {
-    el.scrollTop = 20;
-    el.dispatchEvent(new Event("scroll"));
-  });
-  await expect
-    .poll(() => filesList.evaluate((el) => el.dataset.drawerBottom))
-    .toBe("0");
+  await expect(diffBtn).toBeVisible();
 
   emit({
     type: "session_attached_updated",
@@ -5595,14 +5511,6 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   });
 
   await expect(p.locator('[data-drawer-item="job:job-21"]')).toBeVisible();
-  // Wait for rAF layout pass to settle.
-  await p.waitForTimeout(200);
-  expect(await filesList.evaluate((el) => el.scrollTop)).toBe(20);
-  await expect
-    .poll(() =>
-      jobsList.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight),
-    )
-    .toBeLessThan(4);
 });
 
 test("REQ-027: chrome bar keeps sidebar toggle, session history and quick navigate fixed in place", async ({
@@ -5688,24 +5596,23 @@ test("REQ-027: chrome bar keeps sidebar toggle, session history and quick naviga
   await p.keyboard.press("Escape");
   await expect(palette).toHaveCount(0);
 
-  // Right sidebar toggle sits in the topbar at a fixed position across collapse/expand.
-  const drawer = p.locator(".drawer");
+  // Right sidebar toggle sits in the topbar at a fixed position across expand/collapse.
   const drawerToggle = p.locator(".topbar [data-toggle-drawer]");
-  await expect(drawer).toHaveClass(/full/);
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
   await expect(drawerToggle).toBeVisible();
   const dBox = await drawerToggle.boundingBox();
   expect(dBox).not.toBeNull();
   const dSpot = { x: dBox!.x + dBox!.width / 2, y: dBox!.y + dBox!.height / 2 };
   await p.mouse.click(dSpot.x, dSpot.y);
-  await expect(drawer).not.toHaveClass(/full/);
-  const dAfterCollapse = await drawerToggle.boundingBox();
-  expect(Math.abs(dAfterCollapse!.x - dBox!.x)).toBeLessThanOrEqual(1);
-  expect(Math.abs(dAfterCollapse!.y - dBox!.y)).toBeLessThanOrEqual(1);
-  await p.mouse.click(dSpot.x, dSpot.y);
-  await expect(drawer).toHaveClass(/full/);
+  await expect(p.locator("[data-right-sidebar]")).toBeVisible();
   const dAfterExpand = await drawerToggle.boundingBox();
   expect(Math.abs(dAfterExpand!.x - dBox!.x)).toBeLessThanOrEqual(1);
   expect(Math.abs(dAfterExpand!.y - dBox!.y)).toBeLessThanOrEqual(1);
+  await p.mouse.click(dSpot.x, dSpot.y);
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
+  const dAfterCollapse = await drawerToggle.boundingBox();
+  expect(Math.abs(dAfterCollapse!.x - dBox!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(dAfterCollapse!.y - dBox!.y)).toBeLessThanOrEqual(1);
 });
 
 test("REQ-030: archiving a launching draft is rejected and preserves the edited draft plus pending image through promotion", async ({

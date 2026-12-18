@@ -20,6 +20,16 @@ test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", 
   await p.locator("[data-toggle-drawer]").click();
   await expect(p.locator("[data-right-sidebar]")).toBeVisible();
 
+  // Cycle hidden -> split -> full -> hidden via topbar cycle button.
+  const wb = p.locator("[data-workbench]");
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+  await p.locator("[data-layout-cycle]").click();
+  await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+  await p.locator("[data-layout-cycle]").click();
+  await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
+  await p.locator("[data-layout-cycle]").click();
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+
   // Open a second tab; main conversation stays center and right sidebar hosts tabs.
   await p.getByTitle("Open loader.rs").click();
   await expect(p.locator(".rs-tab")).toHaveCount(2);

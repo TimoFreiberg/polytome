@@ -60,7 +60,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       if (t.closest(".pin,[data-point]")) return;
       return (
         t.closest<HTMLElement>(
-          'button,a,[role="button"],[role="option"],[role="radio"],summary,.foot-pill,.pop-item,[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3,.bar,.session,.drawer,.sidebar,.thread,.modal,.foot-pop',
+          'button,a,[role="button"],[role="option"],[role="radio"],summary,.foot-pill,.pop-item,[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3,.bar,.session,.right-sidebar,.sidebar,.thread,.modal,.foot-pop',
         ) ?? (t instanceof HTMLElement ? t : t.parentElement) ?? undefined
       );
     }
@@ -76,7 +76,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       ) ??
       (p.client.boot.dev_ui_feedback_enabled
         ? t.closest<HTMLElement>(
-            "button,.bar,.session,.drawer,.sidebar,.thread",
+            "button,.bar,.session,.right-sidebar,.sidebar,.thread",
           )
         : null)
     );

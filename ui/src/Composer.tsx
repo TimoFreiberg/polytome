@@ -21,7 +21,7 @@ import type {
 } from "./bridge-contract";
 import { local, persist } from "./model";
 import { binding, pretty } from "./keys";
-import type { StripActions } from "./Strip";
+import type { StripActions } from "./Workbench";
 import { Point, type Reference, serialize } from "./point";
 import {
   cancelDraftSubmission,
@@ -710,7 +710,7 @@ export function Composer(p: {
         return;
       if (
         document.querySelector(
-          '.overlay, .toast, .pin, .context-menu, .foot-pop, [title="Close overview"], [title="Restore panes"]',
+          '.overlay, .toast, .pin, .context-menu, .foot-pop, [data-floating-composer="true"], [data-workbench-layout="full"]',
         )
       )
         return;

@@ -14,6 +14,8 @@ import {
   FileText,
   GitCompare,
   ListChecks,
+  Maximize2,
+  Minimize2,
   PanelRightClose,
   SquareTerminal,
   Terminal,
@@ -21,6 +23,7 @@ import {
 } from "lucide-solid";
 import type {
   SessionWorkbenchState,
+  WorkbenchLayout,
   WorkbenchTabKind,
   WorkbenchTabState,
 } from "./bridge-contract";
@@ -87,9 +90,11 @@ export function iconForTabKind(kind: WorkbenchTabKind) {
   }
 }
 
+const VALID_LAYOUTS = new Set<WorkbenchLayout>(["hidden", "split", "full"]);
+
 export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { open: false, active_tab_id: null, tabs: [] };
+    return { open: false, layout: "hidden", active_tab_id: null, tabs: [] };
   }
   const obj = raw as Record<string, unknown>;
   const rawTabs = Array.isArray(obj.tabs) ? obj.tabs : [];
@@ -115,19 +120,33 @@ export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
     rawActive && seen.has(rawActive)
       ? rawActive
       : (tabs[0]?.id ?? null);
-  const open = typeof obj.open === "boolean" ? obj.open : tabs.length > 0;
-  return { open, active_tab_id, tabs };
+  const rawOpen = typeof obj.open === "boolean" ? obj.open : tabs.length > 0;
+  const rawLayout =
+    typeof obj.layout === "string" && VALID_LAYOUTS.has(obj.layout as WorkbenchLayout)
+      ? (obj.layout as WorkbenchLayout)
+      : rawOpen
+        ? "split"
+        : "hidden";
+  const open = rawLayout !== "hidden";
+  const rawWidth = Number(obj.split_width);
+  const split_width =
+    Number.isFinite(rawWidth) && rawWidth >= 200 ? Math.round(rawWidth) : undefined;
+  return { open, layout: rawLayout, split_width, active_tab_id, tabs };
 }
 
 export function RightSidebar(p: {
   tabs: WorkbenchTabState[];
   activeTabId: string | null;
+  layout: WorkbenchLayout;
+  widthPx?: number;
+  narrow?: boolean;
   availablePanes: Pane[];
   resolvePane: (tab: WorkbenchTabState) => Pane;
   renderPane: (pane: Pane) => JSX.Element;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onOpenPane: (pane: Pane) => void;
+  onToggleZoom: () => void;
   onCollapse: () => void;
 }) {
   const activeTab = createMemo(() =>
@@ -166,9 +185,35 @@ export function RightSidebar(p: {
     <aside
       class="right-sidebar"
       data-right-sidebar
+      data-layout={p.layout}
       aria-label="Right sidebar"
+      style={
+        p.layout === "split" && p.widthPx
+          ? {
+              width: `${p.widthPx}px`,
+              "flex-basis": `${p.widthPx}px`,
+              "flex-grow": 0,
+              "flex-shrink": 0,
+            }
+          : undefined
+      }
     >
-      <div class="rs-tabbar" role="tablist" aria-label="Open tabs">
+      <div
+        class="rs-tabbar"
+        role="tablist"
+        aria-label="Open tabs"
+        onDblClick={(e) => {
+          if (p.narrow) return;
+          if (
+            e.target instanceof Element &&
+            e.target.closest("button, input, a, select")
+          ) {
+            return;
+          }
+          e.preventDefault();
+          p.onToggleZoom();
+        }}
+      >
         <div class="rs-tabs" ref={tabsEl}>
           <For each={p.tabs}>
             {(tab) => {
@@ -210,6 +255,28 @@ export function RightSidebar(p: {
             }}
           </For>
         </div>
+        <Show when={!p.narrow}>
+          <button
+            type="button"
+            class="rs-zoom"
+            data-right-sidebar-zoom
+            title={
+              p.layout === "full"
+                ? "Restore split view"
+                : "Maximize right sidebar"
+            }
+            aria-label={
+              p.layout === "full"
+                ? "Restore split view"
+                : "Maximize right sidebar"
+            }
+            onClick={() => p.onToggleZoom()}
+          >
+            <Show when={p.layout === "full"} fallback={<Maximize2 />}>
+              <Minimize2 />
+            </Show>
+          </button>
+        </Show>
         <button
           type="button"
           class="rs-collapse"

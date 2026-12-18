@@ -9,7 +9,7 @@ import { createFixtureRepo, type FixtureRepo } from "./fixtures/repo";
 
 const hostBinary = process.env.PT_HOST;
 const simBinary = process.env.PT_SIM_FIXTURE;
-const evidenceDir = process.env.PT_B1_EVIDENCE_DIR;
+const evidenceDir = process.env.PT_B2_EVIDENCE_DIR || process.env.PT_B1_EVIDENCE_DIR;
 
 function stopChild(child?: ChildProcess) {
   if (child && child.exitCode === null && !child.signalCode) {
@@ -278,22 +278,36 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
 
     await page.setViewportSize({ width: 760, height: 520 });
     await page.waitForTimeout(150);
+    // At narrow width (<= 900px), an open right sidebar defaults cleanly to "full"
+    // so center transcript and right sidebar don't crush each other.
+    await expect(page.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "full",
+    );
+    await assertActiveTabVisible("jj");
+    // Collapsing to hidden exposes all launchers unclipped at narrow width.
+    await page.locator("[data-toggle-drawer]").click();
+    await expect(page.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "hidden",
+    );
     await assertLaunchersUnclipped();
-    await assertActiveTabVisible("jj");
-    // Verify launchers remain clickable by mouse at narrow width without horizontal scrolling
-    // and that the active right-sidebar tab stays scrolled into view inside .rs-tabs.
+    // Clicking a launcher at narrow width reopens cleanly in "full" mode with active tab visible.
     await jobLauncher.click();
+    await expect(page.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "full",
+    );
     await assertActiveTabVisible(jobId!);
-    await artifactLauncher.click();
-    await assertActiveTabVisible(artifactId!);
-    await diffLauncher.click();
+    await page.locator('[data-tab-id="jj"] .rs-tab-btn').click();
     await assertActiveTabVisible("jj");
-    if (evidenceDir && browserName === "webkit") {
-      await page.screenshot({ path: join(evidenceDir, "b1-narrow.png") });
-    }
 
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.waitForTimeout(150);
+    await expect(page.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "split",
+    );
 
     // 3. Switch to Session Beta: open only artifact tab and type an independent draft.
     await betaRow.locator("button.fill").click();
@@ -393,6 +407,248 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
   } finally {
     stopChild(host);
     stopChild(simBeta);
+    stopChild(simAlpha);
+    await rm(runtimeDir, { recursive: true, force: true });
+    if (repo) {
+      await repo.cleanup();
+    }
+  }
+});
+
+test("B2 layout cycle (hidden/split/full), resizable split persistence, floating composer shared draft & Escape order, and narrow layout", async ({
+  page,
+  browserName,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-b2-layout-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let simAlpha: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    simAlpha = await startFixture(
+      dataDir,
+      repo.repoDir,
+      "0b2aaa-alpha",
+      "Session Alpha",
+    );
+    simAlpha.stdin?.write(
+      JSON.stringify({
+        cmd: "add_job",
+        handle: "job-b2",
+        kind: "shell",
+        status: "completed",
+        stdout: "b2 layout check output\nline 2\n",
+      }) + "\n",
+    );
+    await new Promise((r) => setTimeout(r, 150));
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl);
+
+    const alphaRow = page.locator(".session").filter({ hasText: "Session Alpha" });
+    await expect(alphaRow).toBeVisible({ timeout: 15_000 });
+    await alphaRow.locator("button.fill").click();
+    await expect(page.locator(".session.chosen")).toContainText("Session Alpha");
+
+    const wb = page.locator("[data-workbench]");
+    const cycleBtn = page.locator("[data-layout-cycle]");
+    const composer = page.locator('[data-pane="chat"] [data-composer]');
+    await expect(composer).toBeVisible({ timeout: 15_000 });
+
+    // Run scripted turn to populate artifact & diff panes.
+    await composer.fill("Run B2 layout fixture");
+    await page.getByTitle("Send", { exact: true }).click();
+    await expect(page.locator(".duration").first()).toContainText("Worked for", {
+      timeout: 15_000,
+    });
+
+    // 1. Cycle hidden -> split -> full -> hidden via cycle button.
+    await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
+    await cycleBtn.click();
+    await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+    await expect(page.locator("[data-right-sidebar]")).toBeVisible();
+
+    await cycleBtn.click();
+    await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+    await expect(page.locator("[data-floating-composer-toggle]")).toBeVisible();
+
+    await cycleBtn.click();
+    await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
+    await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
+
+    // 2. Open JJ diff tab and test keyboard shortcuts (Alt+KeyZ for zoom, Meta+Shift+KeyD for toggleDrawer).
+    await page.locator('[data-open-pane="jj"]').click();
+    await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+    await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
+      timeout: 10_000,
+    });
+
+    // Blur composer so shortcuts are tested cleanly from window scope too.
+    await page.locator('[data-tab-id="jj"] .rs-tab-btn').click();
+    await page.keyboard.press("Alt+KeyZ");
+    await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+    await page.keyboard.press("Alt+KeyZ");
+    await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+
+    await page.keyboard.press("Meta+Shift+KeyD");
+    await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
+    await page.keyboard.press("Meta+Shift+KeyD");
+    await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+
+    // 3. Drag-resize split width and verify persistence across reload (from pt-core).
+    const sidebar = page.locator("[data-right-sidebar]");
+    const beforeBox = await sidebar.boundingBox();
+    expect(beforeBox).not.toBeNull();
+
+    const resizer = page.locator("[data-workbench-resizer]");
+    await expect(resizer).toBeVisible();
+    const resBox = await resizer.boundingBox();
+    expect(resBox).not.toBeNull();
+
+    // Drag left by 120px to widen the right sidebar.
+    await page.mouse.move(resBox!.x + resBox!.width / 2, resBox!.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(resBox!.x - 120, resBox!.y + 120, { steps: 6 });
+    await page.mouse.up();
+
+    const afterDragBox = await sidebar.boundingBox();
+    expect(afterDragBox).not.toBeNull();
+    expect(afterDragBox!.width).toBeGreaterThan(beforeBox!.width + 80);
+
+    if (evidenceDir && browserName === "webkit") {
+      await mkdir(evidenceDir, { recursive: true });
+      await page.screenshot({ path: join(evidenceDir, "b2-split-normal.png") });
+    }
+
+    // Reload after clearing localStorage to verify persisted split_width restores from pt-core.
+    await page.waitForTimeout(200);
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    await expect(
+      page.locator(".session").filter({ hasText: "Session Alpha" }),
+    ).toBeVisible({ timeout: 15_000 });
+    await page
+      .locator(".session")
+      .filter({ hasText: "Session Alpha" })
+      .locator("button.fill")
+      .click();
+    await expect(sidebar).toBeVisible({ timeout: 10_000 });
+    const afterReloadBox = await sidebar.boundingBox();
+    expect(afterReloadBox).not.toBeNull();
+    expect(Math.abs(afterReloadBox!.width - afterDragBox!.width)).toBeLessThan(8);
+
+    // 4. Draft + reference attachment stability across split -> full -> floating composer -> Escape -> split -> hidden.
+    await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
+      timeout: 10_000,
+    });
+    const draftBase = "Shared draft text ";
+    await composer.fill(draftBase);
+
+    // Add a diff-line reference chip to the composer.
+    await page
+      .locator('.diff-line.add [data-diff-comment-btn]')
+      .first()
+      .click({ force: true });
+    const commentForm = page.locator("[data-diff-comment-form]");
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Check this hunk");
+    await commentForm.locator("input").press("Enter");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    // Switch to full mode via zoom button.
+    await page.locator("[data-right-sidebar-zoom]").click();
+    await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+    await expect(page.locator("[data-floating-composer-toggle]")).toBeVisible();
+
+    // Summon floating composer via Alt+KeyM shortcut.
+    await page.keyboard.press("Alt+KeyM");
+    const floatingMain = page.locator('[data-floating-composer="true"]');
+    await expect(floatingMain).toBeVisible();
+    const floatingComposer = floatingMain.locator("[data-composer]");
+    await expect(floatingComposer).toBeFocused();
+    await expect(floatingComposer).toContainText(draftBase.trim());
+    await expect(floatingComposer.locator(".chip")).toHaveCount(1);
+
+    // Edit the exact same draft in the floating composer.
+    await page.keyboard.type(" + edited in full mode");
+    await expect(floatingComposer).toContainText("edited in full mode");
+
+    if (evidenceDir && browserName === "webkit") {
+      await page.screenshot({ path: join(evidenceDir, "b2-full-normal.png") });
+    }
+
+    // First Escape dismisses the floating composer without clearing draft or reference.
+    await page.keyboard.press("Escape");
+    await expect(floatingMain).toHaveCount(0);
+    await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+    await expect(page.locator("[data-floating-composer-toggle]")).toBeVisible();
+
+    // Second Escape restores split without losing draft or reference.
+    await page.keyboard.press("Escape");
+    await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+    await expect(composer).toContainText(draftBase.trim());
+    await expect(composer).toContainText("edited in full mode");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    // Hide right sidebar and verify draft, reference, and recipient are intact.
+    await page.keyboard.press("Meta+Shift+KeyD");
+    await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
+    await expect(page.locator(".session.chosen")).toContainText("Session Alpha");
+    await expect(composer).toContainText(draftBase.trim());
+    await expect(composer).toContainText("edited in full mode");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    // 5. Narrow viewport (760x520): defaults to hidden or full with no clipped launchers/tabs.
+    await page.setViewportSize({ width: 760, height: 520 });
+    await page.waitForTimeout(150);
+    await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
+    const launchersBar = page.locator(".workbench-launchers");
+    await expect(launchersBar).toBeVisible();
+    const narrowOverflow = await launchersBar.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(narrowOverflow.scrollWidth).toBeLessThanOrEqual(
+      narrowOverflow.clientWidth + 1,
+    );
+
+    // Opening right sidebar on narrow viewport goes straight to full.
+    await cycleBtn.click();
+    await expect(wb).toHaveAttribute("data-workbench-layout", "full");
+    await expect(sidebar).toBeVisible();
+    await expect(page.locator("[data-floating-composer-toggle]")).toBeVisible();
+    const narrowSidebarBox = await sidebar.boundingBox();
+    const narrowWbBox = await wb.boundingBox();
+    expect(narrowSidebarBox).not.toBeNull();
+    expect(narrowWbBox).not.toBeNull();
+    expect(Math.abs(narrowSidebarBox!.width - narrowWbBox!.width)).toBeLessThan(4);
+
+    if (evidenceDir && browserName === "webkit") {
+      await page.screenshot({ path: join(evidenceDir, "b2-full-narrow.png") });
+    }
+
+    // Cycling again on narrow viewport returns cleanly to hidden.
+    await cycleBtn.click();
+    await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
+    await expect(composer).toContainText("edited in full mode");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
     stopChild(simAlpha);
     await rm(runtimeDir, { recursive: true, force: true });
     if (repo) {

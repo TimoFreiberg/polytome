@@ -528,8 +528,12 @@ export interface WorkbenchTabState {
   scroll_top: number;
 }
 
+export type WorkbenchLayout = "hidden" | "split" | "full";
+
 export interface SessionWorkbenchState {
   open: boolean;
+  layout?: WorkbenchLayout;
+  split_width?: number;
   active_tab_id?: string | null;
   tabs: WorkbenchTabState[];
 }

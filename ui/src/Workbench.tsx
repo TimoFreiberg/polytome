@@ -9,9 +9,10 @@ import {
   untrack,
   type JSX,
 } from "solid-js";
-import { Check, Copy } from "lucide-solid";
+import { Check, Copy, MessageSquare, X } from "lucide-solid";
 import type {
   SessionWorkbenchState,
+  WorkbenchLayout,
   WorkbenchTabState,
 } from "./bridge-contract";
 import type { Action } from "./keys";
@@ -32,16 +33,23 @@ import {
   paneKindToTabKind,
   tabKindToPaneKind,
 } from "./RightSidebar";
-import type { StripActions } from "./Strip";
+export type WorkbenchActions = {
+  open: (pane: Pane) => void;
+  action: (a: Action) => void;
+  cycleLayout: () => void;
+};
+export type StripActions = WorkbenchActions;
 
-export type { StripActions };
+const NARROW_QUERY = "(max-width: 900px)";
+const MIN_SIDEBAR_WIDTH = 240;
+const MIN_MAIN_WIDTH = 280;
 
 export function Workbench(p: {
   session: Session;
   client?: Client;
   register: (api: StripActions) => void;
   renderPane: (pane: Pane) => JSX.Element;
-  onSidebarOpenChange?: (open: boolean) => void;
+  onLayoutChange?: (layout: WorkbenchLayout) => void;
 }) {
   const sessionId = p.session.id;
   const storageKey = "workbench:" + sessionId;
@@ -55,17 +63,40 @@ export function Workbench(p: {
     }
   }
 
+  const initialLayout: WorkbenchLayout =
+    initial.layout ?? (initial.open ? "split" : "hidden");
   const [tabs, setTabs] = createSignal<WorkbenchTabState[]>(initial.tabs);
   const [activeTabId, setActiveTabId] = createSignal<string | null>(
     initial.active_tab_id ?? null,
   );
-  const [sidebarOpen, setSidebarOpen] = createSignal<boolean>(initial.open);
+  const [layout, setLayout] = createSignal<WorkbenchLayout>(initialLayout);
+  const [splitWidth, setSplitWidth] = createSignal<number | undefined>(
+    initial.split_width,
+  );
+  const [narrow, setNarrow] = createSignal<boolean>(
+    typeof window !== "undefined" &&
+      (window.innerWidth <= 900 || !!window.matchMedia?.(NARROW_QUERY).matches),
+  );
+  const [floatingComposer, setFloatingComposer] = createSignal(false);
+  const [draggingResize, setDraggingResize] = createSignal(false);
   const [copiedId, setCopiedId] = createSignal(false);
 
+  let lastOpenLayout: "split" | "full" =
+    initialLayout === "full" ? "full" : "split";
+  let workbenchEl!: HTMLDivElement;
   let mainEl!: HTMLElement;
   let copyTimer: number | undefined;
   let scrollPersistTimer: number | undefined;
   let pendingScrollFlush = false;
+  let stopResizeDrag: (() => void) | undefined;
+
+  const effectiveLayout = createMemo<WorkbenchLayout>(() => {
+    const raw = layout();
+    if (raw === "hidden") return "hidden";
+    return narrow() ? "full" : raw;
+  });
+  const isSidebarOpen = () => effectiveLayout() !== "hidden";
+  const isFull = () => effectiveLayout() === "full";
 
   const rawSessionId = () =>
     p.session.sessionId || sessionId.split(":").at(-1) || "";
@@ -82,8 +113,12 @@ export function Workbench(p: {
       curActive && currentTabs.some((t) => t.id === curActive)
         ? curActive
         : (currentTabs[0]?.id ?? null);
+    const curLayout = layout();
+    const width = splitWidth();
     return {
-      open: sidebarOpen(),
+      open: curLayout !== "hidden",
+      layout: curLayout,
+      ...(width ? { split_width: width } : {}),
       active_tab_id: validActive,
       tabs: currentTabs,
     };
@@ -115,7 +150,13 @@ export function Workbench(p: {
   }
 
   createEffect(() => {
-    p.onSidebarOpenChange?.(sidebarOpen());
+    p.onLayoutChange?.(effectiveLayout());
+  });
+
+  createEffect(() => {
+    if (effectiveLayout() !== "full") {
+      setFloatingComposer(false);
+    }
   });
 
   function resolvePane(tab: WorkbenchTabState): Pane {
@@ -128,8 +169,18 @@ export function Workbench(p: {
     };
   }
 
+  function applyLayout(next: WorkbenchLayout) {
+    if (next !== "hidden") lastOpenLayout = next;
+    setLayout(next);
+    if (next !== "full") setFloatingComposer(false);
+    flushPersistNow();
+  }
+
   function openPane(pane: Pane) {
     if (pane.id === "chat" || pane.kind === "conversation") {
+      if (isFull()) {
+        setFloatingComposer(true);
+      }
       focusChatComposer();
       return;
     }
@@ -150,14 +201,21 @@ export function Workbench(p: {
       );
     }
     setActiveTabId(pane.id);
-    setSidebarOpen(true);
+    if (layout() === "hidden") {
+      lastOpenLayout = "split";
+      setLayout("split");
+    }
+    setFloatingComposer(false);
     flushPersistNow();
   }
 
   function selectTab(tabId: string) {
     if (!tabs().some((t) => t.id === tabId)) return;
     setActiveTabId(tabId);
-    setSidebarOpen(true);
+    if (layout() === "hidden") {
+      lastOpenLayout = "split";
+      setLayout("split");
+    }
     flushPersistNow();
   }
 
@@ -169,7 +227,8 @@ export function Workbench(p: {
     setTabs(next);
     if (next.length === 0) {
       setActiveTabId(null);
-      setSidebarOpen(false);
+      setLayout("hidden");
+      setFloatingComposer(false);
     } else if (activeTabId() === tabId) {
       const fallback = next[Math.max(0, idx - 1)] ?? next[0];
       setActiveTabId(fallback?.id ?? null);
@@ -178,15 +237,78 @@ export function Workbench(p: {
   }
 
   function toggleSidebar() {
-    setSidebarOpen(!sidebarOpen());
-    flushPersistNow();
+    if (effectiveLayout() !== "hidden") {
+      if (!narrow()) {
+        lastOpenLayout = layout() === "full" ? "full" : "split";
+      }
+      applyLayout("hidden");
+    } else {
+      applyLayout(narrow() ? "split" : lastOpenLayout);
+    }
+  }
+
+  function toggleZoom() {
+    if (effectiveLayout() === "full") {
+      applyLayout(narrow() ? "hidden" : "split");
+    } else {
+      applyLayout("full");
+    }
+  }
+
+  function cycleLayout() {
+    const cur = effectiveLayout();
+    if (narrow()) {
+      applyLayout(cur === "hidden" ? "split" : "hidden");
+      return;
+    }
+    if (cur === "hidden") applyLayout("split");
+    else if (cur === "split") applyLayout("full");
+    else applyLayout("hidden");
+  }
+
+  function startResize(e: PointerEvent) {
+    if (e.button !== 0 || effectiveLayout() !== "split" || !workbenchEl) return;
+    const sidebarEl = workbenchEl.querySelector<HTMLElement>(
+      "[data-right-sidebar]",
+    );
+    if (!sidebarEl) return;
+    const containerWidth = workbenchEl.clientWidth;
+    const startRightWidth = sidebarEl.getBoundingClientRect().width;
+    const startX = e.clientX;
+    const maxRight = Math.max(MIN_SIDEBAR_WIDTH, containerWidth - MIN_MAIN_WIDTH);
+
+    setDraggingResize(true);
+    const onMove = (ev: PointerEvent) => {
+      const delta = startX - ev.clientX;
+      const clamped = Math.round(
+        Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxRight, startRightWidth + delta)),
+      );
+      setSplitWidth(clamped);
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      stopResizeDrag = undefined;
+      if (draggingResize()) {
+        setDraggingResize(false);
+        flushPersistNow();
+      }
+    };
+    stopResizeDrag = finish;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    e.preventDefault();
   }
 
   function cycleTab(delta: 1 | -1) {
     const list = tabs();
     if (list.length === 0) return;
-    if (!sidebarOpen()) {
-      setSidebarOpen(true);
+    if (!isSidebarOpen()) {
+      const target: WorkbenchLayout = narrow() ? "full" : lastOpenLayout;
+      lastOpenLayout = target;
+      setLayout(target);
       if (!activeTabId()) setActiveTabId(list[0].id);
       flushPersistNow();
       return;
@@ -224,6 +346,14 @@ export function Workbench(p: {
   }
 
   onMount(() => {
+    const syncNarrow = () => {
+      setNarrow(
+        window.innerWidth <= 900 || !!window.matchMedia?.(NARROW_QUERY).matches,
+      );
+    };
+    const mq = window.matchMedia?.(NARROW_QUERY);
+    mq?.addEventListener?.("change", syncNarrow);
+    window.addEventListener("resize", syncNarrow);
     const unsubScroll = subscribePaneScroll((sKey, paneId, top) => {
       if (sKey !== sessionId) return;
       if (!tabs().some((t) => t.id === paneId)) return;
@@ -238,14 +368,27 @@ export function Workbench(p: {
     window.addEventListener("pagehide", onPageHide);
     p.register({
       open: (pane) => openPane(pane),
+      cycleLayout,
       action: (a: Action) => {
         if (a === "toggleDrawer") toggleSidebar();
+        else if (a === "zoom") toggleZoom();
         else if (a === "nextPane") cycleTab(1);
         else if (a === "prevPane") cycleTab(-1);
-        else if (a === "composer") focusChatComposer();
+        else if (a === "composer") {
+          if (isFull()) {
+            const next = !floatingComposer();
+            setFloatingComposer(next);
+            if (next) focusChatComposer();
+          } else {
+            focusChatComposer();
+          }
+        }
       },
     });
     onCleanup(() => {
+      mq?.removeEventListener?.("change", syncNarrow);
+      window.removeEventListener("resize", syncNarrow);
+      stopResizeDrag?.();
       unsubScroll();
       window.removeEventListener("pagehide", onPageHide);
       clearTimeout(copyTimer);
@@ -260,10 +403,37 @@ export function Workbench(p: {
   return (
     <div
       class="workbench"
+      ref={workbenchEl}
       data-workbench
-      data-sidebar-open={sidebarOpen() ? "true" : "false"}
+      data-workbench-layout={effectiveLayout()}
+      data-sidebar-open={isSidebarOpen() ? "true" : "false"}
     >
-      <section class="workbench-main pane" data-pane="chat" ref={mainEl}>
+      <section
+        class="workbench-main pane"
+        data-pane="chat"
+        data-floating-composer={
+          isFull() && floatingComposer() ? "true" : undefined
+        }
+        classList={{ floating: isFull() && floatingComposer() }}
+        hidden={isFull() && !floatingComposer()}
+        ref={mainEl}
+      >
+        <Show when={isFull() && floatingComposer()}>
+          <div class="floating-head">
+            <MessageSquare />
+            <strong class="truncate">{p.session.title}</strong>
+            <span class="fill" />
+            <button
+              type="button"
+              data-floating-composer-close
+              title="Dismiss floating composer"
+              aria-label="Dismiss floating composer"
+              onClick={() => setFloatingComposer(false)}
+            >
+              <X />
+            </button>
+          </div>
+        </Show>
         <div class="bar workbench-bar">
           <div class="wb-bar-head">
             <span class="truncate">{p.session.title}</span>
@@ -295,7 +465,7 @@ export function Workbench(p: {
                   const Icon = iconForTabKind(paneKindToTabKind(pane.kind));
                   const isOpen = () => tabs().some((t) => t.id === pane.id);
                   const isActive = () =>
-                    sidebarOpen() && activeTabId() === pane.id;
+                    isSidebarOpen() && activeTabId() === pane.id;
                   return (
                     <button
                       type="button"
@@ -318,18 +488,55 @@ export function Workbench(p: {
         </div>
         {untrack(() => p.renderPane(conversation))}
       </section>
-      <Show when={sidebarOpen()}>
+      <Show when={effectiveLayout() === "split"}>
+        <div
+          class="wb-resize"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize right sidebar"
+          data-workbench-resizer
+          classList={{ dragging: draggingResize() }}
+          onPointerDown={startResize}
+          onDblClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setSplitWidth(undefined);
+            flushPersistNow();
+          }}
+        />
+      </Show>
+      <Show when={isSidebarOpen()}>
         <RightSidebar
           tabs={tabs()}
           activeTabId={activeTabId()}
+          layout={effectiveLayout()}
+          widthPx={effectiveLayout() === "split" ? splitWidth() : undefined}
+          narrow={narrow()}
           availablePanes={availablePanes()}
           resolvePane={resolvePane}
           renderPane={p.renderPane}
           onSelectTab={selectTab}
           onCloseTab={closeTab}
           onOpenPane={openPane}
+          onToggleZoom={toggleZoom}
           onCollapse={toggleSidebar}
         />
+      </Show>
+      <Show when={isFull() && !floatingComposer()}>
+        <button
+          type="button"
+          class="float-button"
+          data-floating-composer-toggle
+          title="Compose"
+          aria-label="Compose"
+          onClick={() => {
+            setFloatingComposer(true);
+            focusChatComposer();
+          }}
+        >
+          <MessageSquare />
+          <span>Compose</span>
+        </button>
       </Show>
     </div>
   );
