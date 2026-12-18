@@ -21,6 +21,7 @@ import { Transcript, Markdown, Json } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
 import { RefreshCw, Square } from "lucide-solid";
 import { FileTree, fsTarget } from "./FileTree";
+import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 import {
   ImageViewer,
   formatFileSize,
@@ -125,6 +126,11 @@ function notifyPaneScroll(key: string, top: number) {
   }
 }
 
+const scrollLockClearers = new Map<string, () => void>();
+function clearPaneScrollLock(key: string) {
+  scrollLockClearers.get(key)?.();
+}
+
 function usePaneScrollMemory(
   getEl: () => HTMLElement | undefined,
   getKey: () => string,
@@ -135,8 +141,10 @@ function usePaneScrollMemory(
     const key = getKey();
     if (!el || !key) return;
     const saved = savedPaneScroll.get(key);
+    const hasPendingJump = !!untrack(() => fileJumpMap()[key]);
     let follow = saved ? saved.follow : autoFollowDefault;
-    let lockedTop: number | null = saved && !saved.follow ? saved.top : null;
+    let lockedTop: number | null =
+      saved && !saved.follow && !hasPendingJump ? saved.top : null;
 
     const applyInitial = () => {
       if (!el.isConnected) return;
@@ -144,7 +152,7 @@ function usePaneScrollMemory(
         el.scrollTop = lockedTop;
       } else if (follow && autoFollowDefault) {
         el.scrollTop = el.scrollHeight;
-      } else if (saved) {
+      } else if (saved && !hasPendingJump) {
         el.scrollTop = saved.top;
       }
     };
@@ -154,6 +162,7 @@ function usePaneScrollMemory(
     const onUserIntent = () => {
       lockedTop = null;
     };
+    scrollLockClearers.set(key, onUserIntent);
     const onScroll = () => {
       const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
       if (lockedTop !== null) {
@@ -185,6 +194,9 @@ function usePaneScrollMemory(
     el.addEventListener("pointerdown", onUserIntent, { passive: true });
     el.addEventListener("scroll", onScroll, { passive: true });
     onCleanup(() => {
+      if (scrollLockClearers.get(key) === onUserIntent) {
+        scrollLockClearers.delete(key);
+      }
       observer.disconnect();
       el.removeEventListener("wheel", onUserIntent);
       el.removeEventListener("pointerdown", onUserIntent);
@@ -759,11 +771,17 @@ function TodosDoc(p: DocumentProps) {
   );
 }
 
-function splitFileLines(content: string): string[] {
-  if (!content) return [""];
-  const raw = content.split(/\r?\n/);
-  if (raw.length > 1 && raw[raw.length - 1] === "") raw.pop();
-  return raw;
+function countFileLines(content: string): number {
+  if (!content) return 1;
+  let count = 1;
+  const end =
+    content.endsWith("\n") && content.length > 1
+      ? content.length - 1
+      : content.length;
+  for (let i = 0; i < end; i += 1) {
+    if (content.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
 }
 
 function formatFileReadError(err: unknown, relPath: string): string {
@@ -781,7 +799,9 @@ function formatFileReadError(err: unknown, relPath: string): string {
 }
 
 function FileViewer(p: DocumentProps & { relPath: string }) {
-  let scroller: HTMLDivElement | undefined;
+  const [editorHandle, setEditorHandle] = createSignal<
+    CodeEditorHandle | undefined
+  >(undefined);
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
   const [externalChange, setExternalChange] = createSignal(false);
@@ -800,13 +820,13 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
 
   const loadedData = () => (data.state === "ready" ? data() : undefined);
 
-  const lines = createMemo(() => {
+  const lineCount = createMemo(() => {
     const res = loadedData();
-    return res ? splitFileLines(res.content) : [];
+    return res ? countFileLines(res.content) : 0;
   });
 
   const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
-  usePaneScrollMemory(() => scroller, scrollKey, false);
+  usePaneScrollMemory(() => editorHandle()?.scroller, scrollKey, false);
 
   const jumpTarget = () => fileJumpMap()[scrollKey()];
 
@@ -881,33 +901,35 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
   });
 
   function scrollToLine(line: number) {
-    const total = lines().length;
-    if (total === 0) return;
+    const handle = editorHandle();
+    const total = handle ? handle.view.state.doc.lines : lineCount();
+    if (!handle || total === 0) return;
     const clamped = Math.max(1, Math.min(total, Math.floor(line)));
+    const key = scrollKey();
+    clearPaneScrollLock(key);
+    savedPaneScroll.delete(key);
     setActiveLine(clamped);
     setGotoInput(String(clamped));
-    const apply = () => {
-      const targetEl = scroller?.querySelector<HTMLElement>(
-        `[data-file-line="${clamped}"]`,
-      );
-      if (!targetEl || !scroller) return;
-      targetEl.scrollIntoView({ block: "center", inline: "nearest" });
-      savedPaneScroll.set(scrollKey(), {
-        top: scroller.scrollTop,
-        follow: false,
-      });
-      notifyPaneScroll(scrollKey(), scroller.scrollTop);
-    };
+    handle.scrollToLine(clamped);
     requestAnimationFrame(() => {
-      apply();
-      requestAnimationFrame(apply);
+      if (!handle.scroller.isConnected) return;
+      handle.scrollToLine(clamped);
+      requestAnimationFrame(() => {
+        if (!handle.scroller.isConnected) return;
+        savedPaneScroll.set(key, {
+          top: handle.scroller.scrollTop,
+          follow: false,
+        });
+        notifyPaneScroll(key, handle.scroller.scrollTop);
+      });
     });
   }
 
   createEffect(() => {
     const loaded = loadedData();
+    const handle = editorHandle();
     const target = jumpTarget();
-    if (!loaded || !target) return;
+    if (!loaded || !handle || !target) return;
     consumeFileJumpLine(scrollKey(), target.seq);
     scrollToLine(target.line);
   });
@@ -933,7 +955,7 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
         <Show when={loadedData()}>
           {(res) => (
             <span class="file-meta muted">
-              {lines().length} lines · {formatFileSize(res().size)}
+              {lineCount()} lines · {formatFileSize(res().size)}
             </span>
           )}
         </Show>
@@ -971,10 +993,10 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
           <button type="button" class="file-external-btn" data-external-keep onClick={() => setExternalChange(false)}>Keep mine</button>
         </div>
       </Show>
-      <div class="scroll file-scroll" ref={scroller} data-file-scroller>
-        <Show
-          when={!data.error}
-          fallback={
+      <Show
+        when={!data.error}
+        fallback={
+          <div class="scroll file-scroll">
             <div class="fs-notice" data-fs-error>
               <Show
                 when={isUnsupportedRemoteError(data.error)}
@@ -994,35 +1016,28 @@ function FileViewer(p: DocumentProps & { relPath: string }) {
                 </p>
               </Show>
             </div>
+          </div>
+        }
+      >
+        <Show
+          when={loadedData()}
+          fallback={
+            <div class="scroll file-scroll">
+              <p class="muted fs-notice">Loading file…</p>
+            </div>
           }
         >
-          <Show
-            when={loadedData()}
-            fallback={<p class="muted fs-notice">Loading file…</p>}
-          >
-            <div class="file-code-view mono" role="document">
-              <For each={lines()}>
-                {(line, idx) => {
-                  const lineNum = () => idx() + 1;
-                  const isTarget = () => activeLine() === lineNum();
-                  return (
-                    <div
-                      class="file-line"
-                      classList={{ "file-line-target": isTarget() }}
-                      data-file-line={lineNum()}
-                      data-file-line-active={isTarget() ? "true" : undefined}
-                      data-origin={`${p.relPath} L${lineNum()}`}
-                    >
-                      <span class="file-ln">{lineNum()}</span>
-                      <span class="file-code">{line || " "}</span>
-                    </div>
-                  );
-                }}
-              </For>
-            </div>
-          </Show>
+          {(res) => (
+            <CodeEditor
+              content={res().content}
+              relPath={p.relPath}
+              activeLine={activeLine()}
+              onReady={(handle) => setEditorHandle(handle)}
+              onCleanupView={() => setEditorHandle(undefined)}
+            />
+          )}
         </Show>
-      </div>
+      </Show>
     </div>
   );
 }
