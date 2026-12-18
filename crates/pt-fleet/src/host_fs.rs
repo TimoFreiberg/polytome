@@ -366,12 +366,76 @@ fn local_read_image(root: &Path, rel_path: &str, max_bytes: Option<usize>) -> Re
     })
 }
 
+fn commit_exclusive_create<F>(
+    tmp_path: &Path,
+    target: &Path,
+    content: &[u8],
+    hard_link_fn: F,
+) -> Result<(), HostFsError>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match hard_link_fn(tmp_path, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(tmp_path);
+            let current_hash = std::fs::read(target).ok().map(|b| sha256_hex(&b));
+            Err(HostFsError::FileConflict { current_hash })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let _ = std::fs::remove_file(tmp_path);
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = match opts.open(target) {
+                Ok(f) => f,
+                Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let current_hash = std::fs::read(target).ok().map(|b| sha256_hex(&b));
+                    return Err(HostFsError::FileConflict { current_hash });
+                }
+                Err(open_err) => return Err(HostFsError::Io(open_err)),
+            };
+            if let Err(io_err) = file.write_all(content).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(target);
+                return Err(HostFsError::Io(io_err));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(tmp_path);
+            Err(HostFsError::Io(err))
+        }
+    }
+}
+
 fn local_write_text_cas(root: &Path, rel_path: &str, content: &str, expected_sha256: Option<&str>) -> Result<FsWriteResponse, HostFsError> {
     let canon_root = canonicalize_root(root)?;
     let clean_rel = parse_rel_path(rel_path, false)?;
-    let target = resolve_write_target(&canon_root, &clean_rel)?;
-    let lock = write_lock_for(&target);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // Key the per-target lock by the canonicalized parent directory of the resolved write target
+    // so case-insensitive aliases (e.g. `Note.txt` vs `note.txt` on APFS) serialize mutually.
+    let initial_target = resolve_write_target(&canon_root, &clean_rel)?;
+    let mut lock_dir = initial_target.parent().unwrap_or(&initial_target).to_path_buf();
+    let mut lock = write_lock_for(&lock_dir);
+    let mut _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let target = loop {
+        let revalidated = resolve_write_target(&canon_root, &clean_rel)?;
+        let revalidated_dir = revalidated.parent().unwrap_or(&revalidated);
+        if revalidated_dir == lock_dir {
+            break revalidated;
+        }
+        drop(_guard);
+        lock_dir = revalidated_dir.to_path_buf();
+        lock = write_lock_for(&lock_dir);
+        _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    };
 
     let existing_perms = match std::fs::read(&target) {
         Ok(existing) => {
@@ -420,26 +484,9 @@ fn local_write_text_cas(root: &Path, rel_path: &str, content: &str, expected_sha
             return Err(HostFsError::Io(err));
         }
     } else {
-        match std::fs::hard_link(&tmp_path, &target) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&tmp_path);
-                let current_hash = std::fs::read(&target).ok().map(|b| sha256_hex(&b));
-                return Err(HostFsError::FileConflict { current_hash });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                if let Err(rename_err) = std::fs::rename(&tmp_path, &target) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(HostFsError::Io(rename_err));
-                }
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(HostFsError::Io(err));
-            }
-        }
+        commit_exclusive_create(&tmp_path, &target, content.as_bytes(), |src, dst| {
+            std::fs::hard_link(src, dst)
+        })?;
     }
 
     Ok(FsWriteResponse {
@@ -780,5 +827,124 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_write_cas_serializes_case_insensitive_aliases() {
+        let root = temp_dir("cas-case-alias");
+        std::fs::write(root.join("Note.txt"), "probe\n").unwrap();
+        let case_insensitive = root.join("note.txt").exists();
+
+        if case_insensitive {
+            for i in 0..10 {
+                let seed = format!("seed-{i}\n");
+                std::fs::write(root.join("Note.txt"), &seed).unwrap();
+                let initial_hash = sha256_hex(seed.as_bytes());
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                let (r1, b1, h1) = (root.clone(), Arc::clone(&barrier), initial_hash.clone());
+                let (r2, b2, h2) = (root.clone(), Arc::clone(&barrier), initial_hash);
+                let t1 = tokio::spawn(async move {
+                    b1.wait().await;
+                    LocalHostFs
+                        .write_text_cas(&r1, "Note.txt", &format!("upper-{i}\n"), Some(&h1))
+                        .await
+                });
+                let t2 = tokio::spawn(async move {
+                    b2.wait().await;
+                    LocalHostFs
+                        .write_text_cas(&r2, "note.txt", &format!("lower-{i}\n"), Some(&h2))
+                        .await
+                });
+                let (res1, res2) = tokio::join!(t1, t2);
+                let results = [res1.unwrap(), res2.unwrap()];
+                let ok_res: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+                let conflict_res: Vec<_> = results
+                    .iter()
+                    .filter_map(|r| match r {
+                        Err(HostFsError::FileConflict { current_hash: Some(h) }) => Some(h.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ok_res.len(), 1, "iter {i}: expected exactly one Ok, got {results:?}");
+                assert_eq!(conflict_res.len(), 1, "iter {i}: expected exactly one FileConflict, got {results:?}");
+                assert_eq!(conflict_res[0], ok_res[0].sha256);
+                let final_content = std::fs::read_to_string(root.join("Note.txt")).unwrap();
+                assert_eq!(sha256_hex(final_content.as_bytes()), ok_res[0].sha256);
+            }
+
+            // Competing creates on case-insensitive aliases must also serialize.
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let (r1, b1) = (root.clone(), Arc::clone(&barrier));
+            let (r2, b2) = (root.clone(), Arc::clone(&barrier));
+            let c1 = tokio::spawn(async move {
+                b1.wait().await;
+                LocalHostFs.write_text_cas(&r1, "Fresh.txt", "upper-create\n", None).await
+            });
+            let c2 = tokio::spawn(async move {
+                b2.wait().await;
+                LocalHostFs.write_text_cas(&r2, "fresh.txt", "lower-create\n", None).await
+            });
+            let (cres1, cres2) = tokio::join!(c1, c2);
+            let cresults = [cres1.unwrap(), cres2.unwrap()];
+            let cok: Vec<_> = cresults.iter().filter_map(|r| r.as_ref().ok()).collect();
+            let cconflict: Vec<_> = cresults
+                .iter()
+                .filter_map(|r| match r {
+                    Err(HostFsError::FileConflict { current_hash: Some(h) }) => Some(h.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cok.len(), 1, "expected exactly one Ok on alias create, got {cresults:?}");
+            assert_eq!(cconflict.len(), 1, "expected exactly one FileConflict on alias create, got {cresults:?}");
+            assert_eq!(cconflict[0], cok[0].sha256);
+        } else {
+            // Case-sensitive filesystem: `Note.txt` and `note.txt` are distinct files.
+            let created = LocalHostFs.write_text_cas(&root, "note.txt", "distinct\n", None).await.unwrap();
+            assert_eq!(created.sha256, sha256_hex(b"distinct\n"));
+            assert_eq!(std::fs::read_to_string(root.join("Note.txt")).unwrap(), "probe\n");
+            assert_eq!(std::fs::read_to_string(root.join("note.txt")).unwrap(), "distinct\n");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_exclusive_create_unsupported_hard_link_does_not_clobber() {
+        let root = temp_dir("create-fallback");
+        let target = root.join("competing.txt");
+        let tmp_path = root.join(".pt-tmp-test");
+        std::fs::write(&target, "existing-winner\n").unwrap();
+        std::fs::write(&tmp_path, "attempted-clobber\n").unwrap();
+
+        let err = commit_exclusive_create(&tmp_path, &target, b"attempted-clobber\n", |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .unwrap_err();
+        let expected_hash = sha256_hex(b"existing-winner\n");
+        assert!(
+            matches!(err, HostFsError::FileConflict { current_hash: Some(ref h) } if h == &expected_hash),
+            "expected FileConflict with competing hash, got {err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "existing-winner\n");
+        assert!(!tmp_path.exists());
+
+        // When target does not exist, Unsupported fallback creates it cleanly without clobbering.
+        let fresh = root.join("fresh.txt");
+        let tmp_fresh = root.join(".pt-tmp-fresh");
+        std::fs::write(&tmp_fresh, "fresh-data\n").unwrap();
+        commit_exclusive_create(&tmp_fresh, &fresh, b"fresh-data\n", |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "fresh-data\n");
+        assert!(!tmp_fresh.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
