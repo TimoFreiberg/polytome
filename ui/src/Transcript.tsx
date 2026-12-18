@@ -767,9 +767,9 @@ function Group(p: {
 const LONG_PROMPT_CHAR_THRESHOLD = 560;
 const LONG_PROMPT_LINE_THRESHOLD = 10;
 
-type TurnEditKind = "write" | "edit" | "delete";
+export type TurnEditKind = "write" | "edit" | "delete";
 
-type TurnEditFile = {
+export type TurnEditFile = {
   absPath: string;
   relPath: string;
   displayPath: string;
@@ -804,7 +804,7 @@ function toRepoRelative(
   return { relPath, displayPath: relPath, workspace: null };
 }
 
-function buildTurnEdits(
+export function buildTurnEdits(
   entries: EvidenceEntry[],
   projectPath?: string,
 ): TurnEditFile[] {
@@ -866,7 +866,7 @@ function buildTurnEdits(
   return Array.from(byPath.values());
 }
 
-function chooseDiffWorkspace(files: TurnEditFile[]): string | null {
+export function chooseDiffWorkspace(files: TurnEditFile[]): string | null {
   const counts = new Map<string, number>();
   for (const f of files) {
     const key = f.workspace ?? "";
@@ -887,7 +887,7 @@ function chooseDiffWorkspace(files: TurnEditFile[]): string | null {
   return bestKey || null;
 }
 
-function editKindBadge(kind: TurnEditKind): {
+export function editKindBadge(kind: TurnEditKind): {
   code: "W" | "E" | "D";
   label: string;
   cls: "added" | "modified" | "deleted";

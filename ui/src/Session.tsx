@@ -18,6 +18,8 @@ import { Transcript } from "./Transcript";
 import { openResolvedFileLink } from "./Documents";
 import { Interview } from "./Interview";
 import { Document } from "./Documents";
+import { OverviewPopover } from "./OverviewPopover";
+import { TodoBar } from "./TodoBar";
 export function SessionPane(p: {
   client: Live;
   id: string;
@@ -79,9 +81,49 @@ export function SessionPane(p: {
     );
   }
   const [browse, toggle] = createSignal(false),
+    [overviewOpen, setOverviewOpen] = createSignal(false),
     [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal(""),
     [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]);
+
+  function setOverview(next: boolean, restoreFocus = false) {
+    setOverviewOpen(next);
+    window.dispatchEvent(
+      new CustomEvent("pt-session-overview-state", {
+        detail: { session_key, open: next },
+      }),
+    );
+    if (!next && restoreFocus) {
+      requestAnimationFrame(() => {
+        document
+          .querySelector<HTMLElement>(
+            '[data-pane="chat"] [data-overview-trigger]',
+          )
+          ?.focus();
+      });
+    }
+  }
+
+  if (p.pane.id === "chat") {
+    const onOverviewEvent = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          session_key?: string;
+          open?: boolean;
+          toggle?: boolean;
+        }>
+      ).detail;
+      if (detail?.session_key && detail.session_key !== session_key) return;
+      const next = detail?.toggle
+        ? !overviewOpen()
+        : Boolean(detail?.open ?? !overviewOpen());
+      setOverview(next, !next);
+    };
+    window.addEventListener("pt-session-overview", onOverviewEvent);
+    onCleanup(() => {
+      window.removeEventListener("pt-session-overview", onOverviewEvent);
+    });
+  }
   const stopped = () => c.summary(session_key)?.lifecycle === "stopped";
 
   const evidenceTrigger = createMemo(
@@ -159,6 +201,41 @@ export function SessionPane(p: {
         }
       });
   });
+  async function resolveAndOpenFileLink(opts: {
+    candidate: string;
+    turnIndex?: number;
+    promptId?: string;
+    fallbackRelPath?: string;
+  }) {
+    const view = c.view(session_key);
+    const summary = c.summary(session_key);
+    const projectPath =
+      view?.header.project_cwd || view?.header.cwd || summary?.project_path;
+    const isDraft = session_key.startsWith("new:");
+    try {
+      const res = await c.call({
+        type: "resolve_transcript_paths",
+        ...(isDraft
+          ? {
+              host_id: summary?.host_id ?? "local",
+              project_root: projectPath,
+            }
+          : { session_key }),
+        turn_index: opts.turnIndex,
+        prompt_id: opts.promptId,
+        candidates: [opts.candidate],
+      });
+      if (
+        !openResolvedFileLink(res.matches[0], p.api().openFile, projectPath) &&
+        opts.fallbackRelPath
+      ) {
+        p.api().openFile(opts.fallbackRelPath);
+      }
+    } catch {
+      if (opts.fallbackRelPath) p.api().openFile(opts.fallbackRelPath);
+    }
+  }
+
   async function resumeStopped() {
     const summary = c.summary(session_key);
     if (!summary || !c.resume || resuming()) return;
@@ -192,6 +269,54 @@ export function SessionPane(p: {
             fallback={<Document client={c} view={v()} pane={p.pane} api={p.api} />}
           >
             <div class="chat">
+              <OverviewPopover
+                open={overviewOpen()}
+                view={v()}
+                evidence={evidenceEntries()}
+                projectPath={
+                  v().header.project_cwd ||
+                  v().header.cwd ||
+                  c.summary(session_key)?.project_path
+                }
+                onClose={(opts) => setOverview(false, !!opts?.restoreFocus)}
+                onOpenChangeFile={(file) => {
+                  void resolveAndOpenFileLink({
+                    candidate: file.absPath,
+                    fallbackRelPath: file.relPath,
+                  });
+                }}
+                onOpenDiff={({ paths, workspace }) => {
+                  p.api().openDiff({
+                    filterPaths: paths,
+                    filterBanner: "Working copy · may include other edits",
+                    workspace,
+                  });
+                }}
+                onOpenJob={(job) => {
+                  p.api().open({
+                    id: "job:" + job.handle,
+                    kind: job.job_kind === "subagent" ? "agent" : "job",
+                    title: job.label || job.handle,
+                  });
+                }}
+                onOpenAttachedArtifact={(artifact) => {
+                  p.api().open({
+                    id: "file:" + artifact.artifact_key,
+                    kind: "artifact",
+                    title: artifact.title || artifact.path,
+                  });
+                }}
+                onOpenHtmlFile={(relPath) => {
+                  p.api().openFile(relPath);
+                }}
+                onOpenSurface={(surface) => {
+                  p.api().open({
+                    id: "surface:" + surface.plugin + ":" + surface.surface_id,
+                    kind: "surface",
+                    title: surface.surface_id,
+                  });
+                }}
+              />
               <Show when={stopped()}>
                 <div class="stopped-banner">
                   <span>Session stopped</span>
@@ -243,39 +368,7 @@ export function SessionPane(p: {
                           workspace,
                         });
                       }}
-                      onResolveFileLink={async ({
-                        candidate,
-                        turnIndex,
-                        promptId,
-                      }) => {
-                        try {
-                          const summary = c.summary(session_key);
-                          const projectPath =
-                            v().header.project_cwd ||
-                            v().header.cwd ||
-                            summary?.project_path;
-                          const isDraft = session_key.startsWith("new:");
-                          const res = await c.call({
-                            type: "resolve_transcript_paths",
-                            ...(isDraft
-                              ? {
-                                  host_id: summary?.host_id ?? "local",
-                                  project_root: projectPath,
-                                }
-                              : { session_key }),
-                            turn_index: turnIndex,
-                            prompt_id: promptId,
-                            candidates: [candidate],
-                          });
-                          openResolvedFileLink(
-                            res.matches[0],
-                            p.api().openFile,
-                            projectPath,
-                          );
-                        } catch {
-                          // Ignore unresolvable or remote-unsupported links.
-                        }
-                      }}
+                      onResolveFileLink={(req) => resolveAndOpenFileLink(req)}
                       rewind={async (target_id) => {
                         await c.call({
                           type: "rewind_session",
@@ -292,6 +385,7 @@ export function SessionPane(p: {
                         </button>
                       </Show>
                     </Transcript>
+                    <TodoBar todos={v().attached.todos} />
                     <Composer view={v()} client={c} api={p.api} />
                     <SessionFooter
                       view={v()}

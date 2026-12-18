@@ -9,7 +9,7 @@ import {
   untrack,
   type JSX,
 } from "solid-js";
-import { Check, Copy, MessageSquare, X } from "lucide-solid";
+import { Check, Copy, Layers, MessageSquare, X } from "lucide-solid";
 import type {
   ResolvedTranscriptPath,
   SessionWorkbenchState,
@@ -117,6 +117,7 @@ export function Workbench(p: {
       (window.innerWidth <= 900 || !!window.matchMedia?.(NARROW_QUERY).matches),
   );
   const [floatingComposer, setFloatingComposer] = createSignal(false);
+  const [overviewOpen, setOverviewOpen] = createSignal(false);
   const [draggingResize, setDraggingResize] = createSignal(false);
   const [copiedId, setCopiedId] = createSignal(false);
   const [pendingCloseTab, setPendingCloseTab] =
@@ -468,6 +469,14 @@ export function Workbench(p: {
     return true;
   }
 
+  function toggleOverview() {
+    window.dispatchEvent(
+      new CustomEvent("pt-session-overview", {
+        detail: { session_key: sessionId, toggle: true },
+      }),
+    );
+  }
+
   function toggleTerminal() {
     if (isSidebarOpen() && activeTabId() === TERMINAL_PANE.id) {
       if (!narrow()) {
@@ -656,6 +665,13 @@ export function Workbench(p: {
         resolution: detail.resolution ?? null,
       });
     };
+    const onOverviewStateEvent = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ session_key?: string; open?: boolean }>
+      ).detail;
+      if (detail?.session_key && detail.session_key !== sessionId) return;
+      setOverviewOpen(!!detail?.open);
+    };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape" && pendingCloseTab() && !closeSaveBusy()) {
         ev.preventDefault();
@@ -666,6 +682,7 @@ export function Workbench(p: {
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pt-pin-tab", onPinTabEvent);
     window.addEventListener("pt-open-file", onOpenFileEvent);
+    window.addEventListener("pt-session-overview-state", onOverviewStateEvent);
     window.addEventListener("keydown", onKeyDown, true);
     p.register({
       open: (pane, opts) => openPane(pane, opts),
@@ -678,6 +695,7 @@ export function Workbench(p: {
       action: (a: Action) => {
         if (a === "toggleDrawer") toggleSidebar();
         else if (a === "toggleTerminal") toggleTerminal();
+        else if (a === "overview") toggleOverview();
         else if (a === "zoom") toggleZoom();
         else if (a === "nextPane") cycleTab(1);
         else if (a === "prevPane") cycleTab(-1);
@@ -700,6 +718,7 @@ export function Workbench(p: {
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pt-pin-tab", onPinTabEvent);
       window.removeEventListener("pt-open-file", onOpenFileEvent);
+      window.removeEventListener("pt-session-overview-state", onOverviewStateEvent);
       window.removeEventListener("keydown", onKeyDown, true);
       clearTimeout(copyTimer);
       if (pendingScrollFlush) {
@@ -779,44 +798,55 @@ export function Workbench(p: {
               )}
             </Show>
           </div>
-          <Show when={availablePanes().length > 0}>
-            <div
-              class="workbench-launchers"
-              role="toolbar"
-              aria-label="Session panes"
+          <div
+            class="workbench-launchers"
+            role="toolbar"
+            aria-label="Session panes"
+          >
+            <button
+              type="button"
+              class="wb-launcher wb-overview-trigger"
+              data-overview-trigger
+              title="Session overview (⌥O)"
+              aria-haspopup="dialog"
+              aria-expanded={overviewOpen()}
+              classList={{ chosen: overviewOpen() }}
+              onClick={() => toggleOverview()}
             >
-              <For each={availablePanes()}>
-                {(pane) => {
-                  const Icon = iconForTabKind(
-                    paneKindToTabKind(pane.kind),
-                    pane.id,
-                  );
-                  const isOpen = () => tabs().some((t) => t.id === pane.id);
-                  const isActive = () =>
-                    isSidebarOpen() && activeTabId() === pane.id;
-                  return (
-                    <button
-                      type="button"
-                      class="wb-launcher"
-                      data-open-pane={pane.id}
-                      data-drawer-item={pane.id}
-                      title={`Open ${pane.title}`}
-                      aria-pressed={isActive()}
-                      classList={{ open: isOpen(), chosen: isActive() }}
-                      onClick={() => openPane(pane)}
-                      onDblClick={(e) => {
-                        e.preventDefault();
-                        openPane(pane, { pin: true });
-                      }}
-                    >
-                      <Icon />
-                      <span class="truncate">{pane.title}</span>
-                    </button>
-                  );
-                }}
-              </For>
-            </div>
-          </Show>
+              <Layers />
+              <span>Overview</span>
+            </button>
+            <For each={availablePanes()}>
+              {(pane) => {
+                const Icon = iconForTabKind(
+                  paneKindToTabKind(pane.kind),
+                  pane.id,
+                );
+                const isOpen = () => tabs().some((t) => t.id === pane.id);
+                const isActive = () =>
+                  isSidebarOpen() && activeTabId() === pane.id;
+                return (
+                  <button
+                    type="button"
+                    class="wb-launcher"
+                    data-open-pane={pane.id}
+                    data-drawer-item={pane.id}
+                    title={`Open ${pane.title}`}
+                    aria-pressed={isActive()}
+                    classList={{ open: isOpen(), chosen: isActive() }}
+                    onClick={() => openPane(pane)}
+                    onDblClick={(e) => {
+                      e.preventDefault();
+                      openPane(pane, { pin: true });
+                    }}
+                  >
+                    <Icon />
+                    <span class="truncate">{pane.title}</span>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
         </div>
         {untrack(() => p.renderPane(conversation))}
       </section>

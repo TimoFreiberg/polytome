@@ -1,0 +1,430 @@
+import { test, expect } from "@playwright/test";
+import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { createFixtureRepo, type FixtureRepo } from "./fixtures/repo";
+
+const hostBinary = process.env.PT_HOST;
+const simBinary = process.env.PT_SIM_FIXTURE;
+const evidenceDir = process.env.PT_N5_EVIDENCE_DIR;
+
+function stopChild(child?: ChildProcess) {
+  if (child && child.exitCode === null && !child.signalCode) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
+async function nextLine(child: ChildProcess, label: string): Promise<string> {
+  const lines = createInterface({ input: child.stdout! });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const [line] = await Promise.race([
+      once(lines, "line"),
+      once(child, "exit").then(([code]) => {
+        throw new Error(`${label} exited early (${code})`);
+      }),
+      new Promise<never>((_, rej) => {
+        timer = setTimeout(() => rej(new Error(`${label} timeout`)), 15_000);
+      }),
+    ]);
+    return String(line);
+  } finally {
+    if (timer) clearTimeout(timer);
+    lines.close();
+  }
+}
+
+test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sidebar tabs, and support keyboard/outside-click close", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const sessionRich = {
+    session_key: "local:n5-rich",
+    host_id: "local",
+    remote_host_label: null,
+    session_id: "n5-rich",
+    title: "Overview & Todos",
+    project_path: "/repo/demo",
+    project_name: "demo",
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+  const sessionEmpty = {
+    ...sessionRich,
+    session_key: "local:n5-empty",
+    session_id: "n5-empty",
+    title: "Clean Session",
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { req, id } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionRich, sessionEmpty],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        const isRich = req.session_key === "local:n5-rich";
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: isRich ? "Overview & Todos" : "Clean Session",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: isRich
+            ? [
+                {
+                  kind: "turn",
+                  turn_id: "t1",
+                  prompt_id: "p1",
+                  user_prompt: { text: "Build the overview popover and todo bar" },
+                  pre_answer_prose: [],
+                  activity_groups: [],
+                  final_answer_markdown: "Implemented the overview popover and compact todo bar.",
+                  completion: { state: "completed_collapsed", duration_ms: 1400 },
+                },
+              ]
+            : [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: isRich
+            ? {
+                jobs: [
+                  {
+                    handle: "sub-audit",
+                    job_kind: "subagent",
+                    status: "running",
+                    label: "Audit layout",
+                  },
+                  {
+                    handle: "shell-test",
+                    job_kind: "shell",
+                    status: "completed",
+                    label: "pnpm check",
+                  },
+                ],
+                artifacts: [
+                  {
+                    artifact_key: "arch-html",
+                    kind: "html",
+                    title: "Architecture",
+                    path: "scratch/architecture.html",
+                    source: "scratch",
+                  },
+                ],
+                surfaces: [],
+                flags: [],
+                todos: [
+                  { id: "td-1", title: "Wire overview trigger in header", status: "done", depends_on: [] },
+                  { id: "td-2", title: "Build compact todo bar above composer", status: "in_progress", depends_on: [] },
+                  { id: "td-3", title: "Verify narrow viewport layout", status: "pending", depends_on: [] },
+                  { id: "td-4", title: "Wait for upstream schema merge", status: "blocked", depends_on: [] },
+                  { id: "td-5", title: "Drop legacy strip fallback", status: "cancelled", depends_on: [] },
+                ],
+              }
+            : { jobs: [], artifacts: [], surfaces: [], flags: [], todos: [] },
+        };
+      } else if (req.type === "session_evidence") {
+        data = {
+          session_key: req.session_key,
+          entries:
+            req.session_key === "local:n5-rich"
+              ? [
+                  {
+                    call_id: "c1",
+                    turn_index: 0,
+                    kind: "edit",
+                    abs_path: "/repo/demo/src/Session.tsx",
+                    diff_preview: {
+                      summary: "Edited Session.tsx",
+                      new_path: "src/Session.tsx",
+                      added_lines: 12,
+                      removed_lines: 3,
+                      omitted_line_count: 0,
+                      lines: [],
+                    },
+                  },
+                  {
+                    call_id: "c2",
+                    turn_index: 0,
+                    kind: "write",
+                    abs_path: "/repo/demo/preview/report.html",
+                    diff_preview: {
+                      summary: "Created report.html",
+                      new_path: "preview/report.html",
+                      added_lines: 24,
+                      removed_lines: 0,
+                      omitted_line_count: 0,
+                      lines: [],
+                    },
+                  },
+                ]
+              : [],
+        };
+      } else if (req.type === "get_job_detail") {
+        data = {
+          summary: { handle: req.handle, job_kind: "subagent", status: "running", label: "Audit layout" },
+          stdout: "Checking layout\n",
+          stderr: "",
+          subagent_transcript: [],
+        };
+      } else if (req.type === "open_artifact_sandbox") {
+        data = {
+          sandbox_url: "about:blank",
+          frame_nonce: "nonce-1",
+          content_kind: "html",
+        };
+      } else if (req.type === "resolve_transcript_paths") {
+        data = {
+          matches: [
+            {
+              candidate: req.candidates[0],
+              best: {
+                rel_path: "src/Session.tsx",
+                abs_path: "/repo/demo/src/Session.tsx",
+                source: "session_evidence",
+              },
+              alternatives: [],
+            },
+          ],
+        };
+      } else if (req.type === "fs_read") {
+        data = {
+          rel_path: req.rel_path,
+          content: "export const ok = true;\n",
+          sha256: "abc",
+          size: 24,
+          truncated: false,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Overview & Todos" })).toBeVisible();
+
+  // 1. TodoBar renders collapsed above composer with "1/5 steps" and active step summary.
+  const todoBar = p.locator("[data-todo-bar]");
+  await expect(todoBar).toBeVisible();
+  await expect(todoBar).toHaveAttribute("data-todo-expanded", "false");
+  await expect(todoBar.locator("[data-todo-bar-count]")).toHaveText("1/5 steps");
+  await expect(todoBar.locator("[data-todo-bar-active]")).toContainText("Build compact todo bar");
+  await expect(todoBar.locator("[data-todo-bar-list]")).toHaveCount(0);
+
+  // Expand TodoBar and verify all 5 status icons/rows render, keeping "blocked" distinct from "cancelled".
+  await todoBar.locator("[data-todo-bar-toggle]").click();
+  await expect(todoBar).toHaveAttribute("data-todo-expanded", "true");
+  await expect(todoBar.locator('[data-todo-item="td-1"]')).toHaveAttribute("data-todo-status", "completed");
+  await expect(todoBar.locator('[data-todo-item="td-2"]')).toHaveAttribute("data-todo-status", "in_progress");
+  await expect(todoBar.locator('[data-todo-item="td-3"]')).toHaveAttribute("data-todo-status", "pending");
+
+  const blockedItem = todoBar.locator('[data-todo-item="td-4"]');
+  await expect(blockedItem).toHaveAttribute("data-todo-status", "blocked");
+  await expect(blockedItem.locator(".todo-item-icon")).toHaveAttribute("aria-label", "Blocked");
+  await expect(blockedItem).toHaveCSS("text-decoration-line", "none");
+
+  const cancelledItem = todoBar.locator('[data-todo-item="td-5"]');
+  await expect(cancelledItem).toHaveAttribute("data-todo-status", "cancelled");
+  await expect(cancelledItem.locator(".todo-item-icon")).toHaveAttribute("aria-label", "Cancelled");
+  await expect(cancelledItem).toHaveCSS("text-decoration-line", "line-through");
+
+  // 2. Open OverviewPopover via header trigger; populated groups show, empty Uploads group is hidden.
+  const trigger = p.locator("[data-overview-trigger]");
+  await trigger.click();
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+  await expect(popover.locator('[data-overview-group="changes"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-group="jobs"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-group="artifacts"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-group="uploads"]')).toHaveCount(0);
+  await expect(popover.locator('[data-overview-item="artifact:attached:arch-html"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-item="artifact:evidence:preview/report.html"]')).toBeVisible();
+
+  // Gate V screenshots (normal 1340x870 + narrow 760x520).
+  if (evidenceDir) {
+    await mkdir(evidenceDir, { recursive: true });
+    await p.screenshot({ path: join(evidenceDir, "n5-normal.png") });
+    await p.setViewportSize({ width: 760, height: 520 });
+    await expect(popover).toBeVisible();
+    await expect(todoBar).toBeVisible();
+    await p.screenshot({ path: join(evidenceDir, "n5-narrow.png") });
+    await p.setViewportSize({ width: 1340, height: 870 });
+  }
+
+  // 3. Escape closes popover and returns focus to trigger; Alt+O reopens; outside click closes.
+  await p.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+
+  await p.keyboard.press("Alt+KeyO");
+  await expect(popover).toBeVisible();
+  await p.locator("[data-composer]").click();
+  await expect(popover).toHaveCount(0);
+
+  // 4. Clicking an item in OverviewPopover opens its right-sidebar tab and closes the popover.
+  await trigger.click();
+  await popover.locator('[data-overview-item="job:sub-audit"]').click();
+  await expect(popover).toHaveCount(0);
+  await expect(p.locator('[data-pane="job:sub-audit"]')).toBeVisible();
+
+  await trigger.click();
+  await popover.locator('[data-overview-item="artifact:attached:arch-html"]').click();
+  await expect(popover).toHaveCount(0);
+  await expect(p.locator('[data-pane="file:arch-html"]')).toBeVisible();
+
+  // 5. Collapse TodoBar, then switch to empty session: TodoBar is hidden and Overview shows empty state.
+  await todoBar.locator("[data-todo-bar-toggle]").click();
+  await expect(todoBar).toHaveAttribute("data-todo-expanded", "false");
+
+  await p.locator(".session", { hasText: "Clean Session" }).click();
+  await expect(p.locator("[data-todo-bar]")).toHaveCount(0);
+  await trigger.click();
+  await expect(p.locator("[data-overview-empty]")).toHaveText("Nothing attached yet");
+  await expect(p.locator("[data-overview-group]")).toHaveCount(0);
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("N5: real pt-sim-fixture session populates OverviewPopover groups and opens artifact/job/diff tabs", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-n5-overview-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0n5ovr-overview",
+        "--title",
+        "N5 Live Overview",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    await nextLine(fixture, "pt-sim-fixture");
+
+    host = spawn(
+      resolve(hostBinary!),
+      ["--state-dir", stateDir, "--data-dir", dataDir, "--dist", resolve("dist")],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, PT_NO_BROWSER_OPEN: "1" },
+      },
+    );
+    const bootUrl = await nextLine(host, "pt-headless-host");
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(bootUrl, { waitUntil: "domcontentloaded" });
+    await page.getByRole("button", { name: "N5 Live Overview", exact: true }).click();
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+    await expect(page.locator("[data-todo-bar]")).toHaveCount(0);
+
+    // Add a subagent job and run scripted file-tools turn so Changes, Jobs, Artifacts, and Surfaces populate.
+    fixture.stdin!.write(
+      JSON.stringify({ cmd: "add_job", handle: "sub-review", kind: "subagent", status: "completed", stdout: "ok\n" }) +
+        "\n",
+    );
+    fixture.stdin!.write(JSON.stringify({ cmd: "enqueue_file_tools_turn" }) + "\n");
+    await composer.click();
+    await composer.fill("Run overview fixture turn");
+    await composer.press("Enter");
+    await expect(page.getByText("Grouped the latency bars")).toBeVisible({ timeout: 20_000 });
+
+    const trigger = page.locator("[data-overview-trigger]");
+    await trigger.click();
+    const popover = page.locator("[data-overview-popover]");
+    await expect(popover).toBeVisible();
+    await expect(popover.locator('[data-overview-group="changes"]')).toBeVisible();
+    await expect(popover.locator('[data-overview-group="jobs"]')).toBeVisible();
+    await expect(popover.locator('[data-overview-group="artifacts"]')).toBeVisible();
+    await expect(popover.locator('[data-overview-group="uploads"]')).toBeVisible();
+
+    // Clicking the scratch HTML artifact opens the isolated Artifact right-sidebar tab and closes the popover.
+    await popover.locator('[data-overview-group="artifacts"] .overview-row').first().click();
+    await expect(popover).toHaveCount(0);
+    await expect(page.locator("[data-right-sidebar] iframe")).toBeVisible({ timeout: 15_000 });
+
+    // Clicking Diff action in Changes opens the filtered JJ diff tab.
+    await trigger.click();
+    await popover.locator("[data-overview-open-diff]").click();
+    await expect(popover).toHaveCount(0);
+    await expect(page.locator('[data-pane="jj"]')).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await repo?.cleanup().catch(() => {});
+    await rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

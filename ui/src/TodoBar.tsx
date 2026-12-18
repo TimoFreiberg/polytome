@@ -1,0 +1,113 @@
+import { For, Show, createMemo, createSignal } from "solid-js";
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  ListTodo,
+  LoaderCircle,
+  PauseCircle,
+  XCircle,
+} from "lucide-solid";
+import type { TodoEntry } from "./bridge-contract";
+
+export type NormalizedTodoStatus =
+  | "completed"
+  | "in_progress"
+  | "pending"
+  | "blocked"
+  | "failed"
+  | "cancelled";
+
+export function normalizeTodoStatus(raw: string): NormalizedTodoStatus {
+  const s = (raw || "").toLowerCase().trim();
+  if (s === "done" || s === "completed" || s === "complete") return "completed";
+  if (s === "in_progress" || s === "in-progress" || s === "running" || s === "active") return "in_progress";
+  if (s === "blocked") return "blocked";
+  if (s === "failed") return "failed";
+  if (s === "cancelled" || s === "canceled") return "cancelled";
+  return "pending";
+}
+
+const STATUS_LABELS: Record<NormalizedTodoStatus, string> = {
+  completed: "Completed",
+  in_progress: "In progress",
+  pending: "Pending",
+  blocked: "Blocked",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+export function TodoBar(p: { todos: TodoEntry[] }) {
+  const [expanded, setExpanded] = createSignal(false);
+  const items = createMemo(() =>
+    (p.todos ?? []).map((entry) => ({
+      id: entry.id,
+      title: (entry.title || entry.id || "").trim(),
+      status: normalizeTodoStatus(entry.status),
+    })),
+  );
+  const completedCount = createMemo(() => items().filter((t) => t.status === "completed").length);
+  const totalCount = () => items().length;
+  const activeStep = createMemo(() => items().find((t) => t.status === "in_progress"));
+  const progressPct = createMemo(() => (totalCount() ? Math.round((completedCount() / totalCount()) * 100) : 0));
+
+  return (
+    <Show when={totalCount() > 0}>
+      <div class="todo-bar" data-todo-bar data-todo-expanded={expanded() ? "true" : "false"}>
+        <button
+          type="button"
+          class="todo-bar-toggle"
+          data-todo-bar-toggle
+          aria-expanded={expanded()}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          <Show when={completedCount() === totalCount()} fallback={<ListTodo class="todo-bar-icon" />}>
+            <CheckCircle2 class="todo-bar-icon todo-status-completed" />
+          </Show>
+          <span class="todo-progress-track" aria-hidden="true">
+            <span class="todo-progress-fill" style={{ width: `${progressPct()}%` }} />
+          </span>
+          <span class="todo-bar-count mono" data-todo-bar-count>
+            {completedCount()}/{totalCount()} steps
+          </span>
+          <Show when={activeStep()}>
+            {(step) => (
+              <span class="todo-bar-active truncate" data-todo-bar-active>
+                {step().title}
+              </span>
+            )}
+          </Show>
+          <span class="fill" />
+          <Show when={expanded()} fallback={<ChevronRight class="todo-bar-chevron" />}>
+            <ChevronDown class="todo-bar-chevron" />
+          </Show>
+        </button>
+        <Show when={expanded()}>
+          <ul class="todo-bar-list" data-todo-bar-list>
+            <For each={items()}>
+              {(item) => (
+                <li class={`todo-bar-item is-${item.status}`} data-todo-item={item.id} data-todo-status={item.status}>
+                  <span
+                    class={`todo-item-icon todo-status-${item.status}`}
+                    title={STATUS_LABELS[item.status]}
+                    aria-label={STATUS_LABELS[item.status]}
+                  >
+                    <Show when={item.status === "completed"}><CheckCircle2 /></Show>
+                    <Show when={item.status === "in_progress"}><LoaderCircle class="spin" /></Show>
+                    <Show when={item.status === "pending"}><Circle /></Show>
+                    <Show when={item.status === "blocked"}><PauseCircle /></Show>
+                    <Show when={item.status === "failed"}><AlertCircle /></Show>
+                    <Show when={item.status === "cancelled"}><XCircle /></Show>
+                  </span>
+                  <span class="todo-item-title">{item.title}</span>
+                </li>
+              )}
+            </For>
+          </ul>
+        </Show>
+      </div>
+    </Show>
+  );
+}

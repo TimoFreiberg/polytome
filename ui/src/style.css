@@ -277,6 +277,9 @@ small svg.lucide {
   display: flex;
   flex-direction: column;
 }
+.chat {
+  position: relative;
+}
 .sidebar {
   flex: none;
   width: var(--railW);
@@ -2621,3 +2624,59 @@ input.jj-rev-input,
 .diff-filter-count { font-size: 11.5px; }
 .diff-filter-clear { margin-left: auto; padding: 2px 8px; font-size: 11.5px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--fg); }
 .diff-filter-clear:hover { border-color: var(--gold); }
+
+/* Overview Popover & Compact Todo Bar (Slice N5) */
+.overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(360px, calc(100% - 28px)); max-height: min(440px, calc(100% - 24px)); display: flex; flex-direction: column; background: var(--box); border: 1px solid var(--line-focus); border-radius: var(--radius); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34); overflow: hidden; }
+.overview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px 7px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--rail) 78%, var(--box)); }
+.overview-title { font-size: 12px; font-weight: 600; color: var(--fg); letter-spacing: 0.01em; }
+.overview-close { padding: 3px; border: 0; background: transparent; color: var(--mut); border-radius: 4px; }
+.overview-close:hover { color: var(--fg); background: var(--sel); }
+.overview-close svg.lucide { width: 14px; height: 14px; }
+.overview-empty { margin: 0; padding: 18px 12px; font-size: 12.5px; text-align: center; }
+.overview-body { padding: 6px; display: flex; flex-direction: column; gap: 8px; }
+.overview-group { display: flex; flex-direction: column; gap: 3px; }
+.overview-group-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 6px; }
+.overview-group-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--mut); display: inline-flex; align-items: center; gap: 5px; }
+.overview-count { font-weight: 500; font-variant-numeric: tabular-nums; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--line) 75%, transparent); color: var(--fg); font-size: 10.5px; }
+.overview-group-action { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; font-size: 11px; border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line)); border-radius: var(--radius); background: color-mix(in srgb, var(--gold) 10%, var(--bg)); color: var(--fg); }
+.overview-group-action:hover { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 18%, var(--bg)); }
+.overview-group-action svg.lucide { width: 12px; height: 12px; }
+.overview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.overview-row { width: 100%; display: flex; align-items: center; gap: 6px; padding: 5px 7px; border: 1px solid transparent; border-radius: var(--radius); background: transparent; color: var(--fg); font-size: 12.5px; text-align: left; min-width: 0; }
+.overview-row:hover, .overview-row:focus-visible { background: var(--sel); border-color: var(--line); }
+.overview-row-main { flex: 1 1 auto; min-width: 0; }
+.overview-icon { width: 14px; height: 14px; flex: none; color: var(--mut); }
+.overview-badge { flex: 0 1 auto; max-width: 120px; font-size: 10.5px; color: var(--mut); padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--rail) 80%, transparent); }
+.overview-status { flex: none; font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--mut); text-transform: lowercase; }
+.overview-status.is-running { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 45%, var(--line)); }
+.overview-status.is-failed { color: var(--error); border-color: color-mix(in srgb, var(--error) 45%, var(--line)); }
+
+.todo-bar { flex: none; width: min(760px, 94%); margin: 0 auto 8px; border: 1px solid var(--line); border-radius: var(--radius); background: color-mix(in srgb, var(--box) 86%, var(--bg)); overflow: hidden; }
+.todo-bar-toggle { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 0; background: transparent; color: var(--fg); font-size: 12px; text-align: left; min-width: 0; }
+.todo-bar-toggle:hover { background: color-mix(in srgb, var(--sel) 60%, transparent); }
+.todo-bar-icon, .todo-bar-chevron { width: 14px; height: 14px; flex: none; color: var(--mut); }
+.todo-progress-track { width: 42px; height: 4px; flex: none; border-radius: 999px; background: color-mix(in srgb, var(--line) 90%, transparent); overflow: hidden; }
+.todo-progress-fill { display: block; height: 100%; border-radius: 999px; background: var(--gold); transition: width 0.16s ease; }
+.todo-bar-count { flex: none; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--fg); }
+.todo-bar-active { flex: 1 1 auto; min-width: 0; font-size: 12px; color: var(--mut); }
+.todo-bar-list { list-style: none; margin: 0; padding: 6px 10px 8px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 5px; max-height: 170px; overflow-y: auto; }
+.todo-bar-item { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; line-height: 1.35; color: var(--fg); }
+.todo-bar-item.is-completed { color: var(--mut); }
+.todo-bar-item.is-blocked { color: var(--fg); text-decoration: none; }
+.todo-bar-item.is-failed { color: var(--fg); text-decoration: none; }
+.todo-bar-item.is-cancelled { color: var(--mut); text-decoration: line-through; }
+.todo-item-icon { flex: none; display: inline-flex; align-items: center; margin-top: 1px; }
+.todo-item-icon svg.lucide { width: 13.5px; height: 13.5px; }
+.todo-status-completed { color: #52b788; }
+.todo-status-in_progress { color: var(--gold); }
+.todo-status-pending { color: var(--mut); }
+.todo-status-blocked { color: var(--warning); }
+.todo-status-failed { color: var(--error); }
+.todo-status-cancelled { color: var(--error); }
+.todo-item-title { flex: 1 1 auto; min-width: 0; word-break: break-word; }
+
+@media (max-width: 900px) {
+  .overview-popover { left: 10px; right: 10px; width: auto; max-height: calc(100% - 20px); }
+  .todo-bar { width: calc(100% - 20px); margin-bottom: 6px; }
+  .todo-bar-list { max-height: 120px; }
+}
