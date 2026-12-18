@@ -253,7 +253,7 @@ fn file_tools_turn(project_dir: &Path) -> ScriptedTurn {
     ScriptedTurn::new()
         .with_prose_chunks(vec!["Switching into `.workspaces/a` and applying scripted file changes.\n\n".to_string()])
         .with_tool_calls(vec![
-            ScriptedToolCall::pushd(".workspaces/a", format!("Changed directory to {}", ws_a.display())).with_id("call-pushd-a"),
+            ScriptedToolCall::pushd(ws_a.to_string_lossy(), format!("Changed directory to {}", ws_a.display())).with_id("call-pushd-a"),
             ScriptedToolCall::file_write("generated.md", "# Generated in Workspace A\n", ws_a.join("generated.md").to_string_lossy(), write_preview).with_id("call-write-generated"),
             ScriptedToolCall::file_edit("notes.md", "Status: draft", "Status: updated via scripted edit", ws_a.join("notes.md").to_string_lossy(), edit_preview).with_id("call-edit-notes"),
             ScriptedToolCall::file_delete("src/obsolete.ts", project_dir.join("src").join("obsolete.ts").to_string_lossy(), delete_preview).with_id("call-delete-obsolete"),
@@ -450,5 +450,63 @@ fn absolute_path(path: &Path) -> Result<PathBuf, std::io::Error> {
         Ok(path.to_path_buf())
     } else {
         Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn consecutive_file_tools_turns_keep_cwd_at_workspace_a() {
+        let project_dir = PathBuf::from("/tmp/repo");
+        let expected_cwd = project_dir.join(".workspaces").join("a");
+        let expected_cwd_str = expected_cwd.to_string_lossy().into_owned();
+
+        let handle = SimDaemon::start(
+            SimConfig::new().with_project_path(project_dir.to_string_lossy().into_owned()),
+        )
+        .await
+        .expect("start simulator");
+        let controller = handle.controller();
+        controller.enqueue_scripted_turn(file_tools_turn(&project_dir));
+        controller.enqueue_scripted_turn(file_tools_turn(&project_dir));
+
+        let client = reqwest::Client::new();
+        for prompt in ["First file-tools turn", "Second file-tools turn"] {
+            let resp = client
+                .post(format!("{}/prompt", handle.base_url()))
+                .bearer_auth(handle.token())
+                .json(&json!({ "content": prompt }))
+                .send()
+                .await
+                .expect("post prompt");
+            assert!(resp.status().is_success(), "prompt failed: {}", resp.status());
+
+            // Wait until the turn settles back to idle, then check /state cwd.
+            let mut cwd = String::new();
+            for _ in 0..100 {
+                let state: Value = client
+                    .get(format!("{}/state", handle.base_url()))
+                    .bearer_auth(handle.token())
+                    .send()
+                    .await
+                    .expect("get state")
+                    .json()
+                    .await
+                    .expect("state json");
+                cwd = state["cwd"].as_str().unwrap_or_default().to_string();
+                if state["turn_in_flight"] == Value::Bool(false) && cwd == expected_cwd_str {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                cwd, expected_cwd_str,
+                "cwd drifted after `{prompt}` (got {cwd})"
+            );
+        }
+
+        handle.shutdown().await;
     }
 }

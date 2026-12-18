@@ -828,7 +828,7 @@ struct SimState {
     pending_interrogatives: BTreeMap<String, PendingInterrogative>,
     last_interrogative_response: Option<(String, Value)>,
     history: Vec<PublicHistoryItemV1>,
-    tool_result_meta: HashMap<String, SimToolResultMeta>,
+    tool_result_meta: HashMap<(u64, String), SimToolResultMeta>,
     next_raw_index: u64,
     history_checkpoints: HashMap<String, HistoryCheckpoint>,
     checkpoint_counter: u64,
@@ -1463,15 +1463,11 @@ impl SimController {
                 .live_display
                 .as_ref()
                 .and_then(|display| serde_json::to_value(display).ok());
-            if call.write_target.is_some() || call.live_display.is_some() {
-                st.tool_result_meta.insert(
-                    call_id.clone(),
-                    SimToolResultMeta {
-                        write_target: call.write_target.clone(),
-                        live_display: call.live_display.clone(),
-                    },
-                );
-            }
+            let result_meta = (call.write_target.is_some() || call.live_display.is_some())
+                .then(|| SimToolResultMeta {
+                    write_target: call.write_target.clone(),
+                    live_display: call.live_display.clone(),
+                });
             emit_event_locked(
                 &mut st,
                 tx,
@@ -1486,18 +1482,22 @@ impl SimController {
                     unknown_fields: BTreeMap::new(),
                 }),
             );
-            tool_result_blocks.push(PublicBlockV1::ToolResult(PublicToolResultBlockV1 {
-                tool_use_id: call_id,
-                is_error: Some(call.is_error),
-                content: vec![PublicToolResultContentV1::Text(
-                    PublicToolResultTextContentV1 {
-                        text: bounded_text(&call.result),
-                        presentation: None,
-                        unknown_fields: BTreeMap::new(),
-                    },
-                )],
-                unknown_fields: BTreeMap::new(),
-            }));
+            tool_result_blocks.push((
+                call_id.clone(),
+                PublicBlockV1::ToolResult(PublicToolResultBlockV1 {
+                    tool_use_id: call_id,
+                    is_error: Some(call.is_error),
+                    content: vec![PublicToolResultContentV1::Text(
+                        PublicToolResultTextContentV1 {
+                            text: bounded_text(&call.result),
+                            presentation: None,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                    )],
+                    unknown_fields: BTreeMap::new(),
+                }),
+                result_meta,
+            ));
         }
 
         if !tool_result_blocks.is_empty() {
@@ -1522,7 +1522,7 @@ impl SimController {
                     )),
                 );
             }
-            for tool_result_block in tool_result_blocks {
+            for (call_id, tool_result_block, result_meta) in tool_result_blocks {
                 let first_idx = push_history_item_locked(
                     &mut st,
                     PublicHistoryBodyV1::ToolResult(PublicToolResultBodyV1 {
@@ -1531,6 +1531,9 @@ impl SimController {
                     }),
                     Some(prompt_id.clone()),
                 );
+                if let Some(meta) = result_meta {
+                    st.tool_result_meta.insert((first_idx, call_id), meta);
+                }
                 emit_sync_locked(
                     &mut st,
                     tx,
@@ -3038,25 +3041,26 @@ fn seed_completed_turn_locked(st: &mut SimState, user_prompt: String, script: &S
         if call.name == "pushd" && !call.is_error {
             apply_pushd_cwd(st, &call.input);
         }
-        if call.write_target.is_some() || call.live_display.is_some() {
-            st.tool_result_meta.insert(
-                call_id.clone(),
-                SimToolResultMeta {
-                    write_target: call.write_target.clone(),
-                    live_display: call.live_display.clone(),
-                },
-            );
-        }
-        tool_results.push(PublicBlockV1::ToolResult(PublicToolResultBlockV1 {
-            tool_use_id: call_id,
-            is_error: Some(call.is_error),
-            content: vec![PublicToolResultContentV1::Text(PublicToolResultTextContentV1 {
-                text: bounded_text(&call.result),
-                presentation: None,
+        let result_meta = (call.write_target.is_some() || call.live_display.is_some()).then(|| {
+            SimToolResultMeta {
+                write_target: call.write_target.clone(),
+                live_display: call.live_display.clone(),
+            }
+        });
+        tool_results.push((
+            call_id.clone(),
+            PublicBlockV1::ToolResult(PublicToolResultBlockV1 {
+                tool_use_id: call_id,
+                is_error: Some(call.is_error),
+                content: vec![PublicToolResultContentV1::Text(PublicToolResultTextContentV1 {
+                    text: bounded_text(&call.result),
+                    presentation: None,
+                    unknown_fields: BTreeMap::new(),
+                })],
                 unknown_fields: BTreeMap::new(),
-            })],
-            unknown_fields: BTreeMap::new(),
-        }));
+            }),
+            result_meta,
+        ));
     }
 
     if !assistant_blocks.is_empty() {
@@ -3069,8 +3073,8 @@ fn seed_completed_turn_locked(st: &mut SimState, user_prompt: String, script: &S
             Some(prompt_id.clone()),
         );
     }
-    for block in tool_results {
-        push_history_item_locked(
+    for (call_id, block, result_meta) in tool_results {
+        let raw_idx = push_history_item_locked(
             st,
             PublicHistoryBodyV1::ToolResult(PublicToolResultBodyV1 {
                 results: vec![block],
@@ -3078,6 +3082,9 @@ fn seed_completed_turn_locked(st: &mut SimState, user_prompt: String, script: &S
             }),
             Some(prompt_id.clone()),
         );
+        if let Some(meta) = result_meta {
+            st.tool_result_meta.insert((raw_idx, call_id), meta);
+        }
     }
     if let Some(final_prose) = script.final_prose.clone().filter(|t| !t.is_empty()) {
         st.last_assistant_text = Some(final_prose.clone());
@@ -3126,11 +3133,33 @@ fn projected_history_snapshot(st: &SimState, offset: u64, limit: Option<u64>) ->
             }
             PublicHistoryBodyV1::AssistantMessage(body) => {
                 let idx = projected.len() as u64;
-                let blocks: Vec<Value> = body.blocks.iter().filter_map(|b| match b {
-                    PublicBlockV1::Text(t) => Some(json!({ "text": t.text.text })),
-                    PublicBlockV1::ToolUse(u) => Some(json!({ "tool_use": { "id": u.id, "name": u.name, "input": u.input.value } })),
-                    _ => None,
-                }).collect();
+                let blocks: Vec<Value> = body
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        PublicBlockV1::Text(t) => {
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("type".to_string(), json!("text"));
+                            obj.insert("text".to_string(), json!(t.text.text));
+                            if let Some(presentation) = &t.presentation {
+                                obj.insert("presentation".to_string(), json!(presentation));
+                            }
+                            Some(Value::Object(obj))
+                        }
+                        PublicBlockV1::ToolUse(u) => Some(json!({
+                            "type": "tool_use",
+                            "id": u.id,
+                            "name": u.name,
+                            "input": u.input.value,
+                        })),
+                        PublicBlockV1::Thinking(t) => Some(json!({
+                            "type": "thinking",
+                            "text": t.text.text,
+                            "signature": "",
+                        })),
+                        _ => None,
+                    })
+                    .collect();
                 projected.push(json!({
                     "type": "assistant", "projected_index": idx, "item_id": format!("item-{idx}"),
                     "raw_history_index": item.raw_index, "prompt_id": prompt_id,
@@ -3145,7 +3174,9 @@ fn projected_history_snapshot(st: &SimState, offset: u64, limit: Option<u64>) ->
                             PublicToolResultContentV1::Text(t) => Some(t.text.text.as_str()),
                             _ => None,
                         }).collect::<Vec<_>>().join("\n");
-                        let meta = st.tool_result_meta.get(&result.tool_use_id);
+                        let meta = st
+                            .tool_result_meta
+                            .get(&(item.raw_index, result.tool_use_id.clone()));
                         projected.push(json!({
                             "type": "tool_result", "projected_index": idx, "item_id": format!("item-{idx}"),
                             "raw_history_index": item.raw_index, "prompt_id": prompt_id,
@@ -4223,6 +4254,8 @@ async fn post_rewind(
     }
     if domains.iter().any(|domain| domain == "conversation") {
         st.history.truncate(rewound_to as usize);
+        st.tool_result_meta
+            .retain(|(raw_idx, _), _| *raw_idx < rewound_to);
         st.next_raw_index = st.history.len() as u64;
     }
     let cursor = emit_sync_locked(
@@ -6764,5 +6797,167 @@ mod tests {
         let seeded_proj: Value = auth_get(&client, &seeded, "/history").send().await.unwrap().json().await.unwrap();
         assert_eq!(seeded_proj["items"].as_array().unwrap().iter().filter(|i| i["type"] == "tool_result" && i["live_display"]["diff_preview"].is_object()).count(), 3);
         seeded.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn projected_history_matches_v0_10_4_content_block_and_snapshot_contract() {
+        let preview = ScriptedDiffPreview::new("Created out.txt (+1 -0)", "out.txt")
+            .with_lines(vec![ScriptedDiffPreviewLine::Added("hello".to_string())]);
+        let turn = ScriptedTurn::new()
+            .with_prose_chunks(vec!["Writing out.txt now.\n".to_string()])
+            .with_tool_calls(vec![
+                ScriptedToolCall::file_write(
+                    "out.txt",
+                    "hello\n",
+                    "/tmp/repo/out.txt",
+                    preview.clone(),
+                )
+                .with_id("call-write-out"),
+            ])
+            .with_final_prose("Done writing out.txt.");
+
+        let handle = SimDaemon::start(
+            SimConfig::new()
+                .with_project_path("/tmp/repo")
+                .with_seeded_turn("Write out.txt", turn),
+        )
+        .await
+        .expect("start");
+        let client = reqwest::Client::new();
+
+        // Validate SessionHistorySnapshot envelope against pt-wire (with explicit limit).
+        let snapshot_resp: pt_wire::SessionHistorySnapshot =
+            auth_get(&client, &handle, "/history?offset=0&limit=50")
+                .send()
+                .await
+                .expect("history snapshot")
+                .json()
+                .await
+                .expect("decode SessionHistorySnapshot");
+        assert!(
+            snapshot_resp.unknown_fields.is_empty(),
+            "unexpected top-level fields: {:?}",
+            snapshot_resp.unknown_fields
+        );
+        assert_eq!(snapshot_resp.offset, 0);
+        assert_eq!(snapshot_resp.limit, 50);
+        assert_eq!(
+            snapshot_resp.total_projected_items as usize,
+            snapshot_resp.items.len()
+        );
+        // Expected items: user, assistant (text + tool_use), tool_result, assistant (final text), turn_outcome_v1
+        assert_eq!(snapshot_resp.items.len(), 5);
+
+        for (expected_idx, item) in snapshot_resp.items.iter().enumerate() {
+            assert_eq!(item["projected_index"].as_u64(), Some(expected_idx as u64));
+            assert!(item["item_id"].as_str().is_some());
+            assert!(item["raw_history_index"].as_u64().is_some());
+            assert!(item["prompt_id"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // User item
+        let user = &snapshot_resp.items[0];
+        assert_eq!(user["type"], "user");
+        assert_eq!(user["content"], "Write out.txt");
+        assert!(user["emitted_at"].as_str().is_some());
+
+        // Assistant item with v0.10.4 ContentBlock discriminated union (text + tool_use)
+        let assistant = &snapshot_resp.items[1];
+        assert_eq!(assistant["type"], "assistant");
+        let blocks = assistant["blocks"].as_array().expect("assistant blocks");
+        assert_eq!(blocks.len(), 2);
+
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "Writing out.txt now.\n");
+
+        assert_eq!(blocks[1]["type"], "tool_use");
+        assert_eq!(blocks[1]["id"], "call-write-out");
+        assert_eq!(blocks[1]["name"], "file_write");
+        assert_eq!(blocks[1]["input"]["path"], "out.txt");
+        assert!(
+            blocks[1].get("tool_use").is_none(),
+            "tool_use fields must be top-level per v0.10.4 ContentBlock, not nested"
+        );
+
+        // Tool result item
+        let tr = &snapshot_resp.items[2];
+        assert_eq!(tr["type"], "tool_result");
+        assert_eq!(tr["call_id"], "call-write-out");
+        assert!(tr["content"]["text"].as_str().is_some());
+        assert_eq!(tr["is_error"], false);
+        assert_eq!(tr["write_target"], "/tmp/repo/out.txt");
+        assert_eq!(tr["live_display"], json!({ "diff_preview": preview }));
+
+        // Final assistant prose item
+        let final_asst = &snapshot_resp.items[3];
+        assert_eq!(final_asst["type"], "assistant");
+        let final_blocks = final_asst["blocks"].as_array().expect("final blocks");
+        assert_eq!(final_blocks.len(), 1);
+        assert_eq!(final_blocks[0]["type"], "text");
+        assert_eq!(final_blocks[0]["text"], "Done writing out.txt.");
+
+        // Turn outcome item
+        let outcome = &snapshot_resp.items[4];
+        assert_eq!(outcome["type"], "turn_outcome_v1");
+        assert_eq!(outcome["outcome"], "completed");
+        assert!(outcome["ended_at"].as_str().is_some());
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn seeded_turns_reusing_call_id_preserve_per_result_metadata() {
+        let preview_first = ScriptedDiffPreview::new("Created first (+1 -0)", "first")
+            .with_lines(vec![ScriptedDiffPreviewLine::Added("one".to_string())]);
+        let preview_second = ScriptedDiffPreview::new("Created second (+1 -0)", "second")
+            .with_lines(vec![ScriptedDiffPreviewLine::Added("two".to_string())]);
+
+        let turn1 = ScriptedTurn::new().with_tool_calls(vec![
+            ScriptedToolCall::file_write("first", "one\n", "/first", preview_first.clone())
+                .with_id("reused-call-id"),
+        ]);
+        let turn2 = ScriptedTurn::new().with_tool_calls(vec![
+            ScriptedToolCall::file_write("second", "two\n", "/second", preview_second.clone())
+                .with_id("reused-call-id"),
+        ]);
+
+        let handle = SimDaemon::start(
+            SimConfig::new()
+                .with_project_path("/tmp/repo")
+                .with_seeded_turn("First write", turn1)
+                .with_seeded_turn("Second write", turn2),
+        )
+        .await
+        .expect("start");
+        let client = reqwest::Client::new();
+
+        let projected: Value = auth_get(&client, &handle, "/history")
+            .send()
+            .await
+            .expect("history")
+            .json()
+            .await
+            .expect("history json");
+        let tool_results: Vec<&Value> = projected["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter(|i| i["type"] == "tool_result")
+            .collect();
+        assert_eq!(tool_results.len(), 2);
+        assert_eq!(tool_results[0]["call_id"], "reused-call-id");
+        assert_eq!(tool_results[0]["write_target"], "/first");
+        assert_eq!(
+            tool_results[0]["live_display"],
+            json!({ "diff_preview": preview_first })
+        );
+        assert_eq!(tool_results[1]["call_id"], "reused-call-id");
+        assert_eq!(tool_results[1]["write_target"], "/second");
+        assert_eq!(
+            tool_results[1]["live_display"],
+            json!({ "diff_preview": preview_second })
+        );
+
+        handle.shutdown().await;
     }
 }
