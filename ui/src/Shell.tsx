@@ -76,6 +76,7 @@ import {
 import { hasUnsentDraft, type DraftPayload } from "./drafts";
 import { clearSessionFileBuffers, getDirtyFilesForSession } from "./Documents";
 import { Workbench, type StripActions } from "./Workbench";
+import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
 type ThemeVariantPref = "auto" | "dark" | "light";
 type ThemeOption = {
   id: string;
@@ -400,7 +401,8 @@ export function Shell(p: {
     timer = window.setTimeout(clear, ms);
   }
   function dialog(t = "", restoreFocus = true) {
-    const wasOpen = !!modal();
+    const prevModal = modal();
+    const wasOpen = !!prevModal;
     if (t && !wasOpen) {
       modalReturnEl =
         document.activeElement instanceof HTMLElement
@@ -437,6 +439,26 @@ export function Shell(p: {
     const targetRange = restoreFocus && wasOpen ? modalReturnRange : null;
     modalReturnEl = null;
     modalReturnRange = null;
+    if (restoreFocus && prevModal === "Search sessions") {
+      if (targetEl && targetEl.isConnected && targetEl.matches("[data-composer]")) {
+        targetEl.focus();
+        if (targetRange && targetEl.contains(targetRange.startContainer)) {
+          const sel = getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(targetRange);
+        }
+        return;
+      }
+      if (current()) {
+        const composerEl = document.querySelector<HTMLElement>(
+          '.pane.floating [data-composer], [data-pane="chat"]:not([hidden]) [data-composer], [data-composer]',
+        );
+        if (composerEl) {
+          focusActiveComposer();
+          return;
+        }
+      }
+    }
     if (targetEl) {
       requestAnimationFrame(() => {
         if (!targetEl.isConnected) return;
@@ -1130,6 +1152,7 @@ export function Shell(p: {
       return;
     }
     if (modal()) {
+      if (modal() === "Search sessions") return;
       const inSecondaryInput =
         e.target instanceof HTMLElement &&
         !!e.target.closest("[data-roots-editor], [data-host-select]");
@@ -1785,7 +1808,43 @@ export function Shell(p: {
           </div>
         </div>
       </Show>
-      <Show when={modal()}>
+      <Show when={modal() === "Search sessions"}>
+        <CommandPalette
+          sessions={c.sessions()}
+          currentSessionId={current()?.id}
+          hasSession={!!current()}
+          extraActions={
+            [
+              {
+                id: "appearance",
+                title: "Appearance & theme",
+                category: "General",
+                keywords: "preferences settings colors dark light",
+                onSelect: () => dialog("Appearance"),
+              },
+              {
+                id: "hosts",
+                title: "Manage hosts",
+                category: "General",
+                keywords: "ssh remote server connection",
+                onSelect: () => dialog("Hosts"),
+              },
+              {
+                id: "archiveHistory",
+                title: "Archived sessions & history",
+                category: "Session",
+                keywords: "stopped resume restore history",
+                onSelect: () => dialog("Archive"),
+              },
+            ] satisfies readonly PaletteExtraAction[]
+          }
+          fetchHistory={c.history}
+          onSelectSession={(id) => go(id)}
+          onResumeHistory={(entry) => void resumeHistory(entry)}
+          onClose={(restoreFocus) => dialog("", restoreFocus)}
+        />
+      </Show>
+      <Show when={modal() && modal() !== "Search sessions"}>
         <div class="overlay" onClick={() => dialog()}>
           <div
             class="modal"
@@ -2108,7 +2167,7 @@ export function Shell(p: {
                 </form>
               </Show>
             </Show>
-            <Show when={modal() === "Search sessions" || modal() === "Archive"}>
+            <Show when={modal() === "Archive"}>
               <input
                 data-modal-primary
                 aria-label="Search"
