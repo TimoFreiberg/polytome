@@ -1107,6 +1107,7 @@ impl SshHostProvider {
     pub async fn jj_diff(
         &self,
         repo_cwd: &str,
+        workspace: Option<&str>,
         spec: &JjDiffSpec,
         paths: Option<&[String]>,
     ) -> Result<JjDiffDocument, FleetError> {
@@ -1114,6 +1115,7 @@ impl SshHostProvider {
             self.runner.as_ref(),
             &self.config.alias,
             repo_cwd,
+            workspace,
             spec,
             paths,
         )
@@ -1123,6 +1125,7 @@ impl SshHostProvider {
     pub async fn jj_file_lines(
         &self,
         repo_cwd: &str,
+        workspace: Option<&str>,
         spec: &JjDiffSpec,
         side: JjDiffSide,
         path: &str,
@@ -1132,6 +1135,7 @@ impl SshHostProvider {
             self.runner.as_ref(),
             &self.config.alias,
             repo_cwd,
+            workspace,
             spec,
             side,
             path,

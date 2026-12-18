@@ -1,4 +1,5 @@
 import {
+  batch,
   createEffect,
   createMemo,
   createResource,
@@ -28,6 +29,49 @@ type DiffFileEntry = JjDiffDocument["files"][number];
 type DiffHunkEntry = DiffFileEntry["hunks"][number];
 type DiffLineEntry = DiffHunkEntry["lines"][number];
 type DiffViewMode = "unified" | "split";
+type DiffPresetId = "working_copy" | "parent_to_wc" | "trunk_to_wc" | "custom";
+type DiffFetchResult =
+  | { ok: true; doc: JjDiffDocument; workspace: string | null }
+  | { ok: false; error: string; workspace: string | null };
+
+const DIFF_PRESETS: Array<{
+  id: Exclude<DiffPresetId, "custom">;
+  label: string;
+  revText: string;
+  spec: JjDiffSpec;
+}> = [
+  {
+    id: "working_copy",
+    label: "Working copy (@)",
+    revText: "@",
+    spec: { kind: "working_copy" },
+  },
+  {
+    id: "parent_to_wc",
+    label: "Parent..@ (@-..@)",
+    revText: "@-..@",
+    spec: { kind: "range", from: "@-", to: "@" },
+  },
+  {
+    id: "trunk_to_wc",
+    label: "Base..@ (trunk()..@)",
+    revText: "trunk()..@",
+    spec: { kind: "range", from: "trunk()", to: "@" },
+  },
+];
+
+function matchPresetForText(raw: string): Exclude<DiffPresetId, "custom"> | null {
+  const trimmed = raw.trim();
+  for (const preset of DIFF_PRESETS) {
+    if (preset.revText === trimmed) return preset.id;
+  }
+  return null;
+}
+
+function formatDiffError(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  return String(err);
+}
 
 type SplitRow = {
   left: DiffLineEntry | null;
@@ -196,8 +240,12 @@ function isInNonNavigableContext(target: EventTarget | null): boolean {
 
 export function DiffViewer(p: DocumentProps) {
   let scroller: HTMLDivElement | undefined;
+  let revInputEl: HTMLInputElement | undefined;
+  const [preset, setPreset] = createSignal<DiffPresetId>("working_copy");
   const [revision, edit] = createSignal("@");
   const [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" });
+  const [workspace, setWorkspace] = createSignal<string>("");
+  const [workspaces, setWorkspaces] = createSignal<string[]>([]);
   const [commentingKey, setCommentingKey] = createSignal<string | null>(null);
   const [commentText, setCommentText] = createSignal("");
   const [collapsedFiles, setCollapsedFiles] = createSignal<
@@ -221,18 +269,115 @@ export function DiffViewer(p: DocumentProps) {
 
   const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
 
-  const [data] = createResource(spec, (currentSpec) =>
-    p.client.call({
-      type: "get_jj_diff",
-      session_key: p.view.session_key,
-      spec: currentSpec,
-    }),
+  async function refreshWorkspaces() {
+    const sessionKey = p.view.session_key;
+    const summary = p.client.summary(sessionKey);
+    if (summary && summary.host_id !== "local") {
+      batch(() => {
+        setWorkspaces([]);
+        if (workspace() !== "") {
+          setWorkspace("");
+        }
+      });
+      return;
+    }
+    try {
+      const res = await p.client.call({
+        type: "fs_list",
+        session_key: sessionKey,
+        rel_path: ".workspaces",
+      });
+      if (p.view.session_key !== sessionKey) return;
+      const next = res.entries
+        .filter((e) => e.kind === "dir")
+        .map((e) => e.name)
+        .sort((a, b) => a.localeCompare(b));
+      batch(() => {
+        setWorkspaces(next);
+        const current = workspace();
+        if (current !== "" && !next.includes(current)) {
+          setWorkspace("");
+        }
+      });
+    } catch {
+      if (p.view.session_key === sessionKey) {
+        batch(() => {
+          setWorkspaces([]);
+          if (workspace() !== "") {
+            setWorkspace("");
+          }
+        });
+      }
+    }
+  }
+
+  createEffect(() => {
+    // Re-discover workspaces and reset selected workspace when switching sessions.
+    void p.view.session_key;
+    setWorkspace("");
+    void refreshWorkspaces();
+  });
+
+  const diffQuery = createMemo(() => ({
+    sessionKey: p.view.session_key,
+    spec: spec(),
+    workspace: workspace() || undefined,
+  }));
+
+  const [data] = createResource(
+    diffQuery,
+    async (q): Promise<DiffFetchResult> => {
+      const reqWorkspace = q.workspace ?? null;
+      try {
+        const doc = await p.client.call({
+          type: "get_jj_diff",
+          session_key: q.sessionKey,
+          spec: q.spec,
+          workspace: q.workspace,
+        });
+        return { ok: true, doc, workspace: reqWorkspace };
+      } catch (err) {
+        if (q.workspace) {
+          void refreshWorkspaces();
+        }
+        return {
+          ok: false,
+          error: formatDiffError(err),
+          workspace: reqWorkspace,
+        };
+      }
+    },
   );
+
+  const loadedWorkspace = createMemo<string | null>(
+    () => data()?.workspace ?? null,
+  );
+
+  const requestedWorkspace = createMemo<string | null>(
+    () => workspace() || null,
+  );
+
+  const isStale = createMemo(
+    () =>
+      data.loading ||
+      (data() !== undefined && loadedWorkspace() !== requestedWorkspace()),
+  );
+
+  const diffDoc = createMemo(() => {
+    const res = data();
+    return res?.ok ? res.doc : undefined;
+  });
+
+  const diffError = createMemo(() => {
+    const res = data();
+    return res && !res.ok ? res.error : null;
+  });
 
   usePaneScrollMemory(() => scroller, scrollKey, false);
 
   createEffect(() => {
-    // Reset per-document UI state whenever a new diff snapshot loads.
+    // Reset per-document UI state whenever the query or diff snapshot changes.
+    diffQuery();
     data();
     setCollapsedFiles({});
     setActiveHunkIndex(-1);
@@ -316,11 +461,16 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   async function expandGap(file: DiffFileEntry, hi: number) {
+    if (isStale()) return;
+    const loadedDoc = diffDoc();
+    if (!loadedDoc) return;
     const gap = gapDescriptor(file, hi);
     if (!gap || gap.remaining <= 0) return;
     const current = expandedGaps()[gap.key];
     if (current?.loading) return;
     const requestSpec = spec();
+    const requestWorkspace = loadedWorkspace() || undefined;
+    const snapshotOnly = Boolean(loadedDoc.snapshot_only);
 
     setExpandedGaps((prev) => ({
       ...prev,
@@ -340,8 +490,12 @@ export function DiffViewer(p: DocumentProps) {
         path: gap.path,
         start_line: gap.startLine,
         end_line: gap.endLine,
+        workspace: requestWorkspace,
+        snapshot_only: snapshotOnly,
       });
-      if (spec() !== requestSpec) return;
+      if (spec() !== requestSpec || (workspace() || undefined) !== requestWorkspace) {
+        return;
+      }
       const fetched: DiffLineEntry[] = res.lines.map((text, idx) => ({
         kind: "context",
         old_line:
@@ -367,7 +521,9 @@ export function DiffViewer(p: DocumentProps) {
         };
       });
     } catch (err) {
-      if (spec() !== requestSpec) return;
+      if (spec() !== requestSpec || (workspace() || undefined) !== requestWorkspace) {
+        return;
+      }
       setExpandedGaps((prev) => ({
         ...prev,
         [gap.key]: {
@@ -379,7 +535,7 @@ export function DiffViewer(p: DocumentProps) {
     }
   }
 
-  const files = createMemo(() => data()?.files ?? []);
+  const files = createMemo(() => diffDoc()?.files ?? []);
 
   const totals = createMemo(() => {
     let additions = 0;
@@ -558,6 +714,7 @@ export function DiffViewer(p: DocumentProps) {
   });
 
   function openCommentBox(lineKey: string) {
+    if (isStale()) return;
     if (commentingKey() === lineKey) {
       setCommentingKey(null);
       setCommentText("");
@@ -582,6 +739,7 @@ export function DiffViewer(p: DocumentProps) {
     text: string,
   ) {
     ev.preventDefault();
+    if (isStale()) return;
     const note = commentText().trim();
     if (!note) return;
     window.dispatchEvent(
@@ -654,9 +812,13 @@ export function DiffViewer(p: DocumentProps) {
     lineNum: number | null,
   ) {
     const lnPart = lineNum != null ? ` L${lineNum}` : "";
+    const ws = loadedWorkspace();
+    const wsPrefix = ws ? `.workspaces/${ws} · ` : "";
     return {
-      origin: `${revLabel} · ${filePath} ${side}${lnPart}`,
-      shortLabel: `${filePath} (${side}${lnPart} · ${revLabel})`,
+      origin: `${wsPrefix}${revLabel} · ${filePath} ${side}${lnPart}`,
+      shortLabel: ws
+        ? `.workspaces/${ws}/${filePath} (${side}${lnPart} · ${revLabel})`
+        : `${filePath} (${side}${lnPart} · ${revLabel})`,
     };
   }
 
@@ -702,6 +864,7 @@ export function DiffViewer(p: DocumentProps) {
                 type="button"
                 class="diff-comment-btn"
                 data-diff-comment-btn
+                disabled={isStale()}
                 title={`Comment on ${meta!.shortLabel}`}
                 aria-label={`Comment on ${meta!.shortLabel}`}
                 onClick={(ev) => {
@@ -739,7 +902,7 @@ export function DiffViewer(p: DocumentProps) {
               const lineNum =
                 l.kind === "del" ? l.old_line : (l.new_line ?? l.old_line);
               const { origin, shortLabel } = lineMeta(filePath, revLabel, side, lineNum);
-              const lineKey = `${revLabel}:${filePath}:${scopeKey}:${side}:${li()}`;
+              const lineKey = `${loadedWorkspace() ?? ""}:${revLabel}:${filePath}:${scopeKey}:${side}:${li()}`;
               return (
                 <>
                   <div
@@ -752,6 +915,7 @@ export function DiffViewer(p: DocumentProps) {
                       type="button"
                       class="diff-comment-btn"
                       data-diff-comment-btn
+                      disabled={isStale()}
                       title={`Comment on ${shortLabel}`}
                       aria-label={`Comment on ${shortLabel}`}
                       onClick={(ev) => {
@@ -779,8 +943,8 @@ export function DiffViewer(p: DocumentProps) {
         <div class="diff-split-table" data-diff-split-table>
           <For each={buildSplitRows(lines())}>
             {(row, ri) => {
-              const leftKey = `${revLabel}:${filePath}:${scopeKey}:split-old:${ri()}`;
-              const rightKey = `${revLabel}:${filePath}:${scopeKey}:split-new:${ri()}`;
+              const leftKey = `${loadedWorkspace() ?? ""}:${revLabel}:${filePath}:${scopeKey}:split-old:${ri()}`;
+              const rightKey = `${loadedWorkspace() ?? ""}:${revLabel}:${filePath}:${scopeKey}:split-new:${ri()}`;
               const activeCell = () => {
                 const k = commentingKey();
                 if (row.left && k === leftKey) {
@@ -817,17 +981,52 @@ export function DiffViewer(p: DocumentProps) {
     );
   }
 
+  function selectPreset(next: DiffPresetId) {
+    setPreset(next);
+    if (next === "custom") {
+      requestAnimationFrame(() => {
+        revInputEl?.focus();
+        revInputEl?.select();
+      });
+      return;
+    }
+    const found = DIFF_PRESETS.find((item) => item.id === next);
+    if (!found) return;
+    edit(found.revText);
+    apply({ ...found.spec });
+  }
+
+  function selectWorkspace(next: string) {
+    setWorkspace(next);
+  }
+
+  function onRevInput(val: string) {
+    edit(val);
+    setPreset(matchPresetForText(val) ?? "custom");
+  }
+
   function submit(e: Event) {
     e.preventDefault();
     const rev = revision().trim();
-    const [from, to] = rev.split("..");
-    apply(
-      rev === "@"
-        ? { kind: "working_copy" }
-        : to
-          ? { kind: "range", from, to }
-          : { kind: "revision", rev },
-    );
+    if (!rev) return;
+    const matched = matchPresetForText(rev);
+    if (matched) {
+      const found = DIFF_PRESETS.find((item) => item.id === matched)!;
+      setPreset(matched);
+      apply({ ...found.spec });
+      return;
+    }
+    setPreset("custom");
+    const parts = rev.split("..");
+    if (parts.length === 2 && parts[0]!.trim() && parts[1]!.trim()) {
+      apply({
+        kind: "range",
+        from: parts[0]!.trim(),
+        to: parts[1]!.trim(),
+      });
+    } else {
+      apply({ kind: "revision", rev });
+    }
   }
 
   return (
@@ -838,25 +1037,68 @@ export function DiffViewer(p: DocumentProps) {
       data-diff-preferred-mode={preferredMode()}
       data-diff-effective-mode={effectiveMode()}
       data-diff-narrow-fallback={narrowFallback() ? "true" : "false"}
+      data-diff-loading={isStale() ? "true" : "false"}
+      data-diff-loaded-workspace={loadedWorkspace() ?? ""}
     >
       <div class="doc-inner">
-        <form class="row diff-rev-form" onSubmit={submit}>
-          <input
-            class="mono jj-rev-input"
-            aria-label="JJ revision or range"
-            value={revision()}
-            onInput={(e) => edit(e.currentTarget.value)}
-            placeholder="@ or base..tip"
-            required
-          />
-          <button class="primary">Compare</button>
+        <form
+          class="diff-compare-bar diff-rev-form"
+          data-diff-compare-bar
+          onSubmit={submit}
+        >
+          <select
+            class="diff-preset-select"
+            data-diff-preset
+            aria-label="Comparison preset"
+            value={preset()}
+            onChange={(e) => selectPreset(e.currentTarget.value as DiffPresetId)}
+          >
+            <For each={DIFF_PRESETS}>
+              {(item) => <option value={item.id}>{item.label}</option>}
+            </For>
+            <option value="custom">Custom rev/range…</option>
+          </select>
+          <Show when={workspaces().length > 0 || workspace() !== ""}>
+            <select
+              class="diff-workspace-select"
+              data-diff-workspace
+              aria-label="Workspace"
+              value={workspace()}
+              onFocus={() => void refreshWorkspaces()}
+              onChange={(e) => selectWorkspace(e.currentTarget.value)}
+            >
+              <option value="">Repo root</option>
+              <For each={workspaces()}>
+                {(ws) => <option value={ws}>.workspaces/{ws}</option>}
+              </For>
+            </select>
+          </Show>
+          <div class="diff-custom-group">
+            <input
+              ref={revInputEl}
+              class="mono jj-rev-input"
+              aria-label="JJ revision or range"
+              value={revision()}
+              onInput={(e) => onRevInput(e.currentTarget.value)}
+              placeholder="@ or base..tip"
+              required
+            />
+            <button type="submit" class="primary">
+              Compare
+            </button>
+          </div>
         </form>
 
         <Show
-          when={!data.error}
-          fallback={<p class="error">{String(data.error)}</p>}
+          when={!diffError()}
+          fallback={
+            <div class="diff-error" data-diff-error role="alert">
+              <div class="diff-error-title">Diff failed</div>
+              <pre class="diff-error-detail mono">{diffError()}</pre>
+            </div>
+          }
         >
-          <Show when={data()}>
+          <Show when={diffDoc()}>
             {(d) => (
               <>
                 <div class="diff-toolbar" data-diff-toolbar>
@@ -870,6 +1112,15 @@ export function DiffViewer(p: DocumentProps) {
                       <span class="diff-counts mono">
                         <span class="diff-add">+{totals().additions}</span>{" "}
                         <span class="diff-del">−{totals().deletions}</span>
+                      </span>
+                    </Show>
+                    <Show when={isStale()}>
+                      <span
+                        class="diff-loading muted"
+                        data-diff-loading-indicator
+                        role="status"
+                      >
+                        Loading…
                       </span>
                     </Show>
                   </div>
@@ -1136,7 +1387,11 @@ export function DiffViewer(p: DocumentProps) {
                                       data-active-hunk={
                                         isActiveHunk() ? "true" : undefined
                                       }
-                                      data-origin={f.path + " " + h.header}
+                                      data-origin={
+                                        loadedWorkspace()
+                                          ? `.workspaces/${loadedWorkspace()}/${f.path} ${h.header}`
+                                          : `${f.path} ${h.header}`
+                                      }
                                       ref={(el) => {
                                         const id = hunkId();
                                         hunkEls.set(id, el);

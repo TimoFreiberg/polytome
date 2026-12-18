@@ -34,7 +34,8 @@ use pt_client::{
 };
 use pt_fleet::{
     expand_tilde_local, get_jj_diff, host_fs_for_host, inspect_local_daemon_presence,
-    jj_file_lines, job_is_active, plural, query_live_archive_risk, terminate_and_verify_daemon,
+    jj_file_lines, job_is_active, plural, query_live_archive_risk, resolve_local_jj_workspace,
+    terminate_and_verify_daemon,
     ArchiveDecision, DiscoveredSession, FleetError, HostDaemonPresence, HostFsError,
     LocalHostProvider, LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider,
     SshRunner, SystemSshRunner,
@@ -3201,23 +3202,28 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             session_key,
             spec,
             paths,
+            workspace,
         } => {
             let runtime = current_runtime(inner, &session_key).await?;
             let document = if let Some(alias) = &runtime.ssh_alias {
                 let config = ssh_config(inner, alias).await?;
                 let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
                 provider
-                    .jj_diff(&runtime.summary.project_path, &spec, paths.as_deref())
+                    .jj_diff(
+                        &runtime.summary.project_path,
+                        workspace.as_deref(),
+                        &spec,
+                        paths.as_deref(),
+                    )
                     .await
                     .map_err(fleet_error_to_rpc)?
             } else {
-                get_jj_diff(
-                    Path::new(&runtime.summary.project_path),
-                    &spec,
-                    paths.as_deref(),
-                )
-                .await
-                .map_err(fleet_error_to_rpc)?
+                let repo_cwd =
+                    resolve_local_jj_workspace(&runtime.summary.project_path, workspace.as_deref())
+                        .map_err(fleet_error_to_rpc)?;
+                get_jj_diff(&repo_cwd, &spec, paths.as_deref())
+                    .await
+                    .map_err(fleet_error_to_rpc)?
             };
             encode(document)
         }
@@ -3228,6 +3234,8 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             path,
             start_line,
             end_line,
+            workspace,
+            snapshot_only,
         } => {
             let runtime = current_runtime(inner, &session_key).await?;
             let response = if let Some(alias) = &runtime.ssh_alias {
@@ -3236,6 +3244,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 provider
                     .jj_file_lines(
                         &runtime.summary.project_path,
+                        workspace.as_deref(),
                         &spec,
                         side,
                         &path,
@@ -3244,13 +3253,17 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .await
                     .map_err(fleet_error_to_rpc)?
             } else {
+                let repo_cwd =
+                    resolve_local_jj_workspace(&runtime.summary.project_path, workspace.as_deref())
+                        .map_err(fleet_error_to_rpc)?;
                 jj_file_lines(
-                    Path::new(&runtime.summary.project_path),
+                    &repo_cwd,
                     &spec,
                     side,
                     &path,
                     start_line,
                     end_line,
+                    snapshot_only,
                 )
                 .await
                 .map_err(fleet_error_to_rpc)?

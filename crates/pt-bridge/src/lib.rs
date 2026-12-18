@@ -930,6 +930,8 @@ pub struct JjDiffDocument {
     pub resolved_from_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_to_commit: Option<String>,
+    #[serde(default)]
+    pub snapshot_only: bool,
     pub files: Vec<JjDiffFile>,
 }
 
@@ -1554,6 +1556,8 @@ pub enum BridgeRequest {
         spec: JjDiffSpec,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
     },
     GetJjFileLines {
         session_key: SessionKey,
@@ -1563,6 +1567,10 @@ pub enum BridgeRequest {
         path: String,
         start_line: u32,
         end_line: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default)]
+        snapshot_only: bool,
     },
     ListFeedbackArtifacts {
         session_key: SessionKey,

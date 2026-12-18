@@ -8,8 +8,9 @@ use pt_bridge::{
     SessionLifecycleState, SshHostConfig, VfsNodeKind,
 };
 use pt_fleet::{
-    get_jj_diff, jj_file_lines, FleetManager, LocalHostProvider, MockRemoteSession, MockSshRunner,
-    SshHostProvider, DEFAULT_POLYTOKEN_BIN, MAX_JJ_FILE_LINES_PER_REQUEST,
+    build_remote_jj_command, get_jj_diff, jj_file_lines, resolve_local_jj_workspace,
+    resolve_remote_jj_workspace, FleetManager, LocalHostProvider, MockRemoteSession,
+    MockSshRunner, SshHostProvider, DEFAULT_POLYTOKEN_BIN, MAX_JJ_FILE_LINES_PER_REQUEST,
 };
 use pt_sim::{ScriptedInterrogative, ScriptedTurn, SimConfig, SimDaemon};
 use serde_json::json;
@@ -391,10 +392,10 @@ async fn mock_ssh_discovery_keeps_tokens_in_memory_and_forwards_tunnels() {
         "diff --git a/a.txt b/a.txt\nindex 1111111111..2222222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n line1\n-old\n+new\n",
     );
     let document = provider
-        .jj_diff("/remote/project", &JjDiffSpec::WorkingCopy, None)
+        .jj_diff("/remote/project", None, &JjDiffSpec::WorkingCopy, None)
         .await
         .expect("remote jj diff");
-    assert_eq!(document.spec_label, "working copy (@)");
+    assert_eq!(document.spec_label, "working copy (@) · last JJ snapshot");
     assert_eq!(document.files.len(), 1);
     let file = &document.files[0];
     assert_eq!(file.path, "a.txt");
@@ -410,6 +411,7 @@ async fn mock_ssh_discovery_keeps_tokens_in_memory_and_forwards_tunnels() {
     let slice = provider
         .jj_file_lines(
             "/remote/project",
+            None,
             &JjDiffSpec::WorkingCopy,
             JjDiffSide::New,
             "a.txt",
@@ -422,6 +424,21 @@ async fn mock_ssh_discovery_keeps_tokens_in_memory_and_forwards_tunnels() {
     assert_eq!(slice.total_lines, 5);
     assert!(slice.has_more);
     assert!(!slice.truncated);
+
+    // Remote jj commands must always pass --ignore-working-copy.
+    let cmds = mock.recorded_commands();
+    let jj_cmds: Vec<&str> = cmds
+        .iter()
+        .map(|(_, c)| c.as_str())
+        .filter(|c| c.contains("jj '--no-pager'"))
+        .collect();
+    assert!(jj_cmds.len() >= 2, "expected remote jj commands, got {jj_cmds:?}");
+    for cmd in jj_cmds {
+        assert!(
+            cmd.contains("'--ignore-working-copy'"),
+            "remote jj command missing --ignore-working-copy: {cmd}"
+        );
+    }
 
     handle.shutdown().await;
 }
@@ -694,7 +711,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
     std::fs::write(repo.join("src/long.txt"), &updated_content).expect("write updated");
 
     // Happy path: new side working copy slice
-    let slice_new = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 9, 12)
+    let slice_new = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 9, 12, false)
         .await
         .expect("new slice");
     assert_eq!(slice_new.path, "src/long.txt");
@@ -709,13 +726,13 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
     );
 
     // Old side of working copy reads parent (@-)
-    let slice_old = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::Old, "src/long.txt", 10, 10)
+    let slice_old = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::Old, "src/long.txt", 10, 10, false)
         .await
         .expect("old slice");
     assert_eq!(slice_old.lines, vec!["base-line-10"]);
 
     // Clamping at EOF
-    let clamped = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 248, 300)
+    let clamped = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 248, 300, false)
         .await
         .expect("eof clamp");
     assert_eq!(clamped.start_line, 248);
@@ -725,7 +742,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
     assert!(!clamped.has_more);
 
     // Beyond EOF returns empty slice cleanly
-    let past_eof = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 300, 310)
+    let past_eof = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 300, 310, false)
         .await
         .expect("past eof");
     assert!(past_eof.lines.is_empty());
@@ -733,7 +750,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
     assert!(!past_eof.has_more);
 
     // Per-request line cap (200 lines)
-    let capped = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 1, 250)
+    let capped = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 1, 250, false)
         .await
         .expect("capped slice");
     assert_eq!(capped.lines.len() as u32, MAX_JJ_FILE_LINES_PER_REQUEST);
@@ -742,7 +759,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
     assert!(capped.has_more);
 
     // Missing file and invalid revspec return CommandFailed
-    let missing = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/does_not_exist.txt", 1, 5)
+    let missing = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/does_not_exist.txt", 1, 5, false)
         .await
         .expect_err("missing file error");
     assert!(matches!(missing, pt_fleet::FleetError::CommandFailed { .. }));
@@ -754,6 +771,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
         "src/long.txt",
         1,
         5,
+        false,
     )
     .await
     .expect_err("bad rev error");
@@ -761,7 +779,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
 
     // Path traversal, absolute path, flag-like path, NUL byte, and invalid ranges rejected
     for bad_path in ["../secret.txt", "src/../secret.txt", "/etc/passwd", "-r", "bad\0path", ""] {
-        let err = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, bad_path, 1, 5)
+        let err = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, bad_path, 1, 5, false)
             .await
             .expect_err("bad path rejected");
         assert!(
@@ -770,11 +788,851 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
         );
     }
     for (s, e) in [(0, 5), (5, 4)] {
-        let err = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", s, e)
+        let err = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", s, e, false)
             .await
             .expect_err("bad range rejected");
         assert!(matches!(err, pt_fleet::FleetError::InvalidArgument(_)));
     }
+}
+
+#[tokio::test]
+async fn jj_diff_presets_workspaces_and_invalid_revspec() {
+    let temp = TempDir::new("jj-presets-ws");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join(".gitignore"), ".workspaces/\n").expect("gitignore");
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2\nline3\n").expect("base file");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["describe", "-m", "base"]).await;
+    run_jj(&repo, &["bookmark", "create", "main", "-r", "@"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", r#"revset-aliases."trunk()""#, "main"],
+    )
+    .await;
+
+    // Commit 1 on top of main (parent of working copy)
+    run_jj(&repo, &["new", "-m", "parent commit"]).await;
+    std::fs::write(repo.join("src/parent_only.txt"), "from parent\n").expect("parent file");
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2-parent\nline3\n").expect("edit base");
+
+    // Commit 2 (working copy @)
+    run_jj(&repo, &["new", "-m", "working copy"]).await;
+    std::fs::write(repo.join("src/wc_only.txt"), "from wc\n").expect("wc file");
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2-wc\nline3\n").expect("edit base wc");
+
+    // Preset 2: Parent..@ (@-..@) only includes working-copy changes relative to parent.
+    let parent_to_wc = JjDiffSpec::Range {
+        from: "@-".to_string(),
+        to: "@".to_string(),
+    };
+    let parent_diff = get_jj_diff(&repo, &parent_to_wc, None)
+        .await
+        .expect("@-..@ diff");
+    assert_eq!(parent_diff.spec_label, "@-..@");
+    let parent_paths: Vec<&str> = parent_diff.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(parent_paths.contains(&"src/wc_only.txt"), "{parent_paths:?}");
+    assert!(parent_paths.contains(&"src/base.txt"), "{parent_paths:?}");
+    assert!(
+        !parent_paths.contains(&"src/parent_only.txt"),
+        "parent_only.txt should not appear in @-..@: {parent_paths:?}"
+    );
+
+    // Preset 3: Base..@ (trunk()..@) includes both parent commit and working copy.
+    let trunk_to_wc = JjDiffSpec::Range {
+        from: "trunk()".to_string(),
+        to: "@".to_string(),
+    };
+    let trunk_diff = get_jj_diff(&repo, &trunk_to_wc, None)
+        .await
+        .expect("trunk()..@ diff");
+    assert_eq!(trunk_diff.spec_label, "trunk()..@");
+    let trunk_paths: Vec<&str> = trunk_diff.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(trunk_paths.contains(&"src/parent_only.txt"), "{trunk_paths:?}");
+    assert!(trunk_paths.contains(&"src/wc_only.txt"), "{trunk_paths:?}");
+    assert!(trunk_paths.contains(&"src/base.txt"), "{trunk_paths:?}");
+
+    // jj_file_lines on Range resolves old=from and new=to cleanly.
+    let trunk_old = jj_file_lines(&repo, &trunk_to_wc, JjDiffSide::Old, "src/base.txt", 2, 2, false)
+        .await
+        .expect("trunk old line");
+    assert_eq!(trunk_old.lines, vec!["line2"]);
+    let trunk_new = jj_file_lines(&repo, &trunk_to_wc, JjDiffSide::New, "src/base.txt", 2, 2, false)
+        .await
+        .expect("trunk new line");
+    assert_eq!(trunk_new.lines, vec!["line2-wc"]);
+
+    // Workspace-scoped jj_diff and jj_file_lines on .workspaces/a.
+    let ws_a = repo.join(".workspaces").join("a");
+    std::fs::create_dir_all(repo.join(".workspaces")).expect("workspaces dir");
+    run_jj(&repo, &["workspace", "add", "--name", "a", ws_a.to_str().unwrap()]).await;
+    std::fs::write(ws_a.join("src/ws_a_only.txt"), "ws-line-1\nws-line-2\n").expect("ws file");
+
+    let resolved_ws =
+        resolve_local_jj_workspace(&repo, Some("a")).expect("resolve .workspaces/a");
+    let ws_diff = get_jj_diff(&resolved_ws, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("workspace diff");
+    let ws_paths: Vec<&str> = ws_diff.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(ws_paths.contains(&"src/ws_a_only.txt"), "{ws_paths:?}");
+    assert!(
+        !ws_paths.contains(&"src/wc_only.txt"),
+        "root wc file should not appear in workspace a: {ws_paths:?}"
+    );
+    let ws_lines = jj_file_lines(
+        &resolved_ws,
+        &JjDiffSpec::WorkingCopy,
+        JjDiffSide::New,
+        "src/ws_a_only.txt",
+        1,
+        2,
+        false,
+    )
+    .await
+    .expect("workspace file lines");
+    assert_eq!(ws_lines.lines, vec!["ws-line-1", "ws-line-2"]);
+
+    // Remote workspace path resolution joins cleanly and rejects unsafe names.
+    assert_eq!(
+        resolve_remote_jj_workspace("/srv/repo/", Some("a")).expect("remote ws"),
+        "/srv/repo/.workspaces/a"
+    );
+    assert_eq!(
+        resolve_remote_jj_workspace("/srv/repo", None).expect("remote root"),
+        "/srv/repo"
+    );
+
+    // Invalid workspace names and escapes are rejected.
+    for bad_ws in ["", ".", "..", "../escape", "a/b", r"a\b", "-flag", "bad\0ws", "missing"] {
+        let err = resolve_local_jj_workspace(&repo, Some(bad_ws))
+            .expect_err("invalid workspace rejected");
+        assert!(
+            matches!(err, pt_fleet::FleetError::InvalidArgument(_)),
+            "expected InvalidArgument for {bad_ws:?}, got {err:?}"
+        );
+    }
+
+    // Invalid revspecs return an inspectable JJ CommandFailed error.
+    for bad_spec in [
+        JjDiffSpec::Range {
+            from: "nonexistent_rev_xyz".to_string(),
+            to: "@".to_string(),
+        },
+        JjDiffSpec::Revision {
+            rev: "bad::rev".to_string(),
+        },
+    ] {
+        let err = get_jj_diff(&repo, &bad_spec, None)
+            .await
+            .expect_err("invalid revspec should fail");
+        match err {
+            pt_fleet::FleetError::CommandFailed { stderr, .. } => {
+                assert!(!stderr.is_empty(), "expected JJ stderr for {bad_spec:?}");
+            }
+            other => panic!("expected CommandFailed for {bad_spec:?}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn jj_diff_and_file_lines_never_mutate_op_log_on_dirty_repo() {
+    let temp = TempDir::new("jj-ro-op-log");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/mod.txt"), "alpha\nbeta\ngamma\n").expect("write mod");
+    std::fs::write(repo.join("src/del.txt"), "delete me\n").expect("write del");
+    std::fs::write(repo.join("src/rename_src.txt"), "line1\nline2\nline3\n").expect("write rename");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Make unsnapshotted dirty edits on disk AFTER the last jj command.
+    std::fs::write(repo.join("src/mod.txt"), "alpha\nbeta-dirty\ngamma\n").expect("edit mod");
+    std::fs::write(repo.join("src/added.txt"), "brand new\n").expect("write added");
+    std::fs::remove_file(repo.join("src/del.txt")).expect("remove del");
+    std::fs::rename(repo.join("src/rename_src.txt"), repo.join("src/rename_dst.txt"))
+        .expect("rename");
+
+    let op_log = |repo: &Path| {
+        let out = std::process::Command::new("jj")
+            .args([
+                "--no-pager",
+                "--ignore-working-copy",
+                "-R",
+                repo.to_str().unwrap(),
+                "op",
+                "log",
+                "-T",
+                "id ++ \"\\n\"",
+            ])
+            .output()
+            .expect("jj op log");
+        assert!(out.status.success(), "op log failed: {:?}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let op_before = op_log(&repo);
+
+    // 1. WorkingCopy diff sees all unsnapshotted dirty edits.
+    let wc_diff = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("working copy diff");
+    let wc_paths: Vec<&str> = wc_diff.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(wc_paths.contains(&"src/mod.txt"), "{wc_paths:?}");
+    assert!(wc_paths.contains(&"src/added.txt"), "{wc_paths:?}");
+    assert!(wc_paths.contains(&"src/del.txt"), "{wc_paths:?}");
+    assert!(wc_paths.contains(&"src/rename_dst.txt"), "{wc_paths:?}");
+
+    // 2. Range @-..@ also sees all unsnapshotted dirty edits.
+    let range_spec = JjDiffSpec::Range {
+        from: "@-".to_string(),
+        to: "@".to_string(),
+    };
+    let range_diff = get_jj_diff(&repo, &range_spec, None)
+        .await
+        .expect("@-..@ diff");
+    let range_paths: Vec<&str> = range_diff.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(range_paths.contains(&"src/mod.txt"), "{range_paths:?}");
+    assert!(range_paths.contains(&"src/added.txt"), "{range_paths:?}");
+
+    // 3. jj_file_lines returns both dirty new-side content and parent old-side content.
+    let new_lines = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/mod.txt", 1, 3, false)
+        .await
+        .expect("new lines");
+    assert_eq!(new_lines.lines, vec!["alpha", "beta-dirty", "gamma"]);
+    let old_lines = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::Old, "src/mod.txt", 1, 3, false)
+        .await
+        .expect("old lines");
+    assert_eq!(old_lines.lines, vec!["alpha", "beta", "gamma"]);
+
+    let op_after = op_log(&repo);
+    assert_eq!(
+        op_before, op_after,
+        "jj op log must be 100% unchanged after read-only diff and file_lines queries"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn jj_diff_never_runs_git_hooks_on_temp_index() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new("jj-ro-no-hooks");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/file.txt"), "before\n").expect("write file");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Install an executable post-index-change hook that writes a marker file inside .git.
+    let hooks_dir = repo.join(".git/hooks");
+    std::fs::create_dir_all(&hooks_dir).expect("hooks dir");
+    let marker = repo.join(".git/post-index-change-ran");
+    let hook_path = hooks_dir.join("post-index-change");
+    std::fs::write(
+        &hook_path,
+        format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+    )
+    .expect("write hook");
+    std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod hook");
+
+    // Make unsnapshotted edits on disk so temporary git index commands run.
+    std::fs::write(repo.join("src/file.txt"), "after\n").expect("edit file");
+    std::fs::write(repo.join("src/new.txt"), "added\n").expect("add file");
+
+    let wc_diff = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("working copy diff");
+    assert_eq!(wc_diff.files.len(), 2);
+
+    let rev_diff = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@".to_string(),
+            to: "@-".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("reversed diff");
+    assert_eq!(rev_diff.files.len(), 2);
+
+    assert!(
+        !marker.exists(),
+        "temporary git invocations must never trigger .git/hooks/post-index-change"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn jj_diff_working_copy_ignores_repo_git_filters_and_attributes_both_directions() {
+    let temp = TempDir::new("jj-ro-no-filters");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/file.txt"), "before\n").expect("write file");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Configure an adversarial clean/smudge/diff filter in .git/config + .gitattributes.
+    // Because `required = true` and the filter exits non-zero after writing a marker file,
+    // any invocation that reads repo .git/config or applies .gitattributes filters will both
+    // create the marker file AND fail.
+    let marker = repo.join(".git/evil-filter-ran");
+    let git_config_path = repo.join(".git/config");
+    let mut git_config = std::fs::read_to_string(&git_config_path).expect("read .git/config");
+    git_config.push_str(&format!(
+        "\n[filter \"evil\"]\n\tclean = sh -c 'echo ran > \"{}\" && exit 99'\n\tsmudge = sh -c 'echo ran > \"{}\" && exit 99'\n\trequired = true\n[diff \"evil\"]\n\tcommand = sh -c 'echo ran > \"{}\" && exit 99'\n",
+        marker.display(),
+        marker.display(),
+        marker.display(),
+    ));
+    std::fs::write(&git_config_path, git_config).expect("write evil .git/config");
+    std::fs::write(repo.join(".gitattributes"), "* filter=evil diff=evil\n")
+        .expect("write .gitattributes");
+
+    // Make unsnapshotted edits on disk AFTER the last jj command.
+    std::fs::write(repo.join("src/file.txt"), "after-unsnapshotted\n").expect("edit file");
+    std::fs::write(repo.join("src/new.txt"), "brand-new-unsnapshotted\n").expect("add file");
+
+    let fwd = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("forward working copy diff must ignore repo filters");
+    let rev = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@".to_string(),
+            to: "@-".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("reversed working copy diff must ignore repo filters");
+
+    assert!(
+        !marker.exists(),
+        "isolated temp git dir must never execute repo .git/config clean/smudge/diff filters"
+    );
+
+    let fwd_file = find_file(&fwd, "src/file.txt");
+    assert_eq!(fwd_file.status, DiffFileStatus::Modified);
+    assert!(fwd_file.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "after-unsnapshotted"));
+
+    let fwd_new = find_file(&fwd, "src/new.txt");
+    assert_eq!(fwd_new.status, DiffFileStatus::Added);
+    assert!(fwd_new.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "brand-new-unsnapshotted"));
+
+    let rev_file = find_file(&rev, "src/file.txt");
+    assert_eq!(rev_file.status, DiffFileStatus::Modified);
+    assert!(rev_file.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Del && l.text == "after-unsnapshotted"));
+    assert!(rev_file.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "before"));
+
+    let rev_new = find_file(&rev, "src/new.txt");
+    assert_eq!(rev_new.status, DiffFileStatus::Deleted);
+    assert!(rev_new.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Del && l.text == "brand-new-unsnapshotted"));
+}
+
+#[tokio::test]
+async fn jj_diff_self_and_reversed_working_copy_ranges_are_consistent_and_readonly() {
+    let temp = TempDir::new("jj-ro-wc-endpoints");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/mod.txt"), "alpha\nbeta\ngamma\n").expect("write mod");
+    std::fs::write(repo.join("src/del.txt"), "delete me\n").expect("write del");
+    std::fs::write(repo.join("src/rename_src.txt"), "line1\nline2\nline3\n").expect("write rename");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Make unsnapshotted edits on disk AFTER the last jj command.
+    std::fs::write(repo.join("src/mod.txt"), "alpha\nbeta-dirty\ngamma\n").expect("edit mod");
+    std::fs::write(repo.join("src/added.txt"), "brand new\n").expect("write added");
+    std::fs::remove_file(repo.join("src/del.txt")).expect("remove del");
+    std::fs::rename(
+        repo.join("src/rename_src.txt"),
+        repo.join("src/rename_dst.txt"),
+    )
+    .expect("rename");
+
+    let op_log = |repo: &Path| {
+        let out = std::process::Command::new("jj")
+            .args([
+                "--no-pager",
+                "--ignore-working-copy",
+                "-R",
+                repo.to_str().unwrap(),
+                "op",
+                "log",
+                "-T",
+                "id ++ \"\\n\"",
+            ])
+            .output()
+            .expect("jj op log");
+        assert!(out.status.success(), "op log failed: {:?}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let op_before = op_log(&repo);
+
+    // 1. `@..@` must return 0 changed files even with unsnapshotted working-copy edits.
+    let self_diff = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@".to_string(),
+            to: "@".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("@..@ diff");
+    assert_eq!(self_diff.spec_label, "@..@");
+    assert!(
+        self_diff.files.is_empty(),
+        "expected 0 changed files for @..@, got {:?}",
+        self_diff.files
+    );
+
+    // 2. `@..@-` must be the exact reverse of `@-..@`, including unsnapshotted edits.
+    let fwd = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@-".to_string(),
+            to: "@".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("@-..@ diff");
+    let rev = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@".to_string(),
+            to: "@-".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("@..@- diff");
+
+    assert_eq!(fwd.files.len(), 4);
+    assert_eq!(rev.files.len(), 4);
+
+    let fwd_mod = find_file(&fwd, "src/mod.txt");
+    let rev_mod = find_file(&rev, "src/mod.txt");
+    assert_eq!(fwd_mod.status, DiffFileStatus::Modified);
+    assert_eq!(rev_mod.status, DiffFileStatus::Modified);
+    assert_eq!(fwd_mod.additions, 1);
+    assert_eq!(fwd_mod.deletions, 1);
+    assert_eq!(rev_mod.additions, 1);
+    assert_eq!(rev_mod.deletions, 1);
+    assert!(fwd_mod.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "beta-dirty"));
+    assert!(rev_mod.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Del && l.text == "beta-dirty"));
+    assert!(rev_mod.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "beta"));
+
+    let fwd_add = find_file(&fwd, "src/added.txt");
+    let rev_add = find_file(&rev, "src/added.txt");
+    assert_eq!(fwd_add.status, DiffFileStatus::Added);
+    assert_eq!(rev_add.status, DiffFileStatus::Deleted);
+    assert_eq!(fwd_add.additions, 1);
+    assert_eq!(rev_add.deletions, 1);
+
+    let fwd_del = find_file(&fwd, "src/del.txt");
+    let rev_del = find_file(&rev, "src/del.txt");
+    assert_eq!(fwd_del.status, DiffFileStatus::Deleted);
+    assert_eq!(rev_del.status, DiffFileStatus::Added);
+    assert_eq!(fwd_del.deletions, 1);
+    assert_eq!(rev_del.additions, 1);
+
+    let fwd_ren = find_file(&fwd, "src/rename_dst.txt");
+    let rev_ren = find_file(&rev, "src/rename_src.txt");
+    assert_eq!(fwd_ren.status, DiffFileStatus::Renamed);
+    assert_eq!(fwd_ren.old_path.as_deref(), Some("src/rename_src.txt"));
+    assert_eq!(rev_ren.status, DiffFileStatus::Renamed);
+    assert_eq!(rev_ren.old_path.as_deref(), Some("src/rename_dst.txt"));
+
+    let op_after = op_log(&repo);
+    assert_eq!(
+        op_before, op_after,
+        "jj op log must remain unchanged after @..@ and @..@- queries"
+    );
+}
+
+#[tokio::test]
+async fn jj_diff_working_copy_does_not_leak_ignored_file_removed_since_base_both_directions() {
+    let temp = TempDir::new("jj-ro-ignored-removed-secret");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    std::fs::write(repo.join("app.txt"), "v1\n").expect("write app.txt");
+    std::fs::write(repo.join("private.env"), "API_KEY=placeholder\n")
+        .expect("write placeholder private.env");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    // Commit @--: tracks `private.env` with a placeholder value.
+    run_jj(&repo, &["commit", "-m", "track placeholder private.env"]).await;
+
+    // Commit @-: removes `private.env` from the repository.
+    std::fs::remove_file(repo.join("private.env")).expect("remove tracked private.env");
+    std::fs::write(repo.join("app.txt"), "v2\n").expect("update app.txt");
+    run_jj(&repo, &["commit", "-m", "remove private.env"]).await;
+
+    // Ignore `private.env` via `.git/info/exclude`, recreate it locally with a secret value,
+    // and make an unsnapshotted edit to `app.txt` on disk.
+    let exclude_path = repo.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude_path.parent().expect("exclude parent")).expect("info dir");
+    std::fs::write(&exclude_path, "private.env\n").expect("write .git/info/exclude");
+    let secret = "SUPER_SECRET_TOKEN_987654";
+    std::fs::write(repo.join("private.env"), format!("API_KEY={secret}\n"))
+        .expect("write local secret private.env");
+    std::fs::write(repo.join("app.txt"), "v3-live\n").expect("live edit app.txt");
+
+    let assert_no_secret = |doc: &pt_bridge::JjDiffDocument, label: &str| {
+        for file in &doc.files {
+            for hunk in &file.hunks {
+                for line in &hunk.lines {
+                    assert!(
+                        !line.text.contains(secret),
+                        "{label} leaked ignored secret in {}: {:?}",
+                        file.path,
+                        line.text
+                    );
+                }
+            }
+        }
+    };
+
+    // Forward: `@--..@`
+    let fwd = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@--".to_string(),
+            to: "@".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("@--..@ diff");
+    assert_no_secret(&fwd, "@--..@");
+
+    let fwd_env = find_file(&fwd, "private.env");
+    assert_eq!(
+        fwd_env.status,
+        DiffFileStatus::Deleted,
+        "private.env should be deleted in @--..@, not modified with ignored local secret"
+    );
+    assert!(fwd_env.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Del && l.text == "API_KEY=placeholder"));
+    let fwd_app = find_file(&fwd, "app.txt");
+    assert!(fwd_app.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "v3-live"));
+
+    // Reverse: `@..@--`
+    let rev = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@".to_string(),
+            to: "@--".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("@..@-- diff");
+    assert_no_secret(&rev, "@..@--");
+
+    let rev_env = find_file(&rev, "private.env");
+    assert_eq!(
+        rev_env.status,
+        DiffFileStatus::Added,
+        "private.env should be added (restoring placeholder) in @..@--, not diffed against ignored local secret"
+    );
+    assert!(rev_env.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "API_KEY=placeholder"));
+    let rev_app = find_file(&rev, "app.txt");
+    assert!(rev_app.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Del && l.text == "v3-live"));
+}
+
+#[tokio::test]
+async fn jj_diff_working_copy_preserves_core_excludes_file_both_directions() {
+    let temp = TempDir::new("jj-ro-core-excludes-file");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    std::fs::write(repo.join("app.txt"), "v1\n").expect("write app.txt");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "initial commit"]).await;
+
+    let custom_excludes = temp.path().join("custom.gitignore");
+    std::fs::write(&custom_excludes, "private.env\n").expect("write custom excludes file");
+    let git_cfg = std::process::Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "config",
+            "core.excludesFile",
+            custom_excludes.to_str().unwrap(),
+        ])
+        .output()
+        .expect("git config core.excludesFile");
+    assert!(
+        git_cfg.status.success(),
+        "git config core.excludesFile failed: {:?}",
+        git_cfg.stderr
+    );
+
+    std::fs::write(repo.join("private.env"), "SECRET=top-secret-value\n")
+        .expect("write ignored private.env");
+    std::fs::write(repo.join("app.txt"), "v2-live\n").expect("edit app.txt");
+
+    // Forward: WorkingCopy (`@-..@`)
+    let fwd = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("WorkingCopy diff");
+    assert!(
+        !fwd.files.iter().any(|f| f.path == "private.env"),
+        "private.env ignored via core.excludesFile must not appear in WorkingCopy diff: {:?}",
+        fwd.files
+    );
+    let fwd_app = find_file(&fwd, "app.txt");
+    assert!(fwd_app.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "v2-live"));
+
+    // Reverse: `@..@-`
+    let rev = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@".to_string(),
+            to: "@-".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("@..@- diff");
+    assert!(
+        !rev.files.iter().any(|f| f.path == "private.env"),
+        "private.env ignored via core.excludesFile must not appear in @..@- diff: {:?}",
+        rev.files
+    );
+    let rev_app = find_file(&rev, "app.txt");
+    assert!(rev_app.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Del && l.text == "v2-live"));
+}
+
+#[tokio::test]
+async fn jj_diff_and_file_lines_handle_unicode_filenames() {
+    let temp = TempDir::new("jj-ro-unicode-filename");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let unicode_name = "日本語.txt";
+    std::fs::write(repo.join(unicode_name), "line1\nline2\n").expect("write unicode file");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "initial unicode file"]).await;
+
+    // Make an unsnapshotted edit to the Unicode file on disk.
+    std::fs::write(repo.join(unicode_name), "line1\nline2-edited\nline3\n")
+        .expect("edit unicode file");
+
+    let doc = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("WorkingCopy unicode diff");
+    let file = find_file(&doc, unicode_name);
+    assert_eq!(file.path, unicode_name);
+    assert_eq!(file.status, DiffFileStatus::Modified);
+    assert!(file.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "line2-edited"));
+
+    let new_lines = jj_file_lines(
+        &repo,
+        &JjDiffSpec::WorkingCopy,
+        JjDiffSide::New,
+        unicode_name,
+        1,
+        10,
+        false,
+    )
+    .await
+    .expect("jj_file_lines New for unicode path");
+    assert_eq!(new_lines.path, unicode_name);
+    assert_eq!(new_lines.lines, vec!["line1", "line2-edited", "line3"]);
+
+    let old_lines = jj_file_lines(
+        &repo,
+        &JjDiffSpec::WorkingCopy,
+        JjDiffSide::Old,
+        unicode_name,
+        1,
+        10,
+        false,
+    )
+    .await
+    .expect("jj_file_lines Old for unicode path");
+    assert_eq!(old_lines.path, unicode_name);
+    assert_eq!(old_lines.lines, vec!["line1", "line2"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn jj_workspace_symlink_containment_local_and_remote() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new("jj-ws-symlink");
+    let external = temp.path().join("external");
+    let external_ws = external.join("a");
+    std::fs::create_dir_all(&external_ws).expect("external ws dir");
+
+    // Case 1: repo/.workspaces is itself a symlink pointing outside repo_root.
+    let repo_symlink_root = temp.path().join("repo-symlink-root");
+    std::fs::create_dir_all(&repo_symlink_root).expect("repo1");
+    symlink(&external, repo_symlink_root.join(".workspaces")).expect("symlink .workspaces");
+
+    let err = resolve_local_jj_workspace(&repo_symlink_root, Some("a"))
+        .expect_err("symlinked .workspaces escaping repo root must be rejected");
+    assert!(
+        matches!(err, pt_fleet::FleetError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err:?}"
+    );
+
+    let remote_cmd = build_remote_jj_command(
+        repo_symlink_root.to_str().unwrap(),
+        Some("a"),
+        &["status".to_string()],
+    )
+    .expect("build remote cmd");
+    let sh_out = std::process::Command::new("sh")
+        .args(["-c", &remote_cmd])
+        .output()
+        .expect("run remote guard");
+    assert!(
+        !sh_out.status.success(),
+        "remote guard must reject symlinked .workspaces escaping repo root"
+    );
+    let stderr = String::from_utf8_lossy(&sh_out.stderr);
+    assert!(
+        stderr.contains("escapes repository root"),
+        "expected escape error in stderr, got: {stderr}"
+    );
+
+    // Case 2: repo/.workspaces/escape is a symlink pointing outside .workspaces.
+    let repo_symlink_child = temp.path().join("repo-symlink-child");
+    std::fs::create_dir_all(repo_symlink_child.join(".workspaces")).expect("repo2 .workspaces");
+    symlink(&external_ws, repo_symlink_child.join(".workspaces").join("escape"))
+        .expect("symlink child");
+
+    let err_child = resolve_local_jj_workspace(&repo_symlink_child, Some("escape"))
+        .expect_err("symlinked child workspace escaping .workspaces must be rejected");
+    assert!(
+        matches!(err_child, pt_fleet::FleetError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err_child:?}"
+    );
+
+    let remote_child_cmd = build_remote_jj_command(
+        repo_symlink_child.to_str().unwrap(),
+        Some("escape"),
+        &["status".to_string()],
+    )
+    .expect("build remote child cmd");
+    let sh_child_out = std::process::Command::new("sh")
+        .args(["-c", &remote_child_cmd])
+        .output()
+        .expect("run remote child guard");
+    assert!(
+        !sh_child_out.status.success(),
+        "remote guard must reject symlinked child escaping .workspaces"
+    );
+    let stderr_child = String::from_utf8_lossy(&sh_child_out.stderr);
+    assert!(
+        stderr_child.contains("escapes repository .workspaces directory"),
+        "expected child escape error in stderr, got: {stderr_child}"
+    );
 }
 
 #[test]
@@ -1080,4 +1938,480 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
     assert_eq!(undo.restored_session.session_key, session_key);
     assert_eq!(undo.sessions.len(), 1);
     assert!(undo.archived_recent.is_empty());
+}
+
+#[tokio::test]
+async fn jj_diff_preserves_git_info_exclude_both_directions() {
+    let temp = TempDir::new("jj-ro-info-exclude");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/tracked.txt"), "before\n").expect("write tracked");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Exclude `private.env` via `.git/info/exclude` (local per-repo exclude file).
+    let exclude_path = repo.join(".git/info/exclude");
+    std::fs::create_dir_all(exclude_path.parent().unwrap()).expect("info dir");
+    let mut exclude_content = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    if !exclude_content.ends_with('\n') && !exclude_content.is_empty() {
+        exclude_content.push('\n');
+    }
+    exclude_content.push_str("private.env\n");
+    std::fs::write(&exclude_path, exclude_content).expect("write info/exclude");
+
+    // Create `private.env` and modify a tracked file on disk without snapshotting.
+    std::fs::write(repo.join("private.env"), "SECRET_TOKEN=super-secret\n")
+        .expect("write private.env");
+    std::fs::write(repo.join("src/tracked.txt"), "after\n").expect("edit tracked");
+
+    // Forward working-copy diff must include tracked change and omit private.env.
+    let fwd = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("forward diff");
+    assert!(!fwd.snapshot_only);
+    let fwd_paths: Vec<&str> = fwd.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(fwd_paths.contains(&"src/tracked.txt"), "{fwd_paths:?}");
+    assert!(
+        !fwd_paths.contains(&"private.env"),
+        "private.env must be excluded in forward diff: {fwd_paths:?}"
+    );
+
+    // Reversed working-copy diff (@..@-) must also omit private.env.
+    let rev = get_jj_diff(
+        &repo,
+        &JjDiffSpec::Range {
+            from: "@".to_string(),
+            to: "@-".to_string(),
+        },
+        None,
+    )
+    .await
+    .expect("reversed diff");
+    assert!(!rev.snapshot_only);
+    let rev_paths: Vec<&str> = rev.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(rev_paths.contains(&"src/tracked.txt"), "{rev_paths:?}");
+    assert!(
+        !rev_paths.contains(&"private.env"),
+        "private.env must be excluded in reversed diff: {rev_paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn jj_diff_merge_fallback_sets_snapshot_only_and_binds_jj_file_lines() {
+    let temp = TempDir::new("jj-ro-merge-snapshot");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+
+    let base_lines: String = (1..=25).map(|i| format!("base-line-{i}\n")).collect();
+    std::fs::write(repo.join("src/merge.txt"), &base_lines).expect("write base");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["describe", "-m", "base"]).await;
+    run_jj(&repo, &["bookmark", "create", "base", "-r", "@"]).await;
+
+    // Create two divergent branches off base.
+    run_jj(&repo, &["new", "base", "-m", "branch-a"]).await;
+    std::fs::write(repo.join("src/a.txt"), "branch a\n").expect("write a");
+    run_jj(&repo, &["bookmark", "create", "branch-a", "-r", "@"]).await;
+
+    run_jj(&repo, &["new", "base", "-m", "branch-b"]).await;
+    std::fs::write(repo.join("src/b.txt"), "branch b\n").expect("write b");
+    run_jj(&repo, &["bookmark", "create", "branch-b", "-r", "@"]).await;
+
+    // Create a 2-parent merge commit as @ and snapshot a change on line 1 (keeping line 15 as snapshotted).
+    run_jj(&repo, &["new", "branch-a", "branch-b", "-m", "merge"]).await;
+    let snapshotted_lines: String = (1..=25)
+        .map(|i| match i {
+            1 => "snapshotted-line-1\n".to_string(),
+            15 => "snapshotted-line-15\n".to_string(),
+            _ => format!("base-line-{i}\n"),
+        })
+        .collect();
+    std::fs::write(repo.join("src/merge.txt"), &snapshotted_lines).expect("write snapshotted");
+    // Snapshot @ via `jj status`.
+    run_jj(&repo, &["status"]).await;
+
+    // Make an unsnapshotted live-only edit on line 15 AFTER the snapshot.
+    let live_lines: String = (1..=25)
+        .map(|i| match i {
+            1 => "snapshotted-line-1\n".to_string(),
+            15 => "live-only-unsnapshotted-line-15\n".to_string(),
+            _ => format!("base-line-{i}\n"),
+        })
+        .collect();
+    std::fs::write(repo.join("src/merge.txt"), &live_lines).expect("write live edit");
+
+    // 2-parent merge `@-` resolves to 2 commits -> falls back to `last JJ snapshot`.
+    let doc = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("merge working copy diff");
+    assert!(
+        doc.snapshot_only,
+        "2-parent merge fallback must set snapshot_only=true"
+    );
+    assert!(
+        doc.spec_label.contains("last JJ snapshot"),
+        "expected 'last JJ snapshot' in spec_label, got {:?}",
+        doc.spec_label
+    );
+
+    // Passing `snapshot_only = true` to `jj_file_lines` must read from the JJ snapshot, NOT live disk.
+    let snap_line_15 = jj_file_lines(
+        &repo,
+        &JjDiffSpec::WorkingCopy,
+        JjDiffSide::New,
+        "src/merge.txt",
+        15,
+        15,
+        doc.snapshot_only,
+    )
+    .await
+    .expect("snapshot_only file lines");
+    assert_eq!(snap_line_15.lines, vec!["snapshotted-line-15"]);
+}
+
+#[tokio::test]
+async fn jj_diff_excludes_nested_jj_workspaces_without_gitignore() {
+    let temp = TempDir::new("jj-nested-ws-no-ignore");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/base.txt"), "hello\n").expect("write base");
+
+    // Deliberately NO `.gitignore` in the repository.
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Create nested JJ workspaces at `@-` under both an unignored directory (`nested-ws/bar`)
+    // and `.workspaces/bar` (which may or may not be in the operator's global gitignore).
+    std::fs::create_dir_all(repo.join("nested-ws")).expect("nested-ws dir");
+    std::fs::create_dir_all(repo.join(".workspaces")).expect("workspaces dir");
+    run_jj(&repo, &["workspace", "add", "nested-ws/bar", "-r", "@-"]).await;
+    run_jj(
+        &repo,
+        &["workspace", "add", "--name", "bar-ws", ".workspaces/bar", "-r", "@-"],
+    )
+    .await;
+
+    // Root working-copy diff must match native `jj diff` (0 files, no staged subproject).
+    let doc = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("root diff with nested @- workspaces");
+    assert!(!doc.snapshot_only);
+    assert!(
+        doc.files.is_empty(),
+        "expected empty diff with nested @- workspaces, got: {:?}",
+        doc.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+
+    // Non-workspace sibling files under `nested-ws/` must NOT be excluded.
+    std::fs::write(repo.join("nested-ws/notes.txt"), "keep me\n").expect("write notes");
+    let with_notes = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("root diff with sibling notes file");
+    assert!(!with_notes.snapshot_only);
+    let paths: Vec<&str> = with_notes.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["nested-ws/notes.txt"]);
+}
+
+#[tokio::test]
+async fn jj_diff_handles_nested_jj_workspace_at_root_without_gitignore() {
+    let temp = TempDir::new("jj-nested-ws-root");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2\n").expect("write base");
+
+    // Deliberately NO `.gitignore` in the repository.
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Create nested JJ workspaces at virtual `root()` (no checked-out commit) under both an
+    // unignored directory (`nested-ws/empty`) and `.workspaces/empty`.
+    std::fs::create_dir_all(repo.join("nested-ws")).expect("nested-ws dir");
+    std::fs::create_dir_all(repo.join(".workspaces")).expect("workspaces dir");
+    run_jj(
+        &repo,
+        &["workspace", "add", "nested-ws/empty", "-r", "root()"],
+    )
+    .await;
+    run_jj(
+        &repo,
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "empty-ws",
+            ".workspaces/empty",
+            "-r",
+            "root()",
+        ],
+    )
+    .await;
+
+    // Root working-copy diff must succeed cleanly (no git add exit 128) and return 0 files.
+    let clean = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("root diff with nested root() workspaces");
+    assert!(!clean.snapshot_only);
+    assert!(
+        clean.files.is_empty(),
+        "expected empty diff with nested root() workspaces, got: {:?}",
+        clean.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+
+    // Real edit to a tracked file in root must still be detected cleanly.
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2-edited\n").expect("edit base");
+    let dirty = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("root diff after editing tracked file");
+    assert!(!dirty.snapshot_only);
+    let paths: Vec<&str> = dirty.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["src/base.txt"]);
+}
+
+#[tokio::test]
+async fn jj_diff_excludes_unignored_target_nested_jj_workspace_at_root() {
+    let temp = TempDir::new("jj-nested-ws-unignored-target");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/base.txt"), "hello\n").expect("write base");
+
+    // Deliberately NO `.gitignore` so `target/` is unignored.
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Create a nested JJ workspace at `root()` under unignored `target/empty`.
+    std::fs::create_dir_all(repo.join("target")).expect("target dir");
+    run_jj(&repo, &["workspace", "add", "target/empty", "-r", "root()"]).await;
+
+    let clean = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("root diff with unignored target/empty workspace");
+    assert!(!clean.snapshot_only);
+    assert!(
+        clean.files.is_empty(),
+        "expected empty diff with unignored target/empty workspace, got: {:?}",
+        clean.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+
+    // Ordinary sibling files inside unignored `target/` must still be detected.
+    std::fs::write(repo.join("target/notes.txt"), "sibling\n").expect("write target sibling");
+    let with_sibling = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("root diff with sibling file under target/");
+    assert!(!with_sibling.snapshot_only);
+    let paths: Vec<&str> = with_sibling.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["target/notes.txt"]);
+}
+
+#[tokio::test]
+async fn jj_diff_excludes_nested_jj_workspace_at_root_with_gitignore_negation() {
+    let temp = TempDir::new("jj-nested-ws-gitignore-negation");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/base.txt"), "hello\n").expect("write base");
+    // Negated `.gitignore` pattern overrides any `info/exclude` entry for `nested-ws/empty/`.
+    std::fs::write(repo.join(".gitignore"), "!nested-ws/empty/\n").expect("write .gitignore");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    std::fs::create_dir_all(repo.join("nested-ws")).expect("nested-ws dir");
+    run_jj(
+        &repo,
+        &["workspace", "add", "nested-ws/empty", "-r", "root()"],
+    )
+    .await;
+
+    let clean = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("root diff with negated gitignore nested-ws/empty workspace");
+    assert!(!clean.snapshot_only);
+    assert!(
+        clean.files.is_empty(),
+        "expected empty diff with negated gitignore nested-ws/empty workspace, got: {:?}",
+        clean.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+
+    // Ordinary sibling file under `nested-ws/` must still be detected.
+    std::fs::write(repo.join("nested-ws/notes.txt"), "keep me\n").expect("write sibling notes");
+    let with_sibling = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("root diff with sibling notes.txt");
+    assert!(!with_sibling.snapshot_only);
+    let paths: Vec<&str> = with_sibling.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["nested-ws/notes.txt"]);
+}
+
+#[tokio::test]
+async fn jj_diff_sparse_checkout_falls_back_to_snapshot_only() {
+    let temp = TempDir::new("jj-sparse-checkout");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("README.md"), "root readme\n").expect("write README.md");
+    let base_lines: String = (1..=25).map(|i| format!("base-line-{i}\n")).collect();
+    std::fs::write(repo.join("src/app.txt"), &base_lines).expect("write src/app.txt");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Restrict the sparse working copy to `src/` only (removing `README.md` from disk).
+    run_jj(&repo, &["sparse", "set", "--clear", "--add", "src"]).await;
+    assert!(
+        !repo.join("README.md").exists(),
+        "README.md should be absent from sparse checkout on disk"
+    );
+
+    // 1. Clean sparse workspace: must return 0 files (NOT false deletion of README.md),
+    //    with `snapshot_only == true` and "last JJ snapshot" in `spec_label`.
+    let clean = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("clean sparse workspace diff");
+    assert!(
+        clean.snapshot_only,
+        "sparse checkout must fall back to snapshot_only=true"
+    );
+    assert!(
+        clean.spec_label.contains("last JJ snapshot"),
+        "expected 'last JJ snapshot' in spec_label, got {:?}",
+        clean.spec_label
+    );
+    assert!(
+        clean.files.is_empty(),
+        "clean sparse workspace must not report out-of-sparse files as deleted: {:?}",
+        clean.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
+
+    // 2. Dirty sparse workspace: snapshotted change inside `src/` + unsnapshotted live edit.
+    let snapshotted_lines: String = (1..=25)
+        .map(|i| match i {
+            1 => "snapshotted-line-1\n".to_string(),
+            15 => "snapshotted-line-15\n".to_string(),
+            _ => format!("base-line-{i}\n"),
+        })
+        .collect();
+    std::fs::write(repo.join("src/app.txt"), &snapshotted_lines).expect("write snapshotted edit");
+    run_jj(&repo, &["status"]).await;
+
+    let live_lines: String = (1..=25)
+        .map(|i| match i {
+            1 => "snapshotted-line-1\n".to_string(),
+            15 => "live-only-unsnapshotted-line-15\n".to_string(),
+            _ => format!("base-line-{i}\n"),
+        })
+        .collect();
+    std::fs::write(repo.join("src/app.txt"), &live_lines).expect("write unsnapshotted live edit");
+
+    let dirty = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("dirty sparse workspace diff");
+    assert!(dirty.snapshot_only);
+    assert!(dirty.spec_label.contains("last JJ snapshot"));
+    let paths: Vec<&str> = dirty.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["src/app.txt"]);
+    let app_file = find_file(&dirty, "src/app.txt");
+    assert!(app_file
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .any(|l| l.kind == DiffLineKind::Add && l.text == "snapshotted-line-15"));
+    assert!(!app_file
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .any(|l| l.text.contains("live-only-unsnapshotted-line-15")));
+
+    // `jj_file_lines(..., true)` must stay consistent with the JJ snapshot, not live disk.
+    let snap_line_15 = jj_file_lines(
+        &repo,
+        &JjDiffSpec::WorkingCopy,
+        JjDiffSide::New,
+        "src/app.txt",
+        15,
+        15,
+        dirty.snapshot_only,
+    )
+    .await
+    .expect("snapshot_only file lines in sparse workspace");
+    assert_eq!(snap_line_15.lines, vec!["snapshotted-line-15"]);
+}
+
+#[tokio::test]
+async fn jj_diff_sparse_checkout_leading_space_dot_falls_back_to_snapshot_only() {
+    let temp = TempDir::new("jj-sparse-leading-space-dot");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join(" .")).expect("create leading-space dot dir");
+    std::fs::write(repo.join("README.md"), "root readme\n").expect("write README.md");
+    std::fs::write(repo.join(" ./kept.txt"), "kept\n").expect("write kept.txt");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["commit", "-m", "base"]).await;
+
+    // Restrict the sparse working copy to `" ."` only (removing `README.md` from disk).
+    run_jj(&repo, &["sparse", "set", "--clear", "--add", " ."]).await;
+    assert!(
+        !repo.join("README.md").exists(),
+        "README.md should be absent from sparse checkout on disk"
+    );
+
+    let doc = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+        .await
+        .expect("sparse workspace diff for leading-space dot dir");
+    assert!(
+        doc.snapshot_only,
+        "sparse pattern ` .` must not be trimmed to `.` and must fall back to snapshot_only=true"
+    );
+    assert!(
+        doc.files.is_empty(),
+        "clean sparse workspace with pattern ` .` must not report out-of-sparse files as deleted: {:?}",
+        doc.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
 }

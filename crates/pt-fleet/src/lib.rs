@@ -25,8 +25,9 @@ pub use host_fs::{
     DEFAULT_MAX_CATALOG_ENTRIES, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_TEXT_BYTES,
 };
 pub use jj::{
-    get_jj_diff, get_jj_diff_remote, jj_file_lines, jj_file_lines_remote, parse_git_unified_diff,
-    MAX_JJ_FILE_LINES_PER_REQUEST,
+    build_remote_jj_command, get_jj_diff, get_jj_diff_remote, jj_file_lines, jj_file_lines_remote,
+    parse_git_unified_diff, resolve_local_jj_workspace, resolve_remote_jj_workspace,
+    validate_workspace_name, MAX_JJ_FILE_LINES_PER_REQUEST,
 };
 pub use local::{
     parse_credential_json, read_credential_token, DiscoveredSession, LocalHostProvider,

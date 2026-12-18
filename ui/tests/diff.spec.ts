@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -494,6 +494,303 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     await zoomBtn.click();
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
     await expect(diffViewer).toHaveAttribute("data-diff-narrow-fallback", "false");
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("F3: preset comparison menu, .workspaces/* selector with context expansion, and inline invalid revspec recovery", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-f3-diff-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const runJj = (args: string[], cwd: string, env: NodeJS.ProcessEnv) => {
+    const res = spawnSync("jj", ["--no-pager", ...args], {
+      cwd,
+      env,
+      encoding: "utf8",
+    });
+    if (res.status !== 0) {
+      throw new Error(`jj ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+    }
+  };
+
+  try {
+    repo = await createFixtureRepo();
+    // Anchor trunk() to the fixture base commit (@-), create a parent commit, then a fresh working copy (@).
+    runJj(["bookmark", "create", "main", "-r", "@-"], repo.repoDir, repo.jjEnv);
+    runJj(
+      ["config", "set", "--repo", 'revset-aliases."trunk()"', "main"],
+      repo.repoDir,
+      repo.jjEnv,
+    );
+    await writeFile(
+      join(repo.repoDir, "src", "parent_commit.ts"),
+      "export const fromParent = true;\n",
+    );
+    runJj(["commit", "-m", "parent commit"], repo.repoDir, repo.jjEnv);
+    await writeFile(
+      join(repo.repoDir, "src", "wc_latest.ts"),
+      "export const fromWorkingCopy = true;\n",
+    );
+
+    // Put .workspaces/a on top of main and make edits (including multi-hunk) so workspace switching + context expansion are verified.
+    runJj(["new", "main"], repo.workspaces.a, repo.jjEnv);
+    await writeFile(
+      repo.files.workspaceANotes,
+      "# Notes (workspace a)\n\nStatus: draft-ws-a\n",
+    );
+    const wsAMultiPath = join(repo.workspaces.a, "src", "multi_hunk.ts");
+    const wsAMultiRaw = await readFile(wsAMultiPath, "utf8");
+    const wsAMultiUpdated = wsAMultiRaw
+      .replace("alpha-base", "alpha-ws-a")
+      .replace("beta-base", "beta-ws-a");
+    await writeFile(wsAMultiPath, wsAMultiUpdated);
+
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0f3dif-presets",
+        "--title",
+        "F3 Preset Diff",
+        "--scenario",
+        "file-tools",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    await nextLine(fixture, "pt-sim-fixture");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    // Intercept the bridge WebSocket so we can deterministically pause a workspace-switch
+    // `get_jj_diff` RPC and verify stale-document identity & comment guarding while loading.
+    let holdNextWorkspaceDiff = false;
+    let releaseWorkspaceDiff: (() => void) | null = null;
+    await page.routeWebSocket(/\/api\/bridge/, (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((message) => {
+        if (typeof message === "string" && holdNextWorkspaceDiff) {
+          try {
+            const parsed = JSON.parse(message);
+            if (parsed?.req?.type === "get_jj_diff" && parsed?.req?.workspace === "a") {
+              holdNextWorkspaceDiff = false;
+              const held = message;
+              releaseWorkspaceDiff = () => server.send(held);
+              return;
+            }
+          } catch {
+            // Ignore non-JSON frames.
+          }
+        }
+        server.send(message);
+      });
+      server.onMessage((message) => {
+        ws.send(message);
+      });
+    });
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "F3 Preset Diff", exact: true }).click();
+    await expect(page.locator("[data-composer]")).toBeVisible();
+
+    await page.locator('[data-open-pane="jj"]').dblclick();
+    const diffPane = page.locator('[data-pane="jj"]');
+    const presetSelect = diffPane.locator("[data-diff-preset]");
+    const workspaceSelect = diffPane.locator("[data-diff-workspace]");
+    const revInput = diffPane.locator(".jj-rev-input");
+
+    await expect(presetSelect).toBeVisible({ timeout: 15_000 });
+    await expect(workspaceSelect).toBeVisible({ timeout: 15_000 });
+
+    // 1. Default preset: Working copy (@) shows only src/wc_latest.ts.
+    await expect(presetSelect).toHaveValue("working_copy");
+    await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
+    await expect(diffPane.locator('[data-diff-file-item="src/parent_commit.ts"]')).toHaveCount(0);
+
+    // 2. Preset: Parent..@ (@-..@).
+    await presetSelect.selectOption("parent_to_wc");
+    await expect(revInput).toHaveValue("@-..@");
+    await expect(diffPane.locator(".diff-spec-label")).toHaveText("@-..@");
+    await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
+    await expect(diffPane.locator('[data-diff-file-item="src/parent_commit.ts"]')).toHaveCount(0);
+
+    // 3. Preset: Base..@ (trunk()..@) includes both parent_commit.ts and wc_latest.ts.
+    await presetSelect.selectOption("trunk_to_wc");
+    await expect(revInput).toHaveValue("trunk()..@");
+    await expect(diffPane.locator(".diff-spec-label")).toHaveText("trunk()..@");
+    await expect(diffPane.locator('[data-diff-file-item="src/parent_commit.ts"]')).toBeVisible();
+    await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
+
+    // 4. Switch to .workspaces/a while holding the RPC in flight:
+    //    verify stale repo-root content NEVER adopts .workspaces/a identity or allows commenting.
+    await presetSelect.selectOption("working_copy");
+    const diffViewer = diffPane.locator("[data-diff-viewer]");
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
+    await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "");
+    await expect(diffPane.locator('[data-diff-file="src/wc_latest.ts"]')).toBeVisible();
+
+    holdNextWorkspaceDiff = true;
+    await workspaceSelect.selectOption("a");
+    await expect.poll(() => releaseWorkspaceDiff !== null).toBe(true);
+
+    // While .workspaces/a diff is in flight, stale document remains bound to repo root (""),
+    // shows the loading indicator, and disables comment triggers.
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "true");
+    await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "");
+    await expect(diffPane.locator("[data-diff-loading-indicator]")).toBeVisible();
+    await expect(diffPane.locator("[data-diff-active-workspace]")).toHaveCount(0);
+    const staleLine = diffPane
+      .locator('[data-diff-file="src/wc_latest.ts"] .diff-line.add')
+      .first();
+    await expect(staleLine).not.toHaveAttribute("data-origin", /\.workspaces\/a/);
+    const staleCommentBtn = staleLine.locator("[data-diff-comment-btn]");
+    await expect(staleCommentBtn).toBeDisabled();
+    await staleCommentBtn.click({ force: true });
+    await expect(diffPane.locator("[data-diff-comment-form]")).toHaveCount(0);
+
+    // Release the workspace diff RPC and verify .workspaces/a loads cleanly.
+    releaseWorkspaceDiff!();
+    releaseWorkspaceDiff = null;
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
+    await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "a");
+    await expect(workspaceSelect).toHaveValue("a");
+    await expect(diffPane.locator('[data-diff-file-item="notes.md"]')).toBeVisible();
+    await expect(diffPane.locator('[data-diff-file-item="src/multi_hunk.ts"]')).toBeVisible();
+    await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toHaveCount(0);
+
+    const wsMulti = diffPane.locator('[data-diff-file="src/multi_hunk.ts"]');
+    await expect(wsMulti).toContainText("alpha-ws-a");
+    await expect(wsMulti).not.toContainText("padA4");
+    const wsGap1 = wsMulti.locator('[data-diff-expand="src/multi_hunk.ts:1"]');
+    await expect(wsGap1).toContainText("Show 8 more lines");
+    await wsGap1.click();
+    await expect(wsGap1).toHaveCount(0);
+    await expect(wsMulti).toContainText("padA4");
+
+    // 4b. Workspace-scoped line comment includes .workspaces/a in reference chip and origin.
+    const wsAddLine = wsMulti.locator(".diff-line.add").first();
+    await expect(wsAddLine).toHaveAttribute("data-origin", /\.workspaces\/a/);
+    await wsAddLine.locator("[data-diff-comment-btn]").click({ force: true });
+    const commentForm = diffPane.locator("[data-diff-comment-form]");
+    await expect(commentForm).toBeVisible();
+    await commentForm.locator("input").fill("Verify workspace a edit");
+    await commentForm.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(commentForm).toHaveCount(0);
+    const wsRefChip = page.locator("[data-composer] .chip").first();
+    await expect(wsRefChip).toContainText(".workspaces/a/src/multi_hunk.ts");
+
+    // 4c. Compact comparison controls at 760x520 keep the first diff file header well above y=260
+    // while .workspaces/a is selected with 2 changed files in the file list, and the Compose button
+    // never overlaps any visible .diff-file-head or .diff-counts at top or bottom scroll.
+    await page.setViewportSize({ width: 760, height: 520 });
+    await expect(workspaceSelect).toHaveValue("a");
+    await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "a");
+    await expect(diffPane.locator("[data-diff-file-item]")).toHaveCount(2);
+    const composeBtn = page.locator("[data-floating-composer-toggle]");
+    await expect(composeBtn).toBeVisible();
+    const scroller = diffPane.locator(".scroll.document");
+
+    const assertNoComposeOverlap = async () => {
+      const fabBox = await composeBtn.boundingBox();
+      const scrollerBox = await scroller.boundingBox();
+      expect(fabBox).toBeTruthy();
+      expect(scrollerBox).toBeTruthy();
+      // The scroll viewport itself must end cleanly above the Compose button.
+      expect(scrollerBox!.y + scrollerBox!.height).toBeLessThanOrEqual(fabBox!.y + 1);
+
+      const rectsIntersect = (
+        a: { x: number; y: number; width: number; height: number },
+        b: { x: number; y: number; width: number; height: number },
+      ) =>
+        a.x < b.x + b.width &&
+        a.x + a.width > b.x &&
+        a.y < b.y + b.height &&
+        a.y + a.height > b.y;
+
+      for (const selector of [".diff-file-head", ".diff-file-head .diff-counts"]) {
+        const items = diffPane.locator(selector);
+        const count = await items.count();
+        expect(count).toBeGreaterThan(0);
+        for (let i = 0; i < count; i += 1) {
+          const box = await items.nth(i).boundingBox();
+          if (!box) continue;
+          // Intersect with scroller viewport to test the actually visible portion.
+          const visTop = Math.max(box.y, scrollerBox!.y);
+          const visBottom = Math.min(box.y + box.height, scrollerBox!.y + scrollerBox!.height);
+          if (visBottom <= visTop) continue;
+          const visibleRect = {
+            x: box.x,
+            y: visTop,
+            width: box.width,
+            height: visBottom - visTop,
+          };
+          expect(rectsIntersect(visibleRect, fabBox!)).toBe(false);
+        }
+      }
+    };
+
+    await scroller.evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    const firstFileHeadBox = await diffPane.locator(".diff-file-head").first().boundingBox();
+    expect(firstFileHeadBox).toBeTruthy();
+    expect(firstFileHeadBox!.y).toBeLessThan(260);
+    await assertNoComposeOverlap();
+
+    await scroller.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    await assertNoComposeOverlap();
+    await page.setViewportSize({ width: 1340, height: 870 });
+
+    // 4d. Deleting the selected workspace on disk reconciles the selector cleanly back to Repo root.
+    await rm(repo.workspaces.a, { recursive: true, force: true });
+    await workspaceSelect.focus();
+    await expect(workspaceSelect).toHaveValue("", { timeout: 10_000 });
+    await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "");
+    await expect(diffPane.locator("[data-diff-error]")).toHaveCount(0);
+    await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
+
+    // 5. Invalid revspec shows inline JJ error without blanking the toolbar, and selecting a preset recovers.
+    await presetSelect.selectOption("custom");
+    await revInput.fill("nonexistent_rev_xyz..@");
+    await diffPane.getByRole("button", { name: "Compare" }).click();
+
+    const errorBanner = diffPane.locator("[data-diff-error]");
+    await expect(errorBanner).toBeVisible({ timeout: 10_000 });
+    await expect(errorBanner).toContainText("nonexistent_rev_xyz");
+    await expect(presetSelect).toBeVisible();
+    await expect(workspaceSelect).toBeVisible();
+
+    await presetSelect.selectOption("working_copy");
+    await expect(errorBanner).toHaveCount(0);
+    await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   } finally {

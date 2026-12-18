@@ -468,6 +468,7 @@ export interface JjDiffDocument {
   spec_label: string;
   resolved_from_commit?: string | null;
   resolved_to_commit?: string | null;
+  snapshot_only?: boolean;
   files: Array<{
     path: string;
     old_path?: string | null;
@@ -863,6 +864,7 @@ export type BridgeRequest =
       session_key: SessionKey;
       spec: JjDiffSpec;
       paths?: string[];
+      workspace?: string;
     }
   | {
       type: "get_jj_file_lines";
@@ -872,6 +874,8 @@ export type BridgeRequest =
       path: string;
       start_line: number;
       end_line: number;
+      workspace?: string;
+      snapshot_only?: boolean;
     }
   | { type: "list_feedback_artifacts"; session_key: SessionKey }
   | {
