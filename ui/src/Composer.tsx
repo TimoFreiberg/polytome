@@ -80,6 +80,77 @@ function countLines(text: string): number {
   return text.split("\n").length;
 }
 
+type CodeBlockSegment =
+  | { kind: "text"; text: string }
+  | { kind: "code"; lang: string; code: string };
+
+const CODE_FENCE_OPEN_RE = /^(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*$/;
+const CODE_FENCE_TRIGGER_RE = /(^|[\n\r\t \u00a0])```([A-Za-z0-9_+#.-]*)$/;
+
+function longestBacktickRun(text: string): number {
+  let max = 0;
+  let cur = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 96) {
+      cur += 1;
+      if (cur > max) max = cur;
+    } else {
+      cur = 0;
+    }
+  }
+  return max;
+}
+
+function formatCodeBlockMarkdown(lang: string, code: string): string {
+  const safeLang = lang.trim();
+  const fence = "`".repeat(Math.max(3, longestBacktickRun(code) + 1));
+  return `${fence}${safeLang}\n${code}\n${fence}`;
+}
+
+function splitMarkdownCodeBlocks(raw: string): CodeBlockSegment[] {
+  if (!raw.includes("```")) {
+    return raw ? [{ kind: "text", text: raw }] : [];
+  }
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const segments: CodeBlockSegment[] = [];
+  let textLines: string[] = [];
+
+  const flushText = () => {
+    if (textLines.length === 0) return;
+    segments.push({ kind: "text", text: textLines.join("\n") });
+    textLines = [];
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const openMatch = lines[i].match(CODE_FENCE_OPEN_RE);
+    if (openMatch) {
+      const fenceLen = openMatch[1].length;
+      const lang = openMatch[2] || "";
+      let closeIdx = -1;
+      const closeRe = new RegExp(`^\`{${fenceLen},}[ \\t]*$`);
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (closeRe.test(lines[j])) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx !== -1) {
+        flushText();
+        const code = lines.slice(i + 1, closeIdx).join("\n");
+        segments.push({ kind: "code", lang, code });
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    textLines.push(lines[i]);
+    i += 1;
+  }
+  flushText();
+  return segments;
+}
+
 const TEXT_DROP_EXT_RE =
   /\.(?:txt|md|markdown|json|jsonl|toml|yaml|yml|rs|ts|tsx|js|jsx|mjs|cjs|py|sh|zsh|bash|css|html|svg|xml|sql|go|c|h|cc|cpp|java|kt|swift|rb|nix|lock|log|csv)$/i;
 
@@ -427,30 +498,375 @@ export function Composer(p: {
     });
     if (pasteUndoStack.length > 25) pasteUndoStack.shift();
   }
+  function exitCodeBlock(blockEl: HTMLElement, side: "before" | "after") {
+    if (!el || !blockEl.isConnected) return;
+    const r = document.createRange();
+    if (side === "after") {
+      let next = blockEl.nextSibling;
+      if (next && next.nodeType === Node.TEXT_NODE && !(next as Text).data) {
+        next.remove();
+        next = blockEl.nextSibling;
+      }
+      if (!next) {
+        const line = document.createElement("div");
+        line.setAttribute("data-composer-after-block", "true");
+        line.append(document.createElement("br"));
+        blockEl.after(line);
+        r.setStart(line, 0);
+      } else if (next.nodeType === Node.TEXT_NODE) {
+        r.setStart(next, 0);
+      } else if (next instanceof HTMLElement) {
+        r.setStart(next, 0);
+      } else {
+        r.setStartAfter(blockEl);
+      }
+    } else {
+      let prev = blockEl.previousSibling;
+      if (prev && prev.nodeType === Node.TEXT_NODE && !(prev as Text).data) {
+        prev.remove();
+        prev = blockEl.previousSibling;
+      }
+      if (!prev) {
+        const line = document.createElement("div");
+        line.setAttribute("data-composer-after-block", "true");
+        line.append(document.createElement("br"));
+        blockEl.before(line);
+        r.setStart(line, 0);
+      } else if (prev.nodeType === Node.TEXT_NODE) {
+        r.setStart(prev, (prev as Text).data.length);
+      } else if (prev instanceof HTMLElement) {
+        r.selectNodeContents(prev);
+        r.collapse(false);
+      } else {
+        r.setStartBefore(blockEl);
+      }
+    }
+    r.collapse(true);
+    el.focus({ preventScroll: true });
+    const sel = getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    range = r.cloneRange();
+  }
+  function removeCodeBlock(blockEl: HTMLElement) {
+    if (!el || !blockEl.isConnected) return;
+    const prev = blockEl.previousSibling;
+    const next = blockEl.nextSibling;
+    blockEl.remove();
+    const r = document.createRange();
+    if (prev && prev.nodeType === Node.TEXT_NODE) {
+      r.setStart(prev, (prev as Text).data.length);
+    } else if (next && next.nodeType === Node.TEXT_NODE) {
+      r.setStart(next, 0);
+    } else if (prev) {
+      r.setStartAfter(prev);
+    } else if (next) {
+      r.setStartBefore(next);
+    } else {
+      r.selectNodeContents(el);
+      r.collapse(true);
+    }
+    r.collapse(true);
+    save();
+    el.focus({ preventScroll: true });
+    const sel = getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    range = r.cloneRange();
+  }
+  function codeBlockNode(lang: string, initialCode = "") {
+    const safeLang = lang.trim();
+    const wrap = document.createElement("div");
+    wrap.className = "composer-code-block";
+    wrap.contentEditable = "false";
+    wrap.setAttribute("data-composer-code-block", "true");
+    wrap.dataset.lang = safeLang;
+
+    const head = document.createElement("div");
+    head.className = "composer-code-block-head";
+
+    const label = document.createElement("span");
+    label.className = "composer-code-lang" + (safeLang ? "" : " muted");
+    label.setAttribute("data-composer-code-lang", "true");
+    label.dataset.lang = safeLang;
+    label.textContent = safeLang || "code";
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "composer-code-remove";
+    removeBtn.setAttribute("data-composer-code-remove", "true");
+    removeBtn.title = "Remove code block";
+    removeBtn.setAttribute("aria-label", "Remove code block");
+    removeBtn.textContent = "×";
+    removeBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      removeCodeBlock(wrap);
+    };
+
+    head.append(label, removeBtn);
+
+    const ta = document.createElement("textarea");
+    ta.className = "composer-code-input";
+    ta.setAttribute("data-composer-code-input", "true");
+    ta.setAttribute(
+      "aria-label",
+      safeLang ? `${safeLang} code block` : "Code block",
+    );
+    ta.placeholder = "Code…";
+    ta.spellcheck = false;
+    ta.autocomplete = "off";
+    ta.autocapitalize = "off";
+    ta.rows = Math.max(1, countLines(initialCode));
+    ta.value = initialCode;
+
+    const resize = () => {
+      ta.rows = Math.max(1, countLines(ta.value));
+      ta.style.height = "auto";
+      if (ta.scrollHeight > 0) {
+        ta.style.height = `${ta.scrollHeight}px`;
+      }
+    };
+
+    ta.oninput = (ev) => {
+      ev.stopPropagation();
+      resize();
+      save();
+    };
+    ta.onpaste = (ev) => {
+      ev.stopPropagation();
+    };
+    ta.onkeydown = (ke) => {
+      if (ke.defaultPrevented || isImeEvent(ke)) return;
+      ke.stopPropagation();
+      if (
+        ke.key === "Enter" &&
+        (ke.metaKey || ke.ctrlKey) &&
+        !ke.shiftKey &&
+        !ke.altKey
+      ) {
+        ke.preventDefault();
+        if (!ke.repeat) void send();
+        return;
+      }
+      if (
+        ke.key === "Tab" &&
+        !ke.metaKey &&
+        !ke.ctrlKey &&
+        !ke.altKey
+      ) {
+        ke.preventDefault();
+        const start = ta.selectionStart ?? ta.value.length;
+        const end = ta.selectionEnd ?? ta.value.length;
+        if (!ke.shiftKey) {
+          ta.value = ta.value.slice(0, start) + "  " + ta.value.slice(end);
+          ta.selectionStart = ta.selectionEnd = start + 2;
+        } else {
+          const lineStart = ta.value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+          const leading = ta.value.slice(lineStart, lineStart + 2);
+          const removeLen = leading.startsWith("  ")
+            ? 2
+            : leading.startsWith(" ") || leading.startsWith("\t")
+              ? 1
+              : 0;
+          if (removeLen > 0) {
+            ta.value =
+              ta.value.slice(0, lineStart) + ta.value.slice(lineStart + removeLen);
+            ta.selectionStart = Math.max(lineStart, start - removeLen);
+            ta.selectionEnd = Math.max(lineStart, end - removeLen);
+          }
+        }
+        resize();
+        save();
+        return;
+      }
+      if (
+        ke.key === "Backspace" &&
+        !ke.metaKey &&
+        !ke.ctrlKey &&
+        !ke.altKey &&
+        ta.value === ""
+      ) {
+        ke.preventDefault();
+        removeCodeBlock(wrap);
+        return;
+      }
+      if (ke.key === "Escape") {
+        ke.preventDefault();
+        exitCodeBlock(wrap, "after");
+        return;
+      }
+      if (
+        ke.key === "ArrowDown" &&
+        !ke.metaKey &&
+        !ke.ctrlKey &&
+        !ke.altKey &&
+        !ke.shiftKey &&
+        ta.selectionStart === ta.selectionEnd
+      ) {
+        const after = ta.value.slice(ta.selectionEnd);
+        if (!after.includes("\n")) {
+          ke.preventDefault();
+          exitCodeBlock(wrap, "after");
+          return;
+        }
+      }
+      if (
+        ke.key === "ArrowUp" &&
+        !ke.metaKey &&
+        !ke.ctrlKey &&
+        !ke.altKey &&
+        !ke.shiftKey &&
+        ta.selectionStart === ta.selectionEnd
+      ) {
+        const before = ta.value.slice(0, ta.selectionStart);
+        if (!before.includes("\n")) {
+          ke.preventDefault();
+          exitCodeBlock(wrap, "before");
+          return;
+        }
+      }
+      if (
+        ke.key === "Enter" &&
+        !ke.metaKey &&
+        !ke.ctrlKey &&
+        !ke.altKey &&
+        !ke.shiftKey &&
+        ta.selectionStart === ta.selectionEnd
+      ) {
+        const caretPos = ta.selectionStart;
+        const lineStart = ta.value.lastIndexOf("\n", Math.max(0, caretPos - 1)) + 1;
+        const lineEndIdx = ta.value.indexOf("\n", caretPos);
+        const lineEnd = lineEndIdx === -1 ? ta.value.length : lineEndIdx;
+        const lineText = ta.value.slice(lineStart, lineEnd);
+        if (caretPos === lineEnd && /^[ \t]*`{3,}[ \t]*$/.test(lineText)) {
+          ke.preventDefault();
+          let nextVal: string;
+          if (lineStart > 0) {
+            nextVal = ta.value.slice(0, lineStart - 1) + ta.value.slice(lineEnd);
+          } else if (lineEnd < ta.value.length) {
+            nextVal = ta.value.slice(lineEnd + 1);
+          } else {
+            nextVal = "";
+          }
+          ta.value = nextVal;
+          resize();
+          save();
+          exitCodeBlock(wrap, "after");
+          return;
+        }
+      }
+    };
+
+    wrap.onclick = (ev) => {
+      if (ev.target === removeBtn) return;
+      if (document.activeElement !== ta) {
+        ta.focus();
+      }
+    };
+
+    wrap.append(head, ta);
+    requestAnimationFrame(resize);
+    return wrap;
+  }
   function domNodeForPart(part: DraftPart): Node {
     if (typeof part === "string") return document.createTextNode(part);
     if (isPasteBlock(part)) return pasteChip(part);
     return chip(part);
   }
+  function appendDraftPartsToDom(draftParts: DraftPart[]) {
+    let stringBuf = "";
+    const flushStrings = () => {
+      if (!stringBuf) return;
+      const segments = splitMarkdownCodeBlocks(stringBuf);
+      for (const seg of segments) {
+        if (seg.kind === "code") {
+          el.append(codeBlockNode(seg.lang, seg.code));
+        } else if (seg.text) {
+          el.append(document.createTextNode(seg.text));
+        }
+      }
+      stringBuf = "";
+    };
+    for (const part of draftParts) {
+      if (typeof part === "string") {
+        stringBuf += part;
+      } else {
+        flushStrings();
+        el.append(domNodeForPart(part));
+      }
+    }
+    flushStrings();
+  }
   function parts() {
     const list: DraftPayload["parts"] = [];
+    let afterCodeBlock = false;
+    function endsWithNewline(): boolean {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const item = list[i];
+        if (typeof item === "string") {
+          if (item.length === 0) continue;
+          return item.endsWith("\n");
+        }
+        return false;
+      }
+      return true;
+    }
     function read(n: Node) {
-      if (n.nodeType === 3) list.push(n.textContent || "");
-      else if (
+      if (n.nodeType === 3) {
+        const txt = n.textContent || "";
+        if (afterCodeBlock && txt.length > 0) {
+          if (!txt.startsWith("\n")) list.push("\n");
+          afterCodeBlock = false;
+        }
+        list.push(txt);
+      } else if (
+        n instanceof HTMLElement &&
+        n.hasAttribute("data-composer-code-block")
+      ) {
+        const lang = n.dataset.lang || "";
+        const ta = n.querySelector<HTMLTextAreaElement>(
+          "[data-composer-code-input]",
+        );
+        const code = ta ? ta.value : "";
+        if (!endsWithNewline()) list.push("\n");
+        list.push(formatCodeBlockMarkdown(lang, code));
+        afterCodeBlock = true;
+      } else if (
         n instanceof HTMLElement &&
         n.dataset.pasteUid &&
         pastes.has(n.dataset.pasteUid)
-      )
+      ) {
+        if (afterCodeBlock) {
+          list.push("\n");
+          afterCodeBlock = false;
+        }
         list.push({ ...pastes.get(n.dataset.pasteUid)! });
-      else if (
+      } else if (
         n instanceof HTMLElement &&
         n.dataset.uid &&
         refs.has(n.dataset.uid)
-      )
+      ) {
+        if (afterCodeBlock) {
+          list.push("\n");
+          afterCodeBlock = false;
+        }
         list.push(refs.get(n.dataset.uid)!);
-      else if (n.nodeName === "BR") list.push("\n");
-      else if (n.nodeName === "DIV" || n.nodeName === "P") {
-        if (list.length > 0) list.push("\n");
+      } else if (n.nodeName === "BR") {
+        afterCodeBlock = false;
+        list.push("\n");
+      } else if (n.nodeName === "DIV" || n.nodeName === "P") {
+        if (
+          n instanceof HTMLElement &&
+          n.hasAttribute("data-composer-after-block")
+        ) {
+          const isEmptySentinel =
+            (n.textContent || "").length === 0 &&
+            !n.querySelector(".chip, [data-composer-code-block]");
+          if (isEmptySentinel) return;
+        }
+        if (list.length > 0 && !endsWithNewline()) list.push("\n");
+        afterCodeBlock = false;
         if (n.childNodes.length === 1 && n.firstChild?.nodeName === "BR") {
           if (list.length === 0 && n.nextSibling) list.push("");
           return;
@@ -606,9 +1022,7 @@ export function Composer(p: {
       refs.clear();
       pastes.clear();
       setImages(payload.images);
-      for (const part of payload.parts) {
-        el.append(domNodeForPart(part));
-      }
+      appendDraftPartsToDom(payload.parts);
       const r = document.createRange();
       r.selectNodeContents(el);
       r.collapse(false);
@@ -647,7 +1061,10 @@ export function Composer(p: {
   function isCaretOnVisualEdge(edge: "first" | "last"): boolean {
     const sel = getSelection();
     if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return false;
-    if (!(el.textContent || "").length && !el.querySelector(".chip"))
+    if (
+      !(el.textContent || "").length &&
+      !el.querySelector(".chip, [data-composer-code-block]")
+    )
       return true;
     if (!sel || !sel.rangeCount) return false;
     const caret = sel.getRangeAt(0);
@@ -780,6 +1197,13 @@ export function Composer(p: {
       el.contains(sel.anchorNode) &&
       el.contains(sel.focusNode)
     ) {
+      const anchorEl =
+        sel.anchorNode instanceof HTMLElement
+          ? sel.anchorNode
+          : sel.anchorNode?.parentElement;
+      if (anchorEl?.closest("[data-composer-code-block], [data-paste-chip]")) {
+        return;
+      }
       range = sel.getRangeAt(0).cloneRange();
       bumpCaret((n) => n + 1);
     }
@@ -865,7 +1289,7 @@ export function Composer(p: {
           }
         : null,
     );
-    for (let part of current.parts ?? []) el.append(domNodeForPart(part));
+    appendDraftPartsToDom(current.parts ?? []);
     syncContent();
     if (p.client.isDraft(id)) {
       requestAnimationFrame(() => {
@@ -1234,6 +1658,111 @@ export function Composer(p: {
     save();
     el.focus();
   }
+  type CodeFenceMatch = {
+    node: Text;
+    fenceStart: number;
+    fenceEnd: number;
+    lang: string;
+  };
+  function matchCodeFenceBeforeCaret(): CodeFenceMatch | null {
+    if (!el) return null;
+    const sel = getSelection();
+    const r =
+      sel?.rangeCount && el.contains(sel.anchorNode)
+        ? sel.getRangeAt(0)
+        : null;
+    if (!r || !r.collapsed) return null;
+    let node: Text | null = null;
+    let offset = 0;
+    if (r.startContainer.nodeType === Node.TEXT_NODE) {
+      node = r.startContainer as Text;
+      offset = r.startOffset;
+    } else if (r.startContainer instanceof HTMLElement && r.startOffset > 0) {
+      const prev = r.startContainer.childNodes[r.startOffset - 1];
+      if (prev?.nodeType === Node.TEXT_NODE) {
+        node = prev as Text;
+        offset = node.data.length;
+      }
+    }
+    if (!node) return null;
+    if (
+      node.parentElement?.closest(
+        "[data-composer-code-block], [data-paste-chip], .chip",
+      )
+    ) {
+      return null;
+    }
+    const before = node.data.slice(0, offset);
+    const match = before.match(CODE_FENCE_TRIGGER_RE);
+    if (!match) return null;
+    const prefix = match[1];
+    const lang = match[2] || "";
+    const fenceStart = offset - (3 + lang.length);
+    if (prefix === "" && fenceStart === 0) {
+      const prevSib = node.previousSibling;
+      if (
+        prevSib?.nodeType === Node.TEXT_NODE &&
+        /\S$/.test(prevSib.textContent || "")
+      ) {
+        return null;
+      }
+    }
+    return { node, fenceStart, fenceEnd: offset, lang };
+  }
+  function triggerCodeBlockFromFence(): boolean {
+    const m = matchCodeFenceBeforeCaret();
+    if (!m) return false;
+    const { node, fenceStart, fenceEnd, lang } = m;
+    const afterText = node.data.slice(fenceEnd);
+    node.deleteData(fenceStart, node.data.length - fenceStart);
+
+    const blockEl = codeBlockNode(lang, "");
+    const parent = node.parentNode;
+
+    if (parent === el) {
+      if (node.data.length > 0) {
+        node.after(blockEl);
+      } else {
+        node.replaceWith(blockEl);
+      }
+      if (afterText) {
+        blockEl.after(document.createTextNode(afterText));
+      }
+    } else if (
+      parent instanceof HTMLElement &&
+      parent.parentNode === el &&
+      (parent.nodeName === "DIV" || parent.nodeName === "P")
+    ) {
+      if (node.data.length === 0) node.remove();
+      const parentEmpty =
+        (parent.textContent || "").length === 0 &&
+        !parent.querySelector(".chip, [data-composer-code-block]");
+      if (parentEmpty) {
+        parent.replaceWith(blockEl);
+      } else {
+        parent.after(blockEl);
+      }
+      if (afterText) {
+        blockEl.after(document.createTextNode(afterText));
+      }
+    } else {
+      const r = document.createRange();
+      r.setStart(node, node.data.length);
+      r.collapse(true);
+      r.insertNode(blockEl);
+      if (afterText) {
+        blockEl.after(document.createTextNode(afterText));
+      }
+    }
+
+    updateSuggestions([]);
+    save();
+    const ta = blockEl.querySelector<HTMLTextAreaElement>(
+      "[data-composer-code-input]",
+    );
+    ta?.focus();
+    return true;
+  }
   type CaretToken = {
     node: Text;
     start: number;
@@ -1266,6 +1795,9 @@ export function Composer(p: {
       }
     }
     if (!node) return null;
+    if (node.parentElement?.closest("[data-composer-code-block], [data-paste-chip]")) {
+      return null;
+    }
     const data = node.data;
     let start = offset;
     while (start > 0 && !/\s/.test(data[start - 1])) start -= 1;
@@ -2268,12 +2800,37 @@ export function Composer(p: {
         }}
         onDrop={(e) => void handleDrop(e)}
         onPaste={(e) => {
+          if (
+            e.target instanceof HTMLElement &&
+            e.target.closest("[data-composer-code-block], [data-paste-chip]")
+          ) {
+            return;
+          }
           e.preventDefault();
           if (e.clipboardData?.files.length) void attach(e.clipboardData.files);
           else insertPastedText(e.clipboardData?.getData("text/plain") || "");
         }}
+        onMouseDown={(e) => {
+          if (e.target !== el) return;
+          const blocks = el.querySelectorAll<HTMLElement>(
+            "[data-composer-code-block]",
+          );
+          if (!blocks.length) return;
+          const lastBlock = blocks[blocks.length - 1];
+          const rect = lastBlock.getBoundingClientRect();
+          if (e.clientY >= rect.bottom) {
+            e.preventDefault();
+            exitCodeBlock(lastBlock, "after");
+          }
+        }}
         onKeyDown={(e) => {
           if (e.defaultPrevented || isImeEvent(e)) return;
+          if (
+            e.target instanceof HTMLElement &&
+            e.target.closest("[data-composer-code-block], [data-paste-chip]")
+          ) {
+            return;
+          }
           if (
             e.ctrlKey &&
             !e.metaKey &&
@@ -2342,6 +2899,19 @@ export function Composer(p: {
                 if (!e.repeat) complete(picked);
                 return;
               }
+            }
+          }
+          if (
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            !e.shiftKey &&
+            !sugs.length &&
+            (e.key === "Enter" || e.key === " ")
+          ) {
+            if (triggerCodeBlockFromFence()) {
+              e.preventDefault();
+              return;
             }
           }
           if (
