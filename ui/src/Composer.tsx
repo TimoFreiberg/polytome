@@ -773,12 +773,16 @@ export function Composer(p: {
     }
   }
   function insert(value: DraftPart) {
+    const prevScrollTop = el.scrollTop;
     let n = domNodeForPart(value);
-    const r =
-      range && el.contains(range.startContainer)
-        ? range
-        : document.createRange();
-    if (r !== range) {
+    const hasValidRange =
+      !!range &&
+      range.startContainer.isConnected &&
+      range.endContainer.isConnected &&
+      el.contains(range.startContainer) &&
+      el.contains(range.endContainer);
+    const r = hasValidRange ? range!.cloneRange() : document.createRange();
+    if (!hasValidRange) {
       r.selectNodeContents(el);
       r.collapse(false);
     }
@@ -786,13 +790,14 @@ export function Composer(p: {
     r.insertNode(n);
     r.setStartAfter(n);
     r.collapse(true);
-    range = r;
+    range = r.cloneRange();
     save();
     if (el.closest("[hidden]")) p.api().action("composer");
-    el.focus();
+    el.focus({ preventScroll: true });
     getSelection()?.removeAllRanges();
     getSelection()?.addRange(r);
     range = r.cloneRange();
+    el.scrollTop = prevScrollTop;
   }
   onMount(() => {
     const restoreMounted = (
@@ -2381,7 +2386,7 @@ export function Composer(p: {
         </Show>
         <span class="fill" />
         <button
-          class="primary"
+          class="primary compose-send"
           disabled={sending()}
           title="Send"
           onClick={send}

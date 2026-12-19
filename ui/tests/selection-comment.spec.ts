@@ -1,0 +1,280 @@
+import { test, expect, type Page } from "@playwright/test";
+
+const BASE_HEADER = {
+  title: "Selection Comment Test",
+  title_is_manual: false,
+  starred: false,
+  cwd: "/tmp/sel-demo",
+  project_cwd: "/tmp/sel-demo",
+  active_facet: "execute",
+  active_model: "gpt-5.4",
+  model_options: {},
+  permission_monitor: "ask",
+  notification_autodrain: false,
+};
+
+function makeSummary() {
+  return {
+    session_key: "local:sel",
+    host_id: "local",
+    remote_host_label: null,
+    session_id: "s-sel",
+    project_path: "/tmp/sel-demo",
+    project_name: "sel-demo",
+    title: "Selection Comment Test",
+    starred: false,
+    lifecycle: "live",
+    activity: {
+      turn_in_flight: false,
+      active_job_count: 0,
+      active_service_count: 0,
+      waiting_interrogative: null,
+      unread_completion: false,
+      discreet_error: null,
+    },
+    warm_cache: { state: "unknown" },
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+  };
+}
+
+async function setupMock(page: Page) {
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary()],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:sel",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "turn-sel-1",
+              generation: 1,
+              prompt_id: "p-sel-1",
+              user_prompt: {
+                text: "Explain the selection comment flow",
+                images_count: 0,
+                attachments: [],
+              },
+              activity_groups: [],
+              pre_answer_prose: [],
+              final_answer_markdown:
+                "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu.\n\nSecond paragraph with extra words to click and clear selection cleanly.",
+              completion: {
+                state: "completed_collapsed",
+                duration_ms: 250,
+              },
+              started_at_ms: Date.now() - 2000,
+              ended_at_ms: Date.now() - 1750,
+            },
+          ],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: {
+            jobs: [],
+            todos: [],
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:sel", entries: [] };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+}
+
+async function selectParagraphText(page: Page, paragraphIndex = 0) {
+  const para = page.locator(".pane .markdown p").nth(paragraphIndex);
+  await expect(para).toBeVisible();
+  const box = await para.boundingBox();
+  if (!box) throw new Error("Paragraph has no bounding box");
+  const x = box.x + 20;
+  const y = box.y + box.height / 2;
+  await page.mouse.dblclick(x, y);
+  return { x, y, box };
+}
+
+test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll", () => {
+  test("FR #26: single click in transcript clears selection with zero ghost second .pin popup", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const { x, y } = await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+
+    // Click right inside the existing selection to clear it.
+    await page.mouse.click(x, y);
+    await expect(pin).toHaveCount(0);
+
+    // Wait past a frame/tick to verify no ghost second popup appears.
+    await page.waitForTimeout(120);
+    await expect(pin).toHaveCount(0);
+
+    // Select again, then click in the second paragraph to clear.
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    await page.locator(".pane .markdown p").nth(1).click();
+    await expect(pin).toHaveCount(0);
+    await page.waitForTimeout(120);
+    await expect(pin).toHaveCount(0);
+  });
+
+  test("FR #12 & FR #14: single Comment button, icon-only circular submit at exact same spot, textarea focused, double-click submits", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+
+    // Only a single Comment button (no "Add to prompt" button).
+    await expect(pin.getByRole("button")).toHaveCount(1);
+    const commentBtn = pin.getByRole("button", { name: "Comment" });
+    await expect(commentBtn).toBeVisible();
+
+    const beforeBox = await commentBtn.boundingBox();
+    if (!beforeBox) throw new Error("Comment button has no bounding box");
+    const beforeCenterX = beforeBox.x + beforeBox.width / 2;
+    const beforeCenterY = beforeBox.y + beforeBox.height / 2;
+
+    await commentBtn.click();
+
+    // Textarea is visible and auto-focused.
+    const textarea = pin.getByLabel("Reference comment");
+    await expect(textarea).toBeVisible();
+    await expect(textarea).toBeFocused();
+
+    // Submit button is an icon-only circular button with aria-label="Add to draft" and no text overflow.
+    const submitBtn = pin.getByRole("button", { name: "Add to draft" });
+    await expect(submitBtn).toBeVisible();
+    await expect(submitBtn.locator("svg")).toHaveCount(1);
+
+    const submitMetrics = await submitBtn.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        text: (el.textContent || "").trim(),
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    expect(submitMetrics.text).toBe("");
+    expect(submitMetrics.scrollWidth).toBeLessThanOrEqual(
+      submitMetrics.clientWidth,
+    );
+    expect(Math.round(submitMetrics.width)).toBe(32);
+    expect(Math.round(submitMetrics.height)).toBe(32);
+
+    // Submit icon button center sits at the exact same (x, y) as initial Comment button (<= 1px).
+    const afterCenterX = submitMetrics.x + submitMetrics.width / 2;
+    const afterCenterY = submitMetrics.y + submitMetrics.height / 2;
+    expect(Math.abs(afterCenterX - beforeCenterX)).toBeLessThanOrEqual(1);
+    expect(Math.abs(afterCenterY - beforeCenterY)).toBeLessThanOrEqual(1);
+
+    // Escape dismisses cleanly.
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+
+    // Double-clicking Comment immediately inserts the reference chip into the composer.
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+  });
+
+  test("FR #13: inserting a reference chip preserves scrollTop in a scrolled composer", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // Populate composer with enough lines to make it scrollable and scroll down.
+    const lines = Array.from(
+      { length: 30 },
+      (_, i) => `Line ${i + 1}: draft content to exceed composer max-height`,
+    ).join("\n");
+    await composer.click();
+    await composer.fill(lines);
+
+    const prevScrollTop = await composer.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop;
+    });
+    expect(prevScrollTop).toBeGreaterThan(50);
+
+    // Select text in transcript and double-click Comment to insert a reference chip.
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
+
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    // Verify scrollTop is preserved and did not jump back to 0.
+    const afterScrollTop = await composer.evaluate((el) => el.scrollTop);
+    expect(afterScrollTop).toBeGreaterThan(50);
+    expect(Math.abs(afterScrollTop - prevScrollTop)).toBeLessThanOrEqual(2);
+  });
+});

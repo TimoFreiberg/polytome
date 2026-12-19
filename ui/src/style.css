@@ -735,6 +735,9 @@ pre {
   border-radius: 6px;
   margin: 12px 0;
 }
+.pin textarea {
+  margin: 0;
+}
 .option {
   width: 100%;
   padding: 12px;
@@ -1067,7 +1070,7 @@ article img {
   padding: 5px;
   font-size: clamp(11px, calc(12.5px * var(--pt-font-scale, 1)), 15px);
 }
-.compose .row button.primary {
+.compose .row button.compose-send {
   justify-content: center;
   width: 32px;
   height: 32px;
@@ -1075,10 +1078,10 @@ article img {
   background: var(--fg);
   color: var(--bg);
 }
-.compose .row button.primary:hover:enabled {
+.compose .row button.compose-send:hover:enabled {
   background: color-mix(in srgb, var(--fg) 84%, var(--bg));
 }
-.compose .primary svg.lucide {
+.compose button.compose-send svg.lucide {
   width: 19px;
   height: 19px;
   stroke-width: 2;
@@ -1126,6 +1129,45 @@ article img {
   position: fixed;
   max-width: min(325px, 94vw);
   color: var(--fg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pin:not(.pin-editing) {
+  padding: 4px;
+}
+.pin.pin-editing {
+  width: min(320px, calc(100vw - 16px));
+}
+.pin.pin-editing[data-place-y="below"] {
+  flex-direction: column-reverse;
+}
+.pin.pin-editing[data-place-x="right"] .pin-actions {
+  flex-direction: row-reverse;
+}
+.pin-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pin .pin-actions button.pin-comment {
+  height: 32px;
+  padding: 0 10px;
+}
+.pin .pin-actions button.pin-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.pin .pin-actions button.pin-submit svg.lucide {
+  width: 16px;
+  height: 16px;
+  stroke-width: 2.25;
 }
 .preview,
 .suggestions {
