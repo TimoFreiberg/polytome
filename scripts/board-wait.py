@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Durable, restart-safe wait/check notifier for the Polytoken GUI review board.
+"""Durable, restart-safe wait/check notifier for the Polytome review board.
 
 This tool is a durable notifier, NOT an integration authorization.
 
@@ -574,7 +574,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Durable wait/check notifier for Polytoken GUI review board."
+        description="Durable wait/check notifier for Polytome review board."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

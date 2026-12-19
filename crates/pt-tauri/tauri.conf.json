@@ -1,5 +1,5 @@
 {
-  "productName": "Polytoken GUI",
+  "productName": "Polytome",
   "version": "0.1.0",
   "identifier": "dev.timo.polytoken-gui",
   "build": {
@@ -10,7 +10,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "Polytoken",
+      "title": "Polytome",
       "width": 1340, "height": 870, "minWidth": 760, "minHeight": 520,
       "backgroundColor": "#202022",
       "titleBarStyle": "Overlay",

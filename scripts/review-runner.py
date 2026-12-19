@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Production overnight review supervisor for the Polytoken GUI review board.
+"""Production overnight review supervisor for the Polytome review board.
 
 Polls REVIEW_REQUESTS.md / REVIEW_FINDINGS.md in Python with zero idle model
 wakeups, validates revision ranges against jj, checks out an isolated review
@@ -783,7 +783,7 @@ def build_review_brief(
         "inspect the normal (1340x870) and narrow (760x520) screenshots and compare "
         "against Codex desktop polish and docs/ux.md (reference capture at "
         ".workspaces/msgboard/desktop/codex-reference.png if present). Flag concrete "
-        "visual or UX differences that make Polytoken GUI noticeably less polished than "
+        "visual or UX differences that make Polytome noticeably less polished than "
         "Codex (spacing/padding rhythm, alignment, truncation, border noise, visual "
         "hierarchy, empty states, narrow-width legibility) — a 1:1 copy is not required, "
         "but high visual craft is.\n"
@@ -1747,7 +1747,7 @@ def split_argv(argv: list[str]) -> tuple[list[str], list[str]]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Production overnight review supervisor for the Polytoken GUI review board."
+        description="Production overnight review supervisor for the Polytome review board."
     )
     parser.add_argument(
         "--live-codex",

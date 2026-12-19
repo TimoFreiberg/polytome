@@ -1,4 +1,4 @@
-# Polytoken GUI · Phase 2 Ordered Vertical-Slice Implementation Plan
+# Polytome · Phase 2 Ordered Vertical-Slice Implementation Plan
 
 **Synthesized from the 3-model council (`astra`, `opus`, `neon`)** · Grounded in `polytoken-gui` (`e36bd1fe`) and upstream `polytoken` (`v0.10.4` / `844bd923`).
 

@@ -43,5 +43,5 @@ Bundle once at handoff or for a native-only question. Both build modes replace t
 
 ```sh
 ./scripts/build-macos-app.sh
-codesign --verify --deep --strict "target/release/bundle/macos/Polytoken GUI.app"
+codesign --verify --deep --strict "target/release/bundle/macos/Polytome.app"
 ```

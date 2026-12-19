@@ -1,4 +1,4 @@
-# Polytoken GUI
+# Polytome
 
 Product decisions live in [docs/ux.md](docs/ux.md). Active slice plans live in [PLAN.md](PLAN.md) and [docs/phase2-plan.md](docs/phase2-plan.md).
 

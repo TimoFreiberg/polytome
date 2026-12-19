@@ -29,7 +29,7 @@ else
   TAURI_BIN="$TARGET_DIR/release/pt-tauri"
 fi
 
-APP_NAME="Polytoken GUI.app"
+APP_NAME="Polytome.app"
 BUNDLE_DIR="$TARGET_DIR/release/bundle/macos/$APP_NAME"
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_DIR/Contents/Resources"
@@ -65,7 +65,7 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
   <key>CFBundleDevelopmentRegion</key>
   <string>English</string>
   <key>CFBundleDisplayName</key>
-  <string>Polytoken</string>
+  <string>Polytome</string>
   <key>CFBundleExecutable</key>
   <string>pt-tauri</string>
   <key>CFBundleIconFile</key>
@@ -75,7 +75,7 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Polytoken GUI</string>
+  <string>Polytome</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

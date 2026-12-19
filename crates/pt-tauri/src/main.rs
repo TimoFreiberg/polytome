@@ -51,10 +51,10 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
     // Explicit macOS application menu omitting File -> Print (Cmd+P) so Cmd+P stays free for Project Picker.
     let app_menu = Submenu::with_items(
         app,
-        "Polytoken",
+        "Polytome",
         true,
         &[
-            &PredefinedMenuItem::about(app, Some("About Polytoken GUI"), None)?,
+            &PredefinedMenuItem::about(app, Some("About Polytome"), None)?,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::services(app, None)?,
             &PredefinedMenuItem::separator(app)?,

@@ -1,4 +1,4 @@
-# Polytoken GUI · UX & Product Decisions
+# Polytome · UX & Product Decisions
 
 Personal macOS desktop client using **Tauri v2, Solid, and Rust**. Target the current Polytoken release (`v0.10.4`+). No runtime version gate or compatibility layer. Show unknown messages as inspectable errors. Cover all current tools and protocol messages. Keep client validation minimal.
 

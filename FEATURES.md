@@ -1,4 +1,4 @@
-# Which desktop features should Polytoken GUI have?
+# Which desktop features should Polytome have?
 
 Gemini discovery and Codex review · 18 December 2026 · Polytoken main `e36bd1fe`
 
