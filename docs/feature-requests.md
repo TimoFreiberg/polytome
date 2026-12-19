@@ -237,3 +237,8 @@ Captured 19 December 2026. Reference baselines inspected locally (read-only):
 - **Request:** Change `"Edited x file(s) (via tools)"` to `"Edited x file(s)"` (delete `(via tools)`) and remove `"Shell edits excluded"` — both are too verbose.
 - **Current Polytome:** `ui/src/Transcript.tsx:1201` (`{p.files().length === 1 ? "file" : "files"} (via tools)`) and `ui/src/Transcript.tsx:1209` (`<span class="turn-edits-note muted">Shell edits excluded</span>`).
 - **Implementation direction:** Remove `(via tools)` from the heading and delete the `.turn-edits-note` `"Shell edits excluded"` span.
+
+### 23. Auto-start daemon immediately when opening a stopped session from the sidebar
+- **Request:** Clicking/selecting a session in the Polytome sidebar whose daemon is not running should start/resume it immediately instead of requiring a separate click on a `"Session stopped"` / `Resume` banner.
+- **Current Polytome:** `ui/src/Session.tsx:196, 314, 418-420` checks `c.summary(session_key)?.lifecycle === "stopped"` and renders `.stopped-banner` (`"Session stopped"`) waiting for the operator to manually trigger `c.resume(summary.host_id, summary.session_id)` (`ui/src/live.ts:1768`).
+- **Implementation direction:** When a stopped session is explicitly opened/selected in the sidebar (or via switcher/palette), automatically invoke `c.resume(summary.host_id, summary.session_id)` once (guarded against duplicate in-flight resumes, and NOT auto-restarting a session that was just archived by the user). Show a brief `"Starting session…"` status while the daemon comes up, falling back to an error + retry button only if startup fails.
