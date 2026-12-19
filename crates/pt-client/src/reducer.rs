@@ -15,7 +15,7 @@ use pt_bridge::{
     SessionHeaderState, SessionKey, SessionLifecycleState, SessionSummary, SessionViewSnapshot,
     SnapshotReplaceReason, TodoEntry, ToolInvocationDetail, ToolInvocationStatus, TranscriptItem,
     TranscriptTurn, TurnCompletionState, TurnContentOrderItem, TurnKindTag, UnknownWireDiagnostic,
-    UserPromptSummary, WaitingInterrogativeSummary, WarmCacheStatus,
+    UserPromptAttachment, UserPromptSummary, WaitingInterrogativeSummary, WarmCacheStatus,
 };
 use pt_wire::{
     BlockDeltaPayload, ContentBlockKind, DaemonCatalogV1, DaemonEvent, DaemonEventEnvelope,
@@ -3042,14 +3042,26 @@ impl SessionReducer {
                 } else {
                     Vec::new()
                 };
+                let attachments = body
+                    .attachments
+                    .iter()
+                    .map(|attachment| UserPromptAttachment {
+                        attachment_id: attachment.artifact_id.clone(),
+                        media_type: attachment.media_type.clone(),
+                        byte_length: Some(attachment.byte_length),
+                        availability: Some(attachment.availability.clone()),
+                        text_fallback: attachment.text_fallback.clone(),
+                    })
+                    .collect::<Vec<_>>();
                 let user_prompt = UserPromptSummary {
                     text: body.content.text.clone(),
                     submitted_at: item.emitted_at.clone(),
-                    images_count: if body.attachments.is_empty() {
+                    images_count: if attachments.is_empty() {
                         None
                     } else {
-                        Some(body.attachments.len() as u32)
+                        Some(attachments.len() as u32)
                     },
+                    attachments,
                 };
                 let turn = self.ensure_turn(&turn_id, user_ts_ms);
                 if let Some(ts) = user_ts_ms {
@@ -4638,4 +4650,133 @@ pub fn parse_diff_preview_value(value: &serde_json::Value) -> Option<DiffPreview
         omitted_line_count,
         lines,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pt_wire::{
+        PublicAttachmentV1, PublicAttributionV1, PublicBoundedTextV1, PublicUserMessageBodyV1,
+    };
+
+    fn make_user_history_item(
+        raw_index: u64,
+        prompt_id: &str,
+        text: &str,
+        attachments: Vec<PublicAttachmentV1>,
+    ) -> PublicHistoryItemV1 {
+        PublicHistoryItemV1 {
+            raw_index,
+            lineage: "main".to_string(),
+            attribution: PublicAttributionV1 {
+                facet: None,
+                model: None,
+                provenance: "user".to_string(),
+                secret_coverage: "none".to_string(),
+                unknown_fields: BTreeMap::new(),
+            },
+            prompt_id: Some(prompt_id.to_string()),
+            emitted_at: Some("2026-12-19T20:00:00Z".to_string()),
+            body: PublicHistoryBodyV1::UserMessage(PublicUserMessageBodyV1 {
+                content: PublicBoundedTextV1 {
+                    text: text.to_string(),
+                    truncated: false,
+                    handle: None,
+                    unknown_fields: BTreeMap::new(),
+                },
+                kind: None,
+                attachments,
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn user_message_preserves_attachment_metadata() {
+        let items = vec![
+            make_user_history_item(
+                0,
+                "prompt-with-images",
+                "Look at these screenshots",
+                vec![
+                    PublicAttachmentV1 {
+                        media_type: "image/png".to_string(),
+                        byte_length: 4096,
+                        text_fallback: None,
+                        availability: "available".to_string(),
+                        artifact_id: Some("att-png-1".to_string()),
+                        unknown_fields: BTreeMap::new(),
+                    },
+                    PublicAttachmentV1 {
+                        media_type: "image/webp".to_string(),
+                        byte_length: 2048,
+                        text_fallback: Some("diagram.webp".to_string()),
+                        availability: "unavailable".to_string(),
+                        artifact_id: None,
+                        unknown_fields: BTreeMap::new(),
+                    },
+                ],
+            ),
+            make_user_history_item(1, "prompt-text-only", "No images here", Vec::new()),
+        ];
+
+        let mut reducer = SessionReducer::new(SessionMetadata::local("sess-1", "/tmp/project"));
+        for item in &items {
+            reducer.apply_history_item(item, false, false);
+        }
+
+        let snapshot = reducer.snapshot();
+        let turns: Vec<&TranscriptTurn> = snapshot
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns.len(), 2);
+
+        let with_images = turns[0].user_prompt.as_ref().expect("user_prompt present");
+        assert_eq!(with_images.text, "Look at these screenshots");
+        assert_eq!(with_images.images_count, Some(2));
+        assert_eq!(
+            with_images.attachments,
+            vec![
+                UserPromptAttachment {
+                    attachment_id: Some("att-png-1".to_string()),
+                    media_type: "image/png".to_string(),
+                    byte_length: Some(4096),
+                    availability: Some("available".to_string()),
+                    text_fallback: None,
+                },
+                UserPromptAttachment {
+                    attachment_id: None,
+                    media_type: "image/webp".to_string(),
+                    byte_length: Some(2048),
+                    availability: Some("unavailable".to_string()),
+                    text_fallback: Some("diagram.webp".to_string()),
+                },
+            ]
+        );
+
+        let text_only = turns[1].user_prompt.as_ref().expect("user_prompt present");
+        assert_eq!(text_only.images_count, None);
+        assert!(text_only.attachments.is_empty());
+
+        // Subagent projection should also preserve attachments.
+        let raw_items: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| serde_json::to_value(item).expect("serialize history item"))
+            .collect();
+        let subagent = project_subagent_history("sub-1", &raw_items);
+        let sub_turn = match &subagent.items[0] {
+            TranscriptItem::Turn(turn) => turn,
+            other => panic!("expected turn, got {other:?}"),
+        };
+        assert_eq!(
+            sub_turn.user_prompt.as_ref().map(|p| &p.attachments),
+            Some(&with_images.attachments)
+        );
+    }
 }

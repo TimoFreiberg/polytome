@@ -271,6 +271,14 @@ export type TurnCompletionState =
       raw?: unknown;
     };
 
+export interface UserPromptAttachment {
+  attachment_id?: string | null;
+  media_type: string;
+  byte_length?: number | null;
+  availability?: string | null;
+  text_fallback?: string | null;
+}
+
 export type TranscriptItem =
     | {
       kind: "turn";
@@ -282,6 +290,7 @@ export type TranscriptItem =
         text: string;
         submitted_at?: string | null;
         images_count?: number;
+        attachments?: UserPromptAttachment[];
       } | null;
       started_at_ms?: number | null;
       ended_at_ms?: number | null;

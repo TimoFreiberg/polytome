@@ -454,6 +454,14 @@ export function SessionPane(p: {
                       sessionKey={session_key}
                       items={v().transcript}
                       evidence={evidenceEntries()}
+                      readAttachment={(artifact_id, offset) =>
+                        c.call({
+                          type: "read_attachment",
+                          session_key,
+                          artifact_id,
+                          offset,
+                        })
+                      }
                       projectPath={
                         v().header.project_cwd ||
                         v().header.cwd ||

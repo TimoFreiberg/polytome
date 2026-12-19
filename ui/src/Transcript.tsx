@@ -27,7 +27,14 @@ import type {
   TranscriptItem,
   DeterministicActivityGroup,
   ToolInvocationDetail,
+  UserPromptAttachment,
 } from "./bridge-contract";
+import type { ReadAttachmentResponse } from "./responses";
+import {
+  ImageLightbox,
+  normalizeSafeImageMime,
+  type LightboxImage,
+} from "./ImageLightbox";
 import { openExternalUrl } from "./transport";
 import { linkifyTranscriptElement } from "./links";
 import { writeClipboard } from "./model";
@@ -858,6 +865,275 @@ function ToolRow(p: {
 type Turn = Extract<TranscriptItem, { kind: "turn" }>;
 type Marker = Extract<TranscriptItem, { kind: "lifecycle_marker" }>;
 
+type ReadAttachmentFn = (
+  artifactId: string,
+  offset?: number,
+) => Promise<ReadAttachmentResponse>;
+
+const MAX_ATTACHMENT_CACHE = 200;
+const MAX_ATTACHMENT_CHUNKS = 64;
+const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024;
+const attachmentDataUrlCache = new Map<string, string>();
+const attachmentInFlight = new Map<string, Promise<string>>();
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunk = 0x8000;
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function cacheAttachmentDataUrl(key: string, url: string) {
+  if (attachmentDataUrlCache.size >= MAX_ATTACHMENT_CACHE) {
+    const oldest = attachmentDataUrlCache.keys().next().value;
+    if (oldest !== undefined) attachmentDataUrlCache.delete(oldest);
+  }
+  attachmentDataUrlCache.set(key, url);
+}
+
+async function fetchAttachmentDataUrl(
+  cacheKey: string,
+  artifactId: string,
+  declaredMediaType: string,
+  readAttachment: ReadAttachmentFn,
+): Promise<string> {
+  const cached = attachmentDataUrlCache.get(cacheKey);
+  if (cached) return cached;
+  const inflight = attachmentInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async () => {
+    const first = await readAttachment(artifactId, 0);
+    const mime =
+      normalizeSafeImageMime(first.media_type) ??
+      normalizeSafeImageMime(declaredMediaType);
+    if (!mime) {
+      throw new Error("Unsupported image type");
+    }
+    if (!first.data_base64) {
+      throw new Error("Empty image attachment");
+    }
+
+    let finalBase64 = first.data_base64;
+    if (first.total_bytes != null) {
+      const firstBytes = base64ToBytes(first.data_base64);
+      let loaded = first.offset + firstBytes.length;
+      if (loaded < first.total_bytes && firstBytes.length > 0) {
+        const chunks: Uint8Array[] = [firstBytes];
+        let totalLen = firstBytes.length;
+        for (let step = 1; step < MAX_ATTACHMENT_CHUNKS; step += 1) {
+          if (loaded >= first.total_bytes || totalLen >= MAX_ATTACHMENT_BYTES) {
+            break;
+          }
+          const next = await readAttachment(artifactId, loaded);
+          if (!next.data_base64) break;
+          const bytes = base64ToBytes(next.data_base64);
+          if (bytes.length === 0) break;
+          chunks.push(bytes);
+          totalLen += bytes.length;
+          loaded = next.offset + bytes.length;
+        }
+        const combined = new Uint8Array(totalLen);
+        let pos = 0;
+        for (const c of chunks) {
+          combined.set(c, pos);
+          pos += c.length;
+        }
+        finalBase64 = bytesToBase64(combined);
+      }
+    }
+
+    const dataUrl = `data:${mime};base64,${finalBase64}`;
+    cacheAttachmentDataUrl(cacheKey, dataUrl);
+    return dataUrl;
+  })();
+
+  attachmentInFlight.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    attachmentInFlight.delete(cacheKey);
+  }
+}
+
+type PromptAttachmentState =
+  | { status: "loading" }
+  | { status: "loaded"; src: string }
+  | { status: "error"; reason: string };
+
+function UserPromptAttachments(p: {
+  sessionKey?: string;
+  attachments: UserPromptAttachment[];
+  readAttachment?: ReadAttachmentFn;
+  onOpenLightbox: (images: LightboxImage[], index: number) => void;
+}) {
+  const [states, setStates] = createSignal<
+    Record<number, PromptAttachmentState>
+  >({});
+
+  createEffect(() => {
+    const list = p.attachments;
+    const reader = p.readAttachment;
+    const sessionScope = p.sessionKey ?? "";
+    let cancelled = false;
+
+    const initial: Record<number, PromptAttachmentState> = {};
+    list.forEach((att, idx) => {
+      const safeMime = normalizeSafeImageMime(att.media_type);
+      if (!safeMime) {
+        initial[idx] = {
+          status: "error",
+          reason: att.text_fallback || "Unsupported image",
+        };
+        return;
+      }
+      const id = att.attachment_id?.trim();
+      if (!id || att.availability === "unavailable" || !reader) {
+        initial[idx] = {
+          status: "error",
+          reason: att.text_fallback || "Image unavailable",
+        };
+        return;
+      }
+      const cacheKey = `${sessionScope}\0${id}`;
+      const cached = attachmentDataUrlCache.get(cacheKey);
+      if (cached) {
+        initial[idx] = { status: "loaded", src: cached };
+      } else {
+        initial[idx] = { status: "loading" };
+        void fetchAttachmentDataUrl(cacheKey, id, safeMime, reader)
+          .then((src) => {
+            if (cancelled) return;
+            setStates((prev) => ({ ...prev, [idx]: { status: "loaded", src } }));
+          })
+          .catch(() => {
+            if (cancelled) return;
+            setStates((prev) => ({
+              ...prev,
+              [idx]: {
+                status: "error",
+                reason: att.text_fallback || "Image unavailable",
+              },
+            }));
+          });
+      }
+    });
+    setStates(initial);
+
+    onCleanup(() => {
+      cancelled = true;
+    });
+  });
+
+  const openAt = (clickedIdx: number) => {
+    const currentStates = states();
+    const loaded: Array<{ idx: number; item: LightboxImage }> = [];
+    p.attachments.forEach((att, idx) => {
+      const st = currentStates[idx];
+      if (st?.status === "loaded") {
+        loaded.push({
+          idx,
+          item: {
+            src: st.src,
+            alt: att.text_fallback || `Attached image ${idx + 1}`,
+            label: att.text_fallback || undefined,
+          },
+        });
+      }
+    });
+    const matchIdx = loaded.findIndex((entry) => entry.idx === clickedIdx);
+    if (matchIdx >= 0) {
+      p.onOpenLightbox(
+        loaded.map((entry) => entry.item),
+        matchIdx,
+      );
+    }
+  };
+
+  return (
+    <div class="prompt-images" data-prompt-images>
+      <For each={p.attachments}>
+        {(att, idx) => {
+          const entry = () => states()[idx()] ?? { status: "loading" as const };
+          return (
+            <Show
+              when={entry().status === "loaded"}
+              fallback={
+                <Show
+                  when={entry().status === "loading"}
+                  fallback={
+                    <span
+                      class="prompt-image-fallback"
+                      data-prompt-image-error
+                      title={
+                        (
+                          entry() as Extract<
+                            PromptAttachmentState,
+                            { status: "error" }
+                          >
+                        ).reason
+                      }
+                    >
+                      {
+                        (
+                          entry() as Extract<
+                            PromptAttachmentState,
+                            { status: "error" }
+                          >
+                        ).reason
+                      }
+                    </span>
+                  }
+                >
+                  <span
+                    class="prompt-image-placeholder"
+                    data-prompt-image-loading
+                    aria-label="Loading image"
+                  >
+                    <LoaderCircle class="spin" />
+                  </span>
+                </Show>
+              }
+            >
+              <button
+                type="button"
+                class="prompt-image-thumb"
+                data-prompt-image-thumb
+                title="Preview image"
+                aria-label={`Preview attached image ${idx() + 1}`}
+                onClick={() => openAt(idx())}
+              >
+                <img
+                  src={
+                    (
+                      entry() as Extract<
+                        PromptAttachmentState,
+                        { status: "loaded" }
+                      >
+                    ).src
+                  }
+                  alt={att.text_fallback || `Attached image ${idx() + 1}`}
+                />
+              </button>
+            </Show>
+          );
+        }}
+      </For>
+    </div>
+  );
+}
+
 function NoticeDetail(p: { detail: unknown; label: string }) {
   if (p.detail && typeof p.detail === "object" && !Array.isArray(p.detail)) {
     const rec = p.detail as Record<string, unknown>;
@@ -1333,6 +1609,9 @@ function TurnEditsCard(p: {
 
 function TurnView(p: {
   t: () => Turn;
+  sessionKey?: string;
+  readAttachment?: ReadAttachmentFn;
+  onOpenLightbox: (images: LightboxImage[], index: number) => void;
   notices: () => Marker[];
   editedFiles: () => TurnEditFile[];
   expanded: () => boolean;
@@ -1519,7 +1798,24 @@ function TurnView(p: {
                 data-origin="Your prompt"
               >
                 {q().text}
-                {q().images_count ? " · " + q().images_count + " images" : ""}
+                <Show
+                  when={(q().attachments?.length ?? 0) > 0}
+                  fallback={
+                    <Show when={(q().images_count ?? 0) > 0}>
+                      <div class="operator-images-legacy">
+                        {q().images_count}{" "}
+                        {q().images_count === 1 ? "image" : "images"}
+                      </div>
+                    </Show>
+                  }
+                >
+                  <UserPromptAttachments
+                    sessionKey={p.sessionKey}
+                    attachments={q().attachments!}
+                    readAttachment={p.readAttachment}
+                    onOpenLightbox={p.onOpenLightbox}
+                  />
+                </Show>
               </div>
               <div class="msg-meta operator-meta" data-ui-control>
                 <Show when={promptTimestamp()}>
@@ -1827,6 +2123,7 @@ export function Transcript(p: {
   items: TranscriptItem[];
   evidence?: EvidenceEntry[];
   projectPath?: string;
+  readAttachment?: ReadAttachmentFn;
   onResolveFileLink?: (req: {
     candidate: string;
     turnIndex?: number;
@@ -1849,6 +2146,14 @@ export function Transcript(p: {
     readingAnchor: { node: HTMLElement; offsetTop: number } | null = null,
     adjustingAnchor = false,
     hydratedInitialItems = p.items.length > 0;
+  const [lightbox, setLightbox] = createSignal<{
+    images: LightboxImage[];
+    index: number;
+  } | null>(null);
+  const openLightbox = (images: LightboxImage[], index: number) => {
+    if (images.length === 0) return;
+    setLightbox({ images, index });
+  };
   const mountedAt = performance.now();
   createEffect(() => {
     const len = p.items.length;
@@ -2779,6 +3084,9 @@ export function Transcript(p: {
                   {(e) =>
                     e().kind === "turn" ? (
                       <TurnView
+                        sessionKey={p.sessionKey}
+                        readAttachment={p.readAttachment}
+                        onOpenLightbox={openLightbox}
                         t={() =>
                           (
                             e() as Extract<DisplayEntry, { kind: "turn" }>
@@ -3009,6 +3317,18 @@ export function Transcript(p: {
             )}
           </Show>
         </div>
+      </Show>
+      <Show when={lightbox()}>
+        {(lb) => (
+          <ImageLightbox
+            images={lb().images}
+            index={lb().index}
+            onIndexChange={(index) =>
+              setLightbox((prev) => (prev ? { ...prev, index } : null))
+            }
+            onClose={() => setLightbox(null)}
+          />
+        )}
       </Show>
     </div>
   );

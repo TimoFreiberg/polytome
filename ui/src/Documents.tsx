@@ -999,6 +999,14 @@ function Job(p: DocumentProps) {
                 fallback={
                   <Transcript
                     sessionKey={`${session_key}\0${p.pane.id}`}
+                    readAttachment={(artifact_id, offset) =>
+                      p.client.call({
+                        type: "read_attachment",
+                        session_key,
+                        artifact_id,
+                        offset,
+                      })
+                    }
                     items={
                       (
                         d() as Extract<

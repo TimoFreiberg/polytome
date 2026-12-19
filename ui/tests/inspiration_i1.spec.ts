@@ -143,7 +143,7 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
 
     const attachedBytes = await p.evaluate(() => {
       const img = document.querySelector<HTMLImageElement>(
-        '.compose button[title="Remove image"] img',
+        ".compose [data-composer-image] img",
       )!;
       const b64 = img.src.split(",")[1] || "";
       return Math.floor((b64.length * 3) / 4);

@@ -3423,6 +3423,212 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 }
 .ft-context-menu button[disabled] { opacity: 0.45; cursor: not-allowed; }
 
+/* Composer & transcript image attachments + shared fullscreen lightbox */
+.compose .row.compose-attachments {
+  gap: 8px;
+  padding: 6px 2px 4px;
+}
+.compose-thumb {
+  position: relative;
+  display: inline-flex;
+  width: 56px;
+  height: 56px;
+  flex-shrink: 0;
+}
+.compose .row button.compose-thumb-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  cursor: zoom-in;
+}
+.compose .row button.compose-thumb-preview:hover {
+  border-color: var(--line-focus);
+}
+.compose-thumb-preview img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.compose-thumb-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-size: 11px;
+  color: var(--mut);
+}
+.compose .row button.compose-thumb-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--divider);
+  background: var(--popup);
+  color: var(--fg);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  z-index: 1;
+}
+.compose .row button.compose-thumb-remove:hover {
+  background: var(--surface-hover, var(--surface));
+  border-color: var(--line-focus);
+}
+.compose .row button.compose-thumb-remove svg.lucide {
+  width: 12px;
+  height: 12px;
+}
+
+.prompt-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.prompt-images:first-child {
+  margin-top: 0;
+}
+.prompt-image-thumb {
+  display: block;
+  padding: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--divider);
+  background: var(--bg);
+  cursor: zoom-in;
+  max-width: 160px;
+  max-height: 120px;
+}
+.prompt-image-thumb:hover {
+  border-color: var(--line-focus);
+}
+.prompt-image-thumb img {
+  display: block;
+  max-width: 160px;
+  max-height: 120px;
+  min-width: 48px;
+  min-height: 48px;
+  object-fit: cover;
+}
+.prompt-image-placeholder,
+.prompt-image-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--bg) 60%, var(--surface));
+  color: var(--mut);
+  font-size: calc(12px * var(--pt-font-scale, 1));
+}
+.prompt-image-placeholder {
+  width: 64px;
+  height: 64px;
+}
+.prompt-image-fallback {
+  padding: 6px 10px;
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.operator-images-legacy {
+  margin-top: 4px;
+  font-size: calc(12px * var(--pt-font-scale, 1));
+  color: var(--mut);
+}
+
+.image-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(0, 0, 0, 0.84);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.image-lightbox-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  max-width: 90vw;
+  max-height: 90vh;
+  pointer-events: none;
+}
+.image-lightbox-img {
+  display: block;
+  max-width: 90vw;
+  max-height: calc(90vh - 36px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.6);
+  pointer-events: auto;
+}
+.image-lightbox-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(20, 20, 24, 0.8);
+  color: #f4f4f5;
+  font-size: 12.5px;
+  pointer-events: auto;
+}
+.image-lightbox-close,
+.image-lightbox-nav {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(20, 20, 24, 0.78);
+  color: #f4f4f5;
+  cursor: pointer;
+  z-index: 1201;
+}
+.image-lightbox-close:hover,
+.image-lightbox-nav:hover {
+  background: rgba(40, 40, 48, 0.92);
+  border-color: rgba(255, 255, 255, 0.36);
+}
+.image-lightbox-close {
+  top: 18px;
+  right: 18px;
+  width: 38px;
+  height: 38px;
+}
+.image-lightbox-nav {
+  top: 50%;
+  transform: translateY(-50%);
+  width: 42px;
+  height: 42px;
+}
+.image-lightbox-prev {
+  left: 18px;
+}
+.image-lightbox-next {
+  right: 18px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .spin,
   .duration-spin {

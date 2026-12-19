@@ -25,6 +25,11 @@ import type { StripActions } from "./Workbench";
 import { Point, type Reference, serialize } from "./point";
 import { prepareImageAttachment } from "./imageAttachments";
 import {
+  ImageLightbox,
+  normalizeSafeImageMime,
+  type LightboxImage,
+} from "./ImageLightbox";
+import {
   cancelDraftSubmission,
   cloneDraftBasePayload,
   getQueuedItemPayload,
@@ -141,7 +146,21 @@ export function Composer(p: {
           : null,
       ),
     [preview, peek] = createSignal(""),
+    [previewImageIndex, setPreviewImageIndex] = createSignal<number | null>(
+      null,
+    ),
     [content, update] = createSignal("");
+  const composerLightboxImages = (): LightboxImage[] =>
+    images().flatMap((img, idx) => {
+      const mime = normalizeSafeImageMime(img.media_type);
+      if (!mime || !img.data_base64) return [];
+      return [
+        {
+          src: `data:${mime};base64,${img.data_base64}`,
+          alt: `Attached image ${idx + 1}`,
+        },
+      ];
+    });
   createEffect(() => {
     const idx = sugIdx();
     const len = suggestions().length;
@@ -1962,25 +1981,77 @@ export function Composer(p: {
           </div>
         )}
       </For>
-      <div class="row">
-        <For each={images()}>
-          {(img, i) => (
-            <button
-              title="Remove image"
-              onClick={() => {
-                setImages(images().filter((x) => x !== img));
-                save();
-              }}
-            >
-              <img
-                width="34"
-                src={"data:" + img.media_type + ";base64," + img.data_base64}
-              />
-              <X />
-            </button>
-          )}
-        </For>
-      </div>
+      <Show when={images().length > 0}>
+        <div class="row compose-attachments" data-composer-attachments>
+          <For each={images()}>
+            {(img, i) => {
+              const safeMime = () => normalizeSafeImageMime(img.media_type);
+              const src = () => {
+                const mime = safeMime();
+                return mime && img.data_base64
+                  ? "data:" + mime + ";base64," + img.data_base64
+                  : "";
+              };
+              return (
+                <div class="compose-thumb" data-composer-image>
+                  <button
+                    type="button"
+                    class="compose-thumb-preview"
+                    data-composer-image-preview
+                    title="Preview image"
+                    aria-label={`Preview attached image ${i() + 1}`}
+                    onClick={() => {
+                      const currentSrc = src();
+                      if (!currentSrc) return;
+                      const list = composerLightboxImages();
+                      const matchIdx = list.findIndex(
+                        (entry) => entry.src === currentSrc,
+                      );
+                      setPreviewImageIndex(matchIdx >= 0 ? matchIdx : 0);
+                    }}
+                  >
+                    <Show
+                      when={src()}
+                      fallback={<span class="compose-thumb-fallback">Image</span>}
+                    >
+                      <img src={src()} alt={`Attached image ${i() + 1}`} />
+                    </Show>
+                  </button>
+                  <button
+                    type="button"
+                    class="compose-thumb-remove"
+                    data-composer-image-remove
+                    title="Remove image"
+                    aria-label={`Remove attached image ${i() + 1}`}
+                    onClick={() => {
+                      const next = images().filter((x) => x !== img);
+                      setImages(next);
+                      save();
+                      const openIdx = previewImageIndex();
+                      if (openIdx !== null) {
+                        if (next.length === 0) setPreviewImageIndex(null);
+                        else if (openIdx >= next.length) {
+                          setPreviewImageIndex(next.length - 1);
+                        }
+                      }
+                    }}
+                  >
+                    <X />
+                  </button>
+                </div>
+              );
+            }}
+          </For>
+        </div>
+      </Show>
+      <Show when={previewImageIndex() !== null}>
+        <ImageLightbox
+          images={composerLightboxImages()}
+          index={previewImageIndex()!}
+          onIndexChange={setPreviewImageIndex}
+          onClose={() => setPreviewImageIndex(null)}
+        />
+      </Show>
       <Show when={reverseSearchOpen()}>
         <div
           class="prompt-history-search"
