@@ -95,8 +95,7 @@ export function SessionPane(p: {
       }),
     );
   }
-  const [browse, toggle] = createSignal(false),
-    [overviewOpen, setOverviewOpen] = createSignal(false),
+  const [overviewOpen, setOverviewOpen] = createSignal(false),
     [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal(""),
     [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]),
@@ -484,190 +483,186 @@ export function SessionPane(p: {
                   </Show>
                 </div>
               </Show>
-              <Show when={v().interrogatives[0]}>
-                {(q) => (
-                  <button class="gold" onClick={() => toggle(!browse())}>
-                    {browse() ? "Return to request" : "View conversation"} ·{" "}
-                    {q().kind.replaceAll("_", " ")}
-                  </button>
+              <Show when={v().fyi_updates.at(-1)}>
+                {(f) => (
+                  <div class="fyi-banner muted note" data-fyi-banner>
+                    {f()}
+                  </div>
                 )}
               </Show>
-              <Show
-                when={!browse() && v().interrogatives[0]}
-                keyed
-                fallback={
-                  <>
-                    <Show when={v().fyi_updates.at(-1)}>
-                      {(f) => (
-                        <div class="fyi-banner muted note" data-fyi-banner>
-                          {f()}
-                        </div>
-                      )}
-                    </Show>
-                    <Transcript
-                      sessionKey={session_key}
-                      items={v().transcript}
-                      evidence={evidenceEntries()}
-                      readAttachment={(artifact_id, offset) =>
-                        c.call({
-                          type: "read_attachment",
-                          session_key,
-                          artifact_id,
-                          offset,
-                        })
-                      }
-                      projectPath={
-                        v().header.project_cwd ||
-                        v().header.cwd ||
-                        c.summary(session_key)?.project_path
-                      }
-                      onViewWorkingCopyDiff={({ paths, workspace }) => {
-                        p.api().openDiff({
-                          filterPaths: paths,
-                          filterBanner: "Working copy · may include other edits",
-                          workspace,
-                        });
-                      }}
-                      onResolveFileLink={(req) => resolveAndOpenFileLink(req)}
-                      rewind={async (target_id) => {
-                        await c.call({
-                          type: "rewind_session",
-                          session_key,
-                          target_id,
-                        });
-                      }}
-                    >
-                      <Show
-                        when={v().has_older_history && v().oldest_history_token}
-                      >
-                        <button
-                          onClick={() => {
-                            window.dispatchEvent(
-                              new CustomEvent("pt-prepare-history-prepend", {
-                                detail: { session_key },
-                              }),
-                            );
-                            void c.older(session_key);
-                          }}
-                        >
-                          Load older history
-                        </button>
-                      </Show>
-                    </Transcript>
-                    <TodoBar
-                      todos={v().attached.todos}
-                      turnInFlight={
-                        !!c.summary(session_key)?.activity?.turn_in_flight ||
-                        v().transcript.some(
-                          (item) =>
-                            item.kind === "turn" &&
-                            item.completion.state === "in_progress",
-                        )
-                      }
-                    />
-                    <Show
-                      when={(() => {
-                        const bState = c.bridgeState();
-                        if (bState === "reconnecting" || bState === "disconnected") {
-                          return {
-                            kind: "bridge" as const,
-                            text:
-                              bState === "reconnecting"
-                                ? "Connection lost · Reconnecting…"
-                                : "Connection lost · Disconnected",
-                          };
-                        }
-                        const sum = c.summary(session_key);
-                        const hostId = sum?.host_id ?? "local";
-                        const host = c.hosts?.().find((h) => h.host_id === hostId);
-                        const hState = host?.connection_state as string | undefined;
-                        if (
-                          hState === "reconnecting" ||
-                          hState === "error" ||
-                          hState === "disconnected"
-                        ) {
-                          const label =
-                            host?.label ||
-                            sum?.remote_host_label ||
-                            hostId.replace(/^ssh:/, "");
-                          return {
-                            kind: "host" as const,
-                            text:
-                              hState === "error"
-                                ? host?.last_error
-                                  ? `Connection error · ${label} · ${host.last_error}`
-                                  : `Connection error · ${label}`
-                                : `Reconnecting to ${label}…`,
-                          };
-                        }
-                        return null;
-                      })()}
-                    >
-                      {(banner) => (
-                        <div
-                          class="connection-banner"
-                          data-connection-banner
-                          data-connection-kind={banner().kind}
-                          role="status"
-                          aria-live="polite"
-                        >
-                          <span class="connection-banner-text">
-                            {banner().text}
-                          </span>
-                          <button
-                            type="button"
-                            class="connection-banner-btn"
-                            data-connection-reconnect
-                            onClick={() => c.reconnectNow()}
-                          >
-                            Reconnect
-                          </button>
-                        </div>
-                      )}
-                    </Show>
-                    <Composer
-                      view={v()}
-                      client={c}
-                      api={p.api}
-                      onRegisterDropHandler={(handler) => {
-                        composerDropHandler = handler;
-                      }}
-                    />
-                    <SessionFooter
-                      view={v()}
-                      call={footerCall}
-                      warmCache={() => c.summary(session_key)?.warm_cache}
-                    />
-                  </>
+              <Transcript
+                sessionKey={session_key}
+                items={v().transcript}
+                evidence={evidenceEntries()}
+                readAttachment={(artifact_id, offset) =>
+                  c.call({
+                    type: "read_attachment",
+                    session_key,
+                    artifact_id,
+                    offset,
+                  })
                 }
+                projectPath={
+                  v().header.project_cwd ||
+                  v().header.cwd ||
+                  c.summary(session_key)?.project_path
+                }
+                onViewWorkingCopyDiff={({ paths, workspace }) => {
+                  p.api().openDiff({
+                    filterPaths: paths,
+                    filterBanner: "Working copy · may include other edits",
+                    workspace,
+                  });
+                }}
+                onResolveFileLink={(req) => resolveAndOpenFileLink(req)}
+                rewind={async (target_id) => {
+                  await c.call({
+                    type: "rewind_session",
+                    session_key,
+                    target_id,
+                  });
+                }}
               >
-                {(q) => (
-                  <Interview
-                    session={session_key}
-                    request={q}
-                    contextClearDisabled={v().catalog?.context_clear_disabled}
-                    saveDraft={(value) => {
-                      void c
-                        .putStore(
-                          "interview_drafts",
-                          session_key + ":" + q.id,
-                          value,
-                        )
-                        .catch(() => {});
+                <Show
+                  when={v().has_older_history && v().oldest_history_token}
+                >
+                  <button
+                    onClick={() => {
+                      window.dispatchEvent(
+                        new CustomEvent("pt-prepare-history-prepend", {
+                          detail: { session_key },
+                        }),
+                      );
+                      void c.older(session_key);
                     }}
-                    submit={async (response) => {
-                      const ack = await c.call({
-                        type: "respond_interrogative",
-                        session_key,
-                        interrogative_id: q.id,
-                        response,
-                      });
-                      if (!ack.applied)
-                        throw Error("Response not acknowledged");
-                    }}
-                  />
+                  >
+                    Load older history
+                  </button>
+                </Show>
+              </Transcript>
+              <TodoBar
+                todos={v().attached.todos}
+                turnInFlight={
+                  !!c.summary(session_key)?.activity?.turn_in_flight ||
+                  v().transcript.some(
+                    (item) =>
+                      item.kind === "turn" &&
+                      item.completion.state === "in_progress",
+                  )
+                }
+              />
+              <Show
+                when={(() => {
+                  const bState = c.bridgeState();
+                  if (bState === "reconnecting" || bState === "disconnected") {
+                    return {
+                      kind: "bridge" as const,
+                      text:
+                        bState === "reconnecting"
+                          ? "Connection lost · Reconnecting…"
+                          : "Connection lost · Disconnected",
+                    };
+                  }
+                  const sum = c.summary(session_key);
+                  const hostId = sum?.host_id ?? "local";
+                  const host = c.hosts?.().find((h) => h.host_id === hostId);
+                  const hState = host?.connection_state as string | undefined;
+                  if (
+                    hState === "reconnecting" ||
+                    hState === "error" ||
+                    hState === "disconnected"
+                  ) {
+                    const label =
+                      host?.label ||
+                      sum?.remote_host_label ||
+                      hostId.replace(/^ssh:/, "");
+                    return {
+                      kind: "host" as const,
+                      text:
+                        hState === "error"
+                          ? host?.last_error
+                            ? `Connection error · ${label} · ${host.last_error}`
+                            : `Connection error · ${label}`
+                          : `Reconnecting to ${label}…`,
+                    };
+                  }
+                  return null;
+                })()}
+              >
+                {(banner) => (
+                  <div
+                    class="connection-banner"
+                    data-connection-banner
+                    data-connection-kind={banner().kind}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <span class="connection-banner-text">
+                      {banner().text}
+                    </span>
+                    <button
+                      type="button"
+                      class="connection-banner-btn"
+                      data-connection-reconnect
+                      onClick={() => c.reconnectNow()}
+                    >
+                      Reconnect
+                    </button>
+                  </div>
                 )}
               </Show>
+              <Show when={!v().interrogatives[0]}>
+                <Composer
+                  view={v()}
+                  client={c}
+                  api={p.api}
+                  onRegisterDropHandler={(handler) => {
+                    composerDropHandler = handler;
+                  }}
+                />
+              </Show>
+              <Show when={v().interrogatives[0]?.id} keyed>
+                {(_id) => {
+                  const q = v().interrogatives[0];
+                  return (
+                    <Show when={q} keyed>
+                      {(req) => (
+                        <Interview
+                          session={session_key}
+                          request={req}
+                          contextClearDisabled={
+                            v().catalog?.context_clear_disabled
+                          }
+                          saveDraft={(value) => {
+                            void c
+                              .putStore(
+                                "interview_drafts",
+                                session_key + ":" + req.id,
+                                value,
+                              )
+                              .catch(() => {});
+                          }}
+                          submit={async (response) => {
+                            const ack = await c.call({
+                              type: "respond_interrogative",
+                              session_key,
+                              interrogative_id: req.id,
+                              response,
+                            });
+                            if (!ack.applied)
+                              throw Error("Response not acknowledged");
+                          }}
+                        />
+                      )}
+                    </Show>
+                  );
+                }}
+              </Show>
+              <SessionFooter
+                view={v()}
+                call={footerCall}
+                warmCache={() => c.summary(session_key)?.warm_cache}
+              />
             </div>
           </Show>
         )}

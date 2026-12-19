@@ -1,7 +1,61 @@
-import { createSignal, onMount, onCleanup, For, Show } from "solid-js";
+import {
+  createEffect,
+  createSignal,
+  onMount,
+  onCleanup,
+  For,
+  Show,
+} from "solid-js";
+import DOMPurify from "dompurify";
+import { marked } from "marked";
+import { Check, ChevronDown, ChevronUp } from "lucide-solid";
 import { local, persist } from "./model";
 import type { PendingInterrogative } from "./bridge-contract";
 import { Markdown } from "./Transcript";
+
+const TEXTAREA_MAX_HEIGHT = 240;
+
+const INLINE_MD_SANITIZE_CONFIG = {
+  ALLOWED_TAGS: [
+    "code",
+    "kbd",
+    "em",
+    "strong",
+    "a",
+    "del",
+    "sup",
+    "sub",
+    "br",
+  ],
+  ALLOWED_ATTR: ["href", "title"],
+  ALLOW_DATA_ATTR: false,
+  ALLOWED_URI_REGEXP: /^https?:\/\//i,
+};
+
+function InlineMarkdown(p: { text: string }) {
+  let el: HTMLSpanElement | undefined;
+  createEffect(() => {
+    const rawText = p.text;
+    if (!el) return;
+    const rawHtml = marked.parseInline(rawText, { async: false, gfm: true });
+    const frag = DOMPurify.sanitize(rawHtml, {
+      ...INLINE_MD_SANITIZE_CONFIG,
+      RETURN_DOM_FRAGMENT: true,
+    }) as unknown as DocumentFragment;
+    el.replaceChildren(frag);
+  });
+  return <span class="interview-inline-md" ref={el} />;
+}
+
+function autoGrowTextarea(el: HTMLTextAreaElement | undefined) {
+  if (!el) return;
+  el.style.height = "auto";
+  const next = Math.min(el.scrollHeight, TEXTAREA_MAX_HEIGHT);
+  if (next > 0) el.style.height = `${next}px`;
+  el.style.overflowY =
+    el.scrollHeight > TEXTAREA_MAX_HEIGHT ? "auto" : "hidden";
+}
+
 type Question = {
   id: string;
   question: string;
@@ -38,6 +92,7 @@ type Props = {
   submit: (value: unknown) => Promise<void>;
   saveDraft?: (value: unknown | null) => void;
 };
+
 export function Interview(p: Props) {
   const data = p.request.payload as {
     questions?: Question[];
@@ -52,6 +107,9 @@ export function Interview(p: Props) {
     permission_classifier_unsure_report?: ClassifierUnsureReport;
   };
   let mirror: number | undefined;
+  let rootEl: HTMLDivElement | undefined;
+  let answerTextarea: HTMLTextAreaElement | undefined;
+
   function mirrorDraft(value: unknown | null) {
     clearTimeout(mirror);
     if (!p.saveDraft) return;
@@ -66,7 +124,9 @@ export function Interview(p: Props) {
       JSON.stringify(data, null, 2)
     );
   }
-  function planLabel(decision: "implement_new_context" | "implement_current_context") {
+  function planLabel(
+    decision: "implement_new_context" | "implement_current_context",
+  ) {
     return data.action_labels?.[decision] || decision.replaceAll("_", " ");
   }
   const list = data.questions ?? [],
@@ -83,10 +143,35 @@ export function Interview(p: Props) {
     [error, fail] = createSignal(""),
     [pending, wait] = createSignal(false),
     [scope, setScope] = createSignal(""),
-    [feedback, edit] = createSignal("");
+    [feedback, edit] = createSignal(""),
+    [collapsed, setCollapsed] = createSignal(false);
+
   const i = () => draft().index,
     q = () => list[i()],
     a = () => draft().answers[i()];
+
+  const answeredCount = () =>
+    draft().answers.filter(
+      (ans) =>
+        ans.selected_option_ids.length > 0 || Boolean(ans.free_text?.trim()),
+    ).length;
+
+  function headerLabel() {
+    if (list.length) {
+      return q()
+        ? `Question ${i() + 1} of ${list.length}`
+        : `Review · ${answeredCount()}/${list.length} answered`;
+    }
+    return data.title || p.request.kind.replaceAll("_", " ");
+  }
+
+  function collapsedSummary() {
+    if (list.length) {
+      return `Question waiting · ${answeredCount()}/${list.length} answered`;
+    }
+    return `${data.title || p.request.kind.replaceAll("_", " ")} waiting`;
+  }
+
   function save(value: typeof empty) {
     change(value);
     fail(persist(key, value) ? "" : "Draft storage unavailable");
@@ -95,8 +180,8 @@ export function Interview(p: Props) {
   function answer(patch: Partial<Answer>) {
     save({
       ...draft(),
-      answers: draft().answers.map((a, j) =>
-        i() === j ? { ...a, ...patch } : a,
+      answers: draft().answers.map((ans, j) =>
+        i() === j ? { ...ans, ...patch } : ans,
       ),
     });
   }
@@ -139,6 +224,7 @@ export function Interview(p: Props) {
   function keypress(e: KeyboardEvent) {
     if (
       !list.length ||
+      collapsed() ||
       e.isComposing ||
       e.metaKey ||
       e.ctrlKey ||
@@ -161,293 +247,443 @@ export function Interview(p: Props) {
     }
     if (!e.repeat && /^[1-9]$/.test(e.key)) select(Number(e.key) - 1);
   }
+
+  createEffect(() => {
+    void i();
+    void a()?.free_text;
+    if (collapsed()) return;
+    queueMicrotask(() => autoGrowTextarea(answerTextarea));
+  });
+
   onMount(() => {
     window.addEventListener("keydown", keypress);
+    const chatEl = rootEl?.closest<HTMLElement>(".chat");
+    function onChatMouseDown(e: MouseEvent) {
+      if (collapsed() || !rootEl) return;
+      if (e.button !== 0) return;
+      if (e.composedPath().includes(rootEl)) return;
+      if (
+        (e.target as Element | null)?.closest?.(
+          ".overview-popover, .pin, .overlay",
+        )
+      )
+        return;
+      setCollapsed(true);
+    }
+    chatEl?.addEventListener("mousedown", onChatMouseDown);
     onCleanup(() => {
       window.removeEventListener("keydown", keypress);
+      chatEl?.removeEventListener("mousedown", onChatMouseDown);
       clearTimeout(mirror);
     });
   });
+
   return (
-    <div class="interview scroll">
-      <Show
-        when={list.length}
-        fallback={
-          <>
-            <h2>{data.title || p.request.kind.replaceAll("_", " ")}</h2>
+    <Show
+      when={!collapsed()}
+      fallback={
+        <div
+          class="interview interview-collapsed"
+          ref={rootEl}
+          data-interview-collapsed
+          role="region"
+          aria-label="Collapsed question"
+          onClick={() => setCollapsed(false)}
+        >
+          <span class="interview-collapsed-summary">{collapsedSummary()}</span>
+          <button
+            type="button"
+            class="interview-expand-btn"
+            data-interview-expand
+            onClick={(e) => {
+              e.stopPropagation();
+              setCollapsed(false);
+            }}
+          >
+            <span>Expand</span>
+            <ChevronUp />
+          </button>
+        </div>
+      }
+    >
+      <div
+        class="interview interview-overlay"
+        ref={rootEl}
+        data-interview-expanded
+        role="region"
+        aria-label={headerLabel()}
+      >
+        <div class="interview-header">
+          <span class="interview-header-title">{headerLabel()}</span>
+          <button
+            type="button"
+            class="interview-toggle-btn"
+            data-interview-collapse
+            aria-label="Collapse question"
+            title="Collapse to view transcript"
+            onClick={() => setCollapsed(true)}
+          >
+            <ChevronDown />
+          </button>
+        </div>
+        <div class="interview-body scroll">
+          <div class="interview-inner">
             <Show
-              when={data.plan_text}
+              when={list.length}
               fallback={
-                <pre data-origin="Request details">{promptText()}</pre>
-              }
-            >
-              {(text) => (
-                <div data-origin="Plan handoff">
-                  <Markdown text={text()} />
-                </div>
-              )}
-            </Show>
-            <Show when={p.request.kind === "clarification"}>
-              <For each={data.clarification_options}>
-                {(o) => (
-                  <button
-                    onClick={() =>
-                      submit({
-                        kind: "clarification_choice",
-                        choice: o.id ?? o.key ?? o.label,
-                      })
+                <>
+                  <h2>{data.title || p.request.kind.replaceAll("_", " ")}</h2>
+                  <Show
+                    when={data.plan_text}
+                    fallback={
+                      <pre data-origin="Request details">{promptText()}</pre>
                     }
                   >
-                    {o.label}
-                  </button>
-                )}
-              </For>
-              <textarea
-                aria-label="Clarification"
-                onInput={(e) => edit(e.currentTarget.value)}
-              />
-              <button
-                disabled={!feedback().trim()}
-                onClick={() =>
-                  submit({ kind: "clarification_text", text: feedback() })
+                    {(text) => (
+                      <div data-origin="Plan handoff">
+                        <Markdown text={text()} />
+                      </div>
+                    )}
+                  </Show>
+                  <Show when={p.request.kind === "clarification"}>
+                    <For each={data.clarification_options}>
+                      {(o) => (
+                        <button
+                          onClick={() =>
+                            submit({
+                              kind: "clarification_choice",
+                              choice: o.id ?? o.key ?? o.label,
+                            })
+                          }
+                        >
+                          {o.label}
+                        </button>
+                      )}
+                    </For>
+                    <textarea
+                      rows={2}
+                      aria-label="Clarification"
+                      value={feedback()}
+                      onInput={(e) => {
+                        edit(e.currentTarget.value);
+                        autoGrowTextarea(e.currentTarget);
+                      }}
+                    />
+                    <button
+                      disabled={!feedback().trim()}
+                      onClick={() =>
+                        submit({
+                          kind: "clarification_text",
+                          text: feedback(),
+                        })
+                      }
+                    >
+                      Reply
+                    </button>
+                  </Show>
+                  <Show
+                    when={
+                      p.request.kind === "confirmation" ||
+                      p.request.kind === "capability"
+                    }
+                  >
+                    <For each={[false, true]}>
+                      {(yes) => (
+                        <button
+                          onClick={() =>
+                            submit(
+                              p.request.kind === "confirmation"
+                                ? {
+                                    kind: "confirmation_answer",
+                                    confirmed: yes,
+                                  }
+                                : { kind: "capability_answer", granted: yes },
+                            )
+                          }
+                        >
+                          {yes ? "Yes" : "No"}
+                        </button>
+                      )}
+                    </For>
+                  </Show>
+                  <Show when={p.request.kind === "permission"}>
+                    <Show when={data.permission_classifier_unsure_report}>
+                      {(report) => (
+                        <div
+                          class="classifier-report"
+                          data-origin="Permission classifier"
+                        >
+                          <p>
+                            <strong>Risk:</strong>{" "}
+                            {report().risk_level || "unknown"} ·{" "}
+                            <strong>Permissiveness:</strong>{" "}
+                            {report().user_permissiveness_level || "unknown"}
+                          </p>
+                          <Show when={report().explanation}>
+                            <p>{report().explanation}</p>
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
+                    <select
+                      aria-label="Permission scope"
+                      value={scope()}
+                      onChange={(e) => setScope(e.currentTarget.value)}
+                    >
+                      <option value="">Once</option>
+                      <For
+                        each={[
+                          "session",
+                          "project_local",
+                          "project",
+                          "user_local",
+                          "user",
+                        ]}
+                      >
+                        {(t) => <option>{t}</option>}
+                      </For>
+                    </select>
+                    <div class="row">
+                      <button
+                        onClick={() =>
+                          submit({ kind: "permission_answer", granted: false })
+                        }
+                      >
+                        Deny
+                      </button>
+                      <button
+                        class="primary"
+                        onClick={() =>
+                          submit({
+                            kind: "permission_answer",
+                            granted: true,
+                            persistence_target: scope() || null,
+                          })
+                        }
+                      >
+                        Allow
+                      </button>
+                    </div>
+                  </Show>
+                  <Show when={p.request.kind === "goal_proposal"}>
+                    <button
+                      onClick={() =>
+                        submit({
+                          kind: "goal_proposal_answer",
+                          accepted: false,
+                        })
+                      }
+                    >
+                      Decline
+                    </button>
+                    <button
+                      class="primary"
+                      onClick={() =>
+                        submit({
+                          kind: "goal_proposal_answer",
+                          accepted: true,
+                        })
+                      }
+                    >
+                      Accept goal
+                    </button>
+                  </Show>
+                  <Show when={p.request.kind === "plan_handoff"}>
+                    <textarea
+                      rows={2}
+                      placeholder="Feedback on the plan"
+                      value={feedback()}
+                      onInput={(e) => {
+                        edit(e.currentTarget.value);
+                        autoGrowTextarea(e.currentTarget);
+                      }}
+                    />
+                    <button
+                      disabled={!feedback().trim()}
+                      onClick={() =>
+                        submit({
+                          kind: "plan_handoff_answer",
+                          decision: { refuse: { feedback: feedback() } },
+                        })
+                      }
+                    >
+                      {data.action_labels?.refuse || "Request changes"}
+                    </button>
+                    <For
+                      each={
+                        p.contextClearDisabled
+                          ? (["implement_current_context"] as const)
+                          : ([
+                              "implement_current_context",
+                              "implement_new_context",
+                            ] as const)
+                      }
+                    >
+                      {(decision) => (
+                        <button
+                          onClick={() =>
+                            submit({ kind: "plan_handoff_answer", decision })
+                          }
+                        >
+                          {planLabel(decision)}
+                        </button>
+                      )}
+                    </For>
+                    <button
+                      onClick={() =>
+                        submit({
+                          kind: "plan_handoff_answer",
+                          decision: "cancel",
+                        })
+                      }
+                    >
+                      {data.action_labels?.cancel || "Cancel handoff"}
+                    </button>
+                  </Show>
+                </>
+              }
+            >
+              <Show
+                when={q()}
+                keyed
+                fallback={
+                  <>
+                    <h2>Review answers</h2>
+                    <For each={list}>
+                      {(item, index) => {
+                        const r = draft().answers[index()];
+                        return (
+                          <button
+                            class="option"
+                            onClick={() => step(index())}
+                          >
+                            <span class="option-body">
+                              <b>
+                                <InlineMarkdown text={item.question} />
+                              </b>
+                              <small class="option-meta">
+                                {[
+                                  ...(item.options || [])
+                                    .filter((o) =>
+                                      r.selected_option_ids.includes(o.id),
+                                    )
+                                    .map((o) => o.label),
+                                  r.free_text,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </small>
+                            </span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </>
                 }
               >
-                Reply
-              </button>
-            </Show>
-            <Show
-              when={
-                p.request.kind === "confirmation" ||
-                p.request.kind === "capability"
-              }
-            >
-              <For each={[false, true]}>
-                {(yes) => (
-                  <button
-                    onClick={() =>
-                      submit(
-                        p.request.kind === "confirmation"
-                          ? { kind: "confirmation_answer", confirmed: yes }
-                          : { kind: "capability_answer", granted: yes },
-                      )
-                    }
-                  >
-                    {yes ? "Yes" : "No"}
-                  </button>
-                )}
-              </For>
-            </Show>
-            <Show when={p.request.kind === "permission"}>
-              <Show when={data.permission_classifier_unsure_report}>
-                {(report) => (
-                  <div class="classifier-report" data-origin="Permission classifier">
-                    <p>
-                      <strong>Risk:</strong>{" "}
-                      {report().risk_level || "unknown"} ·{" "}
-                      <strong>Permissiveness:</strong>{" "}
-                      {report().user_permissiveness_level || "unknown"}
-                    </p>
-                    <Show when={report().explanation}>
-                      <p>{report().explanation}</p>
+                {(item) => (
+                  <>
+                    <h2>
+                      <InlineMarkdown text={item.question} />
+                    </h2>
+                    <Show when={item.context?.trim()}>
+                      {(ctx) => (
+                        <div class="interview-context">
+                          <Markdown text={ctx()} />
+                        </div>
+                      )}
                     </Show>
-                  </div>
+                    <For each={item.options}>
+                      {(o, n) => {
+                        const selected = () =>
+                          a().selected_option_ids.includes(o.id);
+                        return (
+                          <button
+                            class="option"
+                            aria-pressed={selected()}
+                            classList={{
+                              chosen: selected(),
+                            }}
+                            onClick={() => select(n())}
+                          >
+                            <span
+                              class="option-indicator"
+                              classList={{
+                                "is-multi": item.mode === "multi_select",
+                                "is-selected": selected(),
+                              }}
+                              aria-hidden="true"
+                            >
+                              <Show when={selected()}>
+                                <Check />
+                              </Show>
+                            </span>
+                            <kbd>{n() + 1}</kbd>
+                            <span class="option-body">
+                              <span class="option-label">{o.label}</span>
+                              <Show when={o.description || o.justification}>
+                                <small class="option-meta">
+                                  <Show when={o.description}>
+                                    {(d) => <InlineMarkdown text={d()} />}
+                                  </Show>
+                                  <Show when={o.description && o.justification}>
+                                    {" "}
+                                  </Show>
+                                  <Show when={o.justification}>
+                                    {(j) => <InlineMarkdown text={j()} />}
+                                  </Show>
+                                </small>
+                              </Show>
+                            </span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                    <Show when={item.mode === "text" || item.allow_free_text}>
+                      <textarea
+                        ref={(el) => {
+                          answerTextarea = el;
+                          autoGrowTextarea(el);
+                        }}
+                        rows={2}
+                        aria-label="Your answer"
+                        value={a().free_text || ""}
+                        onInput={(e) => {
+                          answer({ free_text: e.currentTarget.value });
+                          autoGrowTextarea(e.currentTarget);
+                        }}
+                      />
+                    </Show>
+                  </>
                 )}
               </Show>
-              <select
-                aria-label="Permission scope"
-                value={scope()}
-                onChange={(e) => setScope(e.currentTarget.value)}
-              >
-                <option value="">Once</option>
-                <For
-                  each={[
-                    "session",
-                    "project_local",
-                    "project",
-                    "user_local",
-                    "user",
-                  ]}
-                >
-                  {(t) => <option>{t}</option>}
-                </For>
-              </select>
               <div class="row">
                 <button
-                  onClick={() =>
-                    submit({ kind: "permission_answer", granted: false })
-                  }
+                  disabled={i() === 0 || pending()}
+                  onClick={() => step(i() - 1)}
                 >
-                  Deny
+                  Previous
                 </button>
-                <button
-                  class="primary"
-                  onClick={() =>
-                    submit({
-                      kind: "permission_answer",
-                      granted: true,
-                      persistence_target: scope() || null,
-                    })
-                  }
-                >
-                  Allow
+                <span class="fill" />
+                <button class="primary" disabled={pending()} onClick={next}>
+                  {!q()
+                    ? "Submit answers"
+                    : i() === list.length - 1
+                      ? "Review answers"
+                      : "Next"}
                 </button>
               </div>
             </Show>
-            <Show when={p.request.kind === "goal_proposal"}>
-              <button
-                onClick={() =>
-                  submit({ kind: "goal_proposal_answer", accepted: false })
-                }
-              >
-                Decline
-              </button>
-              <button
-                class="primary"
-                onClick={() =>
-                  submit({ kind: "goal_proposal_answer", accepted: true })
-                }
-              >
-                Accept goal
-              </button>
-            </Show>
-            <Show when={p.request.kind === "plan_handoff"}>
-              <textarea
-                placeholder="Feedback on the plan"
-                onInput={(e) => edit(e.currentTarget.value)}
-              />
-              <button
-                disabled={!feedback().trim()}
-                onClick={() =>
-                  submit({
-                    kind: "plan_handoff_answer",
-                    decision: { refuse: { feedback: feedback() } },
-                  })
-                }
-              >
-                {data.action_labels?.refuse || "Request changes"}
-              </button>
-              <For
-                each={
-                  p.contextClearDisabled
-                    ? (["implement_current_context"] as const)
-                    : ([
-                        "implement_current_context",
-                        "implement_new_context",
-                      ] as const)
-                }
-              >
-                {(decision) => (
-                  <button
-                    onClick={() =>
-                      submit({ kind: "plan_handoff_answer", decision })
-                    }
-                  >
-                    {planLabel(decision)}
-                  </button>
-                )}
-              </For>
-              <button
-                onClick={() =>
-                  submit({
-                    kind: "plan_handoff_answer",
-                    decision: "cancel",
-                  })
-                }
-              >
-                {data.action_labels?.cancel || "Cancel handoff"}
-              </button>
-            </Show>
-          </>
-        }
-      >
-        <Show
-          when={q()}
-          keyed
-          fallback={
-            <>
-              <h2>Review answers</h2>
-              <For each={list}>
-                {(item, index) => {
-                  let r = draft().answers[index()];
-                  return (
-                    <button class="option" onClick={() => step(index())}>
-                      <span>
-                        <b>{item.question}</b>
-                        <br />
-                        {[
-                          ...(item.options || [])
-                            .filter((o) => r.selected_option_ids.includes(o.id))
-                            .map((o) => o.label),
-                          r.free_text,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </button>
-                  );
-                }}
-              </For>
-            </>
-          }
-        >
-          {(item) => (
-            <>
-              <small>
-                Question {i() + 1} of {list.length}
-              </small>
-              <h2>{item.question}</h2>
-              <p>{item.context}</p>
-              <For each={item.options}>
-                {(o, n) => (
-                  <button
-                    class="option"
-                    aria-pressed={a().selected_option_ids.includes(o.id)}
-                    classList={{
-                      chosen: a().selected_option_ids.includes(o.id),
-                    }}
-                    onClick={() => select(n())}
-                  >
-                    <kbd>{n() + 1}</kbd>
-                    <span>
-                      {o.label}
-                      <small>
-                        {o.description} {o.justification}
-                      </small>
-                    </span>
-                  </button>
-                )}
-              </For>
-              <Show when={item.mode === "text" || item.allow_free_text}>
-                <textarea
-                  aria-label="Your answer"
-                  value={a().free_text || ""}
-                  onInput={(e) => answer({ free_text: e.currentTarget.value })}
-                />
-              </Show>
-            </>
-          )}
-        </Show>
-        <div class="row">
-          <button
-            disabled={i() === 0 || pending()}
-            onClick={() => step(i() - 1)}
-          >
-            Previous
-          </button>
-          <span class="fill" />
-          <button class="primary" disabled={pending()} onClick={next}>
-            {!q()
-              ? "Submit answers"
-              : i() === list.length - 1
-                ? "Review answers"
-                : "Next"}
-          </button>
+            <div class="error">{error()}</div>
+            <button
+              disabled={pending()}
+              onClick={() => submit({ kind: "cancel" })}
+            >
+              Cancel request
+            </button>
+          </div>
         </div>
-      </Show>
-      <div class="error">{error()}</div>
-      <button disabled={pending()} onClick={() => submit({ kind: "cancel" })}>
-        Cancel request
-      </button>
-    </div>
+      </div>
+    </Show>
   );
 }
