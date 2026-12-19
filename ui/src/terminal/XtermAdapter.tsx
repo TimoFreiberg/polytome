@@ -167,6 +167,7 @@ export function createTerminalHandle(): TerminalHandle {
   let ro: ResizeObserver | null = null;
   let mo: MutationObserver | null = null;
   let fitRaf = 0;
+  let dragFitTimer = 0;
   let lastCols = term.cols;
   let lastRows = term.rows;
 
@@ -229,11 +230,36 @@ export function createTerminalHandle(): TerminalHandle {
     });
   }
 
+  function scheduleResizeFit() {
+    if (containerEl?.closest('[data-resizing="true"]')) {
+      if (dragFitTimer) clearTimeout(dragFitTimer);
+      dragFitTimer = window.setTimeout(() => {
+        dragFitTimer = 0;
+        scheduleFit();
+      }, 150);
+      return;
+    }
+    scheduleFit();
+  }
+
+  function onResizeEnd() {
+    if (dragFitTimer) {
+      clearTimeout(dragFitTimer);
+      dragFitTimer = 0;
+    }
+    scheduleFit();
+  }
+
   function stopObservers() {
     if (fitRaf) {
       cancelAnimationFrame(fitRaf);
       fitRaf = 0;
     }
+    if (dragFitTimer) {
+      clearTimeout(dragFitTimer);
+      dragFitTimer = 0;
+    }
+    window.removeEventListener("pt-resize-end", onResizeEnd);
     ro?.disconnect();
     ro = null;
     mo?.disconnect();
@@ -257,8 +283,9 @@ export function createTerminalHandle(): TerminalHandle {
       updateTheme();
       fit();
       scheduleFit();
+      window.addEventListener("pt-resize-end", onResizeEnd);
       if (typeof ResizeObserver !== "undefined") {
-        ro = new ResizeObserver(scheduleFit);
+        ro = new ResizeObserver(scheduleResizeFit);
         ro.observe(container);
       }
       if (typeof MutationObserver !== "undefined") {

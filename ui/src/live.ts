@@ -215,6 +215,8 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
       (x.lifecycle === "error" ? "Session error" : undefined),
     warmUntil:
       x.warm_cache?.state === "warm" ? x.warm_cache.expires_at_ms : undefined,
+    latestFyi:
+      v?.fyi_updates?.at(-1)?.trim() || x.latest_fyi?.trim() || undefined,
     attachments: attachments(v),
   };
 }
@@ -1258,7 +1260,7 @@ export async function live(): Promise<Live> {
           get: () =>
             key === "attachments"
               ? attachments(views[id])
-              : row(current())[key],
+              : row(current(), key === "latestFyi" ? views[id] : undefined)[key],
         });
       stable.set(id, record);
     }

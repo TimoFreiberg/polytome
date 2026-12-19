@@ -87,6 +87,7 @@ export interface SessionSummary {
   title: string;
   starred: boolean;
   started_at?: string | null;
+  latest_fyi?: string | null;
   lifecycle: "live" | "stopping" | "stopped" | "disconnected" | "error";
   activity: {
     turn_in_flight: boolean;

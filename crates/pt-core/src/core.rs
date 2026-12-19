@@ -1296,6 +1296,7 @@ fn runtime_from_archived(entry: &ArchivedSessionEntry) -> SessionRuntime {
             title: entry.title.clone(),
             starred: false,
             started_at: None,
+            latest_fyi: None,
             lifecycle: SessionLifecycleState::Stopped,
             activity: empty_activity(),
             warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
@@ -1334,6 +1335,9 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             if existing.summary.started_at.is_none() {
                 existing.summary.started_at = discovered.summary.started_at;
             }
+            if existing.summary.latest_fyi.is_none() {
+                existing.summary.latest_fyi = discovered.summary.latest_fyi;
+            }
             if existing.summary.project_path.is_empty() {
                 existing.summary.project_path = discovered.summary.project_path;
                 existing.summary.project_name = discovered.summary.project_name;
@@ -1360,12 +1364,14 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             let title = existing.summary.title.clone();
             let starred = existing.summary.starred;
             let started_at = existing.summary.started_at.clone();
+            let latest_fyi = existing.summary.latest_fyi.clone();
             *existing = discovered;
             if !title.is_empty() {
                 existing.summary.title = title;
             }
             existing.summary.starred = starred;
             existing.summary.started_at = existing.summary.started_at.clone().or(started_at);
+            existing.summary.latest_fyi = existing.summary.latest_fyi.clone().or(latest_fyi);
         }
         (false, true) => {
             *existing = discovered;
@@ -1421,6 +1427,7 @@ struct BackgroundPollOutcome {
     session_key: String,
     title: Option<String>,
     starred: Option<bool>,
+    latest_fyi: Option<Option<String>>,
     activity: SessionActivitySummary,
     archive_risk: ArchiveRiskSummary,
     tracker: BackgroundTracker,
@@ -1449,6 +1456,7 @@ async fn poll_single_unsubscribed_session(
                 session_key,
                 title: None,
                 starred: None,
+                latest_fyi: None,
                 activity,
                 archive_risk: ArchiveRiskSummary {
                     requires_double_confirm: true,
@@ -1680,10 +1688,20 @@ async fn poll_single_unsubscribed_session(
         sync.value.title.filter(|t| !t.trim().is_empty())
     };
 
+    let latest_fyi = state
+        .value
+        .conversation_updates
+        .iter()
+        .rev()
+        .map(|update| update.text.trim())
+        .find(|text| !text.is_empty())
+        .map(str::to_string);
+
     Some(BackgroundPollOutcome {
         session_key,
         title,
         starred: Some(state.value.session_starred),
+        latest_fyi: Some(latest_fyi),
         activity: SessionActivitySummary {
             turn_in_flight,
             active_job_count,
@@ -1966,6 +1984,9 @@ async fn run_polls_and_apply(
                 }
                 if let Some(starred) = outcome.starred {
                     rt.summary.starred = starred;
+                }
+                if let Some(latest_fyi) = outcome.latest_fyi {
+                    rt.summary.latest_fyi = latest_fyi;
                 }
                 // Keep the archive failure actionable until the operator retries, even when
                 // background summary polls succeed against the still-running daemon.
@@ -6396,6 +6417,7 @@ mod tests {
             title: key.to_string(),
             starred: false,
             started_at: None,
+            latest_fyi: None,
             lifecycle: SessionLifecycleState::Live,
             activity: SessionActivitySummary {
                 turn_in_flight: false,
@@ -6466,6 +6488,7 @@ mod tests {
                 title: "s1".to_string(),
                 starred: false,
                 started_at: None,
+                latest_fyi: None,
                 lifecycle: SessionLifecycleState::Live,
                 activity: SessionActivitySummary {
                     turn_in_flight: false,
@@ -6495,6 +6518,7 @@ mod tests {
                 title: "s2".to_string(),
                 starred: false,
                 started_at: None,
+                latest_fyi: None,
                 lifecycle: SessionLifecycleState::Live,
                 activity: SessionActivitySummary {
                     turn_in_flight: false,

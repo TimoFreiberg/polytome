@@ -823,24 +823,62 @@ export function Workbench(p: {
       // Synthetic or non-capturable pointer events may throw.
     }
 
-    const containerWidth = workbenchEl.clientWidth;
+    const containerWidthNow = workbenchEl.clientWidth;
     const startRightWidth = sidebarEl.getBoundingClientRect().width;
     const startX = e.clientX;
-    const maxRight = Math.max(MIN_SIDEBAR_WIDTH, containerWidth - MIN_MAIN_WIDTH);
+    const maxRight = Math.max(
+      MIN_SIDEBAR_WIDTH,
+      containerWidthNow - MIN_MAIN_WIDTH,
+    );
 
+    let pendingWidth: number | null = null;
+    let committedWidth = Math.round(startRightWidth);
+    let rafId = 0;
+
+    workbenchEl.dataset.resizing = "true";
+    workbenchEl.dataset.hasSplitWidth = "true";
+    workbenchEl.style.setProperty(
+      "--right-sidebar-width",
+      `${committedWidth}px`,
+    );
     setDraggingResize(true);
+
+    const applyWidth = (width: number) => {
+      workbenchEl.style.setProperty("--right-sidebar-width", `${width}px`);
+      committedWidth = width;
+    };
+
     const onMove = (ev: PointerEvent) => {
       if (ev.isTrusted && ev.buttons === 0) {
         finish();
         return;
       }
       const delta = startX - ev.clientX;
-      const clamped = Math.round(
-        Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxRight, startRightWidth + delta)),
+      pendingWidth = Math.round(
+        Math.max(
+          MIN_SIDEBAR_WIDTH,
+          Math.min(maxRight, startRightWidth + delta),
+        ),
       );
-      setSplitWidth(clamped);
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (pendingWidth !== null) {
+            applyWidth(pendingWidth);
+            pendingWidth = null;
+          }
+        });
+      }
     };
     const finish = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingWidth !== null) {
+        applyWidth(pendingWidth);
+        pendingWidth = null;
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
@@ -852,10 +890,13 @@ export function Workbench(p: {
       } catch {
         // Ignore if element is detached or capture was already released.
       }
+      delete workbenchEl.dataset.resizing;
       stopResizeDrag = undefined;
       if (draggingResize()) {
+        setSplitWidth(committedWidth);
         setDraggingResize(false);
         flushPersistNow();
+        window.dispatchEvent(new CustomEvent("pt-resize-end"));
       }
     };
     stopResizeDrag = finish;
@@ -923,6 +964,7 @@ export function Workbench(p: {
     let workbenchRo: ResizeObserver | undefined;
     if (workbenchEl && typeof ResizeObserver !== "undefined") {
       workbenchRo = new ResizeObserver((entries) => {
+        if (workbenchEl.closest('[data-resizing="true"]')) return;
         const w = entries[0]?.contentRect.width ?? workbenchEl.clientWidth;
         setContainerWidth(Math.round(w));
       });
@@ -996,11 +1038,18 @@ export function Workbench(p: {
     const barObserver =
       typeof ResizeObserver !== "undefined" && barEl
         ? new ResizeObserver(() => {
+            if (workbenchEl?.closest('[data-resizing="true"]')) return;
             syncBarWidth();
             if (overflowOpen()) updateOverflowMenuPos();
           })
         : null;
     if (barEl) barObserver?.observe(barEl);
+    const onResizeEnd = () => {
+      syncContainerWidth();
+      syncBarWidth();
+      if (overflowOpen()) updateOverflowMenuPos();
+    };
+    window.addEventListener("pt-resize-end", onResizeEnd);
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pt-pin-tab", onPinTabEvent);
     window.addEventListener("pt-open-file", onOpenFileEvent);
@@ -1045,6 +1094,7 @@ export function Workbench(p: {
       window.removeEventListener("pt-pin-tab", onPinTabEvent);
       window.removeEventListener("pt-open-file", onOpenFileEvent);
       window.removeEventListener("pt-session-overview-state", onOverviewStateEvent);
+      window.removeEventListener("pt-resize-end", onResizeEnd);
       window.removeEventListener("keydown", onKeyDown, true);
       clearTimeout(copyTimer);
       if (pendingScrollFlush) {
@@ -1063,6 +1113,18 @@ export function Workbench(p: {
       data-workbench
       data-workbench-layout={effectiveLayout()}
       data-sidebar-open={isSidebarOpen() ? "true" : "false"}
+      data-has-split-width={
+        effectiveLayout() === "split" && effectiveSplitWidth()
+          ? "true"
+          : undefined
+      }
+      style={
+        effectiveLayout() === "split" && effectiveSplitWidth()
+          ? ({
+              "--right-sidebar-width": `${effectiveSplitWidth()}px`,
+            } as JSX.CSSProperties)
+          : undefined
+      }
       onMouseDown={(e) => {
         if (
           e.detail >= 2 &&
@@ -1238,7 +1300,12 @@ export function Workbench(p: {
             e.preventDefault();
             e.stopPropagation();
             setSplitWidth(undefined);
+            if (workbenchEl) {
+              workbenchEl.style.removeProperty("--right-sidebar-width");
+              delete workbenchEl.dataset.hasSplitWidth;
+            }
             flushPersistNow();
+            window.dispatchEvent(new CustomEvent("pt-resize-end"));
           }}
         />
       </Show>

@@ -225,6 +225,8 @@ pub struct SessionSummary {
     pub starred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_fyi: Option<String>,
     pub lifecycle: SessionLifecycleState,
     pub activity: SessionActivitySummary,
     pub warm_cache: WarmCacheStatus,
@@ -2528,6 +2530,7 @@ mod tests {
             title: "Wave 1 wire contract".to_string(),
             starred: true,
             started_at: Some("2026-12-14T10:45:00Z".to_string()),
+            latest_fyi: None,
             lifecycle: SessionLifecycleState::Live,
             activity: SessionActivitySummary {
                 turn_in_flight: true,
@@ -2552,6 +2555,29 @@ mod tests {
                 at_risk_items: vec!["active turn".to_string(), "2 running jobs".to_string()],
             },
         }
+    }
+
+    #[test]
+    fn session_summary_serializes_and_deserializes_latest_fyi() {
+        let mut summary = sample_session_summary();
+        let without_fyi = serde_json::to_value(&summary).expect("serializes without latest_fyi");
+        assert!(without_fyi.get("latest_fyi").is_none());
+        let parsed_none: SessionSummary =
+            serde_json::from_value(without_fyi).expect("deserializes without latest_fyi");
+        assert_eq!(parsed_none.latest_fyi, None);
+
+        summary.latest_fyi = Some("Checking cache warm window".to_string());
+        let with_fyi = serde_json::to_value(&summary).expect("serializes with latest_fyi");
+        assert_eq!(
+            with_fyi.get("latest_fyi").and_then(|v| v.as_str()),
+            Some("Checking cache warm window")
+        );
+        let parsed_some: SessionSummary =
+            serde_json::from_value(with_fyi).expect("deserializes with latest_fyi");
+        assert_eq!(
+            parsed_some.latest_fyi.as_deref(),
+            Some("Checking cache warm window")
+        );
     }
 
     #[test]

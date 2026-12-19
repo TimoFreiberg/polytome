@@ -59,6 +59,7 @@ export type Session = {
   unread?: boolean;
   error?: string;
   warmUntil?: number;
+  latestFyi?: string;
   attachments: Pane[];
   prompt?: string;
   answer?: string;

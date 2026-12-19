@@ -8,6 +8,7 @@ import {
   onMount,
   type JSX,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 import {
   Archive,
   FolderOpen,
@@ -170,6 +171,33 @@ function Cache(p: { until: number }) {
     </Show>
   );
 }
+const LEFT_SIDEBAR_MIN = 120;
+const LEFT_SIDEBAR_MAX = 420;
+const LEFT_SIDEBAR_STORAGE_KEY = "left-sidebar-width";
+const HOVER_PREVIEW_DELAY_MS = 200;
+const HOVER_PREVIEW_WIDTH = 304;
+
+function clampLeftSidebarWidth(width: number): number {
+  const vwMax =
+    typeof window !== "undefined" && window.innerWidth > 0
+      ? Math.floor(window.innerWidth * 0.45)
+      : LEFT_SIDEBAR_MAX;
+  const maxWidth = Math.max(
+    LEFT_SIDEBAR_MIN,
+    Math.min(LEFT_SIDEBAR_MAX, vwMax),
+  );
+  return Math.round(Math.max(LEFT_SIDEBAR_MIN, Math.min(maxWidth, width)));
+}
+
+function sessionStatusBadge(x: Session): { label: string; tone: string } {
+  if (x.error) return { label: "Error", tone: "error" };
+  if (x.waiting) return { label: "Waiting", tone: "waiting" };
+  if (x.busy) return { label: "Working", tone: "busy" };
+  if (x.unread) return { label: "Unread", tone: "unread" };
+  if (x.running) return { label: "Live", tone: "live" };
+  return { label: "Stopped", tone: "stopped" };
+}
+
 export function Shell(p: {
   client: Client;
   render: (
@@ -500,6 +528,188 @@ export function Shell(p: {
         .filter((x) => !x.is_local)
         .map((x) => x.ssh_target || x.host_id.replace(/^ssh:/, "")),
     );
+  const storedLeftWidth = local<number | null>(LEFT_SIDEBAR_STORAGE_KEY, null);
+  const [leftSidebarWidth, setLeftSidebarWidth] = createSignal<number | null>(
+    typeof storedLeftWidth === "number" && Number.isFinite(storedLeftWidth)
+      ? clampLeftSidebarWidth(storedLeftWidth)
+      : null,
+  );
+  const shellStyle = createMemo(() => {
+    const base = { ...themeStyle() };
+    const lw = leftSidebarWidth();
+    if (lw !== null) {
+      base["--left-sidebar-width"] = `${lw}px`;
+    }
+    return base;
+  });
+  const [draggingLeftResize, setDraggingLeftResize] = createSignal(false);
+  let shellEl: HTMLDivElement | undefined;
+  let sidebarEl: HTMLElement | undefined;
+  let stopLeftResizeDrag: (() => void) | undefined;
+
+  const [hoverPreview, setHoverPreview] = createSignal<{
+    sessionId: string;
+    left: number;
+    top: number;
+  } | null>(null);
+  let hoverPreviewTimer: number | undefined;
+  let hoverPreviewCardEl: HTMLDivElement | undefined;
+
+  const hoveredPreviewSession = createMemo(() => {
+    const cur = hoverPreview();
+    if (!cur) return undefined;
+    return c.sessions().find((s) => s.id === cur.sessionId);
+  });
+
+  function dismissHoverPreview() {
+    clearTimeout(hoverPreviewTimer);
+    hoverPreviewTimer = undefined;
+    setHoverPreview(null);
+  }
+
+  function scheduleHoverPreview(sessionId: string, rowEl: HTMLElement) {
+    clearTimeout(hoverPreviewTimer);
+    if (draggingLeftResize() || renamingId() === sessionId || ctxMenu()) {
+      setHoverPreview(null);
+      return;
+    }
+    hoverPreviewTimer = window.setTimeout(() => {
+      hoverPreviewTimer = undefined;
+      if (
+        draggingLeftResize() ||
+        renamingId() === sessionId ||
+        !rowEl.isConnected
+      ) {
+        return;
+      }
+      const rect = rowEl.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const left = Math.max(
+        12,
+        Math.min(Math.round(rect.right + 10), vw - HOVER_PREVIEW_WIDTH - 12),
+      );
+      const top = Math.max(44, Math.min(Math.round(rect.top - 4), vh - 120));
+      setHoverPreview({ sessionId, left, top });
+      requestAnimationFrame(() => {
+        const card = hoverPreviewCardEl;
+        const cur = hoverPreview();
+        if (!card || !cur || cur.sessionId !== sessionId) return;
+        const cardRect = card.getBoundingClientRect();
+        const clampedLeft = Math.max(
+          12,
+          Math.min(cur.left, window.innerWidth - Math.ceil(cardRect.width) - 12),
+        );
+        const clampedTop = Math.max(
+          44,
+          Math.min(
+            cur.top,
+            window.innerHeight - Math.ceil(cardRect.height) - 12,
+          ),
+        );
+        if (clampedLeft !== cur.left || clampedTop !== cur.top) {
+          setHoverPreview({ sessionId, left: clampedLeft, top: clampedTop });
+        }
+      });
+    }, HOVER_PREVIEW_DELAY_MS);
+  }
+
+  function startLeftResize(e: PointerEvent) {
+    if (e.button !== 0 || !shellEl || !sidebarEl) return;
+    dismissHoverPreview();
+    stopLeftResizeDrag?.();
+    const resizerEl = e.currentTarget as HTMLElement | null;
+    const pointerId = e.pointerId;
+    try {
+      resizerEl?.setPointerCapture(pointerId);
+    } catch {
+      // Synthetic or non-capturable pointer events may throw.
+    }
+
+    const startWidth = sidebarEl.getBoundingClientRect().width;
+    const startX = e.clientX;
+    let pendingWidth: number | null = null;
+    let committedWidth = clampLeftSidebarWidth(startWidth);
+    let rafId = 0;
+
+    shellEl.dataset.resizing = "true";
+    shellEl.style.setProperty("--left-sidebar-width", `${committedWidth}px`);
+    setDraggingLeftResize(true);
+
+    const applyWidth = (width: number) => {
+      shellEl?.style.setProperty("--left-sidebar-width", `${width}px`);
+      committedWidth = width;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.isTrusted && ev.buttons === 0) {
+        finish();
+        return;
+      }
+      const delta = ev.clientX - startX;
+      pendingWidth = clampLeftSidebarWidth(startWidth + delta);
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (pendingWidth !== null) {
+            applyWidth(pendingWidth);
+            pendingWidth = null;
+          }
+        });
+      }
+    };
+
+    const finish = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingWidth !== null) {
+        applyWidth(pendingWidth);
+        pendingWidth = null;
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      resizerEl?.removeEventListener("lostpointercapture", finish);
+      try {
+        if (resizerEl?.hasPointerCapture?.(pointerId)) {
+          resizerEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore if element is detached or capture was already released.
+      }
+      if (shellEl) {
+        delete shellEl.dataset.resizing;
+      }
+      stopLeftResizeDrag = undefined;
+      if (draggingLeftResize()) {
+        setLeftSidebarWidth(committedWidth);
+        setDraggingLeftResize(false);
+        persist(LEFT_SIDEBAR_STORAGE_KEY, committedWidth);
+        window.dispatchEvent(new CustomEvent("pt-resize-end"));
+      }
+    };
+
+    stopLeftResizeDrag = finish;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    resizerEl?.addEventListener("lostpointercapture", finish);
+    e.preventDefault();
+  }
+
+  function resetLeftSidebarWidth() {
+    setLeftSidebarWidth(null);
+    shellEl?.style.removeProperty("--left-sidebar-width");
+    try {
+      localStorage.removeItem("pt:" + LEFT_SIDEBAR_STORAGE_KEY);
+    } catch {
+      // Storage may be unavailable.
+    }
+    window.dispatchEvent(new CustomEvent("pt-resize-end"));
+  }
+
   function hostState(host: HostSummary) {
     if (host.connection_state === "connected") return "connected";
     if (host.connection_state === "connecting") return "connecting";
@@ -1339,6 +1549,9 @@ export function Shell(p: {
   function key(e: KeyboardEvent) {
     if (e.defaultPrevented || isImeEvent(e)) return;
     if (e.key === "Escape") {
+      if (hoverPreview()) {
+        dismissHoverPreview();
+      }
       if (filterMenu()) {
         e.preventDefault();
         e.stopPropagation();
@@ -1991,17 +2204,21 @@ export function Shell(p: {
   });
   onCleanup(() => {
     clear();
+    dismissHoverPreview();
+    stopLeftResizeDrag?.();
     window.removeEventListener("keydown", key);
     window.removeEventListener("blur", blur);
     window.removeEventListener("pointerdown", closeMenu);
   });
   return (
     <div
+      ref={shellEl}
       class="shell"
+      classList={{ "left-resizing": draggingLeftResize() }}
       data-theme={theme()}
       data-variant={resolvedVariant()}
       data-macos-overlay={macOverlay ? "true" : undefined}
-      style={themeStyle() as JSX.CSSProperties}
+      style={shellStyle() as JSX.CSSProperties}
     >
       <div class="topbar" data-tauri-drag-region>
         <div class="chrome">
@@ -2098,7 +2315,7 @@ export function Shell(p: {
         </Show>
       </div>
       <Show when={side()}>
-        <aside class="sidebar">
+        <aside ref={sidebarEl} class="sidebar">
           <button onClick={() => act("newSession")}>
             <SquarePen />
             <span class="truncate">New session</span>
@@ -2178,7 +2395,7 @@ export function Shell(p: {
               </button>
             </div>
           </div>
-          <div class="fill scroll">
+          <div class="fill scroll" onScroll={() => dismissHoverPreview()}>
             <Show
               when={
                 (activityViewActive() || activityFilter() !== "all") &&
@@ -2298,7 +2515,15 @@ export function Shell(p: {
                               selected: selected().includes(x.id),
                               pinned: !!x.starred,
                             }}
-                            onContextMenu={(e) => onSessionContextMenu(e, x)}
+                            onMouseEnter={(e) =>
+                              scheduleHoverPreview(x.id, e.currentTarget)
+                            }
+                            onMouseLeave={() => dismissHoverPreview()}
+                            onPointerDown={() => dismissHoverPreview()}
+                            onContextMenu={(e) => {
+                              dismissHoverPreview();
+                              onSessionContextMenu(e, x);
+                            }}
                           >
                             <Show
                               when={renamingId() === x.id}
@@ -2421,7 +2646,11 @@ export function Shell(p: {
             </For>
           </div>
           <div class="row sidebar-footer">
-            <button onClick={() => dialog("Archive")}>
+            <button
+              title="Archive"
+              aria-label="Archive"
+              onClick={() => dialog("Archive")}
+            >
               <Archive />
               <span class="truncate">Archive</span>
             </button>
@@ -2437,6 +2666,20 @@ export function Shell(p: {
             </button>
           </div>
         </aside>
+        <div
+          class="sidebar-resize"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize left sidebar"
+          data-left-sidebar-resizer
+          classList={{ dragging: draggingLeftResize() }}
+          onPointerDown={startLeftResize}
+          onDblClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            resetLeftSidebarWidth();
+          }}
+        />
       </Show>
       <Show
         when={current()?.id}
@@ -3065,6 +3308,62 @@ export function Shell(p: {
             </Show>
           </div>
         </div>
+      </Show>
+      <Show when={hoverPreview() && hoveredPreviewSession()}>
+        {(_) => {
+          const preview = () => hoverPreview()!;
+          const sess = () => hoveredPreviewSession()!;
+          const badge = () => sessionStatusBadge(sess());
+          const projectLabel = () =>
+            sess().host && sess().host !== "local"
+              ? `${sess().project} · ${sess().host}`
+              : sess().project;
+          return (
+            <Portal mount={shellEl}>
+              <div
+                ref={hoverPreviewCardEl}
+                class="session-preview-card"
+                data-session-preview-card
+                data-session-preview-id={sess().id}
+                role="tooltip"
+                style={{
+                  left: `${preview().left}px`,
+                  top: `${preview().top}px`,
+                }}
+              >
+                <div
+                  class="session-preview-title"
+                  data-session-preview-title
+                >
+                  {sess().title}
+                </div>
+                <div class="session-preview-meta" data-session-preview-meta>
+                  <span class="session-preview-project truncate">
+                    {projectLabel()}
+                  </span>
+                  <span
+                    class="session-preview-status"
+                    data-tone={badge().tone}
+                    data-session-preview-status
+                  >
+                    {badge().label}
+                  </span>
+                </div>
+                <Show when={sess().latestFyi}>
+                  {(fyi) => (
+                    <div
+                      class="session-preview-fyi"
+                      data-session-preview-fyi
+                    >
+                      <span class="session-preview-fyi-label">FYI</span>
+                      <p class="session-preview-fyi-text">{fyi()}</p>
+                    </div>
+                  )}
+                </Show>
+              </div>
+            </Portal>
+          );
+        }}
       </Show>
       <Show when={filterMenu()}>
         {(menu) => (

@@ -2394,6 +2394,18 @@ impl SessionReducer {
             .unwrap_or_default()
     }
 
+    fn latest_fyi(&self) -> Option<String> {
+        self.state.as_ref().and_then(|state| {
+            state
+                .conversation_updates
+                .iter()
+                .rev()
+                .map(|update| update.text.trim())
+                .find(|text| !text.is_empty())
+                .map(str::to_string)
+        })
+    }
+
     fn queued_inputs(&self) -> Vec<QueuedInputPreview> {
         self.sync
             .as_ref()
@@ -2520,6 +2532,7 @@ impl SessionReducer {
             title: header.title,
             starred: header.starred,
             started_at: self.metadata.started_at.clone(),
+            latest_fyi: self.latest_fyi(),
             lifecycle: self.metadata.lifecycle,
             activity,
             warm_cache: self.warm_cache_status(),
@@ -4690,6 +4703,53 @@ mod tests {
             }),
             unknown_fields: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn summary_populates_latest_fyi_from_conversation_updates() {
+        let mut reducer = SessionReducer::new(SessionMetadata {
+            session_key: "local:fyi-test".to_string(),
+            host_id: "local".to_string(),
+            remote_host_label: None,
+            session_id: "fyi-test".to_string(),
+            project_path: "/tmp/proj".to_string(),
+            project_name: "proj".to_string(),
+            started_at: None,
+            lifecycle: SessionLifecycleState::Live,
+        });
+        assert_eq!(reducer.summary().latest_fyi, None);
+
+        let mut state: pt_wire::SessionStateSnapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "fyi-test",
+            "active_facet": "default",
+            "conversation_updates": [
+                { "text": "First status", "emitted_at": "2026-12-19T20:00:00Z" },
+                { "text": "  Current FYI status  ", "emitted_at": "2026-12-19T20:01:00Z" },
+                { "text": "   ", "emitted_at": "2026-12-19T20:02:00Z" }
+            ]
+        }))
+        .expect("parses minimal SessionStateSnapshot");
+        state.session_title = "FYI test".to_string();
+        reducer.state = Some(state);
+        assert_eq!(
+            reducer.summary().latest_fyi.as_deref(),
+            Some("Current FYI status")
+        );
+
+        let tool_ev = ToolCallDaemonEvent {
+            call_id: "call-fyi-1".to_string(),
+            name: "conversation_update".to_string(),
+            input: Some(serde_json::json!({ "text": "Live streaming FYI update" })),
+            prompt_id: "p1".to_string(),
+            raw_history_index: None,
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        };
+        reducer.apply_tool_call_event(&tool_ev, 1_765_709_600_000);
+        assert_eq!(
+            reducer.summary().latest_fyi.as_deref(),
+            Some("Live streaming FYI update")
+        );
     }
 
     #[test]

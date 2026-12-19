@@ -289,6 +289,7 @@ impl FleetManager {
                     title: entry.title.clone(),
                     starred: false,
                     started_at: None,
+                    latest_fyi: None,
                     lifecycle: SessionLifecycleState::Stopped,
                     activity: empty_activity(),
                     warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },

@@ -407,16 +407,6 @@ export function RightSidebar(p: {
       data-right-sidebar
       data-layout={p.layout}
       aria-label="Right sidebar"
-      style={
-        p.layout === "split" && p.widthPx
-          ? {
-              width: `${p.widthPx}px`,
-              "flex-basis": `${p.widthPx}px`,
-              "flex-grow": 0,
-              "flex-shrink": 0,
-            }
-          : undefined
-      }
     >
       <div
         class="rs-tabbar"

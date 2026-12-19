@@ -191,6 +191,7 @@ pub(crate) fn build_session_summary(
         title,
         starred,
         started_at,
+        latest_fyi: None,
         lifecycle: if live {
             SessionLifecycleState::Live
         } else {

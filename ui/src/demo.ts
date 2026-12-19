@@ -12,6 +12,8 @@ export function demo(): Client {
       ...base,
       id: "a",
       title: "Cold start regression",
+      latestFyi:
+        "Verified plugin manifest cache; benchmarking warm startup delta across 3 runs.",
       prompt:
         "What made startup slower?\nCompare the last two builds and show me the fix.",
       answer:
@@ -42,6 +44,7 @@ export function demo(): Client {
       id: "b",
       title: "Session recovery",
       busy: true,
+      latestFyi: "Replaying buffered turn events after daemon reconnect.",
       attachments: [
         {
           id: "runner",
