@@ -273,3 +273,18 @@ Captured 19 December 2026. Reference baselines inspected locally (read-only):
   - Case-insensitive fuzzy matching in the completion popup above the composer.
 - **Current Polytome:** `ui/src/Composer.tsx:1320-1410` handles slash commands and file-path `@` completion, but does not offer `@skill:`/`@s:`, `@subagent:`/`@a:`, `@model:`/`@m:`, or `@modelgroup:`/`@mg:` completions.
 - **Implementation direction:** Feed skills, subagents, models, and model groups from the session catalog / boot state (`pt-bridge` `SessionCatalogState` + model list) into the `@` completion menu in `Composer.tsx`, supporting both full prefixes (`@skill:`, `@subagent:`, `@model:`, `@modelgroup:`) and short prefixes (`@s:`, `@a:`, `@m:`, `@mg:`) as well as bare `@<query>` fuzzy matching across categories.
+
+### 28. Resizable left sidebar (able to be made tiny)
+- **Request:** The left sidebar needs to be resizable via a drag handle; enforce a small minimum width (e.g. ~120–140px or compact icon/title width) so it can be made very narrow/tiny, and persist the chosen width.
+- **Current Polytome:** Left sidebar width in `ui/src/Shell.tsx` / `ui/src/style.css` is fixed with no resize handle.
+- **Implementation direction:** Add a vertical resize handle on the right edge of the left sidebar, updating width smoothly via a CSS custom property (`--left-sidebar-width`) with a small minimum width (e.g. `120px`) and reasonable max width, persisting width on `pointerup`.
+
+### 29. Left sidebar session hover preview card (like Codex) showing current `/fyi` text
+- **Request:** Hovering over a session row in the left sidebar should display a larger hover preview card (like Codex's), showing the session's full title, status/project, and its **current `/fyi` (`conversation_update`) text**.
+- **Current Polytome:** Session rows in `ui/src/Shell.tsx` show truncated titles with native `title` tooltips; `fyi_updates` are stored on session view/summary state (`ui/src/live.ts`, `crates/pt-bridge/src/lib.rs` — verify whether `SessionSummary` exposes the latest `conversation_update` / `fyi` text so it works even for background sessions not currently open!).
+- **Implementation direction:** Ensure the latest `/fyi` (`conversation_update`) text is available on `SessionSummary` (or live session cache), and render a portal-positioned Codex-style hover preview card to the right of the hovered sidebar row (short hover delay, clean card with title, project/status, and current `/fyi` update text).
+
+### 30. Smooth right (and left) sidebar resizing
+- **Request:** Resizing the right sidebar is currently super choppy; make resizing ultra smooth across the app without sacrificing correctness.
+- **Current Polytome:** Inspect `ui/src/RightSidebar.tsx` / `ui/src/Workbench.tsx` resize drag handler — likely triggering Solid reactive state updates, `localStorage` writes, CodeMirror/xterm `fit()` reflows, or iframe pointer capture on every raw `pointermove` pixel.
+- **Implementation direction:** During resize drag, apply width updates directly to a CSS custom property (`--right-sidebar-width` / `--left-sidebar-width`) batched via `requestAnimationFrame`, set `pointer-events: none` on iframes/xterm during drag (`data-resizing="true"`), and defer `localStorage` persistence + heavy terminal `fit()`/PTY resize RPCs to `pointerup` (or a light trailing throttle).
