@@ -173,14 +173,30 @@ function Cache(p: { until: number }) {
 }
 const LEFT_SIDEBAR_MIN = 120;
 const LEFT_SIDEBAR_MAX = 420;
+const WORKBENCH_MIN_WIDTH = 280;
 const LEFT_SIDEBAR_STORAGE_KEY = "left-sidebar-width";
 const HOVER_PREVIEW_DELAY_MS = 200;
 const HOVER_PREVIEW_WIDTH = 304;
 
-function clampLeftSidebarWidth(width: number): number {
-  const vwMax =
+function clampLeftSidebarPreference(width: number): number {
+  return Math.round(
+    Math.max(LEFT_SIDEBAR_MIN, Math.min(LEFT_SIDEBAR_MAX, width)),
+  );
+}
+
+function clampLeftSidebarWidth(
+  width: number,
+  viewportWidth =
     typeof window !== "undefined" && window.innerWidth > 0
-      ? Math.floor(window.innerWidth * 0.45)
+      ? window.innerWidth
+      : 0,
+): number {
+  const vwMax =
+    viewportWidth > 0
+      ? Math.min(
+          Math.floor(viewportWidth * 0.45),
+          viewportWidth - WORKBENCH_MIN_WIDTH,
+        )
       : LEFT_SIDEBAR_MAX;
   const maxWidth = Math.max(
     LEFT_SIDEBAR_MIN,
@@ -531,12 +547,20 @@ export function Shell(p: {
   const storedLeftWidth = local<number | null>(LEFT_SIDEBAR_STORAGE_KEY, null);
   const [leftSidebarWidth, setLeftSidebarWidth] = createSignal<number | null>(
     typeof storedLeftWidth === "number" && Number.isFinite(storedLeftWidth)
-      ? clampLeftSidebarWidth(storedLeftWidth)
+      ? clampLeftSidebarPreference(storedLeftWidth)
       : null,
   );
+  const [viewportWidth, setViewportWidth] = createSignal(
+    typeof window !== "undefined" ? window.innerWidth : 0,
+  );
+  const effectiveLeftSidebarWidth = createMemo(() => {
+    const lw = leftSidebarWidth();
+    if (lw === null) return null;
+    return clampLeftSidebarWidth(lw, viewportWidth());
+  });
   const shellStyle = createMemo(() => {
     const base = { ...themeStyle() };
-    const lw = leftSidebarWidth();
+    const lw = effectiveLeftSidebarWidth();
     if (lw !== null) {
       base["--left-sidebar-width"] = `${lw}px`;
     }
@@ -671,6 +695,7 @@ export function Shell(p: {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
       resizerEl?.removeEventListener("lostpointercapture", finish);
       try {
         if (resizerEl?.hasPointerCapture?.(pointerId)) {
@@ -695,6 +720,7 @@ export function Shell(p: {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
     resizerEl?.addEventListener("lostpointercapture", finish);
     e.preventDefault();
   }
@@ -1549,8 +1575,12 @@ export function Shell(p: {
   function key(e: KeyboardEvent) {
     if (e.defaultPrevented || isImeEvent(e)) return;
     if (e.key === "Escape") {
-      if (hoverPreview()) {
-        dismissHoverPreview();
+      const hadHoverPreview = !!hoverPreview();
+      dismissHoverPreview();
+      if (hadHoverPreview) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
       }
       if (filterMenu()) {
         e.preventDefault();
@@ -2187,8 +2217,13 @@ export function Shell(p: {
         api?.action("composer");
       },
     });
+    const onWindowResize = () => {
+      setViewportWidth(window.innerWidth);
+      dismissHoverPreview();
+    };
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
+    window.addEventListener("resize", onWindowResize);
     window.addEventListener("focus", onWindowFocusOrVisible);
     document.addEventListener("visibilitychange", onWindowFocusOrVisible);
     window.addEventListener("pointerdown", closeMenu);
@@ -2196,6 +2231,7 @@ export function Shell(p: {
     window.addEventListener("pt-ui-command", onUiCommand);
     onCleanup(() => {
       disposeCommands();
+      window.removeEventListener("resize", onWindowResize);
       window.removeEventListener("focus", onWindowFocusOrVisible);
       document.removeEventListener("visibilitychange", onWindowFocusOrVisible);
       window.removeEventListener("pt-open-project-picker", openPickerEvent);

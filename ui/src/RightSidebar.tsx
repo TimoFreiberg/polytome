@@ -189,7 +189,6 @@ export function RightSidebar(p: {
   tabs: WorkbenchTabState[];
   activeTabId: string | null;
   layout: WorkbenchLayout;
-  widthPx?: number;
   narrow?: boolean;
   availablePanes: Pane[];
   isTabDirty?: (tabId: string) => boolean;

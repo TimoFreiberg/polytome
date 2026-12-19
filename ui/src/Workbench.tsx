@@ -882,6 +882,7 @@ export function Workbench(p: {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
+      window.removeEventListener("blur", finish);
       resizerEl?.removeEventListener("lostpointercapture", finish);
       try {
         if (resizerEl?.hasPointerCapture?.(pointerId)) {
@@ -903,6 +904,7 @@ export function Workbench(p: {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", finish);
     window.addEventListener("pointercancel", finish);
+    window.addEventListener("blur", finish);
     resizerEl?.addEventListener("lostpointercapture", finish);
     e.preventDefault();
   }
@@ -1314,7 +1316,6 @@ export function Workbench(p: {
           tabs={tabs()}
           activeTabId={activeTabId()}
           layout={effectiveLayout()}
-          widthPx={effectiveSplitWidth()}
           narrow={narrow()}
           availablePanes={availablePanes()}
           isTabDirty={(tabId) => isTabDirty(sessionId, tabId)}
