@@ -216,7 +216,7 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
     });
 
     // 5. Point at an element inside the artifact iframe and attach paired comment reference to composer draft
-    await page.locator("[data-point]").click();
+    await page.evaluate(() => window.dispatchEvent(new Event("pt-point")));
     await expect(page.locator("body")).toHaveClass(/\bpointing\b/);
     await frame.locator("#headline").click();
 

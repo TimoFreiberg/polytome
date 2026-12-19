@@ -273,7 +273,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(frame.locator("#latency-p50")).toBeVisible({
       timeout: 15_000,
     });
-    await page.getByTitle("Point and comment").click();
+    await page.evaluate(() => window.dispatchEvent(new Event("pt-point")));
     await expect(page.locator("body")).toHaveClass(/pointing/);
     await artifactPane.scrollIntoViewIfNeeded();
     await frame.locator("#latency-p50").click();
@@ -292,7 +292,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(artifactPane).toHaveClass(/target/, { timeout: 3000 });
 
     // 4. Point and comment on a GUI element captures data-pt-source + bbox.
-    await page.getByTitle("Point and comment").click();
+    await page.evaluate(() => window.dispatchEvent(new Event("pt-point")));
     await page
       .getByRole("button", { name: "New session", exact: true })
       .click();
@@ -400,7 +400,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(appearance).toHaveCount(0);
 
     // Dev UI pointing on sidebar chrome produces a data-pt-source reference chip.
-    await page.locator("[data-point]").click();
+    await page.evaluate(() => window.dispatchEvent(new Event("pt-point")));
     await page.locator(".sidebar .session").first().click();
     await page.getByLabel("Reference comment").fill("polish sidebar row");
     await page.getByRole("button", { name: "Add to draft" }).click();

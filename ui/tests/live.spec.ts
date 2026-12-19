@@ -113,7 +113,7 @@ test("real adapter renders, expands, annotates, persists and serializes", async 
   await expect(p.locator(".markdown img")).toHaveCount(0);
   await p.locator(".duration").click();
   await expect(p.getByText("Read 2 files")).toBeVisible();
-  await p.getByTitle("Point and comment").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p.locator(".markdown strong").click();
   await p.getByLabel("Reference comment").fill("Check again");
   await p.getByRole("button", { name: "Add to draft", exact: true }).click();
@@ -191,11 +191,11 @@ test("developer annotation pairs two comments with source and content", async ({
   page: p,
 }) => {
   const { requests } = await host(p);
-  await p.getByTitle("Point and comment").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p.getByRole("button", { name: "New session" }).click();
   await p.getByLabel("Reference comment").fill("Change the inset");
   await p.getByRole("button", { name: "Add to draft", exact: true }).click();
-  await p.getByTitle("Point and comment").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p.locator(".operator").click();
   await p.getByLabel("Reference comment").fill("Keep this aligned");
   await p.getByRole("button", { name: "Add to draft", exact: true }).click();
@@ -370,7 +370,7 @@ test("job stream switch, refresh, and annotation bind strictly to displayed stre
   await expect(p.getByText("OUTPUT-stderr-v1")).toBeVisible();
   await expect(p.getByText("OUTPUT-stdout-v2")).toHaveCount(0);
 
-  await p.locator("[data-point]").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p.getByText("OUTPUT-stderr-v1").click();
   await p.getByLabel("Reference comment").fill("check stderr line");
   await p.getByRole("button", { name: "Add to draft" }).click();
@@ -451,7 +451,8 @@ test("gui feedback button, hotkey, and slash command preserve multiline annotati
     buffer: png1x1,
   });
   await edit.fill("Note with screenshot");
-  await p.locator("[data-gui-feedback]").click();
+  await edit.focus();
+  await p.keyboard.press("Meta+Shift+Enter");
   expect(feedbackCalls.length).toBe(1);
   await expect(p.locator(".notice")).toContainText("Remove attached images");
   await expect(edit).toHaveText("Note with screenshot");
@@ -460,7 +461,8 @@ test("gui feedback button, hotkey, and slash command preserve multiline annotati
 
   // 3. Failed write keeps draft intact; recovery via hotkey succeeds.
   failFeedback = true;
-  await p.locator("[data-gui-feedback]").click();
+  await edit.focus();
+  await p.keyboard.press("Meta+Shift+Enter");
   await expect(p.locator(".notice")).toContainText("disk full");
   await expect(edit).toHaveText("Note with screenshot");
 
@@ -474,7 +476,8 @@ test("gui feedback button, hotkey, and slash command preserve multiline annotati
   // 4. Editing a newer draft while feedback write is in flight preserves the newer draft.
   feedbackDelayMs = 450;
   await edit.fill("Batch one");
-  await p.locator("[data-gui-feedback]").click();
+  await edit.focus();
+  await p.keyboard.press("Meta+Shift+Enter");
   await edit.fill("Batch two still typing");
   await p.waitForTimeout(600);
   expect(feedbackCalls.length).toBe(3);
@@ -674,7 +677,7 @@ test("composer omits cancel checkbox, Escape cancels active turn, and ArrowUp/Ar
   await expect(p.getByText("Follow-up prompt")).toBeVisible();
 
   // Create an unsent draft containing a pointed reference chip + text.
-  await p.locator("[data-point]").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p.locator('[data-origin="Agent answer"] p').first().click();
   await p.getByLabel("Reference comment").fill("check reader");
   await p.getByRole("button", { name: "Add to draft" }).click();
@@ -1257,7 +1260,7 @@ test("long shell summary clamps to one line with full hover tooltip, chip previe
   );
 
   // 2. Point at the 24-line code block to create a chip, hover chip, then move pointer into .preview and scroll it.
-  await p.locator("[data-point]").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p.locator('[data-origin="Agent answer"] pre').click();
   await p.getByLabel("Reference comment").fill("scroll check");
   await p.getByRole("button", { name: "Add to draft" }).click();
@@ -1285,11 +1288,10 @@ test("long shell summary clamps to one line with full hover tooltip, chip previe
 
   await p.locator('[data-popup-trigger="model"]').click();
   await p
-    .locator('[data-session-popup="model"] .effort-pills button', {
-      hasText: "high",
-    })
+    .locator('[data-effort-flyout] [data-effort-option="high"]')
     .click();
   await expect(p.locator('[data-popup-trigger="model"]')).toContainText("high");
+  await p.locator('[data-popup-trigger="model"]').click();
   await p
     .locator('[data-session-popup="model"] .pop-item', { hasText: "gpt-5.4" })
     .click();
@@ -1308,17 +1310,21 @@ test("long shell summary clamps to one line with full hover tooltip, chip previe
     "Bypass",
   );
 
-  await p.locator('[data-popup-trigger="goal"]').click();
+  // Goal button is removed from GUI; /goal slash command opens the goal popup.
+  await expect(p.locator('[data-popup-trigger="goal"]')).toHaveCount(0);
+  await p.locator("[data-composer]").fill("/goal");
+  await p.locator("[data-composer]").press("Enter");
   const goalArea = p.getByLabel("Goal description");
   await expect(goalArea).toHaveAttribute("rows", "5");
   await goalArea.fill(
     "Finish refactoring the remote shell multiplexer.\nVerify all integration tests pass before stopping.",
   );
   await p.getByRole("button", { name: "Set goal" }).click();
-  await expect(p.locator('[data-popup-trigger="goal"]')).toContainText(
-    "Finish refactoring",
+  await p.locator("[data-composer]").fill("/goal");
+  await p.locator("[data-composer]").press("Enter");
+  await expect(p.getByLabel("Goal description")).toHaveValue(
+    /Finish refactoring/,
   );
-  await p.locator('[data-popup-trigger="goal"]').click();
   await p.getByRole("button", { name: "Pause" }).click();
 
   // Context window popup shows authoritative System & tools + Conversation breakdown and click-twice Compact gate.
@@ -1659,11 +1665,15 @@ test("diff +/- colors, single pinned FYI banner, external browser links, Option+
   await expect(p.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
   await expect(composer).toBeFocused();
 
-  // Model via Meta+Shift+M -> ArrowRight changes effort to "low" -> ArrowDown -> Enter selects "openai/gpt-5.4" and returns focus to [data-composer].
+  // Model via Meta+Shift+M -> ArrowRight enters Thinking effort flyout -> ArrowDown + Enter selects "low" -> re-open -> ArrowDown + Enter selects "openai/gpt-5.4" and returns focus to [data-composer].
   await p.keyboard.press("Meta+Shift+KeyM");
   await expect(p.locator('[data-session-popup="model"]')).toBeVisible();
   await p.keyboard.press("ArrowRight");
+  await p.keyboard.press("ArrowDown");
+  await p.keyboard.press("Enter");
   await expect(p.locator('[data-popup-trigger="model"]')).toContainText("low");
+  await p.keyboard.press("Meta+Shift+KeyM");
+  await expect(p.locator('[data-session-popup="model"]')).toBeVisible();
   await p.keyboard.press("ArrowDown");
   await p.keyboard.press("Enter");
   await expect(p.locator('[data-popup-trigger="model"]')).toContainText(
@@ -1706,8 +1716,14 @@ test("diff +/- colors, single pinned FYI banner, external browser links, Option+
   await p
     .locator('[data-session-popup="facet"] .pop-item', { hasText: "execute" })
     .click();
-  // While set_facet is still in flight, open Goal popup and type a draft!
-  await p.locator('[data-popup-trigger="goal"]').click();
+  // While set_facet is still in flight, open Goal popup via /goal event and type a draft!
+  await p.evaluate(() => {
+    window.dispatchEvent(
+      new CustomEvent("pt-session-popup", {
+        detail: { session_key: "local:a", kind: "goal" },
+      }),
+    );
+  });
   const goalArea = p.getByLabel("Goal description");
   await goalArea.fill("Keep this goal draft open while facet RPC resolves");
   releaseDelayedFacet();
@@ -2057,7 +2073,7 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
   );
 
   // 5. Granular Point & Refer jump: chip to tool inside collapsed Worked + chip to Paragraph 2 of 40-paragraph answer.
-  await p.getByTitle("Point and comment").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p
     .locator('[data-turn="t-rich"] .activity summary')
     .first()
@@ -2067,7 +2083,7 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
   await p.locator('[data-turn="t-rich"] .duration').click();
   await expect(p.locator('[data-turn="t-rich"] .activity')).toHaveCount(0);
 
-  await p.getByTitle("Point and comment").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p
     .locator('[data-turn="t-rich"] .markdown p', { hasText: "Paragraph 2:" })
     .click();
@@ -2337,7 +2353,7 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
 
   // 4. Visual-line-aware prompt history: wrapped single paragraph + selection + stashed draft with chip!
   await composer.fill("");
-  await p.getByTitle("Point and comment").click();
+  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
   await p.locator('[data-turn="t-hist"] .operator').click();
   await p.getByRole("button", { name: "Add to draft", exact: true }).click();
   await expect(p.locator(".chip")).toHaveCount(1);
@@ -2756,7 +2772,7 @@ test("REQ-009 lazy new session (Opt+N & group +), Cmd+P project picker, destinat
 
   await p.goto("/?pt_token=test");
   const composer = p.locator("[data-composer]");
-  await expect(p.locator("[data-composer-project]")).toHaveText("alpha");
+  await expect(p.locator("[data-composer-project]")).toHaveCount(0);
 
   // 1. Opt+N opens a fresh lazy conversation immediately in current project (alpha on local), composer focused, ZERO daemon spawned!
   await p.keyboard.press("Alt+KeyN");
@@ -4124,12 +4140,14 @@ test("REQ-012: delayed first-send ack, explicit effort/title on create, and send
   await titleInput.fill("Explicit Draft Title");
   await titleInput.press("Enter");
 
-  // Pick explicit model and reasoning effort via model footer popup
+  // Pick explicit model and reasoning effort via model + Thinking effort flyout
   await p.locator('[data-popup-trigger="model"]').click();
-  await p.locator(".pop-item", { hasText: "openai/gpt-5.4" }).click();
-  await p.locator('[data-popup-trigger="model"]').click();
-  await p.locator(".effort-pills button", { hasText: "high" }).click();
-  await p.keyboard.press("Escape");
+  await p
+    .locator('[data-session-popup="model"] .pop-item', {
+      hasText: "openai/gpt-5.4",
+    })
+    .hover();
+  await p.locator('[data-effort-flyout] [data-effort-option="high"]').click();
 
   // Send first prompt (delayed ack), then type a second draft on promoted real-1!
   await composer.click();
@@ -5121,13 +5139,13 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
   });
   expect(anchorsAfterRevChange).toEqual([null, null]);
 
-  // 5. Model picker exposes reasoning effort cleanly; both Enter and click preserve compatible effort and clear incompatible effort!
+  // 5. Model picker exposes reasoning effort cleanly via flyout; both Enter and click preserve compatible effort and clear incompatible effort!
   await p.locator('[data-popup-trigger="model"]').click();
-  await expect(p.locator("[data-effort-bar]")).toBeVisible();
+  await expect(p.locator("[data-effort-flyout]")).toBeVisible();
   await expect(
-    p.locator('[data-effort-bar] [role="radio"][aria-checked="true"]'),
+    p.locator('[data-effort-flyout] [aria-checked="true"]'),
   ).toHaveText("medium");
-  await expect(p.locator(".effort-badge")).toHaveCount(3);
+  await expect(p.locator("[data-model-effort-hint]")).toHaveCount(3);
   // Filter "claude-4" and press Enter -> preserves compatible "medium" effort!
   const modelFilter = p.locator('input[aria-label="Filter models"]');
   await modelFilter.fill("claude-4");

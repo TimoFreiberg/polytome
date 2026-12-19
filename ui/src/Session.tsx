@@ -616,6 +616,8 @@ export function SessionPane(p: {
                   view={v()}
                   client={c}
                   api={p.api}
+                  footerCall={footerCall}
+                  warmCache={() => c.summary(session_key)?.warm_cache}
                   onRegisterDropHandler={(handler) => {
                     composerDropHandler = handler;
                   }}
@@ -658,11 +660,13 @@ export function SessionPane(p: {
                   );
                 }}
               </Show>
-              <SessionFooter
-                view={v()}
-                call={footerCall}
-                warmCache={() => c.summary(session_key)?.warm_cache}
-              />
+              <Show when={v().interrogatives[0]}>
+                <SessionFooter
+                  view={v()}
+                  call={footerCall}
+                  warmCache={() => c.summary(session_key)?.warm_cache}
+                />
+              </Show>
             </div>
           </Show>
         )}

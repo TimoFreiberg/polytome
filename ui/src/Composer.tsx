@@ -9,16 +9,17 @@ import {
 import {
   ArrowUp,
   Folder,
-  MousePointer2,
-  SendToBack,
+  Plus,
   X,
-  ImagePlus,
 } from "lucide-solid";
 import type { Live } from "./live";
 import type {
+  BridgeRequest,
   QueuedInputPreview,
   SessionViewSnapshot,
+  WarmCacheStatus,
 } from "./bridge-contract";
+import { SessionFooter } from "./Controls";
 import { local, persist } from "./model";
 import { binding, isImeEvent, pretty } from "./keys";
 import type { StripActions } from "./Workbench";
@@ -88,6 +89,8 @@ export function Composer(p: {
   client: Live;
   view: SessionViewSnapshot;
   api: () => StripActions;
+  footerCall: (req: BridgeRequest) => Promise<unknown>;
+  warmCache?: () => WarmCacheStatus | undefined;
   onRegisterDropHandler?: (handler: ((e: DragEvent) => Promise<void>) | null) => void;
 }) {
   const id = p.view.session_key,
@@ -1820,10 +1823,39 @@ export function Composer(p: {
     }
   }
   return (
-    <div
-      ref={composeEl}
-      class="compose"
-      classList={{ "drop-target": dropping() }}
+    <div class="compose-wrap">
+      <Show
+        when={
+          p.client.isDraft(p.view.session_key) &&
+          (projectMeta().path || projectMeta().name)
+        }
+      >
+        <div class="compose-draft-bar" data-composer-draft-project-bar>
+          <button
+            type="button"
+            class="composer-project"
+            data-composer-project
+            title={
+              (projectMeta().hostLabel
+                ? projectMeta().hostLabel + ":"
+                : "") + (projectMeta().path || projectMeta().name)
+            }
+            onClick={() =>
+              window.dispatchEvent(new Event("pt-open-project-picker"))
+            }
+          >
+            <Folder />
+            <span class="truncate">
+              {projectMeta().name}
+              {projectMeta().hostLabel ? " · " + projectMeta().hostLabel : ""}
+            </span>
+          </button>
+        </div>
+      </Show>
+      <div
+        ref={composeEl}
+        class="compose"
+        classList={{ "drop-target": dropping() }}
       onDragOver={(e) => {
         if (e.dataTransfer) {
           e.preventDefault();
@@ -2331,68 +2363,49 @@ export function Composer(p: {
           }
         }}
       />
-      <div class="row">
-        <button
-          title="Point and comment (⌘⌥⇧P)"
-          data-point
-          onClick={() => window.dispatchEvent(new Event("pt-point"))}
-        >
-          <MousePointer2 />
-        </button>
-        <Show when={p.client.boot.dev_ui_feedback_enabled}>
-          <button
-            title="Send UI feedback to builder (⌘⇧↵)"
-            data-gui-feedback
-            disabled={sending()}
-            onClick={() => void sendGuiFeedback()}
-          >
-            <SendToBack />
-          </button>
-        </Show>
-        <input
-          type="file"
-          accept="image/*"
-          hidden
-          multiple
-          ref={file}
-          onChange={() => {
-            void attach(file.files);
-            file.value = "";
-          }}
-        />
-        <button title="Attach image" onClick={() => file.click()}>
-          <ImagePlus />
-        </button>
-        <Show when={projectMeta().path || projectMeta().name}>
+      <SessionFooter
+        view={p.view}
+        call={p.footerCall}
+        warmCache={p.warmCache}
+        embedded
+        leading={
+          <>
+            <input
+              type="file"
+              accept="image/*"
+              hidden
+              multiple
+              ref={file}
+              onChange={() => {
+                void attach(file.files);
+                file.value = "";
+              }}
+            />
+            <button
+              type="button"
+              class="compose-attach"
+              data-composer-attach
+              title="Attach image"
+              aria-label="Attach image"
+              onClick={() => file.click()}
+            >
+              <Plus />
+            </button>
+          </>
+        }
+        trailing={
           <button
             type="button"
-            class="composer-project"
-            data-composer-project
-            title={
-              (projectMeta().hostLabel
-                ? projectMeta().hostLabel + ":"
-                : "") + (projectMeta().path || projectMeta().name)
-            }
-            onClick={() =>
-              window.dispatchEvent(new Event("pt-open-project-picker"))
-            }
+            class="primary compose-send"
+            disabled={sending()}
+            title="Send"
+            aria-label="Send"
+            onClick={send}
           >
-            <Folder />
-            <span class="truncate">
-              {projectMeta().name}
-              {projectMeta().hostLabel ? " · " + projectMeta().hostLabel : ""}
-            </span>
+            <ArrowUp />
           </button>
-        </Show>
-        <span class="fill" />
-        <button
-          class="primary compose-send"
-          disabled={sending()}
-          title="Send"
-          onClick={send}
-        >
-          <ArrowUp />
-        </button>
+        }
+      />
       </div>
     </div>
   );
