@@ -458,6 +458,11 @@ impl Core {
         let polytoken_bin = options
             .polytoken_bin_override
             .clone()
+            .or_else(|| {
+                std::env::var_os("POLYTOKEN_BIN")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
             .unwrap_or_else(|| PathBuf::from(pt_fleet::DEFAULT_POLYTOKEN_BIN));
         let local = LocalHostProvider::new(&data_dir, &polytoken_bin);
         let store = ClientStore::load(&state_dir)?;

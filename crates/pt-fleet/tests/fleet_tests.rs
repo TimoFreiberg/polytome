@@ -1743,7 +1743,10 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
     )
     .expect("write config");
 
-    let mut command = tokio::process::Command::new(DEFAULT_POLYTOKEN_BIN);
+    let mut command = tokio::process::Command::new(pt_fleet::resolve_executable(
+        Path::new(DEFAULT_POLYTOKEN_BIN),
+        "polytoken",
+    ));
     command
         .args([
             "daemon",

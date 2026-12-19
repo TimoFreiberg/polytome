@@ -4,13 +4,23 @@ import { createInterface } from "node:readline";
 import { mkdtemp, mkdir, writeFile, rm, chmod, readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 
 const hostBinary = process.env.PT_HOST;
 const simBinary = process.env.PT_SIM_FIXTURE;
-const polytokenBinary = "/Users/timo/.nix-profile/bin/polytoken";
+const polytokenBinary =
+  process.env.POLYTOKEN_BIN ||
+  [
+    join(homedir(), ".nix-profile/bin/polytoken"),
+    "/nix/var/nix/profiles/default/bin/polytoken",
+    "/opt/homebrew/bin/polytoken",
+    "/usr/local/bin/polytoken",
+    join(homedir(), ".local/bin/polytoken"),
+    join(homedir(), ".cargo/bin/polytoken"),
+  ].find((candidate) => existsSync(candidate)) ||
+  "polytoken";
 const screenshotDir = "/Users/timo/src/polytoken-gui/.workspaces/e2e-screenshots";
 
 test.use({

@@ -9,7 +9,7 @@ use pt_wire::compat::{check_compatibility, LoadedSchemas};
 #[command(name = "pt-check-compat", version)]
 struct Cli {
     /// Path to the `polytoken` binary to extract live JSON schemas from.
-    #[arg(long, default_value = "/Users/timo/.nix-profile/bin/polytoken")]
+    #[arg(long, default_value = "polytoken")]
     polytoken: PathBuf,
 
     /// Optional directory containing pre-exported JSON schema files

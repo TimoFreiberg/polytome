@@ -13,7 +13,7 @@ pub use types::*;
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use serde_json::json;
 
@@ -236,10 +236,36 @@ mod tests {
             .contains(&"event.payload.questions[0].options[0].option_badge".to_string()));
     }
 
+    fn discover_polytoken_bin() -> PathBuf {
+        if let Some(env_bin) = std::env::var_os("POLYTOKEN_BIN").filter(|v| !v.is_empty()) {
+            return PathBuf::from(env_bin);
+        }
+        let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            search_dirs.push(home.join(".nix-profile/bin"));
+            search_dirs.push(home.join(".local/bin"));
+            search_dirs.push(home.join(".cargo/bin"));
+        }
+        search_dirs.extend([
+            PathBuf::from("/nix/var/nix/profiles/default/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ]);
+        for dir in search_dirs {
+            let candidate = dir.join("polytoken");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from("polytoken")
+    }
+
     #[test]
     fn check_compat_passes_live_0_10_4_and_fails_on_synthetic_mutations() {
-        let bin = Path::new("/Users/timo/.nix-profile/bin/polytoken");
-        let live = LoadedSchemas::from_polytoken_bin(bin).expect("loads live polytoken schemas");
+        let bin = discover_polytoken_bin();
+        let live = LoadedSchemas::from_polytoken_bin(&bin).expect("loads live polytoken schemas");
         let report = check_compatibility(&live).expect("evaluates compatibility");
         assert!(
             report.is_compatible(),

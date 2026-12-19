@@ -15,7 +15,7 @@ use crate::archive::{inspect_local_daemon_presence, process_alive, HostDaemonPre
 use crate::env::{apply_augmented_path, resolve_executable};
 use crate::error::FleetError;
 
-pub const DEFAULT_POLYTOKEN_BIN: &str = "/Users/timo/.nix-profile/bin/polytoken";
+pub const DEFAULT_POLYTOKEN_BIN: &str = "polytoken";
 
 /// Parsed `record.json` written by a local daemon session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
