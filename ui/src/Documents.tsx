@@ -1379,7 +1379,6 @@ function FileViewer(
     undefined,
   );
   const [mdMode, setMdMode] = createSignal<"read" | "live" | "source">("live");
-  const [editorEverOpened, setEditorEverOpened] = createSignal(true);
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
   const [externalChange, setExternalChange] = createSignal(false);
@@ -1413,12 +1412,6 @@ function FileViewer(
   const alternatives = () => resolution()?.alternatives ?? [];
   const isMarkdown = () => isMarkdownRelPath(p.relPath);
   const isReadMode = () => isMarkdown() && mdMode() === "read";
-
-  createEffect(() => {
-    if (!isReadMode()) {
-      setEditorEverOpened(true);
-    }
-  });
 
   createEffect(() => {
     if (!isActive()) {
@@ -2494,27 +2487,25 @@ function FileViewer(
                 onScrollerReady={setMdScroller}
               />
             </Show>
-            <Show when={editorEverOpened()}>
-              <CodeEditor
-                hidden={isReadMode()}
-                visible={isActive() && !isReadMode()}
-                content={displayedContent()}
-                relPath={p.relPath}
-                readOnly={false}
-                activeLine={activeLine()}
-                reloadRevision={reloadRev()}
-                markdownMode={mdMode() === "live" ? "live" : "source"}
-                onOpenFile={(href) => void openMarkdownRelativeLink(href)}
-                onOpenExternalUrl={(url) => openExternalUrl(url)}
-                loadImage={loadMarkdownImage}
-                onChange={handleEditorChange}
-                onSave={() => {
-                  if (untrack(isActive)) void handleSave();
-                }}
-                onReady={(handle) => setEditorHandle(handle)}
-                onCleanupView={() => setEditorHandle(undefined)}
-              />
-            </Show>
+            <CodeEditor
+              hidden={isReadMode()}
+              visible={isActive() && !isReadMode()}
+              content={displayedContent()}
+              relPath={p.relPath}
+              readOnly={false}
+              activeLine={activeLine()}
+              reloadRevision={reloadRev()}
+              markdownMode={mdMode() === "live" ? "live" : "source"}
+              onOpenFile={(href) => void openMarkdownRelativeLink(href)}
+              onOpenExternalUrl={(url) => openExternalUrl(url)}
+              loadImage={loadMarkdownImage}
+              onChange={handleEditorChange}
+              onSave={() => {
+                if (untrack(isActive)) void handleSave();
+              }}
+              onReady={(handle) => setEditorHandle(handle)}
+              onCleanupView={() => setEditorHandle(undefined)}
+            />
           </Show>
         </Show>
       </Show>

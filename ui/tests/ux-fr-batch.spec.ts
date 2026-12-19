@@ -36,6 +36,7 @@ async function setupMockBridge(
   page: Page,
   opts: {
     sessions: Array<Record<string, unknown>>;
+    archivedRecent?: Array<Record<string, unknown>>;
     transcript?: Array<Record<string, unknown>>;
     evidence?: Array<Record<string, unknown>>;
     todos?: Array<Record<string, unknown>>;
@@ -43,14 +44,20 @@ async function setupMockBridge(
       req: Record<string, unknown>,
       sendEvent: (ev: Record<string, unknown>) => void,
     ) => Promise<{ ok: true; data: unknown } | { ok: false; error: { code: string; message: string } }>;
+    onUndoArchive?: (
+      req: Record<string, unknown>,
+      sendEvent: (ev: Record<string, unknown>) => void,
+    ) => Promise<{ ok: true; data: unknown } | { ok: false; error: { code: string; message: string } }>;
   },
 ) {
   const rpcCalls: Array<Record<string, unknown>> = [];
+  let pushEvent: ((event: Record<string, unknown>) => void) | null = null;
 
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     const sendEvent = (event: Record<string, unknown>) => {
       ws.send(JSON.stringify({ event }));
     };
+    pushEvent = sendEvent;
 
     ws.onMessage(async (raw) => {
       const parsed = JSON.parse(String(raw));
@@ -64,11 +71,17 @@ async function setupMockBridge(
         return;
       }
 
+      if (req.type === "undo_archive_session" && opts.onUndoArchive) {
+        const res = await opts.onUndoArchive(req, sendEvent);
+        ws.send(JSON.stringify({ id, res }));
+        return;
+      }
+
       let data: unknown = { applied: true };
       if (req.type === "get_bootstrap") {
         data = {
           sessions: opts.sessions,
-          archived_recent: [],
+          archived_recent: opts.archivedRecent ?? [],
           slash_commands: [],
           hosts: [],
           dev_ui_feedback_enabled: false,
@@ -117,7 +130,13 @@ async function setupMockBridge(
     });
   });
 
-  return rpcCalls;
+  return {
+    rpcCalls,
+    sendEvent: (event: Record<string, unknown>) => {
+      if (!pushEvent) throw Error("WebSocket bridge not connected");
+      pushEvent(event);
+    },
+  };
 }
 
 test.describe("UX FR batch (#11, #21, #22, #23)", () => {
@@ -234,7 +253,7 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
     expect(widths.foot).toBeGreaterThan(800);
   });
 
-  test("FR #23: opening a stopped session auto-fires resume_session once and clears banner when live", async ({
+  test("FR #23: selecting a stopped session auto-fires resume_session once and clears banner when live", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -245,27 +264,27 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
     const resumeGate = new Promise<void>((resolve) => {
       releaseResume = resolve;
     });
-    const liveSummary = makeSession({
+    const firstLive = makeSession({
+      session_key: "local:live-1",
+      session_id: "live-1",
+      title: "Live Session",
+      lifecycle: "live",
+    });
+    const stoppedSummary = makeSession({
       session_key: "local:stopped-1",
       session_id: "stopped-1",
       title: "Stopped Session",
-      lifecycle: "live",
+      lifecycle: "stopped",
     });
+    const liveSummary = { ...stoppedSummary, lifecycle: "live" };
 
-    const rpcCalls = await setupMockBridge(page, {
-      sessions: [
-        makeSession({
-          session_key: "local:stopped-1",
-          session_id: "stopped-1",
-          title: "Stopped Session",
-          lifecycle: "stopped",
-        }),
-      ],
+    const { rpcCalls } = await setupMockBridge(page, {
+      sessions: [firstLive, stoppedSummary],
       onResume: async (_req, sendEvent) => {
         await resumeGate;
         sendEvent({
           type: "sessions_updated",
-          sessions: [liveSummary],
+          sessions: [firstLive, liveSummary],
           archived_recent: [],
         });
         return { ok: true, data: { session: liveSummary } };
@@ -273,6 +292,10 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
     });
 
     await page.goto("/");
+    await expect(page.locator("[data-composer]")).toBeVisible();
+    expect(rpcCalls.filter((r) => r.type === "resume_session")).toHaveLength(0);
+
+    await page.locator(".session", { hasText: "Stopped Session" }).click();
 
     const banner = page.locator(".stopped-banner");
     await expect(banner).toBeVisible();
@@ -296,22 +319,22 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
     });
 
     let attempt = 0;
-    const liveSummary = makeSession({
+    const firstLive = makeSession({
+      session_key: "local:live-1",
+      session_id: "live-1",
+      title: "Live Session",
+      lifecycle: "live",
+    });
+    const stoppedSummary = makeSession({
       session_key: "local:stopped-err",
       session_id: "stopped-err",
       title: "Flaky Stopped Session",
-      lifecycle: "live",
+      lifecycle: "stopped",
     });
+    const liveSummary = { ...stoppedSummary, lifecycle: "live" };
 
-    const rpcCalls = await setupMockBridge(page, {
-      sessions: [
-        makeSession({
-          session_key: "local:stopped-err",
-          session_id: "stopped-err",
-          title: "Flaky Stopped Session",
-          lifecycle: "stopped",
-        }),
-      ],
+    const { rpcCalls } = await setupMockBridge(page, {
+      sessions: [firstLive, stoppedSummary],
       onResume: async (_req, sendEvent) => {
         attempt += 1;
         if (attempt === 1) {
@@ -322,7 +345,7 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
         }
         sendEvent({
           type: "sessions_updated",
-          sessions: [liveSummary],
+          sessions: [firstLive, liveSummary],
           archived_recent: [],
         });
         return { ok: true, data: { session: liveSummary } };
@@ -330,6 +353,8 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
     });
 
     await page.goto("/");
+    await expect(page.locator("[data-composer]")).toBeVisible();
+    await page.locator(".session", { hasText: "Flaky Stopped Session" }).click();
 
     const banner = page.locator(".stopped-banner");
     await expect(banner).toBeVisible();
@@ -346,5 +371,132 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
     await retryBtn.click();
     await expect(banner).toHaveCount(0);
     expect(rpcCalls.filter((r) => r.type === "resume_session")).toHaveLength(2);
+  });
+
+  test("FR #23: mounting or restoring a stopped session without explicit selection does not auto-resume", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    const bootStopped = makeSession({
+      session_key: "local:stopped-boot",
+      session_id: "stopped-boot",
+      title: "Boot Stopped Session",
+      lifecycle: "stopped",
+    });
+    const restoredStopped = makeSession({
+      session_key: "local:archived-1",
+      session_id: "archived-1",
+      title: "Restored Stopped Session",
+      lifecycle: "stopped",
+    });
+
+    const { rpcCalls } = await setupMockBridge(page, {
+      sessions: [bootStopped],
+      archivedRecent: [
+        {
+          undo_token: "undo-1",
+          session_key: "local:archived-1",
+          host_id: "local",
+          session_id: "archived-1",
+          title: "Restored Stopped Session",
+          project_path: "/tmp/atlas",
+          archived_at: "2026-12-19T00:00:00Z",
+          stop_outcome: "stopped",
+        },
+      ],
+      onUndoArchive: async () => ({
+        ok: true,
+        data: {
+          sessions: [bootStopped, restoredStopped],
+          archived_recent: [],
+        },
+      }),
+    });
+
+    await page.goto("/");
+
+    const banner = page.locator(".stopped-banner");
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("Session stopped");
+    await expect(
+      banner.getByRole("button", { name: "Resume", exact: true }),
+    ).toBeVisible();
+    await page.waitForTimeout(200);
+    expect(rpcCalls.filter((r) => r.type === "resume_session")).toHaveLength(0);
+
+    // Restoring an archived session selects it without auto-resuming.
+    await page.getByRole("button", { name: "Archive", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Archive" });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: /Restored Stopped Session/ }).click();
+
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("Session stopped");
+    await expect(
+      banner.getByRole("button", { name: "Resume", exact: true }),
+    ).toBeVisible();
+    await page.waitForTimeout(200);
+    expect(rpcCalls.filter((r) => r.type === "resume_session")).toHaveLength(0);
+  });
+
+  test("FR #23: stopped -> live -> stopped without changing panes shows Session stopped and Resume", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    const firstLive = makeSession({
+      session_key: "local:live-1",
+      session_id: "live-1",
+      title: "Live Session",
+      lifecycle: "live",
+    });
+    const stoppedSummary = makeSession({
+      session_key: "local:stopped-flap",
+      session_id: "stopped-flap",
+      title: "Flapping Session",
+      lifecycle: "stopped",
+    });
+    const liveSummary = { ...stoppedSummary, lifecycle: "live" };
+
+    const { rpcCalls, sendEvent } = await setupMockBridge(page, {
+      sessions: [firstLive, stoppedSummary],
+      onResume: async (_req, push) => {
+        push({
+          type: "sessions_updated",
+          sessions: [firstLive, liveSummary],
+          archived_recent: [],
+        });
+        return { ok: true, data: { session: liveSummary } };
+      },
+    });
+
+    await page.goto("/");
+    await expect(page.locator("[data-composer]")).toBeVisible();
+
+    await page.locator(".session", { hasText: "Flapping Session" }).click();
+    const banner = page.locator(".stopped-banner");
+    await expect(banner).toHaveCount(0);
+    expect(rpcCalls.filter((r) => r.type === "resume_session")).toHaveLength(1);
+
+    // Session stops again while still selected in the same pane.
+    sendEvent({
+      type: "sessions_updated",
+      sessions: [firstLive, stoppedSummary],
+      archived_recent: [],
+    });
+
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText("Session stopped");
+    await expect(banner).not.toContainText("Starting session…");
+    await expect(
+      banner.getByRole("button", { name: "Resume", exact: true }),
+    ).toBeVisible();
+    await page.waitForTimeout(200);
+    expect(rpcCalls.filter((r) => r.type === "resume_session")).toHaveLength(1);
   });
 });

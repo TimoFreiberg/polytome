@@ -97,6 +97,7 @@ async function start() {
                   pane={pane}
                   api={api}
                   active={opts?.active}
+                  autoResumeSeq={opts?.autoResumeSeq}
                 />
               )}
             />

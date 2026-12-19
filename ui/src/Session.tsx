@@ -39,6 +39,7 @@ export function SessionPane(p: {
   pane: Pane;
   api: () => StripActions;
   active?: () => boolean;
+  autoResumeSeq?: () => number;
 }) {
   const c = p.client,
     session_key = p.id;
@@ -98,7 +99,6 @@ export function SessionPane(p: {
     [overviewOpen, setOverviewOpen] = createSignal(false),
     [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal(""),
-    [autoResumeAttempted, setAutoResumeAttempted] = createSignal(false),
     [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]),
     [dropOverlay, setDropOverlay] = createSignal(false);
   let composerDropHandler: ((e: DragEvent) => Promise<void>) | null = null;
@@ -348,26 +348,22 @@ export function SessionPane(p: {
     }
   }
 
-  let sawStopping = false;
+  let handledAutoResumeSeq = 0;
   createEffect(() => {
     if (p.pane.kind !== "conversation" || session_key.startsWith("new:")) return;
+    const seq = p.autoResumeSeq?.() ?? 0;
+    if (!seq || seq === handledAutoResumeSeq) return;
     const summary = c.summary(session_key);
     if (!summary) return;
-    if (summary.lifecycle === "stopping") {
-      sawStopping = true;
-      return;
-    }
+    handledAutoResumeSeq = seq;
     if (summary.lifecycle !== "stopped") return;
     if (
-      sawStopping ||
-      autoResumeAttempted() ||
       resuming() ||
       !c.resume ||
       c.archived().some((a) => a.id === session_key)
     ) {
       return;
     }
-    setAutoResumeAttempted(true);
     void resumeStopped();
   });
   return (
@@ -469,11 +465,7 @@ export function SessionPane(p: {
               <Show when={stopped()}>
                 <div class="stopped-banner">
                   <Show
-                    when={
-                      resumeError() ||
-                      !c.resume ||
-                      (!resuming() && !autoResumeAttempted())
-                    }
+                    when={!resuming()}
                     fallback={<span>Starting session…</span>}
                   >
                     <span>Session stopped</span>

@@ -165,13 +165,18 @@ export function Shell(p: {
     session: Session,
     pane: Pane,
     api: () => StripActions,
-    opts?: { active?: () => boolean },
+    opts?: { active?: () => boolean; autoResumeSeq?: () => number },
   ) => JSX.Element;
 }) {
   const c = p.client,
     asyncArchiveFailures = new Map<string, string>(),
     [id, choose] = createSignal(local("last", "")),
-    [fold, setFold] = createSignal(local<string[]>("fold", [])),
+    [autoResumeIntent, setAutoResumeIntent] = createSignal<{
+      id: string;
+      seq: number;
+    } | null>(null);
+  let autoResumeSeq = 0;
+  const [fold, setFold] = createSignal(local<string[]>("fold", [])),
     [side, toggle] = createSignal(true),
     [fontSizePx, setFontSizePx] = createSignal(
       clampFontSizePx(local<number>("font-size-px", DEFAULT_FONT_SIZE_PX)),
@@ -895,7 +900,7 @@ export function Shell(p: {
     }
     setSelected([]);
     setAnchor(x.id);
-    go(x.id);
+    go(x.id, { autoResume: true });
   }
   function onSessionContextMenu(e: MouseEvent, x: Session) {
     e.preventDefault();
@@ -912,7 +917,12 @@ export function Shell(p: {
       ids: targetIds,
     });
   }
-  function go(next: string) {
+  function go(next: string, opts?: { autoResume?: boolean }) {
+    if (opts?.autoResume && next) {
+      setAutoResumeIntent({ id: next, seq: ++autoResumeSeq });
+    } else {
+      setAutoResumeIntent(null);
+    }
     pushHistory(next, current()?.id);
     choose(next);
     persist("last", next);
@@ -932,6 +942,7 @@ export function Shell(p: {
     const k = navTargetIndex(step);
     if (k < 0) return;
     const target = stack[k];
+    setAutoResumeIntent(null);
     setNavIndex(k);
     choose(target);
     persist("last", target);
@@ -1419,7 +1430,7 @@ export function Shell(p: {
     ) {
       e.preventDefault();
       const target = visibleSessions()[Number(e.code.slice(5)) - 1];
-      if (target) go(target.id);
+      if (target) go(target.id, { autoResume: true });
       return;
     }
     const inEditable = isEditableTarget(e.target);
@@ -1843,7 +1854,7 @@ export function Shell(p: {
           idx < 0
             ? list[list.length - 1]
             : list[(idx - 1 + list.length) % list.length];
-        if (target && target.id !== x.id) go(target.id);
+        if (target && target.id !== x.id) go(target.id, { autoResume: true });
       },
       nextSession: () => {
         const x = current();
@@ -1853,7 +1864,7 @@ export function Shell(p: {
         const idx = list.findIndex((r) => r.id === x.id);
         const target =
           idx < 0 ? list[0] : list[(idx + 1) % list.length];
-        if (target && target.id !== x.id) go(target.id);
+        if (target && target.id !== x.id) go(target.id, { autoResume: true });
       },
       nextWaiting: () => {
         const x = current();
@@ -2342,7 +2353,13 @@ export function Shell(p: {
             client={c}
             register={(a) => (api = a)}
             renderPane={(pane, opts) =>
-              p.render(current()!, pane, () => api, opts)
+              p.render(current()!, pane, () => api, {
+                ...opts,
+                autoResumeSeq: () => {
+                  const intent = autoResumeIntent();
+                  return intent && intent.id === sid ? intent.seq : 0;
+                },
+              })
             }
             onLayoutChange={setWorkbenchLayout}
             onRecentFile={(relPath) =>
@@ -2399,7 +2416,7 @@ export function Shell(p: {
           }
           recentFiles={recentFilesForSession(current())}
           searchConversations={c.searchConversations}
-          onSelectSession={(id) => go(id)}
+          onSelectSession={(id) => go(id, { autoResume: true })}
           onResumeHistory={(entry) => void resumeHistory(entry)}
           onOpenFile={(relPath, opts) =>
             api?.openFile(relPath, { pin: opts?.pin })
@@ -2929,7 +2946,9 @@ export function Shell(p: {
                       classList={{ chosen: rowIdx() === modalKbdIdx() }}
                       onMouseEnter={() => setModalKbdIdx(rowIdx())}
                       onClick={() =>
-                        modal() === "Archive" ? restore(x.id) : go(x.id)
+                        modal() === "Archive"
+                          ? restore(x.id)
+                          : go(x.id, { autoResume: true })
                       }
                     >
                       {modal() === "Archive" ? <ArchiveRestore /> : null}

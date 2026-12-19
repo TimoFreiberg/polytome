@@ -3317,7 +3317,6 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .turn-edits-toggle:hover { color: var(--fg); }
 .turn-edits-toggle svg.lucide { width: 14px; height: 14px; color: var(--mut); flex: none; }
 .turn-edits-summary { font-weight: 500; }
-.turn-edits-note { font-size: 11.5px; }
 .turn-edits-wc-btn { flex: none; padding: 3px 8px; font-size: 11.5px; border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line)); border-radius: var(--radius); background: color-mix(in srgb, var(--gold) 10%, var(--bg)); color: var(--fg); white-space: nowrap; }
 .turn-edits-wc-btn:hover { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 18%, var(--bg)); }
 .turn-edits-list { list-style: none; margin: 0; padding: 6px 10px 8px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
