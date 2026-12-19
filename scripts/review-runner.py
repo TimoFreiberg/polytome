@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -786,7 +787,10 @@ def build_review_brief(
         "Codex (spacing/padding rhythm, alignment, truncation, border noise, visual "
         "hierarchy, empty states, narrow-width legibility) — a 1:1 copy is not required, "
         "but high visual craft is.\n"
-        "4. Leave the isolated review workspace clean (do not modify tracked or untracked files).\n"
+        "4. Leave the isolated review workspace clean (do not modify tracked or untracked files). "
+        "Create any temporary copies, Cargo target directories, or screenshots under `$TMPDIR` "
+        "(which the review runner automatically deletes when this review exits) and avoid leaving "
+        "large build artifacts outside `$TMPDIR`.\n"
         "5. Do NOT edit REVIEW_REQUESTS.md or REVIEW_FINDINGS.md directly.\n"
         "6. Return ONLY a JSON object matching the required output schema "
         f"({schema_path.name}):\n"
@@ -1346,52 +1350,61 @@ def process_request(
 
         Returns (returncode, stdout, stderr, timed_out, group_gone, pgid, spawn_error).
         """
+        attempt_tmpdir = tempfile.mkdtemp(prefix=f"pt-review-{req_id}-")
+        attempt_env = env.copy()
+        attempt_env["TMPDIR"] = attempt_tmpdir
+        attempt_env["TEMP"] = attempt_tmpdir
+        attempt_env["TMP"] = attempt_tmpdir
+        attempt_env.setdefault("CARGO_INCREMENTAL", "0")
         try:
-            proc = subprocess.Popen(
-                run_argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-                cwd=str(workdir),
-                start_new_session=True,
-            )
-        except OSError as exc:
-            return None, "", "", False, True, -1, str(exc)
+            try:
+                proc = subprocess.Popen(
+                    run_argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=attempt_env,
+                    cwd=str(workdir),
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return None, "", "", False, True, -1, str(exc)
 
-        try:
-            pgid = os.getpgid(proc.pid)
-        except OSError:
-            pgid = proc.pid
-        inflight_record["pid"] = proc.pid
-        inflight_record["pgid"] = pgid
-        atomic_write_json(inflight_path, inflight_record)
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = proc.pid
+            inflight_record["pid"] = proc.pid
+            inflight_record["pgid"] = pgid
+            atomic_write_json(inflight_path, inflight_record)
 
-        timed_out = False
-        group_gone = True
-        w_stdout = ""
-        w_stderr = ""
-        term_grace = min(2.0, max(0.2, args.worker_timeout * 0.5))
-        try:
-            w_stdout, w_stderr = proc.communicate(input=brief, timeout=args.worker_timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            group_gone = terminate_process_group(proc, pgid=pgid, term_grace=term_grace)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            return None, w_stdout, w_stderr, True, group_gone, pgid, ""
+            timed_out = False
+            group_gone = True
+            w_stdout = ""
+            w_stderr = ""
+            term_grace = min(2.0, max(0.2, args.worker_timeout * 0.5))
+            try:
+                w_stdout, w_stderr = proc.communicate(input=brief, timeout=args.worker_timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                group_gone = terminate_process_group(proc, pgid=pgid, term_grace=term_grace)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                return None, w_stdout, w_stderr, True, group_gone, pgid, ""
 
-        if _is_pgid_alive(pgid):
-            group_gone = terminate_process_group(proc, pgid=pgid, term_grace=term_grace)
-            if not group_gone:
-                return proc.returncode, w_stdout, w_stderr, False, False, pgid, ""
+            if _is_pgid_alive(pgid):
+                group_gone = terminate_process_group(proc, pgid=pgid, term_grace=term_grace)
+                if not group_gone:
+                    return proc.returncode, w_stdout, w_stderr, False, False, pgid, ""
 
-        return proc.returncode, w_stdout, w_stderr, False, True, pgid, ""
+            return proc.returncode, w_stdout, w_stderr, False, True, pgid, ""
+        finally:
+            shutil.rmtree(attempt_tmpdir, ignore_errors=True)
 
     use_fallback = False
     stdout_is_result_json = False
