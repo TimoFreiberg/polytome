@@ -1093,6 +1093,11 @@ export type BridgeEvent =
       queued_inputs: QueuedInputPreview[];
     }
   | {
+      type: "session_queue_updated";
+      session_key: SessionKey;
+      queued_inputs: QueuedInputPreview[];
+    }
+  | {
       type: "session_transcript_appended";
       session_key: SessionKey;
       items: TranscriptItem[];

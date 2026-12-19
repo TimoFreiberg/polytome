@@ -758,6 +758,7 @@ pub struct SessionReducer {
     cwd_stack: Vec<String>,
     subagent_cwds: HashMap<String, Vec<String>>,
     subagent_parent_turns: HashMap<String, (u64, Option<String>)>,
+    removed_queue_item_ids: HashSet<String>,
 }
 
 // ============================================================================
@@ -1745,6 +1746,7 @@ impl SessionReducer {
             cwd_stack,
             subagent_cwds: HashMap::new(),
             subagent_parent_turns: HashMap::new(),
+            removed_queue_item_ids: HashSet::new(),
         }
     }
 
@@ -2629,6 +2631,7 @@ impl SessionReducer {
         self.catalog_refresh_requested = false;
 
         self.sync = Some(sync_value.clone());
+        self.removed_queue_item_ids.clear();
         self.state = Some(state_value.clone());
         self.catalog = Some(catalog_value);
         self.jobs = jobs;
@@ -2840,6 +2843,72 @@ impl SessionReducer {
             fyi_updates: self.fyi_updates(),
             queued_inputs: self.queued_inputs(),
         }]
+    }
+
+    fn queue_updated_events(&self) -> Vec<BridgeEvent> {
+        if let Some(turn_id) = self.slots.iter().rev().find_map(|slot| match slot {
+            TranscriptSlot::Turn(id) => Some(id.clone()),
+            _ => None,
+        }) {
+            self.turn_delta_events(&turn_id)
+        } else {
+            vec![BridgeEvent::SessionQueueUpdated {
+                session_key: self.metadata.session_key.clone(),
+                queued_inputs: self.queued_inputs(),
+            }]
+        }
+    }
+
+    fn advance_queue_revision(&mut self, revision: &str) -> bool {
+        let Some(sync) = self.sync.as_mut() else {
+            return false;
+        };
+        let is_current_or_newer = match (
+            sync.queue.revision.parse::<u64>().ok(),
+            revision.parse::<u64>().ok(),
+        ) {
+            (Some(cur), Some(next)) => next >= cur,
+            _ => !revision.is_empty(),
+        };
+        if is_current_or_newer {
+            sync.queue.revision = revision.to_string();
+        }
+        is_current_or_newer
+    }
+
+    fn upsert_queued_item(&mut self, item: pt_wire::PublicQueuedInputV1) {
+        if self.removed_queue_item_ids.contains(&item.queue_item_id) {
+            return;
+        }
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        if let Some(existing) = sync
+            .queue
+            .items
+            .iter_mut()
+            .find(|entry| entry.queue_item_id == item.queue_item_id)
+        {
+            if existing.content_preview.is_empty() && !item.content_preview.is_empty() {
+                existing.content_preview = item.content_preview;
+            }
+            if existing.image_count == 0 && item.image_count > 0 {
+                existing.image_count = item.image_count;
+            }
+            return;
+        }
+        sync.queue.items.push(item);
+    }
+
+    fn remove_queued_items(&mut self, item_ids: &[String]) {
+        for id in item_ids {
+            self.removed_queue_item_ids.insert(id.clone());
+        }
+        if let Some(sync) = self.sync.as_mut() {
+            sync.queue
+                .items
+                .retain(|item| !item_ids.iter().any(|id| id == &item.queue_item_id));
+        }
     }
 
     fn header_updated_event(&self) -> Vec<BridgeEvent> {
@@ -3230,6 +3299,13 @@ impl SessionReducer {
                 }
             }
             SyncRecordKindV1::PromptAccepted(body) => {
+                if self
+                    .sync
+                    .as_ref()
+                    .is_some_and(|sync| sync.queue.items.iter().any(|i| i.queue_item_id == body.prompt_id))
+                {
+                    self.remove_queued_items(std::slice::from_ref(&body.prompt_id));
+                }
                 for id in self.finalize_inactive_turns(Some(&body.prompt_id)) {
                     events.extend(self.turn_delta_events(&id));
                 }
@@ -3240,39 +3316,29 @@ impl SessionReducer {
                 events.extend(self.turn_delta_events(&body.prompt_id));
             }
             SyncRecordKindV1::PromptQueued(body) => {
-                if let Some(sync) = self.sync.as_mut() {
-                    if let Some(item) = &body.item {
-                        sync.queue.items.push(item.clone());
-                    } else {
-                        sync.queue.items.push(pt_wire::PublicQueuedInputV1 {
-                            queue_item_id: body.queue_item_id.clone(),
-                            content_preview: String::new(),
-                            image_count: 0,
-                            unknown_fields: BTreeMap::new(),
-                        });
-                    }
-                }
+                let item = body.item.clone().unwrap_or_else(|| pt_wire::PublicQueuedInputV1 {
+                    queue_item_id: body.queue_item_id.clone(),
+                    content_preview: String::new(),
+                    image_count: 0,
+                    unknown_fields: BTreeMap::new(),
+                });
+                self.upsert_queued_item(item);
+                events.extend(self.queue_updated_events());
             }
             SyncRecordKindV1::QueueChanged(body) => {
-                if let Some(sync) = self.sync.as_mut() {
-                    sync.queue.revision = body.queue_revision.clone();
-                    if body.size == 0 {
-                        sync.queue.items.clear();
+                let current_or_newer = self.advance_queue_revision(&body.queue_revision);
+                if current_or_newer && body.size == 0 {
+                    if let Some(sync) = self.sync.as_mut() {
+                        for item in sync.queue.items.drain(..) {
+                            self.removed_queue_item_ids.insert(item.queue_item_id);
+                        }
                     }
                 }
-                if let Some(turn_id) = self.slots.iter().rev().find_map(|slot| match slot {
-                    TranscriptSlot::Turn(id) => Some(id.clone()),
-                    _ => None,
-                }) {
-                    events.extend(self.turn_delta_events(&turn_id));
-                }
+                events.extend(self.queue_updated_events());
             }
             SyncRecordKindV1::QueueItemRemoved(body) => {
-                if let Some(sync) = self.sync.as_mut() {
-                    sync.queue
-                        .items
-                        .retain(|item| item.queue_item_id != body.queue_item_id);
-                }
+                self.remove_queued_items(std::slice::from_ref(&body.queue_item_id));
+                events.extend(self.queue_updated_events());
             }
             SyncRecordKindV1::HistoryAppended(_) => {}
             SyncRecordKindV1::HistoryRewritten(body) => {
@@ -3757,6 +3823,39 @@ impl SessionReducer {
                     self.last_error = Some(event.reason.clone());
                     self.live_turn_in_flight = false;
                     events.extend(self.turn_delta_events(&event.prompt_id));
+                }
+            }
+            DaemonEvent::PendingTurnInputQueued(event) => {
+                if event.subagent_handle.is_none() {
+                    self.advance_queue_revision(&event.queue_revision.to_string());
+                    self.upsert_queued_item(pt_wire::PublicQueuedInputV1 {
+                        queue_item_id: event.item_id.clone(),
+                        content_preview: event.content.clone(),
+                        image_count: event.images.len() as u32,
+                        unknown_fields: BTreeMap::new(),
+                    });
+                    events.extend(self.queue_updated_events());
+                }
+            }
+            DaemonEvent::PendingTurnInputDequeued(event) => {
+                if event.subagent_handle.is_none() {
+                    self.advance_queue_revision(&event.queue_revision.to_string());
+                    self.remove_queued_items(std::slice::from_ref(&event.item_id));
+                    events.extend(self.queue_updated_events());
+                }
+            }
+            DaemonEvent::PendingTurnInputDrained(event) => {
+                if event.subagent_handle.is_none() {
+                    self.advance_queue_revision(&event.queue_revision.to_string());
+                    self.remove_queued_items(&event.item_ids);
+                    events.extend(self.queue_updated_events());
+                }
+            }
+            DaemonEvent::PendingTurnInputDiscarded(event) => {
+                if event.subagent_handle.is_none() {
+                    self.advance_queue_revision(&event.queue_revision.to_string());
+                    self.remove_queued_items(&event.item_ids);
+                    events.extend(self.queue_updated_events());
                 }
             }
             DaemonEvent::ModelError(event) => {

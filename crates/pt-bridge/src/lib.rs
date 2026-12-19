@@ -1824,6 +1824,10 @@ pub enum BridgeEvent {
         fyi_updates: Vec<String>,
         queued_inputs: Vec<QueuedInputPreview>,
     },
+    SessionQueueUpdated {
+        session_key: SessionKey,
+        queued_inputs: Vec<QueuedInputPreview>,
+    },
     SessionTranscriptAppended {
         session_key: SessionKey,
         items: Vec<TranscriptItem>,

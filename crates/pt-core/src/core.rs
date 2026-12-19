@@ -249,6 +249,7 @@ fn event_session_key(event: &BridgeEvent) -> Option<&str> {
         | BridgeEvent::SessionHeaderUpdated { session_key, .. }
         | BridgeEvent::SessionCatalogUpdated { session_key, .. }
         | BridgeEvent::SessionTurnDelta { session_key, .. }
+        | BridgeEvent::SessionQueueUpdated { session_key, .. }
         | BridgeEvent::SessionTranscriptAppended { session_key, .. }
         | BridgeEvent::SessionInterrogativesUpdated { session_key, .. }
         | BridgeEvent::SessionAttachedUpdated { session_key, .. }

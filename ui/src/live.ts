@@ -782,6 +782,9 @@ export async function live(): Promise<Live> {
         });
         break;
       }
+      case "session_queue_updated":
+        set(id, "queued_inputs", e.queued_inputs);
+        break;
       case "session_transcript_appended": {
         set(id, "transcript", (t) => {
           if (!isReplayAfterSnapshot) return [...t, ...e.items];
