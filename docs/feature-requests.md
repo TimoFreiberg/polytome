@@ -249,3 +249,27 @@ Captured 19 December 2026. Reference baselines inspected locally (read-only):
   2. **Render Markdown:** Render `context` (and question/option descriptions where appropriate) through Polytome's sanitized Markdown renderer (`MarkdownView` / `marked` + `DOMPurify`) instead of plain text.
   3. **Stronger answer button highlighting:** Make selected `.option` answer buttons stand out much more clearly (stronger border, background tint, and/or check/accent indicator) so chosen options are unmistakable at a glance.
   4. **Auto-growing free-response field:** Auto-resize the free-response `<textarea>` (`style.css:724`) as the user types (up to a sensible max-height) instead of staying fixed at `min-height: 84px`.
+
+### 25. `Cmd+W` closes active tab or transcript instead of the entire app
+- **Request:** Pressing `Cmd+W` currently closes the entire `Polytome.app` window. It should close the selected right-sidebar tab if one is open; if no right-sidebar tab is open (only the transcript is visible), close the active transcript and navigate to the new-session draft view for that project (matching Codex).
+- **Current Polytome:** `crates/pt-tauri/src/main.rs:90` includes `&PredefinedMenuItem::close_window(app, None)?` in the macOS Window menu, which intercepts `Cmd+W` natively before the webview receives it (unlike `Cmd+P`, which was explicitly omitted on `:51`). `ui/src/keys.ts` has no `closeTab` binding yet.
+- **Implementation direction:**
+  - Remove `PredefinedMenuItem::close_window(app, None)` from `build_app_menu` in `crates/pt-tauri/src/main.rs` (just like `File -> Print` was omitted for `Cmd+P`).
+  - Register `closeTab` (`Cmd+W`) in `ui/src/keys.ts` and handle it in `Workbench.tsx` / `Shell.tsx`: if the right sidebar is open with an active tab, close that tab (`onCloseTab`); otherwise, if a live/stopped session transcript is open, switch to a new-session draft for the same project.
+
+### 26. Fix ghost second `"Comment"` popup when clicking transcript to clear text selection
+- **Request:** After selecting text in the transcript (showing the `.pin` comment button), clicking once in the transcript to clear the selection pops up a *second* comment button next to the click, requiring a second click to dismiss it. That second appearance must not happen.
+- **Current Polytome:** `ui/src/point.tsx:182-189` listens to `window` `mouseup` and reads `getSelection().toString()` synchronously; when clicking inside an existing selection to clear it, WebKit fires `mouseup` before collapsing the selection, causing `select()` to call `pop(..., e.clientX, e.clientY, false)` a second time.
+- **Implementation direction:** Defer selection inspection on `mouseup` by one microtask/frame (`requestAnimationFrame` or `setTimeout(..., 0)`), verify `!sel.isCollapsed && sel.toString().trim().length > 0`, and dismiss `.pin` cleanly on `mousedown` outside `.pin` / `selectionchange` when the selection collapses.
+
+### 27. Composer `@` reference autocompletion (`@skill:`, `@m:`, `@mg:`, `@a:`, etc.)
+- **Request:** Autocomplete Polytoken `@` references in the composer (not just `@path/to/file`).
+- **Polytoken contract ([Prompting and Input](https://docs.polytoken.dev/using-polytoken/prompting-and-input)):**
+  - Files: `@path/to/file`, `@./path`, `@../path`, `@~/path`, `@/path`
+  - Skills: `@skill:<name>` (short form: `@s:<name>`)
+  - Subagents: `@subagent:<name>` (short form: `@a:<name>`)
+  - Models: `@model:<name>` (short form: `@m:<name>`)
+  - Model groups: `@modelgroup:<name>` (short form: `@mg:<name>`)
+  - Case-insensitive fuzzy matching in the completion popup above the composer.
+- **Current Polytome:** `ui/src/Composer.tsx:1320-1410` handles slash commands and file-path `@` completion, but does not offer `@skill:`/`@s:`, `@subagent:`/`@a:`, `@model:`/`@m:`, or `@modelgroup:`/`@mg:` completions.
+- **Implementation direction:** Feed skills, subagents, models, and model groups from the session catalog / boot state (`pt-bridge` `SessionCatalogState` + model list) into the `@` completion menu in `Composer.tsx`, supporting both full prefixes (`@skill:`, `@subagent:`, `@model:`, `@modelgroup:`) and short prefixes (`@s:`, `@a:`, `@m:`, `@mg:`) as well as bare `@<query>` fuzzy matching across categories.
