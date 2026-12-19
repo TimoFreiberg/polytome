@@ -269,6 +269,10 @@ small svg.lucide {
   padding: 22px clamp(16px, 4%, 48px) 44px;
   overflow-anchor: none;
 }
+.thread:focus,
+.thread:focus-visible {
+  outline: none;
+}
 .scroll {
   overflow: auto;
   scrollbar-width: thin;

@@ -78,6 +78,9 @@ async function setupH5Mock(
   let emit!: (ev: Record<string, unknown>) => void;
   let currentTurns = [...opts.turns];
   let hasOlder = !!opts.hasOlderHistory;
+  let inFlight = !!opts.turnInFlight;
+  let queueSeq = 0;
+  const sentPrompts: Array<{ text: string; disposition: string }> = [];
 
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     emit = (ev) => ws.send(JSON.stringify({ event: ev }));
@@ -142,6 +145,15 @@ async function setupH5Mock(
         };
       } else if (req.type === "session_evidence") {
         data = { session_key: "local:h5", entries: [] };
+      } else if (req.type === "send_prompt") {
+        const disposition = inFlight ? "queued" : "accepted";
+        queueSeq += 1;
+        sentPrompts.push({ text: String(req.text ?? ""), disposition });
+        data = {
+          client_draft_id: req.client_draft_id,
+          disposition,
+          queue_item_id: disposition === "queued" ? `q-${queueSeq}` : null,
+        };
       }
       ws.send(JSON.stringify({ id, res: { ok: true, data } }));
     });
@@ -149,6 +161,10 @@ async function setupH5Mock(
 
   return {
     emit: (ev: Record<string, unknown>) => emit(ev),
+    setTurnInFlight: (next: boolean) => {
+      inFlight = next;
+    },
+    sentPrompts,
   };
 }
 
@@ -398,4 +414,111 @@ test("H5: ResizeObserver scroll-pinning, jump-pill threshold, history prepend st
     sessions: [makeSummary(false)],
   });
   await expect(liveTodo.locator("svg.spin")).toHaveCount(0);
+});
+
+test("FR #3: Enter submit keeps composer focused with no transcript highlight border", async ({
+  page,
+}) => {
+  const filler = "Scrollable transcript paragraph for focus check.\n\n".repeat(
+    18,
+  );
+  const liveTurn = makeTurn("t-live", "Active prompt", filler, true);
+  const mock = await setupH5Mock(page, {
+    turns: [
+      makeTurn("t-1", "First prompt", filler),
+      makeTurn("t-2", "Second prompt", filler),
+      liveTurn,
+    ],
+    turnInFlight: true,
+  });
+
+  await page.setViewportSize({ width: 1100, height: 680 });
+  await page.goto("/?pt_token=test");
+
+  const thread = page.locator('[data-pane="chat"] .thread');
+  const composer = page.locator("[data-composer]");
+  await expect(page.locator('[data-turn="t-live"]')).toBeVisible();
+
+  const readThreadOutline = () =>
+    thread.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: cs.outlineWidth,
+        matchesFocusVisible: el.matches(":focus-visible"),
+      };
+    });
+
+  // 1. Busy/queued session: scroll up, send via Enter -> resumes follow, keeps composer focused, no border on .thread.
+  await thread.evaluate((el) => {
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 260);
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(page.locator("[data-jump-latest]")).toBeVisible();
+
+  await composer.click();
+  await expect(composer).toBeFocused();
+  await page.keyboard.type("Queued follow-up");
+  await page.keyboard.press("Enter");
+
+  await expect.poll(() => mock.sentPrompts.length).toBe(1);
+  expect(mock.sentPrompts[0]).toEqual({
+    text: "Queued follow-up",
+    disposition: "queued",
+  });
+  await expect(page.locator("[data-jump-latest]")).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  await expect(thread).not.toBeFocused();
+  expect((await readThreadOutline()).outlineStyle).toBe("none");
+
+  // 2. Idle session: scroll up, send via Enter -> resumes follow, keeps composer focused, no border on .thread.
+  mock.setTurnInFlight(false);
+  mock.emit({
+    type: "session_turn_delta",
+    session_key: "local:h5",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: makeTurn("t-live", "Active prompt", filler, false),
+  });
+  mock.emit({
+    type: "sessions_updated",
+    sessions: [makeSummary(false)],
+  });
+
+  await thread.evaluate((el) => {
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 260);
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(page.locator("[data-jump-latest]")).toBeVisible();
+
+  await composer.click();
+  await expect(composer).toBeFocused();
+  await page.keyboard.type("Idle follow-up");
+  await page.keyboard.press("Enter");
+
+  await expect.poll(() => mock.sentPrompts.length).toBe(2);
+  expect(mock.sentPrompts[1]).toEqual({
+    text: "Idle follow-up",
+    disposition: "accepted",
+  });
+  await expect(page.locator("[data-jump-latest]")).toHaveCount(0);
+  await expect(composer).toBeFocused();
+  await expect(thread).not.toBeFocused();
+  expect((await readThreadOutline()).outlineStyle).toBe("none");
+
+  // 3. Clicking the transcript or using Jump-to-latest pill leaves no outline on .thread.
+  await thread.click({ position: { x: 40, y: 40 } });
+  expect((await readThreadOutline()).outlineStyle).toBe("none");
+
+  await thread.evaluate((el) => {
+    el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 260);
+    el.dispatchEvent(new Event("scroll"));
+  });
+  const jumpPill = page.locator("[data-jump-latest]");
+  await expect(jumpPill).toBeVisible();
+  await jumpPill.focus();
+  await page.keyboard.press("Enter");
+  await expect(jumpPill).toHaveCount(0);
+  await expect(thread).toBeFocused();
+  expect((await readThreadOutline()).outlineStyle).toBe("none");
 });

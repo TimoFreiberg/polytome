@@ -2352,12 +2352,17 @@ export function Transcript(p: {
     persistScroll();
   }
 
-  function jumpToLatest() {
+  function resumeFollow() {
     if (!el) return;
     lockedRestoreTop = null;
     follow = true;
     pinToBottom();
     updateActiveMinimapTurn();
+  }
+
+  function jumpToLatest() {
+    if (!el) return;
+    resumeFollow();
     el.focus({ preventScroll: true });
   }
 
@@ -2876,7 +2881,7 @@ export function Transcript(p: {
     const onResumeFollow = (ev: Event) => {
       const detail = (ev as CustomEvent<{ session_key?: string }>).detail;
       if (detail?.session_key && detail.session_key !== p.sessionKey) return;
-      jumpToLatest();
+      resumeFollow();
     };
     window.addEventListener("pt-resume-follow", onResumeFollow);
     const onPrepareHistoryPrepend = (ev: Event) => {
