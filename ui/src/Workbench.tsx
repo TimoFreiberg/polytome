@@ -71,6 +71,7 @@ export type WorkbenchActions = {
   }) => void;
   pinTab: (tabId: string) => void;
   pinActiveTab: () => void;
+  closeTab: (tabId: string) => void;
   closeActiveTab: () => boolean;
   reopenClosedTab: () => boolean;
   action: (a: Action) => void;
@@ -1005,6 +1006,7 @@ export function Workbench(p: {
       openDiff,
       pinTab,
       pinActiveTab,
+      closeTab,
       closeActiveTab,
       reopenClosedTab,
       cycleLayout,

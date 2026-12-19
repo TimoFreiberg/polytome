@@ -2595,7 +2595,14 @@ export function Document(p: DocumentProps) {
       return <div class="document muted">Unsupported file pane ({p.pane.title})</div>;
     }
     case "terminal":
-      return <TerminalPane client={p.client} view={p.view} pane={p.pane} />;
+      return (
+        <TerminalPane
+          client={p.client}
+          view={p.view}
+          pane={p.pane}
+          onClose={() => p.api?.().closeTab(p.pane.id)}
+        />
+      );
     default:
       return <Json value={p.pane} />;
   }

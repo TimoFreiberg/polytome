@@ -160,19 +160,12 @@ test("Terminal tab: ⌘J round-trip, workspaces switcher, resize, session persis
     await typeInTerminal(page, "printf 'HELLO_T2_OK\\n'");
     await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("HELLO_T2_OK");
 
-    // 2. Verify .workspaces/* quick-switch dropdown works and switches cwd.
-    const cwdSelect = page.locator("[data-terminal-cwd-select]");
-    await expect(cwdSelect.locator('option[value=".workspaces/a"]')).toHaveCount(1, { timeout: 10_000 });
-    await cwdSelect.selectOption(".workspaces/a");
-    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
-    await typeInTerminal(page, "pwd");
-    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain(".workspaces/a");
-
-    // Switch back to repo root and re-print marker for persistence & screenshots.
-    await cwdSelect.selectOption("");
-    await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
+    // 2. Verify no .term-cwd-select dropdown is rendered and shell starts at repo root.
+    await expect(page.locator(".term-cwd-select, [data-terminal-cwd-select]")).toHaveCount(0);
     const alphaTermId = await pane.getAttribute("data-terminal-id");
     expect(alphaTermId).toBeTruthy();
+    await typeInTerminal(page, "pwd");
+    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain(repo.repoDir);
     await typeInTerminal(page, "printf 'HELLO_T2_OK\\n'");
     await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("HELLO_T2_OK");
 
@@ -225,7 +218,7 @@ test("Terminal tab: ⌘J round-trip, workspaces switcher, resize, session persis
     await typeInTerminal(page, "printf 'AFTER_BURST_OK\\n'");
     await expect.poll(() => terminalText(page), { timeout: 15_000 }).toContain("AFTER_BURST_OK");
 
-    // 6. Archive Alpha -> PTY is killed -> Undo restore -> "Terminal closed" is shown cleanly -> Restart works.
+    // 6. Archive Alpha -> PTY is killed -> Undo restore -> re-opening Terminal spawns a fresh PTY, and `exit` closes the tab.
     await alphaRow.hover();
     const archiveBtn = page.getByTitle("Archive Alpha");
     await archiveBtn.click();
@@ -239,14 +232,18 @@ test("Terminal tab: ⌘J round-trip, workspaces switcher, resize, session persis
     await undoBtn.click();
     await expect(alphaRow).toBeVisible({ timeout: 15_000 });
     await alphaRow.locator("button.fill").click();
+    if ((await pane.count()) === 0) {
+      await page.keyboard.press("Meta+j");
+    }
     await expect(pane).toBeVisible();
-    await expect(pane).toHaveAttribute("data-terminal-status", "closed", { timeout: 15_000 });
-    await expect(page.locator("[data-terminal-closed]")).toContainText("Terminal closed");
-
-    // Restart after restore spawns a new live PTY.
-    await page.locator("[data-terminal-restart]").click();
     await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
     expect(await pane.getAttribute("data-terminal-id")).not.toBe(alphaTermId);
+    await expect(page.locator("[data-terminal-closed]")).toHaveCount(0);
+
+    // Exiting the shell cleanly closes the terminal tab and hides the right sidebar.
+    await typeInTerminal(page, "exit");
+    await expect(page.locator("[data-terminal-pane]")).toHaveCount(0, { timeout: 15_000 });
+    await expect(page.locator("[data-right-sidebar]")).toHaveCount(0, { timeout: 15_000 });
     expect(pageErrors).toEqual([]);
   } finally {
     stopChild(host);
@@ -511,4 +508,248 @@ test("Terminal hardening (H2): reload reattach with scrollback, overflow banner,
     await repo?.cleanup();
     await rm(runtimeDir, { recursive: true, force: true });
   }
+});
+
+test("FR #6 & FR #7: no cwd dropdown, PTY closed frame disposes and closes tab, reopen spawns fresh PTY", async ({
+  page,
+}) => {
+  const createCalls: Array<Record<string, unknown>> = [];
+  const streamIds = new Map<string, number>();
+  let nextTermSeq = 0;
+  let sendStreamFrame: ((streamName: string, frame: Record<string, unknown>) => void) | null = null;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    sendStreamFrame = (streamName, frame) => {
+      const streamId = streamIds.get(streamName);
+      if (streamId === undefined) {
+        throw new Error(`No active subscription for stream ${streamName}`);
+      }
+      ws.send(JSON.stringify({ stream_id: streamId, frame }));
+    };
+
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub) {
+        streamIds.set(parsed.stream_sub.stream, parsed.stream_sub.id);
+        return;
+      }
+      if (parsed.stream_unsub) {
+        for (const [name, id] of streamIds.entries()) {
+          if (id === parsed.stream_unsub.id) streamIds.delete(name);
+        }
+        return;
+      }
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-term",
+              host_id: "local",
+              session_id: "sess-term",
+              title: "Terminal Test",
+              project_path: "/tmp/term-repo",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-19T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/term-repo",
+            cwd: "/tmp/term-repo",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: {
+            jobs: [],
+            todos: [],
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = { terminals: [] };
+      } else if (req.type === "terminal_create") {
+        createCalls.push(req);
+        nextTermSeq += 1;
+        const terminalId = `term-${nextTermSeq}`;
+        const streamName = `term-stream-${nextTermSeq}`;
+        data = {
+          terminal_id: terminalId,
+          stream_name: streamName,
+          cwd: "/tmp/term-repo",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_close" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "get_workbench_state") {
+        data = { open: false, layout: "hidden", active_tab_id: null, tabs: [] };
+      } else if (req.type === "save_workbench_state") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      } else if (req.type === "get_ui_prefs") {
+        data = { prefs: {} };
+      }
+
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.goto("/");
+  const row = page.locator(".session").filter({ hasText: "Terminal Test" });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  await row.locator("button.fill").click();
+
+  // Open Terminal via ⌘J.
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toBeVisible({ timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-1");
+  await expect(pane).toHaveAttribute("data-terminal-cwd", "/tmp/term-repo");
+
+  // FR #6: No .term-cwd-select dropdown is rendered, and terminal_create did not pass a cwd override.
+  await expect(page.locator(".term-cwd-select, [data-terminal-cwd-select]")).toHaveCount(0);
+  expect(createCalls).toHaveLength(1);
+  expect(createCalls[0].cwd).toBeUndefined();
+
+  // Wait until the stream subscription for term-stream-1 is registered.
+  await expect.poll(() => streamIds.has("term-stream-1"), { timeout: 5_000 }).toBe(true);
+
+  // FR #7: Emit a PTY closed frame -> terminal entry is disposed and tab closes immediately (hiding right sidebar).
+  sendStreamFrame!("term-stream-1", { kind: "closed", seq: 1, reason: "eof" });
+  await expect(page.locator("[data-terminal-closed]")).toHaveCount(0);
+  await expect(pane).toHaveCount(0, { timeout: 5_000 });
+  await expect(page.locator("[data-right-sidebar]")).toHaveCount(0, { timeout: 5_000 });
+
+  // Re-opening Terminal via ⌘J spawns a fresh PTY cleanly.
+  await page.keyboard.press("Meta+j");
+  await expect(pane).toBeVisible({ timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-2");
+  expect(createCalls).toHaveLength(2);
+});
+
+test("FR #7: terminal startup error still displays error notice without closing tab", async ({
+  page,
+}) => {
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      if (req.type === "terminal_create") {
+        ws.send(
+          JSON.stringify({
+            id,
+            res: { ok: false, error: { code: "spawn_failed", message: "spawn_failed: PTY unavailable" } },
+          }),
+        );
+        return;
+      }
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-err",
+              host_id: "local",
+              session_id: "sess-err",
+              title: "Terminal Error Test",
+              project_path: "/tmp/term-repo",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-19T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/term-repo",
+            cwd: "/tmp/term-repo",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: {
+            jobs: [],
+            todos: [],
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = { terminals: [] };
+      } else if (req.type === "get_workbench_state") {
+        data = { open: false, layout: "hidden", active_tab_id: null, tabs: [] };
+      } else if (req.type === "save_workbench_state") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      } else if (req.type === "get_ui_prefs") {
+        data = { prefs: {} };
+      }
+
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.goto("/");
+  const row = page.locator(".session").filter({ hasText: "Terminal Error Test" });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  await row.locator("button.fill").click();
+
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toBeVisible({ timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-status", "error", { timeout: 10_000 });
+  await expect(page.locator("[data-terminal-error]")).toContainText("PTY unavailable");
 });

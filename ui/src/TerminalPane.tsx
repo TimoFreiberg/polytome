@@ -1,5 +1,4 @@
 import {
-  For,
   Show,
   createRoot,
   createSignal,
@@ -27,7 +26,6 @@ type TerminalStatus =
   | "idle"
   | "connecting"
   | "running"
-  | "closed"
   | "unsupported_remote"
   | "error";
 
@@ -38,16 +36,12 @@ interface SessionTerminalEntry {
   setStatus: Setter<TerminalStatus>;
   terminalId: Accessor<string | null>;
   setTerminalId: Setter<string | null>;
-  cwd: Accessor<string>;
-  setCwd: Setter<string>;
   resolvedCwd: Accessor<string>;
   setResolvedCwd: Setter<string>;
   cols: Accessor<number>;
   setCols: Setter<number>;
   rows: Accessor<number>;
   setRows: Setter<number>;
-  closedReason: Accessor<string | null>;
-  setClosedReason: Setter<string | null>;
   errorDetail: Accessor<string>;
   setErrorDetail: Setter<string>;
   overflowDropped: Accessor<number>;
@@ -56,6 +50,7 @@ interface SessionTerminalEntry {
   setClipboardNotice: Setter<string>;
   clipboardTimer: ReturnType<typeof setTimeout> | null;
   streamSub: StreamSubscription | null;
+  onClose: (() => void) | null;
   generation: number;
   client: Live;
   disposeRoot: () => void;
@@ -116,22 +111,20 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
   const entry = createRoot((disposeRoot) => {
     const [status, setStatus] = createSignal<TerminalStatus>("idle");
     const [terminalId, setTerminalId] = createSignal<string | null>(null);
-    const [cwd, setCwd] = createSignal("");
     const [resolvedCwd, setResolvedCwd] = createSignal("");
     const [cols, setCols] = createSignal(80);
     const [rows, setRows] = createSignal(24);
-    const [closedReason, setClosedReason] = createSignal<string | null>(null);
     const [errorDetail, setErrorDetail] = createSignal("");
     const [overflowDropped, setOverflowDropped] = createSignal(0);
     const [clipboardNotice, setClipboardNotice] = createSignal("");
     const handle = createTerminalHandle();
     const created: SessionTerminalEntry = {
       sessionKey, handle, status, setStatus, terminalId, setTerminalId,
-      cwd, setCwd, resolvedCwd, setResolvedCwd, cols, setCols, rows, setRows,
-      closedReason, setClosedReason, errorDetail, setErrorDetail,
+      resolvedCwd, setResolvedCwd, cols, setCols, rows, setRows,
+      errorDetail, setErrorDetail,
       overflowDropped, setOverflowDropped, clipboardNotice, setClipboardNotice,
       clipboardTimer: null,
-      streamSub: null, generation: 0, client, disposeRoot,
+      streamSub: null, onClose: null, generation: 0, client, disposeRoot,
     };
     handle.onClipboardError((message) => {
       if (created.clipboardTimer) clearTimeout(created.clipboardTimer);
@@ -161,14 +154,13 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
   return entry;
 }
 
-function deriveRelativeCwd(projectRoot: string | undefined, resolvedCwd: string): string {
-  if (!projectRoot || !resolvedCwd) return "";
-  const normalizedRoot = projectRoot.replace(/\/+$/, "");
-  if (resolvedCwd === normalizedRoot) return "";
-  if (resolvedCwd.startsWith(`${normalizedRoot}/`)) {
-    return resolvedCwd.slice(normalizedRoot.length + 1);
-  }
-  return "";
+function closeTerminalOnExit(entry: SessionTerminalEntry) {
+  entry.streamSub = null;
+  entry.setTerminalId(null);
+  const onClose = entry.onClose;
+  entry.onClose = null;
+  disposeSessionTerminal(entry.sessionKey);
+  onClose?.();
 }
 
 function applyTerminalFrame(entry: SessionTerminalEntry, gen: number, frame: StreamFrame) {
@@ -178,10 +170,7 @@ function applyTerminalFrame(entry: SessionTerminalEntry, gen: number, frame: Str
   } else if (frame.kind === "overflow") {
     entry.setOverflowDropped((prev) => prev + frame.dropped);
   } else if (frame.kind === "closed") {
-    entry.streamSub = null;
-    entry.setTerminalId(null);
-    entry.setClosedReason(frame.reason ?? "closed");
-    entry.setStatus("closed");
+    closeTerminalOnExit(entry);
   }
 }
 
@@ -208,7 +197,6 @@ function syncTerminalSize(
 
 async function startTerminal(
   entry: SessionTerminalEntry,
-  targetCwd: string,
   opts?: { clearBuffer?: boolean; attachExisting?: boolean },
 ) {
   const gen = ++entry.generation;
@@ -216,10 +204,8 @@ async function startTerminal(
   entry.streamSub?.unsubscribe();
   entry.streamSub = null;
   entry.setTerminalId(null);
-  entry.setClosedReason(null);
   entry.setErrorDetail("");
   entry.setOverflowDropped(0);
-  entry.setCwd(targetCwd);
   entry.setStatus("connecting");
   if (prevId) {
     void entry.client.call({ type: "terminal_close", terminal_id: prevId }).catch(() => {});
@@ -281,7 +267,6 @@ async function startTerminal(
             }
             entry.setTerminalId(attached.terminal.terminal_id);
             entry.setResolvedCwd(attached.terminal.cwd);
-            entry.setCwd(deriveRelativeCwd(meta.projectRoot, attached.terminal.cwd));
             entry.setCols(attached.terminal.cols);
             entry.setRows(attached.terminal.rows);
             entry.setStatus("running");
@@ -296,7 +281,7 @@ async function startTerminal(
               }
               applyTerminalFrame(entry, gen, frame);
             }
-            if (entry.status() === "running") {
+            if (entry.generation === gen && entry.status() === "running") {
               syncTerminalSize(
                 entry,
                 attached.terminal.terminal_id,
@@ -325,7 +310,6 @@ async function startTerminal(
       session_key: entry.sessionKey,
       host_id: meta.hostId,
       project_root: meta.projectRoot,
-      cwd: targetCwd || undefined,
       cols: Math.max(20, fitted.cols || 80),
       rows: Math.max(5, fitted.rows || 24),
     });
@@ -350,8 +334,7 @@ async function startTerminal(
       entry.setStatus("unsupported_remote");
       entry.setErrorDetail("Not available over SSH yet");
     } else if (msg.startsWith("session_archived")) {
-      entry.setClosedReason("session_archived");
-      entry.setStatus("closed");
+      closeTerminalOnExit(entry);
     } else {
       entry.setStatus("error");
       entry.setErrorDetail(msg);
@@ -359,49 +342,29 @@ async function startTerminal(
   }
 }
 
-export function TerminalPane(p: { client: Live; view: SessionViewSnapshot; pane: Pane }) {
+export function TerminalPane(p: {
+  client: Live;
+  view: SessionViewSnapshot;
+  pane: Pane;
+  onClose?: () => void;
+}) {
   const sessionKey = p.view.session_key;
   const entry = getOrCreateEntry(p.client, sessionKey);
-  const [workspaces, setWorkspaces] = createSignal<Array<{ name: string; relPath: string }>>([]);
   let viewportEl!: TerminalViewportEl;
 
   const isArchived = () => {
     const active = p.client.sessions().some((s) => s.id === sessionKey);
     if (active) return false;
-    return (
-      entry.closedReason() === "session_archived" ||
-      p.client.archived().some((s) => s.id === sessionKey)
-    );
+    return p.client.archived().some((s) => s.id === sessionKey);
   };
 
-  async function refreshWorkspaces() {
-    const meta = targetMeta(p.client, sessionKey);
-    if (meta.hostId && meta.hostId !== "local") return;
-    try {
-      const res = await p.client.call({
-        type: "fs_list",
-        session_key: meta.isDraft ? undefined : sessionKey,
-        host_id: meta.isDraft ? meta.hostId : undefined,
-        project_root: meta.isDraft ? meta.projectRoot : undefined,
-        rel_path: ".workspaces",
-      });
-      setWorkspaces(
-        res.entries
-          .filter((e) => e.kind === "dir")
-          .map((e) => ({ name: e.name, relPath: e.rel_path }))
-          .sort((a, b) => a.name.localeCompare(b.name)),
-      );
-    } catch {
-      setWorkspaces([]);
-    }
-  }
-
   onMount(() => {
+    const closeTab = () => p.onClose?.();
+    entry.onClose = closeTab;
     entry.handle.mount(viewportEl);
     viewportEl.__ptGetTerminalText = () => entry.handle.getText();
-    void refreshWorkspaces();
     if (entry.status() === "idle") {
-      void startTerminal(entry, entry.cwd(), { attachExisting: true });
+      void startTerminal(entry, { attachExisting: true });
     } else {
       requestAnimationFrame(() => {
         entry.handle.fit();
@@ -409,17 +372,14 @@ export function TerminalPane(p: { client: Live; view: SessionViewSnapshot; pane:
       });
     }
     onCleanup(() => {
+      if (entry.onClose === closeTab) entry.onClose = null;
       delete viewportEl.__ptGetTerminalText;
       entry.handle.unmount();
     });
   });
 
-  const onSwitchCwd = (nextCwd: string) => {
-    if (nextCwd === entry.cwd() && entry.status() === "running") return;
-    void startTerminal(entry, nextCwd, { clearBuffer: true });
-  };
   const onRestart = () => {
-    if (!isArchived()) void startTerminal(entry, entry.cwd());
+    if (!isArchived()) void startTerminal(entry);
   };
 
   return (
@@ -435,20 +395,6 @@ export function TerminalPane(p: { client: Live; view: SessionViewSnapshot; pane:
     >
       <div class="term-bar">
         <TerminalSquare />
-        <select
-          class="term-cwd-select"
-          data-terminal-cwd-select
-          aria-label="Terminal working directory"
-          value={entry.cwd()}
-          disabled={entry.status() === "unsupported_remote"}
-          onFocus={() => void refreshWorkspaces()}
-          onChange={(e) => onSwitchCwd(e.currentTarget.value)}
-        >
-          <option value="">Repo root</option>
-          <For each={workspaces()}>
-            {(ws) => <option value={ws.relPath}>.workspaces/{ws.name}</option>}
-          </For>
-        </select>
         <span class="fill" />
         <span class="term-size mono muted" data-terminal-size>
           {entry.cols()}×{entry.rows()}
@@ -504,17 +450,6 @@ export function TerminalPane(p: { client: Live; view: SessionViewSnapshot; pane:
           >
             Dismiss
           </button>
-        </div>
-      </Show>
-
-      <Show when={entry.status() === "closed"}>
-        <div class="term-banner" data-terminal-closed role="status">
-          <span>Terminal closed</span>
-          <Show when={!isArchived()}>
-            <button type="button" class="primary" data-terminal-restart onClick={onRestart}>
-              Restart
-            </button>
-          </Show>
         </div>
       </Show>
 

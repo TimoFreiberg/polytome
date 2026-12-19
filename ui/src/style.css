@@ -2435,17 +2435,6 @@ input.jj-rev-input,
   height: 13.5px;
   flex: none;
 }
-.term-cwd-select {
-  max-width: 220px;
-  min-width: 0;
-  padding: 3px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--line);
-  background: var(--box);
-  color: var(--fg);
-  font-size: 12px;
-  font-family: inherit;
-}
 .term-size {
   font-size: 11px;
   flex: none;
