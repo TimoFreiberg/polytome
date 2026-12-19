@@ -2740,13 +2740,16 @@ async fn req012_targeted_dequeue_rejects_stale_id_or_revision_and_returns_full_p
         .to_string();
 
     let delta_a = recv_until(&mut events, |ev| {
-        ev["type"] == "session_turn_delta"
+        ev["type"] == "session_queue_updated"
             && ev["queued_inputs"]
                 .as_array()
                 .map(|arr| {
                     arr.len() == 1
                         && arr[0]["id"] == item_a_id
-                        && arr[0]["queue_revision"].as_u64().is_some()
+                        && arr[0]["queue_revision"]
+                            .as_u64()
+                            .map(|r| r > 0)
+                            .unwrap_or(false)
                 })
                 .unwrap_or(false)
     })
@@ -2826,7 +2829,7 @@ async fn req012_targeted_dequeue_rejects_stale_id_or_revision_and_returns_full_p
 
     // Both A and B must still be present in the queue!
     let delta_ab = recv_until(&mut events, |ev| {
-        ev["type"] == "session_turn_delta"
+        ev["type"] == "session_queue_updated"
             && ev["queued_inputs"]
                 .as_array()
                 .map(|arr| {
@@ -2865,7 +2868,7 @@ async fn req012_targeted_dequeue_rejects_stale_id_or_revision_and_returns_full_p
 
     // 4. Valid targeted dequeue of A with updated revision returns full content A AND its image!
     let delta_after_b = recv_until(&mut events, |ev| {
-        ev["type"] == "session_turn_delta"
+        ev["type"] == "session_queue_updated"
             && ev["queued_inputs"]
                 .as_array()
                 .map(|arr| {

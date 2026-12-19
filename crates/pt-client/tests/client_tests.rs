@@ -1683,7 +1683,7 @@ async fn queue_item_removed_with_remaining_items_emits_updated_queued_inputs_and
         SnapshotReplaceReason::Initial,
     );
 
-    // Start a turn so subsequent queue deltas emit SessionTurnDelta.
+    // Start a turn; queue-only mutations must still emit lightweight SessionQueueUpdated events.
     let _ = reducer.apply_sync_record(
         &pt_wire::SyncRecordV1 {
             revision: "1".to_string(),
@@ -2029,4 +2029,291 @@ async fn queue_changed_size_zero_emits_session_queue_updated_without_turns() {
         "expected SessionQueueUpdated with empty queued_inputs, got {events:?}"
     );
     assert!(reducer.snapshot().queued_inputs.is_empty());
+}
+
+#[tokio::test]
+async fn queue_changed_nonzero_size_mismatch_requests_baseline_resync() {
+    let handle = start_sim("sess-q-mismatch").await;
+    let client = client_for(&handle);
+    let mut sync = client.get_sync().await.expect("sync");
+    sync.value.queue.revision = "6".to_string();
+    sync.value.queue.items = vec![pt_wire::PublicQueuedInputV1 {
+        queue_item_id: "q-a".to_string(),
+        content_preview: "Item A".to_string(),
+        image_count: 0,
+        unknown_fields: BTreeMap::new(),
+    }];
+    let state = client.get_state().await.expect("state");
+    let daemon_state = client.get_daemon_state().await.expect("daemon_state");
+
+    let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
+    let (m_seq, a_seq) = reducer.setting_event_seqs();
+    let _ = reducer.replace_baseline(
+        pt_client::BaselineInput {
+            sync,
+            state,
+            daemon_state,
+            history_items: Vec::new(),
+            history_diagnostics: Vec::new(),
+            projected_tool_meta: Default::default(),
+            jobs: Vec::new(),
+            permission_monitor: None,
+            notification_autodrain: None,
+            monitor_seq_before: m_seq,
+            autodrain_seq_before: a_seq,
+        },
+        SnapshotReplaceReason::Initial,
+    );
+
+    // Missed A's daemon drain during disconnect; daemon reconnects and delivers enqueue B at rev 8.
+    let _ = reducer.apply_daemon_event(
+        &pt_wire::DaemonEventEnvelope {
+            seq: Some(20),
+            emitted_at: "2026-12-19T20:03:00Z".to_string(),
+            session_id: handle.session_id().to_string(),
+            event: DaemonEvent::PendingTurnInputQueued(
+                pt_wire::PendingTurnInputQueuedDaemonEvent {
+                    admission_prompt_id: "q-b".to_string(),
+                    item_id: "q-b".to_string(),
+                    content: "Item B".to_string(),
+                    images: Vec::new(),
+                    queue_revision: 8,
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                },
+            ),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    assert_eq!(reducer.snapshot().queued_inputs.len(), 2);
+    assert!(reducer.take_resync_request().is_none());
+
+    // Sync catches up with stale QueueChanged(7, 0) -> ignored because 7 < 8.
+    let _ = reducer.apply_sync_record(
+        &pt_wire::SyncRecordV1 {
+            revision: "10".to_string(),
+            emitted_at: "2026-12-19T20:02:58Z".to_string(),
+            lineage: "abc".to_string(),
+            record: SyncRecordKindV1::QueueChanged(pt_wire::QueueChangedSyncRecord {
+                queue_revision: "7".to_string(),
+                size: 0,
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    assert!(reducer.take_resync_request().is_none());
+
+    // Sync delivers PromptQueued(B) and QueueChanged(8, 1); local queue still has [A, B] (len 2 != 1).
+    let _ = reducer.apply_sync_record(
+        &pt_wire::SyncRecordV1 {
+            revision: "11".to_string(),
+            emitted_at: "2026-12-19T20:03:00Z".to_string(),
+            lineage: "abc".to_string(),
+            record: SyncRecordKindV1::PromptQueued(pt_wire::PromptQueuedSyncRecord {
+                queue_item_id: "q-b".to_string(),
+                item: Some(pt_wire::PublicQueuedInputV1 {
+                    queue_item_id: "q-b".to_string(),
+                    content_preview: "Item B".to_string(),
+                    image_count: 0,
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    let _ = reducer.apply_sync_record(
+        &pt_wire::SyncRecordV1 {
+            revision: "12".to_string(),
+            emitted_at: "2026-12-19T20:03:00Z".to_string(),
+            lineage: "abc".to_string(),
+            record: SyncRecordKindV1::QueueChanged(pt_wire::QueueChangedSyncRecord {
+                queue_revision: "8".to_string(),
+                size: 1,
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+
+    let resync = reducer
+        .take_resync_request()
+        .expect("nonzero QueueChanged size mismatch must request a baseline resync");
+    assert_eq!(resync.1, SnapshotReplaceReason::Resync);
+}
+
+#[tokio::test]
+async fn stale_pending_turn_input_queued_does_not_insert_after_newer_empty_queue() {
+    let handle = start_sim("sess-q-stale-enq").await;
+    let client = client_for(&handle);
+    let mut sync = client.get_sync().await.expect("sync");
+    sync.value.queue.revision = "6".to_string();
+    sync.value.queue.items = vec![pt_wire::PublicQueuedInputV1 {
+        queue_item_id: "q-old".to_string(),
+        content_preview: "Old item".to_string(),
+        image_count: 0,
+        unknown_fields: BTreeMap::new(),
+    }];
+    let state = client.get_state().await.expect("state");
+    let daemon_state = client.get_daemon_state().await.expect("daemon_state");
+
+    let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
+    let (m_seq, a_seq) = reducer.setting_event_seqs();
+    let _ = reducer.replace_baseline(
+        pt_client::BaselineInput {
+            sync,
+            state,
+            daemon_state,
+            history_items: Vec::new(),
+            history_diagnostics: Vec::new(),
+            projected_tool_meta: Default::default(),
+            jobs: Vec::new(),
+            permission_monitor: None,
+            notification_autodrain: None,
+            monitor_seq_before: m_seq,
+            autodrain_seq_before: a_seq,
+        },
+        SnapshotReplaceReason::Initial,
+    );
+
+    // Authoritative empty queue at rev 7.
+    let _ = reducer.apply_sync_record(
+        &pt_wire::SyncRecordV1 {
+            revision: "10".to_string(),
+            emitted_at: "2026-12-19T20:04:00Z".to_string(),
+            lineage: "abc".to_string(),
+            record: SyncRecordKindV1::QueueChanged(pt_wire::QueueChangedSyncRecord {
+                queue_revision: "7".to_string(),
+                size: 0,
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    assert!(reducer.snapshot().queued_inputs.is_empty());
+
+    // Stale daemon enqueue at rev 6 must be ignored.
+    let events = reducer.apply_daemon_event(
+        &pt_wire::DaemonEventEnvelope {
+            seq: Some(21),
+            emitted_at: "2026-12-19T20:03:59Z".to_string(),
+            session_id: handle.session_id().to_string(),
+            event: DaemonEvent::PendingTurnInputQueued(
+                pt_wire::PendingTurnInputQueuedDaemonEvent {
+                    admission_prompt_id: "q-stale".to_string(),
+                    item_id: "q-stale".to_string(),
+                    content: "Stale item".to_string(),
+                    images: Vec::new(),
+                    queue_revision: 6,
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                },
+            ),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    assert!(
+        events.is_empty(),
+        "stale PendingTurnInputQueued must not emit queue update, got {events:?}"
+    );
+    assert!(reducer.snapshot().queued_inputs.is_empty());
+}
+
+#[tokio::test]
+async fn newer_revision_enqueue_is_not_suppressed_by_earlier_removal_of_same_id() {
+    let handle = start_sim("sess-q-rev-scope").await;
+    let client = client_for(&handle);
+    let mut sync = client.get_sync().await.expect("sync");
+    sync.value.queue.revision = "6".to_string();
+    sync.value.queue.items = vec![pt_wire::PublicQueuedInputV1 {
+        queue_item_id: "q-reused".to_string(),
+        content_preview: "Original".to_string(),
+        image_count: 0,
+        unknown_fields: BTreeMap::new(),
+    }];
+    let state = client.get_state().await.expect("state");
+    let daemon_state = client.get_daemon_state().await.expect("daemon_state");
+
+    let mut reducer = pt_client::SessionReducer::new(metadata_for(&handle));
+    let (m_seq, a_seq) = reducer.setting_event_seqs();
+    let _ = reducer.replace_baseline(
+        pt_client::BaselineInput {
+            sync,
+            state,
+            daemon_state,
+            history_items: Vec::new(),
+            history_diagnostics: Vec::new(),
+            projected_tool_meta: Default::default(),
+            jobs: Vec::new(),
+            permission_monitor: None,
+            notification_autodrain: None,
+            monitor_seq_before: m_seq,
+            autodrain_seq_before: a_seq,
+        },
+        SnapshotReplaceReason::Initial,
+    );
+
+    // Remove q-reused at rev 7.
+    let _ = reducer.apply_daemon_event(
+        &pt_wire::DaemonEventEnvelope {
+            seq: Some(30),
+            emitted_at: "2026-12-19T20:05:00Z".to_string(),
+            session_id: handle.session_id().to_string(),
+            event: DaemonEvent::PendingTurnInputDequeued(
+                pt_wire::PendingTurnInputDequeuedDaemonEvent {
+                    item_id: "q-reused".to_string(),
+                    queue_revision: 7,
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                },
+            ),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    assert!(reducer.snapshot().queued_inputs.is_empty());
+
+    // Genuinely newer enqueue of the same ID at rev 8 must succeed and emit SessionQueueUpdated.
+    let events = reducer.apply_daemon_event(
+        &pt_wire::DaemonEventEnvelope {
+            seq: Some(31),
+            emitted_at: "2026-12-19T20:05:01Z".to_string(),
+            session_id: handle.session_id().to_string(),
+            event: DaemonEvent::PendingTurnInputQueued(
+                pt_wire::PendingTurnInputQueuedDaemonEvent {
+                    admission_prompt_id: "q-reused".to_string(),
+                    item_id: "q-reused".to_string(),
+                    content: "Re-enqueued".to_string(),
+                    images: Vec::new(),
+                    queue_revision: 8,
+                    subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                },
+            ),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            BridgeEvent::SessionQueueUpdated { queued_inputs, .. }
+                if queued_inputs.len() == 1
+                    && queued_inputs[0].id == "q-reused"
+                    && queued_inputs[0].queue_revision == Some(8)
+        )),
+        "expected SessionQueueUpdated with re-enqueued item at rev 8, got {events:?}"
+    );
+    let snap = reducer.snapshot();
+    assert_eq!(snap.queued_inputs.len(), 1);
+    assert_eq!(snap.queued_inputs[0].id, "q-reused");
+    assert_eq!(snap.queued_inputs[0].preview, "Re-enqueued");
+    assert_eq!(snap.queued_inputs[0].queue_revision, Some(8));
 }

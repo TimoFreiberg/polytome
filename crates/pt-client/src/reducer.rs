@@ -758,7 +758,7 @@ pub struct SessionReducer {
     cwd_stack: Vec<String>,
     subagent_cwds: HashMap<String, Vec<String>>,
     subagent_parent_turns: HashMap<String, (u64, Option<String>)>,
-    removed_queue_item_ids: HashSet<String>,
+    removed_queue_item_revisions: HashMap<String, u64>,
 }
 
 // ============================================================================
@@ -1746,7 +1746,7 @@ impl SessionReducer {
             cwd_stack,
             subagent_cwds: HashMap::new(),
             subagent_parent_turns: HashMap::new(),
-            removed_queue_item_ids: HashSet::new(),
+            removed_queue_item_revisions: HashMap::new(),
         }
     }
 
@@ -2631,7 +2631,7 @@ impl SessionReducer {
         self.catalog_refresh_requested = false;
 
         self.sync = Some(sync_value.clone());
-        self.removed_queue_item_ids.clear();
+        self.removed_queue_item_revisions.clear();
         self.state = Some(state_value.clone());
         self.catalog = Some(catalog_value);
         self.jobs = jobs;
@@ -2846,17 +2846,17 @@ impl SessionReducer {
     }
 
     fn queue_updated_events(&self) -> Vec<BridgeEvent> {
-        if let Some(turn_id) = self.slots.iter().rev().find_map(|slot| match slot {
-            TranscriptSlot::Turn(id) => Some(id.clone()),
-            _ => None,
-        }) {
-            self.turn_delta_events(&turn_id)
-        } else {
-            vec![BridgeEvent::SessionQueueUpdated {
-                session_key: self.metadata.session_key.clone(),
-                queued_inputs: self.queued_inputs(),
-            }]
-        }
+        vec![BridgeEvent::SessionQueueUpdated {
+            session_key: self.metadata.session_key.clone(),
+            queued_inputs: self.queued_inputs(),
+        }]
+    }
+
+    fn current_queue_revision(&self) -> u64 {
+        self.sync
+            .as_ref()
+            .and_then(|sync| sync.queue.revision.parse::<u64>().ok())
+            .unwrap_or(0)
     }
 
     fn advance_queue_revision(&mut self, revision: &str) -> bool {
@@ -2876,9 +2876,29 @@ impl SessionReducer {
         is_current_or_newer
     }
 
-    fn upsert_queued_item(&mut self, item: pt_wire::PublicQueuedInputV1) {
-        if self.removed_queue_item_ids.contains(&item.queue_item_id) {
-            return;
+    fn record_removed_queue_item(&mut self, item_id: String, revision: u64) {
+        self.removed_queue_item_revisions
+            .entry(item_id)
+            .and_modify(|existing| {
+                if revision > *existing {
+                    *existing = revision;
+                }
+            })
+            .or_insert(revision);
+    }
+
+    fn upsert_queued_item(
+        &mut self,
+        item: pt_wire::PublicQueuedInputV1,
+        incoming_revision: Option<u64>,
+    ) {
+        if let Some(&removed_rev) = self.removed_queue_item_revisions.get(&item.queue_item_id) {
+            match incoming_revision {
+                Some(rev) if rev > removed_rev => {
+                    self.removed_queue_item_revisions.remove(&item.queue_item_id);
+                }
+                _ => return,
+            }
         }
         let Some(sync) = self.sync.as_mut() else {
             return;
@@ -2900,9 +2920,9 @@ impl SessionReducer {
         sync.queue.items.push(item);
     }
 
-    fn remove_queued_items(&mut self, item_ids: &[String]) {
+    fn remove_queued_items(&mut self, item_ids: &[String], revision: u64) {
         for id in item_ids {
-            self.removed_queue_item_ids.insert(id.clone());
+            self.record_removed_queue_item(id.clone(), revision);
         }
         if let Some(sync) = self.sync.as_mut() {
             sync.queue
@@ -3304,7 +3324,8 @@ impl SessionReducer {
                     .as_ref()
                     .is_some_and(|sync| sync.queue.items.iter().any(|i| i.queue_item_id == body.prompt_id))
                 {
-                    self.remove_queued_items(std::slice::from_ref(&body.prompt_id));
+                    let rev = self.current_queue_revision();
+                    self.remove_queued_items(std::slice::from_ref(&body.prompt_id), rev);
                 }
                 for id in self.finalize_inactive_turns(Some(&body.prompt_id)) {
                     events.extend(self.turn_delta_events(&id));
@@ -3322,22 +3343,48 @@ impl SessionReducer {
                     image_count: 0,
                     unknown_fields: BTreeMap::new(),
                 });
-                self.upsert_queued_item(item);
+                self.upsert_queued_item(item, None);
                 events.extend(self.queue_updated_events());
             }
             SyncRecordKindV1::QueueChanged(body) => {
                 let current_or_newer = self.advance_queue_revision(&body.queue_revision);
-                if current_or_newer && body.size == 0 {
-                    if let Some(sync) = self.sync.as_mut() {
-                        for item in sync.queue.items.drain(..) {
-                            self.removed_queue_item_ids.insert(item.queue_item_id);
+                if current_or_newer {
+                    if body.size == 0 {
+                        let rev = body
+                            .queue_revision
+                            .parse::<u64>()
+                            .ok()
+                            .unwrap_or_else(|| self.current_queue_revision());
+                        let drained_ids: Vec<String> = self
+                            .sync
+                            .as_mut()
+                            .map(|sync| {
+                                sync.queue
+                                    .items
+                                    .drain(..)
+                                    .map(|item| item.queue_item_id)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for id in drained_ids {
+                            self.record_removed_queue_item(id, rev);
                         }
+                    } else if self
+                        .sync
+                        .as_ref()
+                        .is_some_and(|sync| sync.queue.items.len() != body.size as usize)
+                    {
+                        self.pending_resync = Some((
+                            "queue_size_mismatch".to_string(),
+                            SnapshotReplaceReason::Resync,
+                        ));
                     }
                 }
                 events.extend(self.queue_updated_events());
             }
             SyncRecordKindV1::QueueItemRemoved(body) => {
-                self.remove_queued_items(std::slice::from_ref(&body.queue_item_id));
+                let rev = self.current_queue_revision();
+                self.remove_queued_items(std::slice::from_ref(&body.queue_item_id), rev);
                 events.extend(self.queue_updated_events());
             }
             SyncRecordKindV1::HistoryAppended(_) => {}
@@ -3826,35 +3873,45 @@ impl SessionReducer {
                 }
             }
             DaemonEvent::PendingTurnInputQueued(event) => {
-                if event.subagent_handle.is_none() {
-                    self.advance_queue_revision(&event.queue_revision.to_string());
-                    self.upsert_queued_item(pt_wire::PublicQueuedInputV1 {
-                        queue_item_id: event.item_id.clone(),
-                        content_preview: event.content.clone(),
-                        image_count: event.images.len() as u32,
-                        unknown_fields: BTreeMap::new(),
-                    });
+                if event.subagent_handle.is_none()
+                    && self.advance_queue_revision(&event.queue_revision.to_string())
+                {
+                    self.upsert_queued_item(
+                        pt_wire::PublicQueuedInputV1 {
+                            queue_item_id: event.item_id.clone(),
+                            content_preview: event.content.clone(),
+                            image_count: event.images.len() as u32,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                        Some(event.queue_revision),
+                    );
                     events.extend(self.queue_updated_events());
                 }
             }
             DaemonEvent::PendingTurnInputDequeued(event) => {
-                if event.subagent_handle.is_none() {
-                    self.advance_queue_revision(&event.queue_revision.to_string());
-                    self.remove_queued_items(std::slice::from_ref(&event.item_id));
+                if event.subagent_handle.is_none()
+                    && self.advance_queue_revision(&event.queue_revision.to_string())
+                {
+                    self.remove_queued_items(
+                        std::slice::from_ref(&event.item_id),
+                        event.queue_revision,
+                    );
                     events.extend(self.queue_updated_events());
                 }
             }
             DaemonEvent::PendingTurnInputDrained(event) => {
-                if event.subagent_handle.is_none() {
-                    self.advance_queue_revision(&event.queue_revision.to_string());
-                    self.remove_queued_items(&event.item_ids);
+                if event.subagent_handle.is_none()
+                    && self.advance_queue_revision(&event.queue_revision.to_string())
+                {
+                    self.remove_queued_items(&event.item_ids, event.queue_revision);
                     events.extend(self.queue_updated_events());
                 }
             }
             DaemonEvent::PendingTurnInputDiscarded(event) => {
-                if event.subagent_handle.is_none() {
-                    self.advance_queue_revision(&event.queue_revision.to_string());
-                    self.remove_queued_items(&event.item_ids);
+                if event.subagent_handle.is_none()
+                    && self.advance_queue_revision(&event.queue_revision.to_string())
+                {
+                    self.remove_queued_items(&event.item_ids, event.queue_revision);
                     events.extend(self.queue_updated_events());
                 }
             }
