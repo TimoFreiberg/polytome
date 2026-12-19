@@ -44,6 +44,10 @@ export interface KeymapConflict {
   readonly conflictingId: string;
 }
 
+const isMacPlatform =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
 const requiresSession: CommandWhen = (ctx) => ctx.hasSession;
 
 const canArchiveFromKeyboard: CommandWhen = (ctx) =>
@@ -54,6 +58,13 @@ export const BUILTIN_COMMANDS = [
   { id: "search", title: "Search sessions", category: "Navigation", defaultKeys: ["Meta+KeyK"] },
   { id: "projectPicker", title: "Open project", category: "Navigation", defaultKeys: ["Meta+KeyP"] },
   { id: "newSession", title: "New session", category: "Session", defaultKeys: ["Alt+KeyN"] },
+  {
+    id: "closeTab",
+    title: "Close tab or transcript",
+    category: "Session",
+    defaultKeys: [isMacPlatform ? "Meta+KeyW" : "Ctrl+KeyW"],
+    when: requiresSession,
+  },
   { id: "archive", title: "Stop & archive session", category: "Session", defaultKeys: ["Alt+KeyA"], when: canArchiveFromKeyboard },
   { id: "restoreArchived", title: "Reopen closed tab or archived session", category: "Session", defaultKeys: ["Meta+Shift+KeyT"] },
   { id: "nextWaiting", title: "Next waiting session", category: "Navigation", defaultKeys: ["Alt+KeyW"], when: requiresSession },

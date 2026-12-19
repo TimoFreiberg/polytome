@@ -71,6 +71,7 @@ export type WorkbenchActions = {
   }) => void;
   pinTab: (tabId: string) => void;
   pinActiveTab: () => void;
+  closeActiveTab: () => boolean;
   reopenClosedTab: () => boolean;
   action: (a: Action) => void;
   cycleLayout: () => void;
@@ -650,6 +651,14 @@ export function Workbench(p: {
     forceCloseTab(tabId, { wasDirty: false });
   }
 
+  function closeActiveTab(): boolean {
+    if (!isSidebarOpen()) return false;
+    const id = activeTabId();
+    if (!id || !tabs().some((t) => t.id === id)) return false;
+    closeTab(id);
+    return true;
+  }
+
   async function confirmSaveClose(tabId: string) {
     if (closeSaveBusy()) return;
     setCloseSaveBusy(true);
@@ -996,6 +1005,7 @@ export function Workbench(p: {
       openDiff,
       pinTab,
       pinActiveTab,
+      closeActiveTab,
       reopenClosedTab,
       cycleLayout,
       action: (a: Action) => {

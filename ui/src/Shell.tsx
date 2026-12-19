@@ -1811,6 +1811,15 @@ export function Shell(p: {
         }
         startConversationInProject(dest);
       },
+      closeTab: () => {
+        const cur = current();
+        if (!cur) return;
+        if (api?.closeActiveTab()) return;
+        if (cur.isDraft) return;
+        const dest = destinationFromSession(cur);
+        if (!dest) return;
+        startConversationInProject(dest);
+      },
       toggleSidebar: () => {
         toggle(!side());
       },

@@ -48,7 +48,8 @@ async fn pt_stream_unsubscribe(
 }
 
 fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
-    // Explicit macOS application menu omitting File -> Print (Cmd+P) so Cmd+P stays free for Project Picker.
+    // Explicit macOS application menu omitting File -> Print (Cmd+P) and Window -> Close (Cmd+W)
+    // so Cmd+P stays free for Project Picker and Cmd+W closes the active tab or transcript.
     let app_menu = Submenu::with_items(
         app,
         "Polytome",
@@ -86,8 +87,6 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
         &[
             &PredefinedMenuItem::minimize(app, None)?,
             &PredefinedMenuItem::maximize(app, None)?,
-            &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::close_window(app, None)?,
         ],
     )?;
     Menu::with_items(app, &[&app_menu, &edit_menu, &window_menu])
