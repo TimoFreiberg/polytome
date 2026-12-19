@@ -1,0 +1,255 @@
+import type { SessionCatalogState } from "./bridge-contract";
+
+export type AtCategory = "skill" | "subagent" | "model" | "group" | "file";
+
+export interface AtSuggestion {
+  value: string;
+  label: string;
+  pathDir?: string;
+  pathBase?: string;
+  description?: string;
+  badge: AtCategory;
+  score: number;
+}
+
+export type ParsedAtToken =
+  | {
+      mode: "typed";
+      category: Exclude<AtCategory, "file">;
+      prefix: string;
+      query: string;
+    }
+  | {
+      mode: "file_only";
+      query: string;
+    }
+  | {
+      mode: "mixed";
+      query: string;
+    };
+
+const TYPED_PREFIXES: Array<{
+  re: RegExp;
+  category: Exclude<AtCategory, "file">;
+}> = [
+  { re: /^(skill|s):(.*)$/i, category: "skill" },
+  { re: /^(subagent|a):(.*)$/i, category: "subagent" },
+  { re: /^(modelgroup|mg):(.*)$/i, category: "group" },
+  { re: /^(model|m):(.*)$/i, category: "model" },
+];
+
+const FILE_ONLY_PREFIX_RE = /^(?:\.\.?\/|~\/|\/)/;
+
+function isBoundaryChar(ch: string): boolean {
+  return (
+    ch === "/" ||
+    ch === "-" ||
+    ch === "_" ||
+    ch === ":" ||
+    ch === "." ||
+    ch === " "
+  );
+}
+
+export function parseAtToken(word: string): ParsedAtToken | null {
+  if (!word.startsWith("@")) return null;
+  const afterAt = word.slice(1);
+  for (const spec of TYPED_PREFIXES) {
+    const match = spec.re.exec(afterAt);
+    if (match) {
+      return {
+        mode: "typed",
+        category: spec.category,
+        prefix: "@" + match[1].toLowerCase() + ":",
+        query: match[2],
+      };
+    }
+  }
+  if (!afterAt || FILE_ONLY_PREFIX_RE.test(afterAt)) {
+    return { mode: "file_only", query: afterAt };
+  }
+  return { mode: "mixed", query: afterAt };
+}
+
+export function fuzzyScore(query: string, target: string): number | null {
+  const q = query.toLowerCase();
+  const t = target.toLowerCase();
+  if (!q) return 100;
+  if (!t) return null;
+  if (t === q) return 1000;
+  if (t.startsWith(q)) {
+    return 900 - Math.min(80, t.length - q.length);
+  }
+  const subIdx = t.indexOf(q);
+  if (subIdx !== -1) {
+    const base = subIdx === 0 || isBoundaryChar(t[subIdx - 1]) ? 800 : 700;
+    return (
+      base -
+      Math.min(80, subIdx) -
+      Math.min(20, (t.length - q.length) * 0.2)
+    );
+  }
+
+  let qi = 0;
+  let prevTi = -2;
+  let bonus = 0;
+  for (let ti = 0; ti < t.length && qi < q.length; ti += 1) {
+    if (t[ti] !== q[qi]) continue;
+    if (ti === prevTi + 1) {
+      bonus += 14;
+    } else if (ti === 0 || isBoundaryChar(t[ti - 1])) {
+      bonus += 10;
+    } else {
+      bonus += 4;
+    }
+    if (prevTi >= 0 && ti > prevTi + 1) {
+      bonus -= Math.min(6, ti - prevTi - 1);
+    }
+    prevTi = ti;
+    qi += 1;
+  }
+  if (qi < q.length) return null;
+  return Math.max(1, 500 + bonus - Math.min(100, t.length * 0.5));
+}
+
+function scoreModel(
+  query: string,
+  model: SessionCatalogState["models"][number],
+): number | null {
+  const locatorScore = fuzzyScore(query, model.locator);
+  if (!query) return locatorScore;
+  const slashIdx = model.locator.indexOf("/");
+  const shortScore =
+    slashIdx >= 0 ? fuzzyScore(query, model.locator.slice(slashIdx + 1)) : null;
+  const best =
+    locatorScore !== null && shortScore !== null
+      ? Math.max(locatorScore, shortScore)
+      : (locatorScore ?? shortScore);
+  if (best !== null) return best;
+  const familyScore = model.family ? fuzzyScore(query, model.family) : null;
+  const providerScore = model.provider
+    ? fuzzyScore(query, model.provider)
+    : null;
+  if (familyScore === null && providerScore === null) return null;
+  return Math.max(familyScore ?? 0, providerScore ?? 0) * 0.6;
+}
+
+export function matchCatalogSuggestions(
+  catalog: SessionCatalogState | undefined,
+  parsed: ParsedAtToken,
+  limit = 12,
+): AtSuggestion[] {
+  if (!catalog || parsed.mode === "file_only") return [];
+  const results: AtSuggestion[] = [];
+  const include = (cat: Exclude<AtCategory, "file">) =>
+    parsed.mode === "mixed" || parsed.category === cat;
+  const prefixFor = (
+    cat: Exclude<AtCategory, "file">,
+    canonicalPrefix: string,
+  ) => (parsed.mode === "typed" ? parsed.prefix : canonicalPrefix);
+
+  if (include("skill")) {
+    const prefix = prefixFor("skill", "@skill:");
+    for (const s of catalog.skills ?? []) {
+      const score = fuzzyScore(parsed.query, s.name);
+      if (score === null) continue;
+      const value = prefix + s.name;
+      results.push({
+        value,
+        label: value,
+        description: s.description || undefined,
+        badge: "skill",
+        score,
+      });
+    }
+  }
+
+  if (include("subagent")) {
+    const prefix = prefixFor("subagent", "@subagent:");
+    for (const a of catalog.subagents ?? []) {
+      const score = fuzzyScore(parsed.query, a.name);
+      if (score === null) continue;
+      const value = prefix + a.name;
+      results.push({
+        value,
+        label: value,
+        description: a.description || undefined,
+        badge: "subagent",
+        score,
+      });
+    }
+  }
+
+  if (include("model")) {
+    const prefix = prefixFor("model", "@model:");
+    for (const m of catalog.models ?? []) {
+      const score = scoreModel(parsed.query, m);
+      if (score === null) continue;
+      const value = prefix + m.locator;
+      const desc =
+        m.provider && !m.locator.startsWith(m.provider + "/")
+          ? m.provider
+          : undefined;
+      results.push({
+        value,
+        label: value,
+        description: desc,
+        badge: "model",
+        score,
+      });
+    }
+  }
+
+  if (include("group")) {
+    const prefix = prefixFor("group", "@modelgroup:");
+    for (const g of catalog.model_groups ?? []) {
+      const score = fuzzyScore(parsed.query, g.name);
+      if (score === null) continue;
+      const value = prefix + g.name;
+      results.push({
+        value,
+        label: value,
+        description: g.members?.length ? g.members.join(", ") : undefined,
+        badge: "group",
+        score,
+      });
+    }
+  }
+
+  results.sort(
+    (a, b) => b.score - a.score || a.label.localeCompare(b.label),
+  );
+  return results.slice(0, limit);
+}
+
+export function formatFileSuggestion(
+  path: string,
+  query: string,
+): AtSuggestion {
+  const full = "@" + path;
+  const slashIdx = full.lastIndexOf("/");
+  const pathScore = fuzzyScore(query, path) ?? 0;
+  const baseScore =
+    slashIdx > 0 ? (fuzzyScore(query, full.slice(slashIdx + 1)) ?? 0) : 0;
+  const score = Math.max(pathScore, baseScore, 50);
+  return {
+    value: full,
+    label: full,
+    pathDir: slashIdx > 0 ? full.slice(0, slashIdx + 1) : "",
+    pathBase: slashIdx > 0 ? full.slice(slashIdx + 1) : full,
+    badge: "file",
+    score,
+  };
+}
+
+export function mergeMixedSuggestions(
+  fileEntries: Array<{ path: string }>,
+  catalogItems: AtSuggestion[],
+  query: string,
+  limit = 12,
+): AtSuggestion[] {
+  const fileItems = fileEntries.map((e) => formatFileSuggestion(e.path, query));
+  const combined = [...fileItems, ...catalogItems];
+  combined.sort((a, b) => b.score - a.score);
+  return combined.slice(0, limit);
+}

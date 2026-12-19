@@ -2167,12 +2167,38 @@ impl SessionReducer {
                 })
                 .collect::<Vec<_>>()
         };
-        let skills = daemon_catalog
+        let mut skills = daemon_catalog
             .map(|catalog| named_entries(&catalog.skills))
             .unwrap_or_default();
-        let subagents = daemon_catalog
+        if skills.is_empty() {
+            if let Some(state) = state {
+                skills = state
+                    .available_skills
+                    .iter()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| CatalogNamedEntry {
+                        name: name.clone(),
+                        description: None,
+                    })
+                    .collect();
+            }
+        }
+        let mut subagents = daemon_catalog
             .map(|catalog| named_entries(&catalog.subagents))
             .unwrap_or_default();
+        if subagents.is_empty() {
+            if let Some(state) = state {
+                subagents = state
+                    .available_subagents
+                    .iter()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| CatalogNamedEntry {
+                        name: name.clone(),
+                        description: None,
+                    })
+                    .collect();
+            }
+        }
         let mcp_servers = self.mcp_catalog_entries();
         let plugins = daemon_catalog
             .map(|catalog| {
@@ -4486,6 +4512,7 @@ fn catalog_model_groups(value: &serde_json::Value) -> Vec<CatalogModelGroupEntry
             };
             let members = item
                 .get("members")
+                .or_else(|| item.get("models"))
                 .and_then(serde_json::Value::as_array)
                 .map(|members| {
                     members

@@ -1469,7 +1469,7 @@ article img {
 }
 .suggestion-main {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   width: 100%;
   min-width: 0;
@@ -1490,11 +1490,26 @@ article img {
   flex-direction: column;
   align-items: flex-start;
   gap: 1px;
-  width: 100%;
+  flex: 1 1 auto;
+  width: auto;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
   white-space: normal;
+}
+.suggestion-badge {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: min(calc(10.5px * var(--pt-font-scale, 1)), 12px);
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--mut);
+  background: var(--bg);
+  text-transform: lowercase;
+  white-space: nowrap;
 }
 .suggestion-file-dir {
   display: block;

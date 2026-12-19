@@ -5,6 +5,7 @@ import {
   Show,
   onCleanup,
   createEffect,
+  untrack,
 } from "solid-js";
 import {
   ArrowUp,
@@ -19,6 +20,13 @@ import type {
   SessionViewSnapshot,
   WarmCacheStatus,
 } from "./bridge-contract";
+import {
+  formatFileSuggestion,
+  matchCatalogSuggestions,
+  mergeMixedSuggestions,
+  parseAtToken,
+  type AtCategory,
+} from "./at-complete";
 import { SessionFooter } from "./Controls";
 import { local, persist } from "./model";
 import { binding, isImeEvent, pretty } from "./keys";
@@ -83,6 +91,7 @@ type SuggestionItem = {
   description?: string;
   aliases?: string[];
   category?: string;
+  badge?: AtCategory;
 };
 
 export function Composer(p: {
@@ -1299,13 +1308,14 @@ export function Composer(p: {
     setSugMaxHeight(layout.maxHeight);
   }
   function updateSuggestions(next: SuggestionItem[]) {
-    const prev = suggestions();
+    const prev = untrack(suggestions);
     const same =
       prev.length === next.length &&
       prev.every(
         (v, i) =>
           v.value === next[i].value &&
           v.description === next[i].description &&
+          v.badge === next[i].badge &&
           (v.aliases?.join(",") ?? "") === (next[i].aliases?.join(",") ?? ""),
       );
     if (!same) {
@@ -1365,9 +1375,22 @@ export function Composer(p: {
     }
     const tok = findCaretTextToken();
     const word = tok ? tok.token : text.split(/\s/).at(-1) || "";
-    if (word.startsWith("@")) {
+    const parsedAt = parseAtToken(word);
+    if (parsedAt) {
       const seq = ++searchSeq;
-      const query = word.slice(1);
+      const catalog = p.view.catalog;
+      if (parsedAt.mode === "typed") {
+        updateSuggestions(matchCatalogSuggestions(catalog, parsedAt, 12));
+        return;
+      }
+      const catalogItems =
+        parsedAt.mode === "mixed"
+          ? matchCatalogSuggestions(catalog, parsedAt, 12)
+          : [];
+      if (catalogItems.length > 0) {
+        updateSuggestions(catalogItems);
+      }
+      const query = parsedAt.query;
       const pm = projectMeta();
       const timer = setTimeout(
         () =>
@@ -1387,27 +1410,16 @@ export function Composer(p: {
               })
           )
             .then((r) => {
-              if (seq === searchSeq)
+              if (seq !== searchSeq) return;
+              if (parsedAt.mode === "mixed") {
                 updateSuggestions(
-                  r.entries.map((e) => {
-                    const full = "@" + e.path;
-                    const slashIdx = full.lastIndexOf("/");
-                    if (slashIdx > 0) {
-                      return {
-                        value: full,
-                        label: full,
-                        pathDir: full.slice(0, slashIdx + 1),
-                        pathBase: full.slice(slashIdx + 1),
-                      };
-                    }
-                    return {
-                      value: full,
-                      label: full,
-                      pathDir: "",
-                      pathBase: full,
-                    };
-                  }),
+                  mergeMixedSuggestions(r.entries, catalogItems, query, 12),
                 );
+              } else {
+                updateSuggestions(
+                  r.entries.map((e) => formatFileSuggestion(e.path, query)),
+                );
+              }
             })
             .catch((e) => info(String(e))),
         40,
@@ -1899,6 +1911,7 @@ export function Composer(p: {
                 class="suggestion-row"
                 classList={{ active: i() === sugIdx() }}
                 aria-selected={i() === sugIdx()}
+                data-suggestion-category={s.badge}
                 onMouseEnter={() => setSugIdx(i())}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => complete(s.value)}
@@ -1921,6 +1934,14 @@ export function Composer(p: {
                   <Show when={s.aliases?.length}>
                     <span class="suggestion-aliases" data-suggestion-aliases>
                       {s.aliases!.join(", ")}
+                    </span>
+                  </Show>
+                  <Show when={s.badge}>
+                    <span
+                      class="suggestion-badge"
+                      data-suggestion-badge={s.badge}
+                    >
+                      {s.badge}
                     </span>
                   </Show>
                 </span>
