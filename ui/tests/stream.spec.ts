@@ -13,12 +13,14 @@ interface StreamApi {
     onFrame: (frame: StreamFrame) => void,
   ) => { unsubscribe: () => void };
   decodeStreamBytes: (dataBase64: string) => Uint8Array;
+  getConnectionState?: () => "connected" | "reconnecting" | "disconnected";
 }
 
 type TestWin = Window & {
   __ptHeadlessStreamTest?: StreamApi;
   __unsubState?: { received: StreamFrame[]; sub: { unsubscribe: () => void } };
   __disconnectFrames?: StreamFrame[];
+  __dupFrames?: { a: StreamFrame[]; b: StreamFrame[] };
   __disconnectIsolation?: {
     firstFrames: StreamFrame[];
     firstThrew: boolean;
@@ -210,7 +212,7 @@ test("StreamHub delivers 1 MB burst in order over headless WS with clean unsubsc
   }
 });
 
-test("WebSocket disconnect after delivery emits synthetic Closed frame with strictly monotonic seq", async ({
+test("WebSocket disconnect transitions to reconnecting without synthetic stream closure and supports duplicate subscriptions with explicit server close", async ({
   page,
   request,
 }) => {
@@ -241,9 +243,49 @@ test("WebSocket disconnect after delivery emits synthetic Closed frame with stri
     await page.goto(bootUrl);
     await expect(page.locator(".sidebar")).toBeVisible();
 
+    // 1. Duplicate subscriptions on the same stream both receive monotonic frames + explicit server closed frame.
     await page.evaluate(() => {
       const api = (window as TestWin).__ptHeadlessStreamTest;
       if (!api) throw new Error("Missing headless stream test hook");
+      const dup = { a: [] as StreamFrame[], b: [] as StreamFrame[] };
+      (window as TestWin).__dupFrames = dup;
+      api.subscribeStream("test:dup", (frame) => dup.a.push(frame));
+      api.subscribeStream("test:dup", (frame) => dup.b.push(frame));
+    });
+
+    expect(
+      (
+        await request.post(burstUrl, {
+          data: {
+            stream: "test:dup",
+            json_frames: 3,
+            close: true,
+            wait_for_subscriber: true,
+          },
+        })
+      ).status(),
+    ).toBe(200);
+
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const dup = (window as TestWin).__dupFrames;
+          return { a: dup?.a.length ?? 0, b: dup?.b.length ?? 0 };
+        }),
+      )
+      .toEqual({ a: 4, b: 4 });
+
+    const dupFrames = await page.evaluate(() => (window as TestWin).__dupFrames!);
+    for (const list of [dupFrames.a, dupFrames.b]) {
+      expect(list[list.length - 1].kind).toBe("closed");
+      for (let i = 1; i < list.length; i++) {
+        expect(list[i].seq).toBeGreaterThan(list[i - 1].seq);
+      }
+    }
+
+    // 2. Transient WS disconnect enters "reconnecting" without emitting synthetic Closed frames or "Reload to reconnect" toast.
+    await page.evaluate(() => {
+      const api = (window as TestWin).__ptHeadlessStreamTest!;
       const received: StreamFrame[] = [];
       (window as TestWin).__disconnectFrames = received;
       api.subscribeStream("test:disconnect", (frame) => received.push(frame));
@@ -268,33 +310,26 @@ test("WebSocket disconnect after delivery emits synthetic Closed frame with stri
       )
       .toBe(3);
 
-    const lastDeliveredSeq = await page.evaluate(() => {
-      const frames = (window as TestWin).__disconnectFrames ?? [];
-      return frames[frames.length - 1]?.seq ?? 0;
-    });
-    expect(lastDeliveredSeq).toBeGreaterThan(0);
-
     child.kill();
     if (child.exitCode === null && !child.signalCode) await once(child, "exit");
 
     await expect
       .poll(() =>
-        page.evaluate(() => (window as TestWin).__disconnectFrames?.length ?? 0),
+        page.evaluate(() =>
+          (window as TestWin).__ptHeadlessStreamTest?.getConnectionState?.(),
+        ),
       )
-      .toBe(4);
+      .toBe("reconnecting");
 
     const frames = await page.evaluate(
       () => (window as TestWin).__disconnectFrames ?? [],
     );
-    const closed = frames[frames.length - 1];
-    expect(closed).toEqual({
-      kind: "closed",
-      seq: lastDeliveredSeq + 1,
-      reason: "bridge_disconnected",
-    });
+    expect(frames).toHaveLength(3);
+    expect(frames.some((f) => f.kind === "closed")).toBe(false);
     for (let i = 1; i < frames.length; i++) {
       expect(frames[i].seq).toBeGreaterThan(frames[i - 1].seq);
     }
+    await expect(page.locator(".toast.error")).toHaveCount(0);
   } finally {
     child.kill();
     if (child.exitCode === null && !child.signalCode) await once(child, "exit");
@@ -302,7 +337,7 @@ test("WebSocket disconnect after delivery emits synthetic Closed frame with stri
   }
 });
 
-test("WebSocket disconnect isolates throwing subscriber so remaining streams close and bridge failure fires", async ({
+test("Throwing stream subscriber is isolated so remaining streams still receive explicit close and transient disconnect enters reconnecting", async ({
   page,
   request,
 }) => {
@@ -342,14 +377,14 @@ test("WebSocket disconnect isolates throwing subscriber so remaining streams clo
         secondFrames: [] as StreamFrame[],
       };
       (window as TestWin).__disconnectIsolation = state;
-      api.subscribeStream("test:disconnect-throw-1", (frame) => {
+      api.subscribeStream("test:isolate-throw-1", (frame) => {
         state.firstFrames.push(frame);
         if (frame.kind === "closed") {
           state.firstThrew = true;
-          throw new Error("boom on disconnect close");
+          throw new Error("boom on explicit close");
         }
       });
-      api.subscribeStream("test:disconnect-throw-2", (frame) => {
+      api.subscribeStream("test:isolate-throw-2", (frame) => {
         state.secondFrames.push(frame);
       });
     });
@@ -358,9 +393,9 @@ test("WebSocket disconnect isolates throwing subscriber so remaining streams clo
       (
         await request.post(burstUrl, {
           data: {
-            stream: "test:disconnect-throw-1",
+            stream: "test:isolate-throw-1",
             json_frames: 2,
-            close: false,
+            close: true,
             wait_for_subscriber: true,
           },
         })
@@ -370,9 +405,9 @@ test("WebSocket disconnect isolates throwing subscriber so remaining streams clo
       (
         await request.post(burstUrl, {
           data: {
-            stream: "test:disconnect-throw-2",
+            stream: "test:isolate-throw-2",
             json_frames: 3,
-            close: false,
+            close: true,
             wait_for_subscriber: true,
           },
         })
@@ -385,43 +420,38 @@ test("WebSocket disconnect isolates throwing subscriber so remaining streams clo
           const s = (window as TestWin).__disconnectIsolation;
           return {
             first: s?.firstFrames.length ?? 0,
+            firstThrew: s?.firstThrew ?? false,
             second: s?.secondFrames.length ?? 0,
           };
         }),
       )
-      .toEqual({ first: 2, second: 3 });
+      .toEqual({ first: 3, firstThrew: true, second: 4 });
 
-    const lastDeliveredSeq = await page.evaluate(() => {
-      const frames =
-        (window as TestWin).__disconnectIsolation?.secondFrames ?? [];
-      return frames[frames.length - 1]?.seq ?? 0;
-    });
-    expect(lastDeliveredSeq).toBeGreaterThan(0);
+    const result = await page.evaluate(
+      () => (window as TestWin).__disconnectIsolation,
+    );
+    const secondFrames = result?.secondFrames ?? [];
+    expect(secondFrames[secondFrames.length - 1]?.kind).toBe("closed");
+    for (let i = 1; i < secondFrames.length; i++) {
+      expect(secondFrames[i].seq).toBeGreaterThan(secondFrames[i - 1].seq);
+    }
+    await expect(page.locator(".toast.error")).toContainText(
+      "boom on explicit close",
+    );
 
+    // Subsequent host drop enters reconnecting rather than "Reload to reconnect".
     child.kill();
     if (child.exitCode === null && !child.signalCode) await once(child, "exit");
 
     await expect
       .poll(() =>
-        page.evaluate(
-          () =>
-            (window as TestWin).__disconnectIsolation?.secondFrames.length ?? 0,
+        page.evaluate(() =>
+          (window as TestWin).__ptHeadlessStreamTest?.getConnectionState?.(),
         ),
       )
-      .toBe(4);
-
-    const result = await page.evaluate(
-      () => (window as TestWin).__disconnectIsolation,
-    );
-    expect(result?.firstThrew).toBe(true);
-    const secondFrames = result?.secondFrames ?? [];
-    expect(secondFrames[secondFrames.length - 1]).toEqual({
-      kind: "closed",
-      seq: lastDeliveredSeq + 1,
-      reason: "bridge_disconnected",
-    });
-    await expect(page.locator(".toast.error")).toContainText(
-      "Bridge disconnected. Reload to reconnect.",
+      .toBe("reconnecting");
+    await expect(page.locator(".toast.error")).not.toContainText(
+      "Reload to reconnect",
     );
   } finally {
     child.kill();

@@ -772,6 +772,20 @@ export type BridgeRequest =
       prompt_id?: string | null;
     }
   | { type: "open_external_url"; url: string }
+  | {
+      type: "open_in_editor";
+      host_id: HostId;
+      root: string;
+      rel_path: string;
+      line?: number;
+      editor?: string;
+    }
+  | {
+      type: "open_in_terminal";
+      host_id: HostId;
+      root: string;
+      rel_path?: string;
+    }
   | { type: "background_current_tool"; session_key: SessionKey }
   | {
       type: "respond_interrogative";

@@ -19,6 +19,7 @@ import {
 } from "lucide-solid";
 import type { JjDiffDocument, JjDiffSpec } from "./bridge-contract";
 import { RpcCallError } from "./transport";
+import { writeClipboard } from "./model";
 import { isEditableTarget, isImeEvent, isRecordingShortcut } from "./keys";
 import {
   clearPaneScrollLock,
@@ -525,6 +526,98 @@ export function DiffViewer(p: DocumentProps) {
     return res.error;
   });
 
+  const diffHostId = () => p.client.summary(p.view.session_key)?.host_id ?? "local";
+  const diffIsRemote = () => diffHostId() !== "local";
+  const diffProjectRoot = () =>
+    p.client.summary(p.view.session_key)?.project_path ||
+    p.view.header.project_cwd ||
+    p.view.header.cwd ||
+    "";
+  const [externalOpenError, setExternalOpenError] = createSignal("");
+  const [copiedDiffPath, setCopiedDiffPath] = createSignal(false);
+  let copiedDiffPathTimer: ReturnType<typeof setTimeout> | null = null;
+  onCleanup(() => {
+    if (copiedDiffPathTimer !== null) {
+      clearTimeout(copiedDiffPathTimer);
+      copiedDiffPathTimer = null;
+    }
+  });
+
+  const diffWorkspaceRelPath = () => {
+    const ws = loadedWorkspace();
+    return ws ? `.workspaces/${ws}` : "";
+  };
+
+  const diffTargetRelPath = () => {
+    const wsRel = diffWorkspaceRelPath();
+    const filtered = filterPaths()[0];
+    if (!filtered) return wsRel;
+    const clean = normalizeDiffPath(filtered);
+    if (!clean) return wsRel;
+    if (!wsRel) return clean;
+    if (clean === wsRel || clean.startsWith(`${wsRel}/`)) return clean;
+    return `${wsRel}/${clean}`;
+  };
+
+  const diffCopyTarget = () => {
+    const rel = diffTargetRelPath();
+    const root = diffProjectRoot().replace(/\/+$/, "");
+    if (!rel) return diffProjectRoot();
+    if (filterPaths()[0] && !diffWorkspaceRelPath()) return rel;
+    return root ? `${root}/${rel}` : rel;
+  };
+
+  async function copyDiffPath() {
+    if (isStale()) return;
+    const target = diffCopyTarget();
+    if (!target) return;
+    const ok = await writeClipboard(target);
+    if (ok) {
+      setCopiedDiffPath(true);
+      if (copiedDiffPathTimer !== null) clearTimeout(copiedDiffPathTimer);
+      copiedDiffPathTimer = setTimeout(() => {
+        copiedDiffPathTimer = null;
+        setCopiedDiffPath(false);
+      }, 1600);
+    }
+  }
+
+  async function openDiffInEditor() {
+    if (isStale()) return;
+    const root = diffProjectRoot();
+    if (!root || diffIsRemote()) return;
+    setExternalOpenError("");
+    const relPath = diffTargetRelPath();
+    try {
+      await p.client.call({
+        type: "open_in_editor",
+        host_id: diffHostId(),
+        root,
+        rel_path: relPath,
+      });
+    } catch (err) {
+      setExternalOpenError(String(err));
+    }
+  }
+
+  async function openDiffInTerminal() {
+    if (isStale()) return;
+    const root = diffProjectRoot();
+    if (!root || diffIsRemote()) return;
+    setExternalOpenError("");
+    const relPath = diffTargetRelPath();
+    try {
+      await p.client.call({
+        type: "open_in_terminal",
+        host_id: diffHostId(),
+        root,
+        ...(relPath ? { rel_path: relPath } : {}),
+      });
+    } catch (err) {
+      setExternalOpenError(String(err));
+    }
+  }
+
   usePaneScrollMemory(() => scroller, scrollKey, false);
 
   createEffect(() => {
@@ -538,6 +631,7 @@ export function DiffViewer(p: DocumentProps) {
     setCommentText("");
     setExpandedGaps({});
     setVisibleFileLimit(INITIAL_VISIBLE_FILES);
+    setExternalOpenError("");
   });
 
   const isNarrow = createMemo(
@@ -1332,7 +1426,13 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   function selectWorkspace(next: string) {
-    setWorkspace(next);
+    if (next === workspace()) return;
+    batch(() => {
+      setWorkspace(next);
+      setFilterPaths([]);
+      setFilterBanner("");
+    });
+    clearDiffFilterRequest(p.view.session_key);
   }
 
   function onRevInput(val: string) {
@@ -1465,10 +1565,60 @@ export function DiffViewer(p: DocumentProps) {
                 class="diff-error diff-too-large"
                 data-diff-error
                 data-diff-too-large
-                role="alert"
+                data-diff-stale={isStale() ? "true" : "false"}
+                role={isStale() ? "status" : "alert"}
               >
-                <div class="diff-error-title">Diff too large to display</div>
-                <p class="diff-error-detail">{diffTooLargeDetail()}</p>
+                <div class="diff-error-title">
+                  {isStale() ? "Loading diff…" : "Diff too large to display"}
+                </div>
+                <p class="diff-error-detail">
+                  {isStale()
+                    ? "Fetching diff for the selected workspace…"
+                    : diffTooLargeDetail()}
+                </p>
+                <div class="diff-error-actions">
+                  <button
+                    type="button"
+                    class="primary"
+                    data-open-in-editor
+                    data-diff-open-in-editor
+                    disabled={isStale() || diffIsRemote() || !diffProjectRoot()}
+                    title={
+                      diffIsRemote()
+                        ? "Not available over SSH yet"
+                        : "Open in editor"
+                    }
+                    onClick={() => void openDiffInEditor()}
+                  >
+                    Open in editor
+                  </button>
+                  <button
+                    type="button"
+                    data-open-in-terminal
+                    data-diff-open-in-terminal
+                    disabled={isStale() || diffIsRemote() || !diffProjectRoot()}
+                    title={
+                      diffIsRemote()
+                        ? "Not available over SSH yet"
+                        : "Open in terminal"
+                    }
+                    onClick={() => void openDiffInTerminal()}
+                  >
+                    Open in terminal
+                  </button>
+                  <button
+                    type="button"
+                    data-diff-copy-path
+                    disabled={isStale() || !diffCopyTarget()}
+                    title="Copy path"
+                    onClick={() => void copyDiffPath()}
+                  >
+                    {copiedDiffPath() ? "Copied" : "Copy path"}
+                  </button>
+                </div>
+                <Show when={externalOpenError()}>
+                  <p class="error">{externalOpenError()}</p>
+                </Show>
               </div>
             </Show>
           }

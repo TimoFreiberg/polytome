@@ -340,6 +340,8 @@ export interface BridgeResponseMap {
   dequeue_newest_prompt: DequeueNewestPromptResponse;
   cancel_turn: AckResponse;
   open_external_url: AckResponse;
+  open_in_editor: AckResponse;
+  open_in_terminal: AckResponse;
   background_current_tool: { promoted_job_handle?: string | null };
   respond_interrogative: AckResponse;
   set_facet: AckResponse;

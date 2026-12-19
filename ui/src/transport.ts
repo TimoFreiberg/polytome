@@ -10,6 +10,9 @@ import type { BridgeResponseFor } from "./responses";
 export type Rpc = <R extends BridgeRequest>(
   req: R,
 ) => Promise<BridgeResponseFor<R>>;
+export type BridgeConnection = Rpc & {
+  dispose: () => void;
+};
 export interface StreamSubscription {
   unsubscribe: () => void;
   ready?: Promise<void>;
@@ -18,7 +21,20 @@ type StreamConnector = (
   stream: string,
   onFrame: (frame: StreamFrame) => void,
 ) => StreamSubscription;
+export type BridgeConnectionState = "connected" | "reconnecting" | "disconnected";
+export interface ConnectOptions {
+  onConnectionState?: (state: BridgeConnectionState) => void;
+  onReconnected?: () => void;
+}
 let activeStreamConnector: StreamConnector | null = null;
+let activeReconnectNow: (() => void) | null = null;
+let activeDispose: (() => void) | null = null;
+export function reconnectBridgeNow() {
+  activeReconnectNow?.();
+}
+export function disposeBridge() {
+  activeDispose?.();
+}
 export function decodeStreamBytes(dataBase64: string): Uint8Array {
   const binary = atob(dataBase64);
   const bytes = new Uint8Array(binary.length);
@@ -42,13 +58,24 @@ export function subscribeStream(
 function subscribeTauriStream(
   stream: string,
   onFrame: (frame: StreamFrame) => void,
+  onCleanup?: () => void,
 ): StreamSubscription {
   let closed = false;
   let subId: number | null = null;
+  const finish = () => {
+    if (onCleanup) {
+      const cb = onCleanup;
+      onCleanup = undefined;
+      cb();
+    }
+  };
   const channel = new Channel<StreamFrame>();
   channel.onmessage = (frame) => {
     if (closed) return;
-    if (frame.kind === "closed") closed = true;
+    if (frame.kind === "closed") {
+      closed = true;
+      finish();
+    }
     onFrame(frame);
   };
   const ready = invoke<number>("pt_stream_subscribe", {
@@ -67,6 +94,7 @@ function subscribeTauriStream(
     .catch((err) => {
       if (!closed) {
         closed = true;
+        finish();
         onFrame({ kind: "closed", seq: 0, reason: String(err) });
       }
     });
@@ -75,6 +103,7 @@ function subscribeTauriStream(
     unsubscribe() {
       if (closed) return;
       closed = true;
+      finish();
       if (subId !== null) {
         const id = subId;
         subId = null;
@@ -130,12 +159,63 @@ function unwrap<T>(result: RpcEnvelopeResult<T>) {
 export async function connect(
   receive: (e: BridgeEvent) => void,
   failure: (s: string) => void,
-): Promise<Rpc> {
+  options?: ConnectOptions,
+): Promise<BridgeConnection> {
+  activeDispose?.();
   if ("__TAURI_INTERNALS__" in window) {
-    activeStreamConnector = subscribeTauriStream;
-    await listen<BridgeEvent>("pt_event", (event) => receive(event.payload));
-    return async <T>(req: BridgeRequest) =>
-      unwrap(await invoke<RpcEnvelopeResult<T>>("pt_rpc", { req }));
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    const tauriSubscriptions = new Set<StreamSubscription>();
+    const streamConnector: StreamConnector = (stream, onFrame) => {
+      if (disposed) {
+        return { unsubscribe() {} };
+      }
+      let sub: StreamSubscription | null = null;
+      sub = subscribeTauriStream(stream, onFrame, () => {
+        if (sub) tauriSubscriptions.delete(sub);
+      });
+      tauriSubscriptions.add(sub);
+      return sub;
+    };
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      const stopListening = unlisten;
+      unlisten = null;
+      stopListening?.();
+      for (const sub of Array.from(tauriSubscriptions)) {
+        try {
+          sub.unsubscribe();
+        } catch {
+          // Ignore unsubscribe errors during disposal.
+        }
+      }
+      tauriSubscriptions.clear();
+      if (activeStreamConnector === streamConnector) {
+        activeStreamConnector = null;
+      }
+      if (activeDispose === dispose) {
+        activeDispose = null;
+      }
+    };
+    activeStreamConnector = streamConnector;
+    activeReconnectNow = null;
+    activeDispose = dispose;
+    options?.onConnectionState?.("connected");
+    const stopListening = await listen<BridgeEvent>("pt_event", (event) =>
+      receive(event.payload),
+    );
+    if (disposed) {
+      stopListening();
+      throw Error("Bridge connection disposed");
+    }
+    unlisten = stopListening;
+    const rpc = (async <T>(req: BridgeRequest) =>
+      unwrap(
+        await invoke<RpcEnvelopeResult<T>>("pt_rpc", { req }),
+      )) as BridgeConnection;
+    rpc.dispose = dispose;
+    return rpc;
   }
   const url = new URL(location.href);
   if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
@@ -148,12 +228,23 @@ export async function connect(
   const endpoint = new URL("/api/bridge", url);
   endpoint.protocol = "ws:";
   if (token) endpoint.searchParams.set("token", token);
-  const ws = new WebSocket(endpoint);
+  let ws: WebSocket | null = null;
+  let disposed = false;
+  let rejectInitialConnect: ((err: Error) => void) | null = null;
   let next = 1;
   let nextStreamSub = 1;
+  let hasOpenedOnce = false;
+  let state: BridgeConnectionState = "disconnected";
+  let reconnectAttempt = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   const streamHandlers = new Map<
     number,
-    { handle: (frame: StreamFrame) => void; lastSeq: number }
+    {
+      stream: string;
+      handle: (frame: StreamFrame) => void;
+      lastSeq: number;
+      closed: boolean;
+    }
   >();
   const pending = new Map<
     number,
@@ -162,90 +253,303 @@ export async function connect(
       fail: (e: Error) => void;
     }
   >();
-  ws.onmessage = (e) => {
-    try {
-      const frame = JSON.parse(e.data);
-      if (frame.stream_id !== undefined && frame.frame) {
-        const entry = streamHandlers.get(frame.stream_id);
-        if (entry) {
-          const streamFrame = frame.frame as StreamFrame;
-          if (typeof streamFrame.seq === "number") {
-            entry.lastSeq = Math.max(entry.lastSeq, streamFrame.seq);
-          }
-          if (streamFrame.kind === "closed") {
-            streamHandlers.delete(frame.stream_id);
-          }
-          entry.handle(streamFrame);
+
+  function setState(nextState: BridgeConnectionState) {
+    if (state === nextState) return;
+    state = nextState;
+    options?.onConnectionState?.(nextState);
+  }
+
+  function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function nextBackoffDelayMs(attempt: number): number {
+    const base = Math.min(10_000, 500 * 2 ** Math.min(attempt, 5));
+    const jitter = Math.floor(base * Math.random() * 0.2);
+    return Math.min(10_000, base + jitter);
+  }
+
+  function scheduleReconnect() {
+    if (
+      disposed ||
+      reconnectTimer !== null ||
+      ws?.readyState === WebSocket.OPEN ||
+      ws?.readyState === WebSocket.CONNECTING
+    ) {
+      return;
+    }
+    setState("reconnecting");
+    const delay = nextBackoffDelayMs(reconnectAttempt++);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (disposed) return;
+      void openSocket(false);
+    }, delay);
+  }
+
+  function reconnectNow() {
+    if (
+      disposed ||
+      ws?.readyState === WebSocket.OPEN ||
+      ws?.readyState === WebSocket.CONNECTING
+    ) {
+      return;
+    }
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    setState("reconnecting");
+    void openSocket(false);
+  }
+
+  function openSocket(isInitial: boolean): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (disposed) {
+        if (isInitial) {
+          reject(Error("Bridge connection disposed"));
+        } else {
+          resolve();
         }
-      } else if (frame.event) receive(frame.event);
-      else if (frame.res) pending.get(frame.id)?.finish(frame.res);
-      else failure("Unknown bridge message");
-    } catch (e) {
-      failure(String(e));
-    }
-  };
-  ws.onclose = () => {
-    for (const r of Array.from(pending.values())) {
-      try {
-        r.fail(Error("Bridge disconnected. Check session before retrying."));
-      } catch {
-        // Isolate pending RPC failure handling so stream cleanup and bridge failure still run.
+        return;
       }
-    }
-    for (const [id, entry] of Array.from(streamHandlers.entries())) {
-      streamHandlers.delete(id);
-      try {
-        entry.handle({
-          kind: "closed",
-          seq: entry.lastSeq + 1,
-          reason: "bridge_disconnected",
-        });
-      } catch {
-        // Isolate subscriber errors so remaining streams and bridge failure still run.
+      let settled = false;
+      const settleResolve = () => {
+        if (settled) return;
+        settled = true;
+        if (isInitial) rejectInitialConnect = null;
+        resolve();
+      };
+      const settleReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        if (isInitial) rejectInitialConnect = null;
+        reject(err);
+      };
+      if (isInitial) {
+        rejectInitialConnect = settleReject;
       }
-    }
-    failure("Bridge disconnected. Reload to reconnect.");
-  };
-  await new Promise<void>((resolve, reject) => {
-    ws.onopen = () => resolve();
-    ws.onerror = () => reject(Error("Could not connect to test host"));
-  });
-  activeStreamConnector = (stream, onFrame) => {
-    if (ws.readyState !== WebSocket.OPEN) {
-      throw new Error("Bridge disconnected");
-    }
+      const sock = new WebSocket(endpoint);
+      ws = sock;
+
+      sock.onmessage = (e) => {
+        if (disposed || sock !== ws) return;
+        try {
+          const frame = JSON.parse(e.data);
+          if (frame.stream_id !== undefined && frame.frame) {
+            const entry = streamHandlers.get(frame.stream_id);
+            if (entry) {
+              const streamFrame = frame.frame as StreamFrame;
+              if (typeof streamFrame.seq === "number") {
+                entry.lastSeq = Math.max(entry.lastSeq, streamFrame.seq);
+              }
+              if (streamFrame.kind === "closed") {
+                streamHandlers.delete(frame.stream_id);
+              }
+              entry.handle(streamFrame);
+            }
+          } else if (frame.event) receive(frame.event);
+          else if (frame.res) pending.get(frame.id)?.finish(frame.res);
+          else failure("Unknown bridge message");
+        } catch (err) {
+          failure(String(err));
+        }
+      };
+
+      sock.onopen = () => {
+        if (disposed || sock !== ws) return;
+        const wasReconnect = hasOpenedOnce;
+        hasOpenedOnce = true;
+        reconnectAttempt = 0;
+        clearReconnectTimer();
+        setState("connected");
+        if (wasReconnect) {
+          for (const [id, entry] of Array.from(streamHandlers.entries())) {
+            if (!entry.closed && sock.readyState === WebSocket.OPEN) {
+              try {
+                sock.send(
+                  JSON.stringify({ stream_sub: { id, stream: entry.stream } }),
+                );
+              } catch {
+                // Ignore send errors; onclose will trigger reconnect.
+              }
+            }
+          }
+          options?.onReconnected?.();
+        }
+        settleResolve();
+      };
+
+      sock.onerror = () => {
+        if (disposed || sock !== ws) return;
+        if (isInitial && !hasOpenedOnce && !settled) {
+          setState("disconnected");
+          settleReject(Error("Could not connect to test host"));
+        }
+      };
+
+      sock.onclose = () => {
+        if (disposed || sock !== ws) return;
+        for (const r of Array.from(pending.values())) {
+          try {
+            r.fail(Error("Bridge disconnected. Check session before retrying."));
+          } catch {
+            // Isolate pending RPC failure handling so reconnect still runs.
+          }
+        }
+        pending.clear();
+        if (!hasOpenedOnce) {
+          setState("disconnected");
+          settleReject(Error("Could not connect to test host"));
+          return;
+        }
+        scheduleReconnect();
+        settleResolve();
+      };
+    });
+  }
+
+  const streamConnector: StreamConnector = (stream, onFrame) => {
     const id = nextStreamSub++;
-    let closed = false;
-    streamHandlers.set(id, {
+    const entry = {
+      stream,
       lastSeq: 0,
-      handle: (frame) => {
-        if (closed) return;
-        if (frame.kind === "closed") closed = true;
+      closed: false,
+      handle: (frame: StreamFrame) => {
+        if (entry.closed) return;
+        if (frame.kind === "closed") entry.closed = true;
         onFrame(frame);
       },
-    });
-    ws.send(JSON.stringify({ stream_sub: { id, stream } }));
+    };
+    streamHandlers.set(id, entry);
+    if (!disposed && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ stream_sub: { id, stream } }));
+    }
     return {
       unsubscribe() {
-        if (closed) return;
-        closed = true;
+        if (entry.closed) return;
+        entry.closed = true;
         streamHandlers.delete(id);
-        if (ws.readyState === WebSocket.OPEN) {
+        if (!disposed && ws?.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ stream_unsub: { id } }));
         }
       },
     };
   };
+
+  const onOnline = () => {
+    if (!disposed && hasOpenedOnce && state !== "connected") reconnectNow();
+  };
+  const onVisibilityChange = () => {
+    if (
+      !disposed &&
+      document.visibilityState === "visible" &&
+      hasOpenedOnce &&
+      state !== "connected"
+    ) {
+      reconnectNow();
+    }
+  };
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    clearReconnectTimer();
+    if (typeof window !== "undefined") {
+      window.removeEventListener("online", onOnline);
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (activeReconnectNow === reconnectNow) {
+      activeReconnectNow = null;
+    }
+    if (activeStreamConnector === streamConnector) {
+      activeStreamConnector = null;
+    }
+    if (activeDispose === dispose) {
+      activeDispose = null;
+    }
+    const activeSock = ws;
+    ws = null;
+    if (activeSock) {
+      activeSock.onopen = null;
+      activeSock.onmessage = null;
+      activeSock.onerror = null;
+      activeSock.onclose = null;
+      try {
+        if (
+          activeSock.readyState === WebSocket.OPEN ||
+          activeSock.readyState === WebSocket.CONNECTING
+        ) {
+          activeSock.close();
+        }
+      } catch {
+        // Ignore close errors during disposal.
+      }
+    }
+    for (const r of Array.from(pending.values())) {
+      try {
+        r.fail(Error("Bridge connection disposed"));
+      } catch {
+        // Isolate pending RPC failure handling during disposal.
+      }
+    }
+    pending.clear();
+    for (const entry of Array.from(streamHandlers.values())) {
+      entry.closed = true;
+    }
+    streamHandlers.clear();
+    setState("disconnected");
+    const failInitial = rejectInitialConnect;
+    rejectInitialConnect = null;
+    failInitial?.(Error("Bridge connection disposed"));
+  }
+
+  activeReconnectNow = reconnectNow;
+  activeDispose = dispose;
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", onOnline);
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  try {
+    await openSocket(true);
+  } catch (err) {
+    dispose();
+    throw err;
+  }
+
+  activeStreamConnector = streamConnector;
   (
     window as unknown as {
       __ptHeadlessStreamTest?: {
         subscribeStream: typeof subscribeStream;
         decodeStreamBytes: typeof decodeStreamBytes;
+        reconnectNow: () => void;
+        getConnectionState: () => BridgeConnectionState;
+        dispose: () => void;
+        disposeBridge: typeof disposeBridge;
+        connect: typeof connect;
       };
     }
-  ).__ptHeadlessStreamTest = { subscribeStream, decodeStreamBytes };
-  return async <T>(req: BridgeRequest) => {
-    if (ws.readyState !== WebSocket.OPEN) throw Error("Bridge disconnected");
+  ).__ptHeadlessStreamTest = {
+    subscribeStream,
+    decodeStreamBytes,
+    reconnectNow,
+    getConnectionState: () => state,
+    dispose,
+    disposeBridge,
+    connect,
+  };
+  const rpc = (async <T>(req: BridgeRequest) => {
+    if (disposed || !ws || ws.readyState !== WebSocket.OPEN)
+      throw Error("Bridge disconnected");
+    const currentWs = ws;
     const id = next++;
     const result = await new Promise<RpcEnvelopeResult<unknown>>(
       (resolve, reject) => {
@@ -268,7 +572,7 @@ export async function connect(
           },
         });
         try {
-          ws.send(JSON.stringify({ id, req }));
+          currentWs.send(JSON.stringify({ id, req }));
         } catch (e) {
           clean();
           reject(e);
@@ -276,5 +580,7 @@ export async function connect(
       },
     );
     return unwrap(result as RpcEnvelopeResult<T>);
-  };
+  }) as BridgeConnection;
+  rpc.dispose = dispose;
+  return rpc;
 }

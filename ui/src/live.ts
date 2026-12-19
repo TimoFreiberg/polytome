@@ -12,7 +12,13 @@ import type {
   TranscriptItem,
 } from "./bridge-contract";
 import type { ArchiveSessionResponse } from "./responses";
-import { connect, setExternalOpener, type Rpc } from "./transport";
+import {
+  connect,
+  reconnectBridgeNow,
+  setExternalOpener,
+  type BridgeConnectionState,
+  type Rpc,
+} from "./transport";
 import {
   disposeSessionTerminal,
   pruneSessionTerminals,
@@ -139,6 +145,8 @@ export interface Live extends Client {
   older: (id: string) => Promise<void>;
   subscribe: (id: string) => () => void;
   failure: () => string;
+  bridgeState: () => BridgeConnectionState;
+  reconnectNow: () => void;
   putStore: (
     namespace: ClientStoreNamespace,
     key: string,
@@ -1011,7 +1019,26 @@ export async function live(): Promise<Live> {
     if (active() !== e.session_key) return;
     applySessionEvent(e.session_key, e, false);
   };
-  const call = await connect(events, fail);
+  const [bridgeState, setBridgeState] =
+    createSignal<BridgeConnectionState>("connected");
+  const call = await connect(events, fail, {
+    onConnectionState: (state) => {
+      setBridgeState(state);
+      if (state === "connected" && failure().startsWith("Bridge disconnected")) {
+        fail("");
+      }
+    },
+    onReconnected: () => {
+      void triggerLagRecovery();
+    },
+  });
+  function reconnectNow() {
+    if (bridgeState() !== "connected") {
+      reconnectBridgeNow();
+      return;
+    }
+    void triggerLagRecovery();
+  }
   rpcRef = call;
   setExternalOpener(async (url) => {
     await call({ type: "open_external_url", url });
@@ -1267,6 +1294,8 @@ export async function live(): Promise<Live> {
     boot,
     call,
     failure,
+    bridgeState,
+    reconnectNow,
     putStore,
     savePrefs,
     preferences,

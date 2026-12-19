@@ -11,7 +11,7 @@ import {
   untrack,
 } from "solid-js";
 import type { Live } from "./live";
-import type { Pane } from "./model";
+import { writeClipboard, type Pane } from "./model";
 import type { WorkbenchActions } from "./Workbench";
 import type {
   DiffPreviewSummary,
@@ -23,7 +23,7 @@ import type {
 import { Transcript, Markdown, Json } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
 import { DiffViewer } from "./DiffViewer";
-import { Code2, Eye, RefreshCw, Save, Square, X } from "lucide-solid";
+import { Code2, Copy, ExternalLink, Eye, RefreshCw, Save, Square, X } from "lucide-solid";
 import { FileTree, fsTarget } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 import {
@@ -1296,6 +1296,10 @@ function countFileLines(content: string): number {
   return count;
 }
 
+function isFileTooLargeError(err: unknown): boolean {
+  return String(err ?? "").includes("file_too_large");
+}
+
 function formatFileReadError(err: unknown, relPath: string): string {
   const msg = String(err ?? "");
   if (msg.includes("binary_file")) {
@@ -1379,6 +1383,7 @@ function FileViewer(
   const [altsOpen, setAltsOpen] = createSignal(false);
   const [bannerDismissed, setBannerDismissed] = createSignal(false);
   const [showRetainedDiff, setShowRetainedDiff] = createSignal(false);
+  const [copiedPath, setCopiedPath] = createSignal(false);
   let viewerEl: HTMLDivElement | undefined;
   let altsWrapEl: HTMLDivElement | undefined;
   let syncSeq = 0;
@@ -1386,6 +1391,13 @@ function FileViewer(
   let deferredSyncTimer: ReturnType<typeof setTimeout> | undefined;
 
   const isActive = () => (p.active ? p.active() : true);
+  const hostId = () => p.client.summary(p.view.session_key)?.host_id ?? "local";
+  const isRemote = () => hostId() !== "local";
+  const projectRoot = () =>
+    p.client.summary(p.view.session_key)?.project_path ||
+    p.view.header.project_cwd ||
+    p.view.header.cwd ||
+    "";
   const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
   const resolution = () => fileResolutionMap()[scrollKey()];
   const isMissingFile = () => {
@@ -1467,6 +1479,31 @@ function FileViewer(
       const { saveError: _, ...rest } = cur;
       return { ...prev, [key]: rest };
     });
+  }
+
+  async function openInExternalEditor() {
+    const root = projectRoot();
+    if (!root || isRemote()) return;
+    const line = activeLine() ?? jumpTarget()?.line ?? undefined;
+    try {
+      await p.client.call({
+        type: "open_in_editor",
+        host_id: hostId(),
+        root,
+        rel_path: p.relPath,
+        ...(line && line > 0 ? { line } : {}),
+      });
+    } catch (err) {
+      setSaveError(String(err));
+    }
+  }
+
+  async function copyFilePath() {
+    const ok = await writeClipboard(p.relPath);
+    if (ok) {
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1500);
+    }
   }
 
   const [data, { refetch, mutate }] = createResource(requestKey, (req) =>
@@ -2187,6 +2224,27 @@ function FileViewer(
             </Show>
             <button
               type="button"
+              class="file-tool-btn"
+              data-copy-file-path
+              title="Copy path"
+              onClick={() => void copyFilePath()}
+            >
+              <Copy />
+              <span>{copiedPath() ? "Copied" : "Copy path"}</span>
+            </button>
+            <button
+              type="button"
+              class="file-tool-btn"
+              data-open-in-editor
+              disabled={isRemote() || !projectRoot()}
+              title={isRemote() ? "Not available over SSH yet" : "Open in editor"}
+              onClick={() => void openInExternalEditor()}
+            >
+              <ExternalLink />
+              <span>Open in editor</span>
+            </button>
+            <button
+              type="button"
               class="ft-refresh"
               title="Refresh file"
               aria-label="Refresh file"
@@ -2379,9 +2437,28 @@ function FileViewer(
                       <p class="error">
                         {formatFileReadError(data.error, p.relPath)}
                       </p>
-                      <button type="button" onClick={() => void refetch()}>
-                        Retry
-                      </button>
+                      <div class="fs-notice-actions">
+                        <Show when={isFileTooLargeError(data.error)}>
+                          <button
+                            type="button"
+                            class="primary"
+                            data-open-in-editor
+                            data-oversized-open-in-editor
+                            disabled={isRemote() || !projectRoot()}
+                            title={
+                              isRemote()
+                                ? "Not available over SSH yet"
+                                : "Open in editor"
+                            }
+                            onClick={() => void openInExternalEditor()}
+                          >
+                            Open in editor
+                          </button>
+                        </Show>
+                        <button type="button" onClick={() => void refetch()}>
+                          Retry
+                        </button>
+                      </div>
                     </>
                   }
                 >

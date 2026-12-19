@@ -1,11 +1,12 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import {
-  ChevronDown, ChevronRight, FileCode2, Folder, FolderOpen, GitBranch,
-  Image as ImageIcon, RefreshCw,
+  ChevronDown, ChevronRight, Copy, ExternalLink, FileCode2, Folder, FolderOpen, GitBranch,
+  Image as ImageIcon, RefreshCw, Terminal,
 } from "lucide-solid";
 import type { FsWatchEvent, SessionViewSnapshot } from "./bridge-contract";
 import type { FsEntry } from "./responses";
 import type { Live } from "./live";
+import { writeClipboard } from "./model";
 import { isImageRelPath, isUnsupportedRemoteError } from "./ImageViewer";
 import { subscribeStream, type StreamSubscription } from "./transport";
 
@@ -46,6 +47,11 @@ function formatFolderError(raw: string): string {
   }
   return "Couldn't read folder";
 }
+function formatActionError(action: string, err: unknown): string {
+  const detail = err instanceof Error && err.message ? err.message : String(err);
+  return detail ? `${action}: ${detail}` : action;
+}
+
 const savedTreeState = new Map<
   string,
   { expanded: Record<string, boolean>; selectedKey: string | null }
@@ -63,7 +69,7 @@ export function FileTree(p: {
     const target: FsRpcTarget = p.client.isDraft(p.view.session_key)
       ? { host_id: hostId, project_root: projectRoot }
       : { session_key: p.view.session_key };
-    return { sig: `${p.view.session_key}\0${hostId}\0${projectRoot}`, projectRoot, target };
+    return { sig: `${p.view.session_key}\0${hostId}\0${projectRoot}`, hostId, projectRoot, target };
   };
   const initialSaved = savedTreeState.get(getTargetInfo().sig);
   const [entriesByDir, setEntriesByDir] = createSignal<Record<string, FsEntry[]>>({});
@@ -78,14 +84,74 @@ export function FileTree(p: {
   const [hasWorkspaces, setHasWorkspaces] = createSignal(false);
   const [remoteUnsupported, setRemoteUnsupported] = createSignal(false);
   const [rootError, setRootError] = createSignal("");
+  const [actionError, setActionError] = createSignal("");
   const [watchId, setWatchId] = createSignal<string | null>(null);
   const [watchPaused, setWatchPaused] = createSignal(false);
   const [watchRetrySeq, setWatchRetrySeq] = createSignal(0);
+  const [ctxMenu, setCtxMenu] = createSignal<{
+    x: number;
+    y: number;
+    relPath: string;
+    kind: TreeRow["kind"];
+  } | null>(null);
 
   let treeEl: HTMLDivElement | undefined;
+  let ctxMenuEl: HTMLDivElement | undefined;
   let loadSeq = 0;
 
   const targetSig = createMemo(getTargetInfo);
+  const isRemote = () => targetSig().hostId !== "local";
+
+  createEffect(() => {
+    const menu = ctxMenu();
+    if (!menu) return;
+    const clampPosition = () => {
+      if (!ctxMenuEl) return;
+      const rect = ctxMenuEl.getBoundingClientRect();
+      const margin = 8;
+      const maxX = Math.max(margin, window.innerWidth - rect.width - margin);
+      const maxY = Math.max(margin, window.innerHeight - rect.height - margin);
+      const clampedX = Math.max(margin, Math.min(menu.x, maxX));
+      const clampedY = Math.max(margin, Math.min(menu.y, maxY));
+      ctxMenuEl.style.left = `${clampedX}px`;
+      ctxMenuEl.style.top = `${clampedY}px`;
+    };
+    clampPosition();
+    const onPointerDown = (ev: MouseEvent) => {
+      if (ctxMenuEl && !ctxMenuEl.contains(ev.target as Node)) {
+        setCtxMenu(null);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.stopPropagation();
+        setCtxMenu(null);
+      }
+    };
+    const onScroll = (ev: Event) => {
+      if (ctxMenuEl && ev.target instanceof Node && ctxMenuEl.contains(ev.target)) {
+        return;
+      }
+      setCtxMenu(null);
+    };
+    const onResize = () => clampPosition();
+    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+    onCleanup(() => {
+      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+    });
+  });
+
+  function absPathFor(relPath: string): string {
+    const root = targetSig().projectRoot.replace(/\/+$/, "");
+    if (!relPath) return root;
+    return root ? `${root}/${relPath}` : relPath;
+  }
 
   const watchedPaths = createMemo<string[]>(() => {
     const exp = expanded();
@@ -177,6 +243,7 @@ export function FileTree(p: {
         : { [WORKSPACES_KEY]: true };
     setRemoteUnsupported(false);
     setRootError("");
+    setActionError("");
     setLoadingDirs({});
     setDirErrors({});
     if (!preserveExpanded) {
@@ -413,6 +480,19 @@ export function FileTree(p: {
               </button>
             </div>
           </Show>
+          <Show when={actionError()}>
+            <div class="ft-action-error" data-ft-action-error role="alert">
+              <span class="error">{actionError()}</span>
+              <button
+                type="button"
+                class="file-external-btn"
+                data-ft-action-error-dismiss
+                onClick={() => setActionError("")}
+              >
+                Dismiss
+              </button>
+            </div>
+          </Show>
           <div class="file-tree scroll" ref={treeEl} role="tree" tabIndex={0} aria-label="Project files" data-file-tree onKeyDown={onTreeKeyDown}>
             <Show when={rows().length > 0} fallback={<p class="muted fs-notice">{loadingDirs()[""] ? "Loading files…" : "No files"}</p>}>
               <For each={rows()}>
@@ -479,6 +559,18 @@ export function FileTree(p: {
                           e.stopPropagation();
                           p.onOpenFile(row.relPath, { pin: true });
                         }}
+                        onContextMenu={(e) => {
+                          if (row.kind === "group") return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSelectedKey(row.key);
+                          setCtxMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            relPath: row.relPath,
+                            kind: row.kind,
+                          });
+                        }}
                       >
                         <span class="ft-chev">
                           <Show when={isExpandable}>
@@ -510,6 +602,103 @@ export function FileTree(p: {
             </Show>
           </div>
         </Show>
+      </Show>
+      <Show when={ctxMenu()}>
+        {(menu) => (
+          <div
+            ref={ctxMenuEl}
+            class="context-menu ft-context-menu"
+            data-ft-context-menu
+            role="menu"
+            style={{ left: menu().x + "px", top: menu().y + "px" }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              data-ft-open-in-editor
+              disabled={isRemote() || !targetSig().projectRoot}
+              title={isRemote() ? "Not available over SSH yet" : "Open in editor"}
+              onClick={() => {
+                const rel = menu().relPath;
+                const info = targetSig();
+                setCtxMenu(null);
+                setActionError("");
+                void p.client
+                  .call({
+                    type: "open_in_editor",
+                    host_id: info.hostId,
+                    root: info.projectRoot,
+                    rel_path: rel,
+                  })
+                  .catch((err) => {
+                    setActionError(formatActionError("Couldn't open in editor", err));
+                  });
+              }}
+            >
+              <ExternalLink />
+              Open in editor
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-ft-open-in-terminal
+              disabled={isRemote() || !targetSig().projectRoot}
+              title={isRemote() ? "Not available over SSH yet" : "Open in terminal"}
+              onClick={() => {
+                const rel = menu().relPath;
+                const info = targetSig();
+                setCtxMenu(null);
+                setActionError("");
+                void p.client
+                  .call({
+                    type: "open_in_terminal",
+                    host_id: info.hostId,
+                    root: info.projectRoot,
+                    rel_path: rel,
+                  })
+                  .catch((err) => {
+                    setActionError(formatActionError("Couldn't open in terminal", err));
+                  });
+              }}
+            >
+              <Terminal />
+              Open in terminal
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-ft-copy-path
+              onClick={() => {
+                const rel = menu().relPath;
+                setCtxMenu(null);
+                void writeClipboard(rel);
+              }}
+            >
+              <Copy />
+              Copy path
+            </button>
+            <Show when={p.client.revealInFinder}>
+              <button
+                type="button"
+                role="menuitem"
+                data-ft-reveal-finder
+                disabled={isRemote() || !targetSig().projectRoot}
+                title={isRemote() ? "Not available over SSH yet" : "Reveal in Finder"}
+                onClick={() => {
+                  const full = absPathFor(menu().relPath);
+                  setCtxMenu(null);
+                  setActionError("");
+                  void p.client.revealInFinder!(full).catch((err) => {
+                    setActionError(formatActionError("Couldn't reveal in Finder", err));
+                  });
+                }}
+              >
+                <FolderOpen />
+                Reveal in Finder
+              </button>
+            </Show>
+          </div>
+        )}
       </Show>
     </div>
   );

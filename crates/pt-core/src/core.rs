@@ -517,6 +517,7 @@ impl Core {
             current_badge_count: AtomicUsize::new(0),
             last_badge_count: StdMutex::new(None),
             sleep_inhibitor: StdMutex::new(SleepInhibitor::new()),
+            external_launcher: StdMutex::new(None),
         });
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
@@ -605,6 +606,12 @@ impl Core {
         });
     }
 
+    pub fn set_external_launcher(&self, launcher: ExternalLauncher) {
+        if let Ok(mut slot) = self.inner.external_launcher.lock() {
+            *slot = Some(launcher);
+        }
+    }
+
     pub async fn rpc(&self, req: Value) -> Value {
         let parsed: BridgeRequest = match serde_json::from_value(req) {
             Ok(req) => req,
@@ -621,6 +628,8 @@ impl Core {
         }
     }
 }
+
+pub type ExternalLauncher = Arc<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
 
 pub(crate) struct Inner {
     app_mode: AppMode,
@@ -651,6 +660,7 @@ pub(crate) struct Inner {
     current_badge_count: AtomicUsize,
     last_badge_count: StdMutex<Option<usize>>,
     sleep_inhibitor: StdMutex<SleepInhibitor>,
+    external_launcher: StdMutex<Option<ExternalLauncher>>,
 }
 
 impl Inner {
@@ -3241,6 +3251,80 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
             encode(AckResponse::default())
         }
+        BridgeRequest::OpenInEditor {
+            host_id,
+            root,
+            rel_path,
+            line,
+            editor,
+        } => {
+            if host_id.trim() != "local" {
+                return Err(rpc_error(
+                    "unsupported_remote",
+                    "Not available over SSH yet",
+                ));
+            }
+            let (_canon_root, canon_target) =
+                resolve_contained_local_path(&root, &rel_path, true)?;
+            let (program, args) = resolve_editor_command(
+                &canon_target,
+                line,
+                editor.as_deref(),
+                find_executable_path,
+            )?;
+            run_external_command(inner, &program, &args)?;
+            encode(AckResponse::default())
+        }
+        BridgeRequest::OpenInTerminal {
+            host_id,
+            root,
+            rel_path,
+        } => {
+            if host_id.trim() != "local" {
+                return Err(rpc_error(
+                    "unsupported_remote",
+                    "Not available over SSH yet",
+                ));
+            }
+            let (canon_root, canon_target) =
+                resolve_contained_local_path(&root, rel_path.as_deref().unwrap_or(""), true)?;
+            let dir = if canon_target.is_dir() {
+                canon_target
+            } else {
+                let parent = canon_target
+                    .parent()
+                    .ok_or_else(|| {
+                        rpc_error("path_outside_root", "cannot resolve parent directory")
+                    })?
+                    .to_path_buf();
+                if !parent.starts_with(&canon_root) {
+                    return Err(rpc_error(
+                        "path_outside_root",
+                        "parent directory escapes workspace root",
+                    ));
+                }
+                parent
+            };
+            #[cfg(target_os = "macos")]
+            let (program, args) = (
+                "/usr/bin/open",
+                vec![
+                    "-a".to_string(),
+                    "Terminal".to_string(),
+                    dir.to_string_lossy().into_owned(),
+                ],
+            );
+            #[cfg(not(target_os = "macos"))]
+            let (program, args) = (
+                "x-terminal-emulator",
+                vec![
+                    "--working-directory".to_string(),
+                    dir.to_string_lossy().into_owned(),
+                ],
+            );
+            run_external_command(inner, program, &args)?;
+            encode(AckResponse::default())
+        }
         BridgeRequest::BackgroundCurrentTool { session_key } => {
             let connection = connect_session(inner, &session_key).await?;
             let value = connection
@@ -5720,6 +5804,262 @@ async fn invalidate_local_search_index(inner: &Arc<Inner>, session_key: &str) {
     let _ = tokio::task::spawn_blocking(move || search.invalidate_session(&session_id)).await;
 }
 
+fn resolve_contained_local_path(
+    root: &str,
+    rel_path: &str,
+    allow_empty: bool,
+) -> Result<(PathBuf, PathBuf), RpcError> {
+    if root.contains('\0') || rel_path.contains('\0') {
+        return Err(rpc_error("invalid_path", "path contains NUL byte"));
+    }
+    if root.is_empty() {
+        return Err(rpc_error("invalid_path", "workspace root must not be empty"));
+    }
+    let root_expanded = if root == "~" {
+        pt_fleet::home_dir()
+    } else if let Some(rest) = root.strip_prefix("~/") {
+        pt_fleet::home_dir().join(rest)
+    } else {
+        PathBuf::from(root)
+    };
+    let canon_root = std::fs::canonicalize(&root_expanded).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            rpc_error("not_found", format!("workspace root not found: {root}"))
+        } else {
+            rpc_error("io_error", format!("failed to access workspace root: {e}"))
+        }
+    })?;
+    if !canon_root.is_dir() {
+        return Err(rpc_error("not_a_directory", "workspace root is not a directory"));
+    }
+    if rel_path.starts_with('/') || rel_path.starts_with('\\') {
+        return Err(rpc_error("path_outside_root", format!("path escapes workspace root: {rel_path}")));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => clean.push(part),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(rpc_error(
+                    "path_outside_root",
+                    format!("path escapes workspace root: {rel_path}"),
+                ));
+            }
+        }
+    }
+    if !allow_empty && clean.as_os_str().is_empty() {
+        return Err(rpc_error("invalid_path", "relative path must not be empty"));
+    }
+    let candidate = if clean.as_os_str().is_empty() {
+        canon_root.clone()
+    } else {
+        canon_root.join(&clean)
+    };
+    let canon_target = std::fs::canonicalize(&candidate).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            rpc_error("not_found", format!("path not found: {rel_path}"))
+        } else {
+            rpc_error("io_error", format!("failed to resolve path: {e}"))
+        }
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(rpc_error(
+            "path_outside_root",
+            format!("path escapes workspace root: {rel_path}"),
+        ));
+    }
+    Ok((canon_root, canon_target))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn macos_app_bundle_candidates(name: &str) -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        match name {
+            "cursor" => &["/Applications/Cursor.app/Contents/Resources/app/bin/cursor"],
+            "code" => &["/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"],
+            "zed" => &["/Applications/Zed.app/Contents/MacOS/cli"],
+            _ => &[],
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        &[]
+    }
+}
+
+fn resolve_executable_in_dirs(
+    name: &str,
+    path_env: Option<&std::ffi::OsStr>,
+    fallback_dirs: &[&Path],
+) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains(std::path::MAIN_SEPARATOR) || name.contains('/') {
+        let candidate = PathBuf::from(name);
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for fallback_dir in fallback_dirs {
+        let candidate = fallback_dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for app_bin in macos_app_bundle_candidates(name) {
+        let candidate = PathBuf::from(app_bin);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_executable_path(name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let fallback_dirs = [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
+    #[cfg(not(target_os = "macos"))]
+    let fallback_dirs: [&Path; 0] = [];
+    let path_env = std::env::var_os("PATH");
+    resolve_executable_in_dirs(name, path_env.as_deref(), &fallback_dirs)
+}
+
+fn editor_args(program: &str, target: &Path, line: Option<u32>) -> Vec<String> {
+    let path_str = target.to_string_lossy().into_owned();
+    let line = line.filter(|&l| l > 0);
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "cursor" | "code" | "code-insiders" | "codium" => match line {
+            Some(l) => vec!["--goto".to_string(), format!("{path_str}:{l}")],
+            None => vec![path_str],
+        },
+        "zed" | "subl" | "sublime" => match line {
+            Some(l) => vec![format!("{path_str}:{l}")],
+            None => vec![path_str],
+        },
+        "vim" | "nvim" | "vi" | "nano" | "emacs" => match line {
+            Some(l) => vec![format!("+{l}"), path_str],
+            None => vec![path_str],
+        },
+        _ => vec![path_str],
+    }
+}
+
+fn resolve_editor_command(
+    target: &Path,
+    line: Option<u32>,
+    explicit: Option<&str>,
+    resolve_bin: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<(String, Vec<String>), RpcError> {
+    #[cfg(target_os = "macos")]
+    let fallback_opener = "/usr/bin/open";
+    #[cfg(not(target_os = "macos"))]
+    let fallback_opener = "xdg-open";
+
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return match raw.to_ascii_lowercase().as_str() {
+            "default" => Ok((
+                fallback_opener.to_string(),
+                vec![target.to_string_lossy().into_owned()],
+            )),
+            ed @ ("cursor" | "code" | "zed") => {
+                let program = resolve_bin(ed)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| ed.to_string());
+                Ok((program, editor_args(ed, target, line)))
+            }
+            other => Err(rpc_error(
+                "invalid_editor",
+                format!("unsupported editor: {other}"),
+            )),
+        };
+    }
+
+    for env_key in ["VISUAL", "EDITOR"] {
+        if let Ok(val) = std::env::var(env_key) {
+            if let Some(prog) = val.split_whitespace().next().filter(|s| !s.is_empty()) {
+                if let Some(resolved) = resolve_bin(prog) {
+                    return Ok((
+                        resolved.to_string_lossy().into_owned(),
+                        editor_args(prog, target, line),
+                    ));
+                }
+            }
+        }
+    }
+
+    for cand in ["cursor", "code", "zed"] {
+        if let Some(resolved) = resolve_bin(cand) {
+            return Ok((
+                resolved.to_string_lossy().into_owned(),
+                editor_args(cand, target, line),
+            ));
+        }
+    }
+
+    Ok((
+        fallback_opener.to_string(),
+        vec![target.to_string_lossy().into_owned()],
+    ))
+}
+
+fn run_external_command(inner: &Inner, program: &str, args: &[String]) -> Result<(), RpcError> {
+    let custom = inner
+        .external_launcher
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(launcher) = custom {
+        return launcher(program, args)
+            .map_err(|e| rpc_error("open_failed", format!("external launcher failed: {e}")));
+    }
+    let status = std::process::Command::new(program).args(args).status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(rpc_error(
+            "open_failed",
+            format!("{program} exited with {s}"),
+        )),
+        Err(e) => Err(rpc_error(
+            "open_failed",
+            format!("failed to launch {program}: {e}"),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6216,5 +6556,485 @@ mod tests {
             }
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    type RecordedLauncherCalls = Arc<StdMutex<Vec<(String, Vec<String>)>>>;
+
+    async fn make_open_in_test_core(base: &Path) -> (Core, RecordedLauncherCalls) {
+        let state_dir = base.join("state");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&state_dir).expect("state_dir");
+        std::fs::create_dir_all(&data_dir).expect("data_dir");
+        let core = Core::with_ssh_runner(
+            CoreOptions {
+                state_dir_override: Some(state_dir),
+                polytoken_data_dir_override: Some(data_dir),
+                polytoken_bin_override: Some(PathBuf::from("/usr/bin/true")),
+                ..CoreOptions::default()
+            },
+            Arc::new(MockSshRunner::new()),
+        )
+        .await
+        .expect("core");
+        let calls: RecordedLauncherCalls = Arc::new(StdMutex::new(Vec::new()));
+        let calls_ref = Arc::clone(&calls);
+        core.set_external_launcher(Arc::new(move |prog, args| {
+            calls_ref
+                .lock()
+                .expect("lock calls")
+                .push((prog.to_string(), args.to_vec()));
+            Ok(())
+        }));
+        (core, calls)
+    }
+
+    #[tokio::test]
+    async fn open_in_editor_rejects_remote_and_path_traversal() {
+        let base = std::env::temp_dir().join(format!(
+            "pt-core-open-in-editor-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let root = base.join("repo");
+        let outside = base.join("secret.txt");
+        std::fs::create_dir_all(root.join("src")).expect("repo/src");
+        std::fs::write(root.join("src/lib.rs"), "fn main() {}\n").expect("lib.rs");
+        std::fs::write(&outside, "secret\n").expect("outside");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("src/escape_link")).expect("symlink");
+
+        let (core, calls) = make_open_in_test_core(&base).await;
+
+        let remote = core
+            .rpc(json!({
+                "type": "open_in_editor",
+                "host_id": "ssh:devbox",
+                "root": root.to_string_lossy(),
+                "rel_path": "src/lib.rs"
+            }))
+            .await;
+        assert_eq!(remote["ok"], false);
+        assert_eq!(remote["error"]["code"], "unsupported_remote");
+        assert_eq!(remote["error"]["message"], "Not available over SSH yet");
+
+        let traversal = core
+            .rpc(json!({
+                "type": "open_in_editor",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": "../secret.txt"
+            }))
+            .await;
+        assert_eq!(traversal["ok"], false);
+        assert_eq!(traversal["error"]["code"], "path_outside_root");
+
+        #[cfg(unix)]
+        {
+            let symlink_escape = core
+                .rpc(json!({
+                    "type": "open_in_editor",
+                    "host_id": "local",
+                    "root": root.to_string_lossy(),
+                    "rel_path": "src/escape_link"
+                }))
+                .await;
+            assert_eq!(symlink_escape["ok"], false);
+            assert_eq!(symlink_escape["error"]["code"], "path_outside_root");
+        }
+
+        assert!(calls.lock().expect("calls").is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn open_in_editor_passes_goto_and_zed_line_args() {
+        let base = std::env::temp_dir().join(format!(
+            "pt-core-open-in-args-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let root = base.join("repo");
+        std::fs::create_dir_all(root.join("src")).expect("repo/src");
+        let file = root.join("src/main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("main.rs");
+        let canon_file = std::fs::canonicalize(&file).expect("canon file");
+
+        let (core, calls) = make_open_in_test_core(&base).await;
+
+        let res_cursor = core
+            .rpc(json!({
+                "type": "open_in_editor",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": "src/main.rs",
+                "line": 42,
+                "editor": "cursor"
+            }))
+            .await;
+        assert_eq!(res_cursor["ok"], true, "cursor res: {res_cursor}");
+
+        let res_code = core
+            .rpc(json!({
+                "type": "open_in_editor",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": "src/main.rs",
+                "line": 7,
+                "editor": "code"
+            }))
+            .await;
+        assert_eq!(res_code["ok"], true, "code res: {res_code}");
+
+        let res_zed = core
+            .rpc(json!({
+                "type": "open_in_editor",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": "src/main.rs",
+                "line": 99,
+                "editor": "zed"
+            }))
+            .await;
+        assert_eq!(res_zed["ok"], true, "zed res: {res_zed}");
+
+        let recorded = calls.lock().expect("calls").clone();
+        assert_eq!(recorded.len(), 3);
+        let expected_cursor = find_executable_path("cursor")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "cursor".to_string());
+        let expected_code = find_executable_path("code")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "code".to_string());
+        let expected_zed = find_executable_path("zed")
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "zed".to_string());
+        assert_eq!(
+            recorded[0],
+            (
+                expected_cursor,
+                vec!["--goto".to_string(), format!("{}:42", canon_file.display())]
+            )
+        );
+        assert_eq!(
+            recorded[1],
+            (
+                expected_code,
+                vec!["--goto".to_string(), format!("{}:7", canon_file.display())]
+            )
+        );
+        assert_eq!(
+            recorded[2],
+            (
+                expected_zed,
+                vec![format!("{}:99", canon_file.display())]
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn open_in_editor_resolves_and_launches_full_fallback_executable_under_restricted_path() {
+        let base = std::env::temp_dir().join(format!(
+            "pt-core-open-in-fallback-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let restricted_path_dir = base.join("empty-path");
+        let fallback_dir = base.join("fallback-bin");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&restricted_path_dir).expect("empty-path");
+        std::fs::create_dir_all(&fallback_dir).expect("fallback-bin");
+        std::fs::create_dir_all(&repo).expect("repo");
+
+        let target = repo.join("lib.rs");
+        std::fs::write(&target, "fn main() {}\n").expect("lib.rs");
+        let marker_out = base.join("launched-args.txt");
+        let fake_cursor = fallback_dir.join("cursor");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &fake_cursor,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                    marker_out.display()
+                ),
+            )
+            .expect("write fake cursor");
+            std::fs::set_permissions(&fake_cursor, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake cursor");
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&fake_cursor, "").expect("write fake cursor");
+        }
+
+        // Under a restricted PATH that excludes fallback_dir, discovery must still resolve
+        // and return the full executable path (not bare "cursor").
+        let (program, args) = resolve_editor_command(
+            &target,
+            Some(12),
+            Some("cursor"),
+            |name| {
+                resolve_executable_in_dirs(
+                    name,
+                    Some(restricted_path_dir.as_os_str()),
+                    &[fallback_dir.as_path()],
+                )
+            },
+        )
+        .expect("resolve explicit cursor");
+        assert_eq!(program, fake_cursor.to_string_lossy());
+        assert_eq!(
+            args,
+            vec!["--goto".to_string(), format!("{}:12", target.display())]
+        );
+
+        let (auto_program, auto_args) = resolve_editor_command(
+            &target,
+            Some(5),
+            None,
+            |name| {
+                if name == "cursor" {
+                    resolve_executable_in_dirs(
+                        name,
+                        Some(restricted_path_dir.as_os_str()),
+                        &[fallback_dir.as_path()],
+                    )
+                } else {
+                    None
+                }
+            },
+        )
+        .expect("resolve fallback cursor");
+        assert_eq!(auto_program, fake_cursor.to_string_lossy());
+        assert_eq!(
+            auto_args,
+            vec!["--goto".to_string(), format!("{}:5", target.display())]
+        );
+
+        // Verify launching the resolved full path actually executes without needing fallback_dir in PATH.
+        #[cfg(unix)]
+        {
+            let status = std::process::Command::new(&program)
+                .env("PATH", &restricted_path_dir)
+                .args(&args)
+                .status()
+                .expect("launch resolved full path");
+            assert!(status.success(), "resolved full path should execute cleanly");
+            let written = std::fs::read_to_string(&marker_out).expect("read marker");
+            assert_eq!(
+                written.lines().collect::<Vec<_>>(),
+                vec!["--goto", &format!("{}:12", target.display())]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn open_in_terminal_resolves_file_to_parent_dir_and_rejects_remote_and_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "pt-core-open-in-term-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let root = base.join("repo");
+        let sub = root.join("src/nested");
+        std::fs::create_dir_all(&sub).expect("repo/src/nested");
+        std::fs::write(sub.join("mod.rs"), "// mod\n").expect("mod.rs");
+        let canon_sub = std::fs::canonicalize(&sub).expect("canon sub");
+        let canon_root = std::fs::canonicalize(&root).expect("canon root");
+
+        let (core, calls) = make_open_in_test_core(&base).await;
+
+        let remote = core
+            .rpc(json!({
+                "type": "open_in_terminal",
+                "host_id": "ssh:devbox",
+                "root": root.to_string_lossy(),
+                "rel_path": "src/nested/mod.rs"
+            }))
+            .await;
+        assert_eq!(remote["ok"], false);
+        assert_eq!(remote["error"]["code"], "unsupported_remote");
+
+        let escape = core
+            .rpc(json!({
+                "type": "open_in_terminal",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": "../outside"
+            }))
+            .await;
+        assert_eq!(escape["ok"], false);
+        assert_eq!(escape["error"]["code"], "path_outside_root");
+
+        let res_file = core
+            .rpc(json!({
+                "type": "open_in_terminal",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": "src/nested/mod.rs"
+            }))
+            .await;
+        assert_eq!(res_file["ok"], true, "term file res: {res_file}");
+
+        let res_root = core
+            .rpc(json!({
+                "type": "open_in_terminal",
+                "host_id": "local",
+                "root": root.to_string_lossy()
+            }))
+            .await;
+        assert_eq!(res_root["ok"], true, "term root res: {res_root}");
+
+        let recorded = calls.lock().expect("calls").clone();
+        assert_eq!(recorded.len(), 2);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                recorded[0],
+                (
+                    "/usr/bin/open".to_string(),
+                    vec![
+                        "-a".to_string(),
+                        "Terminal".to_string(),
+                        canon_sub.to_string_lossy().into_owned(),
+                    ]
+                )
+            );
+            assert_eq!(
+                recorded[1],
+                (
+                    "/usr/bin/open".to_string(),
+                    vec![
+                        "-a".to_string(),
+                        "Terminal".to_string(),
+                        canon_root.to_string_lossy().into_owned(),
+                    ]
+                )
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                recorded[0],
+                (
+                    "x-terminal-emulator".to_string(),
+                    vec![
+                        "--working-directory".to_string(),
+                        canon_sub.to_string_lossy().into_owned(),
+                    ]
+                )
+            );
+            assert_eq!(
+                recorded[1],
+                (
+                    "x-terminal-emulator".to_string(),
+                    vec![
+                        "--working-directory".to_string(),
+                        canon_root.to_string_lossy().into_owned(),
+                    ]
+                )
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn open_in_preserves_leading_and_trailing_spaces_in_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "pt-core-open-in-spaces-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let root = base.join(" repo with spaces ");
+        let spaced_dir = root.join(" dir with spaces ");
+        std::fs::create_dir_all(&spaced_dir).expect("spaced dir");
+        let leading_file = root.join(" leading.txt");
+        let trailing_file = spaced_dir.join("trailing.txt ");
+        std::fs::write(&leading_file, "leading\n").expect("leading.txt");
+        std::fs::write(&trailing_file, "trailing\n").expect("trailing.txt");
+
+        let canon_leading = std::fs::canonicalize(&leading_file).expect("canon leading");
+        let canon_trailing = std::fs::canonicalize(&trailing_file).expect("canon trailing");
+        let canon_spaced_dir = std::fs::canonicalize(&spaced_dir).expect("canon spaced dir");
+
+        let (core, calls) = make_open_in_test_core(&base).await;
+
+        let res_leading = core
+            .rpc(json!({
+                "type": "open_in_editor",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": " leading.txt",
+                "editor": "code"
+            }))
+            .await;
+        assert_eq!(res_leading["ok"], true, "leading editor res: {res_leading}");
+
+        let res_trailing = core
+            .rpc(json!({
+                "type": "open_in_editor",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": " dir with spaces /trailing.txt ",
+                "editor": "code"
+            }))
+            .await;
+        assert_eq!(res_trailing["ok"], true, "trailing editor res: {res_trailing}");
+
+        let res_term = core
+            .rpc(json!({
+                "type": "open_in_terminal",
+                "host_id": "local",
+                "root": root.to_string_lossy(),
+                "rel_path": " dir with spaces /trailing.txt "
+            }))
+            .await;
+        assert_eq!(res_term["ok"], true, "spaced terminal res: {res_term}");
+
+        let recorded = calls.lock().expect("calls").clone();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[0].1,
+            vec![canon_leading.to_string_lossy().into_owned()]
+        );
+        assert_eq!(
+            recorded[1].1,
+            vec![canon_trailing.to_string_lossy().into_owned()]
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                recorded[2],
+                (
+                    "/usr/bin/open".to_string(),
+                    vec![
+                        "-a".to_string(),
+                        "Terminal".to_string(),
+                        canon_spaced_dir.to_string_lossy().into_owned(),
+                    ]
+                )
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                recorded[2],
+                (
+                    "x-terminal-emulator".to_string(),
+                    vec![
+                        "--working-directory".to_string(),
+                        canon_spaced_dir.to_string_lossy().into_owned(),
+                    ]
+                )
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

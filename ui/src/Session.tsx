@@ -503,6 +503,66 @@ export function SessionPane(p: {
                         )
                       }
                     />
+                    <Show
+                      when={(() => {
+                        const bState = c.bridgeState();
+                        if (bState === "reconnecting" || bState === "disconnected") {
+                          return {
+                            kind: "bridge" as const,
+                            text:
+                              bState === "reconnecting"
+                                ? "Connection lost · Reconnecting…"
+                                : "Connection lost · Disconnected",
+                          };
+                        }
+                        const sum = c.summary(session_key);
+                        const hostId = sum?.host_id ?? "local";
+                        const host = c.hosts?.().find((h) => h.host_id === hostId);
+                        const hState = host?.connection_state as string | undefined;
+                        if (
+                          hState === "reconnecting" ||
+                          hState === "error" ||
+                          hState === "disconnected"
+                        ) {
+                          const label =
+                            host?.label ||
+                            sum?.remote_host_label ||
+                            hostId.replace(/^ssh:/, "");
+                          return {
+                            kind: "host" as const,
+                            text:
+                              hState === "error"
+                                ? host?.last_error
+                                  ? `Connection error · ${label} · ${host.last_error}`
+                                  : `Connection error · ${label}`
+                                : `Reconnecting to ${label}…`,
+                          };
+                        }
+                        return null;
+                      })()}
+                    >
+                      {(banner) => (
+                        <div
+                          class="connection-banner"
+                          data-connection-banner
+                          data-connection-kind={banner().kind}
+                          role="status"
+                          aria-live="polite"
+                        >
+                          <span class="connection-banner-text">
+                            {banner().text}
+                          </span>
+                          <button
+                            type="button"
+                            class="connection-banner-btn"
+                            data-connection-reconnect
+                            onClick={() => c.reconnectNow()}
+                          >
+                            Reconnect
+                          </button>
+                        </div>
+                      )}
+                    </Show>
                     <Composer
                       view={v()}
                       client={c}

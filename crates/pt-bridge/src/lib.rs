@@ -1439,6 +1439,21 @@ pub enum BridgeRequest {
     OpenExternalUrl {
         url: String,
     },
+    OpenInEditor {
+        host_id: HostId,
+        root: String,
+        rel_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        editor: Option<String>,
+    },
+    OpenInTerminal {
+        host_id: HostId,
+        root: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rel_path: Option<String>,
+    },
     BackgroundCurrentTool {
         session_key: SessionKey,
     },
@@ -3016,6 +3031,59 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&activated).expect("encodes"),
             activated_json
+        );
+    }
+
+    #[test]
+    fn open_in_editor_and_terminal_roundtrip() {
+        let editor_json = json!({
+            "type": "open_in_editor",
+            "host_id": "local",
+            "root": "/tmp/repo",
+            "rel_path": "src/main.rs",
+            "line": 42,
+            "editor": "cursor"
+        });
+        let editor_req: BridgeRequest =
+            serde_json::from_value(editor_json.clone()).expect("decodes open_in_editor");
+        assert_eq!(
+            serde_json::to_value(&editor_req).expect("encodes"),
+            editor_json
+        );
+
+        let editor_min_json = json!({
+            "type": "open_in_editor",
+            "host_id": "ssh:devbox",
+            "root": "/home/dev/repo",
+            "rel_path": "README.md"
+        });
+        let editor_min_req: BridgeRequest =
+            serde_json::from_value(editor_min_json.clone()).expect("decodes minimal open_in_editor");
+        assert_eq!(
+            serde_json::to_value(&editor_min_req).expect("encodes"),
+            editor_min_json
+        );
+
+        let term_json = json!({
+            "type": "open_in_terminal",
+            "host_id": "local",
+            "root": "/tmp/repo",
+            "rel_path": "src/main.rs"
+        });
+        let term_req: BridgeRequest =
+            serde_json::from_value(term_json.clone()).expect("decodes open_in_terminal");
+        assert_eq!(serde_json::to_value(&term_req).expect("encodes"), term_json);
+
+        let term_root_json = json!({
+            "type": "open_in_terminal",
+            "host_id": "local",
+            "root": "/tmp/repo"
+        });
+        let term_root_req: BridgeRequest = serde_json::from_value(term_root_json.clone())
+            .expect("decodes open_in_terminal without rel_path");
+        assert_eq!(
+            serde_json::to_value(&term_root_req).expect("encodes"),
+            term_root_json
         );
     }
 }
