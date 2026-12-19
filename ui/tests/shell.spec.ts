@@ -142,6 +142,7 @@ test("duplicate-binding guard rejects conflicts in UI, persistence, and registry
     );
   });
   await p.reload();
+  await expect(p.locator(".operator")).toBeVisible();
   await p.keyboard.press("Meta+Slash");
   await expect(p.locator('[data-command-id="search"] kbd')).toHaveText("⌘K");
   await expect(p.locator('[data-command-id="projectPicker"] kbd')).toHaveText(
@@ -443,6 +444,7 @@ test("reserved pointing chords are rejected across registry, overrides, persiste
     );
   });
   await p.reload();
+  await expect(p.locator(".operator")).toBeVisible();
   await p.keyboard.press("Meta+Slash");
   await expect(p.getByRole("dialog")).toContainText("Shortcuts");
   await expect(p.locator('[data-command-id="search"] kbd')).toHaveText("⌘K");
@@ -557,6 +559,7 @@ test("Meta+Digit1-9 and Alt+ArrowLeft/Right are reserved across registry, overri
     );
   });
   await p.reload();
+  await expect(p.locator(".operator")).toBeVisible();
   await p.keyboard.press("Meta+Slash");
   await expect(p.getByRole("dialog")).toContainText("Shortcuts");
   await expect(p.locator('[data-command-id="search"] kbd')).toHaveText("⌘K");
@@ -726,4 +729,32 @@ test("Meta+Backslash hides and reopens sidebar with defaultPrevented in both dir
   // Reopening the sidebar must also preventDefault.
   expect(await dispatchToggleSidebar()).toBe(true);
   await expect(p.getByRole("button", { name: "Hide sidebar" })).toBeVisible();
+});
+
+test("theme selection colors stay independent of session and tab fills", async ({
+  page,
+}) => {
+  await page.getByTitle("Open loader.rs").click();
+  const active = page.locator(".session.chosen, .rs-tab.active");
+  await expect(active).toHaveCount(2);
+  const fills = () =>
+    active.evaluateAll((items) =>
+      items.map((item) => getComputedStyle(item).backgroundColor),
+    );
+
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    const shell = page.locator(".shell");
+    await expect(shell).toHaveAttribute("data-variant", colorScheme);
+    const before = await fills();
+    await shell.evaluate((el) => {
+      el.style.setProperty("--sel", "#ff00ff");
+      el.style.setProperty("--prompt-sel", "#00ffff");
+    });
+    expect(await fills()).toEqual(before);
+    await shell.evaluate((el) => {
+      el.style.removeProperty("--sel");
+      el.style.removeProperty("--prompt-sel");
+    });
+  }
 });

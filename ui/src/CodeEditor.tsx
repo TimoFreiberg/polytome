@@ -179,7 +179,7 @@ const polytokenEditorTheme = EditorView.theme({
     position: "relative",
     display: "block",
     padding: "4px 28px 4px 8px",
-    fontFamily: '"Manrope Variable", system-ui, sans-serif', fontSize: "11.5px", lineHeight: "1.2",
+    fontFamily: 'var(--sans)', fontSize: "11.5px", lineHeight: "1.2",
   },
   ".cm-panel.cm-search input, .cm-panel.cm-search button, .cm-panel.cm-search label": {
     verticalAlign: "middle",
@@ -200,14 +200,14 @@ const polytokenEditorTheme = EditorView.theme({
     borderRadius: "var(--radius)", padding: "2px 6px", fontSize: "11px", lineHeight: "1",
     cursor: "pointer", whiteSpace: "nowrap",
   },
-  ".cm-panel.cm-search button.cm-button:hover": { backgroundColor: "var(--sel)", borderColor: "var(--line)" },
+  ".cm-panel.cm-search button.cm-button:hover": { backgroundColor: "var(--hover)", borderColor: "var(--line)" },
   '.cm-panel.cm-search button[name="close"]': {
     position: "absolute", top: "4px", right: "6px", width: "22px", height: "22px", margin: "0",
     display: "inline-flex", alignItems: "center", justifyContent: "center",
     borderRadius: "var(--radius)", color: "var(--mut)", backgroundColor: "transparent",
     border: "none", padding: "0", cursor: "pointer", fontSize: "14px", lineHeight: "1",
   },
-  '.cm-panel.cm-search button[name="close"]:hover': { color: "var(--fg)", backgroundColor: "var(--sel)" },
+  '.cm-panel.cm-search button[name="close"]:hover': { color: "var(--fg)", backgroundColor: "var(--hover)" },
   ".cm-panel.cm-search label": {
     display: "inline-flex", alignItems: "center", gap: "3px",
     fontSize: "11px", color: "var(--mut)", whiteSpace: "nowrap",

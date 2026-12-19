@@ -25,7 +25,6 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.3",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
-    "@fontsource-variable/manrope": "^5.3.2",
     "@lezer/highlight": "^1.2.5",
     "@tauri-apps/api": "^2.13.0",
     "@xterm/addon-fit": "^0.11.0",

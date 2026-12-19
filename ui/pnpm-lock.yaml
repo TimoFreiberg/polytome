@@ -53,9 +53,6 @@ importers:
       '@fontsource-variable/jetbrains-mono':
         specifier: ^5.3.1
         version: 5.3.1
-      '@fontsource-variable/manrope':
-        specifier: ^5.3.2
-        version: 5.3.2
       '@lezer/highlight':
         specifier: ^1.2.5
         version: 1.2.5
@@ -248,9 +245,6 @@ packages:
 
   '@fontsource-variable/jetbrains-mono@5.3.1':
     resolution: {integrity: sha512-vMT6GZLekHGSS+WxmiIcIiA7rStudDPKVMNezDVonS/8cVB12vyF0bhGAHWWBJuTq4c8VYf36/N+eMLhlPsQBg==}
-
-  '@fontsource-variable/manrope@5.3.2':
-    resolution: {integrity: sha512-j5bkPIJfdCdwLbeqxTn+/eCWEA5MYDC47nQTQI55OaXT6JfjjeHZpSkFpVsEVHaZC9DU63RITWnw0UDoro6raw==}
 
   '@jridgewell/gen-mapping@0.3.13':
     resolution: {integrity: sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==}
@@ -1162,8 +1156,6 @@ snapshots:
       w3c-keyname: 2.2.8
 
   '@fontsource-variable/jetbrains-mono@5.3.1': {}
-
-  '@fontsource-variable/manrope@5.3.2': {}
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:

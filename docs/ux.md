@@ -2,7 +2,9 @@
 
 Personal macOS desktop client using **Tauri v2, Solid, and Rust**. Target the current Polytoken release (`v0.10.4`+). No runtime version gate or compatibility layer. Show unknown messages as inspectable errors. Cover all current tools and protocol messages. Keep client validation minimal.
 
-Use Alloy charcoal, gold and silver (piggybacking on Polytoken themes via `pt-core/src/themes.rs`, plus optional GUI proportional/monospace font overrides), a fading rule by elapsed time, and proportional sans-serif except for code. Keep the reading surface quiet.
+Use Codex desktop styling with the active Polytoken palette from `pt-core/src/themes.rs`. Use the system sans-serif for UI and prose, and monospace for code. Keep the sidebar lightly tinted, headers open, and dividers subtle. Use neutral fills for active sessions and tabs. Reserve Polytoken’s selection colors for selected text and preserve its semantic colors for activity, references, syntax, and diffs.
+
+Show user prompts in right-aligned rounded bubbles and leave assistant prose unboxed. Keep the fading rule beside elapsed time. Give the composer a rounded outline and a circular send button.
 
 ## Everyday use
 

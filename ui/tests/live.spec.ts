@@ -5489,11 +5489,14 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   await p.locator(".pin textarea").press("Enter");
   await expect(composer.locator(".chip")).toHaveCount(1);
 
-  // 2. Workbench launchers remain accessible across viewport heights and live job updates!
+  // Forty attachments put the later launchers in the scrollable overflow menu.
+  await p.getByRole("button", { name: "More workspace actions" }).click();
   const diffBtn = p.locator('[data-drawer-item="jj"]');
-  await expect(diffBtn).toBeVisible();
+  await diffBtn.scrollIntoViewIfNeeded();
+  await expect(diffBtn).toBeInViewport();
   await p.setViewportSize({ width: 1100, height: 520 });
-  await expect(diffBtn).toBeVisible();
+  await diffBtn.scrollIntoViewIfNeeded();
+  await expect(diffBtn).toBeInViewport();
 
   emit({
     type: "session_attached_updated",
@@ -5515,7 +5518,9 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
     },
   });
 
-  await expect(p.locator('[data-drawer-item="job:job-21"]')).toBeVisible();
+  const newJob = p.locator('[data-drawer-item="job:job-21"]');
+  await newJob.scrollIntoViewIfNeeded();
+  await expect(newJob).toBeInViewport();
 });
 
 test("REQ-027: chrome bar keeps sidebar toggle, session history and quick navigate fixed in place", async ({
