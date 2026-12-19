@@ -3,6 +3,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
+import { activeKeysFor } from "../keys";
 import { writeClipboard } from "../model";
 import { openExternalUrl } from "../transport";
 
@@ -154,8 +155,15 @@ export function createTerminalHandle(): TerminalHandle {
       }
       return false;
     }
-    // Let Ctrl+` bubble to toggle the terminal closed.
-    if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.code === "Backquote") {
+    // Let Ctrl+` bubble when toggleTerminal is actively bound to it.
+    if (
+      ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      ev.code === "Backquote" &&
+      activeKeysFor("toggleTerminal").includes("Ctrl+Backquote")
+    ) {
       return false;
     }
     return true;

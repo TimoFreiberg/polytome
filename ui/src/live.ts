@@ -23,7 +23,7 @@ import {
   disposeSessionTerminal,
   pruneSessionTerminals,
 } from "./TerminalPane";
-import { applyKeyOverrides, setKeySync } from "./keys";
+import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
   cloneDraftBasePayload,
   getDraftRevision,
@@ -266,14 +266,12 @@ function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
     if (typeof preferences.font_size_px === "number")
       writeIfAbsent("pt:font-size-px", preferences.font_size_px);
     const overrides = preferences.keymap_overrides ?? {};
-    let hasStoredKeys = false;
-    try {
-      hasStoredKeys = localStorage.getItem("keys.bindings.v1") !== null;
-    } catch {
-      hasStoredKeys = false;
-    }
-    if (Object.keys(overrides).length || !hasStoredKeys)
+    if (
+      Object.keys(overrides).length > 0 ||
+      Object.keys(keyOverrides()).length === 0
+    ) {
       applyKeyOverrides(overrides);
+    }
   }
 }
 export async function live(): Promise<Live> {

@@ -213,8 +213,14 @@ test("duplicate-binding guard rejects conflicts in UI, persistence, and registry
       modalOpen: false,
     });
 
-    keys.applyKeyOverrides({ search: ["Meta+KeyP"] });
-    const searchAfterCollidingOverride = keys.binding("search");
+    keys.applyKeyOverrides({ search: ["Alt+Shift+KeyQ"] });
+    const searchAfterDynamicCollision = keys.binding("search");
+    keys.applyKeyOverrides({
+      search: ["Alt+KeyX"],
+      projectPicker: ["Alt+KeyX"],
+    });
+    const projectPickerAfterDupOverride = keys.binding("projectPicker");
+    keys.resetKeys();
 
     dispose();
     const listedAfter = keys.listCommands().some((c) => c.id === "test.custom");
@@ -231,7 +237,8 @@ test("duplicate-binding guard rejects conflicts in UI, persistence, and registry
       rebindAgainstBuiltin,
       executed,
       ran,
-      searchAfterCollidingOverride,
+      searchAfterDynamicCollision,
+      projectPickerAfterDupOverride,
     };
   });
 
@@ -247,7 +254,8 @@ test("duplicate-binding guard rejects conflicts in UI, persistence, and registry
     rebindAgainstBuiltin: false,
     executed: true,
     ran: 1,
-    searchAfterCollidingOverride: "Meta+KeyK",
+    searchAfterDynamicCollision: "Meta+KeyK",
+    projectPickerAfterDupOverride: "Meta+KeyP",
   });
 });
 

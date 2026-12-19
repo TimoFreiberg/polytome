@@ -467,10 +467,32 @@ function readStoredKeys(): string | null {
   }
 }
 
+const LEGACY_PREVIOUS_DEFAULTS: Partial<Record<Action, readonly string[]>> = {
+  nextPane: ["Alt+ArrowRight"],
+  prevPane: ["Alt+ArrowLeft"],
+  toggleDrawer: ["Meta+Shift+KeyD", "Ctrl+Shift+KeyD"],
+  toggleSidebar: ["Meta+Backslash", "Ctrl+Backslash"],
+};
+
+function overridesFromMap(current: KeyMap): Record<string, string[]> {
+  const overrides: Record<string, string[]> = {};
+  for (const action of ACTIONS) {
+    if (current[action] && current[action] !== defaults[action]) {
+      overrides[action] = [current[action]];
+    }
+  }
+  return overrides;
+}
+
 function persistKeys(nextKeys: KeyMap): void {
   try {
     if (typeof localStorage === "undefined") return;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(nextKeys));
+    const overrides = overridesFromMap(nextKeys);
+    if (Object.keys(overrides).length === 0) {
+      localStorage.removeItem(STORAGE_KEY);
+    } else {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(overrides));
+    }
   } catch {
     // Storage may be unavailable or full; in-memory bindings still apply.
   }
@@ -489,40 +511,76 @@ function cloneDefaults(): KeyMap {
   return { ...defaults };
 }
 
-function sanitizeKeys(raw: unknown): KeyMap {
+function sanitizeKeys(raw: unknown): { map: KeyMap; needsRewrite: boolean } {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return cloneDefaults();
+    return { map: cloneDefaults(), needsRewrite: true };
   }
 
   const record = raw as Record<string, unknown>;
-  const sanitized = cloneDefaults();
+  const sanitized = {} as KeyMap;
+  const assigned = new Set<Action>();
   const used = new Set<string>();
+  let needsRewrite = false;
 
+  // Pass 1: reserve valid explicit entries from storage.
   for (const action of ACTIONS) {
     const rawValue = record[action];
-    let candidate =
-      typeof rawValue === "string" ? rawValue : defaults[action];
-    if (
-      (action === "nextPane" && candidate === "Alt+ArrowRight") ||
-      (action === "prevPane" && candidate === "Alt+ArrowLeft")
+    if (rawValue === undefined) continue;
+
+    let rawChord: string;
+    let isLegacyString = false;
+    if (typeof rawValue === "string") {
+      rawChord = rawValue;
+      isLegacyString = true;
+      needsRewrite = true;
+    } else if (
+      Array.isArray(rawValue) &&
+      typeof rawValue[0] === "string"
     ) {
-      candidate = defaults[action];
+      rawChord = rawValue[0];
+    } else {
+      return { map: cloneDefaults(), needsRewrite: true };
     }
 
-    const normalized = normalizeChord(candidate);
+    const normalized = normalizeChord(rawChord);
+    if (normalized === null) {
+      return { map: cloneDefaults(), needsRewrite: true };
+    }
+
     if (
-      normalized === null ||
-      RESERVED_CHORD_OWNERS.has(normalized) ||
-      used.has(normalized)
+      isLegacyString &&
+      LEGACY_PREVIOUS_DEFAULTS[action]?.includes(normalized)
     ) {
-      return cloneDefaults();
+      continue;
+    }
+
+    if (RESERVED_CHORD_OWNERS.has(normalized) || used.has(normalized)) {
+      return { map: cloneDefaults(), needsRewrite: true };
+    }
+
+    if (normalized === defaults[action]) {
+      needsRewrite = true;
     }
 
     used.add(normalized);
     sanitized[action] = normalized;
+    assigned.add(action);
   }
 
-  return sanitized;
+  // Pass 2: fill unclaimed defaults; displace defaults whose chord was claimed
+  // by an explicit user override.
+  for (const action of ACTIONS) {
+    if (assigned.has(action)) continue;
+    const def = defaults[action];
+    if (!used.has(def)) {
+      sanitized[action] = def;
+      used.add(def);
+    } else {
+      sanitized[action] = "";
+    }
+  }
+
+  return { map: sanitized, needsRewrite };
 }
 
 function loadKeys(): KeyMap {
@@ -530,8 +588,13 @@ function loadKeys(): KeyMap {
   if (stored === null) return cloneDefaults();
 
   try {
-    return sanitizeKeys(JSON.parse(stored));
+    const { map, needsRewrite } = sanitizeKeys(JSON.parse(stored));
+    if (needsRewrite) {
+      persistKeys(map);
+    }
+    return map;
   } catch {
+    clearStoredKeys();
     return cloneDefaults();
   }
 }
@@ -565,9 +628,10 @@ function topHandler(id: string): CommandHandler | undefined {
   return stack[stack.length - 1]?.handler;
 }
 
-function activeKeysFor(spec: CommandSpec, current: KeyMap): readonly string[] {
+function activeKeysForSpec(spec: CommandSpec, current: KeyMap): readonly string[] {
   if (isAction(spec.id)) {
     const primary = current[spec.id];
+    if (!primary) return [];
     if (spec.defaultKeys.length <= 1 || primary !== defaults[spec.id]) {
       return [primary];
     }
@@ -579,6 +643,11 @@ function activeKeysFor(spec: CommandSpec, current: KeyMap): readonly string[] {
     return secondaries.length > 0 ? [primary, ...secondaries] : [primary];
   }
   return spec.defaultKeys;
+}
+
+export function activeKeysFor(action: Action): readonly string[] {
+  const spec = BUILTIN_COMMANDS.find((cmd) => cmd.id === action);
+  return spec ? activeKeysForSpec(spec, keys()) : [];
 }
 
 function allCommandSpecs(): readonly CommandSpec[] {
@@ -619,7 +688,7 @@ export function registerCommand(spec: CommandSpec): () => void {
     for (const cmd of existing) {
       if (
         cmd.defaultKeys.includes(normalized) ||
-        activeKeysFor(cmd, current).includes(normalized)
+        activeKeysForSpec(cmd, current).includes(normalized)
       ) {
         throw new Error(
           `Duplicate keybinding "${normalized}" shared by "${cmd.id}" and "${spec.id}"`,
@@ -680,7 +749,7 @@ export function listCommands(ctx?: CommandContext): RegisteredCommand[] {
       category: spec.category,
       keywords: spec.keywords,
       defaultKeys: spec.defaultKeys,
-      keys: activeKeysFor(spec, current),
+      keys: activeKeysForSpec(spec, current),
       rebindable: isAction(spec.id),
       when: spec.when,
       handler: topHandler(spec.id),
@@ -698,7 +767,7 @@ export function getCommand(id: string): RegisteredCommand | undefined {
     category: spec.category,
     keywords: spec.keywords,
     defaultKeys: spec.defaultKeys,
-    keys: activeKeysFor(spec, keys()),
+    keys: activeKeysForSpec(spec, keys()),
     rebindable: isAction(spec.id),
     when: spec.when,
     handler: topHandler(spec.id),
@@ -754,24 +823,22 @@ let keySync: KeySync | undefined;
 
 /** Expose only the bindings that differ from defaults as override arrays. */
 export function keyOverrides(): Record<string, string[]> {
-  const current = keys();
-  const overrides: Record<string, string[]> = {};
-  for (const action of ACTIONS) {
-    if (current[action] !== defaults[action])
-      overrides[action] = [current[action]];
-  }
-  return overrides;
+  return overridesFromMap(keys());
 }
 
 /** Apply durable keymap overrides loaded from the client store. */
 export function applyKeyOverrides(
   overrides: Record<string, string[]> | undefined,
 ): void {
-  const next = cloneDefaults();
+  const next = {} as KeyMap;
+  const assigned = new Set<Action>();
   const used = new Set<string>();
   const extraChords = new Set(
     extraCommands().flatMap((cmd) => cmd.defaultKeys),
   );
+
+  // Pass 1: reserve valid explicit user overrides first so newly added
+  // defaults cannot silently discard a saved override.
   for (const action of ACTIONS) {
     const chord = overrides?.[action]?.[0];
     const normalized = chord ? normalizeChord(chord) : null;
@@ -779,15 +846,27 @@ export function applyKeyOverrides(
       normalized !== null &&
       !RESERVED_CHORD_OWNERS.has(normalized) &&
       !used.has(normalized) &&
-      !extraChords.has(normalized) &&
-      !ACTIONS.some(
-        (other) => other !== action && next[other] === normalized,
-      )
+      !extraChords.has(normalized)
     ) {
       next[action] = normalized;
       used.add(normalized);
+      assigned.add(action);
     }
   }
+
+  // Pass 2: fill unclaimed defaults; displace defaults whose chord was claimed
+  // by an explicit user override.
+  for (const action of ACTIONS) {
+    if (assigned.has(action)) continue;
+    const def = defaults[action];
+    if (!used.has(def) && !extraChords.has(def)) {
+      next[action] = def;
+      used.add(def);
+    } else {
+      next[action] = "";
+    }
+  }
+
   setKeys(next);
   persistKeys(next);
 }
@@ -825,7 +904,7 @@ export function matchCommand(
 
   const current = keys();
   for (const spec of allCommandSpecs()) {
-    const active = activeKeysFor(spec, current);
+    const active = activeKeysForSpec(spec, current);
     if (active.includes(chord)) {
       return {
         id: spec.id,
@@ -902,7 +981,7 @@ export function findBindingConflict(
   const current = keys();
   for (const spec of allCommandSpecs()) {
     if (spec.id === action) continue;
-    if (activeKeysFor(spec, current).includes(normalized)) return spec.id;
+    if (activeKeysForSpec(spec, current).includes(normalized)) return spec.id;
   }
   return undefined;
 }

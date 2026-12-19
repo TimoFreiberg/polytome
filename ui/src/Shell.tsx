@@ -1920,14 +1920,30 @@ export function Shell(p: {
   function beginRenameSession(x: Session) {
     if (x.isDraft) return;
     if (!side()) toggle(true);
+    if (activityViewActive() && !matchesActivityView(x)) {
+      setActivityViewActive(false);
+    }
+    if (activityFilter() !== "all" && !matchesActivityFilter(x, activityFilter())) {
+      setActivityFilter("all");
+    }
+    const gKey = groupKeyOf(x);
+    if (fold().includes(gKey)) {
+      const nextFold = fold().filter((g) => g !== gKey);
+      setFold(nextFold);
+      persist("fold", nextFold);
+    }
     setRenameDraft(x.title);
     setRenamingId(x.id);
     requestAnimationFrame(() => {
       const inp = document.querySelector<HTMLInputElement>(
         "[data-rename-session]",
       );
-      inp?.focus();
-      inp?.select();
+      if (inp) {
+        inp.focus();
+        inp.select();
+      } else if (renamingId() === x.id) {
+        setRenamingId("");
+      }
     });
   }
   const blur = () => {
