@@ -279,7 +279,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await frame.locator("#latency-p50").click();
     await expect(page.getByLabel("Reference comment")).toBeVisible();
     await page.getByLabel("Reference comment").fill("Make latency bar stacked");
-    await page.getByText("Add to draft").click();
+    await page.getByRole("button", { name: "Add to draft", exact: true }).click();
     const artifactChip = page
       .locator(".chip")
       .filter({ hasText: "Make latency bar stacked" });
@@ -298,7 +298,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
       .click();
     await expect(page.getByLabel("Reference comment")).toBeVisible();
     await page.getByLabel("Reference comment").fill("Change the inset");
-    await page.getByText("Add to draft").click();
+    await page.getByRole("button", { name: "Add to draft", exact: true }).click();
     const guiChip = page
       .locator(".chip")
       .filter({ hasText: "Change the inset" });

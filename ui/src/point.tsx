@@ -179,20 +179,11 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     let targetLeft = h.x;
     let targetTop = h.y;
     if (btnRect) {
-      const centerX = btnRect.left + btnRect.width / 2;
-      const centerY = btnRect.top + btnRect.height / 2;
-      const cx =
-        e.detail > 0 && btnRect.width > btnSize
-          ? Math.max(
-              btnRect.left + half,
-              Math.min(e.clientX, btnRect.right - half),
-            )
-          : centerX;
+      const hasPointer = e.detail > 0;
+      const cx = hasPointer ? e.clientX : btnRect.left + btnRect.width / 2;
+      const cy = hasPointer ? e.clientY : btnRect.top + btnRect.height / 2;
       targetLeft = Math.max(8, Math.min(cx - half, innerWidth - btnSize - 8));
-      targetTop = Math.max(
-        8,
-        Math.min(centerY - half, innerHeight - btnSize - 8),
-      );
+      targetTop = Math.max(8, Math.min(cy - half, innerHeight - btnSize - 8));
     }
     const cardW = Math.min(320, innerWidth - 16);
     const cardH = 190;

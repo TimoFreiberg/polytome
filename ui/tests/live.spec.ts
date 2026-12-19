@@ -116,7 +116,7 @@ test("real adapter renders, expands, annotates, persists and serializes", async 
   await p.getByTitle("Point and comment").click();
   await p.locator(".markdown strong").click();
   await p.getByLabel("Reference comment").fill("Check again");
-  await p.getByText("Add to draft").click();
+  await p.getByRole("button", { name: "Add to draft", exact: true }).click();
   await expect(p.locator(".chip")).toContainText("Check again");
   await p.reload();
   await expect(p.locator(".chip")).toContainText("Check again");
@@ -194,11 +194,11 @@ test("developer annotation pairs two comments with source and content", async ({
   await p.getByTitle("Point and comment").click();
   await p.getByRole("button", { name: "New session" }).click();
   await p.getByLabel("Reference comment").fill("Change the inset");
-  await p.getByText("Add to draft").click();
+  await p.getByRole("button", { name: "Add to draft", exact: true }).click();
   await p.getByTitle("Point and comment").click();
   await p.locator(".operator").click();
   await p.getByLabel("Reference comment").fill("Keep this aligned");
-  await p.getByText("Add to draft").click();
+  await p.getByRole("button", { name: "Add to draft", exact: true }).click();
   await expect(p.locator(".chip")).toHaveCount(2);
   await p.getByTitle("Send", { exact: true }).click();
   await expect
@@ -2062,7 +2062,7 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
     .locator('[data-turn="t-rich"] .activity summary')
     .first()
     .click();
-  await p.getByText("Add to draft").click();
+  await p.getByRole("button", { name: "Add to draft", exact: true }).click();
   // Collapse Worked so chip 1 must auto-reveal it!
   await p.locator('[data-turn="t-rich"] .duration').click();
   await expect(p.locator('[data-turn="t-rich"] .activity')).toHaveCount(0);
@@ -2071,7 +2071,7 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
   await p
     .locator('[data-turn="t-rich"] .markdown p', { hasText: "Paragraph 2:" })
     .click();
-  await p.getByText("Add to draft").click();
+  await p.getByRole("button", { name: "Add to draft", exact: true }).click();
   await expect(p.locator(".chip")).toHaveCount(2);
 
   // Scroll away to very bottom, then click chip 2 (Paragraph 2) -> Paragraph 2 is targeted & inside viewport!
@@ -2339,7 +2339,7 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
   await composer.fill("");
   await p.getByTitle("Point and comment").click();
   await p.locator('[data-turn="t-hist"] .operator').click();
-  await p.getByText("Add to draft").click();
+  await p.getByRole("button", { name: "Add to draft", exact: true }).click();
   await expect(p.locator(".chip")).toHaveCount(1);
   const wrappedSentence =
     "Review every visual line of this wrapped paragraph carefully before recalling history. ".repeat(

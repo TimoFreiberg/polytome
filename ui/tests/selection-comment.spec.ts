@@ -235,6 +235,43 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
 
     const composer = page.locator("[data-composer]");
     await expect(composer.locator(".chip")).toHaveCount(1);
+
+    // Off-center click near the left edge centers the circular submit button under the cursor.
+    await selectParagraphText(page, 0);
+    await expect(pin).toBeVisible();
+    const edgeCommentBtn = pin.getByRole("button", { name: "Comment" });
+    const edgeBox = await edgeCommentBtn.boundingBox();
+    if (!edgeBox) throw new Error("Comment button has no bounding box");
+    const leftClickX = edgeBox.x + 3;
+    const leftClickY = edgeBox.y + 3;
+    await page.mouse.click(leftClickX, leftClickY);
+    const edgeSubmitBox = await pin
+      .getByRole("button", { name: "Add to draft", exact: true })
+      .boundingBox();
+    if (!edgeSubmitBox) throw new Error("Submit button has no bounding box");
+    expect(
+      Math.abs(edgeSubmitBox.x + edgeSubmitBox.width / 2 - leftClickX),
+    ).toBeLessThanOrEqual(1);
+    expect(
+      Math.abs(edgeSubmitBox.y + edgeSubmitBox.height / 2 - leftClickY),
+    ).toBeLessThanOrEqual(1);
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+
+    // Off-center double-click near the left and right corners of Comment still submits immediately.
+    for (const corner of ["left", "right"] as const) {
+      await selectParagraphText(page, 0);
+      await expect(pin).toBeVisible();
+      const box = await pin
+        .getByRole("button", { name: "Comment" })
+        .boundingBox();
+      if (!box) throw new Error("Comment button has no bounding box");
+      const cx = corner === "left" ? box.x + 3 : box.x + box.width - 3;
+      const cy = corner === "left" ? box.y + 3 : box.y + box.height - 3;
+      await page.mouse.dblclick(cx, cy);
+      await expect(pin).toHaveCount(0);
+    }
+    await expect(composer.locator(".chip")).toHaveCount(3);
   });
 
   test("FR #13: inserting a reference chip preserves scrollTop in a scrolled composer", async ({
