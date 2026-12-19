@@ -112,42 +112,60 @@ function splitMarkdownCodeBlocks(raw: string): CodeBlockSegment[] {
     return raw ? [{ kind: "text", text: raw }] : [];
   }
   const normalized = raw.replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
+  const lines: { text: string; start: number; end: number }[] = [];
+  let pos = 0;
+  while (pos <= normalized.length) {
+    const nl = normalized.indexOf("\n", pos);
+    if (nl === -1) {
+      lines.push({
+        text: normalized.slice(pos),
+        start: pos,
+        end: normalized.length,
+      });
+      break;
+    }
+    lines.push({ text: normalized.slice(pos, nl), start: pos, end: nl });
+    pos = nl + 1;
+  }
+
   const segments: CodeBlockSegment[] = [];
-  let textLines: string[] = [];
-
-  const flushText = () => {
-    if (textLines.length === 0) return;
-    segments.push({ kind: "text", text: textLines.join("\n") });
-    textLines = [];
-  };
-
+  let textStart = 0;
   let i = 0;
   while (i < lines.length) {
-    const openMatch = lines[i].match(CODE_FENCE_OPEN_RE);
+    const openMatch = lines[i].text.match(CODE_FENCE_OPEN_RE);
     if (openMatch) {
       const fenceLen = openMatch[1].length;
       const lang = openMatch[2] || "";
       let closeIdx = -1;
       const closeRe = new RegExp(`^\`{${fenceLen},}[ \\t]*$`);
       for (let j = i + 1; j < lines.length; j += 1) {
-        if (closeRe.test(lines[j])) {
+        if (closeRe.test(lines[j].text)) {
           closeIdx = j;
           break;
         }
       }
       if (closeIdx !== -1) {
-        flushText();
-        const code = lines.slice(i + 1, closeIdx).join("\n");
+        if (lines[i].start > textStart) {
+          segments.push({
+            kind: "text",
+            text: normalized.slice(textStart, lines[i].start),
+          });
+        }
+        const code = lines
+          .slice(i + 1, closeIdx)
+          .map((l) => l.text)
+          .join("\n");
         segments.push({ kind: "code", lang, code });
+        textStart = lines[closeIdx].end;
         i = closeIdx + 1;
         continue;
       }
     }
-    textLines.push(lines[i]);
     i += 1;
   }
-  flushText();
+  if (textStart < normalized.length) {
+    segments.push({ kind: "text", text: normalized.slice(textStart) });
+  }
   return segments;
 }
 
@@ -500,6 +518,8 @@ export function Composer(p: {
   }
   function exitCodeBlock(blockEl: HTMLElement, side: "before" | "after") {
     if (!el || !blockEl.isConnected) return;
+    const isNonEditable = (node: HTMLElement) =>
+      node.contentEditable === "false" || !node.isContentEditable;
     const r = document.createRange();
     if (side === "after") {
       let next = blockEl.nextSibling;
@@ -516,7 +536,19 @@ export function Composer(p: {
       } else if (next.nodeType === Node.TEXT_NODE) {
         r.setStart(next, 0);
       } else if (next instanceof HTMLElement) {
-        r.setStart(next, 0);
+        if (isNonEditable(next)) {
+          if (next.hasAttribute("data-composer-code-block")) {
+            const line = document.createElement("div");
+            line.setAttribute("data-composer-after-block", "true");
+            line.append(document.createElement("br"));
+            blockEl.after(line);
+            r.setStart(line, 0);
+          } else {
+            r.setStartAfter(blockEl);
+          }
+        } else {
+          r.setStart(next, 0);
+        }
       } else {
         r.setStartAfter(blockEl);
       }
@@ -535,8 +567,20 @@ export function Composer(p: {
       } else if (prev.nodeType === Node.TEXT_NODE) {
         r.setStart(prev, (prev as Text).data.length);
       } else if (prev instanceof HTMLElement) {
-        r.selectNodeContents(prev);
-        r.collapse(false);
+        if (isNonEditable(prev)) {
+          if (prev.hasAttribute("data-composer-code-block")) {
+            const line = document.createElement("div");
+            line.setAttribute("data-composer-after-block", "true");
+            line.append(document.createElement("br"));
+            blockEl.before(line);
+            r.setStart(line, 0);
+          } else {
+            r.setStartBefore(blockEl);
+          }
+        } else {
+          r.selectNodeContents(prev);
+          r.collapse(false);
+        }
       } else {
         r.setStartBefore(blockEl);
       }
@@ -656,24 +700,80 @@ export function Composer(p: {
         !ke.altKey
       ) {
         ke.preventDefault();
-        const start = ta.selectionStart ?? ta.value.length;
-        const end = ta.selectionEnd ?? ta.value.length;
-        if (!ke.shiftKey) {
-          ta.value = ta.value.slice(0, start) + "  " + ta.value.slice(end);
-          ta.selectionStart = ta.selectionEnd = start + 2;
+        const val = ta.value;
+        const start = ta.selectionStart ?? val.length;
+        const end = ta.selectionEnd ?? val.length;
+        if (start === end) {
+          if (!ke.shiftKey) {
+            ta.value = val.slice(0, start) + "  " + val.slice(end);
+            ta.selectionStart = ta.selectionEnd = start + 2;
+          } else {
+            const lineStart =
+              start === 0 ? 0 : val.lastIndexOf("\n", start - 1) + 1;
+            const leading = val.slice(lineStart, lineStart + 2);
+            const removeLen = leading.startsWith("  ")
+              ? 2
+              : leading.startsWith(" ") || leading.startsWith("\t")
+                ? 1
+                : 0;
+            if (removeLen > 0) {
+              ta.value =
+                val.slice(0, lineStart) + val.slice(lineStart + removeLen);
+              ta.selectionStart = Math.max(lineStart, start - removeLen);
+              ta.selectionEnd = Math.max(lineStart, end - removeLen);
+            }
+          }
         } else {
-          const lineStart = ta.value.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
-          const leading = ta.value.slice(lineStart, lineStart + 2);
-          const removeLen = leading.startsWith("  ")
-            ? 2
-            : leading.startsWith(" ") || leading.startsWith("\t")
-              ? 1
-              : 0;
-          if (removeLen > 0) {
+          const blockStart =
+            start === 0 ? 0 : val.lastIndexOf("\n", start - 1) + 1;
+          const effectiveEnd =
+            end > start && val[end - 1] === "\n" ? end - 1 : end;
+          const nextNl = val.indexOf("\n", effectiveEnd);
+          const blockEnd = nextNl === -1 ? val.length : nextNl;
+          const lines = val.slice(blockStart, blockEnd).split("\n");
+          if (!ke.shiftKey) {
+            const indented = lines.map((line) => "  " + line).join("\n");
             ta.value =
-              ta.value.slice(0, lineStart) + ta.value.slice(lineStart + removeLen);
-            ta.selectionStart = Math.max(lineStart, start - removeLen);
-            ta.selectionEnd = Math.max(lineStart, end - removeLen);
+              val.slice(0, blockStart) + indented + val.slice(blockEnd);
+            ta.selectionStart = start === blockStart ? blockStart : start + 2;
+            ta.selectionEnd = end + lines.length * 2;
+          } else {
+            let firstRemoved = 0;
+            let lastRemoved = 0;
+            let totalRemoved = 0;
+            const outdented = lines.map((line, idx) => {
+              const removeLen = line.startsWith("  ")
+                ? 2
+                : line.startsWith(" ") || line.startsWith("\t")
+                  ? 1
+                  : 0;
+              if (idx === 0) firstRemoved = removeLen;
+              if (idx === lines.length - 1) lastRemoved = removeLen;
+              totalRemoved += removeLen;
+              return line.slice(removeLen);
+            });
+            if (totalRemoved > 0) {
+              ta.value =
+                val.slice(0, blockStart) +
+                outdented.join("\n") +
+                val.slice(blockEnd);
+              const newStart = Math.max(blockStart, start - firstRemoved);
+              let newEnd: number;
+              if (end > blockEnd) {
+                newEnd = end - totalRemoved;
+              } else {
+                const lastLineOrigStart =
+                  blockEnd - lines[lines.length - 1].length;
+                const lastLineNewStart =
+                  lastLineOrigStart - (totalRemoved - lastRemoved);
+                newEnd = Math.max(
+                  newStart,
+                  Math.max(lastLineNewStart, end - totalRemoved),
+                );
+              }
+              ta.selectionStart = newStart;
+              ta.selectionEnd = newEnd;
+            }
           }
         }
         resize();
@@ -802,6 +902,7 @@ export function Composer(p: {
     const list: DraftPayload["parts"] = [];
     let afterCodeBlock = false;
     function endsWithNewline(): boolean {
+      if (list.length === 0) return true;
       for (let i = list.length - 1; i >= 0; i -= 1) {
         const item = list[i];
         if (typeof item === "string") {
@@ -810,12 +911,13 @@ export function Composer(p: {
         }
         return false;
       }
-      return true;
+      return false;
     }
     function read(n: Node) {
       if (n.nodeType === 3) {
         const txt = n.textContent || "";
-        if (afterCodeBlock && txt.length > 0) {
+        if (txt.length === 0) return;
+        if (afterCodeBlock) {
           if (!txt.startsWith("\n")) list.push("\n");
           afterCodeBlock = false;
         }
@@ -865,7 +967,7 @@ export function Composer(p: {
             !n.querySelector(".chip, [data-composer-code-block]");
           if (isEmptySentinel) return;
         }
-        if (list.length > 0 && !endsWithNewline()) list.push("\n");
+        if (list.length > 0) list.push("\n");
         afterCodeBlock = false;
         if (n.childNodes.length === 1 && n.firstChild?.nodeName === "BR") {
           if (list.length === 0 && n.nextSibling) list.push("");
@@ -1733,7 +1835,30 @@ export function Composer(p: {
       parent.parentNode === el &&
       (parent.nodeName === "DIV" || parent.nodeName === "P")
     ) {
+      const trailingNodes: Node[] = [];
+      let sib = node.nextSibling;
+      while (sib) {
+        const next = sib.nextSibling;
+        trailingNodes.push(sib);
+        sib = next;
+      }
       if (node.data.length === 0) node.remove();
+
+      let suffixEl: HTMLElement | null = null;
+      const isSingleTrailingBr =
+        !afterText &&
+        trailingNodes.length === 1 &&
+        trailingNodes[0].nodeName === "BR";
+      if (isSingleTrailingBr) {
+        trailingNodes[0].parentNode?.removeChild(trailingNodes[0]);
+      } else if (afterText || trailingNodes.length > 0) {
+        suffixEl = document.createElement(parent.nodeName.toLowerCase());
+        if (afterText) suffixEl.append(document.createTextNode(afterText));
+        for (const trailing of trailingNodes) {
+          suffixEl.append(trailing);
+        }
+      }
+
       const parentEmpty =
         (parent.textContent || "").length === 0 &&
         !parent.querySelector(".chip, [data-composer-code-block]");
@@ -1742,8 +1867,8 @@ export function Composer(p: {
       } else {
         parent.after(blockEl);
       }
-      if (afterText) {
-        blockEl.after(document.createTextNode(afterText));
+      if (suffixEl) {
+        blockEl.after(suffixEl);
       }
     } else {
       const r = document.createRange();
@@ -2818,10 +2943,28 @@ export function Composer(p: {
           if (!blocks.length) return;
           const lastBlock = blocks[blocks.length - 1];
           const rect = lastBlock.getBoundingClientRect();
-          if (e.clientY >= rect.bottom) {
-            e.preventDefault();
-            exitCodeBlock(lastBlock, "after");
+          if (e.clientY < rect.bottom) return;
+          let cur: Node | null = lastBlock;
+          while (cur && cur !== el) {
+            let sib = cur.nextSibling;
+            while (sib) {
+              if (sib.nodeType === Node.TEXT_NODE) {
+                if ((sib.textContent || "").length > 0) return;
+              } else if (sib instanceof HTMLElement) {
+                const isEmptySentinel =
+                  sib.hasAttribute("data-composer-after-block") &&
+                  (sib.textContent || "").length === 0 &&
+                  !sib.querySelector(".chip, [data-composer-code-block]");
+                if (!isEmptySentinel) return;
+              } else {
+                return;
+              }
+              sib = sib.nextSibling;
+            }
+            cur = cur.parentNode;
           }
+          e.preventDefault();
+          exitCodeBlock(lastBlock, "after");
         }}
         onKeyDown={(e) => {
           if (e.defaultPrevented || isImeEvent(e)) return;
