@@ -22,7 +22,13 @@ export type PaneKind =
   | "file"
   | "terminal"
   | "details";
-export type Pane = { id: string; kind: PaneKind; title: string; body?: string };
+export type Pane = {
+  id: string;
+  kind: PaneKind;
+  title: string;
+  body?: string;
+  status?: string;
+};
 export const conversation: Pane = {
   id: "chat",
   kind: "conversation",

@@ -70,7 +70,9 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
 
   await p.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
-      const { req, id } = JSON.parse(String(raw));
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
       let data: unknown = { applied: true };
       if (req.type === "get_bootstrap") {
         data = {
@@ -278,17 +280,77 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await expect(cancelledItem.locator(".todo-item-icon")).toHaveAttribute("aria-label", "Cancelled");
   await expect(cancelledItem).toHaveCSS("text-decoration-line", "line-through");
 
-  // 2. Open OverviewPopover via header trigger; populated groups show, empty Uploads group is hidden.
+  // 0. FR #8: Main conversation header has no Files or Terminal launcher buttons.
+  const launchers = p.locator(".workbench-launchers");
+  await expect(launchers.locator('[data-open-pane="files"]')).toHaveCount(0);
+  await expect(launchers.locator('[data-open-pane="terminal"]')).toHaveCount(0);
+  await expect(launchers.locator("[data-overview-trigger]")).toBeVisible();
+
+  // 0b. FR #9: Opening right sidebar with zero tabs shows Antigravity-style empty launcher.
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
+  await p.locator("[data-toggle-drawer]").click();
+  const rsEmpty = p.locator("[data-rs-empty]");
+  await expect(rsEmpty).toBeVisible();
+  const rsSearch = rsEmpty.locator("[data-rs-empty-search]");
+  await expect(rsSearch).toHaveAttribute("placeholder", "Search files or commands…");
+  await expect(rsEmpty.locator('[data-rs-action="review"]')).toContainText("Review");
+  await expect(rsEmpty.locator('[data-rs-action="files"]')).toContainText("Open File");
+  await expect(rsEmpty.locator('[data-rs-action="terminal"]')).toContainText("Terminal");
+  await expect(rsEmpty.locator("[data-rs-bg-tasks]")).toBeVisible();
+  await expect(rsEmpty.locator("[data-rs-bg-tasks-count]")).toHaveText("2");
+  await expect(rsEmpty.locator('[data-rs-bg-task="job:sub-audit"]')).toBeVisible();
+  await expect(rsEmpty.locator('[data-rs-bg-task="job:shell-test"]')).toBeVisible();
+
+  // Search pill filters actions & tasks; ⋮ menu opens and closes with Escape.
+  await rsSearch.fill("term");
+  await expect(rsEmpty.locator('[data-rs-action="terminal"]')).toBeVisible();
+  await expect(rsEmpty.locator('[data-rs-action="review"]')).toHaveCount(0);
+  await rsSearch.fill("");
+  await expect(rsEmpty.locator('[data-rs-action="review"]')).toBeVisible();
+  await rsEmpty.locator("[data-rs-empty-menu]").click();
+  await expect(rsEmpty.locator("[data-rs-empty-menu-list]")).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(rsEmpty.locator("[data-rs-empty-menu-list]")).toHaveCount(0);
+
+  // Clicking each quick action and background task opens the corresponding tab.
+  await rsEmpty.locator('[data-rs-action="review"]').click();
+  await expect(p.locator('[data-pane="jj"]')).toBeVisible();
+  await p.locator('[data-tab-close="jj"]').click();
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
+
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-action="files"]').click();
+  await expect(p.locator('[data-pane="files"]')).toBeVisible();
+  await p.locator('[data-tab-close="files"]').click();
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
+
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-action="terminal"]').click();
+  await expect(p.locator('[data-pane="terminal"]')).toBeVisible();
+  await p.locator('[data-tab-close="terminal"]').click();
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
+
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-bg-task="job:sub-audit"]').click();
+  await expect(p.locator('[data-pane="job:sub-audit"]')).toBeVisible();
+  await p.locator('[data-tab-close="job:sub-audit"]').click();
+  await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
+
+  // 2. Open OverviewPopover via header trigger; populated [Review / Files / Jobs] groups show with counts.
   const trigger = p.locator("[data-overview-trigger]");
   await trigger.click();
   const popover = p.locator("[data-overview-popover]");
   await expect(popover).toBeVisible();
-  await expect(popover.locator('[data-overview-group="changes"]')).toBeVisible();
-  await expect(popover.locator('[data-overview-group="jobs"]')).toBeVisible();
-  await expect(popover.locator('[data-overview-group="artifacts"]')).toBeVisible();
-  await expect(popover.locator('[data-overview-group="uploads"]')).toHaveCount(0);
+  await expect(popover.locator("[data-overview-group]")).toHaveCount(3);
+  await expect(popover.locator("[data-overview-group]").nth(0)).toHaveAttribute("data-overview-group", "review");
+  await expect(popover.locator("[data-overview-group]").nth(1)).toHaveAttribute("data-overview-group", "files");
+  await expect(popover.locator("[data-overview-group]").nth(2)).toHaveAttribute("data-overview-group", "jobs");
+  await expect(popover.locator('[data-overview-count="review"]')).toHaveText("2");
+  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("2");
+  await expect(popover.locator('[data-overview-count="jobs"]')).toHaveText("2");
   await expect(popover.locator('[data-overview-item="artifact:attached:arch-html"]')).toBeVisible();
   await expect(popover.locator('[data-overview-item="artifact:evidence:preview/report.html"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-item^="surface:"]')).toHaveCount(0);
 
   // Gate V screenshots (normal 1340x870 + narrow 760x520).
   if (evidenceDir) {
@@ -331,6 +393,12 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await trigger.click();
   await expect(p.locator("[data-overview-empty]")).toHaveText("Nothing attached yet");
   await expect(p.locator("[data-overview-group]")).toHaveCount(0);
+  await p.keyboard.press("Escape");
+
+  // Clean Session empty right sidebar shows Background Tasks count 0 cleanly.
+  await p.locator("[data-toggle-drawer]").click();
+  await expect(p.locator("[data-rs-empty]")).toBeVisible();
+  await expect(p.locator("[data-rs-bg-tasks-count]")).toHaveText("0");
 
   expect(pageErrors).toEqual([]);
 });
@@ -404,13 +472,13 @@ test("N5: real pt-sim-fixture session populates OverviewPopover groups and opens
     await trigger.click();
     const popover = page.locator("[data-overview-popover]");
     await expect(popover).toBeVisible();
-    await expect(popover.locator('[data-overview-group="changes"]')).toBeVisible();
+    await expect(popover.locator('[data-overview-group="review"]')).toBeVisible();
+    await expect(popover.locator('[data-overview-group="files"]')).toBeVisible();
     await expect(popover.locator('[data-overview-group="jobs"]')).toBeVisible();
-    await expect(popover.locator('[data-overview-group="artifacts"]')).toBeVisible();
-    await expect(popover.locator('[data-overview-group="uploads"]')).toBeVisible();
+    await expect(popover.locator('[data-overview-group="files"] [data-overview-item^="surface:"]')).toBeVisible();
 
     // Clicking the scratch HTML artifact opens the isolated Artifact right-sidebar tab and closes the popover.
-    await popover.locator('[data-overview-group="artifacts"] .overview-row').first().click();
+    await popover.locator('[data-overview-group="files"] [data-overview-item^="artifact:"]').first().click();
     await expect(popover).toHaveCount(0);
     await expect(page.locator("[data-right-sidebar] iframe")).toBeVisible({ timeout: 15_000 });
 

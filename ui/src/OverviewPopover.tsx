@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, onCleanup } from "solid-js";
-import { Bot, FileCode2, FileDiff, Globe, Terminal, X } from "lucide-solid";
+import { Bot, FileCode2, FileDiff, FileText, Globe, Terminal, X } from "lucide-solid";
 import type {
   ArtifactEntry,
   EvidenceEntry,
@@ -11,9 +11,39 @@ import { isHtmlRelPath } from "./Documents";
 import { isImeEvent } from "./keys";
 import { buildTurnEdits, chooseDiffWorkspace, editKindBadge, type TurnEditFile } from "./Transcript";
 
-type OverviewArtifactItem =
-  | { key: string; source: "attached"; title: string; subtitle: string; entry: ArtifactEntry }
-  | { key: string; source: "evidence"; title: string; subtitle: string; relPath: string };
+type OverviewFileItem =
+  | {
+      key: string;
+      itemId: string;
+      source: "attached_artifact";
+      title: string;
+      subtitle: string;
+      entry: ArtifactEntry;
+    }
+  | {
+      key: string;
+      itemId: string;
+      source: "evidence_html";
+      title: string;
+      subtitle: string;
+      relPath: string;
+    }
+  | {
+      key: string;
+      itemId: string;
+      source: "file";
+      title: string;
+      subtitle: string;
+      relPath: string;
+    }
+  | {
+      key: string;
+      itemId: string;
+      source: "surface";
+      title: string;
+      subtitle: string;
+      entry: PluginSurfaceEntry;
+    };
 
 function normalizePathKey(raw: string, projectPath?: string): string {
   const normRoot = projectPath?.replace(/\/+$/, "") || "";
@@ -38,42 +68,86 @@ export function OverviewPopover(p: {
   onOpenSurface: (surface: PluginSurfaceEntry) => void;
 }) {
   let panelEl: HTMLDivElement | undefined;
-  const changes = createMemo(() => buildTurnEdits(p.evidence ?? [], p.projectPath));
+  const reviewItems = createMemo(() => buildTurnEdits(p.evidence ?? [], p.projectPath));
   const jobs = createMemo(() => p.view.attached.jobs ?? []);
-  const surfaces = createMemo(() => p.view.attached.surfaces ?? []);
 
-  const artifacts = createMemo<OverviewArtifactItem[]>(() => {
-    const out: OverviewArtifactItem[] = [];
-    const seen = new Set<string>();
+  const files = createMemo<OverviewFileItem[]>(() => {
+    const out: OverviewFileItem[] = [];
+    const seenPaths = new Set<string>();
+
     for (const entry of p.view.attached.artifacts ?? []) {
       const norm = normalizePathKey(entry.path, p.projectPath);
-      if (norm) seen.add(norm);
+      if (norm) seenPaths.add(norm);
       out.push({
         key: `attached:${entry.artifact_key}`,
-        source: "attached",
+        itemId: `artifact:attached:${entry.artifact_key}`,
+        source: "attached_artifact",
         title: entry.title || basenameOf(entry.path),
         subtitle: entry.kind,
         entry,
       });
     }
-    for (const file of changes()) {
+
+    for (const file of reviewItems()) {
       if (file.kind === "delete" || !isHtmlRelPath(file.relPath)) continue;
       const norm = normalizePathKey(file.relPath, p.projectPath);
-      if (seen.has(norm)) continue;
-      seen.add(norm);
+      if (seenPaths.has(norm)) continue;
+      seenPaths.add(norm);
       out.push({
         key: `evidence:${file.relPath}`,
-        source: "evidence",
+        itemId: `artifact:evidence:${file.relPath}`,
+        source: "evidence_html",
         title: basenameOf(file.relPath),
         subtitle: file.relPath,
         relPath: file.relPath,
       });
     }
+
+    for (const flag of p.view.attached.flags ?? []) {
+      const norm = normalizePathKey(flag.path, p.projectPath);
+      if (!norm || seenPaths.has(norm)) continue;
+      seenPaths.add(norm);
+      out.push({
+        key: `flag:${norm}`,
+        itemId: `file:flag:${norm}`,
+        source: "file",
+        title: basenameOf(norm),
+        subtitle: flag.mode || norm,
+        relPath: norm,
+      });
+    }
+
+    for (const ev of p.evidence ?? []) {
+      if (ev.kind !== "read" || !ev.abs_path) continue;
+      const norm = normalizePathKey(ev.abs_path, p.projectPath);
+      if (!norm || seenPaths.has(norm)) continue;
+      seenPaths.add(norm);
+      out.push({
+        key: `read:${norm}`,
+        itemId: `file:read:${norm}`,
+        source: "file",
+        title: basenameOf(norm),
+        subtitle: norm,
+        relPath: norm,
+      });
+    }
+
+    for (const surface of p.view.attached.surfaces ?? []) {
+      out.push({
+        key: `surface:${surface.plugin}:${surface.surface_id}`,
+        itemId: `surface:${surface.plugin}:${surface.surface_id}`,
+        source: "surface",
+        title: surface.surface_id,
+        subtitle: surface.plugin,
+        entry: surface,
+      });
+    }
+
     return out;
   });
 
   const isEmpty = createMemo(
-    () => !changes().length && !jobs().length && !artifacts().length && !surfaces().length,
+    () => !reviewItems().length && !files().length && !jobs().length,
   );
 
   createEffect(() => {
@@ -101,9 +175,9 @@ export function OverviewPopover(p: {
 
   return (
     <Show when={p.open}>
-      <div ref={panelEl} class="overview-popover" role="dialog" aria-label="Session overview" data-overview-popover>
+      <div ref={panelEl} class="overview-popover" role="dialog" aria-label="Overview" data-overview-popover>
         <div class="overview-head">
-          <span class="overview-title">Session overview</span>
+          <span class="overview-title">Overview</span>
           <button
             type="button"
             class="overview-close"
@@ -118,18 +192,18 @@ export function OverviewPopover(p: {
 
         <Show when={!isEmpty()} fallback={<p class="overview-empty muted" data-overview-empty>Nothing attached yet</p>}>
           <div class="overview-body scroll">
-            <Show when={changes().length > 0}>
-              <section class="overview-group" data-overview-group="changes">
+            <Show when={reviewItems().length > 0}>
+              <section class="overview-group" data-overview-group="review">
                 <div class="overview-group-head">
                   <span class="overview-group-title">
-                    Changes <span class="overview-count">{changes().length}</span>
+                    Review <span class="overview-count" data-overview-count="review">{reviewItems().length}</span>
                   </span>
                   <button
                     type="button"
                     class="overview-group-action"
                     data-overview-open-diff
                     onClick={() => {
-                      const list = changes();
+                      const list = reviewItems();
                       p.onOpenDiff({ paths: list.map((f) => f.relPath), workspace: chooseDiffWorkspace(list) });
                       p.onClose({ restoreFocus: false });
                     }}
@@ -139,7 +213,7 @@ export function OverviewPopover(p: {
                   </button>
                 </div>
                 <ul class="overview-list">
-                  <For each={changes()}>
+                  <For each={reviewItems()}>
                     {(file) => {
                       const badge = editKindBadge(file.kind);
                       return (
@@ -173,11 +247,56 @@ export function OverviewPopover(p: {
               </section>
             </Show>
 
+            <Show when={files().length > 0}>
+              <section class="overview-group" data-overview-group="files">
+                <div class="overview-group-head">
+                  <span class="overview-group-title">
+                    Files <span class="overview-count" data-overview-count="files">{files().length}</span>
+                  </span>
+                </div>
+                <ul class="overview-list">
+                  <For each={files()}>
+                    {(item) => (
+                      <li>
+                        <button
+                          type="button"
+                          class="overview-row"
+                          data-overview-item={item.itemId}
+                          onClick={() => {
+                            if (item.source === "attached_artifact") p.onOpenAttachedArtifact(item.entry);
+                            else if (item.source === "evidence_html" || item.source === "file") p.onOpenHtmlFile(item.relPath);
+                            else p.onOpenSurface(item.entry);
+                            p.onClose({ restoreFocus: false });
+                          }}
+                        >
+                          <Show
+                            when={item.source === "surface"}
+                            fallback={
+                              <Show
+                                when={item.source === "file"}
+                                fallback={<FileCode2 class="overview-icon" />}
+                              >
+                                <FileText class="overview-icon" />
+                              </Show>
+                            }
+                          >
+                            <Globe class="overview-icon" />
+                          </Show>
+                          <span class="overview-row-main truncate">{item.title}</span>
+                          <span class="overview-badge mono truncate">{item.subtitle}</span>
+                        </button>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </section>
+            </Show>
+
             <Show when={jobs().length > 0}>
               <section class="overview-group" data-overview-group="jobs">
                 <div class="overview-group-head">
                   <span class="overview-group-title">
-                    Subagents / Jobs <span class="overview-count">{jobs().length}</span>
+                    Jobs <span class="overview-count" data-overview-count="jobs">{jobs().length}</span>
                   </span>
                 </div>
                 <ul class="overview-list">
@@ -200,69 +319,6 @@ export function OverviewPopover(p: {
                           <span class={`overview-status is-${job.status}`} data-overview-job-status={job.status}>
                             {job.status}
                           </span>
-                        </button>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </section>
-            </Show>
-
-            <Show when={artifacts().length > 0}>
-              <section class="overview-group" data-overview-group="artifacts">
-                <div class="overview-group-head">
-                  <span class="overview-group-title">
-                    Artifacts <span class="overview-count">{artifacts().length}</span>
-                  </span>
-                </div>
-                <ul class="overview-list">
-                  <For each={artifacts()}>
-                    {(item) => (
-                      <li>
-                        <button
-                          type="button"
-                          class="overview-row"
-                          data-overview-item={`artifact:${item.key}`}
-                          onClick={() => {
-                            if (item.source === "attached") p.onOpenAttachedArtifact(item.entry);
-                            else p.onOpenHtmlFile(item.relPath);
-                            p.onClose({ restoreFocus: false });
-                          }}
-                        >
-                          <FileCode2 class="overview-icon" />
-                          <span class="overview-row-main truncate">{item.title}</span>
-                          <span class="overview-badge mono truncate">{item.subtitle}</span>
-                        </button>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </section>
-            </Show>
-
-            <Show when={surfaces().length > 0}>
-              <section class="overview-group" data-overview-group="uploads">
-                <div class="overview-group-head">
-                  <span class="overview-group-title">
-                    Uploads / Surfaces <span class="overview-count">{surfaces().length}</span>
-                  </span>
-                </div>
-                <ul class="overview-list">
-                  <For each={surfaces()}>
-                    {(surface) => (
-                      <li>
-                        <button
-                          type="button"
-                          class="overview-row"
-                          data-overview-item={`surface:${surface.plugin}:${surface.surface_id}`}
-                          onClick={() => {
-                            p.onOpenSurface(surface);
-                            p.onClose({ restoreFocus: false });
-                          }}
-                        >
-                          <Globe class="overview-icon" />
-                          <span class="overview-row-main truncate">{surface.surface_id}</span>
-                          <span class="overview-badge mono truncate">{surface.plugin}</span>
                         </button>
                       </li>
                     )}

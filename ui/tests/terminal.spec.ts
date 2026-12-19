@@ -150,7 +150,7 @@ test("Terminal tab: ⌘J round-trip, workspaces switcher, resize, session persis
     const betaRow = page.locator(".session").filter({ hasText: "Beta" });
     await expect(alphaRow).toBeVisible({ timeout: 15_000 });
     await alphaRow.locator("button.fill").click();
-    await expect(page.locator('[data-open-pane="terminal"]')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator("[data-overview-trigger]")).toBeVisible({ timeout: 10_000 });
 
     // 1. Open Terminal via ⌘J and verify printf round-trip.
     await page.keyboard.press("Meta+j");
@@ -283,10 +283,11 @@ test("Draft session terminal is closed when draft is discarded", async ({ page }
     await pickerInput.fill(repo.repoDir);
     await pickerInput.press("Enter");
 
-    // Open Terminal in the draft session and verify it is alive.
-    const terminalLauncher = page.locator('[data-open-pane="terminal"]');
-    await expect(terminalLauncher).toBeVisible({ timeout: 10_000 });
-    await terminalLauncher.click();
+    // Open Terminal in the draft session via the empty right-sidebar launcher and verify it is alive.
+    await page.locator("[data-toggle-drawer]").click();
+    const terminalAction = page.locator('[data-rs-action="terminal"]');
+    await expect(terminalAction).toBeVisible({ timeout: 10_000 });
+    await terminalAction.click();
     const pane = page.locator("[data-terminal-pane]");
     await expect(pane).toBeVisible();
     await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 15_000 });
@@ -405,7 +406,7 @@ test("Terminal hardening (H2): reload reattach with scrollback, overflow banner,
     const alphaRow = page.locator(".session").filter({ hasText: "Alpha" });
     await expect(alphaRow).toBeVisible({ timeout: 15_000 });
     await alphaRow.locator("button.fill").click();
-    await expect(page.locator('[data-open-pane="terminal"]')).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator("[data-overview-trigger]")).toBeVisible({ timeout: 10_000 });
 
     // Open terminal and print a distinctive marker before reload.
     await page.keyboard.press("Meta+j");

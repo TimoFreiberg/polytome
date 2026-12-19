@@ -160,7 +160,8 @@ test("H7: FileTree per-folder error + Retry, Watch paused notice, and ImageViewe
     await pickerInput.press("Enter");
 
     // Open Files pane -> Watch paused notice appears in FileTree.
-    await page.locator('[data-open-pane="files"]').click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="files"]').click();
     const treePane = page.locator("[data-files-pane]");
     await expect(treePane).toBeVisible();
     const treeWatchNotice = treePane.locator("[data-watch-paused-notice]");

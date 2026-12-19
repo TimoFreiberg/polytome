@@ -62,7 +62,8 @@ test("C3: file watcher auto-reloads clean files preserving scroll, shows dirty b
     await pickerInput.fill(repo.repoDir);
     await pickerInput.press("Enter");
 
-    await page.locator('[data-open-pane="files"]').click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="files"]').click();
     const tree = page.locator("[data-file-tree]");
     await expect(tree).toBeVisible();
     await tree.locator('[data-tree-key="src"]').click();
@@ -153,7 +154,8 @@ test("C3: FileTree continues watching new folders after an expanded folder is de
     await pickerInput.fill(repo.repoDir);
     await pickerInput.press("Enter");
 
-    await page.locator('[data-open-pane="files"]').click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="files"]').click();
     const tree = page.locator("[data-file-tree]");
     await expect(tree).toBeVisible();
 

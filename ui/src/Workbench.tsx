@@ -106,6 +106,7 @@ export function Workbench(p: {
     opts?: { active?: () => boolean },
   ) => JSX.Element;
   onLayoutChange?: (layout: WorkbenchLayout) => void;
+  onOpenSearch?: () => void;
   onRecentFile?: (relPath: string) => void;
 }) {
   const sessionId = p.session.id;
@@ -191,10 +192,15 @@ export function Workbench(p: {
     p.session.sessionId || sessionId.split(":").at(-1) || "";
 
   const availablePanes = createMemo(() => p.session.attachments);
+  const headerLauncherPanes = createMemo(() =>
+    availablePanes().filter(
+      (pane) => pane.id !== "files" && pane.kind !== "terminal",
+    ),
+  );
 
   const launcherPartition = createMemo<{ visible: Pane[]; overflow: Pane[] }>(
     () => {
-      const panes = availablePanes();
+      const panes = headerLauncherPanes();
       const width = barWidth();
       if (panes.length === 0 || width <= 0) {
         return { visible: panes, overflow: [] };
@@ -1256,6 +1262,7 @@ export function Workbench(p: {
           onConfirmDiscardClose={confirmDiscardClose}
           onCancelClose={() => setPendingCloseTab(null)}
           onOpenPane={openPane}
+          onOpenSearch={p.onOpenSearch}
           onToggleZoom={toggleZoom}
           onCollapse={toggleSidebar}
         />

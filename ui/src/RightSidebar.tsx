@@ -13,12 +13,15 @@ import {
   Bot,
   FileCode2,
   FileText,
+  FolderOpen,
   FolderTree,
   GitCompare,
   ListChecks,
   Maximize2,
   Minimize2,
+  MoreVertical,
   PanelRightClose,
+  Search,
   SquareTerminal,
   Terminal,
   X,
@@ -204,12 +207,137 @@ export function RightSidebar(p: {
   onConfirmDiscardClose?: (tabId: string) => void;
   onCancelClose?: () => void;
   onOpenPane: (pane: Pane, opts?: { pin?: boolean }) => void;
+  onOpenSearch?: () => void;
   onToggleZoom: () => void;
   onCollapse: () => void;
 }) {
+  const [emptyQuery, setEmptyQuery] = createSignal("");
+  const [emptyMenuOpen, setEmptyMenuOpen] = createSignal(false);
+  let emptyMenuEl: HTMLDivElement | undefined;
+  let emptyMenuBtnEl: HTMLButtonElement | undefined;
+
   const activeTab = createMemo(() =>
     p.tabs.find((t) => t.id === p.activeTabId) ?? null,
   );
+
+  const reviewPane = createMemo<Pane>(
+    () =>
+      p.availablePanes.find((x) => x.id === "jj" || x.kind === "diff") ?? {
+        id: "jj",
+        kind: "diff",
+        title: "JJ diff",
+      },
+  );
+  const filesPane = createMemo<Pane>(
+    () =>
+      p.availablePanes.find((x) => x.id === "files") ?? {
+        id: "files",
+        kind: "file",
+        title: "Files",
+      },
+  );
+  const terminalPane = createMemo<Pane>(
+    () =>
+      p.availablePanes.find(
+        (x) => x.id === "terminal" || x.kind === "terminal",
+      ) ?? {
+        id: "terminal",
+        kind: "terminal",
+        title: "Terminal",
+      },
+  );
+
+  type QuickActionItem = {
+    id: "review" | "files" | "terminal";
+    paneId: string;
+    label: string;
+    keywords: string;
+    icon: typeof GitCompare;
+    run: (pin?: boolean) => void;
+  };
+
+  const quickActions = createMemo<QuickActionItem[]>(() => [
+    {
+      id: "review",
+      paneId: reviewPane().id,
+      label: "Review",
+      keywords: "review diff changes jj git",
+      icon: GitCompare,
+      run: (pin) => p.onOpenPane(reviewPane(), pin ? { pin: true } : undefined),
+    },
+    {
+      id: "files",
+      paneId: filesPane().id,
+      label: "Open File",
+      keywords: "open file files tree browse explorer",
+      icon: FolderOpen,
+      run: () => p.onOpenPane(filesPane(), { pin: true }),
+    },
+    {
+      id: "terminal",
+      paneId: terminalPane().id,
+      label: "Terminal",
+      keywords: "terminal shell console pty",
+      icon: SquareTerminal,
+      run: () => p.onOpenPane(terminalPane(), { pin: true }),
+    },
+  ]);
+
+  const backgroundTasks = createMemo(() =>
+    p.availablePanes.filter(
+      (pane) => pane.kind === "job" || pane.kind === "agent",
+    ),
+  );
+
+  const normalizedQuery = createMemo(() => emptyQuery().trim().toLowerCase());
+
+  const filteredActions = createMemo(() => {
+    const q = normalizedQuery();
+    if (!q) return quickActions();
+    return quickActions().filter(
+      (a) =>
+        a.label.toLowerCase().includes(q) || a.keywords.includes(q),
+    );
+  });
+
+  const filteredTasks = createMemo(() => {
+    const q = normalizedQuery();
+    if (!q) return backgroundTasks();
+    return backgroundTasks().filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.id.toLowerCase().includes(q) ||
+        (t.status?.toLowerCase().includes(q) ?? false),
+    );
+  });
+
+  createEffect(() => {
+    if (!emptyMenuOpen()) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null;
+      if (
+        target &&
+        (emptyMenuEl?.contains(target) || emptyMenuBtnEl?.contains(target))
+      ) {
+        return;
+      }
+      setEmptyMenuOpen(false);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setEmptyMenuOpen(false);
+        emptyMenuBtnEl?.focus();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    onCleanup(() => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    });
+  });
   const tabIds = createMemo(
     () => p.tabs.map((t) => t.id),
     undefined,
@@ -482,33 +610,203 @@ export function RightSidebar(p: {
       </Show>
       <div class="rs-body">
         <Show when={!activeTab()}>
-          <div class="rs-empty">
-            <p class="muted">Select an item to inspect in the right sidebar.</p>
-            <div class="rs-quick-list">
-              <For each={p.availablePanes}>
-                {(pane) => {
-                  const Icon = iconForTabKind(
-                    paneKindToTabKind(pane.kind),
-                    pane.id,
-                  );
+          <div class="rs-empty" data-rs-empty>
+            <div class="rs-empty-search-row">
+              <div class="rs-search-pill">
+                <Search class="rs-search-icon" />
+                <input
+                  type="text"
+                  class="rs-search-input"
+                  data-rs-empty-search
+                  placeholder="Search files or commands…"
+                  aria-label="Search files or commands"
+                  value={emptyQuery()}
+                  onInput={(e) => setEmptyQuery(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && emptyQuery()) {
+                      e.preventDefault();
+                      setEmptyQuery("");
+                      return;
+                    }
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const firstAction = filteredActions()[0];
+                      if (firstAction) {
+                        setEmptyQuery("");
+                        firstAction.run();
+                        return;
+                      }
+                      const firstTask = filteredTasks()[0];
+                      if (firstTask) {
+                        setEmptyQuery("");
+                        p.onOpenPane(firstTask);
+                        return;
+                      }
+                      p.onOpenSearch?.();
+                    }
+                  }}
+                />
+              </div>
+              <div class="rs-empty-menu-wrap">
+                <button
+                  ref={emptyMenuBtnEl}
+                  type="button"
+                  class="rs-empty-menu-btn"
+                  data-rs-empty-menu
+                  title="Sidebar actions"
+                  aria-label="Sidebar actions"
+                  aria-haspopup="menu"
+                  aria-expanded={emptyMenuOpen()}
+                  onClick={() => setEmptyMenuOpen((v) => !v)}
+                >
+                  <MoreVertical />
+                </button>
+                <Show when={emptyMenuOpen()}>
+                  <div
+                    ref={emptyMenuEl}
+                    class="rs-empty-menu"
+                    role="menu"
+                    data-rs-empty-menu-list
+                    aria-label="Sidebar actions"
+                  >
+                    <Show when={p.onOpenSearch}>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="rs-empty-menu-item"
+                        data-rs-empty-menu-search
+                        onClick={() => {
+                          setEmptyMenuOpen(false);
+                          p.onOpenSearch?.();
+                        }}
+                      >
+                        <Search />
+                        <span>Search files &amp; commands</span>
+                      </button>
+                    </Show>
+                    <For each={quickActions()}>
+                      {(action) => {
+                        const Icon = action.icon;
+                        return (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            class="rs-empty-menu-item"
+                            onClick={() => {
+                              setEmptyMenuOpen(false);
+                              setEmptyQuery("");
+                              action.run();
+                            }}
+                          >
+                            <Icon />
+                            <span>{action.label}</span>
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+            </div>
+
+            <div class="rs-action-list" data-rs-quick-actions>
+              <For each={filteredActions()}>
+                {(action) => {
+                  const Icon = action.icon;
                   return (
                     <button
                       type="button"
-                      class="rs-quick-btn"
-                      data-quick-open-pane={pane.id}
-                      onClick={() => p.onOpenPane(pane)}
+                      class="rs-action-btn"
+                      data-rs-action={action.id}
+                      data-quick-open-pane={action.paneId}
+                      onClick={() => {
+                        setEmptyQuery("");
+                        action.run();
+                      }}
                       onDblClick={(e) => {
                         e.preventDefault();
-                        p.onOpenPane(pane, { pin: true });
+                        setEmptyQuery("");
+                        action.run(true);
                       }}
                     >
-                      <Icon />
-                      <span class="truncate">{pane.title}</span>
+                      <Icon class="rs-action-icon" />
+                      <span class="truncate">{action.label}</span>
                     </button>
                   );
                 }}
               </For>
+              <Show
+                when={
+                  normalizedQuery().length > 0 &&
+                  filteredActions().length === 0 &&
+                  filteredTasks().length === 0 &&
+                  !!p.onOpenSearch
+                }
+              >
+                <button
+                  type="button"
+                  class="rs-action-btn"
+                  data-rs-action="palette"
+                  onClick={() => p.onOpenSearch?.()}
+                >
+                  <Search class="rs-action-icon" />
+                  <span class="truncate">
+                    Search “{emptyQuery().trim()}” in command palette…
+                  </span>
+                </button>
+              </Show>
             </div>
+
+            <section class="rs-bg-tasks" data-rs-bg-tasks>
+              <div class="rs-bg-tasks-head">
+                <span class="rs-bg-tasks-title">Background Tasks</span>
+                <span class="rs-count-pill" data-rs-bg-tasks-count>
+                  {filteredTasks().length}
+                </span>
+              </div>
+              <Show when={filteredTasks().length > 0}>
+                <div class="rs-bg-task-list">
+                  <For each={filteredTasks()}>
+                    {(task) => {
+                      const Icon =
+                        task.kind === "agent" ? Bot : Terminal;
+                      return (
+                        <button
+                          type="button"
+                          class="rs-bg-task-btn"
+                          data-rs-bg-task={task.id}
+                          data-quick-open-pane={task.id}
+                          onClick={() => {
+                            setEmptyQuery("");
+                            p.onOpenPane(task);
+                          }}
+                          onDblClick={(e) => {
+                            e.preventDefault();
+                            setEmptyQuery("");
+                            p.onOpenPane(task, { pin: true });
+                          }}
+                        >
+                          <Icon class="rs-action-icon" />
+                          <span class="rs-bg-task-label truncate">
+                            {task.title}
+                          </span>
+                          <Show when={task.status}>
+                            {(st) => (
+                              <span
+                                class={`rs-bg-task-status is-${st()}`}
+                                data-rs-task-status={st()}
+                              >
+                                {st()}
+                              </span>
+                            )}
+                          </Show>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+            </section>
           </div>
         </Show>
         <For each={tabIds()}>

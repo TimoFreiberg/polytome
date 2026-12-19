@@ -172,6 +172,7 @@ function attachments(v?: SessionViewSnapshot): Pane[] {
       id: "job:" + j.handle,
       kind: j.job_kind === "subagent" ? "agent" : "job",
       title: j.label || j.handle,
+      status: j.status,
     });
   for (const f of a.artifacts)
     out.push({

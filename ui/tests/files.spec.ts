@@ -91,10 +91,11 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
     await pickerInput.fill(repo.repoDir);
     await pickerInput.press("Enter");
 
-    // Files launcher works immediately before any prompt is sent.
-    const filesLauncher = page.locator('[data-open-pane="files"]');
-    await expect(filesLauncher).toBeVisible();
-    await filesLauncher.click();
+    // Open Files from the empty right-sidebar launcher immediately before any prompt is sent.
+    await page.locator("[data-toggle-drawer]").click();
+    const filesAction = page.locator('[data-rs-action="files"]');
+    await expect(filesAction).toBeVisible();
+    await filesAction.click();
 
     const tree = page.locator("[data-file-tree]");
     await expect(tree).toBeVisible();
@@ -273,7 +274,8 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
     await expect(pickerInput).toBeVisible();
     await pickerInput.fill("ssh:mac-mini:/srv/project");
     await pickerInput.press("Enter");
-    await page.locator('[data-open-pane="files"]').click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="files"]').click();
     await expect(
       page.locator('[data-pane="files"] [data-fs-remote-notice]'),
     ).toHaveText("Not available over SSH yet");

@@ -2362,6 +2362,7 @@ export function Shell(p: {
               })
             }
             onLayoutChange={setWorkbenchLayout}
+            onOpenSearch={() => act("search")}
             onRecentFile={(relPath) =>
               recordRecentFile(
                 c.sessions().find((x) => x.id === sid),

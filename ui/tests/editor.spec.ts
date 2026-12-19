@@ -119,7 +119,8 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
     await pickerInput.press("Enter");
 
     // Open Files pane first.
-    await page.locator('[data-open-pane="files"]').click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="files"]').click();
     await expect(page.locator("[data-file-tree]")).toBeVisible();
 
     // 1. Open 10,000-line TS file and measure load + verify virtualized DOM (< 500 .cm-line nodes).
@@ -426,7 +427,8 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await sessionRows.nth(0).click();
 
     // 1. Open file as preview tab (single-click), type in CM6 -> auto-pins & marks dirty.
-    await page.locator('[data-open-pane="files"]').click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="files"]').click();
     const tree = page.locator("[data-file-tree]");
     await expect(tree).toBeVisible();
     await tree.locator('[data-tree-key="src"]').click();
@@ -578,7 +580,8 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
 
     // Verify no stale dirty buffer remains when opening the same file in the remaining session,
     // and that archiving a clean session does not require confirmation.
-    await page.locator('[data-open-pane="files"]').click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="files"]').click();
     await expect(tree).toBeVisible();
     await tree.locator('[data-tree-key="src"]').click();
     await tree.locator('[data-tree-key="src/editable.ts"]').click();
