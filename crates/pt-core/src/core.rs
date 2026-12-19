@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use pt_bridge::{
     SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse, SessionActivitySummary,
     SessionAttachedState, SessionCatalogState, SessionEvidenceResponse, SessionHeaderState,
     SessionLifecycleState, SessionSearchEntry, SessionSearchEntryKind, SessionSummary,
-    SessionViewSnapshot,
+    SessionViewSnapshot, ShowDesktopNotificationResponse,
     SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse, TerminalListResponse,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
     WarmCacheStatus,
@@ -72,14 +73,50 @@ fn default_dev_ui_feedback_enabled() -> bool {
     true
 }
 
+/// Payload passed to the host-registered native desktop notification handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopNotificationRequest {
+    pub title: String,
+    pub body: String,
+    pub session_key: Option<String>,
+    pub sound: Option<String>,
+    pub require_interaction: bool,
+}
+
+pub type DesktopNotificationHandler =
+    Arc<dyn Fn(DesktopNotificationRequest) -> bool + Send + Sync>;
+pub type BadgeCountHandler = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CoreOptions {
     pub app_mode: AppMode,
     pub dev_ui_feedback_enabled: bool,
     pub state_dir_override: Option<PathBuf>,
     pub polytoken_data_dir_override: Option<PathBuf>,
     pub polytoken_bin_override: Option<PathBuf>,
+    pub on_desktop_notification: Option<DesktopNotificationHandler>,
+    pub on_badge_count_change: Option<BadgeCountHandler>,
+}
+
+impl std::fmt::Debug for CoreOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreOptions")
+            .field("app_mode", &self.app_mode)
+            .field("dev_ui_feedback_enabled", &self.dev_ui_feedback_enabled)
+            .field("state_dir_override", &self.state_dir_override)
+            .field(
+                "polytoken_data_dir_override",
+                &self.polytoken_data_dir_override,
+            )
+            .field("polytoken_bin_override", &self.polytoken_bin_override)
+            .field(
+                "on_desktop_notification",
+                &self.on_desktop_notification.is_some(),
+            )
+            .field("on_badge_count_change", &self.on_badge_count_change.is_some())
+            .finish()
+    }
 }
 
 impl Default for CoreOptions {
@@ -90,7 +127,109 @@ impl Default for CoreOptions {
             state_dir_override: None,
             polytoken_data_dir_override: None,
             polytoken_bin_override: None,
+            on_desktop_notification: None,
+            on_badge_count_change: None,
         }
+    }
+}
+
+pub(crate) fn compute_attention_badge_count(sessions: &[SessionSummary]) -> usize {
+    sessions
+        .iter()
+        .filter(|s| s.activity.waiting_interrogative.is_some() || s.activity.unread_completion)
+        .count()
+}
+
+trait SleepProcess: Send {
+    fn stop(&mut self);
+}
+
+trait SleepSpawner: Send + Sync {
+    fn spawn(&self, pid: u32) -> std::io::Result<Box<dyn SleepProcess>>;
+}
+
+#[cfg(target_os = "macos")]
+struct CaffeinateProcess {
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "macos")]
+impl SleepProcess for CaffeinateProcess {
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct SystemSleepSpawner;
+
+impl SleepSpawner for SystemSleepSpawner {
+    #[cfg(target_os = "macos")]
+    fn spawn(&self, pid: u32) -> std::io::Result<Box<dyn SleepProcess>> {
+        let child = std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-i", "-w", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Ok(Box::new(CaffeinateProcess { child }))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn spawn(&self, _pid: u32) -> std::io::Result<Box<dyn SleepProcess>> {
+        struct NoopSleepProcess;
+        impl SleepProcess for NoopSleepProcess {
+            fn stop(&mut self) {}
+        }
+        Ok(Box::new(NoopSleepProcess))
+    }
+}
+
+struct SleepInhibitor {
+    spawner: Arc<dyn SleepSpawner>,
+    child: Option<Box<dyn SleepProcess>>,
+}
+
+impl SleepInhibitor {
+    fn new() -> Self {
+        Self::with_spawner(Arc::new(SystemSleepSpawner))
+    }
+
+    fn with_spawner(spawner: Arc<dyn SleepSpawner>) -> Self {
+        Self {
+            spawner,
+            child: None,
+        }
+    }
+
+    fn sync(&mut self, prevent_sleep_pref: bool, any_turn_in_flight: bool) {
+        let should_hold = prevent_sleep_pref && any_turn_in_flight;
+        if should_hold {
+            if self.child.is_none() {
+                if let Ok(proc) = self.spawner.spawn(std::process::id()) {
+                    self.child = Some(proc);
+                }
+            }
+        } else {
+            self.release();
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(mut proc) = self.child.take() {
+            proc.stop();
+        }
+    }
+
+    #[cfg(test)]
+    fn is_active(&self) -> bool {
+        self.child.is_some()
+    }
+}
+
+impl Drop for SleepInhibitor {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -117,6 +256,7 @@ fn event_session_key(event: &BridgeEvent) -> Option<&str> {
         | BridgeEvent::PromptAcknowledged { session_key, .. } => Some(session_key.as_str()),
         BridgeEvent::HostsUpdated { .. }
         | BridgeEvent::SessionsUpdated { .. }
+        | BridgeEvent::NotificationActivated { .. }
         | BridgeEvent::BridgeLagged => None,
     }
 }
@@ -286,6 +426,7 @@ impl Drop for Core {
         }
         self.inner.pty.close_all();
         self.inner.watcher.stop_all();
+        self.inner.release_sleep_inhibitor();
     }
 }
 
@@ -371,6 +512,11 @@ impl Core {
             external_url_opener: StdMutex::new(None),
             folder_picker_override: StdMutex::new(None),
             finder_opener_override: StdMutex::new(None),
+            on_desktop_notification: options.on_desktop_notification,
+            on_badge_count_change: options.on_badge_count_change,
+            current_badge_count: AtomicUsize::new(0),
+            last_badge_count: StdMutex::new(None),
+            sleep_inhibitor: StdMutex::new(SleepInhibitor::new()),
         });
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
@@ -380,6 +526,10 @@ impl Core {
             },
         ));
         let _ = refresh_fleet(&inner, false).await;
+        {
+            let sessions = inner.fleet.lock().await.sessions_vec();
+            inner.sync_desktop_state(&sessions);
+        }
         let local_watcher = tokio::spawn(watch_local_fleet(Arc::downgrade(&inner)));
         let ssh_watcher = tokio::spawn(watch_ssh_fleet(Arc::downgrade(&inner)));
         let delta_flush_task = tokio::spawn(Arc::clone(&event_coalescer).run_flush_loop());
@@ -434,6 +584,27 @@ impl Core {
         }
     }
 
+    /// Returns the most recently computed attention badge count across fleet sessions.
+    pub fn current_attention_badge_count(&self) -> usize {
+        self.inner
+            .current_badge_count
+            .load(AtomicOrdering::SeqCst)
+    }
+
+    /// Re-attempts delivering the current attention badge count to `on_badge_count_change`
+    /// (e.g., once the host main window has been created).
+    pub fn sync_badge_count(&self) {
+        self.inner
+            .deliver_badge_count(self.current_attention_badge_count());
+    }
+
+    /// Routes a native desktop notification activation back to the UI for `session_key`.
+    pub fn activate_notification(&self, session_key: impl Into<String>) {
+        self.inner.emit_event(BridgeEvent::NotificationActivated {
+            session_key: session_key.into(),
+        });
+    }
+
     pub async fn rpc(&self, req: Value) -> Value {
         let parsed: BridgeRequest = match serde_json::from_value(req) {
             Ok(req) => req,
@@ -475,6 +646,11 @@ pub(crate) struct Inner {
     external_url_opener: StdMutex<Option<PathBuf>>,
     folder_picker_override: StdMutex<Option<PathBuf>>,
     finder_opener_override: StdMutex<Option<PathBuf>>,
+    on_desktop_notification: Option<DesktopNotificationHandler>,
+    on_badge_count_change: Option<BadgeCountHandler>,
+    current_badge_count: AtomicUsize,
+    last_badge_count: StdMutex<Option<usize>>,
+    sleep_inhibitor: StdMutex<SleepInhibitor>,
 }
 
 impl Inner {
@@ -486,11 +662,49 @@ impl Inner {
         self.event_coalescer.flush_session(session_key);
     }
 
+    pub(crate) fn deliver_badge_count(&self, count: usize) {
+        if let Some(handler) = &self.on_badge_count_change {
+            let should_emit = match self.last_badge_count.lock() {
+                Ok(last) => *last != Some(count),
+                Err(_) => false,
+            };
+            if should_emit && handler(count) {
+                if let Ok(mut last) = self.last_badge_count.lock() {
+                    *last = Some(count);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_desktop_state(&self, sessions: &[SessionSummary]) {
+        let count = compute_attention_badge_count(sessions);
+        self.current_badge_count
+            .store(count, AtomicOrdering::SeqCst);
+        self.deliver_badge_count(count);
+        let prevent_sleep = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|store| store.snapshot().preferences.prevent_sleep_while_running)
+            .unwrap_or(false);
+        let any_turn_in_flight = sessions.iter().any(|s| s.activity.turn_in_flight);
+        if let Ok(mut inhibitor) = self.sleep_inhibitor.lock() {
+            inhibitor.sync(prevent_sleep, any_turn_in_flight);
+        }
+    }
+
+    pub(crate) fn release_sleep_inhibitor(&self) {
+        if let Ok(mut inhibitor) = self.sleep_inhibitor.lock() {
+            inhibitor.release();
+        }
+    }
+
     pub(crate) async fn emit_sessions_updated(&self) {
         let (sessions, archived_recent) = {
             let fleet = self.fleet.lock().await;
             (fleet.sessions_vec(), fleet.archived_recent.clone())
         };
+        self.sync_desktop_state(&sessions);
         self.emit_event(BridgeEvent::SessionsUpdated {
             sessions,
             archived_recent,
@@ -3575,6 +3789,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 inner.fleet.lock().await.ssh_hosts = hosts;
                 let _ = refresh_fleet(inner, true).await;
             }
+            {
+                let sessions = inner.fleet.lock().await.sessions_vec();
+                inner.sync_desktop_state(&sessions);
+            }
             encode(SavedAckResponse { saved: true })
         }
         BridgeRequest::SubmitGuiFeedback { text, context } => {
@@ -3902,6 +4120,29 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .await
                 .map_err(|err| rpc_error("internal_error", err.to_string()))??;
             encode(resp)
+        }
+        BridgeRequest::ShowDesktopNotification {
+            title,
+            body,
+            session_key,
+            sound,
+            require_interaction,
+        } => {
+            let delivered_native = if let Some(handler) = inner.on_desktop_notification.clone() {
+                let req = DesktopNotificationRequest {
+                    title,
+                    body,
+                    session_key,
+                    sound,
+                    require_interaction,
+                };
+                tokio::task::spawn_blocking(move || handler(req))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            encode(ShowDesktopNotificationResponse { delivered_native })
         }
     }
 }
@@ -5721,5 +5962,259 @@ mod tests {
             );
         }
         assert!(rx.try_recv().is_err(), "no trailing events expected");
+    }
+
+    #[test]
+    fn sleep_inhibitor_tracks_pref_turns_and_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockProcess {
+            stops: Arc<AtomicUsize>,
+        }
+        impl SleepProcess for MockProcess {
+            fn stop(&mut self) {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct MockSpawner {
+            spawns: Arc<AtomicUsize>,
+            stops: Arc<AtomicUsize>,
+        }
+        impl SleepSpawner for MockSpawner {
+            fn spawn(&self, _pid: u32) -> std::io::Result<Box<dyn SleepProcess>> {
+                self.spawns.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(MockProcess {
+                    stops: Arc::clone(&self.stops),
+                }))
+            }
+        }
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let spawner = Arc::new(MockSpawner {
+            spawns: Arc::clone(&spawns),
+            stops: Arc::clone(&stops),
+        });
+
+        {
+            let mut inhibitor = SleepInhibitor::with_spawner(spawner);
+            // Disabled pref -> never spawns even when turn is running.
+            inhibitor.sync(false, true);
+            assert!(!inhibitor.is_active());
+            assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+            // Enabled pref + idle -> does not spawn.
+            inhibitor.sync(true, false);
+            assert!(!inhibitor.is_active());
+            assert_eq!(spawns.load(Ordering::SeqCst), 0);
+
+            // Enabled pref + active turn -> spawns once.
+            inhibitor.sync(true, true);
+            assert!(inhibitor.is_active());
+            assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+            // Repeated sync while still active -> does not respawn.
+            inhibitor.sync(true, true);
+            assert!(inhibitor.is_active());
+            assert_eq!(spawns.load(Ordering::SeqCst), 1);
+            assert_eq!(stops.load(Ordering::SeqCst), 0);
+
+            // Turn goes idle -> stops and reaps.
+            inhibitor.sync(true, false);
+            assert!(!inhibitor.is_active());
+            assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+            // Turn starts again, then pref disabled -> stops.
+            inhibitor.sync(true, true);
+            assert_eq!(spawns.load(Ordering::SeqCst), 2);
+            inhibitor.sync(false, true);
+            assert!(!inhibitor.is_active());
+            assert_eq!(stops.load(Ordering::SeqCst), 2);
+
+            // Active at drop -> drop releases cleanly.
+            inhibitor.sync(true, true);
+            assert_eq!(spawns.load(Ordering::SeqCst), 3);
+        }
+        assert_eq!(stops.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn badge_count_counts_waiting_and_unread_deduplicated_per_session() {
+        let make_session = |key: &str, waiting: bool, unread: bool| SessionSummary {
+            session_key: key.to_string(),
+            host_id: "local".to_string(),
+            remote_host_label: None,
+            session_id: key.to_string(),
+            project_path: "/tmp/p".to_string(),
+            project_name: "p".to_string(),
+            title: key.to_string(),
+            starred: false,
+            started_at: None,
+            lifecycle: SessionLifecycleState::Live,
+            activity: SessionActivitySummary {
+                turn_in_flight: false,
+                active_job_count: 0,
+                active_service_count: 0,
+                waiting_interrogative: waiting.then(|| WaitingInterrogativeSummary {
+                    id: "q1".to_string(),
+                    kind: InterrogativeKindTag::Permission,
+                    summary: None,
+                }),
+                unread_completion: unread,
+                discreet_error: None,
+            },
+            warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+            archive_risk: ArchiveRiskSummary {
+                requires_double_confirm: false,
+                at_risk_items: Vec::new(),
+            },
+        };
+
+        let sessions = vec![
+            make_session("local:idle", false, false),
+            make_session("local:waiting", true, false),
+            make_session("local:unread", false, true),
+            make_session("local:both", true, true),
+        ];
+        assert_eq!(compute_attention_badge_count(&sessions), 3);
+        assert_eq!(compute_attention_badge_count(&[]), 0);
+    }
+
+    #[tokio::test]
+    async fn badge_count_retries_initial_delivery_until_sink_ready() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-badge-retry-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+        let ready = Arc::new(AtomicBool::new(false));
+        let delivered = Arc::new(StdMutex::new(Vec::<usize>::new()));
+
+        let ready_cb = Arc::clone(&ready);
+        let delivered_cb = Arc::clone(&delivered);
+        let options = CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            on_badge_count_change: Some(Arc::new(move |count: usize| {
+                if !ready_cb.load(Ordering::SeqCst) {
+                    return false;
+                }
+                delivered_cb.lock().expect("lock").push(count);
+                true
+            })),
+            ..Default::default()
+        };
+
+        let core = Core::with_options(options).await.expect("core init");
+        // Simulate pre-existing attention sessions before the main window is created.
+        let sessions = vec![
+            SessionSummary {
+                session_key: "local:s1".to_string(),
+                host_id: "local".to_string(),
+                remote_host_label: None,
+                session_id: "s1".to_string(),
+                project_path: "/tmp/p".to_string(),
+                project_name: "p".to_string(),
+                title: "s1".to_string(),
+                starred: false,
+                started_at: None,
+                lifecycle: SessionLifecycleState::Live,
+                activity: SessionActivitySummary {
+                    turn_in_flight: false,
+                    active_job_count: 0,
+                    active_service_count: 0,
+                    waiting_interrogative: Some(WaitingInterrogativeSummary {
+                        id: "q1".to_string(),
+                        kind: InterrogativeKindTag::Permission,
+                        summary: None,
+                    }),
+                    unread_completion: false,
+                    discreet_error: None,
+                },
+                warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+                archive_risk: ArchiveRiskSummary {
+                    requires_double_confirm: false,
+                    at_risk_items: Vec::new(),
+                },
+            },
+            SessionSummary {
+                session_key: "local:s2".to_string(),
+                host_id: "local".to_string(),
+                remote_host_label: None,
+                session_id: "s2".to_string(),
+                project_path: "/tmp/p".to_string(),
+                project_name: "p".to_string(),
+                title: "s2".to_string(),
+                starred: false,
+                started_at: None,
+                lifecycle: SessionLifecycleState::Live,
+                activity: SessionActivitySummary {
+                    turn_in_flight: false,
+                    active_job_count: 0,
+                    active_service_count: 0,
+                    waiting_interrogative: None,
+                    unread_completion: true,
+                    discreet_error: None,
+                },
+                warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+                archive_risk: ArchiveRiskSummary {
+                    requires_double_confirm: false,
+                    at_risk_items: Vec::new(),
+                },
+            },
+        ];
+
+        // While window/sink is not ready, delivery returns false and is NOT cached.
+        core.inner.sync_desktop_state(&sessions);
+        assert_eq!(core.current_attention_badge_count(), 2);
+        assert!(delivered.lock().expect("lock").is_empty());
+
+        // Once window/sink is ready, sync_badge_count delivers the initial count of 2.
+        ready.store(true, Ordering::SeqCst);
+        core.sync_badge_count();
+        assert_eq!(*delivered.lock().expect("lock"), vec![2]);
+
+        // Subsequent unchanged syncs are suppressed.
+        core.sync_badge_count();
+        core.inner.sync_desktop_state(&sessions);
+        assert_eq!(*delivered.lock().expect("lock"), vec![2]);
+
+        // A changed count (0) is delivered.
+        core.inner.sync_desktop_state(&[]);
+        assert_eq!(core.current_attention_badge_count(), 0);
+        assert_eq!(*delivered.lock().expect("lock"), vec![2, 0]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn badge_count_notification_activated_emits_bridge_event() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-notif-activated-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+        let options = CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        };
+        let core = Core::with_options(options).await.expect("core init");
+        let mut rx = core.subscribe();
+
+        core.activate_notification("local:session-42");
+        let raw = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("event within timeout")
+            .expect("event payload");
+        let parsed: BridgeEvent = serde_json::from_value(raw).expect("valid BridgeEvent");
+        assert_eq!(
+            parsed,
+            BridgeEvent::NotificationActivated {
+                session_key: "local:session-42".to_string()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

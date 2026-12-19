@@ -125,6 +125,7 @@ export interface Client {
   savePrefs?: (
     preferences: Partial<ClientStoreSnapshot["preferences"]>,
   ) => Promise<void>;
+  preferences?: () => ClientStoreSnapshot["preferences"];
 }
 export function isScratchProject(path?: string, name?: string): boolean {
   const clean = (path ?? "").trim().replace(/\/+$/, "");

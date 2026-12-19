@@ -42,6 +42,8 @@ export type DesktopNotificationEvent = {
   title: string;
   body: string;
   tag: string;
+  sound?: string;
+  requireInteraction?: boolean;
 };
 import {
   type ArchiveOutcome,
@@ -454,7 +456,14 @@ export async function live(): Promise<Live> {
     for (const id of stoppingArchives.keys()) retained.add(id);
     pruneSessionTerminals(retained, rpcRef);
   };
+  const [preferences, setPreferencesSignal] = createSignal<
+    ClientStoreSnapshot["preferences"]
+  >({
+    keymap_overrides: {},
+    ssh_hosts: [],
+  });
   let notificationFocusCb: ((sessionId: string) => void) | undefined;
+  const MAX_NOTIFIED_TAGS = 1000;
   const notifiedTags = new Set<string>();
   const prevSessionActivity = new Map<
     string,
@@ -464,35 +473,31 @@ export async function live(): Promise<Live> {
       error: string;
       unread: boolean;
       completionNotified: boolean;
+      completionSeq: number;
+      failureNotified: boolean;
+      failureSeq: number;
     }
   >();
 
-  function emitDesktopNotification(ev: DesktopNotificationEvent) {
-    if (notifiedTags.has(ev.tag)) return;
-    notifiedTags.add(ev.tag);
-    const click = () => {
-      try {
-        window.focus();
-      } catch {
-        // Ignore window focus restrictions.
-      }
-      notificationFocusCb?.(ev.sessionKey);
-    };
-    const customSink = (
-      window as Window & {
-        __PT_NOTIFICATION_SINK__?: (
-          item: DesktopNotificationEvent & { click: () => void },
-        ) => void;
-      }
-    ).__PT_NOTIFICATION_SINK__;
-    if (typeof customSink === "function") {
-      try {
-        customSink({ ...ev, click });
-      } catch {
-        // Ignore test sink errors.
-      }
-      return;
+  function rememberNotifiedTag(tag: string): boolean {
+    if (notifiedTags.has(tag)) {
+      // Refresh recency in insertion-ordered Set (bounded LRU).
+      notifiedTags.delete(tag);
+      notifiedTags.add(tag);
+      return false;
     }
+    if (notifiedTags.size >= MAX_NOTIFIED_TAGS) {
+      const oldest = notifiedTags.values().next().value;
+      if (oldest !== undefined) notifiedTags.delete(oldest);
+    }
+    notifiedTags.add(tag);
+    return true;
+  }
+
+  function showBrowserNotification(
+    ev: DesktopNotificationEvent,
+    click: () => void,
+  ) {
     try {
       if (typeof Notification === "undefined") return;
       const fire = () => {
@@ -500,6 +505,8 @@ export async function live(): Promise<Live> {
           const n = new Notification(ev.title, {
             body: ev.body,
             tag: ev.tag,
+            requireInteraction: ev.requireInteraction,
+            silent: ev.sound === "none",
           });
           n.onclick = () => {
             click();
@@ -523,12 +530,69 @@ export async function live(): Promise<Live> {
     }
   }
 
+  function emitDesktopNotification(ev: DesktopNotificationEvent) {
+    if (!rememberNotifiedTag(ev.tag)) return;
+    const sound = ev.sound ?? preferences().notifications_sound ?? "default";
+    const fullEv: DesktopNotificationEvent = { ...ev, sound };
+    const click = () => {
+      try {
+        window.focus();
+      } catch {
+        // Ignore window focus restrictions.
+      }
+      notificationFocusCb?.(fullEv.sessionKey);
+    };
+    const customSink = (
+      window as Window & {
+        __PT_NOTIFICATION_SINK__?: (
+          item: DesktopNotificationEvent & { click: () => void },
+        ) => void;
+      }
+    ).__PT_NOTIFICATION_SINK__;
+    if (typeof customSink === "function") {
+      try {
+        customSink({ ...fullEv, click });
+      } catch {
+        // Ignore test sink errors.
+      }
+      return;
+    }
+    if (rpcRef) {
+      void rpcRef({
+        type: "show_desktop_notification",
+        title: fullEv.title,
+        body: fullEv.body,
+        session_key: fullEv.sessionKey,
+        sound,
+        require_interaction: !!fullEv.requireInteraction,
+      })
+        .then((res) => {
+          if (!res?.delivered_native) {
+            showBrowserNotification(fullEv, click);
+          }
+        })
+        .catch(() => {
+          showBrowserNotification(fullEv, click);
+        });
+      return;
+    }
+    showBrowserNotification(fullEv, click);
+  }
+
   function observeSessionNotifications(
     sessions: SessionSummary[],
     isInitialSeed: boolean,
   ) {
-    const focusedActive =
-      typeof document !== "undefined" && document.hasFocus() ? active() : "";
+    const windowFocused =
+      typeof document !== "undefined" &&
+      document.visibilityState === "visible" &&
+      document.hasFocus();
+    const activeKey = active();
+    const prefs = preferences();
+    const turnMode = prefs.notifications_turn_mode ?? "unfocused";
+    const permissionsEnabled = prefs.notifications_permissions_enabled ?? true;
+    const questionsEnabled = prefs.notifications_questions_enabled ?? true;
+
     for (const s of sessions) {
       const key = s.session_key;
       const inFlight = !!s.activity?.turn_in_flight;
@@ -537,30 +601,66 @@ export async function live(): Promise<Live> {
       const error = s.activity?.discreet_error || "";
       const unread = !!s.activity?.unread_completion;
       const prev = prevSessionActivity.get(key);
+      let completionSeq = prev?.completionSeq ?? 0;
+      let failureSeq = prev?.failureSeq ?? 0;
 
-      let completionNotified = prev?.completionNotified ?? unread;
-      if (!unread || inFlight) {
+      let completionNotified =
+        prev?.completionNotified ?? (isInitialSeed && unread);
+      if (!unread || (!isInitialSeed && inFlight)) {
         completionNotified = false;
       }
+      const turnStarted = !isInitialSeed && inFlight && !prev?.inFlight;
+      let failureNotified =
+        prev?.failureNotified ?? (isInitialSeed && !!error);
+      if ((!error && !inFlight) || turnStarted) {
+        failureNotified = false;
+      }
 
-      if (!isInitialSeed && key !== focusedActive) {
+      const sessionActiveAndVisible = windowFocused && key === activeKey;
+
+      if (!isInitialSeed) {
         const label = s.title || s.project_name || s.session_id;
         if (waitingId && waitingId !== (prev?.waitingId || "")) {
-          emitDesktopNotification({
-            sessionKey: key,
-            kind: "interview",
-            title: `${label} · Input needed`,
-            body: waiting?.summary || waiting?.kind.replaceAll("_", " ") || "Session is waiting for input",
-            tag: `${key}:interview:${waitingId}`,
-          });
-        } else if (error && error !== (prev?.error || "")) {
-          emitDesktopNotification({
-            sessionKey: key,
-            kind: "failure",
-            title: `${label} · Turn failed`,
-            body: error,
-            tag: `${key}:failure:${error}`,
-          });
+          const isPermission = waiting?.kind === "permission";
+          const allowedByPref = isPermission
+            ? permissionsEnabled
+            : questionsEnabled;
+          if (allowedByPref && !sessionActiveAndVisible) {
+            emitDesktopNotification({
+              sessionKey: key,
+              kind: "interview",
+              title: `${label} · Input needed`,
+              body:
+                waiting?.summary ||
+                waiting?.kind.replaceAll("_", " ") ||
+                "Session is waiting for input",
+              tag: `${key}:interview:${waitingId}`,
+              requireInteraction: true,
+            });
+          }
+        } else if (
+          error &&
+          !failureNotified &&
+          (error !== (prev?.error || "") ||
+            (!inFlight && !!prev?.inFlight))
+        ) {
+          failureNotified = true;
+          failureSeq += 1;
+          const allowedTurn =
+            turnMode === "always"
+              ? !sessionActiveAndVisible
+              : turnMode === "unfocused"
+                ? !windowFocused
+                : false;
+          if (allowedTurn) {
+            emitDesktopNotification({
+              sessionKey: key,
+              kind: "failure",
+              title: `${label} · Turn failed`,
+              body: error,
+              tag: `${key}:failure:${failureSeq}:${error}`,
+            });
+          }
         } else if (
           !inFlight &&
           !waitingId &&
@@ -570,19 +670,24 @@ export async function live(): Promise<Live> {
           (prev?.inFlight || !(prev?.unread ?? false))
         ) {
           completionNotified = true;
-          const stamp =
-            s.warm_cache?.state === "warm"
-              ? String(s.warm_cache.expires_at_ms)
-              : String(prev?.inFlight ? "fin" : "unread");
-          emitDesktopNotification({
-            sessionKey: key,
-            kind: "completed",
-            title: `${label} · Completed`,
-            body: s.project_name
-              ? `Finished in ${s.project_name}`
-              : "Turn finished",
-            tag: `${key}:completed:${stamp}:${notifiedTags.size}`,
-          });
+          completionSeq += 1;
+          const allowedTurn =
+            turnMode === "always"
+              ? !sessionActiveAndVisible
+              : turnMode === "unfocused"
+                ? !windowFocused
+                : false;
+          if (allowedTurn) {
+            emitDesktopNotification({
+              sessionKey: key,
+              kind: "completed",
+              title: `${label} · Completed`,
+              body: s.project_name
+                ? `Finished in ${s.project_name}`
+                : "Turn finished",
+              tag: `${key}:completed:${completionSeq}`,
+            });
+          }
         }
       }
 
@@ -592,6 +697,9 @@ export async function live(): Promise<Live> {
         error,
         unread,
         completionNotified,
+        completionSeq,
+        failureNotified,
+        failureSeq,
       });
     }
   }
@@ -877,6 +985,15 @@ export async function live(): Promise<Live> {
       pruneStaleSessionTerminals();
       return;
     }
+    if (e.type === "notification_activated") {
+      try {
+        window.focus();
+      } catch {
+        // Ignore window focus restrictions.
+      }
+      notificationFocusCb?.(e.session_key);
+      return;
+    }
     if (e.type === "prompt_acknowledged") {
       if (e.disposition === "accepted" || e.disposition === "queued")
         reconcileAcceptedDraft(
@@ -900,6 +1017,9 @@ export async function live(): Promise<Live> {
     await call({ type: "open_external_url", url });
   });
   const boot = await call({ type: "get_bootstrap" });
+  if (boot.client_store?.preferences) {
+    setPreferencesSignal(boot.client_store.preferences);
+  }
   const bootFleet = reconcileFleetUpdate(
     boot.sessions ?? [],
     boot.archived_recent ?? [],
@@ -924,8 +1044,9 @@ export async function live(): Promise<Live> {
       value,
     });
   };
-  const savePrefs: Live["savePrefs"] = async (preferences) => {
-    await call({ type: "save_preferences", preferences });
+  const savePrefs: Live["savePrefs"] = async (patch) => {
+    setPreferencesSignal((prev) => ({ ...prev, ...patch }));
+    await call({ type: "save_preferences", preferences: patch });
   };
   const [pinnedProjects, setPinnedProjectsSignal] = createSignal<string[]>(
     boot.client_store?.preferences?.pinned_projects ?? [],
@@ -1148,6 +1269,7 @@ export async function live(): Promise<Live> {
     failure,
     putStore,
     savePrefs,
+    preferences,
     isDraft: (id) => id.startsWith("new:"),
     onDraftPromoted: (cb) => {
       promotedCb = cb;

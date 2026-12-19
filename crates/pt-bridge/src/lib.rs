@@ -1049,6 +1049,16 @@ pub struct ClientPreferences {
     pub pinned_projects: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_turn_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_permissions_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_questions_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_sound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prevent_sleep_while_running: Option<bool>,
 }
 
 impl Default for ClientPreferences {
@@ -1062,6 +1072,11 @@ impl Default for ClientPreferences {
             recent_projects: Vec::new(),
             pinned_projects: Vec::new(),
             font_size_px: None,
+            notifications_turn_mode: None,
+            notifications_permissions_enabled: None,
+            notifications_questions_enabled: None,
+            notifications_sound: None,
+            prevent_sleep_while_running: None,
         }
     }
 }
@@ -1084,6 +1099,16 @@ pub struct PartialClientPreferences {
     pub pinned_projects: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size_px: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_turn_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_permissions_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_questions_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_sound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prevent_sleep_while_running: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1721,6 +1746,21 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_id: Option<HostId>,
     },
+    ShowDesktopNotification {
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_key: Option<SessionKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sound: Option<String>,
+        #[serde(default)]
+        require_interaction: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowDesktopNotificationResponse {
+    pub delivered_native: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1789,6 +1829,9 @@ pub enum BridgeEvent {
         session_key: SessionKey,
         client_draft_id: String,
         disposition: PromptDisposition,
+    },
+    NotificationActivated {
+        session_key: SessionKey,
     },
     BridgeLagged,
 }
@@ -2931,5 +2974,48 @@ mod tests {
         let resp: SearchConversationsResponse =
             serde_json::from_value(resp_json.clone()).expect("decodes search response");
         assert_eq!(serde_json::to_value(&resp).expect("encodes"), resp_json);
+    }
+
+    #[test]
+    fn desktop_notification_and_preferences_roundtrip() {
+        let req_json = json!({
+            "type": "show_desktop_notification",
+            "title": "Build finished",
+            "body": "Turn completed in polytoken-gui",
+            "session_key": "local:abc",
+            "sound": "Glass",
+            "require_interaction": false
+        });
+        let req: BridgeRequest =
+            serde_json::from_value(req_json.clone()).expect("decodes show_desktop_notification");
+        assert_eq!(serde_json::to_value(&req).expect("encodes"), req_json);
+
+        let resp = ShowDesktopNotificationResponse {
+            delivered_native: true,
+        };
+        let encoded = serde_json::to_value(&resp).expect("encodes response");
+        assert_eq!(encoded, json!({ "delivered_native": true }));
+
+        let prefs_json = json!({
+            "notifications_turn_mode": "always",
+            "notifications_permissions_enabled": false,
+            "notifications_questions_enabled": true,
+            "notifications_sound": "Ping",
+            "prevent_sleep_while_running": true
+        });
+        let partial: PartialClientPreferences =
+            serde_json::from_value(prefs_json.clone()).expect("decodes partial prefs");
+        assert_eq!(serde_json::to_value(&partial).expect("encodes"), prefs_json);
+
+        let activated_json = json!({
+            "type": "notification_activated",
+            "session_key": "local:abc"
+        });
+        let activated: BridgeEvent =
+            serde_json::from_value(activated_json.clone()).expect("decodes notification_activated");
+        assert_eq!(
+            serde_json::to_value(&activated).expect("encodes"),
+            activated_json
+        );
     }
 }

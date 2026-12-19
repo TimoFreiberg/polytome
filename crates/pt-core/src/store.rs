@@ -179,6 +179,36 @@ impl ClientStore {
         if let Some(font_size_px) = partial.font_size_px {
             preferences.font_size_px = Some(font_size_px.clamp(12, 24));
         }
+        if let Some(mode) = partial.notifications_turn_mode {
+            let normalized = match mode.trim() {
+                "off" => "off",
+                "always" => "always",
+                _ => "unfocused",
+            };
+            preferences.notifications_turn_mode = Some(normalized.to_string());
+        }
+        if let Some(enabled) = partial.notifications_permissions_enabled {
+            preferences.notifications_permissions_enabled = Some(enabled);
+        }
+        if let Some(enabled) = partial.notifications_questions_enabled {
+            preferences.notifications_questions_enabled = Some(enabled);
+        }
+        if let Some(sound) = partial.notifications_sound {
+            let normalized = match sound.trim() {
+                "none" => "none",
+                "Glass" => "Glass",
+                "Ping" => "Ping",
+                "Pop" => "Pop",
+                "Purr" => "Purr",
+                "Tink" => "Tink",
+                "Basso" => "Basso",
+                _ => "default",
+            };
+            preferences.notifications_sound = Some(normalized.to_string());
+        }
+        if let Some(prevent_sleep) = partial.prevent_sleep_while_running {
+            preferences.prevent_sleep_while_running = Some(prevent_sleep);
+        }
         self.save()
     }
 
@@ -512,6 +542,61 @@ mod tests {
             .expect("save high font_size_px");
         let reloaded_high = ClientStore::load(&dir).expect("reload high font_size_px");
         assert_eq!(reloaded_high.snapshot().preferences.font_size_px, Some(24));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_store_persists_notification_and_prevent_sleep_preferences() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-notif-sleep-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = ClientStore::load(&dir).expect("load fresh store");
+        let prefs = &store.snapshot().preferences;
+        assert_eq!(prefs.notifications_turn_mode, None);
+        assert_eq!(prefs.notifications_permissions_enabled, None);
+        assert_eq!(prefs.notifications_questions_enabled, None);
+        assert_eq!(prefs.notifications_sound, None);
+        assert_eq!(prefs.prevent_sleep_while_running, None);
+
+        store
+            .save_preferences(PartialClientPreferences {
+                notifications_turn_mode: Some("always".to_string()),
+                notifications_permissions_enabled: Some(false),
+                notifications_questions_enabled: Some(true),
+                notifications_sound: Some("Glass".to_string()),
+                prevent_sleep_while_running: Some(true),
+                ..PartialClientPreferences::default()
+            })
+            .expect("save notification & sleep prefs");
+
+        let mut reloaded = ClientStore::load(&dir).expect("reload prefs");
+        let prefs = &reloaded.snapshot().preferences;
+        assert_eq!(prefs.notifications_turn_mode.as_deref(), Some("always"));
+        assert_eq!(prefs.notifications_permissions_enabled, Some(false));
+        assert_eq!(prefs.notifications_questions_enabled, Some(true));
+        assert_eq!(prefs.notifications_sound.as_deref(), Some("Glass"));
+        assert_eq!(prefs.prevent_sleep_while_running, Some(true));
+
+        // Unknown values normalize safely to defaults without wiping unrelated fields.
+        reloaded
+            .save_preferences(PartialClientPreferences {
+                notifications_turn_mode: Some("invalid".to_string()),
+                notifications_sound: Some("rm -rf /".to_string()),
+                prevent_sleep_while_running: Some(false),
+                ..PartialClientPreferences::default()
+            })
+            .expect("save normalized prefs");
+        let reloaded2 = ClientStore::load(&dir).expect("reload normalized prefs");
+        let prefs2 = &reloaded2.snapshot().preferences;
+        assert_eq!(prefs2.notifications_turn_mode.as_deref(), Some("unfocused"));
+        assert_eq!(prefs2.notifications_permissions_enabled, Some(false));
+        assert_eq!(prefs2.notifications_questions_enabled, Some(true));
+        assert_eq!(prefs2.notifications_sound.as_deref(), Some("default"));
+        assert_eq!(prefs2.prevent_sleep_while_running, Some(false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -625,6 +625,17 @@ export interface ResolveTranscriptPathsResponse {
   matches: ResolvedTranscriptPath[];
 }
 
+export type NotificationTurnMode = "off" | "unfocused" | "always";
+export type NotificationSound =
+  | "default"
+  | "none"
+  | "Glass"
+  | "Ping"
+  | "Pop"
+  | "Purr"
+  | "Tink"
+  | "Basso";
+
 export interface ClientStoreSnapshot {
   /** Keyed by session_key -> serialized composer text + ReferencePill snapshots */
   prompt_drafts: Record<string, unknown>;
@@ -647,6 +658,11 @@ export interface ClientStoreSnapshot {
     recent_projects?: RecentProjectEntry[];
     pinned_projects?: string[];
     font_size_px?: number;
+    notifications_turn_mode?: NotificationTurnMode;
+    notifications_permissions_enabled?: boolean;
+    notifications_questions_enabled?: boolean;
+    notifications_sound?: NotificationSound;
+    prevent_sleep_while_running?: boolean;
   };
 }
 
@@ -1022,6 +1038,14 @@ export type BridgeRequest =
       project_path: string;
       text: string;
       host_id?: HostId;
+    }
+  | {
+      type: "show_desktop_notification";
+      title: string;
+      body: string;
+      session_key?: SessionKey;
+      sound?: string;
+      require_interaction?: boolean;
     };
 
 export type BridgeEvent =
@@ -1079,6 +1103,10 @@ export type BridgeEvent =
       session_key: SessionKey;
       client_draft_id: string;
       disposition: "accepted" | "queued";
+    }
+  | {
+      type: "notification_activated";
+      session_key: SessionKey;
     }
   | { type: "bridge_lagged" };
 

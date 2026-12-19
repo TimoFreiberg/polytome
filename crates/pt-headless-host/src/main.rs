@@ -326,6 +326,7 @@ async fn main() -> anyhow::Result<()> {
             state_dir_override: Some(args.state_dir),
             polytoken_data_dir_override: Some(args.data_dir),
             polytoken_bin_override: args.polytoken,
+            ..CoreOptions::default()
         })
         .await?,
     );

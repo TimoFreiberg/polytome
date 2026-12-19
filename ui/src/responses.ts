@@ -399,6 +399,7 @@ export interface BridgeResponseMap {
   search_conversations: SearchConversationsResponse;
   get_prompt_history: PromptHistoryResponse;
   append_prompt_history: AppendPromptHistoryResponse;
+  show_desktop_notification: { delivered_native: boolean };
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

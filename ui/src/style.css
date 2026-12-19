@@ -621,7 +621,7 @@ small svg.lucide {
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding-top: 12vh;
+  padding: min(10vh, 64px) 16px 16px;
 }
 .modal,
 .toast {
@@ -632,8 +632,9 @@ small svg.lucide {
   padding: 15px;
 }
 .modal {
-  max-height: 76vh;
-  overflow: auto;
+  max-height: calc(100vh - min(10vh, 64px) - 16px);
+  overflow-y: auto;
+  overflow-x: hidden;
   width: min(500px, 94vw);
 }
 .modal > .row {
@@ -1888,6 +1889,53 @@ input.jj-rev-input,
 .theme-variant-bar button.chosen {
   border-color: var(--accent);
   color: var(--accent);
+}
+.settings-section {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-toggle,
+.settings-select-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  font-size: 12px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.settings-toggle > span,
+.settings-select-row > small,
+.settings-select-row > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  text-align: left;
+}
+.settings-toggle input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin: 0;
+}
+.settings-select-row select {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 110px;
+  max-width: 160px;
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 3px 8px;
+  font-size: 12px;
 }
 .cache-pill.gold {
   color: var(--warning);

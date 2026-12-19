@@ -3532,6 +3532,11 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
           sessions: activeSessions,
           archived_recent: archivedRecent,
           slash_commands: [],
+          client_store: {
+            preferences: {
+              notifications_turn_mode: "always",
+            },
+          },
           hosts: [
             {
               host_id: "local",

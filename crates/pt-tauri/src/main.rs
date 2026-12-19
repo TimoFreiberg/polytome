@@ -1,7 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use pt_core::{Core, StreamFrame};
+#[cfg(target_os = "macos")]
+mod macos_notifications;
+
+use pt_core::{Core, CoreOptions, StreamFrame};
 use serde_json::{json, Value};
+#[cfg(target_os = "macos")]
+use std::sync::{OnceLock, Weak};
 use std::sync::Arc;
 use tauri::{
     ipc::Channel,
@@ -106,6 +111,76 @@ fn is_allowed_main_navigation(url: &tauri::Url, dev_origin: Option<&tauri::Url>)
     false
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(15)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_badge_count<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    count: usize,
+) -> bool {
+    let badge = if count > 0 { Some(count as i64) } else { None };
+    window.set_badge_count(badge).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn wire_macos_notification_activation(
+    core_slot: Arc<OnceLock<Weak<Core>>>,
+    on_focus: Arc<dyn Fn() + Send + Sync>,
+) -> macos_notifications::ActivationCallback {
+    Arc::new(move |session_key: String| {
+        on_focus();
+        if let Some(core) = core_slot.get().and_then(Weak::upgrade) {
+            core.activate_notification(session_key);
+        }
+    })
+}
+
 fn main() {
     tauri::Builder::default()
         .menu(build_app_menu)
@@ -115,9 +190,36 @@ fn main() {
             pt_stream_unsubscribe
         ])
         .setup(|app| {
-            let core = Arc::new(tauri::async_runtime::block_on(Core::new())?);
+            let mut options = CoreOptions::default();
+            #[cfg(target_os = "macos")]
+            let core_slot: Arc<OnceLock<Weak<Core>>> = Arc::new(OnceLock::new());
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                options.on_badge_count_change = Some(Arc::new(move |count: usize| {
+                    if let Some(win) = handle.get_webview_window("main") {
+                        apply_badge_count(&win, count)
+                    } else {
+                        false
+                    }
+                }));
+                let focus_handle = app.handle().clone();
+                let on_activate = wire_macos_notification_activation(
+                    Arc::clone(&core_slot),
+                    Arc::new(move || focus_main_window(&focus_handle)),
+                );
+                let notification_bridge =
+                    Arc::new(macos_notifications::MacosNotificationBridge::new(on_activate));
+                options.on_desktop_notification =
+                    Some(Arc::new(move |req| notification_bridge.deliver(req)));
+            }
+            let core = Arc::new(tauri::async_runtime::block_on(Core::with_options(options))?);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = core_slot.set(Arc::downgrade(&core));
+            }
             let mut rx = core.subscribe();
-            app.manage(core);
+            app.manage(Arc::clone(&core));
             let win_cfg = app
                 .config()
                 .app
@@ -129,10 +231,21 @@ fn main() {
             let dev_origin = cfg!(debug_assertions)
                 .then(|| app.config().build.dev_url.clone())
                 .flatten();
-            let window = tauri::WebviewWindowBuilder::from_config(app, &win_cfg)?
+            let mut builder = tauri::WebviewWindowBuilder::from_config(app, &win_cfg)?
                 .on_navigation(move |url| is_allowed_main_navigation(url, dev_origin.as_ref()))
-                .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
-                .build()?;
+                .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny);
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder
+                    .accept_first_mouse(true)
+                    .traffic_light_position(tauri::LogicalPosition::new(14.0, 18.0));
+            }
+            let window = builder.build()?;
+            #[cfg(target_os = "macos")]
+            {
+                let _ = apply_badge_count(&window, core.current_attention_badge_count());
+                core.sync_badge_count();
+            }
             tauri::async_runtime::spawn(async move {
                 loop {
                     let event = match rx.recv().await {
@@ -283,5 +396,161 @@ mod tests {
         let config: Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
         assert_eq!(config["app"]["windows"][0]["create"], Value::Bool(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notification_command_timeout_kills_and_reaps_stalled_child() {
+        let mut stalled = std::process::Command::new("/bin/sleep");
+        stalled.arg("10");
+        let start = std::time::Instant::now();
+        let ok = super::run_command_with_timeout(stalled, std::time::Duration::from_millis(150));
+        let elapsed = start.elapsed();
+        assert!(!ok, "stalled command must return false on timeout");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "stalled command took too long to time out: {elapsed:?}"
+        );
+
+        let fast_ok = std::process::Command::new("/usr/bin/true");
+        assert!(super::run_command_with_timeout(
+            fast_ok,
+            std::time::Duration::from_secs(2),
+        ));
+
+        let fast_err = std::process::Command::new("/usr/bin/false");
+        assert!(!super::run_command_with_timeout(
+            fast_err,
+            std::time::Duration::from_secs(2),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_notification_delegate_activates_core_and_emits_bridge_event() {
+        use super::macos_notifications::test_support::{
+            default_action_identifier, dismiss_action_identifier, dispatch_delegate_response,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, OnceLock, Weak,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-macos-notif-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let core_slot: Arc<OnceLock<Weak<pt_core::Core>>> = Arc::new(OnceLock::new());
+        let focus_calls = Arc::new(AtomicUsize::new(0));
+        let focus_counter = Arc::clone(&focus_calls);
+        let on_activate = super::wire_macos_notification_activation(
+            Arc::clone(&core_slot),
+            Arc::new(move || {
+                focus_counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let delegate = super::macos_notifications::PtUserNotificationDelegate::new(
+            Arc::clone(&on_activate),
+        );
+        let bridge = super::macos_notifications::MacosNotificationBridge::new(on_activate);
+
+        let options = pt_core::CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        };
+        let core = Arc::new(pt_core::Core::with_options(options).await.expect("core init"));
+        let _ = core_slot.set(Arc::downgrade(&core));
+        let mut rx = core.subscribe();
+
+        let expect_bundled = std::env::var("PT_EXPECT_MACOS_BUNDLE").as_deref() == Ok("1");
+        let is_bundled = super::macos_notifications::has_macos_app_bundle();
+        if expect_bundled {
+            assert!(
+                is_bundled,
+                "expected to run inside a real macOS .app bundle"
+            );
+            assert!(bridge.is_bundled(), "bridge should be bundled");
+            assert!(
+                bridge.has_delegate(),
+                "bridge should register PtUserNotificationDelegate on UNUserNotificationCenter"
+            );
+            // In a headless/unauthorized bundled test app, native delivery must
+            // cleanly fall back to `false` without panicking or hanging.
+            assert!(!bridge.deliver(pt_core::DesktopNotificationRequest {
+                title: "Turn completed".to_string(),
+                body: "Done".to_string(),
+                session_key: Some("local:session-99".to_string()),
+                sound: Some("none".to_string()),
+                require_interaction: false,
+            }));
+        } else {
+            // In unbundled cargo test, native delivery must gracefully fall back to `false`
+            // without throwing an ObjC NSInternalInconsistencyException.
+            assert!(!is_bundled);
+            assert!(!bridge.is_bundled());
+            assert!(!bridge.deliver(pt_core::DesktopNotificationRequest {
+                title: "Turn completed".to_string(),
+                body: "Done".to_string(),
+                session_key: Some("local:session-99".to_string()),
+                sound: Some("none".to_string()),
+                require_interaction: false,
+            }));
+        }
+
+        // Dismissal routed through real ObjC delegate must invoke completion handler
+        // without focusing or emitting BridgeEvent::NotificationActivated.
+        assert!(dispatch_delegate_response(
+            &delegate,
+            is_bundled,
+            dismiss_action_identifier(),
+            Some("local:session-99"),
+        ));
+        assert_eq!(focus_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "dismissal must not emit NotificationActivated"
+        );
+
+        // Whitespace userInfo routed through real ObjC delegate must invoke completion handler
+        // without focusing or emitting.
+        assert!(dispatch_delegate_response(
+            &delegate,
+            is_bundled,
+            default_action_identifier(),
+            Some("   "),
+        ));
+        assert_eq!(focus_calls.load(Ordering::SeqCst), 0);
+
+        // Click activation routed through real ObjC delegate invokes completion handler,
+        // focuses the window, and triggers Core::activate_notification -> BridgeEvent.
+        assert!(dispatch_delegate_response(
+            &delegate,
+            is_bundled,
+            default_action_identifier(),
+            Some("local:session-99"),
+        ));
+        assert_eq!(focus_calls.load(Ordering::SeqCst), 1);
+
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("notification_activated event within timeout")
+            .expect("event payload");
+        let parsed: pt_core::BridgeEvent =
+            serde_json::from_value(raw).expect("valid BridgeEvent");
+        assert_eq!(
+            parsed,
+            pt_core::BridgeEvent::NotificationActivated {
+                session_key: "local:session-99".to_string()
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

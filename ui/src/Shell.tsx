@@ -40,6 +40,8 @@ import {
 import type {
   HistoricalSessionEntry,
   HostSummary,
+  NotificationSound,
+  NotificationTurnMode,
   ProjectCandidateEntry,
   SessionWorkbenchState,
   WorkbenchLayout,
@@ -204,6 +206,40 @@ export function Shell(p: {
     mq.addEventListener?.("change", onChange);
     onCleanup(() => mq.removeEventListener?.("change", onChange));
   });
+  const notifTurnMode = createMemo<NotificationTurnMode>(
+    () => c.preferences?.().notifications_turn_mode ?? "unfocused",
+  );
+  const notifPermissionsEnabled = createMemo<boolean>(
+    () => c.preferences?.().notifications_permissions_enabled ?? true,
+  );
+  const notifQuestionsEnabled = createMemo<boolean>(
+    () => c.preferences?.().notifications_questions_enabled ?? true,
+  );
+  const notifSound = createMemo<NotificationSound>(
+    () => c.preferences?.().notifications_sound ?? "default",
+  );
+  const preventSleepWhileRunning = createMemo<boolean>(
+    () => c.preferences?.().prevent_sleep_while_running ?? false,
+  );
+  const NOTIFICATION_SOUNDS: ReadonlyArray<{
+    value: NotificationSound;
+    label: string;
+  }> = [
+    { value: "default", label: "Default" },
+    { value: "none", label: "None" },
+    { value: "Glass", label: "Glass" },
+    { value: "Ping", label: "Ping" },
+    { value: "Pop", label: "Pop" },
+    { value: "Purr", label: "Purr" },
+    { value: "Tink", label: "Tink" },
+    { value: "Basso", label: "Basso" },
+  ];
+  function updatePref(
+    patch: Partial<NonNullable<ReturnType<NonNullable<Client["preferences"]>>>>,
+  ) {
+    void c.savePrefs?.(patch).catch(() => {});
+  }
+
   const theme = createMemo(
     () =>
       sessionThemeOverride() ??
@@ -2367,6 +2403,7 @@ export function Shell(p: {
         <div class="overlay" onClick={() => dialog()}>
           <div
             class="modal"
+            classList={{ appearance: modal() === "Appearance" }}
             role="dialog"
             aria-label={modal()}
             onClick={(e) => e.stopPropagation()}
@@ -2464,6 +2501,87 @@ export function Shell(p: {
                   Follow Polytoken config
                 </button>
               </Show>
+              <div class="settings-section" data-notifications-settings>
+                <div class="row theme-variant-bar" role="radiogroup" aria-label="Turn completion notifications">
+                  <small class="muted fill">Turn alerts</small>
+                  <For each={["off", "unfocused", "always"] as const}>
+                    {(mode) => (
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={notifTurnMode() === mode}
+                        classList={{ chosen: notifTurnMode() === mode }}
+                        data-notif-turn-mode={mode}
+                        onClick={() =>
+                          updatePref({ notifications_turn_mode: mode })
+                        }
+                      >
+                        {mode === "off"
+                          ? "Off"
+                          : mode === "unfocused"
+                            ? "Unfocused"
+                            : "Always"}
+                      </button>
+                    )}
+                  </For>
+                </div>
+                <label class="row settings-toggle">
+                  <span class="fill">Permission alerts</span>
+                  <input
+                    type="checkbox"
+                    data-notif-permissions
+                    checked={notifPermissionsEnabled()}
+                    onChange={(e) =>
+                      updatePref({
+                        notifications_permissions_enabled: e.currentTarget.checked,
+                      })
+                    }
+                  />
+                </label>
+                <label class="row settings-toggle">
+                  <span class="fill">Question alerts</span>
+                  <input
+                    type="checkbox"
+                    data-notif-questions
+                    checked={notifQuestionsEnabled()}
+                    onChange={(e) =>
+                      updatePref({
+                        notifications_questions_enabled: e.currentTarget.checked,
+                      })
+                    }
+                  />
+                </label>
+                <label class="row settings-select-row">
+                  <small class="muted fill">Notification sound</small>
+                  <select
+                    data-notif-sound
+                    value={notifSound()}
+                    onChange={(e) =>
+                      updatePref({
+                        notifications_sound: e.currentTarget
+                          .value as NotificationSound,
+                      })
+                    }
+                  >
+                    <For each={NOTIFICATION_SOUNDS}>
+                      {(opt) => <option value={opt.value}>{opt.label}</option>}
+                    </For>
+                  </select>
+                </label>
+                <label class="row settings-toggle">
+                  <span class="fill">Prevent sleep while running</span>
+                  <input
+                    type="checkbox"
+                    data-prevent-sleep
+                    checked={preventSleepWhileRunning()}
+                    onChange={(e) =>
+                      updatePref({
+                        prevent_sleep_while_running: e.currentTarget.checked,
+                      })
+                    }
+                  />
+                </label>
+              </div>
             </Show>
             <Show when={modal() === "Hosts"}>
               <p class="muted">
