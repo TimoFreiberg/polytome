@@ -20,6 +20,17 @@ import { Interview } from "./Interview";
 import { Document } from "./Documents";
 import { OverviewPopover } from "./OverviewPopover";
 import { TodoBar } from "./TodoBar";
+import { DiagnosticErrorFallback } from "./DiagnosticErrorFallback";
+
+function hasDraggedFiles(dt: DataTransfer | null | undefined): boolean {
+  if (!dt) return false;
+  if (dt.files && dt.files.length > 0) return true;
+  if (dt.types && Array.from(dt.types).includes("Files")) return true;
+  if (dt.items && Array.from(dt.items).some((item) => item.kind === "file")) {
+    return true;
+  }
+  return false;
+}
 export function SessionPane(p: {
   client: Live;
   id: string;
@@ -85,7 +96,64 @@ export function SessionPane(p: {
     [overviewOpen, setOverviewOpen] = createSignal(false),
     [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal(""),
-    [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]);
+    [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]),
+    [dropOverlay, setDropOverlay] = createSignal(false);
+  let composerDropHandler: ((e: DragEvent) => Promise<void>) | null = null;
+  let dragDepth = 0;
+
+  function resetDropOverlay() {
+    dragDepth = 0;
+    setDropOverlay(false);
+  }
+
+  function bindChatDropZone(el: HTMLDivElement) {
+    const onDragEnterCapture = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      dragDepth += 1;
+      setDropOverlay(true);
+    };
+    const onDragOverCapture = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      if (!dropOverlay()) setDropOverlay(true);
+    };
+    const onDragLeaveCapture = (e: DragEvent) => {
+      if (!hasDraggedFiles(e.dataTransfer) && dragDepth === 0) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) setDropOverlay(false);
+    };
+    const onDropCapture = () => {
+      resetDropOverlay();
+    };
+    const onDropBubble = (e: DragEvent) => {
+      resetDropOverlay();
+      if (e.defaultPrevented || !hasDraggedFiles(e.dataTransfer)) return;
+      if (composerDropHandler) {
+        void composerDropHandler(e);
+      } else {
+        e.preventDefault();
+      }
+    };
+    el.addEventListener("dragenter", onDragEnterCapture, true);
+    el.addEventListener("dragover", onDragOverCapture, true);
+    el.addEventListener("dragleave", onDragLeaveCapture, true);
+    el.addEventListener("drop", onDropCapture, true);
+    el.addEventListener("drop", onDropBubble, false);
+    window.addEventListener("blur", resetDropOverlay);
+    window.addEventListener("dragend", resetDropOverlay);
+    onCleanup(() => {
+      el.removeEventListener("dragenter", onDragEnterCapture, true);
+      el.removeEventListener("dragover", onDragOverCapture, true);
+      el.removeEventListener("dragleave", onDragLeaveCapture, true);
+      el.removeEventListener("drop", onDropCapture, true);
+      el.removeEventListener("drop", onDropBubble, false);
+      window.removeEventListener("blur", resetDropOverlay);
+      window.removeEventListener("dragend", resetDropOverlay);
+      resetDropOverlay();
+    });
+  }
 
   function setOverview(next: boolean, restoreFocus = false) {
     setOverviewOpen(next);
@@ -254,10 +322,18 @@ export function SessionPane(p: {
   return (
     <ErrorBoundary
       fallback={(e, retry) => (
-        <div class="document error">
-          {String(e)}
-          <button onClick={retry}>Retry</button>
-        </div>
+        <DiagnosticErrorFallback
+          error={e}
+          reset={retry}
+          context={{
+            scope: "pane",
+            sessionKey: session_key,
+            hostStates: (c.hosts?.() ?? []).map((h) => ({
+              host_id: h.host_id,
+              connection_state: h.connection_state,
+            })),
+          }}
+        />
       )}
     >
       <Show
@@ -277,7 +353,20 @@ export function SessionPane(p: {
               />
             }
           >
-            <div class="chat">
+            <div class="chat" ref={bindChatDropZone}>
+              <Show when={dropOverlay()}>
+                <div
+                  class="chat-drop-overlay"
+                  data-drop-overlay
+                  ref={(el) => {
+                    el.inert = true;
+                    el.setAttribute("inert", "");
+                  }}
+                  aria-hidden="true"
+                >
+                  <div class="chat-drop-card">Drop files or images to attach</div>
+                </div>
+              </Show>
               <OverviewPopover
                 open={overviewOpen()}
                 view={v()}
@@ -414,7 +503,14 @@ export function SessionPane(p: {
                         )
                       }
                     />
-                    <Composer view={v()} client={c} api={p.api} />
+                    <Composer
+                      view={v()}
+                      client={c}
+                      api={p.api}
+                      onRegisterDropHandler={(handler) => {
+                        composerDropHandler = handler;
+                      }}
+                    />
                     <SessionFooter
                       view={v()}
                       call={footerCall}

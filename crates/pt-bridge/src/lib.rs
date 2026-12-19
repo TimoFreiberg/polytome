@@ -1047,6 +1047,8 @@ pub struct ClientPreferences {
     pub recent_projects: Vec<RecentProjectEntry>,
     #[serde(default)]
     pub pinned_projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_px: Option<u8>,
 }
 
 impl Default for ClientPreferences {
@@ -1059,6 +1061,7 @@ impl Default for ClientPreferences {
             project_roots: default_project_roots(),
             recent_projects: Vec::new(),
             pinned_projects: Vec::new(),
+            font_size_px: None,
         }
     }
 }
@@ -1079,6 +1082,8 @@ pub struct PartialClientPreferences {
     pub recent_projects: Option<Vec<RecentProjectEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_projects: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_px: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

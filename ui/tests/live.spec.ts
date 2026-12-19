@@ -2302,13 +2302,13 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
 
   // 2. /slash completion: partial "/mod" + Enter completes "/model " without error; exact "/model" + Enter opens popup!
   await composer.fill("/mod");
-  await expect(p.locator(".suggestions button").first()).toHaveText("/model");
+  await expect(p.locator(".suggestions button").first()).toContainText("/model");
   await p.keyboard.press("Enter");
   await expect(composer).toHaveText("/model ");
   await expect(p.locator(".notice")).toHaveCount(0);
 
   await composer.fill("/model");
-  await expect(p.locator(".suggestions button").first()).toHaveText("/model");
+  await expect(p.locator(".suggestions button").first()).toContainText("/model");
   await p.keyboard.press("Enter");
   await expect(p.locator('[data-session-popup="model"]')).toBeVisible();
   await p.keyboard.press("Escape");

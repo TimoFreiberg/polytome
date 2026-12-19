@@ -86,8 +86,8 @@ const COMPACT_LAUNCHER_GAP = 2;
 const WIDE_LAUNCHER_GAP = 4;
 const OVERFLOW_BTN_RESERVE = 36;
 
-function estimateWideLauncherWidth(title: string): number {
-  return Math.min(150, 34 + Math.ceil(title.length * 7.5));
+function estimateWideLauncherWidth(title: string | undefined): number {
+  return Math.min(150, 34 + Math.ceil((title ?? "").length * 7.5));
 }
 const TERMINAL_PANE: Pane = {
   id: "terminal",

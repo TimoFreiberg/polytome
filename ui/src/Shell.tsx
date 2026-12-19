@@ -84,6 +84,20 @@ import { Workbench, type StripActions } from "./Workbench";
 import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
 import { requestTranscriptJump } from "./Transcript";
 import type { ConversationSearchHit } from "./responses";
+const DEFAULT_FONT_SIZE_PX = 14;
+const MIN_FONT_SIZE_PX = 12;
+const MAX_FONT_SIZE_PX = 24;
+
+function clampFontSizePx(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_FONT_SIZE_PX;
+  }
+  return Math.min(
+    MAX_FONT_SIZE_PX,
+    Math.max(MIN_FONT_SIZE_PX, Math.round(value)),
+  );
+}
+
 type ThemeVariantPref = "auto" | "dark" | "light";
 type ActivityFilter = "all" | "waiting" | "running" | "unread" | "failed";
 const ACTIVITY_FILTERS: ReadonlyArray<{ id: ActivityFilter; label: string }> = [
@@ -157,6 +171,9 @@ export function Shell(p: {
     [id, choose] = createSignal(local("last", "")),
     [fold, setFold] = createSignal(local<string[]>("fold", [])),
     [side, toggle] = createSignal(true),
+    [fontSizePx, setFontSizePx] = createSignal(
+      clampFontSizePx(local<number>("font-size-px", DEFAULT_FONT_SIZE_PX)),
+    ),
     [sessionThemeOverride, setSessionThemeOverride] = createSignal<string | null>(
       null,
     ),
@@ -166,7 +183,21 @@ export function Shell(p: {
       typeof window !== "undefined" &&
         !!window.matchMedia?.("(prefers-color-scheme: light)").matches,
     );
+  function applyFontSizePx(next: number, shouldSave = true) {
+    const clamped = clampFontSizePx(next);
+    setFontSizePx(clamped);
+    document.documentElement.style.setProperty("--pt-font-size", `${clamped}px`);
+    document.documentElement.style.setProperty(
+      "--pt-font-scale",
+      String(clamped / DEFAULT_FONT_SIZE_PX),
+    );
+    if (shouldSave) {
+      persist("font-size-px", clamped);
+      void c.savePrefs?.({ font_size_px: clamped }).catch(() => {});
+    }
+  }
   onMount(() => {
+    applyFontSizePx(fontSizePx(), false);
     const mq = window.matchMedia?.("(prefers-color-scheme: light)");
     if (!mq) return;
     const onChange = (ev: MediaQueryListEvent) => setSystemLight(ev.matches);
@@ -1536,6 +1567,15 @@ export function Shell(p: {
       shortcuts: () => {
         dialog("Shortcuts");
       },
+      zoomIn: () => {
+        applyFontSizePx(fontSizePx() + 1);
+      },
+      zoomOut: () => {
+        applyFontSizePx(fontSizePx() - 1);
+      },
+      zoomReset: () => {
+        applyFontSizePx(DEFAULT_FONT_SIZE_PX);
+      },
       restoreArchived: () => {
         if (current() && api?.reopenClosedTab()) return;
         const newest = c.archived()[0];
@@ -1753,12 +1793,11 @@ export function Shell(p: {
         <aside class="sidebar">
           <button onClick={() => act("newSession")}>
             <SquarePen />
-            New session
+            <span class="truncate">New session</span>
           </button>
           <button onClick={() => act("search")}>
             <Search />
-            Search sessions
-            <span class="fill" />
+            <span class="fill truncate">Search sessions</span>
             <kbd>{pretty(binding("search"))}</kbd>
           </button>
           <div
@@ -2026,10 +2065,10 @@ export function Shell(p: {
               }}
             </For>
           </div>
-          <div class="row">
+          <div class="row sidebar-footer">
             <button onClick={() => dialog("Archive")}>
               <Archive />
-              Archive
+              <span class="truncate">Archive</span>
             </button>
             <span class="fill" />
             <button title="Hosts" onClick={() => dialog("Hosts")}>
@@ -2167,6 +2206,40 @@ export function Shell(p: {
               </button>
             </div>
             <Show when={modal() === "Appearance"}>
+              <div class="row font-size-bar" role="group" aria-label="Font size">
+                <small class="muted fill">Font size</small>
+                <button
+                  type="button"
+                  data-font-size-dec
+                  title="Decrease font size (⌘-)"
+                  disabled={fontSizePx() <= MIN_FONT_SIZE_PX}
+                  onClick={() => applyFontSizePx(fontSizePx() - 1)}
+                >
+                  −
+                </button>
+                <span class="font-size-value" data-font-size-value>
+                  {fontSizePx()}px
+                </span>
+                <button
+                  type="button"
+                  data-font-size-inc
+                  title="Increase font size (⌘=)"
+                  disabled={fontSizePx() >= MAX_FONT_SIZE_PX}
+                  onClick={() => applyFontSizePx(fontSizePx() + 1)}
+                >
+                  +
+                </button>
+                <Show when={fontSizePx() !== DEFAULT_FONT_SIZE_PX}>
+                  <button
+                    type="button"
+                    data-font-size-reset
+                    title="Reset font size (⌘0)"
+                    onClick={() => applyFontSizePx(DEFAULT_FONT_SIZE_PX)}
+                  >
+                    Reset
+                  </button>
+                </Show>
+              </div>
               <div class="row theme-variant-bar" role="radiogroup" aria-label="Theme variant">
                 <small class="muted fill">Variant</small>
                 <For each={["auto", "dark", "light"] as const}>

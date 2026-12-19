@@ -23,6 +23,7 @@ import { local, persist } from "./model";
 import { binding, isImeEvent, pretty } from "./keys";
 import type { StripActions } from "./Workbench";
 import { Point, type Reference, serialize } from "./point";
+import { prepareImageAttachment } from "./imageAttachments";
 import {
   cancelDraftSubmission,
   cloneDraftBasePayload,
@@ -68,10 +69,21 @@ function countLines(text: string): number {
 const TEXT_DROP_EXT_RE =
   /\.(?:txt|md|markdown|json|jsonl|toml|yaml|yml|rs|ts|tsx|js|jsx|mjs|cjs|py|sh|zsh|bash|css|html|svg|xml|sql|go|c|h|cc|cpp|java|kt|swift|rb|nix|lock|log|csv)$/i;
 
+type SuggestionItem = {
+  value: string;
+  label: string;
+  pathDir?: string;
+  pathBase?: string;
+  description?: string;
+  aliases?: string[];
+  category?: string;
+};
+
 export function Composer(p: {
   client: Live;
   view: SessionViewSnapshot;
   api: () => StripActions;
+  onRegisterDropHandler?: (handler: ((e: DragEvent) => Promise<void>) | null) => void;
 }) {
   const id = p.view.session_key,
     key = "draft:" + id,
@@ -81,6 +93,8 @@ export function Composer(p: {
     writeDraftStore = (sessionKey: string, value: unknown | null) =>
       p.client.putStore("prompt_drafts", sessionKey, value);
   let el!: HTMLDivElement,
+    composeEl!: HTMLDivElement,
+    suggestionsEl: HTMLDivElement | undefined,
     file!: HTMLInputElement,
     historySearchInputEl: HTMLInputElement | undefined,
     range: Range | undefined,
@@ -102,7 +116,9 @@ export function Composer(p: {
     [historyNotice, setHistoryNotice] = createSignal<string | null>(null),
     [status, info] = createSignal(""),
     [sending, wait] = createSignal(false),
-    [suggestions, suggest] = createSignal<string[]>([]),
+    [suggestions, suggest] = createSignal<SuggestionItem[]>([]),
+    [sugPlacement, setSugPlacement] = createSignal<"top" | "bottom">("top"),
+    [sugMaxHeight, setSugMaxHeight] = createSignal(230),
     [sugIdx, setSugIdx] = createSignal(0),
     [sugMoved, setSugMoved] = createSignal(false),
     [suppressSuggest, setSuppressSuggest] = createSignal(false),
@@ -126,6 +142,20 @@ export function Composer(p: {
       ),
     [preview, peek] = createSignal(""),
     [content, update] = createSignal("");
+  createEffect(() => {
+    const idx = sugIdx();
+    const len = suggestions().length;
+    const maxH = sugMaxHeight();
+    if (!len) return;
+    void idx;
+    void maxH;
+    queueMicrotask(() => {
+      const active = suggestionsEl?.querySelector<HTMLElement>(
+        '[role="option"][aria-selected="true"]',
+      );
+      active?.scrollIntoView({ block: "nearest" });
+    });
+  });
   let pasteUndoStack: DraftPayload[] = [];
   const activeTurn = () => {
     for (let i = p.view.transcript.length - 1; i >= 0; i -= 1) {
@@ -780,8 +810,10 @@ export function Composer(p: {
       clearMounted,
       restoreMounted,
     );
+    p.onRegisterDropHandler?.(handleDrop);
     onCleanup(() => {
       isMounted = false;
+      p.onRegisterDropHandler?.(null);
       unregister();
     });
     const current = local<DraftPayload>(key, { parts: [], images: [] });
@@ -867,23 +899,21 @@ export function Composer(p: {
       window.removeEventListener("keydown", onWindowKey);
     });
   });
-  function readFileAsBase64Image(f: File): Promise<DraftImage> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const b64 = String(reader.result).split(",")[1] || "";
-        resolve({ media_type: f.type || "image/png", data_base64: b64 });
-      };
-      reader.onerror = () => reject(reader.error || new Error("Read failed"));
-      reader.readAsDataURL(f);
-    });
-  }
   async function attach(files: FileList | File[] | null) {
     const list = Array.from(files || []);
     let added = false;
     for (const f of list) {
-      if (!f.type.startsWith("image/")) continue;
-      const img = await readFileAsBase64Image(f);
+      const isImage =
+        f.type.startsWith("image/") ||
+        /\.(?:png|jpe?g|gif|webp|svg)$/i.test(f.name);
+      if (!isImage) continue;
+      let img: DraftImage;
+      try {
+        img = await prepareImageAttachment(f);
+      } catch (err) {
+        info(err instanceof Error ? err.message : String(err));
+        continue;
+      }
       if (!img.data_base64) continue;
       setImages((prev) => {
         if (
@@ -1207,16 +1237,75 @@ export function Composer(p: {
     while (end < data.length && !/\s/.test(data[end])) end += 1;
     return { node, start, end, token: data.slice(start, end) };
   }
-  function updateSuggestions(next: string[]) {
+  function computeSuggestionLayout(): {
+    placement: "top" | "bottom";
+    maxHeight: number;
+  } {
+    const rect = composeEl?.getBoundingClientRect();
+    if (!rect) return { placement: "top", maxHeight: 230 };
+    let topBound = 8;
+    const chatTop = composeEl
+      ?.closest<HTMLElement>(".chat")
+      ?.getBoundingClientRect().top;
+    if (typeof chatTop === "number" && chatTop > 0) {
+      topBound = Math.max(topBound, chatTop + 8);
+    }
+    for (const sel of [".topbar", ".workbench-bar"]) {
+      const bar = document.querySelector<HTMLElement>(sel);
+      if (!bar) continue;
+      const br = bar.getBoundingClientRect();
+      if (br.height > 0 && br.bottom > 0 && br.bottom <= rect.top) {
+        topBound = Math.max(topBound, br.bottom + 8);
+      }
+    }
+    const spaceAbove = Math.max(0, rect.top - topBound - 8);
+    const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
+    const placement: "top" | "bottom" =
+      spaceAbove >= 160 || spaceAbove >= spaceBelow ? "top" : "bottom";
+    const chosenSpace = placement === "top" ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(72, Math.min(230, Math.floor(chosenSpace)));
+    return { placement, maxHeight };
+  }
+  function updateSuggestionsPlacement() {
+    const layout = computeSuggestionLayout();
+    setSugPlacement(layout.placement);
+    setSugMaxHeight(layout.maxHeight);
+  }
+  function updateSuggestions(next: SuggestionItem[]) {
     const prev = suggestions();
     const same =
-      prev.length === next.length && prev.every((v, i) => v === next[i]);
+      prev.length === next.length &&
+      prev.every(
+        (v, i) =>
+          v.value === next[i].value &&
+          v.description === next[i].description &&
+          (v.aliases?.join(",") ?? "") === (next[i].aliases?.join(",") ?? ""),
+      );
     if (!same) {
       suggest(next);
       setSugIdx(0);
       setSugMoved(false);
     }
+    if (next.length > 0) {
+      updateSuggestionsPlacement();
+    }
   }
+  createEffect(() => {
+    if (!suggestions().length) return;
+    content();
+    updateSuggestionsPlacement();
+    const onResize = () => updateSuggestionsPlacement();
+    window.addEventListener("resize", onResize);
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined" && composeEl) {
+      ro = new ResizeObserver(() => updateSuggestionsPlacement());
+      ro.observe(composeEl);
+    }
+    onCleanup(() => {
+      window.removeEventListener("resize", onResize);
+      ro?.disconnect();
+    });
+  });
   let searchSeq = 0;
   createEffect(() => {
     const text = content();
@@ -1236,8 +1325,14 @@ export function Composer(p: {
               s.canonical.startsWith(q) ||
               s.aliases.some((a) => a.startsWith(q)),
           )
-          .map((s) => s.canonical)
-          .slice(0, 7),
+          .slice(0, 7)
+          .map((s) => ({
+            value: s.canonical,
+            label: s.canonical,
+            description: s.description || undefined,
+            aliases: s.aliases?.length ? s.aliases : undefined,
+            category: s.category || undefined,
+          })),
       );
       return;
     }
@@ -1266,7 +1361,26 @@ export function Composer(p: {
           )
             .then((r) => {
               if (seq === searchSeq)
-                updateSuggestions(r.entries.map((e) => "@" + e.path));
+                updateSuggestions(
+                  r.entries.map((e) => {
+                    const full = "@" + e.path;
+                    const slashIdx = full.lastIndexOf("/");
+                    if (slashIdx > 0) {
+                      return {
+                        value: full,
+                        label: full,
+                        pathDir: full.slice(0, slashIdx + 1),
+                        pathBase: full.slice(slashIdx + 1),
+                      };
+                    }
+                    return {
+                      value: full,
+                      label: full,
+                      pathDir: "",
+                      pathBase: full,
+                    };
+                  }),
+                );
             })
             .catch((e) => info(String(e))),
         40,
@@ -1683,6 +1797,7 @@ export function Composer(p: {
   }
   return (
     <div
+      ref={composeEl}
       class="compose"
       classList={{ "drop-target": dropping() }}
       onDragOver={(e) => {
@@ -1713,18 +1828,51 @@ export function Composer(p: {
         </pre>
       </Show>
       <Show when={suggestions().length}>
-        <div class="suggestions" role="listbox" aria-label="Suggestions">
+        <div
+          ref={suggestionsEl}
+          class="suggestions"
+          role="listbox"
+          aria-label="Suggestions"
+          data-placement={sugPlacement()}
+          style={{ "max-height": `${sugMaxHeight()}px` }}
+        >
           <For each={suggestions()}>
             {(s, i) => (
               <button
                 role="option"
+                class="suggestion-row"
                 classList={{ active: i() === sugIdx() }}
                 aria-selected={i() === sugIdx()}
                 onMouseEnter={() => setSugIdx(i())}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => complete(s)}
+                onClick={() => complete(s.value)}
               >
-                {s}
+                <span class="suggestion-main">
+                  <Show
+                    when={s.pathBase}
+                    fallback={<span class="suggestion-name">{s.label}</span>}
+                  >
+                    <span
+                      class="suggestion-name suggestion-file-path"
+                      title={s.label}
+                    >
+                      <Show when={s.pathDir}>
+                        <span class="suggestion-file-dir">{s.pathDir}</span>
+                      </Show>
+                      <span class="suggestion-file-base">{s.pathBase}</span>
+                    </span>
+                  </Show>
+                  <Show when={s.aliases?.length}>
+                    <span class="suggestion-aliases" data-suggestion-aliases>
+                      {s.aliases!.join(", ")}
+                    </span>
+                  </Show>
+                </span>
+                <Show when={s.description}>
+                  <span class="suggestion-desc" data-suggestion-desc>
+                    {s.description}
+                  </span>
+                </Show>
               </button>
             )}
           </For>
@@ -2047,11 +2195,11 @@ export function Composer(p: {
             }
             if (e.key === "Tab") {
               e.preventDefault();
-              complete(sugs[sugIdx()] ?? sugs[0]);
+              complete((sugs[sugIdx()] ?? sugs[0]).value);
               return;
             }
             if (e.key === "Enter" && e.target === el) {
-              const picked = sugs[sugIdx()] ?? sugs[0];
+              const picked = (sugs[sugIdx()] ?? sugs[0]).value;
               const trimmed = content().trim();
               const isExactSlash =
                 picked.startsWith("/") &&

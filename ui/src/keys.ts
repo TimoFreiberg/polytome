@@ -76,6 +76,9 @@ export const BUILTIN_COMMANDS = [
   { id: "modelMenu", title: "Switch model & effort", category: "Controls", defaultKeys: ["Meta+Shift+KeyM"], when: requiresSession },
   { id: "mcpMenu", title: "Session settings", category: "Controls", defaultKeys: ["Meta+Shift+KeyS"], when: requiresSession },
   { id: "shortcuts", title: "Keyboard shortcuts", category: "General", defaultKeys: ["Meta+Slash"] },
+  { id: "zoomIn", title: "Increase font size", category: "General", defaultKeys: ["Meta+Equal"] },
+  { id: "zoomOut", title: "Decrease font size", category: "General", defaultKeys: ["Meta+Minus"] },
+  { id: "zoomReset", title: "Reset font size", category: "General", defaultKeys: ["Meta+Digit0"] },
 ] as const satisfies readonly CommandSpec[];
 
 export type Action = (typeof BUILTIN_COMMANDS)[number]["id"];

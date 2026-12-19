@@ -1,8 +1,10 @@
 import { render } from "solid-js/web";
 import { Shell } from "./Shell";
 import "./style.css";
-import { Show } from "solid-js";
+import { ErrorBoundary, Show } from "solid-js";
 import { ArrowUp, ChevronRight, MousePointer2 } from "lucide-solid";
+import { DiagnosticErrorFallback } from "./DiagnosticErrorFallback";
+import { local } from "./model";
 const root = document.getElementById("app")!;
 import { live } from "./live";
 import { SessionPane } from "./Session";
@@ -11,8 +13,20 @@ async function start() {
     const { demo } = await import("./demo");
     render(
       () => (
-        <Shell
-          client={demo()}
+        <ErrorBoundary
+          fallback={(err, reset) => (
+            <DiagnosticErrorFallback
+              error={err}
+              reset={reset}
+              context={{
+                scope: "app",
+                sessionKey: local("last", "") || undefined,
+              }}
+            />
+          )}
+        >
+          <Shell
+            client={demo()}
           render={(s, x) =>
             x.kind === "conversation" ? (
               <div class="chat">
@@ -48,7 +62,8 @@ async function start() {
               <pre>{x.body}</pre>
             )
           }
-        />
+          />
+        </ErrorBoundary>
       ),
       root,
     );
@@ -56,26 +71,43 @@ async function start() {
     const client = await live();
     render(
       () => (
-        <>
-          <Shell
-            client={client}
-            render={(session, pane, api, opts) => (
-              <SessionPane
-                client={client}
-                id={session.id}
-                pane={pane}
-                api={api}
-                active={opts?.active}
-              />
-            )}
-          />
-          <Show when={client.failure()}>
-            <div role="alert" class="toast error">
-              {client.failure()}
-              <button onClick={() => location.reload()}>Reconnect</button>
-            </div>
-          </Show>
-        </>
+        <ErrorBoundary
+          fallback={(err, reset) => (
+            <DiagnosticErrorFallback
+              error={err}
+              reset={reset}
+              context={{
+                scope: "app",
+                sessionKey: local("last", "") || undefined,
+                hostStates: (client.hosts?.() ?? []).map((h) => ({
+                  host_id: h.host_id,
+                  connection_state: h.connection_state,
+                })),
+              }}
+            />
+          )}
+        >
+          <>
+            <Shell
+              client={client}
+              render={(session, pane, api, opts) => (
+                <SessionPane
+                  client={client}
+                  id={session.id}
+                  pane={pane}
+                  api={api}
+                  active={opts?.active}
+                />
+              )}
+            />
+            <Show when={client.failure()}>
+              <div role="alert" class="toast error">
+                {client.failure()}
+                <button onClick={() => location.reload()}>Reconnect</button>
+              </div>
+            </Show>
+          </>
+        </ErrorBoundary>
       ),
       root,
     );

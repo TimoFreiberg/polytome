@@ -646,6 +646,7 @@ export interface ClientStoreSnapshot {
     project_roots?: string[];
     recent_projects?: RecentProjectEntry[];
     pinned_projects?: string[];
+    font_size_px?: number;
   };
 }
 

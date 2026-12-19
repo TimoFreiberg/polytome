@@ -176,6 +176,9 @@ impl ClientStore {
             }
             preferences.pinned_projects = cleaned;
         }
+        if let Some(font_size_px) = partial.font_size_px {
+            preferences.font_size_px = Some(font_size_px.clamp(12, 24));
+        }
         self.save()
     }
 
@@ -467,6 +470,49 @@ mod tests {
             .expect("clear pinned_projects");
         let cleared = ClientStore::load(&dir).expect("reload cleared store");
         assert!(cleared.snapshot().preferences.pinned_projects.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_store_persists_and_clamps_font_size_px() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-font-size-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = ClientStore::load(&dir).expect("load fresh store");
+        assert_eq!(store.snapshot().preferences.font_size_px, None);
+
+        store
+            .save_preferences(PartialClientPreferences {
+                font_size_px: Some(18),
+                ..PartialClientPreferences::default()
+            })
+            .expect("save valid font_size_px");
+        let reloaded = ClientStore::load(&dir).expect("reload valid font_size_px");
+        assert_eq!(reloaded.snapshot().preferences.font_size_px, Some(18));
+
+        let mut store_low = reloaded;
+        store_low
+            .save_preferences(PartialClientPreferences {
+                font_size_px: Some(6),
+                ..PartialClientPreferences::default()
+            })
+            .expect("save low font_size_px");
+        let reloaded_low = ClientStore::load(&dir).expect("reload low font_size_px");
+        assert_eq!(reloaded_low.snapshot().preferences.font_size_px, Some(12));
+
+        let mut store_high = reloaded_low;
+        store_high
+            .save_preferences(PartialClientPreferences {
+                font_size_px: Some(99),
+                ..PartialClientPreferences::default()
+            })
+            .expect("save high font_size_px");
+        let reloaded_high = ClientStore::load(&dir).expect("reload high font_size_px");
+        assert_eq!(reloaded_high.snapshot().preferences.font_size_px, Some(24));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
