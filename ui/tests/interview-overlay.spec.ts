@@ -96,7 +96,10 @@ const INTERROGATIVE = {
   },
 };
 
-async function setupMock(page: Page) {
+async function setupMock(
+  page: Page,
+  interrogative: Record<string, unknown> = INTERROGATIVE,
+) {
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
       const { id, req } = JSON.parse(String(raw));
@@ -148,7 +151,7 @@ async function setupMock(page: Page) {
           ],
           has_older_history: false,
           oldest_history_token: null,
-          interrogatives: [INTERROGATIVE],
+          interrogatives: [interrogative],
           fyi_updates: [],
           queued_inputs: [],
           attached: {
@@ -354,6 +357,152 @@ test("free-response textarea auto-grows on multi-line input and syncs height acr
   const restoredTextarea = overlay.getByLabel("Your answer");
   await expect(restoredTextarea).toHaveValue(multiLine);
   const restoredHeight = await restoredTextarea.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+  expect(restoredHeight).toBeGreaterThan(initialHeight + 30);
+});
+
+test("clicking or activating inline Markdown links opens externally without toggling options or advancing", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await page.addInitScript(() => {
+    const opened: string[] = [];
+    (window as unknown as { __openedExternalUrls: string[] }).__openedExternalUrls =
+      opened;
+    window.addEventListener("pt-external-url", (ev) => {
+      const url = (ev as CustomEvent<{ url?: string }>).detail?.url;
+      if (url) opened.push(url);
+    });
+    window.open = () => null;
+  });
+
+  const linkInterrogative = {
+    id: "req-links",
+    kind: "ask_user_question",
+    question: "Pick rollout per [runbook](https://example.com/runbook)",
+    payload: {
+      questions: [
+        {
+          id: "q1",
+          question: "Pick rollout per [runbook](https://example.com/runbook)",
+          context: "See [architecture doc](https://example.com/arch) for details.",
+          mode: "single_select",
+          options: [
+            {
+              id: "opt-canary",
+              label: "Canary rollout",
+              description: "Follow [canary guide](https://example.com/canary).",
+            },
+            {
+              id: "opt-bg",
+              label: "Blue/Green swap",
+              description: "Switch entire pool at once.",
+            },
+          ],
+        },
+        {
+          id: "q2",
+          question: "Follow-up",
+          mode: "text",
+        },
+      ],
+    },
+  };
+
+  await setupMock(page, linkInterrogative);
+  await page.goto("/");
+  const initialUrl = page.url();
+
+  const overlay = page.locator(".interview.interview-overlay");
+  await expect(overlay).toBeVisible();
+  await expect(overlay).toContainText("Question 1 of 2");
+
+  const canaryBtn = overlay.locator("button.option", {
+    hasText: "Canary rollout",
+  });
+  await expect(canaryBtn).toHaveAttribute("aria-pressed", "false");
+
+  // Clicking an inline Markdown link inside an option description opens it externally
+  // without toggling the option or navigating the page.
+  await canaryBtn.locator("a", { hasText: "canary guide" }).click();
+  await expect(canaryBtn).toHaveAttribute("aria-pressed", "false");
+  expect(page.url()).toBe(initialUrl);
+
+  // Select an option so pressing Enter globally would advance to Question 2.
+  await canaryBtn.click();
+  await expect(canaryBtn).toHaveAttribute("aria-pressed", "true");
+
+  // Activating a focused inline Markdown link in the question heading via Enter
+  // opens it externally and does not advance to Question 2.
+  const headingLink = overlay.locator("h2 a", { hasText: "runbook" });
+  await headingLink.focus();
+  await page.keyboard.press("Enter");
+  await expect(overlay).toContainText("Question 1 of 2");
+  expect(page.url()).toBe(initialUrl);
+
+  // Clicking a link inside <Markdown> context also opens externally without navigating.
+  await overlay
+    .locator(".interview-context a", { hasText: "architecture doc" })
+    .click();
+  expect(page.url()).toBe(initialUrl);
+
+  const openedUrls = await page.evaluate(
+    () =>
+      (window as unknown as { __openedExternalUrls: string[] })
+        .__openedExternalUrls,
+  );
+  expect(openedUrls).toEqual([
+    "https://example.com/canary",
+    "https://example.com/runbook",
+    "https://example.com/arch",
+  ]);
+});
+
+test("clarification textarea auto-measures on re-expand with multi-line draft", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1200, height: 760 });
+  const clarificationInterrogative = {
+    id: "req-clarify",
+    kind: "clarification",
+    question: "Clarify scope",
+    payload: {
+      title: "Clarify scope",
+      question: "Which environments should be included?",
+    },
+  };
+  await setupMock(page, clarificationInterrogative);
+  await page.goto("/");
+
+  const overlay = page.locator(".interview.interview-overlay");
+  const textarea = overlay.getByLabel("Clarification");
+  await expect(textarea).toBeVisible();
+
+  const initialHeight = await textarea.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+
+  const multiLine = [
+    "Line 1: staging-us-east",
+    "Line 2: staging-eu-west",
+    "Line 3: prod-canary",
+    "Line 4: prod-primary",
+    "Line 5: dr-standby",
+  ].join("\n");
+  await textarea.fill(multiLine);
+
+  const grownHeight = await textarea.evaluate(
+    (el) => el.getBoundingClientRect().height,
+  );
+  expect(grownHeight).toBeGreaterThan(initialHeight + 30);
+
+  // Collapse and re-expand; the re-mounted textarea should auto-measure without clipping.
+  await overlay.locator("[data-interview-collapse]").click();
+  await page.locator("[data-interview-expand]").click();
+  const expandedTextarea = overlay.getByLabel("Clarification");
+  await expect(expandedTextarea).toHaveValue(multiLine);
+  const restoredHeight = await expandedTextarea.evaluate(
     (el) => el.getBoundingClientRect().height,
   );
   expect(restoredHeight).toBeGreaterThan(initialHeight + 30);

@@ -11,6 +11,7 @@ import { marked } from "marked";
 import { Check, ChevronDown, ChevronUp } from "lucide-solid";
 import { local, persist } from "./model";
 import type { PendingInterrogative } from "./bridge-contract";
+import { openExternalUrl } from "./transport";
 import { Markdown } from "./Transcript";
 
 const TEXTAREA_MAX_HEIGHT = 240;
@@ -44,16 +45,37 @@ function InlineMarkdown(p: { text: string }) {
     }) as unknown as DocumentFragment;
     el.replaceChildren(frag);
   });
-  return <span class="interview-inline-md" ref={el} />;
+  return (
+    <span
+      class="interview-inline-md"
+      ref={el}
+      onClick={(e) => {
+        const target = e.target instanceof Element ? e.target : null;
+        const a = target?.closest<HTMLAnchorElement>("a[href]");
+        if (!a) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const href = a.getAttribute("href") || a.href;
+        if (href && /^https?:\/\//i.test(href)) openExternalUrl(href);
+      }}
+    />
+  );
 }
 
 function autoGrowTextarea(el: HTMLTextAreaElement | undefined) {
-  if (!el) return;
+  if (!el || !el.isConnected) return;
   el.style.height = "auto";
-  const next = Math.min(el.scrollHeight, TEXTAREA_MAX_HEIGHT);
+  const sh = el.scrollHeight;
+  const cs = getComputedStyle(el);
+  const borderY =
+    cs.boxSizing === "border-box"
+      ? (parseFloat(cs.borderTopWidth) || 0) +
+        (parseFloat(cs.borderBottomWidth) || 0)
+      : 0;
+  const needed = sh + borderY;
+  const next = Math.min(needed, TEXTAREA_MAX_HEIGHT);
   if (next > 0) el.style.height = `${next}px`;
-  el.style.overflowY =
-    el.scrollHeight > TEXTAREA_MAX_HEIGHT ? "auto" : "hidden";
+  el.style.overflowY = needed > TEXTAREA_MAX_HEIGHT ? "auto" : "hidden";
 }
 
 type Question = {
@@ -109,6 +131,7 @@ export function Interview(p: Props) {
   let mirror: number | undefined;
   let rootEl: HTMLDivElement | undefined;
   let answerTextarea: HTMLTextAreaElement | undefined;
+  let feedbackTextarea: HTMLTextAreaElement | undefined;
 
   function mirrorDraft(value: unknown | null) {
     clearTimeout(mirror);
@@ -240,7 +263,7 @@ export function Interview(p: Props) {
         e.preventDefault();
         return;
       }
-      if (!(e.target as Element).closest("button")) {
+      if (!(e.target as Element).closest("button, a")) {
         e.preventDefault();
         next();
       }
@@ -251,8 +274,12 @@ export function Interview(p: Props) {
   createEffect(() => {
     void i();
     void a()?.free_text;
+    void feedback();
     if (collapsed()) return;
-    queueMicrotask(() => autoGrowTextarea(answerTextarea));
+    queueMicrotask(() => {
+      if (collapsed()) return;
+      autoGrowTextarea(list.length ? answerTextarea : feedbackTextarea);
+    });
   });
 
   onMount(() => {
@@ -361,13 +388,11 @@ export function Interview(p: Props) {
                       )}
                     </For>
                     <textarea
+                      ref={feedbackTextarea}
                       rows={2}
                       aria-label="Clarification"
                       value={feedback()}
-                      onInput={(e) => {
-                        edit(e.currentTarget.value);
-                        autoGrowTextarea(e.currentTarget);
-                      }}
+                      onInput={(e) => edit(e.currentTarget.value)}
                     />
                     <button
                       disabled={!feedback().trim()}
@@ -490,13 +515,11 @@ export function Interview(p: Props) {
                   </Show>
                   <Show when={p.request.kind === "plan_handoff"}>
                     <textarea
+                      ref={feedbackTextarea}
                       rows={2}
                       placeholder="Feedback on the plan"
                       value={feedback()}
-                      onInput={(e) => {
-                        edit(e.currentTarget.value);
-                        autoGrowTextarea(e.currentTarget);
-                      }}
+                      onInput={(e) => edit(e.currentTarget.value)}
                     />
                     <button
                       disabled={!feedback().trim()}
@@ -641,17 +664,13 @@ export function Interview(p: Props) {
                     </For>
                     <Show when={item.mode === "text" || item.allow_free_text}>
                       <textarea
-                        ref={(el) => {
-                          answerTextarea = el;
-                          autoGrowTextarea(el);
-                        }}
+                        ref={answerTextarea}
                         rows={2}
                         aria-label="Your answer"
                         value={a().free_text || ""}
-                        onInput={(e) => {
-                          answer({ free_text: e.currentTarget.value });
-                          autoGrowTextarea(e.currentTarget);
-                        }}
+                        onInput={(e) =>
+                          answer({ free_text: e.currentTarget.value })
+                        }
                       />
                     </Show>
                   </>
