@@ -232,3 +232,8 @@ Captured 19 December 2026. Reference baselines inspected locally (read-only):
   - `ui/src/style.css:1027-1034` caps `.foot, .note` (and composer column) around `min(760px, 94%)`.
 - **Codex reference (`webview.asar` `4ee1ff793df8.css`):** Uses `--thread-content-max-width` scaling from `48rem` (`768px`) up to **`60rem` (`960px`)** (and `none` in wide/full modes), with the composer aligned to the same thread column variable.
 - **Implementation direction:** Introduce a shared `--thread-max-width` CSS token (e.g. `min(920px, 100%)` or `60rem` / `960px`) and apply it consistently to `.prose`, `.compose`, `.todo-bar`, and `.foot` so the transcript and composer align cleanly and use available horizontal space without feeling cramped (while remaining responsive when the right sidebar is open).
+
+### 22. Trim verbose copy on the "Edited N files" card
+- **Request:** Change `"Edited x file(s) (via tools)"` to `"Edited x file(s)"` (delete `(via tools)`) and remove `"Shell edits excluded"` — both are too verbose.
+- **Current Polytome:** `ui/src/Transcript.tsx:1201` (`{p.files().length === 1 ? "file" : "files"} (via tools)`) and `ui/src/Transcript.tsx:1209` (`<span class="turn-edits-note muted">Shell edits excluded</span>`).
+- **Implementation direction:** Remove `(via tools)` from the heading and delete the `.turn-edits-note` `"Shell edits excluded"` span.
