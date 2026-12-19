@@ -337,4 +337,176 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(metrics.threadClientHeight).toBeGreaterThan(200);
     expect(metrics.threadScrollHeight).toBeGreaterThan(metrics.threadClientHeight);
   });
+
+  test("floating composer with empty editor does not clip model popup or effort flyout", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    // Enter full workbench layout (hidden -> split -> full) and open floating composer with an empty editor.
+    const cycleBtn = page.locator("[data-layout-cycle]");
+    await cycleBtn.click();
+    await cycleBtn.click();
+    await expect(page.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "full",
+    );
+    await page.locator("[data-floating-composer-toggle]").click();
+
+    const floating = page.locator('[data-floating-composer="true"]');
+    await expect(floating).toBeVisible();
+    await expect(floating.locator("[data-composer]")).toHaveText("");
+
+    // Open the model popup from the embedded compose bar inside the floating composer.
+    await floating.locator('[data-popup-trigger="model"]').click();
+    const modelPop = floating.locator('[data-session-popup="model"]');
+    const flyout = floating.locator("[data-effort-flyout]");
+    await expect(modelPop).toBeVisible();
+    await expect(flyout).toBeVisible();
+
+    const geom = await page.evaluate(() => {
+      const fl = document.querySelector<HTMLElement>(
+        '[data-floating-composer="true"]',
+      )!;
+      const pop = fl.querySelector<HTMLElement>(
+        '[data-session-popup="model"]',
+      )!;
+      const fo = fl.querySelector<HTMLElement>("[data-effort-flyout]")!;
+      const flRect = fl.getBoundingClientRect();
+      const popRect = pop.getBoundingClientRect();
+      const foRect = fo.getBoundingClientRect();
+      const topProbe = document.elementFromPoint(
+        popRect.left + popRect.width / 2,
+        popRect.top + 12,
+      );
+      return {
+        floatingOverflow: getComputedStyle(fl).overflow,
+        flTop: flRect.top,
+        popTop: popRect.top,
+        popHeight: popRect.height,
+        foTop: foRect.top,
+        foHeight: foRect.height,
+        topProbeInsidePopup: !!topProbe && pop.contains(topProbe),
+      };
+    });
+
+    expect(geom.floatingOverflow).toBe("visible");
+    // Popup extends above the compact floating composer and is actually hit-testable (not clipped).
+    expect(geom.popTop).toBeLessThan(geom.flTop);
+    expect(geom.popHeight).toBeGreaterThan(100);
+    expect(geom.foHeight).toBeGreaterThan(60);
+    expect(geom.topProbeInsidePopup).toBe(true);
+  });
+
+  test("floating composer with 30-line prompt keeps Send button visible inside panel bounds", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    const cycleBtn = page.locator("[data-layout-cycle]");
+    await cycleBtn.click();
+    await cycleBtn.click();
+    await expect(page.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "full",
+    );
+    await page.locator("[data-floating-composer-toggle]").click();
+
+    const floating = page.locator('[data-floating-composer="true"]');
+    await expect(floating).toBeVisible();
+
+    const editor = floating.locator("[data-composer]");
+    const manyLines = Array.from(
+      { length: 30 },
+      (_, i) => `Floating line ${i + 1} of a long prompt`,
+    ).join("\n");
+    await editor.fill(manyLines);
+
+    const sendBtn = floating.locator("button.compose-send");
+    await expect(sendBtn).toBeVisible();
+
+    const metrics = await page.evaluate(() => {
+      const fl = document.querySelector<HTMLElement>(
+        '[data-floating-composer="true"]',
+      )!;
+      const ed = fl.querySelector<HTMLElement>("[data-composer]")!;
+      const bar = fl.querySelector<HTMLElement>(".foot.compose-bar")!;
+      const send = fl.querySelector<HTMLElement>("button.compose-send")!;
+      const flRect = fl.getBoundingClientRect();
+      const barRect = bar.getBoundingClientRect();
+      const sendRect = send.getBoundingClientRect();
+      return {
+        flTop: flRect.top,
+        flBottom: flRect.bottom,
+        barBottom: barRect.bottom,
+        sendTop: sendRect.top,
+        sendBottom: sendRect.bottom,
+        edClientHeight: ed.clientHeight,
+        edScrollHeight: ed.scrollHeight,
+      };
+    });
+
+    // Editor scrolls internally while toolbar and Send button stay inside the floating panel bounds.
+    expect(metrics.edScrollHeight).toBeGreaterThan(metrics.edClientHeight);
+    expect(metrics.sendTop).toBeGreaterThanOrEqual(metrics.flTop);
+    expect(metrics.sendBottom).toBeLessThanOrEqual(metrics.flBottom + 1);
+    expect(metrics.barBottom).toBeLessThanOrEqual(metrics.flBottom + 1);
+  });
+
+  test("keyboard ArrowRight -> Tab -> Enter selects the focused effort option and narrow viewport clamps flyout", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    await modelBtn.click();
+    const modelPop = page.locator('[data-session-popup="model"]');
+    const flyout = page.locator("[data-effort-flyout]");
+    await expect(modelPop).toBeVisible();
+    await expect(flyout).toBeVisible();
+
+    // Active model is anthropic/claude-4 with effort "medium".
+    // ArrowRight focuses "medium", Tab advances focus to "high", Enter submits "high".
+    await page.keyboard.press("ArrowRight");
+    await expect(flyout.locator('[data-effort-option="medium"]')).toBeFocused();
+
+    await page.keyboard.press("Tab");
+    await expect(flyout.locator('[data-effort-option="high"]')).toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+
+    const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(setModelCall?.model).toBe("anthropic/claude-4");
+    expect(setModelCall?.reasoning_effort).toBe("high");
+    await expect(modelBtn).toContainText("high");
+
+    // Narrow 500px viewport: collapse left sidebar so main pane is 500px wide, then open model popup.
+    // Effort flyout must clamp horizontally inside [8, innerWidth - 8].
+    await page.getByRole("button", { name: "Hide sidebar" }).click();
+    await page.setViewportSize({ width: 500, height: 700 });
+    await modelBtn.click();
+    await expect(modelPop).toBeVisible();
+    await expect(flyout).toBeVisible();
+
+    const narrowBox = await flyout.boundingBox();
+    expect(narrowBox).not.toBeNull();
+    expect(narrowBox!.x).toBeGreaterThanOrEqual(7);
+    expect(narrowBox!.x + narrowBox!.width).toBeLessThanOrEqual(500 - 7);
+  });
 });

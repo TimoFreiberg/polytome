@@ -203,8 +203,11 @@ export function SessionFooter(p: {
   const [modelQuery, setModelQuery] = createSignal("");
   const [activeModelIdx, setActiveModelIdx] = createSignal(0);
   const [flyoutOpen, setFlyoutOpen] = createSignal(false);
-  const [flyoutSide, setFlyoutSide] = createSignal<"right" | "left">("right");
+  const [flyoutSide, setFlyoutSide] = createSignal<"right" | "left" | "clamped">(
+    "right",
+  );
   const [flyoutTop, setFlyoutTop] = createSignal(36);
+  const [flyoutLeft, setFlyoutLeft] = createSignal<number | null>(null);
   const [effortFocusIdx, setEffortFocusIdx] = createSignal(-1);
   const [kbdIdx, setKbdIdx] = createSignal(0);
   const [goalDraft, setGoalDraft] = createSignal("");
@@ -345,9 +348,26 @@ export function SessionFooter(p: {
     const flyoutH = effortFlyoutEl?.offsetHeight || 168;
     const spaceRight = window.innerWidth - popRect.right - 8;
     const spaceLeft = popRect.left - 8;
-    setFlyoutSide(
-      spaceRight >= flyoutW + 6 || spaceRight >= spaceLeft ? "right" : "left",
-    );
+    if (spaceRight >= flyoutW + 6) {
+      setFlyoutSide("right");
+      setFlyoutLeft(null);
+    } else if (spaceLeft >= flyoutW + 6) {
+      setFlyoutSide("left");
+      setFlyoutLeft(null);
+    } else {
+      const preferredViewportLeft =
+        spaceRight >= spaceLeft
+          ? popRect.right + 6
+          : popRect.left - flyoutW - 6;
+      const clampedViewportLeft = Math.max(
+        8,
+        Math.min(preferredViewportLeft, window.innerWidth - flyoutW - 8),
+      );
+      setFlyoutSide("clamped");
+      setFlyoutLeft(
+        Math.round(clampedViewportLeft - (popRect.left + modelPopEl.clientLeft)),
+      );
+    }
     let top = rowEl ? rowEl.getBoundingClientRect().top - popRect.top : 36;
     const maxTop = window.innerHeight - 8 - popRect.top - flyoutH;
     const minTop = 8 - popRect.top;
@@ -365,6 +385,7 @@ export function SessionFooter(p: {
     if (!next) {
       setPopup("");
       setFlyoutOpen(false);
+      setFlyoutLeft(null);
       setEffortFocusIdx(-1);
       if (returnFocusToComposer) focusComposer();
       return;
@@ -392,7 +413,11 @@ export function SessionFooter(p: {
     setPopup(next);
     const seq = popupInstanceSeq;
     queueMicrotask(() => {
-      if (popupInstanceSeq === seq) focusPopupInitial(next);
+      if (popupInstanceSeq !== seq) return;
+      if (next === "model" && flyoutOpen()) {
+        positionFlyout(activeModelIdx());
+      }
+      focusPopupInitial(next);
     });
     requestAnimationFrame(() => {
       if (popupInstanceSeq !== seq) return;
@@ -954,6 +979,7 @@ export function SessionFooter(p: {
             <button
               type="button"
               title="Close"
+              onFocus={() => setEffortFocusIdx(-1)}
               onClick={() => openPopup("", true)}
             >
               <X />
@@ -965,6 +991,7 @@ export function SessionFooter(p: {
             aria-label="Filter models"
             placeholder="Filter models…"
             value={modelQuery()}
+            onFocus={() => setEffortFocusIdx(-1)}
             onInput={(e) => {
               setModelQuery(e.currentTarget.value);
               setActiveModelIdx(0);
@@ -1043,7 +1070,12 @@ export function SessionFooter(p: {
                 data-effort-flyout
                 data-effort-model={fm().locator}
                 data-side={flyoutSide()}
-                style={{ top: `${flyoutTop()}px` }}
+                style={{
+                  top: `${flyoutTop()}px`,
+                  ...(flyoutLeft() !== null
+                    ? { left: `${flyoutLeft()}px` }
+                    : {}),
+                }}
                 role="menu"
                 aria-label="Thinking effort"
               >
@@ -1070,6 +1102,7 @@ export function SessionFooter(p: {
                           "kbd-active": effortFocusIdx() === oidx(),
                         }}
                         disabled={off()}
+                        onFocus={() => setEffortFocusIdx(oidx())}
                         onMouseEnter={() => setEffortFocusIdx(oidx())}
                         onClick={() => selectModelEffort(fm(), opt.value)}
                       >
