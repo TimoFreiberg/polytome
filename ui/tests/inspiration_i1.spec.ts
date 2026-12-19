@@ -578,6 +578,7 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         if (req.type === "search_session_files") {
           const longNestedBase =
             "important_target_file_with_an_extremely_long_descriptive_basename_for_session_diagnostics_viewport_clamping_and_popover_wrapping_verification_coverage_test_suite.rs";
+          const wideGlyphBase = `important-${"W".repeat(151)}.rs`;
           reply({
             entries: [
               {
@@ -588,6 +589,9 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
               },
               {
                 path: `crates/very-long-directory-name/nested/src/${longNestedBase}`,
+              },
+              {
+                path: `crates/very-long-directory-name/nested/src/${wideGlyphBase}`,
               },
             ],
           });
@@ -783,7 +787,7 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
       await p.keyboard.press("ArrowDown");
       await assertActiveUnobstructed();
       if (token === "@important") {
-        // Navigate to the 3rd option (164-char nested filename ending in .rs)
+        // Navigate to the 3rd option (164-char descriptive nested filename ending in .rs)
         await p.keyboard.press("ArrowDown");
         const activeBase = listbox.locator(
           '[role="option"][aria-selected="true"] .suggestion-file-base',
@@ -792,6 +796,12 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         const activeBaseText = await activeBase.textContent();
         expect(activeBaseText?.length).toBe(164);
         expect(activeBaseText?.endsWith(".rs")).toBe(true);
+        await assertActiveUnobstructed();
+
+        // Navigate to the 4th option (164-char wide-glyph 'W' filename)
+        await p.keyboard.press("ArrowDown");
+        await expect(activeBase).toBeVisible();
+        await expect(activeBase).toHaveText(`important-${"W".repeat(151)}.rs`);
         await assertActiveUnobstructed();
       }
       await p.keyboard.press("ArrowUp");

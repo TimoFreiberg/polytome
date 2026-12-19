@@ -1167,16 +1167,16 @@ article img {
   white-space: nowrap;
   color: var(--mut);
   font-weight: 500;
-  font-size: min(calc(11px * var(--pt-font-scale, 1)), 13px);
-  line-height: 1.2;
+  font-size: min(calc(10.5px * var(--pt-font-scale, 1)), 12px);
+  line-height: 1.15;
 }
 .suggestion-file-base {
   display: block;
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  font-size: min(calc(13px * var(--pt-font-scale, 1)), 15px);
-  line-height: 1.25;
+  font-size: min(calc(12px * var(--pt-font-scale, 1)), 13px);
+  line-height: 1.18;
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;

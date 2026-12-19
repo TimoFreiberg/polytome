@@ -383,6 +383,11 @@ fn validate_jpeg_header(bytes: &[u8], rel_str: &str) -> Result<(), HostFsError> 
     }
     let mut pos = 2usize;
     while pos < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return Err(HostFsError::UnsupportedImageFormat(format!(
+                "{rel_str}: missing JPEG 0xFF marker prefix"
+            )));
+        }
         while pos < bytes.len() && bytes[pos] == 0xFF {
             pos += 1;
         }
@@ -391,6 +396,11 @@ fn validate_jpeg_header(bytes: &[u8], rel_str: &str) -> Result<(), HostFsError> 
         }
         let marker = bytes[pos];
         pos += 1;
+        if marker == 0x00 {
+            return Err(HostFsError::UnsupportedImageFormat(format!(
+                "{rel_str}: invalid JPEG 0xFF00 marker"
+            )));
+        }
         if marker == 0xD9 || marker == 0xDA {
             break;
         }
@@ -1643,6 +1653,14 @@ mod tests {
             [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0A, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11],
         )
         .unwrap();
+        std::fs::write(
+            root.join("unprefixed-sof.jpg"),
+            [
+                0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00,
+                0x01, 0x01, 0x01, 0x11, 0x00,
+            ],
+        )
+        .unwrap();
         std::fs::write(root.join("bad.gif"), b"GIF00a\x01\x00\x01\x00").unwrap();
         std::fs::write(root.join("bad.webp"), b"RIFF\x10\x00\x00\x00WEBPNOPE\x00\x00\x00\x00").unwrap();
         std::fs::write(root.join("html-as.svg"), b"<html><body>nope</body></html>").unwrap();
@@ -1657,6 +1675,7 @@ mod tests {
             "sof-zero-nf.jpg",
             "sof-trunc-comp.jpg",
             "sof-short-seglen.jpg",
+            "unprefixed-sof.jpg",
             "bad.gif",
             "bad.webp",
             "html-as.svg",
