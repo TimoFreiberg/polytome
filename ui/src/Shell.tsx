@@ -36,6 +36,9 @@ import {
   Star,
   Server,
   SlidersHorizontal,
+  ListFilter,
+  Bell,
+  Check,
 } from "lucide-solid";
 import type {
   HistoricalSessionEntry,
@@ -119,6 +122,14 @@ function matchesActivityFilter(x: Session, filter: ActivityFilter): boolean {
   }
   if (filter === "unread") return !!x.unread;
   return !!x.error;
+}
+function matchesActivityView(x: Session): boolean {
+  return (
+    !!x.unread ||
+    !!x.waiting ||
+    !!x.error ||
+    matchesActivityFilter(x, "running")
+  );
 }
 type ThemeOption = {
   id: string;
@@ -289,6 +300,10 @@ export function Shell(p: {
       canReveal: boolean;
     } | null>(null),
     [activityFilter, setActivityFilter] = createSignal<ActivityFilter>("all"),
+    [activityViewActive, setActivityViewActive] = createSignal(false),
+    [filterMenu, setFilterMenu] = createSignal<{ x: number; y: number } | null>(
+      null,
+    ),
     [renamingId, setRenamingId] = createSignal(""),
     [renameDraft, setRenameDraft] = createSignal(""),
     [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>([]),
@@ -403,12 +418,16 @@ export function Shell(p: {
   function orderedGroupSessions(
     g: string,
     filter: ActivityFilter = activityFilter(),
+    activityOnly: boolean = activityViewActive(),
   ): Session[] {
     const inGroup = c.sessions().filter((x) => groupKeyOf(x) === g);
     const ordered = [
       ...inGroup.filter((x) => !!x.starred),
       ...inGroup.filter((x) => !x.starred),
     ];
+    if (activityOnly) {
+      return ordered.filter((x) => matchesActivityView(x));
+    }
     return filter === "all"
       ? ordered
       : ordered.filter((x) => matchesActivityFilter(x, filter));
@@ -430,14 +449,17 @@ export function Shell(p: {
     }),
     filteredGroups = createMemo(() => {
       const f = activityFilter();
+      const activityOnly = activityViewActive();
       const gs = groups();
-      if (f === "all") return gs;
-      return gs.filter((g) => orderedGroupSessions(g, f).length > 0);
+      if (!activityOnly && f === "all") return gs;
+      return gs.filter((g) => orderedGroupSessions(g, f, activityOnly).length > 0);
     }),
     visibleSessions = createMemo(() =>
       filteredGroups()
         .filter((g) => !fold().includes(g))
-        .flatMap((g) => orderedGroupSessions(g, activityFilter())),
+        .flatMap((g) =>
+          orderedGroupSessions(g, activityFilter(), activityViewActive()),
+        ),
     ),
     themes = createMemo<ThemeOption[]>(() => {
       const list = c.themes?.() ?? [];
@@ -1317,6 +1339,13 @@ export function Shell(p: {
   function key(e: KeyboardEvent) {
     if (e.defaultPrevented || isImeEvent(e)) return;
     if (e.key === "Escape") {
+      if (filterMenu()) {
+        e.preventDefault();
+        e.stopPropagation();
+        setFilterMenu(null);
+        filterTriggerEl?.focus();
+        return;
+      }
       if (ctxMenu() || projMenu()) {
         e.preventDefault();
         e.stopPropagation();
@@ -1633,11 +1662,38 @@ export function Shell(p: {
     return actions;
   });
 
+  let filterTriggerEl: HTMLButtonElement | undefined;
+  function toggleFilterMenu() {
+    if (filterMenu()) {
+      setFilterMenu(null);
+      return;
+    }
+    setCtxMenu(null);
+    setProjMenu(null);
+    const rect = filterTriggerEl?.getBoundingClientRect();
+    const menuWidth = 200;
+    const x = rect
+      ? Math.max(8, Math.min(rect.right - menuWidth, innerWidth - menuWidth - 8))
+      : 16;
+    const y = rect
+      ? Math.max(8, Math.min(rect.bottom + 4, innerHeight - 260))
+      : 120;
+    setFilterMenu({ x, y });
+  }
+  function toggleActivityView() {
+    const next = !activityViewActive();
+    setActivityViewActive(next);
+    if (next && activityFilter() !== "all") {
+      setActivityFilter("all");
+    }
+    setFilterMenu(null);
+  }
   const blur = () => {
     syncWindowActive();
     if (confirm() || confirmBatch()) clear();
     setCtxMenu(null);
     setProjMenu(null);
+    setFilterMenu(null);
   };
   const closeMenu = (e: PointerEvent) => {
     if (
@@ -1646,6 +1702,16 @@ export function Shell(p: {
     ) {
       setCtxMenu(null);
       setProjMenu(null);
+    }
+    if (
+      filterMenu() &&
+      !(
+        e.target instanceof Element &&
+        (e.target.closest("[data-sidebar-filter-menu]") ||
+          e.target.closest("[data-sidebar-filter-trigger]"))
+      )
+    ) {
+      setFilterMenu(null);
     }
   };
   async function commitRename(target: Session) {
@@ -2042,59 +2108,96 @@ export function Shell(p: {
             <span class="fill truncate">Search sessions</span>
             <kbd>{pretty(binding("search"))}</kbd>
           </button>
-          <div
-            class="sidebar-filters"
-            data-sidebar-filters
-            role="tablist"
-            aria-label="Filter sessions by activity"
-          >
-            <For each={ACTIVITY_FILTERS}>
-              {(f) => {
-                const count = () =>
-                  f.id === "all"
-                    ? c.sessions().length
-                    : c
-                        .sessions()
-                        .filter((s) => matchesActivityFilter(s, f.id)).length;
-                return (
-                  <button
-                    type="button"
-                    role="tab"
-                    class="filter-chip"
-                    classList={{ active: activityFilter() === f.id }}
-                    data-filter-chip={f.id}
-                    aria-selected={activityFilter() === f.id}
-                    onClick={() => setActivityFilter(f.id)}
-                  >
-                    <span>{f.label}</span>
-                    <Show when={f.id !== "all" && count() > 0}>
-                      <small class="filter-count">{count()}</small>
-                    </Show>
-                  </button>
-                );
-              }}
-            </For>
+          <div class="sidebar-head row">
+            <span class="sidebar-head-label fill truncate">
+              {activityViewActive() ? "Activity" : "Sessions"}
+            </span>
+            <div class="sidebar-head-actions row">
+              <Show when={unreadCount() >= 2 || activityViewActive()}>
+                <button
+                  type="button"
+                  class="sidebar-icon-btn"
+                  classList={{
+                    active: activityViewActive(),
+                    attention: !activityViewActive() && unreadCount() >= 2,
+                  }}
+                  data-activity-view-toggle
+                  aria-label={
+                    activityViewActive()
+                      ? "Turn off activity view"
+                      : "View activity"
+                  }
+                  title={
+                    activityViewActive()
+                      ? "Turn off activity view"
+                      : "View activity"
+                  }
+                  aria-pressed={activityViewActive()}
+                  onClick={toggleActivityView}
+                >
+                  <Bell />
+                  <Show when={!activityViewActive() && unreadCount() > 0}>
+                    <span
+                      class="sidebar-icon-dot"
+                      data-activity-attention-dot
+                      aria-hidden="true"
+                    />
+                  </Show>
+                </button>
+              </Show>
+              <button
+                ref={(el) => (filterTriggerEl = el)}
+                type="button"
+                class="sidebar-icon-btn"
+                classList={{
+                  active: activityFilter() !== "all",
+                  open: !!filterMenu(),
+                }}
+                data-sidebar-filter-trigger
+                data-filter-active={
+                  activityFilter() !== "all" ? activityFilter() : undefined
+                }
+                aria-label="Filter sessions"
+                title={
+                  activityFilter() !== "all"
+                    ? `Filter: ${ACTIVITY_FILTERS.find((f) => f.id === activityFilter())?.label ?? activityFilter()}`
+                    : "Filter sessions"
+                }
+                aria-haspopup="menu"
+                aria-expanded={!!filterMenu()}
+                onClick={toggleFilterMenu}
+              >
+                <ListFilter />
+                <Show when={activityFilter() !== "all"}>
+                  <span
+                    class="sidebar-icon-dot"
+                    data-sidebar-filter-dot
+                    aria-hidden="true"
+                  />
+                </Show>
+              </button>
+            </div>
           </div>
-          <Show when={unreadCount() > 0 && c.setUnread}>
-            <button
-              type="button"
-              class="sidebar-clear-unreads"
-              data-clear-all-unreads
-              onClick={() => void clearAllUnreads()}
-            >
-              Clear all unreads
-            </button>
-          </Show>
           <div class="fill scroll">
             <Show
-              when={activityFilter() !== "all" && filteredGroups().length === 0}
+              when={
+                (activityViewActive() || activityFilter() !== "all") &&
+                filteredGroups().length === 0
+              }
             >
               <div class="sidebar-filter-empty" data-sidebar-filter-empty>
-                <span>No {activityFilter()} sessions</span>
+                <span>
+                  {activityViewActive()
+                    ? "No active sessions"
+                    : `No ${activityFilter()} sessions`}
+                </span>
                 <button
                   type="button"
                   data-sidebar-filter-reset
-                  onClick={() => setActivityFilter("all")}
+                  onClick={() => {
+                    setActivityViewActive(false);
+                    setActivityFilter("all");
+                  }}
                 >
                   Show all
                 </button>
@@ -2962,6 +3065,89 @@ export function Shell(p: {
             </Show>
           </div>
         </div>
+      </Show>
+      <Show when={filterMenu()}>
+        {(menu) => (
+          <div
+            class="context-menu sidebar-filter-menu"
+            data-sidebar-filter-menu
+            role="menu"
+            aria-label="Filter sessions by activity"
+            style={{ left: menu().x + "px", top: menu().y + "px" }}
+          >
+            <For each={ACTIVITY_FILTERS}>
+              {(f) => {
+                const count = () =>
+                  f.id === "all"
+                    ? c.sessions().length
+                    : c
+                        .sessions()
+                        .filter((s) => matchesActivityFilter(s, f.id)).length;
+                const selected = () =>
+                  !activityViewActive() && activityFilter() === f.id;
+                return (
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    class="sidebar-filter-item"
+                    classList={{ active: selected() }}
+                    data-filter-option={f.id}
+                    aria-checked={selected()}
+                    onClick={() => {
+                      setActivityViewActive(false);
+                      setActivityFilter(f.id);
+                      setFilterMenu(null);
+                    }}
+                  >
+                    <span class="sidebar-filter-check" aria-hidden="true">
+                      <Show when={selected()}>
+                        <Check />
+                      </Show>
+                    </span>
+                    <span class="fill truncate">{f.label}</span>
+                    <small
+                      class="sidebar-filter-count"
+                      data-filter-count={f.id}
+                    >
+                      {count()}
+                    </small>
+                  </button>
+                );
+              }}
+            </For>
+            <Show when={activityFilter() !== "all" || activityViewActive()}>
+              <div class="sidebar-filter-sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                class="sidebar-filter-action"
+                data-filter-clear
+                onClick={() => {
+                  setActivityViewActive(false);
+                  setActivityFilter("all");
+                  setFilterMenu(null);
+                }}
+              >
+                Clear filter
+              </button>
+            </Show>
+            <Show when={unreadCount() > 0 && c.setUnread}>
+              <div class="sidebar-filter-sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                class="sidebar-filter-action"
+                data-clear-all-unreads
+                onClick={() => {
+                  setFilterMenu(null);
+                  void clearAllUnreads();
+                }}
+              >
+                Mark all as read
+              </button>
+            </Show>
+          </div>
+        )}
       </Show>
       <Show when={ctxMenu()}>
         {(menu) => {

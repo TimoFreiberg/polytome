@@ -108,7 +108,7 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     expect(await sessionIds()).toEqual(["a", "b", "c", "d", "e", "f"]);
   });
 
-  test("activity filter chips filter accurately with stable order, empty reset, and narrow layout", async ({
+  test("filter menu filters accurately with live counts, dismissal, active badge, empty reset, and narrow layout", async ({
     page: p,
   }) => {
     p.on("pageerror", (err) => {
@@ -116,7 +116,14 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     });
     await p.setViewportSize({ width: 1340, height: 870 });
     await p.goto("/?demo");
-    await expect(p.locator("[data-sidebar-filters]")).toBeVisible();
+    await expect(p.locator(".sidebar-filters")).toHaveCount(0);
+    await expect(p.locator(".filter-chip")).toHaveCount(0);
+    await expect(p.locator(".sidebar-clear-unreads")).toHaveCount(0);
+
+    const trigger = p.locator("[data-sidebar-filter-trigger]");
+    const menu = p.locator("[data-sidebar-filter-menu]");
+    await expect(trigger).toBeVisible();
+    await expect(p.locator("[data-sidebar-filter-dot]")).toHaveCount(0);
 
     const sessionIds = () =>
       p
@@ -131,31 +138,63 @@ test.describe("N4 sidebar pinning and activity filters", () => {
           els.map((el) => el.getAttribute("data-project-group")),
         );
 
+    const openFilterMenu = async () => {
+      await trigger.click();
+      await expect(menu).toBeVisible();
+    };
+
     // Pin "d" (Preview server, running) so running sessions in atlas are ordered ["d", "b"].
     await p.locator('[data-session-pin="d"]').click();
     expect(await sessionIds()).toEqual(["d", "a", "b", "c", "e", "f"]);
 
-    // Waiting filter -> only "c" (Cache invalidation), empty "rex" group hidden.
-    await p.locator('[data-filter-chip="waiting"]').click();
-    await expect(p.locator('[data-filter-chip="waiting"]')).toHaveAttribute(
-      "aria-selected",
+    // Opening the menu lists All / Waiting / Running / Unread / Failed with live counts.
+    await openFilterMenu();
+    await expect(menu.locator('[data-filter-count="all"]')).toHaveText("6");
+    await expect(menu.locator('[data-filter-count="waiting"]')).toHaveText("1");
+    await expect(menu.locator('[data-filter-count="running"]')).toHaveText("2");
+    await expect(menu.locator('[data-filter-count="unread"]')).toHaveText("1");
+    await expect(menu.locator('[data-filter-count="failed"]')).toHaveText("1");
+    await expect(menu.locator('[data-filter-option="all"]')).toHaveAttribute(
+      "aria-checked",
       "true",
     );
+
+    // Dismisses on Escape and on outside click.
+    await p.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await openFilterMenu();
+    await p.locator(".operator").click();
+    await expect(menu).toHaveCount(0);
+
+    // Waiting filter -> only "c" (Cache invalidation), empty "rex" group hidden, active badge shown.
+    await openFilterMenu();
+    await menu.locator('[data-filter-option="waiting"]').click();
+    await expect(menu).toHaveCount(0);
+    await expect(trigger).toHaveAttribute("data-filter-active", "waiting");
+    await expect(p.locator("[data-sidebar-filter-dot]")).toBeVisible();
     expect(await sessionIds()).toEqual(["c"]);
     expect(await projectGroups()).toEqual(["local:atlas"]);
 
     // Running filter -> "d" then "b" (strictly preserving pinned/stable order).
-    await p.locator('[data-filter-chip="running"]').click();
+    await openFilterMenu();
+    await expect(menu.locator('[data-filter-option="waiting"]')).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await expect(menu.locator("[data-filter-clear]")).toBeVisible();
+    await menu.locator('[data-filter-option="running"]').click();
     expect(await sessionIds()).toEqual(["d", "b"]);
     expect(await projectGroups()).toEqual(["local:atlas"]);
 
     // Unread filter -> only "e" (Remote shell), empty "atlas" group hidden.
-    await p.locator('[data-filter-chip="unread"]').click();
+    await openFilterMenu();
+    await menu.locator('[data-filter-option="unread"]').click();
     expect(await sessionIds()).toEqual(["e"]);
     expect(await projectGroups()).toEqual(["ssh:mini:rex"]);
 
     // Failed filter -> only "f" (Linux runner).
-    await p.locator('[data-filter-chip="failed"]').click();
+    await openFilterMenu();
+    await menu.locator('[data-filter-option="failed"]').click();
     expect(await sessionIds()).toEqual(["f"]);
     expect(await projectGroups()).toEqual(["ssh:mini:rex"]);
 
@@ -167,30 +206,23 @@ test.describe("N4 sidebar pinning and activity filters", () => {
       "No failed sessions",
     );
     await p.locator("[data-sidebar-filter-reset]").click();
-    await expect(p.locator('[data-filter-chip="all"]')).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    await expect(p.locator("[data-sidebar-filter-dot]")).toHaveCount(0);
     expect(await sessionIds()).toEqual(["d", "a", "b", "c", "e"]);
 
-    // Narrow viewport (760x520): filter chips wrap cleanly without horizontal clipping.
+    // Narrow viewport (760x520): sidebar header & filter menu fit cleanly without clipping.
     await p.setViewportSize({ width: 760, height: 520 });
-    await p.locator('[data-filter-chip="running"]').click();
+    await openFilterMenu();
+    await menu.locator('[data-filter-option="running"]').click();
     expect(await sessionIds()).toEqual(["d", "b"]);
     const overflow = await p.evaluate(() => {
-      const filters = document.querySelector("[data-sidebar-filters]");
       const sidebar = document.querySelector(".sidebar");
       return {
-        filtersClipped: filters
-          ? filters.scrollWidth > filters.clientWidth + 1
-          : true,
         sidebarClipped: sidebar
           ? sidebar.scrollWidth > sidebar.clientWidth + 1
           : true,
       };
     });
     expect(overflow).toEqual({
-      filtersClipped: false,
       sidebarClipped: false,
     });
 
@@ -199,6 +231,65 @@ test.describe("N4 sidebar pinning and activity filters", () => {
       await mkdir(evidenceDir, { recursive: true });
       await p.screenshot({ path: join(evidenceDir, "n4-narrow.png") });
     }
+  });
+
+  test("View activity bell appears at >=2 unreads, toggles activity view, and menu exposes Mark all as read", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?demo");
+
+    const sessionIds = () =>
+      p
+        .locator("[data-session-id]")
+        .evaluateAll((els) =>
+          els.map((el) => el.getAttribute("data-session-id")),
+        );
+
+    const bell = p.locator("[data-activity-view-toggle]");
+    const filterTrigger = p.locator("[data-sidebar-filter-trigger]");
+    const filterMenu = p.locator("[data-sidebar-filter-menu]");
+
+    // Demo starts with 1 unread session ("e") -> bell button is hidden (< 2 unreads).
+    await expect(p.locator(".sidebar-clear-unreads")).toHaveCount(0);
+    await expect(bell).toHaveCount(0);
+
+    // Mark a second session ("b") as unread -> bell button appears.
+    await p.locator('[data-session-id="b"]').click({ button: "right" });
+    await p.locator("[data-ctx-toggle-unread]").click();
+    await expect(bell).toBeVisible();
+    await expect(bell).toHaveAttribute("aria-label", "View activity");
+    await expect(bell).toHaveAttribute("aria-pressed", "false");
+
+    // Clicking bell toggles Activity view (shows active/unread/waiting/failed, hides idle "a").
+    await bell.click();
+    await expect(bell).toHaveAttribute("aria-pressed", "true");
+    await expect(bell).toHaveAttribute("aria-label", "Turn off activity view");
+    expect(await sessionIds()).toEqual(["b", "c", "d", "e", "f"]);
+
+    // Toggling off restores the full project-grouped list.
+    await bell.click();
+    await expect(bell).toHaveAttribute("aria-pressed", "false");
+    expect(await sessionIds()).toEqual(["a", "b", "c", "d", "e", "f"]);
+
+    // Mark all as read is available inside the filter menu and clears unreads, hiding the bell.
+    await filterTrigger.click();
+    await expect(filterMenu).toBeVisible();
+    const markAllRead = filterMenu.locator("[data-clear-all-unreads]");
+    await expect(markAllRead).toHaveText("Mark all as read");
+    await markAllRead.click();
+    await expect(filterMenu).toHaveCount(0);
+    await expect(bell).toHaveCount(0);
+
+    // Re-opening filter menu shows 0 unreads and hides Mark all as read.
+    await filterTrigger.click();
+    await expect(filterMenu.locator('[data-filter-count="unread"]')).toHaveText(
+      "0",
+    );
+    await expect(filterMenu.locator("[data-clear-all-unreads]")).toHaveCount(0);
   });
 
   test("live host persists pinned projects and starred sessions across page reload", async ({

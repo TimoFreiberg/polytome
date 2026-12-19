@@ -342,8 +342,10 @@ test("H7: Mark as unread, Clear all unreads, and focus-aware read clearing", asy
     await page.locator("[data-ctx-toggle-unread]").click();
     await expect(rowB.locator(".state i")).toBeVisible();
 
-    // Reject set_session_unread(false) during Clear all unreads -> dots roll back and error notice appears.
+    // Reject set_session_unread(false) during Mark all as read -> dots roll back and error notice appears.
+    const filterTrigger = page.locator("[data-sidebar-filter-trigger]");
     const clearAllBtn = page.locator("[data-clear-all-unreads]");
+    await filterTrigger.click();
     await expect(clearAllBtn).toBeVisible();
     rejectClearUnreads = true;
     await clearAllBtn.click();
@@ -352,14 +354,17 @@ test("H7: Mark as unread, Clear all unreads, and focus-aware read clearing", asy
     await expect(toast).toContainText("Could not clear unread sessions");
     await expect(rowA.locator(".state i")).toBeVisible();
     await expect(rowB.locator(".state i")).toBeVisible();
-    await expect(clearAllBtn).toBeVisible();
 
-    // Allow RPCs to succeed -> Clear all unreads clears both dots.
+    // Allow RPCs to succeed -> Mark all as read clears both dots.
     rejectClearUnreads = false;
+    await filterTrigger.click();
+    await expect(clearAllBtn).toBeVisible();
     await clearAllBtn.click();
     await expect(rowA.locator(".state i")).toHaveCount(0);
     await expect(rowB.locator(".state i")).toHaveCount(0);
+    await filterTrigger.click();
     await expect(clearAllBtn).toHaveCount(0);
+    await page.keyboard.press("Escape");
 
     // Mark inactive Beta as unread, simulate unfocused window, switch to Beta -> stays unread while unfocused.
     await rowB.click({ button: "right" });

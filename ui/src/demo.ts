@@ -114,6 +114,9 @@ export function demo(): Client {
     rename: async (id, title) => {
       set(rows().map((x) => (x.id === id ? { ...x, title } : x)));
     },
+    setUnread: async (id, unread) => {
+      set(rows().map((x) => (x.id === id ? { ...x, unread } : x)));
+    },
     archive: async (id) => {
       set(
         rows().map((x) =>
