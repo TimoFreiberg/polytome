@@ -1862,13 +1862,6 @@ export function Shell(p: {
   const paletteExtraActions = createMemo<readonly PaletteExtraAction[]>(() => {
     const actions: PaletteExtraAction[] = [
       {
-        id: "appearance",
-        title: "Appearance & theme",
-        category: "General",
-        keywords: "preferences settings colors dark light",
-        onSelect: () => dialog("Appearance"),
-      },
-      {
         id: "hosts",
         title: "Manage hosts",
         category: "General",
@@ -1883,16 +1876,6 @@ export function Shell(p: {
         onSelect: () => dialog("Archive"),
       },
     ];
-    const cur = current();
-    if (cur && !cur.isDraft && c.setUnread) {
-      actions.push({
-        id: "toggleUnread",
-        title: cur.unread ? "Mark session as read" : "Mark as unread",
-        category: "Session",
-        keywords: "unread read notification badge dot",
-        onSelect: () => void setSessionUnreadState(cur.id, !cur.unread),
-      });
-    }
     if (unreadCount() > 0 && c.setUnread) {
       actions.push({
         id: "clearAllUnreads",
@@ -1926,10 +1909,26 @@ export function Shell(p: {
   function toggleActivityView() {
     const next = !activityViewActive();
     setActivityViewActive(next);
+    if (next && !side()) {
+      toggle(true);
+    }
     if (next && activityFilter() !== "all") {
       setActivityFilter("all");
     }
     setFilterMenu(null);
+  }
+  function beginRenameSession(x: Session) {
+    if (x.isDraft) return;
+    if (!side()) toggle(true);
+    setRenameDraft(x.title);
+    setRenamingId(x.id);
+    requestAnimationFrame(() => {
+      const inp = document.querySelector<HTMLInputElement>(
+        "[data-rename-session]",
+      );
+      inp?.focus();
+      inp?.select();
+    });
   }
   const blur = () => {
     syncWindowActive();
@@ -2105,6 +2104,9 @@ export function Shell(p: {
       shortcuts: () => {
         dialog("Shortcuts");
       },
+      openAppearance: () => {
+        dialog("Appearance");
+      },
       zoomIn: () => {
         applyFontSizePx(fontSizePx() + 1);
       },
@@ -2142,6 +2144,24 @@ export function Shell(p: {
       },
       toggleSidebar: () => {
         toggle(!side());
+      },
+      toggleActivityView: () => {
+        toggleActivityView();
+      },
+      toggleUnread: () => {
+        const x = current();
+        if (!x || x.isDraft || !c.setUnread) return;
+        void setSessionUnreadState(x.id, !x.unread);
+      },
+      togglePin: () => {
+        const x = current();
+        if (!x || x.isDraft) return;
+        togglePinSession(x);
+      },
+      renameSession: () => {
+        const x = current();
+        if (!x || x.isDraft) return;
+        beginRenameSession(x);
       },
       archive: () => {
         const x = current();
@@ -2209,6 +2229,12 @@ export function Shell(p: {
       },
       toggleDrawer: () => {
         api?.action("toggleDrawer");
+      },
+      openFiles: () => {
+        api?.action("openFiles");
+      },
+      openReview: () => {
+        api?.action("openReview");
       },
       toggleTerminal: () => {
         api?.action("toggleTerminal");
@@ -2570,16 +2596,7 @@ export function Shell(p: {
                                   onDblClick={(e) => {
                                     e.preventDefault();
                                     e.stopPropagation();
-                                    setRenameDraft(x.title);
-                                    setRenamingId(x.id);
-                                    requestAnimationFrame(() => {
-                                      const inp =
-                                        document.querySelector<HTMLInputElement>(
-                                          "[data-rename-session]",
-                                        );
-                                      inp?.focus();
-                                      inp?.select();
-                                    });
+                                    beginRenameSession(x);
                                   }}
                                 >
                                   <span class="state">

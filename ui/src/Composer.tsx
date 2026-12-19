@@ -29,7 +29,7 @@ import {
 } from "./at-complete";
 import { SessionFooter } from "./Controls";
 import { local, persist } from "./model";
-import { binding, isImeEvent, pretty } from "./keys";
+import { binding, isImeEvent, pretty, registerCommandHandlers } from "./keys";
 import type { StripActions } from "./Workbench";
 import { Point, type Reference, serialize } from "./point";
 import { prepareImageAttachment } from "./imageAttachments";
@@ -1455,7 +1455,13 @@ export function Composer(p: {
       }
     };
     window.addEventListener("keydown", onWindowKey);
+    const disposeCommands = registerCommandHandlers({
+      attachImage: () => {
+        file?.click();
+      },
+    });
     onCleanup(() => {
+      disposeCommands();
       document.removeEventListener("selectionchange", remember);
       window.removeEventListener("pt-insert-reference", onInsertReference);
       window.removeEventListener("keydown", onWindowKey);
@@ -3119,7 +3125,7 @@ export function Composer(p: {
               type="button"
               class="compose-attach"
               data-composer-attach
-              title="Attach image"
+              title={`Attach image (${pretty(binding("attachImage"))})`}
               aria-label="Attach image"
               onClick={() => file.click()}
             >

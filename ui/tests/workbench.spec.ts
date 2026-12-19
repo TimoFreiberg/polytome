@@ -489,7 +489,7 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
     await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
 
-    // 2. Open JJ diff tab and test keyboard shortcuts (Alt+KeyZ for zoom, Meta+Shift+KeyD for toggleDrawer).
+    // 2. Open JJ diff tab and test keyboard shortcuts (Alt+KeyZ for zoom, Meta+Shift+KeyB for toggleDrawer).
     await page.locator('[data-open-pane="jj"]').click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
     await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
@@ -503,9 +503,9 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await page.keyboard.press("Alt+KeyZ");
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
 
-    await page.keyboard.press("Meta+Shift+KeyD");
+    await page.keyboard.press("Meta+Shift+KeyB");
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
-    await page.keyboard.press("Meta+Shift+KeyD");
+    await page.keyboard.press("Meta+Shift+KeyB");
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
 
     // 3. Drag-resize split width and verify persistence across reload (from pt-core).
@@ -604,7 +604,7 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await expect(composer.locator(".chip")).toHaveCount(1);
 
     // Hide right sidebar and verify draft, reference, and recipient are intact.
-    await page.keyboard.press("Meta+Shift+KeyD");
+    await page.keyboard.press("Meta+Shift+KeyB");
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
     await expect(page.locator(".session.chosen")).toContainText("Session Alpha");
     await expect(composer).toContainText(draftBase.trim());

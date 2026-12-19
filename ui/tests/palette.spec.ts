@@ -45,7 +45,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
   ).toHaveText("⌘J");
   await expect(
     actionsSection.locator('[data-command-id="toggleSidebar"] kbd'),
-  ).toHaveText("⌘\\");
+  ).toHaveText("⌘B");
   await expect(
     actionsSection.locator('[data-command-id="restoreArchived"] kbd'),
   ).toHaveText("⌘⇧T");
@@ -143,7 +143,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
   await expect(palette).toBeVisible();
   await input.fill("preferences");
   await expect(
-    actionsSection.locator('[data-command-id="appearance"]'),
+    actionsSection.locator('[data-command-id="openAppearance"]'),
   ).toBeVisible();
   await p.keyboard.press("Enter");
   await expect(palette).toHaveCount(0);

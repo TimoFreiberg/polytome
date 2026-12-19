@@ -33,6 +33,7 @@ import type {
   WorkbenchTabState,
 } from "./bridge-contract";
 import type { Pane, PaneKind } from "./model";
+import { binding, pretty } from "./keys";
 
 const VALID_TAB_KINDS = new Set<WorkbenchTabKind>([
   "job",
@@ -502,9 +503,22 @@ export function RightSidebar(p: {
         </div>
         <button
           type="button"
+          class="rs-files-btn"
+          data-right-sidebar-files
+          title={`Open Files (${pretty(binding("openFiles"))})`}
+          aria-label="Open Files"
+          onClick={(e) => {
+            if (e.detail >= 2 && performance.now() - mountedAt < 600) return;
+            p.onOpenPane(filesPane(), { pin: true });
+          }}
+        >
+          <FolderTree />
+        </button>
+        <button
+          type="button"
           class="rs-terminal-btn"
           data-right-sidebar-terminal
-          title="Open Terminal (⌘J)"
+          title={`Open Terminal (${pretty(binding("toggleTerminal"))})`}
           aria-label="Open Terminal"
           onClick={(e) => {
             if (e.detail >= 2 && performance.now() - mountedAt < 600) return;

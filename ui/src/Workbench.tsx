@@ -97,6 +97,12 @@ const TERMINAL_PANE: Pane = {
   title: "Terminal",
 };
 
+const FILES_PANE: Pane = {
+  id: "files",
+  kind: "file",
+  title: "Files",
+};
+
 export function Workbench(p: {
   session: Session;
   client?: Client;
@@ -1070,6 +1076,8 @@ export function Workbench(p: {
       action: (a: Action) => {
         if (a === "toggleDrawer") toggleSidebar();
         else if (a === "toggleTerminal") toggleTerminal();
+        else if (a === "openFiles") openPane(FILES_PANE, { pin: true });
+        else if (a === "openReview") openDiff({ pin: true });
         else if (a === "overview") toggleOverview();
         else if (a === "zoom") toggleZoom();
         else if (a === "nextPane") cycleTab(1);

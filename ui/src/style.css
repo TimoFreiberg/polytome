@@ -3041,6 +3041,7 @@ input.jj-rev-input,
   color: var(--fg);
   background: var(--active);
 }
+.rs-files-btn,
 .rs-terminal-btn,
 .rs-zoom,
 .rs-collapse {

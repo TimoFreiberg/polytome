@@ -147,11 +147,15 @@ export function createTerminalHandle(): TerminalHandle {
       }
       return false;
     }
-    // Let macOS copy/paste and app Meta shortcuts (⌘J, ⌘K, ⌘P, ⇧⌘D, ⌘1-9) bubble.
+    // Let macOS copy/paste and app Meta shortcuts (⌘J, ⌘K, ⌘P, ⇧⌘B, ⌘1-9) bubble.
     if (ev.metaKey && !ev.ctrlKey) {
       if (!ev.altKey && !ev.shiftKey && ev.code === "KeyC" && !term.hasSelection()) {
         return true;
       }
+      return false;
+    }
+    // Let Ctrl+` bubble to toggle the terminal closed.
+    if (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.code === "Backquote") {
       return false;
     }
     return true;

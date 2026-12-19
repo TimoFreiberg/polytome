@@ -744,6 +744,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       const shortcut = cmd.keys[0] ? pretty(cmd.keys[0]) : undefined;
       const score = fuzzyScore(q, [
         { text: cmd.title, weight: 1.0 },
+        { text: cmd.keywords ?? "", weight: 0.9 },
         { text: cmd.category, weight: 0.7 },
         { text: cmd.id, weight: 0.65 },
       ]);

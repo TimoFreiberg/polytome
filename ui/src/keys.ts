@@ -22,6 +22,7 @@ export interface CommandSpec<Id extends string = string> {
   readonly id: Id;
   readonly title: string;
   readonly category: CommandCategory;
+  readonly keywords?: string;
   readonly defaultKeys: readonly string[];
   readonly when?: CommandWhen;
   readonly handler?: CommandHandler;
@@ -31,6 +32,7 @@ export interface RegisteredCommand {
   readonly id: string;
   readonly title: string;
   readonly category: CommandCategory;
+  readonly keywords?: string;
   readonly defaultKeys: readonly string[];
   readonly keys: readonly string[];
   readonly rebindable: boolean;
@@ -48,6 +50,8 @@ const isMacPlatform =
   typeof navigator !== "undefined" &&
   /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
+const primaryMod = isMacPlatform ? "Meta" : "Ctrl";
+
 const requiresSession: CommandWhen = (ctx) => ctx.hasSession;
 
 const canArchiveFromKeyboard: CommandWhen = (ctx) =>
@@ -62,11 +66,15 @@ export const BUILTIN_COMMANDS = [
     id: "closeTab",
     title: "Close tab or transcript",
     category: "Session",
-    defaultKeys: [isMacPlatform ? "Meta+KeyW" : "Ctrl+KeyW"],
+    defaultKeys: [`${primaryMod}+KeyW`],
     when: requiresSession,
   },
   { id: "archive", title: "Stop & archive session", category: "Session", defaultKeys: ["Alt+KeyA"], when: canArchiveFromKeyboard },
   { id: "restoreArchived", title: "Reopen closed tab or archived session", category: "Session", defaultKeys: ["Meta+Shift+KeyT"] },
+  { id: "toggleUnread", title: "Mark session read/unread", category: "Session", keywords: "unread read notification badge dot", defaultKeys: [`${primaryMod}+Shift+KeyU`], when: requiresSession },
+  { id: "togglePin", title: "Pin or unpin session", category: "Session", keywords: "pin unpin star favorite", defaultKeys: [`${primaryMod}+Alt+KeyP`], when: requiresSession },
+  { id: "renameSession", title: "Rename session", category: "Session", keywords: "rename title", defaultKeys: [`${primaryMod}+Alt+KeyR`], when: requiresSession },
+  { id: "toggleActivityView", title: "Toggle activity view", category: "Navigation", keywords: "activity unread waiting priority filter", defaultKeys: [`${primaryMod}+Alt+KeyU`] },
   { id: "nextWaiting", title: "Next waiting session", category: "Navigation", defaultKeys: ["Alt+KeyW"], when: requiresSession },
   { id: "nextUnread", title: "Next unread session", category: "Navigation", defaultKeys: ["Alt+KeyU"], when: requiresSession },
   { id: "back", title: "Navigate back", category: "Navigation", defaultKeys: ["Meta+BracketLeft"], when: requiresSession },
@@ -77,15 +85,19 @@ export const BUILTIN_COMMANDS = [
   { id: "zoom", title: "Maximize or restore pane", category: "Workspace", defaultKeys: ["Alt+KeyZ"], when: requiresSession },
   { id: "nextPane", title: "Next pane", category: "Workspace", defaultKeys: ["Meta+Alt+ArrowRight"], when: requiresSession },
   { id: "prevPane", title: "Previous pane", category: "Workspace", defaultKeys: ["Meta+Alt+ArrowLeft"], when: requiresSession },
-  { id: "toggleSidebar", title: "Toggle sidebar", category: "Workspace", defaultKeys: ["Meta+Backslash"] },
-  { id: "toggleDrawer", title: "Toggle drawer", category: "Workspace", defaultKeys: ["Meta+Shift+KeyD"], when: requiresSession },
-  { id: "toggleTerminal", title: "Toggle terminal", category: "Workspace", defaultKeys: ["Meta+KeyJ"], when: requiresSession },
+  { id: "toggleSidebar", title: "Toggle sidebar", category: "Workspace", defaultKeys: [`${primaryMod}+KeyB`, `${primaryMod}+Backslash`] },
+  { id: "toggleDrawer", title: "Toggle drawer", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+KeyB`], when: requiresSession },
+  { id: "openFiles", title: "Open files", category: "Workspace", keywords: "files tree explorer browse", defaultKeys: [`${primaryMod}+Shift+KeyE`], when: requiresSession },
+  { id: "openReview", title: "Open review", category: "Workspace", keywords: "review diff changes jj git", defaultKeys: [`${primaryMod}+Alt+KeyB`], when: requiresSession },
+  { id: "toggleTerminal", title: "Toggle terminal", category: "Workspace", defaultKeys: [`${primaryMod}+KeyJ`, "Ctrl+Backquote"], when: requiresSession },
   { id: "annotate", title: "Toggle pointing mode", category: "Annotations", defaultKeys: ["Meta+Shift+KeyA"], when: requiresSession },
   { id: "refer", title: "Add selection reference", category: "Annotations", defaultKeys: ["Alt+KeyR"], when: requiresSession },
   { id: "composer", title: "Focus composer", category: "Workspace", defaultKeys: ["Alt+KeyM"], when: requiresSession },
+  { id: "attachImage", title: "Attach image", category: "Controls", keywords: "upload image picture file", defaultKeys: [`${primaryMod}+KeyU`], when: requiresSession },
   { id: "facetMenu", title: "Switch facet", category: "Controls", defaultKeys: ["Meta+Shift+KeyF"], when: requiresSession },
   { id: "modelMenu", title: "Switch model & effort", category: "Controls", defaultKeys: ["Meta+Shift+KeyM"], when: requiresSession },
   { id: "mcpMenu", title: "Session settings", category: "Controls", defaultKeys: ["Meta+Shift+KeyS"], when: requiresSession },
+  { id: "openAppearance", title: "Appearance & theme", category: "General", keywords: "preferences settings colors dark light", defaultKeys: [`${primaryMod}+Comma`] },
   { id: "shortcuts", title: "Keyboard shortcuts", category: "General", defaultKeys: ["Meta+Slash"] },
   { id: "zoomIn", title: "Increase font size", category: "General", defaultKeys: ["Meta+Equal"] },
   { id: "zoomOut", title: "Decrease font size", category: "General", defaultKeys: ["Meta+Minus"] },
@@ -554,7 +566,18 @@ function topHandler(id: string): CommandHandler | undefined {
 }
 
 function activeKeysFor(spec: CommandSpec, current: KeyMap): readonly string[] {
-  if (isAction(spec.id)) return [current[spec.id]];
+  if (isAction(spec.id)) {
+    const primary = current[spec.id];
+    if (spec.defaultKeys.length <= 1 || primary !== defaults[spec.id]) {
+      return [primary];
+    }
+    const secondaries = spec.defaultKeys.slice(1).filter(
+      (chord) =>
+        chord !== primary &&
+        !ACTIONS.some((other) => other !== spec.id && current[other] === chord),
+    );
+    return secondaries.length > 0 ? [primary, ...secondaries] : [primary];
+  }
   return spec.defaultKeys;
 }
 
@@ -655,6 +678,7 @@ export function listCommands(ctx?: CommandContext): RegisteredCommand[] {
       id: spec.id,
       title: spec.title,
       category: spec.category,
+      keywords: spec.keywords,
       defaultKeys: spec.defaultKeys,
       keys: activeKeysFor(spec, current),
       rebindable: isAction(spec.id),
@@ -672,6 +696,7 @@ export function getCommand(id: string): RegisteredCommand | undefined {
     id: spec.id,
     title: spec.title,
     category: spec.category,
+    keywords: spec.keywords,
     defaultKeys: spec.defaultKeys,
     keys: activeKeysFor(spec, keys()),
     rebindable: isAction(spec.id),
