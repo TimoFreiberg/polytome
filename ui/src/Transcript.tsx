@@ -1474,7 +1474,7 @@ function TurnEditsCard(p: {
           </Show>
           <span class="turn-edits-summary">
             Edited {p.files().length}{" "}
-            {p.files().length === 1 ? "file" : "files"} (via tools)
+            {p.files().length === 1 ? "file" : "files"}
           </span>
           <Show when={totals().hasCounts}>
             <span class="diff-counts mono" data-turn-edits-counts>
@@ -1482,7 +1482,6 @@ function TurnEditsCard(p: {
               <span class="diff-del">−{totals().removed}</span>
             </span>
           </Show>
-          <span class="turn-edits-note muted">Shell edits excluded</span>
         </button>
         <Show when={p.onViewWorkingCopyDiff}>
           <button

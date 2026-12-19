@@ -22,6 +22,8 @@ import { OverviewPopover } from "./OverviewPopover";
 import { TodoBar } from "./TodoBar";
 import { DiagnosticErrorFallback } from "./DiagnosticErrorFallback";
 
+const inFlightResumes = new WeakMap<Live, Map<string, Promise<void>>>();
+
 function hasDraggedFiles(dt: DataTransfer | null | undefined): boolean {
   if (!dt) return false;
   if (dt.files && dt.files.length > 0) return true;
@@ -96,6 +98,7 @@ export function SessionPane(p: {
     [overviewOpen, setOverviewOpen] = createSignal(false),
     [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal(""),
+    [autoResumeAttempted, setAutoResumeAttempted] = createSignal(false),
     [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]),
     [dropOverlay, setDropOverlay] = createSignal(false);
   let composerDropHandler: ((e: DragEvent) => Promise<void>) | null = null;
@@ -308,17 +311,65 @@ export function SessionPane(p: {
   async function resumeStopped() {
     const summary = c.summary(session_key);
     if (!summary || !c.resume || resuming()) return;
+    let clientMap = inFlightResumes.get(c);
+    if (!clientMap) {
+      clientMap = new Map();
+      inFlightResumes.set(c, clientMap);
+    }
+    const existing = clientMap.get(session_key);
+    if (existing) {
+      setResuming(true);
+      setResumeError("");
+      try {
+        await existing;
+      } catch (e) {
+        setResumeError(String(e));
+      } finally {
+        setResuming(false);
+      }
+      return;
+    }
     setResuming(true);
     setResumeError("");
-    try {
-      await c.resume(summary.host_id, summary.session_id);
+    const op = (async () => {
+      await c.resume!(summary.host_id, summary.session_id);
       await c.refresh(session_key);
+    })();
+    clientMap.set(session_key, op);
+    try {
+      await op;
     } catch (e) {
       setResumeError(String(e));
     } finally {
+      if (clientMap.get(session_key) === op) {
+        clientMap.delete(session_key);
+      }
       setResuming(false);
     }
   }
+
+  let sawStopping = false;
+  createEffect(() => {
+    if (p.pane.kind !== "conversation" || session_key.startsWith("new:")) return;
+    const summary = c.summary(session_key);
+    if (!summary) return;
+    if (summary.lifecycle === "stopping") {
+      sawStopping = true;
+      return;
+    }
+    if (summary.lifecycle !== "stopped") return;
+    if (
+      sawStopping ||
+      autoResumeAttempted() ||
+      resuming() ||
+      !c.resume ||
+      c.archived().some((a) => a.id === session_key)
+    ) {
+      return;
+    }
+    setAutoResumeAttempted(true);
+    void resumeStopped();
+  });
   return (
     <ErrorBoundary
       fallback={(e, retry) => (
@@ -417,16 +468,27 @@ export function SessionPane(p: {
               />
               <Show when={stopped()}>
                 <div class="stopped-banner">
-                  <span>Session stopped</span>
-                  <button
-                    class="primary"
-                    disabled={resuming() || !c.resume}
-                    onClick={() => void resumeStopped()}
+                  <Show
+                    when={
+                      resumeError() ||
+                      !c.resume ||
+                      (!resuming() && !autoResumeAttempted())
+                    }
+                    fallback={<span>Starting session…</span>}
                   >
-                    Resume
-                  </button>
-                  <Show when={resumeError()}>
-                    <small class="error">{resumeError()}</small>
+                    <span>Session stopped</span>
+                    <Show when={resumeError()}>
+                      <small class="error">{resumeError()}</small>
+                    </Show>
+                    <Show when={c.resume}>
+                      <button
+                        class="primary"
+                        disabled={resuming()}
+                        onClick={() => void resumeStopped()}
+                      >
+                        {resumeError() ? "Retry" : "Resume"}
+                      </button>
+                    </Show>
                   </Show>
                 </div>
               </Show>

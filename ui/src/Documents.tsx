@@ -1378,10 +1378,8 @@ function FileViewer(
   const [mdScroller, setMdScroller] = createSignal<HTMLElement | undefined>(
     undefined,
   );
-  const [mdMode, setMdMode] = createSignal<"read" | "live" | "source">("read");
-  const [editorEverOpened, setEditorEverOpened] = createSignal(
-    !isMarkdownRelPath(p.relPath),
-  );
+  const [mdMode, setMdMode] = createSignal<"read" | "live" | "source">("live");
+  const [editorEverOpened, setEditorEverOpened] = createSignal(true);
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
   const [externalChange, setExternalChange] = createSignal(false);

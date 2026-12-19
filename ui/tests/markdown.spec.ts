@@ -162,12 +162,19 @@ test("D3: read-only rendered Markdown (GFM, callouts, frontmatter, XSS sanitizat
       );
     });
 
-    // 1. Opens in Read mode by default with GFM table, task checkboxes, callouts, and folded frontmatter.
+    // 1. Opens in Live editable mode by default; switching to Read renders GFM table, task checkboxes, callouts, and folded frontmatter.
+    await expect(page.locator('[data-md-mode="live"]')).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator('[data-md-mode="read"]')).toHaveAttribute("aria-pressed", "false");
+    await expect(page.locator('[data-md-mode="source"]')).toHaveAttribute("aria-pressed", "false");
+    await expect(
+      page.locator('[data-file-path="docs/rich.md"] [data-cm-editor]'),
+    ).toHaveAttribute("data-cm-md-mode", "live");
+
+    await page.locator('[data-md-mode="read"]').click();
     const mdView = page.locator('[data-markdown-view][data-md-path="docs/rich.md"]');
     await expect(mdView).toBeVisible();
     await expect(page.locator('[data-md-mode="read"]')).toHaveAttribute("aria-pressed", "true");
     await expect(page.locator('[data-md-mode="source"]')).toHaveAttribute("aria-pressed", "false");
-    await expect(page.locator("[data-cm-editor]")).toHaveCount(0);
 
     const frontmatter = mdView.locator("details.md-frontmatter");
     await expect(frontmatter).toBeVisible();
@@ -268,7 +275,9 @@ test("D3: read-only rendered Markdown (GFM, callouts, frontmatter, XSS sanitizat
 
     await mdView.locator('a[data-md-file-link="../notes.md"]').click();
     await expect(page.locator('[data-tab-id="fs:notes.md"]')).toBeVisible();
-    await expect(page.locator('[data-markdown-view][data-md-path="notes.md"]')).toBeVisible();
+    await expect(
+      page.locator('[data-file-path="notes.md"] [data-cm-editor]'),
+    ).toHaveAttribute("data-cm-md-mode", "live");
     await expect(composer).toContainText("Keep this draft intact");
 
     // Return to docs/rich.md and click repo-relative code link with line number (src/modified.ts:2).
@@ -399,7 +408,9 @@ test("D4: styled Markdown Source mode applies Lezer decoration classes and prese
       );
     });
 
-    await expect(page.locator('[data-markdown-view][data-md-path="docs/styled.md"]')).toBeVisible();
+    await expect(
+      page.locator('[data-file-path="docs/styled.md"] [data-cm-editor]'),
+    ).toHaveAttribute("data-cm-md-mode", "live");
     await page.locator('[data-md-mode="source"]').click();
 
     const editorHost = page.locator('[data-file-path="docs/styled.md"] [data-cm-editor]');
@@ -558,9 +569,7 @@ test("D5: Live Preview hides/reveals syntax marks, toggles exact task checkboxes
       );
     });
 
-    // Opens in Read mode by default; switch to Live mode.
-    await expect(page.locator('[data-markdown-view][data-md-path="docs/live.md"]')).toBeVisible();
-    await page.locator('[data-md-mode="live"]').click();
+    // Opens in Live mode by default.
     await expect(page.locator('[data-md-mode="live"]')).toHaveAttribute("aria-pressed", "true");
 
     const editorHost = page.locator('[data-file-path="docs/live.md"] [data-cm-editor]');
@@ -729,7 +738,9 @@ test("D5: Live Preview hides/reveals syntax marks, toggles exact task checkboxes
     await expect(relLink).toBeVisible();
     await relLink.click({ modifiers: ["Meta"] });
     await expect(page.locator('[data-tab-id="fs:notes.md"]')).toBeVisible();
-    await expect(page.locator('[data-markdown-view][data-md-path="notes.md"]')).toBeVisible();
+    await expect(
+      page.locator('[data-file-path="notes.md"] [data-cm-editor]'),
+    ).toHaveAttribute("data-cm-md-mode", "live");
 
     expect(pageErrors).toEqual([]);
   } finally {
@@ -783,9 +794,6 @@ test("D5 regressions: CRLF checkbox toggle is byte-exact and jump-to-line from R
         }),
       );
     });
-    await expect(page.locator('[data-markdown-view][data-md-path="docs/crlf.md"]')).toBeVisible();
-    await page.locator('[data-md-mode="live"]').click();
-
     const editorHost = page.locator('[data-file-path="docs/crlf.md"] [data-cm-editor]');
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
@@ -879,11 +887,6 @@ test("D5 regression: pasting LF multiline text into a CRLF file in Live mode spl
         }),
       );
     });
-    await expect(
-      page.locator('[data-markdown-view][data-md-path="docs/crlf-paste.md"]'),
-    ).toBeVisible();
-    await page.locator('[data-md-mode="live"]').click();
-
     const editorHost = page.locator('[data-file-path="docs/crlf-paste.md"] [data-cm-editor]');
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
@@ -978,9 +981,6 @@ test("D5 regression: mixed CRLF/LF checkbox toggle preserves every original line
         }),
       );
     });
-    await expect(page.locator('[data-markdown-view][data-md-path="docs/mixed.md"]')).toBeVisible();
-    await page.locator('[data-md-mode="live"]').click();
-
     const editorHost = page.locator('[data-file-path="docs/mixed.md"] [data-cm-editor]');
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
@@ -1054,11 +1054,6 @@ test("D5 regression: Undo preserves original CRLF line-ending metadata in mixed 
         }),
       );
     });
-    await expect(
-      page.locator('[data-markdown-view][data-md-path="docs/mixed-undo.md"]'),
-    ).toBeVisible();
-    await page.locator('[data-md-mode="live"]').click();
-
     const editorHost = page.locator('[data-file-path="docs/mixed-undo.md"] [data-cm-editor]');
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
     await expect(editorHost.locator(".cm-line")).toHaveCount(6);
@@ -1146,11 +1141,6 @@ test("D5 regression: external Reload resets undo history so Meta+z cannot replay
         }),
       );
     });
-    await expect(
-      page.locator('[data-markdown-view][data-md-path="docs/reload-undo.md"]'),
-    ).toBeVisible();
-    await page.locator('[data-md-mode="live"]').click();
-
     const editorHost = page.locator('[data-file-path="docs/reload-undo.md"] [data-cm-editor]');
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
@@ -1277,11 +1267,6 @@ test("D5 regression: Reload resets undo history even when disk bytes match buffe
         }),
       );
     });
-    await expect(
-      page.locator('[data-markdown-view][data-md-path="docs/identical-reload.md"]'),
-    ).toBeVisible();
-    await page.locator('[data-md-mode="live"]').click();
-
     const editorHost = page.locator('[data-file-path="docs/identical-reload.md"] [data-cm-editor]');
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
 
@@ -1399,11 +1384,6 @@ test("D5 regression: failed Reload after file deletion preserves unsaved buffer,
         }),
       );
     });
-    await expect(
-      page.locator('[data-markdown-view][data-md-path="docs/failed-reload.md"]'),
-    ).toBeVisible();
-    await page.locator('[data-md-mode="live"]').click();
-
     const filePane = page.locator('[data-file-path="docs/failed-reload.md"]');
     const editorHost = filePane.locator("[data-cm-editor]");
     await expect(editorHost).toHaveAttribute("data-cm-md-mode", "live");
@@ -1621,9 +1601,6 @@ test("H3 regression: persistent tab & Markdown editor mounting preserves undo hi
       );
     }, mdRel);
     const mdPane = page.locator(`[data-file-path="${mdRel}"]`);
-    await expect(mdPane.locator("[data-markdown-view]")).toBeVisible();
-    await mdPane.locator('[data-md-mode="live"]').click();
-
     const mdEditor = mdPane.locator("[data-cm-editor]");
     await expect(mdEditor).toBeVisible();
     await expect(mdEditor).toHaveAttribute("data-cm-md-mode", "live");
@@ -1743,8 +1720,6 @@ test("REQ-127: Markdown toolbar fits 240px minimum sidebar width and search/repl
       );
     }, mdRel);
     const mdPane = page.locator(`[data-file-path="${mdRel}"]`);
-    await expect(mdPane.locator("[data-markdown-view]")).toBeVisible();
-    await mdPane.locator('[data-md-mode="live"]').click();
     const mdEditor = mdPane.locator("[data-cm-editor]");
     await expect(mdEditor).toBeVisible();
 
