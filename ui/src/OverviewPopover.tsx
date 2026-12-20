@@ -122,12 +122,13 @@ export function OverviewPopover(p: {
       const norm = normalizePathKey(flag.path, p.projectPath);
       if (!norm || seenPaths.has(norm)) continue;
       seenPaths.add(norm);
+      const mode = flag.mode?.trim();
       out.push({
         key: `flag:${norm}`,
         itemId: `file:flag:${norm}`,
         source: "file",
         title: basenameOf(norm),
-        subtitle: flag.mode || norm,
+        subtitle: mode ? `${formatBoundaryWhitespace(norm)} · ${mode}` : norm,
         relPath: norm,
       });
     }

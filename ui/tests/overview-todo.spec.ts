@@ -753,7 +753,10 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
             jobs: [],
             artifacts: [],
             surfaces: [],
-            flags: [{ path: "repo2/a", mode: "" }],
+            flags: [
+              { path: "/repo2/a", mode: "read" },
+              { path: "repo2/a", mode: "read" },
+            ],
             todos: [],
           },
         };
@@ -788,28 +791,28 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
   const popover = p.locator("[data-overview-popover]");
   await expect(popover).toBeVisible();
 
-  // All three items (/repo/a -> a, /repo2/a -> /repo2/a, relative repo2/a -> repo2/a) must be distinct.
+  // All three items (/repo/a -> a, flagged /repo2/a -> /repo2/a · read, flagged repo2/a -> repo2/a · read) must be distinct.
   await expect(popover.locator('[data-overview-count="files"]')).toHaveText("3");
 
   const inRepoRow = popover.locator('[data-overview-item="file:read:a"]');
-  const externalAbsRow = popover.locator('[data-overview-item="file:read:/repo2/a"]');
+  const externalAbsRow = popover.locator('[data-overview-item="file:flag:/repo2/a"]');
   const relativeSiblingRow = popover.locator('[data-overview-item="file:flag:repo2/a"]');
 
   await expect(inRepoRow).toBeVisible();
   await expect(inRepoRow.locator(".overview-badge")).toHaveText("a");
 
   await expect(externalAbsRow).toBeVisible();
-  await expect(externalAbsRow.locator(".overview-badge")).toHaveText("/repo2/a");
+  await expect(externalAbsRow.locator(".overview-badge")).toHaveText("/repo2/a · read");
 
   await expect(relativeSiblingRow).toBeVisible();
-  await expect(relativeSiblingRow.locator(".overview-badge")).toHaveText("repo2/a");
+  await expect(relativeSiblingRow.locator(".overview-badge")).toHaveText("repo2/a · read");
 
   // Open each target and verify distinct pane IDs and fs_read targets.
   await inRepoRow.click();
   await expect(p.locator('[data-pane="fs:a"]')).toBeVisible();
 
   await trigger.click();
-  await popover.locator('[data-overview-item="file:read:/repo2/a"]').click();
+  await popover.locator('[data-overview-item="file:flag:/repo2/a"]').click();
   await expect(p.locator('[data-pane="fs:/repo2/a"]')).toBeVisible();
 
   await trigger.click();
