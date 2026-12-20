@@ -81,13 +81,39 @@ function findTooltipTarget(node: EventTarget | null): HTMLElement | null {
 function readTooltipContent(target: HTMLElement): ParsedTooltip | null {
   const raw =
     target.getAttribute("data-tooltip") ??
-    target.getAttribute("data-pt-title-stash") ??
     target.getAttribute("title") ??
+    target.getAttribute("data-pt-title-stash") ??
     "";
   const explicitShortcut =
     target.getAttribute("data-tooltip-shortcut") ?? undefined;
   return parseTooltipContent(raw, explicitShortcut);
 }
+
+function parseAriaTokens(raw: string | null): string[] {
+  if (!raw) return [];
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
+function attachDescribedBy(el: HTMLElement, id: string) {
+  const tokens = parseAriaTokens(el.getAttribute("aria-describedby"));
+  if (!tokens.includes(id)) {
+    tokens.push(id);
+    el.setAttribute("aria-describedby", tokens.join(" "));
+  }
+}
+
+function detachDescribedBy(el: HTMLElement, id: string) {
+  const raw = el.getAttribute("aria-describedby");
+  if (raw === null) return;
+  const tokens = parseAriaTokens(raw).filter((t) => t !== id);
+  if (tokens.length > 0) {
+    el.setAttribute("aria-describedby", tokens.join(" "));
+  } else {
+    el.removeAttribute("aria-describedby");
+  }
+}
+
+let nextTooltipHostId = 0;
 
 function computePosition(
   anchor: DOMRect,
@@ -123,20 +149,76 @@ function computePosition(
 export function TooltipHost(props: {
   mount?: () => HTMLElement | undefined;
 }) {
+  const tooltipId = `pt-tooltip-${++nextTooltipHostId}`;
   const [tip, setTip] = createSignal<ActiveTooltip | null>(null);
 
   let tooltipEl: HTMLDivElement | undefined;
   let pendingTarget: HTMLElement | null = null;
   let activeTarget: HTMLElement | null = null;
   let stashedTarget: HTMLElement | null = null;
+  let describedTarget: HTMLElement | null = null;
+  let observedTarget: HTMLElement | null = null;
   let openTimer: number | undefined;
+  let positionRaf: number | undefined;
   let lastClosedAt = 0;
+
+  let targetAttrObserver: MutationObserver | null = null;
+  let disconnectObserver: MutationObserver | null = null;
 
   function clearOpenTimer() {
     if (openTimer !== undefined) {
       window.clearTimeout(openTimer);
       openTimer = undefined;
     }
+  }
+
+  function clearPositionRaf() {
+    if (positionRaf !== undefined) {
+      window.cancelAnimationFrame(positionRaf);
+      positionRaf = undefined;
+    }
+  }
+
+  function clearDescribedBy(el?: HTMLElement | null) {
+    const target = el ?? describedTarget;
+    if (!target) return;
+    detachDescribedBy(target, tooltipId);
+    if (target === describedTarget) {
+      describedTarget = null;
+    }
+  }
+
+  function applyDescribedBy(el: HTMLElement) {
+    if (describedTarget && describedTarget !== el) {
+      detachDescribedBy(describedTarget, tooltipId);
+    }
+    attachDescribedBy(el, tooltipId);
+    describedTarget = el;
+  }
+
+  function stopObservingTarget() {
+    if (targetAttrObserver) {
+      targetAttrObserver.takeRecords();
+      targetAttrObserver.disconnect();
+      targetAttrObserver = null;
+    }
+    if (disconnectObserver) {
+      disconnectObserver.takeRecords();
+      disconnectObserver.disconnect();
+      disconnectObserver = null;
+    }
+    observedTarget = null;
+  }
+
+  function suppressNativeTitle(el: HTMLElement, value: string) {
+    el.setAttribute("data-pt-title-stash", value);
+    if (el.hasAttribute("title")) {
+      el.removeAttribute("title");
+    }
+    if (observedTarget === el && targetAttrObserver) {
+      targetAttrObserver.takeRecords();
+    }
+    stashedTarget = el;
   }
 
   function restoreTitle(el?: HTMLElement | null) {
@@ -147,6 +229,9 @@ export function TooltipHost(props: {
       target.removeAttribute("data-pt-title-stash");
       if (!target.hasAttribute("title")) {
         target.setAttribute("title", stashed);
+        if (observedTarget === target && targetAttrObserver) {
+          targetAttrObserver.takeRecords();
+        }
       }
     }
     if (target === stashedTarget) {
@@ -161,17 +246,108 @@ export function TooltipHost(props: {
     if (el.hasAttribute("title") && !el.hasAttribute("data-pt-title-stash")) {
       const t = el.getAttribute("title");
       if (t !== null) {
-        el.setAttribute("data-pt-title-stash", t);
-        el.removeAttribute("title");
-        stashedTarget = el;
+        suppressNativeTitle(el, t);
       }
     } else if (el.hasAttribute("data-pt-title-stash")) {
       stashedTarget = el;
     }
   }
 
+  function handleObservedAttrMutations(
+    target: HTMLElement,
+    records: MutationRecord[],
+  ) {
+    if (target !== observedTarget || records.length === 0) return;
+    if (!target.isConnected) {
+      dismiss(false);
+      return;
+    }
+
+    let titleMutated = false;
+    let tooltipAttrMutated = false;
+    for (const r of records) {
+      if (r.attributeName === "title") titleMutated = true;
+      if (
+        r.attributeName === "data-tooltip" ||
+        r.attributeName === "data-tooltip-shortcut"
+      ) {
+        tooltipAttrMutated = true;
+      }
+    }
+    if (!titleMutated && !tooltipAttrMutated) return;
+
+    if (titleMutated) {
+      const hasAuthorTitle = target.hasAttribute("title");
+      const authorTitle = target.getAttribute("title");
+      if (hasAuthorTitle && authorTitle !== null) {
+        if (authorTitle.trim().length > 0) {
+          suppressNativeTitle(target, authorTitle);
+        } else {
+          target.removeAttribute("data-pt-title-stash");
+          if (stashedTarget === target) {
+            stashedTarget = null;
+          }
+          if (!target.hasAttribute("data-tooltip")) {
+            dismiss(false);
+            return;
+          }
+        }
+      } else {
+        target.removeAttribute("data-pt-title-stash");
+        if (stashedTarget === target) {
+          stashedTarget = null;
+        }
+        if (!target.hasAttribute("data-tooltip")) {
+          dismiss(false);
+          return;
+        }
+      }
+    }
+
+    const next = readTooltipContent(target);
+    if (!next) {
+      dismiss(false);
+      return;
+    }
+
+    if (activeTarget === target) {
+      setTip({
+        target,
+        label: next.label,
+        shortcut: next.shortcut,
+      });
+    }
+  }
+
+  function startObservingTarget(target: HTMLElement) {
+    stopObservingTarget();
+    observedTarget = target;
+
+    targetAttrObserver = new MutationObserver((records) => {
+      handleObservedAttrMutations(target, records);
+    });
+    targetAttrObserver.observe(target, {
+      attributes: true,
+      attributeFilter: ["title", "data-tooltip", "data-tooltip-shortcut"],
+    });
+
+    const root = target.getRootNode();
+    const observeRoot =
+      root instanceof Document ? (root.documentElement ?? root) : root;
+    disconnectObserver = new MutationObserver(() => {
+      if (observedTarget === target && !target.isConnected) {
+        dismiss(false);
+      }
+    });
+    disconnectObserver.observe(observeRoot, {
+      childList: true,
+      subtree: true,
+    });
+  }
+
   function showNow(target: HTMLElement, content: ParsedTooltip) {
     activeTarget = target;
+    applyDescribedBy(target);
     setTip({
       target,
       label: content.label,
@@ -181,6 +357,9 @@ export function TooltipHost(props: {
 
   function dismiss(keepWarm: boolean) {
     clearOpenTimer();
+    clearPositionRaf();
+    stopObservingTarget();
+    clearDescribedBy();
     if (activeTarget) {
       lastClosedAt = keepWarm ? Date.now() : 0;
       restoreTitle(activeTarget);
@@ -198,6 +377,10 @@ export function TooltipHost(props: {
 
   function scheduleFor(target: HTMLElement) {
     if (target === activeTarget || target === pendingTarget) return;
+    if (!target.isConnected) {
+      dismiss(false);
+      return;
+    }
 
     const content = readTooltipContent(target);
     if (!content) {
@@ -206,18 +389,23 @@ export function TooltipHost(props: {
     }
 
     const wasActive = activeTarget !== null;
+    clearOpenTimer();
+    clearPositionRaf();
+    stopObservingTarget();
+    clearDescribedBy();
     if (wasActive) {
       lastClosedAt = Date.now();
       restoreTitle(activeTarget);
       activeTarget = null;
     }
     if (pendingTarget) {
-      clearOpenTimer();
       restoreTitle(pendingTarget);
       pendingTarget = null;
     }
+    restoreTitle(stashedTarget);
 
     stashTitle(target);
+    startObservingTarget(target);
 
     const warm =
       wasActive ||
@@ -230,15 +418,18 @@ export function TooltipHost(props: {
     pendingTarget = target;
     openTimer = window.setTimeout(() => {
       openTimer = undefined;
-      if (pendingTarget !== target || !target.isConnected) {
-        if (pendingTarget === target) pendingTarget = null;
-        restoreTitle(target);
+      if (targetAttrObserver && observedTarget === target) {
+        handleObservedAttrMutations(target, targetAttrObserver.takeRecords());
+      }
+      if (pendingTarget !== target) return;
+      if (!target.isConnected) {
+        dismiss(false);
         return;
       }
       pendingTarget = null;
       const fresh = readTooltipContent(target);
       if (!fresh) {
-        restoreTitle(target);
+        dismiss(false);
         return;
       }
       showNow(target, fresh);
@@ -293,12 +484,19 @@ export function TooltipHost(props: {
 
   function onKeyDown(e: KeyboardEvent) {
     if (e.key === "Escape") {
-      dismiss(false);
+      onDismissImmediate();
     }
   }
 
   function onDismissImmediate() {
-    if (activeTarget || pendingTarget || stashedTarget || tip()) {
+    if (
+      activeTarget ||
+      pendingTarget ||
+      stashedTarget ||
+      describedTarget ||
+      observedTarget ||
+      tip()
+    ) {
       dismiss(false);
     }
   }
@@ -314,7 +512,9 @@ export function TooltipHost(props: {
     }
     const box = tooltipEl.getBoundingClientRect();
     if (box.width === 0 && box.height === 0) {
-      requestAnimationFrame(() => {
+      clearPositionRaf();
+      positionRaf = requestAnimationFrame(() => {
+        positionRaf = undefined;
         if (tip() === current) positionCurrent(current);
       });
       return;
@@ -367,6 +567,7 @@ export function TooltipHost(props: {
       {(current) => (
         <Portal mount={props.mount?.()}>
           <div
+            id={tooltipId}
             ref={(el) => {
               tooltipEl = el;
             }}

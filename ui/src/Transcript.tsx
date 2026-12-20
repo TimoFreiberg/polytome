@@ -3201,7 +3201,6 @@ export function Transcript(p: {
                   aria-current={
                     activeTurnId() === t.turn_id ? "true" : undefined
                   }
-                  title={t.user_prompt?.text}
                   aria-label={"Jump to " + t.user_prompt?.text}
                   onMouseEnter={(ev) => showPreview(ev.currentTarget)}
                   onMouseLeave={() => setMinimapPreview(null)}

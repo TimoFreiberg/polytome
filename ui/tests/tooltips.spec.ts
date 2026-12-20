@@ -251,4 +251,579 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     });
     await expect(tooltip).toHaveCount(0);
   });
+
+  test("minimap hover and keyboard focus keep accessible name and preview without creating a second tooltip", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+
+    const turns = [
+      {
+        kind: "turn",
+        turn_id: "t-1",
+        generation: 1,
+        prompt_id: "p-1",
+        user_prompt: { text: "First prompt for minimap check", images_count: 0 },
+        activity_groups: [],
+        pre_answer_prose: [],
+        final_answer_markdown: "First answer body.",
+        completion: {
+          state: "completed",
+          started_at_ms: 1_700_000_000_000,
+          ended_at_ms: 1_700_000_001_000,
+          duration_ms: 1000,
+        },
+        started_at_ms: 1_700_000_000_000,
+        ended_at_ms: 1_700_000_001_000,
+      },
+      {
+        kind: "turn",
+        turn_id: "t-2",
+        generation: 1,
+        prompt_id: "p-2",
+        user_prompt: { text: "Second prompt for minimap check", images_count: 0 },
+        activity_groups: [],
+        pre_answer_prose: [],
+        final_answer_markdown: "Second answer body.",
+        completion: {
+          state: "completed",
+          started_at_ms: 1_700_000_002_000,
+          ended_at_ms: 1_700_000_003_000,
+          duration_ms: 1000,
+        },
+        started_at_ms: 1_700_000_002_000,
+        ended_at_ms: 1_700_000_003_000,
+      },
+    ];
+
+    await p.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        let data: unknown = { applied: true };
+        if (req.type === "get_bootstrap") {
+          data = {
+            sessions: [
+              {
+                session_key: "local:minimap",
+                host_id: "local",
+                remote_host_label: null,
+                session_id: "s-minimap",
+                project_path: "/tmp/minimap-demo",
+                project_name: "minimap-demo",
+                title: "Minimap Tooltip Check",
+                starred: false,
+                lifecycle: "live",
+                activity: {
+                  turn_in_flight: false,
+                  active_job_count: 0,
+                  active_service_count: 0,
+                  waiting_interrogative: null,
+                  unread_completion: false,
+                  discreet_error: null,
+                },
+                warm_cache: { state: "unknown" },
+                archive_risk: {
+                  requires_double_confirm: false,
+                  at_risk_items: [],
+                },
+              },
+            ],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            themes: [],
+            dev_ui_feedback_enabled: false,
+            client_store: {
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {},
+              preferences: { keymap_overrides: {}, ssh_hosts: [] },
+            },
+          };
+        } else if (req.type === "subscribe_session") {
+          data = {
+            session_key: "local:minimap",
+            daemon_epoch: "epoch-1",
+            cursor: "1",
+            header: {
+              title: "Minimap Tooltip Check",
+              title_is_manual: false,
+              starred: false,
+              cwd: "/tmp/minimap-demo",
+              project_cwd: "/tmp/minimap-demo",
+              active_facet: "execute",
+              active_model: "gpt-5.4",
+              model_options: {},
+              permission_monitor: "ask",
+              notification_autodrain: false,
+            },
+            transcript: turns,
+            has_older_history: false,
+            oldest_history_token: null,
+            interrogatives: [],
+            fyi_updates: [],
+            queued_inputs: [],
+            attached: {
+              jobs: [],
+              todos: [],
+              surfaces: [],
+              flags: [],
+              artifacts: [],
+            },
+            catalog: {
+              catalog_revision: "1",
+              context_clear_disabled: false,
+              models: [],
+              model_groups: [],
+              facets: [],
+              skills: [],
+              subagents: [],
+              mcp_servers: [],
+              plugins: [],
+            },
+          };
+        } else if (req.type === "session_evidence") {
+          data = { session_key: "local:minimap", entries: [] };
+        }
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      });
+    });
+
+    await p.goto("/");
+    const minimapButtons = p.locator(".minimap button");
+    await expect(minimapButtons).toHaveCount(2);
+
+    const firstBtn = minimapButtons.nth(0);
+    const secondBtn = minimapButtons.nth(1);
+
+    // Accessible name is retained and redundant title attribute is absent.
+    await expect(firstBtn).toHaveAttribute(
+      "aria-label",
+      "Jump to First prompt for minimap check",
+    );
+    await expect(secondBtn).toHaveAttribute(
+      "aria-label",
+      "Jump to Second prompt for minimap check",
+    );
+    expect(await firstBtn.getAttribute("title")).toBeNull();
+    expect(await secondBtn.getAttribute("title")).toBeNull();
+
+    // Hover: shows custom minimap preview, never creates [data-pt-tooltip] or title.
+    await firstBtn.hover();
+    await expect(p.locator("[data-minimap-preview]")).toBeVisible();
+    await expect(p.locator("[data-minimap-preview]")).toContainText(
+      "First prompt for minimap check",
+    );
+    await p.waitForTimeout(250);
+    await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
+    expect(await firstBtn.getAttribute("title")).toBeNull();
+
+    // Move mouse away so preview closes before testing keyboard focus.
+    await p.mouse.move(640, 420);
+    await expect(p.locator("[data-minimap-preview]")).toHaveCount(0);
+
+    // Keyboard focus: trigger keyboard modality then focus second minimap button.
+    await p.keyboard.press("Shift");
+    await secondBtn.focus();
+    await expect(secondBtn).toBeFocused();
+    await expect(p.locator("[data-minimap-preview]")).toBeVisible();
+    await expect(p.locator("[data-minimap-preview]")).toContainText(
+      "Second prompt for minimap check",
+    );
+    await p.waitForTimeout(250);
+    await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
+    expect(await secondBtn.getAttribute("title")).toBeNull();
+  });
+
+  test("maintains stable tooltip id, role, and aria-describedby token lifecycle preserving pre-existing tokens", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    await p.evaluate(() => {
+      const host = document.createElement("div");
+      host.id = "pt-a11y-fixture";
+      host.style.position = "fixed";
+      host.style.left = "360px";
+      host.style.top = "220px";
+      host.style.display = "flex";
+      host.style.gap = "16px";
+      host.style.zIndex = "9999";
+
+      const withDesc = document.createElement("button");
+      withDesc.id = "pt-a11y-with-desc";
+      withDesc.textContent = "With desc";
+      withDesc.setAttribute("title", "Described trigger");
+      withDesc.setAttribute("aria-describedby", "hint-one hint-two");
+
+      const plain = document.createElement("button");
+      plain.id = "pt-a11y-plain";
+      plain.textContent = "Plain";
+      plain.setAttribute("title", "Plain trigger");
+
+      host.append(withDesc, plain);
+      document.body.appendChild(host);
+    });
+
+    const withDesc = p.locator("#pt-a11y-with-desc");
+    const plain = p.locator("#pt-a11y-plain");
+    const tooltip = p.locator("[data-pt-tooltip]");
+
+    // Cold hover: while pending, aria-describedby must remain untouched.
+    await withDesc.hover();
+    await p.waitForTimeout(40);
+    await expect(tooltip).toHaveCount(0);
+    await expect(withDesc).toHaveAttribute(
+      "aria-describedby",
+      "hint-one hint-two",
+    );
+
+    // Once visible: tooltip has role="tooltip" and a stable non-empty id, appended to aria-describedby.
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    await expect(tooltip).toHaveAttribute("role", "tooltip");
+    const firstId = await tooltip.getAttribute("id");
+    expect(firstId).toBeTruthy();
+    await expect(withDesc).toHaveAttribute(
+      "aria-describedby",
+      `hint-one hint-two ${firstId}`,
+    );
+
+    // On close: only the tooltip token is removed; pre-existing tokens remain intact.
+    await p.mouse.move(640, 420);
+    await expect(tooltip).toHaveCount(0);
+    await expect(withDesc).toHaveAttribute(
+      "aria-describedby",
+      "hint-one hint-two",
+    );
+
+    // Plain trigger without pre-existing aria-describedby gets the same stable id while open
+    // and removes the aria-describedby attribute completely on close.
+    await plain.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    const secondId = await tooltip.getAttribute("id");
+    expect(secondId).toBe(firstId);
+    await expect(plain).toHaveAttribute("aria-describedby", firstId!);
+
+    await p.mouse.move(640, 420);
+    await expect(tooltip).toHaveCount(0);
+    expect(await plain.getAttribute("aria-describedby")).toBeNull();
+
+    await p.evaluate(() =>
+      document.getElementById("pt-a11y-fixture")?.remove(),
+    );
+  });
+
+  test("observes author title updates and clearing while pending and while open, preserving updated title on restore", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    await p.evaluate(() => {
+      const btn = document.createElement("button");
+      btn.id = "pt-title-mut";
+      btn.textContent = "Dynamic title";
+      btn.setAttribute("title", "Initial label");
+      btn.setAttribute("aria-describedby", "keep-desc");
+      btn.style.position = "fixed";
+      btn.style.left = "420px";
+      btn.style.top = "240px";
+      btn.style.zIndex = "9999";
+      document.body.appendChild(btn);
+    });
+
+    const btn = p.locator("#pt-title-mut");
+    const tooltip = p.locator("[data-pt-tooltip]");
+
+    // 1. Update title while open -> tooltip text updates live, native title stays suppressed,
+    // and the new author title is restored on close.
+    await btn.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    await expect(tooltip.locator(".pt-tooltip-label")).toHaveText(
+      "Initial label",
+    );
+    expect(await btn.getAttribute("title")).toBeNull();
+
+    await p.evaluate(() => {
+      const el = document.getElementById("pt-title-mut")!;
+      el.setAttribute("title", "Updated live label (⌘S)");
+    });
+    await expect(tooltip.locator(".pt-tooltip-label")).toHaveText(
+      "Updated live label",
+    );
+    await expect(tooltip.locator("kbd.pt-tooltip-kbd")).toHaveText("⌘S");
+    expect(await btn.getAttribute("title")).toBeNull();
+
+    await p.mouse.move(640, 420);
+    await expect(tooltip).toHaveCount(0);
+    await expect(btn).toHaveAttribute("title", "Updated live label (⌘S)");
+    expect(await btn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(btn).toHaveAttribute("aria-describedby", "keep-desc");
+
+    // 2. Clear title to empty while open -> closes tooltip, removes tooltip token, leaves empty title.
+    await btn.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    await p.evaluate(() => {
+      const el = document.getElementById("pt-title-mut")!;
+      el.setAttribute("title", "");
+    });
+    await expect(tooltip).toHaveCount(0);
+    await expect(btn).toHaveAttribute("title", "");
+    expect(await btn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(btn).toHaveAttribute("aria-describedby", "keep-desc");
+
+    // Wait past warm window so next hover is cold (pending).
+    await p.mouse.move(640, 420);
+    await p.waitForTimeout(350);
+
+    // 3. Replace title while pending -> opens with replacement and restores replacement on close.
+    await p.evaluate(() => {
+      const el = document.getElementById("pt-title-mut")!;
+      el.setAttribute("title", "Before pending");
+    });
+    await btn.hover();
+    await p.waitForTimeout(40);
+    await expect(tooltip).toHaveCount(0);
+    await p.evaluate(() => {
+      const el = document.getElementById("pt-title-mut")!;
+      el.setAttribute("title", "Replaced while pending");
+    });
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    await expect(tooltip.locator(".pt-tooltip-label")).toHaveText(
+      "Replaced while pending",
+    );
+
+    await p.mouse.move(640, 420);
+    await expect(tooltip).toHaveCount(0);
+    await expect(btn).toHaveAttribute("title", "Replaced while pending");
+
+    // 4. Clear title to empty while pending -> cancels open timer and leaves empty title.
+    await p.waitForTimeout(350);
+    await btn.hover();
+    await p.waitForTimeout(40);
+    await p.evaluate(() => {
+      const el = document.getElementById("pt-title-mut")!;
+      el.setAttribute("title", "");
+    });
+    await p.waitForTimeout(250);
+    await expect(tooltip).toHaveCount(0);
+    await expect(btn).toHaveAttribute("title", "");
+    expect(await btn.getAttribute("data-pt-title-stash")).toBeNull();
+
+    await p.evaluate(() => document.getElementById("pt-title-mut")?.remove());
+  });
+
+  test("cleans up cleanly when a pending or open target is removed from the DOM", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    // 1. Ancestor removal while open.
+    await p.evaluate(() => {
+      const wrap = document.createElement("div");
+      wrap.id = "pt-rm-open-wrap";
+      wrap.style.position = "fixed";
+      wrap.style.left = "420px";
+      wrap.style.top = "260px";
+      wrap.style.zIndex = "9999";
+
+      const btn = document.createElement("button");
+      btn.id = "pt-rm-open";
+      btn.textContent = "Remove open";
+      btn.setAttribute("title", "Removable open tooltip");
+      btn.setAttribute("aria-describedby", "persisted-desc");
+      wrap.appendChild(btn);
+      document.body.appendChild(wrap);
+      (window as unknown as Record<string, unknown>).__ptRmOpen = btn;
+    });
+
+    const tooltip = p.locator("[data-pt-tooltip]");
+    await p.locator("#pt-rm-open").hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    const tipId = await tooltip.getAttribute("id");
+    expect(tipId).toBeTruthy();
+
+    await p.evaluate(() => {
+      document.getElementById("pt-rm-open-wrap")?.remove();
+    });
+    await expect(tooltip).toHaveCount(0);
+
+    const openState = await p.evaluate(() => {
+      const btn = (window as unknown as Record<string, HTMLElement>)
+        .__ptRmOpen;
+      delete (window as unknown as Record<string, unknown>).__ptRmOpen;
+      return {
+        isConnected: btn.isConnected,
+        title: btn.getAttribute("title"),
+        stash: btn.getAttribute("data-pt-title-stash"),
+        describedBy: btn.getAttribute("aria-describedby"),
+      };
+    });
+    expect(openState).toEqual({
+      isConnected: false,
+      title: "Removable open tooltip",
+      stash: null,
+      describedBy: "persisted-desc",
+    });
+
+    // Wait past warm window before testing pending removal.
+    await p.mouse.move(640, 420);
+    await p.waitForTimeout(350);
+
+    // 2. Direct removal while pending.
+    await p.evaluate(() => {
+      const btn = document.createElement("button");
+      btn.id = "pt-rm-pending";
+      btn.textContent = "Remove pending";
+      btn.setAttribute("title", "Removable pending tooltip");
+      btn.style.position = "fixed";
+      btn.style.left = "420px";
+      btn.style.top = "260px";
+      btn.style.zIndex = "9999";
+      document.body.appendChild(btn);
+      (window as unknown as Record<string, unknown>).__ptRmPending = btn;
+    });
+
+    await p.locator("#pt-rm-pending").hover();
+    await p.waitForTimeout(40);
+    await p.evaluate(() => {
+      document.getElementById("pt-rm-pending")?.remove();
+    });
+    await p.waitForTimeout(250);
+    await expect(tooltip).toHaveCount(0);
+
+    const pendingState = await p.evaluate(() => {
+      const btn = (window as unknown as Record<string, HTMLElement>)
+        .__ptRmPending;
+      delete (window as unknown as Record<string, unknown>).__ptRmPending;
+      return {
+        isConnected: btn.isConnected,
+        title: btn.getAttribute("title"),
+        stash: btn.getAttribute("data-pt-title-stash"),
+        describedBy: btn.getAttribute("aria-describedby"),
+      };
+    });
+    expect(pendingState).toEqual({
+      isConnected: false,
+      title: "Removable pending tooltip",
+      stash: null,
+      describedBy: null,
+    });
+  });
+
+  test("rapid retargeting and Escape dismissal leave no stale timers, leaked aria-describedby, or lost title", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    await p.evaluate(() => {
+      const wrap = document.createElement("div");
+      wrap.id = "pt-retarget-wrap";
+      wrap.style.position = "fixed";
+      wrap.style.left = "360px";
+      wrap.style.top = "260px";
+      wrap.style.display = "flex";
+      wrap.style.gap = "12px";
+      wrap.style.zIndex = "9999";
+
+      const specs = [
+        { id: "pt-rt-a", title: "Trigger A", desc: "desc-a" },
+        { id: "pt-rt-b", title: "Trigger B", desc: "desc-b" },
+        { id: "pt-rt-c", title: "Trigger C", desc: null },
+      ];
+      for (const spec of specs) {
+        const btn = document.createElement("button");
+        btn.id = spec.id;
+        btn.textContent = spec.title;
+        btn.setAttribute("title", spec.title);
+        if (spec.desc) btn.setAttribute("aria-describedby", spec.desc);
+        wrap.appendChild(btn);
+      }
+      document.body.appendChild(wrap);
+    });
+
+    const a = p.locator("#pt-rt-a");
+    const b = p.locator("#pt-rt-b");
+    const c = p.locator("#pt-rt-c");
+    const tooltip = p.locator("[data-pt-tooltip]");
+
+    const boxA = (await a.boundingBox())!;
+    const boxB = (await b.boundingBox())!;
+    const boxC = (await c.boundingBox())!;
+
+    // 1. Rapid retarget while pending: A -> B -> C before 150ms delay completes.
+    await p.mouse.move(boxA.x + boxA.width / 2, boxA.y + boxA.height / 2);
+    await p.waitForTimeout(30);
+    await p.mouse.move(boxB.x + boxB.width / 2, boxB.y + boxB.height / 2);
+    await p.waitForTimeout(30);
+    await p.mouse.move(boxC.x + boxC.width / 2, boxC.y + boxC.height / 2);
+
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    await expect(tooltip.locator(".pt-tooltip-label")).toHaveText("Trigger C");
+    const tipId = (await tooltip.getAttribute("id"))!;
+    expect(tipId).toBeTruthy();
+
+    // Previous pending triggers must be fully restored and never have leaked aria-describedby.
+    await expect(a).toHaveAttribute("title", "Trigger A");
+    expect(await a.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(a).toHaveAttribute("aria-describedby", "desc-a");
+
+    await expect(b).toHaveAttribute("title", "Trigger B");
+    expect(await b.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(b).toHaveAttribute("aria-describedby", "desc-b");
+
+    await expect(c).toHaveAttribute("aria-describedby", tipId);
+
+    // 2. Rapid retarget while open: C -> A -> B.
+    await p.mouse.move(boxA.x + boxA.width / 2, boxA.y + boxA.height / 2);
+    await p.mouse.move(boxB.x + boxB.width / 2, boxB.y + boxB.height / 2);
+
+    await expect(tooltip).toBeVisible({ timeout: 200 });
+    await expect(tooltip.locator(".pt-tooltip-label")).toHaveText("Trigger B");
+
+    await expect(c).toHaveAttribute("title", "Trigger C");
+    expect(await c.getAttribute("data-pt-title-stash")).toBeNull();
+    expect(await c.getAttribute("aria-describedby")).toBeNull();
+
+    await expect(a).toHaveAttribute("title", "Trigger A");
+    expect(await a.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(a).toHaveAttribute("aria-describedby", "desc-a");
+
+    await expect(b).toHaveAttribute("aria-describedby", `desc-b ${tipId}`);
+    expect(await b.getAttribute("title")).toBeNull();
+
+    // 3. Escape key dismissal restores title and removes only tooltip token from aria-describedby.
+    await p.keyboard.press("Escape");
+    await expect(tooltip).toHaveCount(0);
+    await expect(b).toHaveAttribute("title", "Trigger B");
+    expect(await b.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(b).toHaveAttribute("aria-describedby", "desc-b");
+
+    await p.evaluate(() =>
+      document.getElementById("pt-retarget-wrap")?.remove(),
+    );
+  });
 });
