@@ -5672,6 +5672,23 @@ async fn post_feedback_report(Json(body): Json<Value>) -> Response {
     )
 }
 
+fn complete_reload_locked(
+    state: &mut SimState,
+    shared: &SimShared,
+    outcome: SimReloadOutcome,
+) -> Response {
+    let response = outcome.to_response_json(false);
+    emit_event_locked(
+        state,
+        &shared.live_tx,
+        DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
+            response: response.clone(),
+            unknown_fields: outcome.outer_event_extra_fields,
+        }),
+    );
+    json_response(StatusCode::OK, &response)
+}
+
 async fn post_reload(State(shared): State<Arc<SimShared>>) -> Response {
     let behavior = {
         let mut st = shared.state();
@@ -5680,31 +5697,10 @@ async fn post_reload(State(shared): State<Arc<SimShared>>) -> Response {
     };
     match behavior {
         SimReloadBehavior::Immediate => {
-            let outcome = SimReloadOutcome::default();
-            let response = outcome.to_response_json(false);
-            let mut st = shared.state();
-            emit_event_locked(
-                &mut st,
-                &shared.live_tx,
-                DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
-                    response: response.clone(),
-                    unknown_fields: BTreeMap::new(),
-                }),
-            );
-            json_response(StatusCode::OK, &response)
+            complete_reload_locked(&mut shared.state(), &shared, SimReloadOutcome::default())
         }
         SimReloadBehavior::ImmediateOutcome(outcome) => {
-            let response = outcome.to_response_json(false);
-            let mut st = shared.state();
-            emit_event_locked(
-                &mut st,
-                &shared.live_tx,
-                DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
-                    response: response.clone(),
-                    unknown_fields: outcome.outer_event_extra_fields,
-                }),
-            );
-            json_response(StatusCode::OK, &response)
+            complete_reload_locked(&mut shared.state(), &shared, outcome)
         }
         SimReloadBehavior::FixtureProvider { path } => {
             let provider = std::fs::read(&path)
@@ -5724,16 +5720,7 @@ async fn post_reload(State(shared): State<Arc<SimShared>>) -> Response {
                     ..SimReloadOutcome::default()
                 }
             };
-            let response = outcome.to_response_json(false);
-            emit_event_locked(
-                &mut st,
-                &shared.live_tx,
-                DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
-                    response: response.clone(),
-                    unknown_fields: BTreeMap::new(),
-                }),
-            );
-            json_response(StatusCode::OK, &response)
+            complete_reload_locked(&mut st, &shared, outcome)
         }
         SimReloadBehavior::Queued {
             delay_ms,
@@ -5961,9 +5948,16 @@ mod tests {
 
     #[tokio::test]
     async fn sim_fixture_reload_preserves_provider_on_invalid_config() {
-        let root = std::env::temp_dir().join(format!("pt-sim-reload-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("fixture.json");
+        struct FixtureDir(PathBuf);
+        impl Drop for FixtureDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = FixtureDir(std::env::temp_dir().join(format!("pt-sim-reload-{}", Uuid::new_v4())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let path = root.0.join("fixture.json");
         std::fs::write(&path, r#"{"variables":{"provider":"A"}}"#).unwrap();
         let sim = SimDaemon::start(SimConfig::default()).await.unwrap();
         sim.controller().set_reload_behavior(SimReloadBehavior::FixtureProvider {
@@ -5985,7 +5979,6 @@ mod tests {
         assert_eq!(response["failed"], json!([]));
         assert_eq!(sim.controller().fixture_provider().as_deref(), Some("B"));
         assert_eq!(sim.controller().reload_count(), 3);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     async fn read_sse_until<F>(

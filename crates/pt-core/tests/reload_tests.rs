@@ -87,7 +87,7 @@ async fn config_repair_switches_fixture_provider() {
     let key = format!("local:{}", sim.session_id());
 
     let first = core.rpc(json!({"type": "reload_daemon", "session_key": key})).await;
-    expect_ok(&first);
+    assert_eq!(expect_ok(&first)["failed"], json!([]));
     assert_eq!(sim.controller().fixture_provider().as_deref(), Some("A"));
 
     std::fs::write(&config, b"invalid").unwrap();
@@ -97,7 +97,7 @@ async fn config_repair_switches_fixture_provider() {
 
     std::fs::write(&config, r#"{"variables":{"provider":"B"}}"#).unwrap();
     let repaired = core.rpc(json!({"type": "reload_daemon", "session_key": key})).await;
-    expect_ok(&repaired);
+    assert_eq!(expect_ok(&repaired)["failed"], json!([]));
     assert_eq!(sim.controller().fixture_provider().as_deref(), Some("B"));
     assert_eq!(sim.controller().reload_count(), 3);
 }
