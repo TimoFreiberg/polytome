@@ -1,5 +1,7 @@
 # Polytome · Feature Requests & Bug Reports (UX Polish Pass)
 
+**Implemented · FR 1–30.** This is the original request record. The observations and line numbers below describe the pre-change baseline. See [follow-ups](follow-ups.md) for review fixes and open work.
+
 Captured 19 December 2026. Reference baselines inspected locally (read-only):
 - **Codex (`ChatGPT.app` v26.1215.41732)** — `Contents/Resources/app.asar` and `webview.asar`
 - **Antigravity (`Antigravity.app` v2.42.0)** — operator screenshots (empty right sidebar, composer, model/effort flyout)

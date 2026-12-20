@@ -2524,6 +2524,9 @@ async fn reload_session_daemon(
                 );
 
             let http_status = reload_status_from_error(&err);
+            // The caller can display the RPC error independently of the header.
+            let mut rpc_error = client_error_to_rpc(err);
+            rpc_error.message = http_status.detail.clone();
             if http_status.phase == SessionReloadPhase::WaitingForIdle
                 && (sse_completed || sse_needs_attention)
             {
@@ -2539,7 +2542,7 @@ async fn reload_session_daemon(
             } else {
                 inner.update_session_reload_status(session_key, Some(http_status));
             }
-            Err(client_error_to_rpc(err))
+            Err(rpc_error)
         }
     }
 }
@@ -6373,6 +6376,21 @@ fn run_external_command(inner: &Inner, program: &str, args: &[String]) -> Result
 mod tests {
     use super::*;
     use pt_fleet::{MockRemoteSession, MockSshRunner};
+
+    #[test]
+    fn reload_combines_http_and_sse_diagnostics_without_duplicates() {
+        let mut http = reload_status_from_error(&ClientError::Decode("invalid".into()));
+        http.unknown_fields = vec!["shared".into(), "http".into()];
+        let mut sse = http.clone();
+        sse.unknown_fields = vec!["shared".into(), "event".into()];
+        sse.failed.push("providers".into());
+        sse.deferred = true;
+
+        let merged = merge_needs_attention(sse, http);
+        assert_eq!(merged.unknown_fields, ["event", "http", "shared"]);
+        assert_eq!(merged.failed, ["providers"]);
+        assert!(merged.deferred);
+    }
 
     #[tokio::test]
     async fn ssh_get_jj_file_lines_validates_host_config_and_rejects_removed_host() {

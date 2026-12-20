@@ -2,8 +2,10 @@
 
 **Synthesized from the 3-model council (`astra`, `opus`, `neon`)** · Grounded in `polytoken-gui` (`e36bd1fe`) and upstream `polytoken` (`v0.10.4` / `844bd923`).
 
-> [!IMPORTANT]
-> **Target execution model:** Autonomous overnight loop on **`timos-mac-mini`** — Neon builds one slice per isolated `jj` workspace based on explicit local `main`; Astra independently reviews each immutable commit range via `scripts/review-runner.py`. Every stopping point leaves `main` shippable.
+> [!NOTE]
+> **Implementation record · 20 December 2026.** S0, Groups A–C, D1–D5, Groups E–F and T, N1–N6, Z1 and basic Z2 rebinding are implemented. The original slice descriptions and verification gates remain below for reference.
+>
+> [Phase 3](phase3-plan.md) carries D6, Z2b, Z3, Z4 and Z9, including attended release checks. N7 and Z5 were dropped. The planned [transcript link changes](transcript-file-links.md) revise E2–E3.
 
 ---
 

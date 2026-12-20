@@ -419,6 +419,14 @@ test("Config needs attention shows details on keyboard Enter, persists across se
   await expect.poll(() => h.reloadCalls.length).toBe(2);
   await expect(statusBtn).toHaveAttribute("data-reload-phase", "reloading");
 
+  // Retry belonged to the previous popover. Reopening while the request
+  // is pending must focus the currently mounted Close button.
+  await statusBtn.click();
+  await expect(popover.locator("[data-reload-retry]")).toHaveCount(0);
+  await expect(popover.locator(".wb-reload-close")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(statusBtn).toBeFocused();
+
   // Confirm clean completion -> removes status indicator
   h.resolveReload({
     ok: true,

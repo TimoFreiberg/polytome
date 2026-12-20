@@ -1,14 +1,11 @@
-# Active Implementation Plan
+# Active implementation plan
 
-The active roadmap is the council-approved **Phase 2 Ordered Vertical-Slice Implementation Plan**:
+Updated 20 December 2026. [Phase 2](docs/phase2-plan.md) records the completed baseline and [FR 1–30](docs/feature-requests.md) record the implemented UX polish pass.
 
-- **[docs/phase2-plan.md](docs/phase2-plan.md)** — ordered vertical slices (`S0`, Groups `A`–`Z`, verification gates, parallel tracks, failure policy, and batched attended macOS checks).
-- **[docs/ux.md](docs/ux.md)** — reconciled product and UX decisions.
-- **[docs/workflow.md](docs/workflow.md)** — iteration, Neon/Astra review loop, and integrated checkpoint commands (canonical host: `timos-mac-mini`, board: `/Users/timo/src/polytoken-gui/.workspaces/msgboard`).
+## Open work
 
-## Starting the Next Overnight Run
+- [Follow-ups](docs/follow-ups.md) tracks automatic config reload (§5B), the Finder smoke check, and upstream or deferred work. Manual reload (§5A) is implemented.
+- [Transcript file links and search](docs/transcript-file-links.md) covers exact links, partial references and live workspace discovery.
+- [Phase 3](docs/phase3-plan.md) covers remaining local features, SSH parity and the integrated release checkpoint.
 
-1. Start from an isolated `jj` workspace based on the latest local `main` on `timos-mac-mini` (after `S0` lands on `main`).
-2. Take the next dependency-ready slice from [docs/phase2-plan.md](docs/phase2-plan.md), starting with Group `A` (`A1`, `A2`, `A3`).
-3. Respect the slice verification gates (`R`, `U`, `W`, `V`, `F`, `P`) and run the full integrated checkpoint (`I`) at the end of each milestone group.
-4. Batch all `🖐` attended macOS checks into the handoff note instead of blocking automated slices.
+Use [UX](docs/ux.md) for product decisions and [workflow](docs/workflow.md) for isolated verification and review.

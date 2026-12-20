@@ -345,6 +345,18 @@ async fn core_reload_missing_fields_fails_truthfully_and_sets_needs_attention() 
         "Config needs attention"
     );
 
+    sim.controller().set_reload_behavior(SimReloadBehavior::HttpError {
+        status: 409,
+        code: "reload_blocked_queued_input".into(),
+        message: "blocked Authorization: Bearer fixture-value\nprivate config".into(),
+    });
+    let reply = core
+        .rpc(json!({ "type": "reload_daemon", "session_key": key }))
+        .await;
+    assert_eq!(expect_err(&reply)["code"], "reload_blocked_queued_input");
+    assert!(!reply.to_string().contains("fixture-value"));
+    assert!(!reply.to_string().contains("private config"));
+
     drop(core);
     sim.shutdown().await;
 }

@@ -549,6 +549,16 @@ async fn reload_epoch_change_clears_stale_waiting_status() {
         "stale WaitingForIdle status must clear on daemon epoch change"
     );
 
+    let attention = reload_status_from_error(&ClientError::Decode("invalid".into()));
+    let subscriber = sub.subscriber();
+    subscriber.set_reload_status(Some(attention.clone()));
+    subscriber.resync(pt_bridge::SnapshotReplaceReason::Resync).await.unwrap();
+    assert_eq!(subscriber.reload_status(), Some(attention));
+
+    sim.controller().set_daemon_epoch("restarted-epoch-3");
+    subscriber.resync(pt_bridge::SnapshotReplaceReason::Resync).await.unwrap();
+    assert!(subscriber.reload_status().is_none());
+
     sub.shutdown().await;
     sim.shutdown().await;
 }

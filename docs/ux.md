@@ -92,7 +92,8 @@ For completed turns, show an honest `"Edited N files (via tools)"` card built fr
 
 ## Composer and transcript follow-ups
 
-- Each `@` picker opens with ignored files excluded. Insert a reference such as `.env` immediately and briefly show “May contain secrets” directly above it. Keep focus in the composer and allow typing and sending without confirmation.
+- `/clear` asks for confirmation with Cancel focused. `/feedback` opens an editable report to Polytoken and requires an explicit Send. Preserve the draft on cancellation or failure.
+- Each `@` picker opens with ignored files excluded. Toggle Include ignored files with Shift+Tab while the picker is open. Insert a reference such as `.env` immediately and briefly show “May contain secrets” directly above it. Keep focus in the composer and allow typing and sending without confirmation.
 - Inline Background must target the exact shell invocation shown. Wait for daemon-side identity checking before exposing the button. Keep `/bg-shell` as the current-tool command.
 
 ## macOS launch environment
@@ -101,7 +102,9 @@ When trusted local Polytoken config references missing exports, automatically qu
 
 ## Config reload
 
-After a config save, automatically reload app-managed local daemons once idle, including those shared with another client. Wait for turns, jobs, services and pending questions to finish. Keep SSH and externally managed daemons on manual reload. Reloading config cannot refresh a running daemon’s inherited environment.
+Use Settings → Advanced or `/daemon-reload` for manual reload. The session header shows Reloading, Waiting for idle or Config needs attention. Open it for details and Retry when available. Clear the status on confirmed success or a daemon epoch change. Reloading config cannot refresh a running daemon’s inherited environment.
+
+**Planned automatic reload.** After a config save, automatically reload app-managed local daemons once idle, including those shared with another client. Wait for turns, jobs, services and pending questions to finish. Keep SSH and externally managed daemons on manual reload.
 
 ## Deferred capabilities
 

@@ -3,7 +3,7 @@
 Synthesized from the council audit (`neon` + `opus`; `astra` exited twice on a harness `exit_tool` error) and operator decisions on 19 December 2026.
 
 > [!NOTE]
-> The 23 UX polish items and bugs in [docs/feature-requests.md](feature-requests.md) are handled by a separate session. Ordering notes below call out the two places where slices touch the same files (`Z2b` ↔ FR #19 in `keys.ts`; `D6` ↔ FR #11 Live-by-default Markdown).
+> The [30 UX requests](feature-requests.md) are implemented. FR #19 and FR #11 are already in place for Z2b and D6. See [follow-ups](follow-ups.md) for the separate config reload work.
 
 ---
 
@@ -34,8 +34,8 @@ Synthesized from the council audit (`neon` + `opus`; `astra` exited twice on a h
 flowchart TD
     Z3["Z3 · Read-Only Session Info Tab"] --> Z9["Z9 · Integrated Release & Signed Bundle"]
     Z4["Z4 · Earlier-Turn Agent Edits Filter"] --> Z9
-    FR19["(Other session) FR #19 Hotkey Audit"] -.sequence.-> Z2b["Z2b · Shortcut Search & Grouping"]
-    FR11["(Other session) FR #11 Live MD Default"] -.sequence.-> D6["D6 · Live Markdown Table Widgets"]
+    FR19["(Done) FR #19 Hotkey Audit"] -.sequence.-> Z2b["Z2b · Shortcut Search & Grouping"]
+    FR11["(Done) FR #11 Live MD Default"] -.sequence.-> D6["D6 · Live Markdown Table Widgets"]
     Z2b --> Z9
     D6 --> Z9
 
@@ -50,7 +50,7 @@ flowchart TD
     SSH6 --> Z9
 ```
 
-**Parallel tracks:** Track 1 (`Z3`, `Z4`) is pure UI and can run in parallel with Track 2 (`SSH-1` → `SSH-2` → `SSH-3`/`SSH-4`/`SSH-5`/`SSH-6`). Sequence `Z2b` after FR #19 (`keys.ts`) and `D6` after FR #11 (`Documents.tsx`) if both sessions run against the same branch.
+**Parallel tracks:** Track 1 (`Z3`, `Z4`) is pure UI and can run in parallel with Track 2 (`SSH-1` → `SSH-2` → `SSH-3`/`SSH-4`/`SSH-5`/`SSH-6`).
 
 **Recommended cut order if overnight budget runs short:** `D6` → `SSH-5` (polling watcher) → `SSH-4` (remote transcript links) → `Z2b`.
 
@@ -81,7 +81,7 @@ flowchart TD
 - **Behavior & acceptance:**
   - Add a focused search/filter input (`data-modal-primary`) filtering by command title, category, or key chord.
   - Group shortcuts under category headers (`General`, `Navigation`, `Workbench`, `Session`, etc.), add per-row reset to default, and name the conflicting command clearly when a rebind collides.
-- **Boundaries:** `ui/src/Shell.tsx`, `ui/src/keys.ts`, `ui/src/style.css`. *(Coordinate with FR #19 hotkey defaults.)*
+- **Boundaries:** `ui/src/Shell.tsx`, `ui/src/keys.ts`, `ui/src/style.css`.
 - **Verify:** `U` + `W` (search filter, rebind filtered row, conflict message naming clashing command, per-row + full reset).
 
 ### `D6` · Live Markdown Table Widgets *(Cuttable — 2-round escape hatch)*
@@ -90,7 +90,7 @@ flowchart TD
   - Block-level `WidgetType` built from Lezer GFM `Table` nodes when no selection range overlaps the table.
   - Clicking or arrowing into the table reveals raw Markdown cleanly with stable caret placement; no re-serialization diffs on save.
   - **Escape hatch:** If table widgets destabilize editing/selection after 2 fix rounds, cut `D6`, keep raw Markdown tables in Live mode, and mark deferred.
-- **Boundaries:** `ui/src/editor/markdown-live.ts`, `ui/src/CodeEditor.tsx`, `ui/src/style.css`. *(Sequence after FR #11 Live-by-default Markdown.)*
+- **Boundaries:** `ui/src/editor/markdown-live.ts`, `ui/src/CodeEditor.tsx`, `ui/src/style.css`.
 - **Verify:** `U` + `W` + `V` (render, click-to-edit, arrow navigation, round-trip save without spurious diff).
 
 ---
