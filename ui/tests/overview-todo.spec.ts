@@ -755,7 +755,7 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
             surfaces: [],
             flags: [
               { path: "/repo2/a", mode: "read" },
-              { path: "repo2/a", mode: "read" },
+              { path: ".//repo2/a", mode: "read" },
             ],
             todos: [],
           },
@@ -791,7 +791,7 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
   const popover = p.locator("[data-overview-popover]");
   await expect(popover).toBeVisible();
 
-  // All three items (/repo/a -> a, flagged /repo2/a -> /repo2/a · read, flagged repo2/a -> repo2/a · read) must be distinct.
+  // All three items (/repo/a -> a, flagged /repo2/a -> /repo2/a, flagged .//repo2/a -> repo2/a) must be distinct.
   await expect(popover.locator('[data-overview-count="files"]')).toHaveText("3");
 
   const inRepoRow = popover.locator('[data-overview-item="file:read:a"]');
@@ -799,13 +799,15 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
   const relativeSiblingRow = popover.locator('[data-overview-item="file:flag:repo2/a"]');
 
   await expect(inRepoRow).toBeVisible();
-  await expect(inRepoRow.locator(".overview-badge")).toHaveText("a");
+  await expect(inRepoRow.locator("[data-overview-path]")).toHaveText("a");
 
   await expect(externalAbsRow).toBeVisible();
-  await expect(externalAbsRow.locator(".overview-badge")).toHaveText("/repo2/a · read");
+  await expect(externalAbsRow.locator("[data-overview-path]")).toHaveText("/repo2/a");
+  await expect(externalAbsRow.locator("[data-overview-mode]")).toHaveText("read");
 
   await expect(relativeSiblingRow).toBeVisible();
-  await expect(relativeSiblingRow.locator(".overview-badge")).toHaveText("repo2/a · read");
+  await expect(relativeSiblingRow.locator("[data-overview-path]")).toHaveText("repo2/a");
+  await expect(relativeSiblingRow.locator("[data-overview-mode]")).toHaveText("read");
 
   // Open each target and verify distinct pane IDs and fs_read targets.
   await inRepoRow.click();
@@ -948,12 +950,12 @@ test("OverviewPopover & Workbench: preserves significant leading/trailing filena
   await expect(trailingRow).toBeVisible();
 
   await expect(leadingRow.locator(".overview-row-main")).toHaveText("␣notes.md");
-  await expect(leadingRow.locator(".overview-badge")).toHaveText("␣notes.md");
+  await expect(leadingRow.locator("[data-overview-path]")).toHaveText("␣notes.md");
   await expect(leadingRow.locator(".overview-row-main")).toHaveCSS("white-space", "pre");
   await expect(plainRow.locator(".overview-row-main")).toHaveText("notes.md");
-  await expect(plainRow.locator(".overview-badge")).toHaveText("notes.md");
+  await expect(plainRow.locator("[data-overview-path]")).toHaveText("notes.md");
   await expect(trailingRow.locator(".overview-row-main")).toHaveText("notes.md␣");
-  await expect(trailingRow.locator(".overview-badge")).toHaveText("notes.md␣");
+  await expect(trailingRow.locator("[data-overview-path]")).toHaveText("notes.md␣");
 
   // Clicking each opens a distinct pane ID, renders a distinct tab label, and requests the exact untrimmed rel_path.
   await leadingRow.click();
@@ -971,5 +973,157 @@ test("OverviewPopover & Workbench: preserves significant leading/trailing filena
   await expect(p.locator('[data-tab-id="fs:notes.md "] .rs-tab-btn .preserve-space')).toHaveText("notes.md␣");
 
   await expect.poll(() => fsReadPaths).toEqual([" notes.md", "notes.md", "notes.md "]);
+  expect(pageErrors).toEqual([]);
+});
+
+test("OverviewPopover layout: long external paths and flag modes remain unclipped and visually distinct at 1340x870 and 760x520", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:long-paths",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "long-paths",
+              title: "Long External Paths",
+              project_path: "/repo",
+              project_name: "repo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Long External Paths",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo",
+            project_cwd: "/repo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [],
+            artifacts: [],
+            surfaces: [],
+            flags: [
+              { path: "/Users/timo/projects/alpha/src/index.ts", mode: "read" },
+              { path: "/Users/timo/projects/bravo/src/index.ts", mode: "write" },
+            ],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Long External Paths" })).toBeVisible();
+
+  await p.locator("[data-overview-trigger]").click();
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+
+  for (const vp of [
+    { width: 1340, height: 870 },
+    { width: 760, height: 520 },
+  ]) {
+    await p.setViewportSize(vp);
+    const alphaRow = popover.locator('[data-overview-item="file:flag:/Users/timo/projects/alpha/src/index.ts"]');
+    const bravoRow = popover.locator('[data-overview-item="file:flag:/Users/timo/projects/bravo/src/index.ts"]');
+    await expect(alphaRow).toBeVisible();
+    await expect(bravoRow).toBeVisible();
+
+    await expect(alphaRow.locator("[data-overview-mode]")).toHaveText("read");
+    await expect(bravoRow.locator("[data-overview-mode]")).toHaveText("write");
+    await expect(alphaRow.locator("[data-overview-path]")).toHaveText("/Users/timo/projects/alpha/src/index.ts");
+    await expect(bravoRow.locator("[data-overview-path]")).toHaveText("/Users/timo/projects/bravo/src/index.ts");
+
+    const metrics = await popover.evaluate((popEl) => {
+      const popRect = popEl.getBoundingClientRect();
+      const rows = Array.from(popEl.querySelectorAll<HTMLElement>("[data-overview-item]"));
+      return rows.map((row) => {
+        const modeEl = row.querySelector<HTMLElement>("[data-overview-mode]")!;
+        const pathEl = row.querySelector<HTMLElement>("[data-overview-path]")!;
+        const modeRect = modeEl.getBoundingClientRect();
+        const pathRect = pathEl.getBoundingClientRect();
+        return {
+          modeClipped: modeEl.scrollWidth > modeEl.clientWidth + 1,
+          pathClipped: pathEl.scrollWidth > pathEl.clientWidth + 1,
+          modeWithinPopover: modeRect.right <= popRect.right + 1,
+          pathWithinPopover: pathRect.right <= popRect.right + 1,
+          pathText: pathEl.innerText,
+          modeText: modeEl.innerText,
+        };
+      });
+    });
+
+    expect(metrics).toHaveLength(2);
+    for (const m of metrics) {
+      expect(m.modeClipped).toBe(false);
+      expect(m.pathClipped).toBe(false);
+      expect(m.modeWithinPopover).toBe(true);
+      expect(m.pathWithinPopover).toBe(true);
+    }
+    expect(metrics[0]!.pathText).toContain("alpha/src/index.ts");
+    expect(metrics[1]!.pathText).toContain("bravo/src/index.ts");
+    expect(metrics[0]!.modeText).toBe("read");
+    expect(metrics[1]!.modeText).toBe("write");
+  }
+
   expect(pageErrors).toEqual([]);
 });

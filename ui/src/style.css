@@ -4167,8 +4167,12 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .overview-row { width: 100%; display: flex; align-items: center; gap: 6px; padding: 5px 7px; border: 1px solid transparent; border-radius: var(--radius); background: transparent; color: var(--fg); font-size: 12.5px; text-align: left; min-width: 0; }
 .overview-row:hover, .overview-row:focus-visible { background: var(--active); border-color: color-mix(in srgb, var(--line) 50%, transparent); }
 .overview-row-main { flex: 1 1 auto; min-width: 0; }
+.overview-row-stack { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.overview-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.overview-row-path { font-size: 10.5px; line-height: 1.3; color: var(--mut); white-space: pre-wrap; overflow-wrap: anywhere; }
 .overview-icon { width: 14px; height: 14px; flex: none; color: var(--mut); }
 .overview-badge { flex: 0 1 auto; max-width: 120px; font-size: 10.5px; color: var(--mut); padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--rail) 80%, transparent); }
+.overview-mode-badge { flex: none; max-width: none; white-space: nowrap; }
 .overview-status { flex: none; font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--line) 50%, transparent); background: color-mix(in srgb, var(--rail) 70%, transparent); color: var(--mut); text-transform: lowercase; }
 .overview-status.is-running { color: var(--gold); border-color: color-mix(in srgb, var(--gold) 35%, transparent); background: color-mix(in srgb, var(--gold) 10%, transparent); }
 .overview-status.is-failed { color: var(--error); border-color: color-mix(in srgb, var(--error) 35%, transparent); background: color-mix(in srgb, var(--error) 10%, transparent); }

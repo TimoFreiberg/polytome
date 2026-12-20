@@ -561,9 +561,11 @@ export function Workbench(p: {
     },
   ) {
     if (!relPath) return;
-    const clean = relPath.startsWith("/")
-      ? relPath.replace(/^\/+/, "/")
-      : relPath.replace(/^(?:\.\/)+/, "");
+    const isAbsolute = relPath.startsWith("/");
+    const collapsed = relPath.replace(/\/{2,}/g, "/");
+    const clean = isAbsolute
+      ? collapsed
+      : collapsed.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
     if (!clean || clean === "/") return;
     const id = `fs:${clean}`;
     const title = clean.split("/").at(-1) || clean;

@@ -25,7 +25,7 @@ type OverviewFileItem =
       itemId: string;
       source: "evidence_html";
       title: string;
-      subtitle: string;
+      pathSubtitle: string;
       relPath: string;
     }
   | {
@@ -33,7 +33,8 @@ type OverviewFileItem =
       itemId: string;
       source: "file";
       title: string;
-      subtitle: string;
+      pathSubtitle: string;
+      mode?: string;
       relPath: string;
     }
   | {
@@ -47,17 +48,20 @@ type OverviewFileItem =
 
 function normalizePathKey(raw: string, projectPath?: string): string {
   if (!raw) return "";
-  const normRoot = projectPath?.replace(/\/+$/, "") || "";
-  if (normRoot && raw.startsWith(`${normRoot}/`)) {
-    return raw
-      .slice(normRoot.length + 1)
-      .replace(/^\/+/, "")
-      .replace(/^(?:\.\/)+/, "");
+  const isAbsolute = raw.startsWith("/");
+  const collapsed = raw.replace(/\/{2,}/g, "/");
+  if (isAbsolute) {
+    const normRoot =
+      projectPath?.replace(/\/{2,}/g, "/").replace(/\/+$/, "") || "";
+    if (normRoot && collapsed.startsWith(`${normRoot}/`)) {
+      return collapsed
+        .slice(normRoot.length + 1)
+        .replace(/^(?:\.\/)+/, "")
+        .replace(/^\/+/, "");
+    }
+    return collapsed;
   }
-  if (raw.startsWith("/")) {
-    return raw.replace(/^\/+/, "/");
-  }
-  return raw.replace(/^(?:\.\/)+/, "");
+  return collapsed.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
 }
 
 const basenameOf = (path: string) => path.split("/").at(-1) || path;
@@ -113,7 +117,7 @@ export function OverviewPopover(p: {
         itemId: `artifact:evidence:${file.relPath}`,
         source: "evidence_html",
         title: basenameOf(file.relPath),
-        subtitle: file.relPath,
+        pathSubtitle: file.relPath,
         relPath: file.relPath,
       });
     }
@@ -122,13 +126,14 @@ export function OverviewPopover(p: {
       const norm = normalizePathKey(flag.path, p.projectPath);
       if (!norm || seenPaths.has(norm)) continue;
       seenPaths.add(norm);
-      const mode = flag.mode?.trim();
+      const mode = flag.mode?.trim() || undefined;
       out.push({
         key: `flag:${norm}`,
         itemId: `file:flag:${norm}`,
         source: "file",
         title: basenameOf(norm),
-        subtitle: mode ? `${formatBoundaryWhitespace(norm)} · ${mode}` : norm,
+        pathSubtitle: norm,
+        mode,
         relPath: norm,
       });
     }
@@ -143,7 +148,7 @@ export function OverviewPopover(p: {
         itemId: `file:read:${norm}`,
         source: "file",
         title: basenameOf(norm),
-        subtitle: norm,
+        pathSubtitle: norm,
         relPath: norm,
       });
     }
@@ -298,8 +303,31 @@ export function OverviewPopover(p: {
                           >
                             <Globe class="overview-icon" />
                           </Show>
-                          <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(item.title)}</span>
-                          <span class="overview-badge mono truncate preserve-space">{formatBoundaryWhitespace(item.subtitle)}</span>
+                          <Show
+                            when={item.source === "file" || item.source === "evidence_html"}
+                            fallback={
+                              <>
+                                <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(item.title)}</span>
+                                <span class="overview-badge mono truncate preserve-space">
+                                  {formatBoundaryWhitespace("subtitle" in item ? item.subtitle : "")}
+                                </span>
+                              </>
+                            }
+                          >
+                            <span class="overview-row-stack">
+                              <span class="overview-row-top">
+                                <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(item.title)}</span>
+                                <Show when={item.source === "file" && item.mode}>
+                                  <span class="overview-badge overview-mode-badge mono" data-overview-mode>
+                                    {item.source === "file" ? item.mode : ""}
+                                  </span>
+                                </Show>
+                              </span>
+                              <span class="overview-row-path mono" data-overview-path>
+                                {formatBoundaryWhitespace("pathSubtitle" in item ? item.pathSubtitle : "")}
+                              </span>
+                            </span>
+                          </Show>
                         </button>
                       </li>
                     )}
