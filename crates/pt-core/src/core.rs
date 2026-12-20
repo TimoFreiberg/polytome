@@ -2394,6 +2394,39 @@ async fn connect_runtime(
     }
 }
 
+fn merge_needs_attention(
+    sse: SessionReloadStatus,
+    mut http: SessionReloadStatus,
+) -> SessionReloadStatus {
+    for item in sse.failed {
+        if !http.failed.contains(&item) {
+            http.failed.push(item);
+        }
+    }
+    for detail in sse.failed_details {
+        if !http.failed_details.contains(&detail) {
+            http.failed_details.push(detail);
+        }
+    }
+    for field in sse.unknown_fields {
+        if !http.unknown_fields.contains(&field) {
+            http.unknown_fields.push(field);
+        }
+    }
+    http.unknown_fields.sort();
+    http.unknown_fields.dedup();
+    http.deferred = http.deferred || sse.deferred;
+    http.can_retry = http.can_retry || sse.can_retry;
+    if !sse.detail.is_empty() && !http.detail.contains(&sse.detail) {
+        if http.detail.is_empty() {
+            http.detail = sse.detail;
+        } else {
+            http.detail = format!("{} {}", http.detail, sse.detail);
+        }
+    }
+    http
+}
+
 async fn reload_session_daemon(
     inner: &Arc<Inner>,
     session_key: &str,
@@ -2453,14 +2486,24 @@ async fn reload_session_daemon(
                 );
 
             let http_status = reload_status_from_response(&fetched.value, &[]);
-            let preserve_sse_status = (sse_needs_attention
-                && http_status.as_ref().map(|s| s.phase)
-                    != Some(SessionReloadPhase::NeedsAttention))
-                || (fetched.value.queued && fetched.diagnostics.is_empty() && sse_completed);
-            if preserve_sse_status {
-                inner.set_persisted_reload_status(session_key, current_sub_status);
-            } else {
-                inner.update_session_reload_status(session_key, http_status);
+            match (sse_needs_attention, current_sub_status, http_status) {
+                (true, Some(sse_st), Some(http_st))
+                    if http_st.phase == SessionReloadPhase::NeedsAttention =>
+                {
+                    let merged = merge_needs_attention(sse_st, http_st);
+                    inner.update_session_reload_status(session_key, Some(merged));
+                }
+                (true, sse_st, _) => {
+                    inner.set_persisted_reload_status(session_key, sse_st);
+                }
+                (false, sse_st, _)
+                    if fetched.value.queued && fetched.diagnostics.is_empty() && sse_completed =>
+                {
+                    inner.set_persisted_reload_status(session_key, sse_st);
+                }
+                (false, _, http_st) => {
+                    inner.update_session_reload_status(session_key, http_st);
+                }
             }
             Ok(fetched.value)
         }
@@ -2485,6 +2528,14 @@ async fn reload_session_daemon(
                 && (sse_completed || sse_needs_attention)
             {
                 inner.set_persisted_reload_status(session_key, current_sub_status);
+            } else if sse_needs_attention
+                && http_status.phase == SessionReloadPhase::NeedsAttention
+            {
+                let merged = match current_sub_status {
+                    Some(sse_st) => merge_needs_attention(sse_st, http_status),
+                    None => http_status,
+                };
+                inner.update_session_reload_status(session_key, Some(merged));
             } else {
                 inner.update_session_reload_status(session_key, Some(http_status));
             }

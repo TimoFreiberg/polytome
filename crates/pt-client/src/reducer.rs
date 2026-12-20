@@ -12,8 +12,7 @@ use pt_bridge::{
     EvidenceKind, FlaggedFileEntry, HeaderGoalSummary, HostId, InterrogativeKindTag,
     JobSummary, LifecycleMarkerItem, LifecycleMarkerType, PendingInterrogative, PluginSurfaceEntry,
     QueuedInputPreview, SessionActivitySummary, SessionAttachedState, SessionCatalogState,
-    SessionHeaderState, SessionKey, SessionLifecycleState, SessionReloadPhase, SessionReloadStatus,
-    SessionSummary,
+    SessionHeaderState, SessionKey, SessionLifecycleState, SessionReloadStatus, SessionSummary,
     SessionViewSnapshot, SnapshotReplaceReason, TodoEntry, ToolInvocationDetail,
     ToolInvocationStatus, TranscriptItem, TranscriptTurn, TurnCompletionState,
     TurnContentOrderItem, TurnKindTag, UnknownWireDiagnostic, UserPromptAttachment,
@@ -2676,12 +2675,7 @@ impl SessionReducer {
 
         let new_epoch = sync_value.daemon_epoch.clone();
         let epoch_changed = !self.daemon_epoch.is_empty() && self.daemon_epoch != new_epoch;
-        if epoch_changed
-            && matches!(
-                self.reload_status.as_ref().map(|status| status.phase),
-                Some(SessionReloadPhase::WaitingForIdle | SessionReloadPhase::Reloading)
-            )
-        {
+        if epoch_changed {
             self.reload_status = None;
         }
         if epoch_changed || self.daemon_epoch.is_empty() {

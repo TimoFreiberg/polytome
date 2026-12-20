@@ -233,7 +233,15 @@ export function Workbench(p: {
     positionReloadPopover();
     const rafId = requestAnimationFrame(() => {
       if (!reloadOpen()) return;
-      (reloadRetryEl ?? reloadCloseEl)?.focus();
+      const target =
+        reloadRetryEl && reloadRetryEl.isConnected
+          ? reloadRetryEl
+          : reloadCloseEl && reloadCloseEl.isConnected
+            ? reloadCloseEl
+            : reloadPopoverEl?.querySelector<HTMLElement>(
+                "[data-reload-retry], .wb-reload-close",
+              );
+      target?.focus();
     });
     const onResize = () => positionReloadPopover();
     const onPointerDown = (e: PointerEvent) => {
@@ -260,6 +268,8 @@ export function Workbench(p: {
     document.addEventListener("keydown", onKeyDown, true);
     onCleanup(() => {
       cancelAnimationFrame(rafId);
+      reloadRetryEl = undefined;
+      reloadCloseEl = undefined;
       window.removeEventListener("resize", onResize);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
