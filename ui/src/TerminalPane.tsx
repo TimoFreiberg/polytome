@@ -18,6 +18,7 @@ import type { Live } from "./live";
 import { local, persist, type Pane } from "./model";
 import { MAX_CLOSED_TABS, normalizeWorkbenchState } from "./RightSidebar";
 import {
+  RpcCallError,
   decodeStreamBytes,
   subscribeStream,
   type Rpc,
@@ -58,6 +59,7 @@ interface SessionTerminalEntry {
   streamSub: StreamSubscription | null;
   generation: number;
   exitHandled: boolean;
+  pendingReattach: boolean;
   client: Live;
   disposeRoot: () => void;
 }
@@ -215,7 +217,7 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
       errorDetail, setErrorDetail,
       overflowDropped, setOverflowDropped, clipboardNotice, setClipboardNotice,
       clipboardTimer: null,
-      streamSub: null, generation: 0, exitHandled: false, client, disposeRoot,
+      streamSub: null, generation: 0, exitHandled: false, pendingReattach: false, client, disposeRoot,
     };
     handle.onClipboardError((message) => {
       if (created.clipboardTimer) clearTimeout(created.clipboardTimer);
@@ -284,10 +286,30 @@ function applyTerminalFrame(
   }
 }
 
+function isAuthoritativeTerminalGoneError(err: unknown): boolean {
+  if (err instanceof RpcCallError) {
+    return (
+      err.code === "not_found" ||
+      err.code === "terminal_closed" ||
+      err.code === "session_archived"
+    );
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.startsWith("not_found") ||
+    msg.startsWith("terminal_closed") ||
+    msg.startsWith("session_archived")
+  );
+}
+
 export async function reconcileTerminalsOnReconnect(rpc: Rpc): Promise<void> {
   const snapshot = [...sessionTerminals.entries()];
   await Promise.all(
     snapshot.map(async ([sessionKey, entry]) => {
+      if (entry.pendingReattach) {
+        await startTerminal(entry, { attachExisting: true, spawnIfMissing: false });
+        return;
+      }
       if (entry.status() !== "running") return;
       const expectedGen = entry.generation;
       const expectedTid = entry.terminalId();
@@ -345,6 +367,7 @@ async function startTerminal(
   const spawnIfMissing = opts?.spawnIfMissing ?? true;
   const gen = ++entry.generation;
   entry.exitHandled = false;
+  entry.pendingReattach = false;
   const prevId = entry.terminalId();
   entry.streamSub?.unsubscribe();
   entry.streamSub = null;
@@ -441,8 +464,26 @@ async function startTerminal(
             }
             return;
           }
-        } catch {
-          // Existing PTY exited or disappeared during attach.
+        } catch (attachErr) {
+          sub.unsubscribe();
+          if (entry.streamSub === sub) entry.streamSub = null;
+          if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
+          if (!isAuthoritativeTerminalGoneError(attachErr)) {
+            const msg = attachErr instanceof Error ? attachErr.message : String(attachErr);
+            entry.pendingReattach = true;
+            entry.setStatus("error");
+            entry.setErrorDetail(msg);
+            return;
+          }
+          const msg = attachErr instanceof Error ? attachErr.message : String(attachErr);
+          if (msg.startsWith("session_archived")) {
+            const sessionKey = entry.sessionKey;
+            const client = entry.client;
+            disposeSessionTerminal(sessionKey);
+            notifyTerminalExited(sessionKey, client);
+            return;
+          }
+          // Authoritative not_found / terminal_closed: fall through to close tab (if !spawnIfMissing) or spawn fresh PTY.
         }
         sub.unsubscribe();
         if (entry.streamSub === sub) entry.streamSub = null;
@@ -471,6 +512,7 @@ async function startTerminal(
         return;
       }
       if (!spawnIfMissing) {
+        entry.pendingReattach = true;
         entry.setStatus("error");
         entry.setErrorDetail(msg);
         return;

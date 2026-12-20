@@ -560,10 +560,10 @@ export function Workbench(p: {
       resolution?: ResolvedTranscriptPath | null;
     },
   ) {
-    const trimmed = relPath.trim();
-    const clean = trimmed.startsWith("/")
-      ? trimmed.replace(/^\/+/, "/")
-      : trimmed.replace(/^(?:\.\/)+/, "");
+    if (!relPath) return;
+    const clean = relPath.startsWith("/")
+      ? relPath.replace(/^\/+/, "/")
+      : relPath.replace(/^(?:\.\/)+/, "");
     if (!clean || clean === "/") return;
     const id = `fs:${clean}`;
     const title = clean.split("/").at(-1) || clean;

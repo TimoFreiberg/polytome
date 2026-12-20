@@ -165,7 +165,9 @@ test("Terminal tab: ⌘J round-trip, workspaces switcher, resize, session persis
     const alphaTermId = await pane.getAttribute("data-terminal-id");
     expect(alphaTermId).toBeTruthy();
     await typeInTerminal(page, "pwd");
-    await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain(repo.repoDir);
+    await expect
+      .poll(async () => (await terminalText(page)).replace(/\r?\n/g, ""), { timeout: 10_000 })
+      .toContain(repo.repoDir);
     await typeInTerminal(page, "printf 'HELLO_T2_OK\\n'");
     await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("HELLO_T2_OK");
 
@@ -1156,5 +1158,148 @@ test("Terminal EOF reconciliation: missed exit on reload/reconnect closes persis
   await expect(pane).toHaveCount(0);
   expect(createCalls).toHaveLength(1);
 
+  expect(pageErrors).toEqual([]);
+});
+
+test("Terminal attach disconnect: transient bridge disconnect during terminal_attach preserves tab and reattaches on reconnect", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const createCalls: Array<Record<string, unknown>> = [];
+  let attachAttempts = 0;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-attach-disc",
+              host_id: "local",
+              session_id: "sess-attach-disc",
+              title: "Attach Disconnect Session",
+              project_path: "/tmp/term-repo",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-19T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {
+              "local:sess-attach-disc": {
+                open: true,
+                layout: "split",
+                active_tab_id: "terminal",
+                tabs: [{ id: "terminal", kind: "terminal", title: "Terminal", scroll_top: 0 }],
+                closed_tabs: [],
+              },
+            },
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/term-repo",
+            cwd: "/tmp/term-repo",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = {
+          terminals: [
+            {
+              terminal_id: "term-live-1",
+              stream_name: "term-stream-live-1",
+              cwd: "/tmp/term-repo",
+              cols: 80,
+              rows: 24,
+              alive: true,
+            },
+          ],
+        };
+      } else if (req.type === "terminal_attach") {
+        attachAttempts += 1;
+        if (attachAttempts === 1) {
+          // Simulate bridge disconnect while terminal_attach is in flight.
+          ws.close({ code: 1012, reason: "disconnect during attach" });
+          return;
+        }
+        data = {
+          terminal: {
+            terminal_id: "term-live-1",
+            stream_name: "term-stream-live-1",
+            cwd: "/tmp/term-repo",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: Buffer.from("REATTACHED_AFTER_DISCONNECT_OK\r\n", "utf8").toString("base64"),
+          scrollback_seq: 5,
+        };
+      } else if (req.type === "terminal_create") {
+        createCalls.push(req);
+        data = {
+          terminal_id: "term-unexpected",
+          stream_name: "term-stream-unexpected",
+          cwd: "/tmp/term-repo",
+          cols: 80,
+          rows: 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_close" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: "Attach Disconnect Session" })).toBeVisible({ timeout: 10_000 });
+
+  // First attach attempt hits disconnect, tab MUST stay preserved, and reconnect MUST reattach to term-live-1.
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toBeVisible({ timeout: 10_000 });
+  await expect.poll(() => attachAttempts, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-live-1");
+  await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("REATTACHED_AFTER_DISCONNECT_OK");
+  expect(createCalls).toHaveLength(0);
   expect(pageErrors).toEqual([]);
 });

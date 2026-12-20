@@ -819,3 +819,140 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
   await expect.poll(() => fsReadPaths).toEqual(["a", "/repo2/a", "repo2/a"]);
   expect(pageErrors).toEqual([]);
 });
+
+test("OverviewPopover & Workbench: preserves significant leading/trailing filename whitespace in keys, pane IDs, and fs_read targets", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const fsReadPaths: string[] = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:ws-names",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "ws-names",
+              title: "Whitespace Filenames",
+              project_path: "/repo",
+              project_name: "repo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Whitespace Filenames",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo",
+            project_cwd: "/repo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [],
+            artifacts: [],
+            surfaces: [],
+            flags: [
+              { path: " notes.md", mode: "" },
+              { path: "notes.md", mode: "" },
+              { path: "notes.md ", mode: "" },
+            ],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "fs_read") {
+        fsReadPaths.push(String(req.rel_path));
+        data = {
+          rel_path: req.rel_path,
+          content: `content of [${req.rel_path}]\n`,
+          sha256: "abc",
+          size: 24,
+          truncated: false,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Whitespace Filenames" })).toBeVisible();
+
+  const trigger = p.locator("[data-overview-trigger]");
+  await trigger.click();
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+
+  // All 3 whitespace-distinct filenames must appear without collapsing.
+  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("3");
+  await expect(popover.locator('[data-overview-item="file:flag: notes.md"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-item="file:flag:notes.md"]')).toBeVisible();
+  await expect(popover.locator('[data-overview-item="file:flag:notes.md "]')).toBeVisible();
+
+  // Clicking each opens a distinct pane ID and requests the exact untrimmed rel_path.
+  await popover.locator('[data-overview-item="file:flag: notes.md"]').click();
+  await expect(p.locator('[data-pane="fs: notes.md"]')).toBeVisible();
+
+  await trigger.click();
+  await popover.locator('[data-overview-item="file:flag:notes.md"]').click();
+  await expect(p.locator('[data-pane="fs:notes.md"]')).toBeVisible();
+
+  await trigger.click();
+  await popover.locator('[data-overview-item="file:flag:notes.md "]').click();
+  await expect(p.locator('[data-pane="fs:notes.md "]')).toBeVisible();
+
+  await expect.poll(() => fsReadPaths).toEqual([" notes.md", "notes.md", "notes.md "]);
+  expect(pageErrors).toEqual([]);
+});
