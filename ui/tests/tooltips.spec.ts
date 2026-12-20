@@ -555,7 +555,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await expect(tooltip.locator(".pt-tooltip-label")).toHaveText(
       "Initial label",
     );
-    expect(await btn.getAttribute("title")).toBeNull();
+    expect(await btn.getAttribute("title")).toBe("");
 
     await p.evaluate(() => {
       const el = document.getElementById("pt-title-mut")!;
@@ -565,7 +565,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
       "Updated live label",
     );
     await expect(tooltip.locator("kbd.pt-tooltip-kbd")).toHaveText("⌘S");
-    expect(await btn.getAttribute("title")).toBeNull();
+    expect(await btn.getAttribute("title")).toBe("");
 
     await p.mouse.move(640, 420);
     await expect(tooltip).toHaveCount(0);
@@ -813,7 +813,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await expect(a).toHaveAttribute("aria-describedby", "desc-a");
 
     await expect(b).toHaveAttribute("aria-describedby", `desc-b ${tipId}`);
-    expect(await b.getAttribute("title")).toBeNull();
+    expect(await b.getAttribute("title")).toBe("");
 
     // 3. Escape key dismissal restores title and removes only tooltip token from aria-describedby.
     await p.keyboard.press("Escape");
@@ -824,6 +824,96 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
 
     await p.evaluate(() =>
       document.getElementById("pt-retarget-wrap")?.remove(),
+    );
+  });
+
+  test("author removeAttribute('title') while pending or open dismisses cleanly without restoring title", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    await p.evaluate(() => {
+      const btn = document.createElement("button");
+      btn.id = "pt-title-remove";
+      btn.textContent = "Removable title";
+      btn.setAttribute("title", "Will be removed");
+      btn.setAttribute("aria-describedby", "keep-after-remove");
+      btn.style.position = "fixed";
+      btn.style.left = "420px";
+      btn.style.top = "260px";
+      btn.style.zIndex = "9999";
+      document.body.appendChild(btn);
+    });
+
+    const btn = p.locator("#pt-title-remove");
+    const tooltip = p.locator("[data-pt-tooltip]");
+
+    // 1. Open tooltip: native tooltip is suppressed via empty title="" while hovered.
+    await btn.hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+    const tipId = (await tooltip.getAttribute("id"))!;
+    expect(tipId).toBeTruthy();
+    await expect(btn).toHaveAttribute("title", "");
+    await expect(btn).toHaveAttribute("data-pt-title-stash", "Will be removed");
+    await expect(btn).toHaveAttribute(
+      "aria-describedby",
+      `keep-after-remove ${tipId}`,
+    );
+
+    // Author calls removeAttribute("title") while open -> immediately dismisses, cleans up
+    // aria-describedby, drops stash, and never restores title (even after Escape & pointerleave).
+    await p.evaluate(() => {
+      document.getElementById("pt-title-remove")!.removeAttribute("title");
+    });
+    await expect(tooltip).toHaveCount(0);
+    await expect(btn).toHaveAttribute("aria-describedby", "keep-after-remove");
+    expect(await btn.getAttribute("title")).toBeNull();
+    expect(await btn.getAttribute("data-pt-title-stash")).toBeNull();
+
+    await p.keyboard.press("Escape");
+    await p.mouse.move(640, 420);
+    await expect(tooltip).toHaveCount(0);
+    expect(await btn.getAttribute("title")).toBeNull();
+    expect(await btn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(btn).toHaveAttribute("aria-describedby", "keep-after-remove");
+
+    // Wait past warm window so next hover is cold (pending).
+    await p.waitForTimeout(350);
+
+    // 2. Author calls removeAttribute("title") while pending -> cancels timer, never opens,
+    // and never restores title (even after Escape & pointerleave).
+    await p.evaluate(() => {
+      document
+        .getElementById("pt-title-remove")!
+        .setAttribute("title", "Pending removal");
+    });
+    await btn.hover();
+    await p.waitForTimeout(40);
+    await expect(tooltip).toHaveCount(0);
+    await expect(btn).toHaveAttribute("title", "");
+
+    await p.evaluate(() => {
+      document.getElementById("pt-title-remove")!.removeAttribute("title");
+    });
+    await p.waitForTimeout(250);
+    await expect(tooltip).toHaveCount(0);
+    expect(await btn.getAttribute("title")).toBeNull();
+    expect(await btn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(btn).toHaveAttribute("aria-describedby", "keep-after-remove");
+
+    await p.keyboard.press("Escape");
+    await p.mouse.move(640, 420);
+    expect(await btn.getAttribute("title")).toBeNull();
+    expect(await btn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(btn).toHaveAttribute("aria-describedby", "keep-after-remove");
+
+    await p.evaluate(() =>
+      document.getElementById("pt-title-remove")?.remove(),
     );
   });
 });

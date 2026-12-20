@@ -79,11 +79,19 @@ function findTooltipTarget(node: EventTarget | null): HTMLElement | null {
 }
 
 function readTooltipContent(target: HTMLElement): ParsedTooltip | null {
-  const raw =
-    target.getAttribute("data-tooltip") ??
-    target.getAttribute("title") ??
-    target.getAttribute("data-pt-title-stash") ??
-    "";
+  const dataTooltip = target.getAttribute("data-tooltip");
+  let raw: string;
+  if (dataTooltip !== null) {
+    raw = dataTooltip;
+  } else if (target.hasAttribute("data-pt-title-stash")) {
+    const liveTitle = target.getAttribute("title");
+    raw =
+      liveTitle && liveTitle.trim().length > 0
+        ? liveTitle
+        : (target.getAttribute("data-pt-title-stash") ?? "");
+  } else {
+    raw = target.getAttribute("title") ?? "";
+  }
   const explicitShortcut =
     target.getAttribute("data-tooltip-shortcut") ?? undefined;
   return parseTooltipContent(raw, explicitShortcut);
@@ -198,7 +206,18 @@ export function TooltipHost(props: {
 
   function stopObservingTarget() {
     if (targetAttrObserver) {
-      targetAttrObserver.takeRecords();
+      const pendingRecords = targetAttrObserver.takeRecords();
+      if (
+        observedTarget &&
+        pendingRecords.some((r) => r.attributeName === "title") &&
+        (!observedTarget.hasAttribute("title") ||
+          (observedTarget.getAttribute("title") ?? "").trim().length === 0)
+      ) {
+        observedTarget.removeAttribute("data-pt-title-stash");
+        if (stashedTarget === observedTarget) {
+          stashedTarget = null;
+        }
+      }
       targetAttrObserver.disconnect();
       targetAttrObserver = null;
     }
@@ -212,8 +231,8 @@ export function TooltipHost(props: {
 
   function suppressNativeTitle(el: HTMLElement, value: string) {
     el.setAttribute("data-pt-title-stash", value);
-    if (el.hasAttribute("title")) {
-      el.removeAttribute("title");
+    if (el.getAttribute("title") !== "") {
+      el.setAttribute("title", "");
     }
     if (observedTarget === el && targetAttrObserver) {
       targetAttrObserver.takeRecords();
@@ -227,7 +246,7 @@ export function TooltipHost(props: {
     if (target.hasAttribute("data-pt-title-stash")) {
       const stashed = target.getAttribute("data-pt-title-stash") ?? "";
       target.removeAttribute("data-pt-title-stash");
-      if (!target.hasAttribute("title")) {
+      if (target.getAttribute("title") === "") {
         target.setAttribute("title", stashed);
         if (observedTarget === target && targetAttrObserver) {
           targetAttrObserver.takeRecords();
@@ -279,19 +298,12 @@ export function TooltipHost(props: {
     if (titleMutated) {
       const hasAuthorTitle = target.hasAttribute("title");
       const authorTitle = target.getAttribute("title");
-      if (hasAuthorTitle && authorTitle !== null) {
-        if (authorTitle.trim().length > 0) {
-          suppressNativeTitle(target, authorTitle);
-        } else {
-          target.removeAttribute("data-pt-title-stash");
-          if (stashedTarget === target) {
-            stashedTarget = null;
-          }
-          if (!target.hasAttribute("data-tooltip")) {
-            dismiss(false);
-            return;
-          }
-        }
+      if (
+        hasAuthorTitle &&
+        authorTitle !== null &&
+        authorTitle.trim().length > 0
+      ) {
+        suppressNativeTitle(target, authorTitle);
       } else {
         target.removeAttribute("data-pt-title-stash");
         if (stashedTarget === target) {
