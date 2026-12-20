@@ -9,6 +9,16 @@ Use the shared board at `/Users/timo/src/polytoken-gui/.workspaces/msgboard`. Ch
 3. Astra checks unmatched IDs and appends `## REQ-NNN · APPROVED` or `CHANGES_REQUESTED` to `REVIEW_FINDINGS.md`. Include impact, location, and reproduction. Periodically check for redundant state, repeated work, dependency cost, and simpler designs. Separate optional cleanup.
 4. Neon sends fixes under a fresh ID referencing the earlier request. Integrate verified changes into local `main` in order. Keep the default checkout aligned when clean. At handoff, record the last integrated commit, pending reviews, batched native checks, and next action.
 
+## Development shell
+
+On Apple Silicon macOS (`aarch64-darwin`), enter the pinned Nix shell for `node` 24, `pnpm` 11, and `python3`:
+
+```sh
+nix develop
+```
+
+Rust, `clippy`, Xcode CLT, signing tools, and system utilities stay on the host. `direnv` is opt-in locally (do not commit `.envrc`). Install Playwright's WebKit browser separately with `pnpm --dir ui exec playwright install webkit`; Chrome uses the system installation.
+
 ## Iteration
 
 Run focused tests in the workspace under edit. Install UI dependencies locally with `pnpm --dir ui install --frozen-lockfile` on setup or lockfile changes. Keep dependencies out of `jj` changes. With this checkout’s installed dependencies, pnpm 11 may try to reinstall before each command. For that shell only, use `export pnpm_config_verify_deps_before_run=false` after confirming the lockfile is unchanged.
