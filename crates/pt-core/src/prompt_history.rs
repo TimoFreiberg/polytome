@@ -299,23 +299,18 @@ fn resolve_prompt_history_base_dir_with_env(
         return Some(isolated_cfg.join(PROMPT_HISTORY_DIR_NAME));
     }
 
-    if let Some(explicit) = polytoken_config_path.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(explicit).join(PROMPT_HISTORY_DIR_NAME));
-    }
-    if let Some(xdg) = xdg_config_home.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(
-            PathBuf::from(xdg)
-                .join("polytoken")
-                .join(PROMPT_HISTORY_DIR_NAME),
-        );
-    }
-    if let Some(home) = home.filter(|h| !h.is_empty()) {
-        return Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("polytoken")
-                .join(PROMPT_HISTORY_DIR_NAME),
-        );
+    // Non-isolated resolution shares the upstream Polytoken precedence helper in `pt-fleet`
+    // (`POLYTOKEN_CONFIG_PATH` literally -> `XDG_CONFIG_HOME/polytoken` -> `HOME/.config/polytoken`)
+    // and intentionally does not consult `themes.rs`'s separate `POLYTOKEN_CONFIG_DIR`.
+    let ambient = pt_fleet::AmbientConfigEnv {
+        polytoken_config_path: polytoken_config_path.map(str::to_string),
+        polytoken_data_dir: None,
+        polytoken_data_path: None,
+        xdg_config_home: xdg_config_home.map(str::to_string),
+        home: home.map(std::ffi::OsStr::to_os_string),
+    };
+    if let Some(resolved) = pt_fleet::resolve_polytoken_config_root_with_env(None, None, &ambient) {
+        return Some(resolved.config_dir.join(PROMPT_HISTORY_DIR_NAME));
     }
     polytoken_config_dir.map(|cfg| cfg.join(PROMPT_HISTORY_DIR_NAME))
 }

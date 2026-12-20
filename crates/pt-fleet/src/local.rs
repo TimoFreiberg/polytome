@@ -1,5 +1,6 @@
 //! Local Polytoken session discovery and lifecycle management.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,9 @@ use serde_json::Value;
 use crate::archive::{inspect_local_daemon_presence, process_alive, HostDaemonPresence};
 use crate::env::{apply_augmented_path, resolve_executable};
 use crate::error::FleetError;
+use crate::shell_env::{
+    is_blocked_env_name, is_valid_env_name, resolve_missing_polytoken_child_env, ShellEnvOptions,
+};
 
 pub const DEFAULT_POLYTOKEN_BIN: &str = "polytoken";
 
@@ -264,6 +268,9 @@ impl DiscoveredSession {
 pub struct LocalHostProvider {
     polytoken_data_dir: PathBuf,
     polytoken_bin: PathBuf,
+    polytoken_config_dir_override: Option<PathBuf>,
+    has_data_dir_override: bool,
+    shell_env_options: ShellEnvOptions,
 }
 
 impl LocalHostProvider {
@@ -274,11 +281,33 @@ impl LocalHostProvider {
         Self {
             polytoken_data_dir: polytoken_data_dir.into(),
             polytoken_bin: polytoken_bin.into(),
+            polytoken_config_dir_override: None,
+            has_data_dir_override: false,
+            shell_env_options: ShellEnvOptions::default(),
         }
     }
 
     pub fn with_default_bin(polytoken_data_dir: impl Into<PathBuf>) -> Self {
         Self::new(polytoken_data_dir, PathBuf::from(DEFAULT_POLYTOKEN_BIN))
+    }
+
+    /// Mark whether `polytoken_data_dir` came from an explicit isolated data override.
+    /// When `true` without a matching config override, ambient config lookup is disabled.
+    pub fn with_data_dir_override(mut self, has_override: bool) -> Self {
+        self.has_data_dir_override = has_override;
+        self
+    }
+
+    /// Set an explicit isolated Polytoken config directory override.
+    pub fn with_config_dir_override(mut self, config_dir: Option<PathBuf>) -> Self {
+        self.polytoken_config_dir_override = config_dir;
+        self
+    }
+
+    /// Configure shell environment resolution options (used by tests for fake shells / isolation).
+    pub fn with_shell_env_options(mut self, options: ShellEnvOptions) -> Self {
+        self.shell_env_options = options;
+        self
     }
 
     pub fn polytoken_data_dir(&self) -> &Path {
@@ -297,9 +326,35 @@ impl LocalHostProvider {
         resolve_executable(&self.polytoken_bin, "polytoken")
     }
 
-    fn apply_env(&self, command: &mut tokio::process::Command) {
+    async fn resolve_missing_child_env(&self) -> Result<BTreeMap<String, String>, FleetError> {
+        let data_override = self
+            .has_data_dir_override
+            .then_some(self.polytoken_data_dir.as_path());
+        resolve_missing_polytoken_child_env(
+            self.polytoken_config_dir_override.as_deref(),
+            data_override,
+            &self.shell_env_options,
+        )
+        .await
+    }
+
+    fn apply_env(
+        &self,
+        command: &mut tokio::process::Command,
+        extra_env: &BTreeMap<String, String>,
+    ) {
+        // Pass ONLY missing validated, non-blocked entries from shell resolution.
+        for (key, value) in extra_env {
+            if is_valid_env_name(key) && !is_blocked_env_name(key) && !value.is_empty() {
+                command.env(key, value);
+            }
+        }
+        // Preserve augmented PATH and explicit Polytoken data/config overrides last so they always win.
         apply_augmented_path(command);
         command.env("POLYTOKEN_DATA_PATH", &self.polytoken_data_dir);
+        if let Some(config_dir) = &self.polytoken_config_dir_override {
+            command.env("POLYTOKEN_CONFIG_PATH", config_dir);
+        }
     }
 
     async fn inspect_session_dir(&self, session_dir: &Path) -> Option<DiscoveredSession> {
@@ -585,9 +640,10 @@ impl LocalHostProvider {
             .into_iter()
             .filter_map(|dir| dir.file_name().and_then(|name| name.to_str()).map(str::to_string))
             .collect::<std::collections::HashSet<_>>();
+        let extra_env = self.resolve_missing_child_env().await?;
         let bin = self.resolved_polytoken_bin();
         let mut command = tokio::process::Command::new(&bin);
-        self.apply_env(&mut command);
+        self.apply_env(&mut command, &extra_env);
         command
             .arg("--working-dir")
             .arg(project_path)
@@ -642,9 +698,10 @@ impl LocalHostProvider {
     }
 
     pub async fn resume_session(&self, session_id: &str) -> Result<SessionSummary, FleetError> {
+        let extra_env = self.resolve_missing_child_env().await?;
         let bin = self.resolved_polytoken_bin();
         let mut command = tokio::process::Command::new(&bin);
-        self.apply_env(&mut command);
+        self.apply_env(&mut command, &extra_env);
         command
             .arg("continue")
             .arg(session_id)
@@ -670,11 +727,12 @@ impl LocalHostProvider {
         session_id: &str,
         out_dir: &Path,
     ) -> Result<PathBuf, FleetError> {
+        let extra_env = self.resolve_missing_child_env().await?;
         std::fs::create_dir_all(out_dir)?;
         let output_path = out_dir.join(format!("{session_id}.html"));
         let bin = self.resolved_polytoken_bin();
         let mut command = tokio::process::Command::new(&bin);
-        self.apply_env(&mut command);
+        self.apply_env(&mut command, &extra_env);
         command
             .arg("export-session")
             .arg(session_id)

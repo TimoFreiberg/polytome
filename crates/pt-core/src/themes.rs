@@ -151,8 +151,36 @@ pub(crate) fn load_themes(
     }
 }
 
+/// Resolve the Polytoken config directory used for theme discovery.
+///
+/// Precedence:
+/// 1. When `polytoken_data_dir_override` is `Some`, check only the isolated sibling `<data>/../config`
+///    directory (if it exists) and never read ambient operator config env vars.
+/// 2. Otherwise preserve `themes.rs`'s distinct `POLYTOKEN_CONFIG_DIR` override when nonblank.
+/// 3. Otherwise delegate to [`pt_fleet::resolve_polytoken_config_root_with_env`]
+///    (`POLYTOKEN_CONFIG_PATH` literally -> `XDG_CONFIG_HOME/polytoken` -> `HOME/.config/polytoken`).
 pub(crate) fn default_polytoken_config_dir(
     polytoken_data_dir_override: Option<&Path>,
+) -> Option<PathBuf> {
+    if polytoken_data_dir_override.is_some() {
+        return default_polytoken_config_dir_with_env(
+            polytoken_data_dir_override,
+            None,
+            &pt_fleet::AmbientConfigEnv::default(),
+        );
+    }
+    let config_dir_env = std::env::var("POLYTOKEN_CONFIG_DIR").ok();
+    default_polytoken_config_dir_with_env(
+        None,
+        config_dir_env.as_deref(),
+        &pt_fleet::AmbientConfigEnv::from_process(),
+    )
+}
+
+fn default_polytoken_config_dir_with_env(
+    polytoken_data_dir_override: Option<&Path>,
+    polytoken_config_dir_env: Option<&str>,
+    ambient: &pt_fleet::AmbientConfigEnv,
 ) -> Option<PathBuf> {
     // In isolated test runs with a custom data dir, do not touch the operator's ~/.config/polytoken.
     if let Some(data_dir) = polytoken_data_dir_override {
@@ -161,19 +189,14 @@ pub(crate) fn default_polytoken_config_dir(
             .map(|p| p.join("config"))
             .filter(|p| p.is_dir());
     }
-    if let Ok(explicit) = std::env::var("POLYTOKEN_CONFIG_DIR") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
+    if let Some(explicit) = polytoken_config_dir_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(explicit));
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("polytoken"));
-        }
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("polytoken"))
+    pt_fleet::resolve_polytoken_config_root_with_env(None, None, ambient)
+        .map(|resolved| resolved.config_dir)
 }
 
 fn expand_tilde_or_relative(raw: &str, config_dir: Option<&Path>) -> PathBuf {
@@ -691,5 +714,69 @@ light:
         assert_eq!(entry.dark_tokens.get("mut").map(String::as_str), Some("#b3b3b3"));
         assert_eq!(entry.light_tokens.get("bg").map(String::as_str), Some("#fcfaf5"));
         assert_eq!(entry.light_tokens.get("fg").map(String::as_str), Some("#302f2a"));
+    }
+
+    #[test]
+    fn default_polytoken_config_dir_preserves_config_dir_env_and_shared_fallback() {
+        let ambient = pt_fleet::AmbientConfigEnv {
+            polytoken_config_path: Some("/ambient/config-path".into()),
+            polytoken_data_dir: None,
+            polytoken_data_path: None,
+            xdg_config_home: Some("/ambient/xdg".into()),
+            home: Some(std::ffi::OsString::from("/ambient/home")),
+        };
+
+        // POLYTOKEN_CONFIG_DIR remains distinct and takes precedence in themes.rs when set.
+        assert_eq!(
+            default_polytoken_config_dir_with_env(None, Some("/theme/config-dir"), &ambient),
+            Some(PathBuf::from("/theme/config-dir"))
+        );
+
+        // When POLYTOKEN_CONFIG_DIR is blank/unset, falls back to shared resolver precedence:
+        // POLYTOKEN_CONFIG_PATH literally -> XDG_CONFIG_HOME/polytoken -> HOME/.config/polytoken.
+        assert_eq!(
+            default_polytoken_config_dir_with_env(None, Some("   "), &ambient),
+            Some(PathBuf::from("/ambient/config-path"))
+        );
+
+        let xdg_only = pt_fleet::AmbientConfigEnv {
+            polytoken_config_path: None,
+            polytoken_data_dir: None,
+            polytoken_data_path: None,
+            xdg_config_home: Some("/ambient/xdg".into()),
+            home: Some(std::ffi::OsString::from("/ambient/home")),
+        };
+        assert_eq!(
+            default_polytoken_config_dir_with_env(None, None, &xdg_only),
+            Some(PathBuf::from("/ambient/xdg/polytoken"))
+        );
+
+        let home_only = pt_fleet::AmbientConfigEnv {
+            polytoken_config_path: None,
+            polytoken_data_dir: None,
+            polytoken_data_path: None,
+            xdg_config_home: None,
+            home: Some(std::ffi::OsString::from("/ambient/home")),
+        };
+        assert_eq!(
+            default_polytoken_config_dir_with_env(None, None, &home_only),
+            Some(PathBuf::from("/ambient/home/.config/polytoken"))
+        );
+
+        // Isolated data_dir_override ignores ambient env and only returns existing sibling config dir.
+        let tmp = std::env::temp_dir().join(format!("pt-themes-cfg-{}", uuid::Uuid::new_v4().simple()));
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        assert_eq!(
+            default_polytoken_config_dir_with_env(Some(&data_dir), Some("/theme/config-dir"), &ambient),
+            None
+        );
+        let sibling_cfg = tmp.join("config");
+        std::fs::create_dir_all(&sibling_cfg).expect("mkdir sibling config");
+        assert_eq!(
+            default_polytoken_config_dir_with_env(Some(&data_dir), Some("/theme/config-dir"), &ambient),
+            Some(sibling_cfg)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -28,6 +28,13 @@ pub enum FleetError {
     Spawn(String),
     #[error("ssh error: {0}")]
     Ssh(String),
+    #[error("missing required Polytoken config environment variable(s): {missing_list}. {remediation}", missing_list = missing.join(", "))]
+    MissingConfigEnv {
+        missing: Vec<String>,
+        remediation: String,
+    },
+    #[error("environment resolution error: {0}")]
+    ShellEnv(String),
     #[error("diff output exceeds size limit ({bytes} bytes > {limit_bytes} bytes)")]
     DiffTooLarge { bytes: usize, limit_bytes: usize },
 }

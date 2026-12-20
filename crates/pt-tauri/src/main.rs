@@ -181,6 +181,9 @@ fn wire_macos_notification_activation(
 }
 
 fn main() {
+    if let Some(code) = pt_core::maybe_run_env_probe_cli() {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .menu(build_app_menu)
         .invoke_handler(tauri::generate_handler![

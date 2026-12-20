@@ -94,6 +94,7 @@ pub struct CoreOptions {
     pub dev_ui_feedback_enabled: bool,
     pub state_dir_override: Option<PathBuf>,
     pub polytoken_data_dir_override: Option<PathBuf>,
+    pub polytoken_config_dir_override: Option<PathBuf>,
     pub polytoken_bin_override: Option<PathBuf>,
     pub on_desktop_notification: Option<DesktopNotificationHandler>,
     pub on_badge_count_change: Option<BadgeCountHandler>,
@@ -108,6 +109,10 @@ impl std::fmt::Debug for CoreOptions {
             .field(
                 "polytoken_data_dir_override",
                 &self.polytoken_data_dir_override,
+            )
+            .field(
+                "polytoken_config_dir_override",
+                &self.polytoken_config_dir_override,
             )
             .field("polytoken_bin_override", &self.polytoken_bin_override)
             .field(
@@ -126,6 +131,7 @@ impl Default for CoreOptions {
             dev_ui_feedback_enabled: default_dev_ui_feedback_enabled(),
             state_dir_override: None,
             polytoken_data_dir_override: None,
+            polytoken_config_dir_override: None,
             polytoken_bin_override: None,
             on_desktop_notification: None,
             on_badge_count_change: None,
@@ -449,9 +455,9 @@ impl Core {
             .state_dir_override
             .clone()
             .unwrap_or_else(default_state_dir);
-        let config_dir = themes::default_polytoken_config_dir(
-            options.polytoken_data_dir_override.as_deref(),
-        );
+        let config_dir = options.polytoken_config_dir_override.clone().or_else(|| {
+            themes::default_polytoken_config_dir(options.polytoken_data_dir_override.as_deref())
+        });
         let data_dir = options
             .polytoken_data_dir_override
             .clone()
@@ -465,7 +471,9 @@ impl Core {
                     .map(PathBuf::from)
             })
             .unwrap_or_else(|| PathBuf::from(pt_fleet::DEFAULT_POLYTOKEN_BIN));
-        let local = LocalHostProvider::new(&data_dir, &polytoken_bin);
+        let local = LocalHostProvider::new(&data_dir, &polytoken_bin)
+            .with_data_dir_override(options.polytoken_data_dir_override.is_some())
+            .with_config_dir_override(options.polytoken_config_dir_override.clone());
         let store = ClientStore::load(&state_dir)?;
         let membership = SidebarMembershipStore::load(&state_dir)?;
         let initial_order = membership.snapshot().working_order.clone();
@@ -978,6 +986,28 @@ fn fleet_error_to_rpc(error: FleetError) -> RpcError {
         }
         FleetError::Spawn(message) => rpc_error("spawn_failed", message),
         FleetError::Ssh(message) => rpc_error("ssh_error", message),
+        FleetError::MissingConfigEnv {
+            missing,
+            remediation,
+        } => RpcError {
+            code: "missing_config_env".to_string(),
+            message: format!(
+                "Missing required Polytoken config environment variable(s): {}. {remediation}",
+                missing.join(", ")
+            ),
+            http_status: None,
+            retryable: Some(false),
+            raw: Some(json!({
+                "missing": missing,
+            })),
+        },
+        FleetError::ShellEnv(message) => RpcError {
+            code: "shell_env_error".to_string(),
+            message,
+            http_status: None,
+            retryable: Some(false),
+            raw: None,
+        },
         FleetError::DiffTooLarge { bytes, limit_bytes } => {
             let limit_mib = limit_bytes as f64 / (1024.0 * 1024.0);
             let bytes_mib = bytes as f64 / (1024.0 * 1024.0);
@@ -7107,5 +7137,29 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fleet_error_to_rpc_maps_missing_config_env_and_shell_env_without_leaks() {
+        let missing_rpc = fleet_error_to_rpc(FleetError::MissingConfigEnv {
+            missing: vec!["ANTHROPIC_API_KEY".to_string(), "CUSTOM_TOKEN".to_string()],
+            remediation: "Export them in ~/.zshrc.".to_string(),
+        });
+        assert_eq!(missing_rpc.code, "missing_config_env");
+        assert!(missing_rpc.message.contains("ANTHROPIC_API_KEY"));
+        assert!(missing_rpc.message.contains("CUSTOM_TOKEN"));
+        assert!(missing_rpc.message.contains("Export them in ~/.zshrc."));
+        assert_eq!(
+            missing_rpc.raw,
+            Some(json!({ "missing": ["ANTHROPIC_API_KEY", "CUSTOM_TOKEN"] }))
+        );
+
+        let shell_rpc = fleet_error_to_rpc(FleetError::ShellEnv(
+            "Login shell timed out while resolving Polytoken config environment variables."
+                .to_string(),
+        ));
+        assert_eq!(shell_rpc.code, "shell_env_error");
+        assert!(shell_rpc.message.contains("timed out"));
+        assert_eq!(shell_rpc.raw, None);
     }
 }
