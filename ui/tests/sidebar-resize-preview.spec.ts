@@ -507,10 +507,30 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
     expect(Math.round(restoredBox!.width)).toBe(420);
     expect(await storedWidth()).toBe("420");
 
+    // Stationary click on the divider at 920px (while clamped to <=400px) must NOT
+    // overwrite the stored 420px preference; expanding back to 1340px must restore 420px.
+    await p.setViewportSize({ width: 920, height: 870 });
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
+    await expect.poll(cssLeftWidth).toBeLessThanOrEqual(400);
+    const resizer = p.locator("[data-left-sidebar-resizer]");
+    const clickBox = await resizer.boundingBox();
+    expect(clickBox).not.toBeNull();
+    const clickX = clickBox!.x + clickBox!.width / 2;
+    const clickY = clickBox!.y + clickBox!.height / 2;
+    await p.mouse.move(clickX, clickY);
+    await p.mouse.down();
+    await p.mouse.up();
+    expect(await storedWidth()).toBe("420");
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
+    await expect.poll(cssLeftWidth).toBe(420);
+    const restoredAfterClick = await sidebar.boundingBox();
+    expect(Math.round(restoredAfterClick!.width)).toBe(420);
+    expect(await storedWidth()).toBe("420");
+
     // Verify dragging the left resizer rightward at 920px with split open uses the same clamp.
     await p.setViewportSize({ width: 920, height: 870 });
     await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
-    const resizer = p.locator("[data-left-sidebar-resizer]");
     const rBox = await resizer.boundingBox();
     expect(rBox).not.toBeNull();
     await p.mouse.move(rBox!.x + rBox!.width / 2, rBox!.y + rBox!.height / 2);
@@ -681,14 +701,36 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
       })
       .toBe(true);
 
-    // Verify internal scrolling actually reaches the bottom of the tall content.
-    const scrolled = await card.evaluate((el) => {
-      el.scrollTop = el.scrollHeight;
-      return {
-        scrollTop: el.scrollTop,
-        atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight - 2,
-      };
-    });
+    // Move pointer gradually from the bottom row across the 10px gap into the tall
+    // preview card and wheel-scroll it — card must stay open and scroll cleanly!
+    const rowBox = await bottomRow.boundingBox();
+    const cardBox = await card.boundingBox();
+    expect(rowBox).not.toBeNull();
+    expect(cardBox).not.toBeNull();
+    const targetCardX = cardBox!.x + Math.min(40, cardBox!.width / 2);
+    const targetCardY = Math.max(
+      cardBox!.y + 20,
+      Math.min(rowBox!.y + rowBox!.height / 2, cardBox!.y + cardBox!.height - 20),
+    );
+    await p.mouse.move(targetCardX, targetCardY, { steps: 10 });
+    await expect(card).toBeVisible();
+    await p.mouse.wheel(0, 240);
+    await expect
+      .poll(async () => card.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(0);
+    await expect(card).toBeVisible();
+    // Continue wheel-scrolling until the bottom of the tall content is reached.
+    for (let i = 0; i < 8; i++) {
+      await p.mouse.wheel(0, 320);
+      const atBottom = await card.evaluate(
+        (el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 2,
+      );
+      if (atBottom) break;
+    }
+    const scrolled = await card.evaluate((el) => ({
+      scrollTop: el.scrollTop,
+      atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight - 2,
+    }));
     expect(scrolled.scrollTop).toBeGreaterThan(0);
     expect(scrolled.atBottom).toBe(true);
 

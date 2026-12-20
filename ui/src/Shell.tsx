@@ -179,6 +179,7 @@ const WORKBENCH_MIN_WIDTH = 280;
 const RIGHT_SIDEBAR_MIN_WIDTH = 240;
 const LEFT_SIDEBAR_STORAGE_KEY = "left-sidebar-width";
 const HOVER_PREVIEW_DELAY_MS = 200;
+const HOVER_PREVIEW_CLOSE_DELAY_MS = 160;
 const HOVER_PREVIEW_WIDTH = 304;
 const FILTER_MENU_MARGIN = 8;
 const FILTER_MENU_GAP = 4;
@@ -639,6 +640,7 @@ export function Shell(p: {
     maxHeight: number;
   }>({ left: 12, top: 44, maxHeight: 400 });
   let hoverPreviewTimer: number | undefined;
+  let hoverPreviewCloseTimer: number | undefined;
   const [hoverPreviewCardEl, setHoverPreviewCardEl] = createSignal<
     HTMLDivElement | undefined
   >(undefined);
@@ -649,10 +651,27 @@ export function Shell(p: {
     return c.sessions().find((s) => s.id === cur.sessionId);
   });
 
+  function cancelHoverPreviewClose() {
+    clearTimeout(hoverPreviewCloseTimer);
+    hoverPreviewCloseTimer = undefined;
+  }
+
   function dismissHoverPreview() {
     clearTimeout(hoverPreviewTimer);
     hoverPreviewTimer = undefined;
+    cancelHoverPreviewClose();
     setHoverPreview(null);
+  }
+
+  function scheduleHoverPreviewDismiss() {
+    clearTimeout(hoverPreviewTimer);
+    hoverPreviewTimer = undefined;
+    if (!hoverPreview()) return;
+    cancelHoverPreviewClose();
+    hoverPreviewCloseTimer = window.setTimeout(() => {
+      hoverPreviewCloseTimer = undefined;
+      setHoverPreview(null);
+    }, HOVER_PREVIEW_CLOSE_DELAY_MS);
   }
 
   function computeHoverPreviewPosition(
@@ -724,8 +743,12 @@ export function Shell(p: {
 
   function scheduleHoverPreview(sessionId: string, rowEl: HTMLElement) {
     clearTimeout(hoverPreviewTimer);
+    cancelHoverPreviewClose();
     if (draggingLeftResize() || renamingId() === sessionId || ctxMenu()) {
       setHoverPreview(null);
+      return;
+    }
+    if (hoverPreview()?.sessionId === sessionId) {
       return;
     }
     hoverPreviewTimer = window.setTimeout(() => {
@@ -761,6 +784,7 @@ export function Shell(p: {
       startWidth,
       window.innerWidth,
     );
+    let hasDragged = false;
     let rafId = 0;
 
     shellEl.dataset.resizing = "true";
@@ -778,6 +802,8 @@ export function Shell(p: {
         return;
       }
       const delta = ev.clientX - startX;
+      if (delta === 0 && !hasDragged) return;
+      hasDragged = true;
       pendingWidth = clampRenderedLeftSidebarWidth(
         startWidth + delta,
         window.innerWidth,
@@ -819,9 +845,18 @@ export function Shell(p: {
       }
       stopLeftResizeDrag = undefined;
       if (draggingLeftResize()) {
-        setLeftSidebarWidth(committedWidth);
         setDraggingLeftResize(false);
-        persist(LEFT_SIDEBAR_STORAGE_KEY, committedWidth);
+        if (hasDragged) {
+          setLeftSidebarWidth(committedWidth);
+          persist(LEFT_SIDEBAR_STORAGE_KEY, committedWidth);
+        } else {
+          const eff = effectiveLeftSidebarWidth();
+          if (eff !== null) {
+            shellEl?.style.setProperty("--left-sidebar-width", `${eff}px`);
+          } else {
+            shellEl?.style.removeProperty("--left-sidebar-width");
+          }
+        }
         window.dispatchEvent(new CustomEvent("pt-resize-end"));
       }
     };
@@ -3057,9 +3092,10 @@ export function Shell(p: {
                                 next &&
                                 hoverPreviewCardEl()?.contains(next)
                               ) {
+                                cancelHoverPreviewClose();
                                 return;
                               }
-                              dismissHoverPreview();
+                              scheduleHoverPreviewDismiss();
                             }}
                             onPointerDown={() => dismissHoverPreview()}
                             onContextMenu={(e) => {
@@ -3875,11 +3911,15 @@ export function Shell(p: {
                   top: `${previewPos().top}px`,
                   "max-height": `${previewPos().maxHeight}px`,
                 }}
+                onMouseEnter={() => cancelHoverPreviewClose()}
                 onMouseLeave={(e) => {
                   const next = e.relatedTarget as Node | null;
                   const anchor = hoverPreview()?.anchor;
-                  if (next && anchor?.contains(next)) return;
-                  dismissHoverPreview();
+                  if (next && anchor?.contains(next)) {
+                    cancelHoverPreviewClose();
+                    return;
+                  }
+                  scheduleHoverPreviewDismiss();
                 }}
               >
                 <div
