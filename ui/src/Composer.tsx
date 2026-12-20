@@ -281,8 +281,10 @@ export function Composer(p: {
   function invalidateActiveDialog() {
     const d = untrack(activeDialog);
     if (!d) return;
-    d.cancelled = true;
-    cancelDraftSubmission(d.sessionKey, d.draftId);
+    if (!d.pending) {
+      d.cancelled = true;
+      cancelDraftSubmission(d.sessionKey, d.draftId);
+    }
     setActiveDialog(null);
     setDialogPending(false);
     setDialogError(null);
@@ -2668,9 +2670,13 @@ export function Composer(p: {
       }
       if (d.cancelled || d.settled) return;
       d.settled = true;
+      const isCurrentDialog =
+        isMounted &&
+        p.view.session_key === d.sessionKey &&
+        untrack(activeDialog) === d;
       if (d.submittedText) {
         const prevHist =
-          d.histKey === histKey
+          d.histKey === histKey && isCurrentDialog
             ? untrack(localSent)
             : local<string[]>(d.histKey, []);
         const nextHistory = [
@@ -2679,17 +2685,13 @@ export function Composer(p: {
           ),
           d.submittedText,
         ].slice(-100);
-        if (
-          d.histKey === histKey &&
-          isMounted &&
-          p.view.session_key === d.sessionKey
-        ) {
+        if (d.histKey === histKey && isCurrentDialog) {
           setLocalSent(nextHistory);
         }
         persist(d.histKey, nextHistory);
       }
       reconcileAcceptedDraft(d.sessionKey, d.draftId, writeDraftStore);
-      if (isMounted && p.view.session_key === d.sessionKey) {
+      if (isCurrentDialog) {
         historyIdx = -1;
         stashedDraft = null;
         resetReverseSearchState();
@@ -2704,7 +2706,13 @@ export function Composer(p: {
       }
     } catch (err) {
       d.pending = false;
-      if (d.cancelled || !isMounted || p.view.session_key !== d.sessionKey) {
+      const isCurrentDialog =
+        !d.cancelled &&
+        isMounted &&
+        p.view.session_key === d.sessionKey &&
+        untrack(activeDialog) === d;
+      if (!isCurrentDialog) {
+        cancelDraftSubmission(d.sessionKey, d.draftId);
         return;
       }
       setDialogPending(false);
@@ -3161,7 +3169,9 @@ export function Composer(p: {
               dlg().kind === "clear" ? clearCancelBtnEl : feedbackTextareaEl
             }
             restoreFocus={() => el}
-            fallbackFocus={() => el}
+            fallbackFocus={() =>
+              document.querySelector<HTMLElement>("[data-composer]")
+            }
           >
             <div
               class="composer-dialog-content"

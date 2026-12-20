@@ -219,10 +219,14 @@ test("/clear dialog focuses Cancel, preserves draft on Escape/Cancel, prevents d
   const confirmBtn = dialog.locator("[data-composer-dialog-confirm]");
   await expect(cancelBtn).toBeFocused();
 
-  // Tab stays trapped inside the modal dialog
+  // Tab and Shift+Tab stay trapped inside the modal dialog
   await page.keyboard.press("Tab");
   await expect(confirmBtn).toBeFocused();
   await page.keyboard.press("Tab");
+  await expect(cancelBtn).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(confirmBtn).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
   await expect(cancelBtn).toBeFocused();
 
   // Escape dismisses with zero RPCs, preserves draft, and returns focus to composer
@@ -426,6 +430,10 @@ test("session switch while dialog is open cancels without RPC and preserves both
   await expect(page.locator("[data-composer]")).toHaveText(
     "Keep this draft in session 2",
   );
+  // Focus must not be stranded on BODY after session-switch modal teardown
+  await expect
+    .poll(() => page.evaluate(() => document.activeElement?.tagName ?? ""))
+    .not.toBe("BODY");
 
   // Switch back to session 1 and verify its draft was preserved
   await sess1Row.click();
@@ -433,6 +441,116 @@ test("session switch while dialog is open cancels without RPC and preserves both
     "/feedback Unsent report",
   );
   expect(h.wasNativeDialogFired()).toBe(false);
+});
+
+test("session switch while RPC is in flight reconciles resolved draft and preserves rejected draft without leaking UI state", async ({
+  page,
+}) => {
+  const h = await setupDialogHarness(page, {
+    holdTypes: ["submit_feedback_report", "clear_context"],
+  });
+
+  const sess1Row = page
+    .locator(".sidebar .session")
+    .filter({ hasText: "Primary Session" });
+  const sess2Row = page
+    .locator(".sidebar .session")
+    .filter({ hasText: "Secondary Session" });
+
+  // Seed a draft in session 2
+  await sess2Row.click();
+  await typeInComposer(page, "Session 2 intact draft");
+
+  // Case A: submit /feedback in session 1, switch to session 2 while in flight, then resolve RPC
+  await sess1Row.click();
+  await typeInComposer(page, "/feedback In-flight resolved report");
+  await page.locator("[data-composer]").press("Enter");
+
+  const dialog = page.locator('[role="dialog"][aria-modal="true"]');
+  await expect(dialog).toBeVisible();
+  await dialog.locator("[data-composer-dialog-confirm]").click();
+  expect(h.heldRpcs).toHaveLength(1);
+
+  await sess2Row
+    .locator("button.fill")
+    .evaluate((el) => (el as HTMLElement).click());
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator("[data-composer]")).toHaveText(
+    "Session 2 intact draft",
+  );
+
+  // Resolve the in-flight RPC after switching to session 2
+  h.heldRpcs[0].resolve({ submitted: true });
+  // No notice or modal leak into session 2, and session 2 draft stays intact
+  await expect(page.locator(".compose .notice")).toHaveCount(0);
+  await expect(page.locator("[data-composer]")).toHaveText(
+    "Session 2 intact draft",
+  );
+
+  // Switching back to session 1 shows its submitted draft was cleared
+  await sess1Row.click();
+  await expect(page.locator("[data-composer]")).toHaveText("");
+
+  // Case B: submit /clear in session 1, switch to session 2 while in flight, then reject RPC
+  await typeInComposer(page, "/clear");
+  await page.locator("[data-composer]").press("Enter");
+  await expect(dialog).toBeVisible();
+  await dialog.locator("[data-composer-dialog-confirm]").click();
+  expect(h.heldRpcs).toHaveLength(2);
+
+  await sess2Row
+    .locator("button.fill")
+    .evaluate((el) => (el as HTMLElement).click());
+  await expect(dialog).toHaveCount(0);
+
+  // Reject the in-flight RPC after switching away
+  h.heldRpcs[1].reject("Clear failed on server");
+  await expect(page.locator(".compose .notice")).toHaveCount(0);
+  await expect(page.locator("[data-composer-dialog-error]")).toHaveCount(0);
+  await expect(page.locator("[data-composer]")).toHaveText(
+    "Session 2 intact draft",
+  );
+
+  // Switching back to session 1 shows its draft was preserved on rejection
+  await sess1Row.click();
+  await expect(page.locator("[data-composer]")).toHaveText("/clear");
+  expect(h.wasNativeDialogFired()).toBe(false);
+});
+
+test("Escape during IME composition does not dismiss the /feedback dialog", async ({
+  page,
+}) => {
+  await setupDialogHarness(page);
+  const composer = page.locator("[data-composer]");
+
+  await typeInComposer(page, "/feedback IME test");
+  await composer.press("Enter");
+
+  const dialog = page.locator('[role="dialog"][aria-modal="true"]');
+  const textarea = dialog.locator("[data-composer-feedback-input]");
+  await expect(textarea).toBeFocused();
+
+  // Dispatch Escape with isComposing: true (simulating IME composition cancel)
+  await textarea.evaluate((el) => {
+    el.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+
+  // Dialog must remain open with report text intact
+  await expect(dialog).toBeVisible();
+  await expect(textarea).toHaveValue("IME test");
+
+  // Non-composing Escape still dismisses normally
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(composer).toBeFocused();
 });
 
 test("global shortcuts are suppressed while composer dialog is open", async ({

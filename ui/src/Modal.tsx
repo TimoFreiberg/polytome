@@ -104,6 +104,7 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
   if (!root || !root.isConnected) return;
 
   if (e.key === "Escape") {
+    if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
@@ -242,12 +243,27 @@ export function Modal(p: ModalProps) {
         return;
       }
 
-      if (prevFocus && isElementFocusable(prevFocus)) {
-        prevFocus.focus({ preventScroll: true });
+      const restoreTo =
+        prevFocus && isElementFocusable(prevFocus) ? prevFocus : null;
+      if (restoreTo) {
+        restoreTo.focus({ preventScroll: true });
       } else {
         const fallback = findSafeFallbackFocus(p.fallbackFocus);
         fallback?.focus({ preventScroll: true });
       }
+      queueMicrotask(() => {
+        if (hasOpenModal()) return;
+        const active = document.activeElement;
+        const stranded =
+          !active ||
+          active === document.body ||
+          active === document.documentElement ||
+          (restoreTo !== null && !restoreTo.isConnected && active === restoreTo);
+        if (stranded) {
+          const fallback = findSafeFallbackFocus(p.fallbackFocus);
+          fallback?.focus({ preventScroll: true });
+        }
+      });
     });
   });
 
