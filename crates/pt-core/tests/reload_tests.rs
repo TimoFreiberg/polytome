@@ -73,6 +73,36 @@ async fn start_sim_with_record(data_dir: &Path, session_id: &str) -> pt_sim::Sim
 }
 
 #[tokio::test]
+async fn config_repair_switches_fixture_provider() {
+    let root = TempDir::new("fixture-repair");
+    let data = root.path().join("data");
+    let state = root.path().join("state");
+    let config = root.path().join("fixture.json");
+    std::fs::write(&config, r#"{"variables":{"provider":"A"}}"#).unwrap();
+    let sim = start_sim_with_record(&data, "fixture-repair").await;
+    sim.controller().set_reload_behavior(SimReloadBehavior::FixtureProvider {
+        path: config.clone(),
+    });
+    let core = Core::with_options(core_options(&state, &data)).await.unwrap();
+    let key = format!("local:{}", sim.session_id());
+
+    let first = core.rpc(json!({"type": "reload_daemon", "session_key": key})).await;
+    expect_ok(&first);
+    assert_eq!(sim.controller().fixture_provider().as_deref(), Some("A"));
+
+    std::fs::write(&config, b"invalid").unwrap();
+    let invalid = core.rpc(json!({"type": "reload_daemon", "session_key": key})).await;
+    assert_eq!(expect_ok(&invalid)["failed"], json!(["fixture_config"]));
+    assert_eq!(sim.controller().fixture_provider().as_deref(), Some("A"));
+
+    std::fs::write(&config, r#"{"variables":{"provider":"B"}}"#).unwrap();
+    let repaired = core.rpc(json!({"type": "reload_daemon", "session_key": key})).await;
+    expect_ok(&repaired);
+    assert_eq!(sim.controller().fixture_provider().as_deref(), Some("B"));
+    assert_eq!(sim.controller().reload_count(), 3);
+}
+
+#[tokio::test]
 async fn core_reload_queued_persists_across_session_switch_and_clears_on_completed() {
     let state = TempDir::new("queued-state");
     let data = TempDir::new("queued-data");

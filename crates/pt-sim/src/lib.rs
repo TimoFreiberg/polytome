@@ -825,6 +825,8 @@ pub enum SimReloadBehavior {
     Immediate,
     /// Immediate synchronous reload with a custom outcome (partial failure, deferred, unknown fields, etc.).
     ImmediateOutcome(SimReloadOutcome),
+    /// Read a nonsecret `variables.provider` identity from a test-only JSON file on each reload.
+    FixtureProvider { path: PathBuf },
     /// Queued reload: returns HTTP 200 with `queued: true`, emits `reload_queued` SSE, and either
     /// completes automatically after `delay_ms` or waits for `complete_queued_reload()`.
     Queued {
@@ -970,6 +972,7 @@ struct SimState {
     terminate_behavior: SimTerminateBehavior,
     reload_behavior: SimReloadBehavior,
     reload_count: usize,
+    fixture_provider: Option<String>,
     pending_queued_reload: Option<SimReloadOutcome>,
     sync_summary_delay_ms: u64,
     state_delay_ms: u64,
@@ -1219,6 +1222,11 @@ impl SimController {
 
     pub fn reload_count(&self) -> usize {
         self.shared.state().reload_count
+    }
+
+    /// Returns the nonsecret identity last applied by the opt-in fixture reload behavior.
+    pub fn fixture_provider(&self) -> Option<String> {
+        self.shared.state().fixture_provider.clone()
     }
 
     /// Emits `reload_completed` for a pending queued reload. Returns `true` if one was pending.
@@ -2392,6 +2400,7 @@ impl SimDaemon {
             terminate_behavior: SimTerminateBehavior::Shutdown,
             reload_behavior: SimReloadBehavior::Immediate,
             reload_count: 0,
+            fixture_provider: None,
             pending_queued_reload: None,
             sync_summary_delay_ms: 0,
             state_delay_ms: 0,
@@ -5697,6 +5706,35 @@ async fn post_reload(State(shared): State<Arc<SimShared>>) -> Response {
             );
             json_response(StatusCode::OK, &response)
         }
+        SimReloadBehavior::FixtureProvider { path } => {
+            let provider = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|value| {
+                    value.get("variables")?.get("provider")?.as_str().map(str::to_owned)
+                })
+                .filter(|provider| !provider.is_empty());
+            let mut st = shared.state();
+            let outcome = if let Some(provider) = provider {
+                st.fixture_provider = Some(provider);
+                SimReloadOutcome::default()
+            } else {
+                SimReloadOutcome {
+                    failed: vec!["fixture_config".to_string()],
+                    ..SimReloadOutcome::default()
+                }
+            };
+            let response = outcome.to_response_json(false);
+            emit_event_locked(
+                &mut st,
+                &shared.live_tx,
+                DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
+                    response: response.clone(),
+                    unknown_fields: BTreeMap::new(),
+                }),
+            );
+            json_response(StatusCode::OK, &response)
+        }
         SimReloadBehavior::Queued {
             delay_ms,
             completion,
@@ -5919,6 +5957,35 @@ mod tests {
         client
             .post(format!("{}{path}", handle.base_url()))
             .bearer_auth(handle.token())
+    }
+
+    #[tokio::test]
+    async fn sim_fixture_reload_preserves_provider_on_invalid_config() {
+        let root = std::env::temp_dir().join(format!("pt-sim-reload-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("fixture.json");
+        std::fs::write(&path, r#"{"variables":{"provider":"A"}}"#).unwrap();
+        let sim = SimDaemon::start(SimConfig::default()).await.unwrap();
+        sim.controller().set_reload_behavior(SimReloadBehavior::FixtureProvider {
+            path: path.clone(),
+        });
+        let client = reqwest::Client::new();
+        let response: Value = auth_post(&client, &sim, "/reload")
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(response["failed"], json!([]));
+        assert_eq!(sim.controller().fixture_provider().as_deref(), Some("A"));
+        std::fs::write(&path, b"invalid").unwrap();
+        let response: Value = auth_post(&client, &sim, "/reload")
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(response["failed"], json!(["fixture_config"]));
+        assert_eq!(sim.controller().fixture_provider().as_deref(), Some("A"));
+        std::fs::write(&path, r#"{"variables":{"provider":"B"}}"#).unwrap();
+        let response: Value = auth_post(&client, &sim, "/reload")
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(response["failed"], json!([]));
+        assert_eq!(sim.controller().fixture_provider().as_deref(), Some("B"));
+        assert_eq!(sim.controller().reload_count(), 3);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     async fn read_sse_until<F>(
