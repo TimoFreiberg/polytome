@@ -365,7 +365,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     // Open the model popup from the embedded compose bar inside the floating composer.
     await floating.locator('[data-popup-trigger="model"]').click();
     const modelPop = floating.locator('[data-session-popup="model"]');
-    const flyout = floating.locator("[data-effort-flyout]");
+    const flyout = page.locator("[data-effort-flyout]");
     await expect(modelPop).toBeVisible();
     await expect(flyout).toBeVisible();
 
@@ -376,7 +376,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
       const pop = fl.querySelector<HTMLElement>(
         '[data-session-popup="model"]',
       )!;
-      const fo = fl.querySelector<HTMLElement>("[data-effort-flyout]")!;
+      const fo = document.querySelector<HTMLElement>("[data-effort-flyout]")!;
       const flRect = fl.getBoundingClientRect();
       const popRect = pop.getBoundingClientRect();
       const foRect = fo.getBoundingClientRect();
@@ -605,5 +605,78 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
       (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount(),
     );
     expect(afterCloseCount).toBe(beforeCount);
+  });
+
+  test("effort flyout stays above open sidebar and clickable after shrinking from 1340x870 to 760x520", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1340, height: 870 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    // Keep the left sidebar open.
+    await expect(page.getByRole("button", { name: "Hide sidebar" })).toBeVisible();
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    const modelPop = page.locator('[data-session-popup="model"]');
+    const flyout = page.locator("[data-effort-flyout]");
+
+    await modelBtn.click();
+    await expect(modelPop).toBeVisible();
+    await expect(flyout).toBeVisible();
+
+    // Shrink viewport while sidebar and model popup + effort flyout remain open.
+    await page.setViewportSize({ width: 760, height: 520 });
+
+    await expect
+      .poll(async () => {
+        return await page.evaluate(() => {
+          const fo = document.querySelector<HTMLElement>("[data-effort-flyout]");
+          if (!fo) return { ok: false, reason: "missing" };
+          const opts = Array.from(
+            fo.querySelectorAll<HTMLButtonElement>("[data-effort-option]"),
+          );
+          if (opts.length === 0) return { ok: false, reason: "no-options" };
+          const foRect = fo.getBoundingClientRect();
+          if (
+            foRect.left < 7 ||
+            foRect.top < 7 ||
+            foRect.right > 760 - 7 ||
+            foRect.bottom > 520 - 7
+          ) {
+            return { ok: false, reason: "out-of-bounds", foRect };
+          }
+          for (const opt of opts) {
+            const r = opt.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            if (!hit || !opt.contains(hit)) {
+              return {
+                ok: false,
+                reason: "obscured",
+                option: opt.dataset.effortOption,
+                hitTag: hit?.tagName ?? null,
+                hitClass: hit?.className ?? null,
+              };
+            }
+          }
+          return { ok: true, count: opts.length };
+        });
+      })
+      .toEqual({ ok: true, count: 4 });
+
+    // Clicking an effort option in the portaled flyout must select it cleanly (not dismiss as outside click).
+    await flyout.locator('[data-effort-option="high"]').click();
+    await expect(modelPop).toHaveCount(0);
+    await expect(flyout).toHaveCount(0);
+
+    const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(setModelCall?.model).toBe("anthropic/claude-4");
+    expect(setModelCall?.reasoning_effort).toBe("high");
+    await expect(modelBtn).toContainText("high");
   });
 });

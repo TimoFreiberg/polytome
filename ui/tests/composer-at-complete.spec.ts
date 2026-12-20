@@ -478,6 +478,51 @@ test("FR #27: explicit arrow selection survives async file merge by stable row i
   await expect(composer).toHaveText(`${chosenBefore} `);
 });
 
+test("FR #27: ArrowLeft/ArrowRight within unchanged @xyz token preserves file results and explicit ArrowDown selection", async ({
+  page,
+}) => {
+  const { composer, pendingSearches } = await setupMock(page, {
+    deferFileSearch: true,
+  });
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+
+  await composer.click();
+  await page.keyboard.type("@xyz");
+  await expect.poll(() => pendingSearches.length).toBe(1);
+  pendingSearches[0].resolve([
+    { path: "xyz1", kind: "file" },
+    { path: "xyz2", kind: "file" },
+  ]);
+
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0).locator(".suggestion-name")).toHaveText("@xyz1");
+  await expect(rows.nth(1).locator(".suggestion-name")).toHaveText("@xyz2");
+
+  // Select xyz2 via ArrowDown, then move caret inside the unchanged @xyz token with ArrowLeft.
+  await page.keyboard.press("ArrowDown");
+  await expect(rows.nth(1)).toHaveAttribute("aria-selected", "true");
+
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(80);
+  // If any additional search was queued, resolve it with identical results.
+  for (let i = 1; i < pendingSearches.length; i += 1) {
+    pendingSearches[i].resolve([
+      { path: "xyz1", kind: "file" },
+      { path: "xyz2", kind: "file" },
+    ]);
+  }
+
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(1)).toHaveAttribute("aria-selected", "true");
+  await expect(
+    listbox.locator('.suggestion-row[aria-selected="true"] .suggestion-name'),
+  ).toHaveText("@xyz2");
+
+  await page.keyboard.press("Tab");
+  await expect(composer).toHaveText("@xyz2 ");
+});
+
 test("FR #27: range selection and chip-caret reject both keyboard and pointer completion insertion", async ({
   page,
 }) => {

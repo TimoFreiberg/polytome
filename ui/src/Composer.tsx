@@ -2086,6 +2086,7 @@ export function Composer(p: {
     sessionKey: string;
     mode: "slash" | "typed" | "file_only" | "mixed";
     token: string;
+    fileEntries: Array<{ path: string }> | null;
   } | null = null;
   function invalidatePendingSearch() {
     searchSeq += 1;
@@ -2127,7 +2128,12 @@ export function Composer(p: {
         activeCompletionCtx.mode === "slash" &&
         activeCompletionCtx.token === tok.token;
       invalidatePendingSearch();
-      activeCompletionCtx = { sessionKey, mode: "slash", token: tok.token };
+      activeCompletionCtx = {
+        sessionKey,
+        mode: "slash",
+        token: tok.token,
+        fileEntries: null,
+      };
       updateSuggestions(
         p.client.boot.slash_commands
           .filter(
@@ -2155,11 +2161,15 @@ export function Composer(p: {
         activeCompletionCtx?.sessionKey === sessionKey &&
         activeCompletionCtx.mode === parsedAt.mode &&
         activeCompletionCtx.token === word;
-      invalidatePendingSearch();
-      const seq = searchSeq;
-      activeCompletionCtx = { sessionKey, mode: parsedAt.mode, token: word };
       const catalog = p.view.catalog;
       if (parsedAt.mode === "typed") {
+        invalidatePendingSearch();
+        activeCompletionCtx = {
+          sessionKey,
+          mode: parsedAt.mode,
+          token: word,
+          fileEntries: null,
+        };
         updateSuggestions(matchCatalogSuggestions(catalog, parsedAt, 12), {
           preserveSelection: sameContext,
         });
@@ -2169,7 +2179,33 @@ export function Composer(p: {
         parsedAt.mode === "mixed"
           ? matchCatalogSuggestions(catalog, parsedAt, 12)
           : [];
-      updateSuggestions(catalogItems, { preserveSelection: sameContext });
+      if (sameContext && activeCompletionCtx) {
+        if (parsedAt.mode === "mixed") {
+          if (activeCompletionCtx.fileEntries !== null) {
+            updateSuggestions(
+              mergeMixedSuggestions(
+                activeCompletionCtx.fileEntries,
+                catalogItems,
+                parsedAt.query,
+                12,
+              ),
+              { preserveSelection: true },
+            );
+          } else {
+            updateSuggestions(catalogItems, { preserveSelection: true });
+          }
+        }
+        return;
+      }
+      invalidatePendingSearch();
+      const seq = searchSeq;
+      activeCompletionCtx = {
+        sessionKey,
+        mode: parsedAt.mode,
+        token: word,
+        fileEntries: null,
+      };
+      updateSuggestions(catalogItems, { preserveSelection: false });
       const query = parsedAt.query;
       const pm = projectMeta();
       const timer = setTimeout(() => {
@@ -2200,6 +2236,7 @@ export function Composer(p: {
             ) {
               return;
             }
+            activeCompletionCtx.fileEntries = r.entries;
             if (parsedAt.mode === "mixed") {
               updateSuggestions(
                 mergeMixedSuggestions(r.entries, catalogItems, query, 12),
@@ -2218,10 +2255,6 @@ export function Composer(p: {
           });
       }, 40);
       searchTimer = timer;
-      onCleanup(() => {
-        if (searchTimer === timer) searchTimer = undefined;
-        clearTimeout(timer);
-      });
       return;
     }
     dismissSuggestions();

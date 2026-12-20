@@ -8,6 +8,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 import {
   Check,
   ChevronDown,
@@ -237,12 +238,21 @@ export function SessionFooter(p: {
   }
 
   function getPopupControls(container: HTMLElement, selector?: string) {
-    return Array.from(
-      container.querySelectorAll<HTMLElement>(
-        selector ??
-          "button:not([disabled]), input:not([disabled]), textarea:not([disabled]), summary",
-      ),
-    ).filter((el) => el.offsetParent !== null);
+    const query =
+      selector ??
+      "button:not([disabled]), input:not([disabled]), textarea:not([disabled]), summary";
+    const list = Array.from(container.querySelectorAll<HTMLElement>(query));
+    if (
+      !selector &&
+      container === modelPopEl &&
+      effortFlyoutEl?.isConnected &&
+      !container.contains(effortFlyoutEl)
+    ) {
+      list.push(
+        ...Array.from(effortFlyoutEl.querySelectorAll<HTMLElement>(query)),
+      );
+    }
+    return list.filter((el) => el.offsetParent !== null);
   }
 
   function applyKbdHighlight(
@@ -253,6 +263,15 @@ export function SessionFooter(p: {
     container
       .querySelectorAll("[data-kbd-focus]")
       .forEach((n) => n.removeAttribute("data-kbd-focus"));
+    if (
+      container === modelPopEl &&
+      effortFlyoutEl?.isConnected &&
+      !container.contains(effortFlyoutEl)
+    ) {
+      effortFlyoutEl
+        .querySelectorAll("[data-kbd-focus]")
+        .forEach((n) => n.removeAttribute("data-kbd-focus"));
+    }
     const target = items[index];
     if (!target) return;
     target.setAttribute("data-kbd-focus", "true");
@@ -260,7 +279,8 @@ export function SessionFooter(p: {
     if (
       document.activeElement instanceof HTMLElement &&
       document.activeElement !== target &&
-      container.contains(document.activeElement)
+      (container.contains(document.activeElement) ||
+        effortFlyoutEl?.contains(document.activeElement))
     ) {
       document.activeElement.blur();
     }
@@ -347,33 +367,33 @@ export function SessionFooter(p: {
     const flyoutEl = effortFlyoutEl?.isConnected ? effortFlyoutEl : undefined;
     const flyoutW = flyoutEl?.offsetWidth || 184;
     const flyoutH = flyoutEl?.offsetHeight || 168;
-    const spaceRight = window.innerWidth - popRect.right - 8;
-    const spaceLeft = popRect.left - 8;
-    if (spaceRight >= flyoutW + 6) {
+    const margin = 8;
+    const gap = 6;
+    const spaceRight = window.innerWidth - popRect.right - margin;
+    const spaceLeft = popRect.left - margin;
+    let left: number;
+    if (spaceRight >= flyoutW + gap) {
       setFlyoutSide("right");
-      setFlyoutLeft(null);
-    } else if (spaceLeft >= flyoutW + 6) {
+      left = popRect.right + gap;
+    } else if (spaceLeft >= flyoutW + gap) {
       setFlyoutSide("left");
-      setFlyoutLeft(null);
+      left = popRect.left - flyoutW - gap;
     } else {
       const preferredViewportLeft =
         spaceRight >= spaceLeft
-          ? popRect.right + 6
-          : popRect.left - flyoutW - 6;
-      const clampedViewportLeft = Math.max(
-        8,
-        Math.min(preferredViewportLeft, window.innerWidth - flyoutW - 8),
+          ? popRect.right + gap
+          : popRect.left - flyoutW - gap;
+      left = Math.max(
+        margin,
+        Math.min(preferredViewportLeft, window.innerWidth - flyoutW - margin),
       );
       setFlyoutSide("clamped");
-      setFlyoutLeft(
-        Math.round(clampedViewportLeft - (popRect.left + modelPopEl.clientLeft)),
-      );
     }
-    let top = rowEl ? rowEl.getBoundingClientRect().top - popRect.top : 36;
-    const maxTop = window.innerHeight - 8 - popRect.top - flyoutH;
-    const minTop = 8 - popRect.top;
+    let top = rowEl ? rowEl.getBoundingClientRect().top : popRect.top + 36;
+    const maxTop = window.innerHeight - margin - flyoutH;
     if (top > maxTop) top = maxTop;
-    if (top < minTop) top = minTop;
+    if (top < margin) top = margin;
+    setFlyoutLeft(Math.round(left));
     setFlyoutTop(Math.round(top));
   }
 
@@ -461,6 +481,7 @@ export function SessionFooter(p: {
       if (!popup()) return;
       if (e.target instanceof Element && e.target.closest(".pin")) return;
       if (e.target instanceof Node && rootEl?.contains(e.target)) return;
+      if (e.target instanceof Node && effortFlyoutEl?.contains(e.target)) return;
       openPopup("");
     };
     const onKey = (e: KeyboardEvent) => {
@@ -1086,57 +1107,57 @@ export function SessionFooter(p: {
           </div>
           <Show when={flyoutModel()}>
             {(fm) => (
-              <div
-                ref={effortFlyoutEl}
-                class="effort-flyout"
-                data-effort-flyout
-                data-effort-model={fm().locator}
-                data-side={flyoutSide()}
-                style={{
-                  top: `${flyoutTop()}px`,
-                  ...(flyoutLeft() !== null
-                    ? { left: `${flyoutLeft()}px` }
-                    : {}),
-                }}
-                role="menu"
-                aria-label="Thinking effort"
-              >
-                <div class="pop-head row">
-                  <span class="fill">Thinking effort</span>
-                </div>
-                <For each={flyoutOptions()}>
-                  {(opt, oidx) => {
-                    const isCurrent = () =>
-                      isModelActive(fm()) &&
-                      (opt.value === null
-                        ? !h().reasoning_effort
-                        : h().reasoning_effort === opt.value);
-                    return (
-                      <button
-                        type="button"
-                        class="pop-item effort-option"
-                        role="menuitemradio"
-                        aria-checked={isCurrent()}
-                        data-effort-idx={oidx()}
-                        data-effort-option={opt.value ?? "default"}
-                        classList={{
-                          chosen: isCurrent(),
-                          "kbd-active": effortFocusIdx() === oidx(),
-                        }}
-                        disabled={off()}
-                        onFocus={() => setEffortFocusIdx(oidx())}
-                        onMouseEnter={() => setEffortFocusIdx(oidx())}
-                        onClick={() => selectModelEffort(fm(), opt.value)}
-                      >
-                        <span class="fill">{opt.label}</span>
-                        <Show when={isCurrent()}>
-                          <Check />
-                        </Show>
-                      </button>
-                    );
+              <Portal>
+                <div
+                  ref={effortFlyoutEl}
+                  class="effort-flyout"
+                  data-effort-flyout
+                  data-effort-model={fm().locator}
+                  data-side={flyoutSide()}
+                  style={{
+                    top: `${flyoutTop()}px`,
+                    left: `${flyoutLeft() ?? 0}px`,
                   }}
-                </For>
-              </div>
+                  role="menu"
+                  aria-label="Thinking effort"
+                >
+                  <div class="pop-head row">
+                    <span class="fill">Thinking effort</span>
+                  </div>
+                  <For each={flyoutOptions()}>
+                    {(opt, oidx) => {
+                      const isCurrent = () =>
+                        isModelActive(fm()) &&
+                        (opt.value === null
+                          ? !h().reasoning_effort
+                          : h().reasoning_effort === opt.value);
+                      return (
+                        <button
+                          type="button"
+                          class="pop-item effort-option"
+                          role="menuitemradio"
+                          aria-checked={isCurrent()}
+                          data-effort-idx={oidx()}
+                          data-effort-option={opt.value ?? "default"}
+                          classList={{
+                            chosen: isCurrent(),
+                            "kbd-active": effortFocusIdx() === oidx(),
+                          }}
+                          disabled={off()}
+                          onFocus={() => setEffortFocusIdx(oidx())}
+                          onMouseEnter={() => setEffortFocusIdx(oidx())}
+                          onClick={() => selectModelEffort(fm(), opt.value)}
+                        >
+                          <span class="fill">{opt.label}</span>
+                          <Show when={isCurrent()}>
+                            <Check />
+                          </Show>
+                        </button>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Portal>
             )}
           </Show>
           <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
