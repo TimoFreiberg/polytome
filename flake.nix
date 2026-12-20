@@ -31,25 +31,29 @@
           case "$-" in
             *i*)
               __polytome_strip_nix_bash() {
-                local __entry __new_path=""
-                while IFS= read -r -d ':' __entry; do
-                  if [ "$__entry" != "${pkgs.bashInteractive}/bin" ]; then
-                    __new_path="''${__new_path:+$__new_path:}$__entry"
-                  fi
-                done <<< "$PATH:"
-                export PATH="$__new_path"
+                case "$PATH" in
+                  "${pkgs.bashInteractive}/bin:"*)
+                    export PATH="''${PATH#${pkgs.bashInteractive}/bin:}"
+                    ;;
+                  "${pkgs.bashInteractive}/bin")
+                    export PATH=""
+                    ;;
+                esac
+                unset PROMPT_COMMAND
                 if [ -n "''${__polytome_saved_prompt_command+x}" ]; then
-                  PROMPT_COMMAND="$__polytome_saved_prompt_command"
-                else
-                  unset PROMPT_COMMAND
+                  eval "''${__polytome_saved_prompt_command/declare /declare -g }"
                 fi
                 unset __polytome_saved_prompt_command
                 unset -f __polytome_strip_nix_bash
               }
-              if [ -n "''${PROMPT_COMMAND+x}" ]; then
-                __polytome_saved_prompt_command="$PROMPT_COMMAND"
-                PROMPT_COMMAND="__polytome_strip_nix_bash; $PROMPT_COMMAND"
+              if __polytome_saved_prompt_command="$(declare -p PROMPT_COMMAND 2>/dev/null)"; then
+                if [[ $__polytome_saved_prompt_command == declare\ -*a*\ * ]]; then
+                  PROMPT_COMMAND=(__polytome_strip_nix_bash "''${PROMPT_COMMAND[@]}")
+                else
+                  PROMPT_COMMAND="__polytome_strip_nix_bash''${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+                fi
               else
+                unset __polytome_saved_prompt_command
                 PROMPT_COMMAND="__polytome_strip_nix_bash"
               fi
               ;;
