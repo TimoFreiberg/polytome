@@ -276,3 +276,66 @@ export function mergeMixedSuggestions(
   );
   return combined.slice(0, limit);
 }
+
+const SAFE_ENV_SUFFIXES = new Set([
+  "example",
+  "sample",
+  "template",
+  "dist",
+  "defaults",
+]);
+
+const EXACT_SECRET_NAMES = new Set([
+  ".env",
+  ".envrc",
+  ".npmrc",
+  ".netrc",
+  ".pypirc",
+  ".pgpass",
+  ".my.cnf",
+  ".htpasswd",
+  ".dockercfg",
+  ".secrets",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "credentials.json",
+  "credentials.yml",
+  "credentials.yaml",
+  "service-account.json",
+  "service_account.json",
+  "secrets.json",
+  "secrets.yml",
+  "secrets.yaml",
+  "secrets.toml",
+  "secrets.env",
+  "master.key",
+  "auth.json",
+  "token.json",
+]);
+
+const SECRET_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"];
+
+export function isLikelySecretFilePath(rawPath: string): boolean {
+  const cleaned = rawPath.replace(/^@/, "").replace(/\\/g, "/").trim();
+  if (!cleaned || cleaned.endsWith("/")) return false;
+  const slashIdx = cleaned.lastIndexOf("/");
+  const base = (slashIdx >= 0 ? cleaned.slice(slashIdx + 1) : cleaned).toLowerCase();
+  if (!base) return false;
+  if (EXACT_SECRET_NAMES.has(base)) return true;
+  if (base.startsWith(".env.")) {
+    const suffix = base.slice(".env.".length);
+    return !SAFE_ENV_SUFFIXES.has(suffix);
+  }
+  if (SECRET_EXTENSIONS.some((ext) => base.endsWith(ext))) {
+    return true;
+  }
+  return false;
+}
+
+export function hasReferenceToken(text: string, token: string): boolean {
+  if (!text || !token) return false;
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|\\s)${escaped}(?=$|\\s)`).test(text);
+}

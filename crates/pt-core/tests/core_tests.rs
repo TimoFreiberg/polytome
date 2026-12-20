@@ -3350,3 +3350,169 @@ async fn h6_set_title_failure_on_readonly_record_preserves_state_and_emits_no_st
     drop(_restore_guard);
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlinks_and_skips_remote_disk() {
+    let temp = TempDir::new("search-project-files-ignored");
+    let repo = temp.path().join("repo");
+    let outside = temp.path().join("outside");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let sessions_v1 = data_dir.join("sessions-v1");
+
+    std::fs::create_dir_all(repo.join("src")).expect("src");
+    std::fs::create_dir_all(repo.join("sub")).expect("sub");
+    std::fs::create_dir_all(repo.join("target/debug")).expect("target");
+    std::fs::create_dir_all(repo.join("dist")).expect("dist");
+    std::fs::create_dir_all(repo.join(".git/objects")).expect(".git");
+    std::fs::create_dir_all(repo.join(".jj/store")).expect(".jj");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions_v1");
+
+    std::fs::write(
+        repo.join(".gitignore"),
+        "sub/ignored.txt\ntarget/\ndist/\n*.log\n",
+    )
+    .expect("gitignore");
+    std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").expect("main.rs");
+    std::fs::write(repo.join("sub/ignored.txt"), "nested ignored\n").expect("ignored.txt");
+    std::fs::write(repo.join("target/debug/app"), "bin\n").expect("target/debug/app");
+    std::fs::write(repo.join("dist/bundle.js"), "js\n").expect("dist/bundle.js");
+    std::fs::write(repo.join(".env"), "SECRET=1\n").expect(".env");
+    std::fs::write(repo.join(".env.local"), "SECRET_LOCAL=2\n").expect(".env.local");
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect(".git/HEAD");
+    std::fs::write(repo.join(".jj/store/type"), "git\n").expect(".jj/store");
+    std::fs::write(outside.join("leak.txt"), "outside\n").expect("leak.txt");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.join("leak.txt"), repo.join("escape-file.txt"))
+            .expect("symlink file");
+        std::os::unix::fs::symlink(&outside, repo.join("escape-dir")).expect("symlink dir");
+    }
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("core");
+
+    let collect_paths = |resp: &Value| -> Vec<String> {
+        resp["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["path"].as_str().map(String::from))
+            .collect()
+    };
+
+    // 1. Local draft (no daemon) with include_ignored omitted / false.
+    let default_paths = collect_paths(expect_ok(
+        &core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "local",
+                "project_path": repo.to_string_lossy(),
+                "query": "",
+                "limit": 50
+            }))
+            .await,
+    ));
+    assert!(default_paths.contains(&"src/main.rs".to_string()));
+    assert!(!default_paths.contains(&"sub/ignored.txt".to_string()));
+    assert!(!default_paths.contains(&"target/debug/app".to_string()));
+    assert!(!default_paths.contains(&"dist/bundle.js".to_string()));
+    assert!(!default_paths.contains(&".env".to_string()));
+    assert!(!default_paths.contains(&".env.local".to_string()));
+    assert!(!default_paths.iter().any(|p| {
+        p == ".git" || p.starts_with(".git/") || p == ".jj" || p.starts_with(".jj/")
+    }));
+    assert!(!default_paths.iter().any(|p| p.contains("escape") || p.contains("leak")));
+
+    // 2. Local draft (no daemon) with include_ignored: true.
+    let ignored_paths = collect_paths(expect_ok(
+        &core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "local",
+                "project_path": repo.to_string_lossy(),
+                "query": "",
+                "include_ignored": true,
+                "limit": 50
+            }))
+            .await,
+    ));
+    assert!(ignored_paths.contains(&"src/main.rs".to_string()));
+    assert!(ignored_paths.contains(&"sub/ignored.txt".to_string()));
+    assert!(ignored_paths.contains(&"target/debug/app".to_string()));
+    assert!(ignored_paths.contains(&"dist/bundle.js".to_string()));
+    assert!(ignored_paths.contains(&".env".to_string()));
+    assert!(ignored_paths.contains(&".env.local".to_string()));
+    assert!(!ignored_paths.iter().any(|p| {
+        p == ".git" || p.starts_with(".git/") || p == ".jj" || p.starts_with(".jj/")
+    }));
+    assert!(!ignored_paths.iter().any(|p| p.contains("escape") || p.contains("leak")));
+
+    // 3. Remote draft MUST NEVER walk local disk, even when project_path exists locally.
+    for include_ignored in [false, true] {
+        let remote_paths = collect_paths(expect_ok(
+            &core
+                .rpc(json!({
+                    "type": "search_project_files",
+                    "host_id": "ssh:devbox",
+                    "project_path": repo.to_string_lossy(),
+                    "query": "",
+                    "include_ignored": include_ignored,
+                    "limit": 50
+                }))
+                .await,
+        ));
+        assert!(
+            remote_paths.is_empty(),
+            "remote draft must never return local disk files (include_ignored={include_ignored}): {remote_paths:?}"
+        );
+    }
+
+    // 4. When a live daemon exists for the project, search_project_files forwards include_ignored.
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simfiles01")
+            .with_project_path(repo.to_string_lossy())
+            .with_title("Live Files Session"),
+    )
+    .await
+    .expect("sim start");
+    handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    let _boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await);
+
+    let reused_default = collect_paths(expect_ok(
+        &core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "local",
+                "project_path": repo.to_string_lossy(),
+                "query": "ignored",
+                "include_ignored": false,
+                "limit": 20
+            }))
+            .await,
+    ));
+    assert!(!reused_default.contains(&"sub/ignored.txt".to_string()));
+
+    let reused_ignored = collect_paths(expect_ok(
+        &core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "local",
+                "project_path": repo.to_string_lossy(),
+                "query": "ignored",
+                "include_ignored": true,
+                "limit": 20
+            }))
+            .await,
+    ));
+    assert!(reused_ignored.contains(&"sub/ignored.txt".to_string()));
+
+    drop(core);
+    handle.shutdown().await;
+}

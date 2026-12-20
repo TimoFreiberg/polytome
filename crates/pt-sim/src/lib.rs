@@ -4904,24 +4904,37 @@ async fn get_files(
     State(shared): State<Arc<SimShared>>,
     Query(query): Query<FilesQuery>,
 ) -> Response {
-    let _ = query.include_ignored;
+    let include_ignored = query.include_ignored.unwrap_or(false);
     let project_path = {
         let st = shared.state();
         st.project_path.clone()
     };
-    let root = match &query.path {
-        Some(path) if !path.is_empty() => PathBuf::from(&project_path).join(path),
-        _ => PathBuf::from(&project_path),
-    };
-    if !root.exists() {
+    let Ok(canon_project_root) = std::fs::canonicalize(&project_path) else {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_path",
             "project path does not exist",
         );
+    };
+    let root = match &query.path {
+        Some(path) if !path.is_empty() => canon_project_root.join(path),
+        _ => canon_project_root.clone(),
+    };
+    let Ok(canon_root) = std::fs::canonicalize(&root) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "project path does not exist",
+        );
+    };
+    if !canon_root.starts_with(&canon_project_root) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "path escapes project root",
+        );
     }
-    let mut files = Vec::new();
-    collect_files(&root, "", &mut files, 0, 4);
+    let mut files = collect_files(&canon_project_root, &canon_root, include_ignored, 6);
     files.sort();
     if let Some(filter) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let needle = filter.to_lowercase();
@@ -4939,36 +4952,65 @@ async fn get_files(
 }
 
 fn collect_files(
-    root: &Path,
-    relative: &str,
-    out: &mut Vec<String>,
-    depth: usize,
+    canon_project_root: &Path,
+    canon_root: &Path,
+    include_ignored: bool,
     max_depth: usize,
-) {
-    if depth >= max_depth {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target") {
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    const MAX_VISITED: usize = 2500;
+
+    let mut builder = ignore::WalkBuilder::new(canon_root);
+    builder
+        .follow_links(false)
+        .hidden(!include_ignored)
+        .git_ignore(!include_ignored)
+        .ignore(!include_ignored)
+        .git_exclude(!include_ignored)
+        .git_global(false)
+        .parents(false)
+        .require_git(false)
+        .max_depth(Some(max_depth))
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !matches!(entry.file_name().to_str(), Some(".git" | ".jj"))
+        });
+
+    for entry in builder.build().flatten() {
+        if entry.depth() == 0 {
             continue;
         }
-        let child_relative = if relative.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative}/{name}")
-        };
+        visited += 1;
+        if visited > MAX_VISITED {
+            break;
+        }
         let path = entry.path();
-        if path.is_dir() {
-            out.push(format!("{child_relative}/"));
-            collect_files(&path, &child_relative, out, depth + 1, max_depth);
+        if entry.path_is_symlink() {
+            let Ok(target) = std::fs::canonicalize(path) else {
+                continue;
+            };
+            if !target.starts_with(canon_project_root) {
+                continue;
+            }
+        }
+        let is_dir = if entry.path_is_symlink() {
+            path.is_dir()
         } else {
-            out.push(child_relative);
+            entry.file_type().is_some_and(|ft| ft.is_dir())
+        };
+        let Ok(rel) = path.strip_prefix(canon_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_dir {
+            out.push(format!("{rel_str}/"));
+        } else {
+            out.push(rel_str);
         }
     }
+    out
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -7078,5 +7120,95 @@ mod tests {
         );
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn files_endpoint_honors_include_ignored_excludes_vcs_and_blocks_symlink_escape() {
+        let base = std::env::temp_dir().join(format!("pt-sim-files-{}", Uuid::new_v4()));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(repo.join("src")).expect("src");
+        std::fs::create_dir_all(repo.join("sub")).expect("sub");
+        std::fs::create_dir_all(repo.join("dist")).expect("dist");
+        std::fs::create_dir_all(repo.join(".git/objects")).expect(".git");
+        std::fs::create_dir_all(repo.join(".jj/store")).expect(".jj");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        std::fs::write(repo.join(".gitignore"), "sub/ignored.txt\ndist/\n*.log\n")
+            .expect("gitignore");
+        std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").expect("main.rs");
+        std::fs::write(repo.join("sub/ignored.txt"), "ignored\n").expect("ignored.txt");
+        std::fs::write(repo.join("dist/bundle.js"), "console.log(1);\n").expect("dist");
+        std::fs::write(repo.join(".env"), "API_KEY=secret\n").expect(".env");
+        std::fs::write(repo.join(".env.local"), "LOCAL_SECRET=1\n").expect(".env.local");
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect(".git/HEAD");
+        std::fs::write(repo.join(".jj/store/type"), "git\n").expect(".jj/store");
+        std::fs::write(outside.join("leak.txt"), "outside\n").expect("outside file");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("leak.txt"), repo.join("escape-file.txt"))
+                .expect("symlink file");
+            std::os::unix::fs::symlink(&outside, repo.join("escape-dir")).expect("symlink dir");
+        }
+
+        let handle = SimDaemon::start(
+            SimConfig::new().with_project_path(repo.to_string_lossy().to_string()),
+        )
+        .await
+        .expect("start");
+        let client = reqwest::Client::new();
+
+        // 1. Default (include_ignored omitted / false): only tracked non-hidden files.
+        let default_res: Value = auth_get(&client, &handle, "/files")
+            .send()
+            .await
+            .expect("default files")
+            .json()
+            .await
+            .expect("default files json");
+        let default_files: Vec<String> = default_res["files"]
+            .as_array()
+            .expect("files array")
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(default_files.contains(&"src/main.rs".to_string()));
+        assert!(!default_files.contains(&"sub/ignored.txt".to_string()));
+        assert!(!default_files.contains(&"dist/bundle.js".to_string()));
+        assert!(!default_files.contains(&".env".to_string()));
+        assert!(!default_files.contains(&".env.local".to_string()));
+        assert!(!default_files.iter().any(|p| {
+            p == ".git" || p.starts_with(".git/") || p == ".jj" || p.starts_with(".jj/")
+        }));
+        assert!(!default_files.iter().any(|p| p.contains("escape") || p.contains("leak")));
+
+        // 2. include_ignored=true: includes nested ignored file, build output, dotfiles, tracked path,
+        //    but STILL excludes VCS internals (.git, .jj) and symlink escapes.
+        let ignored_res: Value = auth_get(&client, &handle, "/files?include_ignored=true")
+            .send()
+            .await
+            .expect("ignored files")
+            .json()
+            .await
+            .expect("ignored files json");
+        let ignored_files: Vec<String> = ignored_res["files"]
+            .as_array()
+            .expect("files array")
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(ignored_files.contains(&"src/main.rs".to_string()));
+        assert!(ignored_files.contains(&"sub/ignored.txt".to_string()));
+        assert!(ignored_files.contains(&"dist/bundle.js".to_string()));
+        assert!(ignored_files.contains(&".env".to_string()));
+        assert!(ignored_files.contains(&".env.local".to_string()));
+        assert!(!ignored_files.iter().any(|p| {
+            p == ".git" || p.starts_with(".git/") || p == ".jj" || p.starts_with(".jj/")
+        }));
+        assert!(!ignored_files.iter().any(|p| p.contains("escape") || p.contains("leak")));
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

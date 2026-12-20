@@ -1421,6 +1421,8 @@ pub enum BridgeRequest {
         project_path: String,
         query: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_ignored: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
     SubscribeSession {

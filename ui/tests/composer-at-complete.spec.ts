@@ -825,3 +825,454 @@ test("FR #27: range selection and chip-caret reject both keyboard and pointer co
   await expect(composer).not.toContainText("@s:review-brief");
   await expect(listbox).toHaveCount(0);
 });
+
+const TRACKED_FILES = [
+  { path: "src/fast_path.rs", kind: "file" },
+  { path: "src/main.rs", kind: "file" },
+  { path: "docs/review.md", kind: "file" },
+];
+
+const IGNORED_FILES = [
+  { path: "sub/ignored.txt", kind: "file" },
+  { path: "dist/bundle.js", kind: "file" },
+  { path: ".env", kind: "file" },
+  { path: ".env.local", kind: "file" },
+];
+
+type RecordedFileSearch = {
+  type: "search_session_files" | "search_project_files";
+  query: string;
+  include_ignored: boolean | undefined;
+  host_id?: string;
+  project_path?: string;
+};
+
+type DeferredIgnoredSearch = RecordedFileSearch & {
+  resolve: (entries?: Array<{ path: string; kind: string }>) => void;
+};
+
+async function setupIgnoredMock(
+  page: Page,
+  opts?: { deferFileSearch?: boolean },
+) {
+  const fileSearches: RecordedFileSearch[] = [];
+  const pendingSearches: DeferredIgnoredSearch[] = [];
+  const sentPrompts: Array<{ text: string }> = [];
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const req = msg.req ?? msg;
+      const id = msg.id;
+      const reply = (data: unknown = {}) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+      if (req.type === "get_bootstrap") {
+        reply({
+          app_mode: "headless_dev",
+          dev_ui_feedback_enabled: false,
+          polytoken_binary_version: "0.10.4",
+          hosts: [
+            {
+              host_id: "local",
+              label: "Local",
+              is_local: true,
+              connection_state: "connected",
+            },
+            {
+              host_id: "ssh:devbox",
+              label: "devbox",
+              is_local: false,
+              connection_state: "connected",
+            },
+          ],
+          sessions: [makeSessionSummary()],
+          archived_recent: [],
+          themes: [],
+          slash_commands: [
+            {
+              canonical: "/model",
+              aliases: ["/m"],
+              category: "choice",
+              description: "Switch active model",
+            },
+            {
+              canonical: "/help",
+              aliases: ["/h"],
+              category: "immediate",
+              description: "Show commands",
+            },
+          ],
+          tui_actions: [],
+          tools: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        });
+        return;
+      }
+
+      if (req.type === "subscribe_session") {
+        reply(makeSnapshot());
+        return;
+      }
+
+      if (req.type === "list_projects") {
+        reply({
+          projects: [
+            {
+              host_id: "local",
+              remote_host_label: null,
+              project_path: "/tmp/polytome",
+              project_name: "polytome",
+              source: "recent",
+            },
+            {
+              host_id: "ssh:devbox",
+              remote_host_label: "devbox",
+              project_path: "/srv/remote-app",
+              project_name: "remote-app",
+              source: "recent",
+            },
+          ],
+        });
+        return;
+      }
+
+      if (
+        req.type === "search_session_files" ||
+        req.type === "search_project_files"
+      ) {
+        const q = String(req.query ?? "").toLowerCase();
+        const includeIgnored = req.include_ignored;
+        const pool = includeIgnored
+          ? [...TRACKED_FILES, ...IGNORED_FILES]
+          : TRACKED_FILES;
+        const matched = q
+          ? pool.filter((f) => f.path.toLowerCase().includes(q))
+          : pool;
+        const record: RecordedFileSearch = {
+          type: req.type,
+          query: q,
+          include_ignored: includeIgnored,
+          host_id: req.host_id,
+          project_path: req.project_path,
+        };
+        fileSearches.push(record);
+        if (opts?.deferFileSearch) {
+          pendingSearches.push({
+            ...record,
+            resolve: (customEntries) =>
+              reply({ entries: customEntries ?? matched }),
+          });
+          return;
+        }
+        reply({ entries: matched });
+        return;
+      }
+
+      if (req.type === "send_prompt") {
+        sentPrompts.push({ text: String(req.text ?? "") });
+        reply({
+          client_draft_id: req.client_draft_id,
+          disposition: "accepted",
+        });
+        return;
+      }
+
+      if (req.type === "get_prompt_history") {
+        reply({ entries: [] });
+        return;
+      }
+
+      reply({});
+    });
+  });
+
+  await page.goto("/?pt_token=test");
+  const composer = page.locator("[data-composer]");
+  await expect(composer).toBeVisible();
+  return { composer, fileSearches, pendingSearches, sentPrompts };
+}
+
+test("§1: include-ignored toggle, Shift+Tab shortcut, defaults off on reopen, catalog intact, live & local draft", async ({
+  page,
+}) => {
+  const { composer, fileSearches } = await setupIgnoredMock(page);
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+  const toggle = page.locator("[data-include-ignored-toggle]");
+
+  await composer.click();
+
+  // 1. Live session: open @ picker -> toggle defaults off (aria-pressed="false").
+  await page.keyboard.insertText("@");
+  await expect(listbox).toBeVisible();
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(toggle).toBeEnabled();
+  await expect(rows.filter({ hasText: "@src/main.rs" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@sub/ignored.txt" })).toHaveCount(0);
+  await expect(rows.filter({ hasText: "@dist/bundle.js" })).toHaveCount(0);
+  await expect(rows.filter({ hasText: "@.env" })).toHaveCount(0);
+
+  // Click toggle -> keeps composer focus, reissues search with include_ignored: true, shows nested ignored, build output, dotfiles & tracked.
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(composer).toBeFocused();
+  await expect(rows.filter({ hasText: "@src/main.rs" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@sub/ignored.txt" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@dist/bundle.js" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@.env" })).toHaveCount(2); // .env and .env.local
+  expect(fileSearches.at(-1)).toMatchObject({
+    type: "search_session_files",
+    include_ignored: true,
+  });
+
+  // Picker-scoped Shift+Tab toggles back off while preserving focus & query.
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(composer).toBeFocused();
+  await expect(rows.filter({ hasText: "@sub/ignored.txt" })).toHaveCount(0);
+  expect(fileSearches.at(-1)).toMatchObject({
+    type: "search_session_files",
+    include_ignored: false,
+  });
+
+  // Toggle back on, then close with Escape -> reopening defaults back to off!
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("Escape");
+  await expect(listbox).toHaveCount(0);
+
+  await composer.fill("");
+  await page.keyboard.insertText("@fast");
+  await expect(listbox).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  // Catalog rows stay intact when toggling in mixed mode.
+  await expect(rows.filter({ hasText: "@skill:fast-check" })).toHaveCount(1);
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(rows.filter({ hasText: "@skill:fast-check" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@src/fast_path.rs" })).toHaveCount(1);
+
+  // Typed @skill: and /slash modes must NOT show the ignored-files toggle.
+  await composer.fill("");
+  await page.keyboard.insertText("@skill:rev");
+  await expect(listbox).toBeVisible();
+  await expect(toggle).toHaveCount(0);
+
+  await composer.fill("");
+  await page.keyboard.insertText("/mo");
+  await expect(listbox).toBeVisible();
+  await expect(toggle).toHaveCount(0);
+
+  // 2. Local draft session (Alt+N): uses search_project_files with include_ignored: false -> true.
+  await composer.fill("");
+  await page.keyboard.press("Alt+KeyN");
+  await expect(page.locator("[data-composer-project]")).toHaveText("polytome");
+  await composer.click();
+  await page.keyboard.insertText("@");
+  await expect(listbox).toBeVisible();
+  await expect(toggle).toBeEnabled();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(rows.filter({ hasText: "@src/main.rs" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@sub/ignored.txt" })).toHaveCount(0);
+  expect(fileSearches.at(-1)).toMatchObject({
+    type: "search_project_files",
+    host_id: "local",
+    include_ignored: false,
+  });
+
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(rows.filter({ hasText: "@sub/ignored.txt" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@dist/bundle.js" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@.env" })).toHaveCount(2);
+  expect(fileSearches.at(-1)).toMatchObject({
+    type: "search_project_files",
+    host_id: "local",
+    include_ignored: true,
+  });
+});
+
+test("§1: rapid toggling cancels stale requests without race", async ({
+  page,
+}) => {
+  const { composer, pendingSearches } = await setupIgnoredMock(page, {
+    deferFileSearch: true,
+  });
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+  const toggle = page.locator("[data-include-ignored-toggle]");
+
+  await composer.click();
+  await page.keyboard.insertText("@");
+  await expect.poll(() => pendingSearches.length).toBe(1);
+  expect(pendingSearches[0].include_ignored).toBe(false);
+  pendingSearches[0].resolve();
+  await expect(rows).toHaveCount(TRACKED_FILES.length);
+
+  // Rapidly toggle ON then OFF before either resolves.
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => pendingSearches.length).toBe(2);
+  expect(pendingSearches[1].include_ignored).toBe(true);
+
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect.poll(() => pendingSearches.length).toBe(3);
+  expect(pendingSearches[2].include_ignored).toBe(false);
+
+  // Resolve latest (tracked-only) first, then resolve stale (ignored) late.
+  pendingSearches[2].resolve();
+  await expect(rows).toHaveCount(TRACKED_FILES.length);
+
+  pendingSearches[1].resolve();
+  await page.waitForTimeout(80);
+  // Stale ignored results must NOT overwrite the latest tracked-only list.
+  await expect(rows).toHaveCount(TRACKED_FILES.length);
+  await expect(rows.filter({ hasText: "@.env" })).toHaveCount(0);
+});
+
+test("§1: remote draft disables include-ignored toggle and never searches local disk", async ({
+  page,
+}) => {
+  const { composer, fileSearches } = await setupIgnoredMock(page);
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+  const toggle = page.locator("[data-include-ignored-toggle]");
+
+  // Open a draft and switch destination to remote ssh:devbox project.
+  await composer.click();
+  await page.keyboard.press("Alt+KeyN");
+  await page.keyboard.press("Meta+KeyP");
+  const pickerInput = page.getByLabel("Search projects or enter path");
+  await expect(pickerInput).toBeVisible();
+  await pickerInput.fill("remote-app");
+  await expect(page.locator(".modal .project-result")).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-composer-project]")).toHaveText(
+    "remote-app · devbox",
+  );
+
+  const searchesBefore = fileSearches.length;
+  // Type @fast so seeded catalog rows open the mixed picker while file search is unavailable.
+  await composer.click();
+  await page.keyboard.insertText("@fast");
+  await expect(listbox).toBeVisible();
+  await expect(rows.filter({ hasText: "@skill:fast-check" })).toHaveCount(1);
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toBeDisabled();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+
+  // Pressing Shift+Tab must NOT enable it or trigger any file search.
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await page.waitForTimeout(80);
+  expect(fileSearches.length).toBe(searchesBefore);
+});
+
+test("§1: secret reference insertion (.env / .env.local) via keyboard and pointer shows polite notice, allows uninterrupted typing/sending, and dismisses on removal or timeout", async ({
+  page,
+}) => {
+  const { composer, sentPrompts } = await setupIgnoredMock(page);
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+  const notice = page.locator("[data-secret-notice]");
+
+  await composer.click();
+
+  // 1. Keyboard insertion of @.env: immediate insertion, notice directly above reference, uninterrupted typing & sending.
+  await page.keyboard.insertText("@");
+  await expect(listbox).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.insertText(".env");
+  await expect(rows.filter({ hasText: "@.env" })).toHaveCount(2);
+  // First match is exact "@.env"
+  await expect(rows.first().locator(".suggestion-name")).toHaveText("@.env");
+  await page.keyboard.press("Tab");
+
+  await expect(composer).toHaveText("@.env ");
+  await expect(composer).toBeFocused();
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText("May contain secrets");
+  await expect(notice).toHaveAttribute("role", "status");
+  await expect(notice).toHaveAttribute("aria-live", "polite");
+
+  // Verify notice is positioned directly above the reference / composer text.
+  const aboveCheck = await page.evaluate(() => {
+    const n = document.querySelector<HTMLElement>("[data-secret-notice]");
+    const c = document.querySelector<HTMLElement>("[data-composer]");
+    if (!n || !c || !c.firstChild) return false;
+    const nr = n.getBoundingClientRect();
+    const r = document.createRange();
+    r.setStart(c.firstChild, 0);
+    r.setEnd(c.firstChild, 5);
+    const rr = r.getBoundingClientRect();
+    return nr.bottom <= rr.top + 2;
+  });
+  expect(aboveCheck).toBe(true);
+
+  // Uninterrupted typing while notice is visible, then send immediately without confirmation.
+  await page.keyboard.type("check key");
+  await expect(composer).toHaveText("@.env check key");
+  await expect(notice).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => sentPrompts.length).toBe(1);
+  expect(sentPrompts[0].text).toBe("@.env check key");
+  await expect(notice).toHaveCount(0);
+
+  // 2. Pointer insertion of @.env.local + dismissal on reference removal.
+  await composer.click();
+  await page.keyboard.insertText("@");
+  await expect(listbox).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  await rows.filter({ hasText: "@.env.local" }).click();
+  await expect(composer).toHaveText("@.env.local ");
+  await expect(composer).toBeFocused();
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText("May contain secrets");
+
+  // Backspace twice (space + 'l') removes intact @.env.local reference -> notice dismisses immediately.
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Backspace");
+  await expect(notice).toHaveCount(0);
+
+  // 3. Timeout dismissal while reference remains in composer.
+  await composer.fill("");
+  await page.keyboard.insertText("@");
+  await expect(listbox).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  await rows.filter({ hasText: /^@\.envfile$/ }).or(rows.filter({ hasText: "@.env" }).first()).click();
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveCount(0, { timeout: 6000 });
+  await expect(composer).toContainText("@.env");
+});
+
+test("§1: unrelated drop resolution keeps include_ignored off", async ({
+  page,
+}) => {
+  const { composer, fileSearches } = await setupIgnoredMock(page);
+  await composer.click();
+
+  await composer.evaluate((el) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(["fn main() {}"], "main.rs", { type: "text/plain" }));
+    const ev = new DragEvent("drop", {
+      bubbles: true,
+      cancelable: true,
+      dataTransfer: dt,
+    });
+    el.dispatchEvent(ev);
+  });
+
+  await expect(composer).toContainText("@src/main.rs");
+  expect(fileSearches).toHaveLength(1);
+  expect(fileSearches[0].type).toBe("search_session_files");
+  expect(fileSearches[0].include_ignored).toBeFalsy();
+});

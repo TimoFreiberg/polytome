@@ -753,6 +753,7 @@ export type BridgeRequest =
       host_id: HostId;
       project_path: string;
       query: string;
+      include_ignored?: boolean;
       limit?: number;
     }
   | { type: "subscribe_session"; session_key: SessionKey }

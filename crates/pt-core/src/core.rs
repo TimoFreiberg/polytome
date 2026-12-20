@@ -2928,10 +2928,18 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             host_id,
             project_path,
             query,
+            include_ignored,
             limit,
         } => {
-            let response =
-                search_project_files(inner, &host_id, &project_path, &query, limit).await?;
+            let response = search_project_files(
+                inner,
+                &host_id,
+                &project_path,
+                &query,
+                include_ignored,
+                limit,
+            )
+            .await?;
             encode(response)
         }
         BridgeRequest::SubscribeSession { session_key } => {
@@ -5707,6 +5715,7 @@ async fn search_project_files(
     host_id: &str,
     project_path: &str,
     query: &str,
+    include_ignored: Option<bool>,
     limit: Option<u32>,
 ) -> Result<SearchSessionFilesResponse, RpcError> {
     let max_results = limit.unwrap_or(8).clamp(1, 50) as usize;
@@ -5730,7 +5739,11 @@ async fn search_project_files(
     };
     if let Some(session_key) = existing_live_key {
         if let Ok(conn) = connect_session(inner, &session_key).await {
-            if let Ok(resp) = conn.client.search_files(query, None, None, limit).await {
+            if let Ok(resp) = conn
+                .client
+                .search_files(query, None, include_ignored, limit)
+                .await
+            {
                 return Ok(resp);
             }
         }
@@ -5743,70 +5756,87 @@ async fn search_project_files(
     }
 
     let root = PathBuf::from(&canon_path);
-    if !root.is_dir() {
-        return Ok(SearchSessionFilesResponse {
-            entries: Vec::new(),
-        });
+    let query_owned = query.to_string();
+    let include_ignored = include_ignored.unwrap_or(false);
+    let entries = tokio::task::spawn_blocking(move || {
+        walk_local_project_files(&root, &query_owned, include_ignored, max_results)
+    })
+    .await
+    .map_err(|err| rpc_error("internal_error", format!("file search task failed: {err}")))?;
+
+    Ok(SearchSessionFilesResponse { entries })
+}
+
+fn walk_local_project_files(
+    root: &Path,
+    query: &str,
+    include_ignored: bool,
+    max_results: usize,
+) -> Vec<SessionSearchEntry> {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    if !canon_root.is_dir() {
+        return Vec::new();
     }
 
     let needle = query.trim().to_ascii_lowercase();
     let mut entries = Vec::new();
-    let mut queue = std::collections::VecDeque::new();
-    queue.push_back(root.clone());
     let mut visited = 0usize;
-    const IGNORED_DIRS: &[&str] = &[
-        ".git",
-        ".jj",
-        "node_modules",
-        "target",
-        "dist",
-        ".next",
-        ".turbo",
-        ".workspaces",
-    ];
+    const MAX_VISITED: usize = 2500;
+    let candidate_cap = max_results.saturating_mul(4);
 
-    while let Some(dir) = queue.pop_front() {
-        if visited >= 2500 || entries.len() >= max_results * 4 {
+    let mut builder = ignore::WalkBuilder::new(&canon_root);
+    builder
+        .follow_links(false)
+        .hidden(!include_ignored)
+        .git_ignore(!include_ignored)
+        .ignore(!include_ignored)
+        .git_exclude(!include_ignored)
+        .git_global(false)
+        .parents(false)
+        .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !matches!(entry.file_name().to_str(), Some(".git" | ".jj"))
+        });
+
+    for entry in builder.build().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        visited += 1;
+        if visited > MAX_VISITED || entries.len() >= candidate_cap {
             break;
         }
-        let Ok(read_dir) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<_> = read_dir.flatten().collect();
-        children.sort_by_key(|e| e.file_name());
-        for child in children {
-            visited += 1;
-            if visited >= 2500 {
-                break;
-            }
-            let fname = child.file_name();
-            let Some(name_str) = fname.to_str() else {
+        let path = entry.path();
+        if entry.path_is_symlink() {
+            let Ok(target) = std::fs::canonicalize(path) else {
                 continue;
             };
-            if name_str.starts_with('.') {
+            if !target.starts_with(&canon_root) {
                 continue;
             }
-            let path = child.path();
-            let is_dir = path.is_dir();
-            if is_dir && IGNORED_DIRS.contains(&name_str) {
-                continue;
-            }
-            if let Ok(rel) = path.strip_prefix(&root) {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if needle.is_empty() || matches_query(&needle, &[&rel_str]) {
-                    entries.push(SessionSearchEntry {
-                        path: rel_str,
-                        kind: if is_dir {
-                            SessionSearchEntryKind::Dir
-                        } else {
-                            SessionSearchEntryKind::File
-                        },
-                    });
-                }
-            }
-            if is_dir {
-                queue.push_back(path);
-            }
+        }
+        let is_dir = if entry.path_is_symlink() {
+            path.is_dir()
+        } else {
+            entry.file_type().is_some_and(|ft| ft.is_dir())
+        };
+        let Ok(rel) = path.strip_prefix(&canon_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if needle.is_empty() || matches_query(&needle, &[&rel_str]) {
+            entries.push(SessionSearchEntry {
+                path: rel_str,
+                kind: if is_dir {
+                    SessionSearchEntryKind::Dir
+                } else {
+                    SessionSearchEntryKind::File
+                },
+            });
         }
     }
 
@@ -5819,7 +5849,7 @@ async fn search_project_files(
             .then_with(|| a.path.cmp(&b.path))
     });
     entries.truncate(max_results);
-    Ok(SearchSessionFilesResponse { entries })
+    entries
 }
 
 async fn invalidate_local_search_index(inner: &Arc<Inner>, session_key: &str) {

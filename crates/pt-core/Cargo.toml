@@ -9,6 +9,7 @@ anyhow = "1"
 axum.workspace = true
 base64 = "0.22"
 http.workspace = true
+ignore = "0.4"
 notify = "8"
 portable-pty = "0.9"
 pt-bridge = { path = "../pt-bridge" }

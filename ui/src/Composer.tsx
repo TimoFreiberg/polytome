@@ -22,6 +22,8 @@ import type {
 } from "./bridge-contract";
 import {
   formatFileSuggestion,
+  hasReferenceToken,
+  isLikelySecretFilePath,
   matchCatalogSuggestions,
   mergeMixedSuggestions,
   parseAtToken,
@@ -239,6 +241,15 @@ export function Composer(p: {
     [status, info] = createSignal(""),
     [sending, wait] = createSignal(false),
     [suggestions, suggest] = createSignal<SuggestionItem[]>([]),
+    [includeIgnored, setIncludeIgnored] = createSignal(false),
+    [atFileMode, setAtFileMode] = createSignal(false),
+    [fileSearchPending, setFileSearchPending] = createSignal(false),
+    [pickerEverShown, setPickerEverShown] = createSignal(false),
+    [secretNotice, setSecretNotice] = createSignal<{
+      token: string;
+      left: number;
+      bottom: number;
+    } | null>(null),
     [sugPlacement, setSugPlacement] = createSignal<"top" | "bottom">("top"),
     [sugMaxHeight, setSugMaxHeight] = createSignal(230),
     [sugIdx, setSugIdx] = createSignal(0),
@@ -2057,10 +2068,10 @@ export function Composer(p: {
       if (!bar) continue;
       const br = bar.getBoundingClientRect();
       if (br.height > 0 && br.bottom > 0 && br.bottom <= rect.top) {
-        topBound = Math.max(topBound, br.bottom + 8);
+        topBound = Math.max(topBound, br.bottom + 2);
       }
     }
-    const spaceAbove = Math.max(0, rect.top - topBound - 8);
+    const spaceAbove = Math.max(0, rect.top - topBound - 4);
     const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
     const placement: "top" | "bottom" =
       spaceAbove >= 160 || spaceAbove >= spaceBelow ? "top" : "bottom";
@@ -2113,11 +2124,71 @@ export function Composer(p: {
       }
     }
     if (next.length > 0) {
+      setPickerEverShown(true);
       updateSuggestionsPlacement();
     }
   }
+  const isPickerVisible = () =>
+    suggestions().length > 0 ||
+    (atFileMode() &&
+      pickerEverShown() &&
+      (fileSearchPending() || includeIgnored()));
+  const isAtFilePickerOpen = () => atFileMode() && isPickerVisible();
+  const fileSearchAvailable = () => {
+    const sessionKey = p.view.session_key;
+    if (!p.client.isDraft(sessionKey)) return true;
+    const pm = projectMeta();
+    return Boolean(pm.path) && pm.hostId === "local";
+  };
+  let secretNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  function dismissSecretNotice() {
+    if (secretNoticeTimer !== undefined) {
+      clearTimeout(secretNoticeTimer);
+      secretNoticeTimer = undefined;
+    }
+    setSecretNotice(null);
+  }
+  function showSecretNoticeForToken(token: string, node: Text, start: number) {
+    dismissSecretNotice();
+    let left = 12;
+    let bottom = (composeEl?.getBoundingClientRect().height ?? 48) + 6;
+    if (composeEl && node.isConnected) {
+      try {
+        const refRange = document.createRange();
+        refRange.setStart(node, start);
+        refRange.setEnd(node, Math.min(node.length, start + token.length));
+        const refRect = refRange.getBoundingClientRect();
+        const composeRect = composeEl.getBoundingClientRect();
+        if (refRect.width > 0 || refRect.height > 0) {
+          left = Math.max(
+            8,
+            Math.min(
+              refRect.left - composeRect.left,
+              Math.max(8, composeRect.width - 180),
+            ),
+          );
+          bottom = Math.max(0, composeRect.bottom - refRect.top + 6);
+        }
+      } catch {
+        // Fallback to default composer-anchored coordinates.
+      }
+    }
+    setSecretNotice({ token, left, bottom });
+    secretNoticeTimer = setTimeout(() => {
+      secretNoticeTimer = undefined;
+      setSecretNotice(null);
+    }, 4000);
+  }
   createEffect(() => {
-    if (!suggestions().length) return;
+    const currentText = content();
+    const active = untrack(secretNotice);
+    if (!active) return;
+    if (!hasReferenceToken(currentText, active.token)) {
+      dismissSecretNotice();
+    }
+  });
+  createEffect(() => {
+    if (!isPickerVisible()) return;
     content();
     updateSuggestionsPlacement();
     const onResize = () => updateSuggestionsPlacement();
@@ -2166,6 +2237,7 @@ export function Composer(p: {
       clearTimeout(searchTimer);
       searchTimer = undefined;
     }
+    setFileSearchPending(false);
   }
   function dismissSuggestions(opts?: { rememberToken?: boolean }) {
     if (opts?.rememberToken) {
@@ -2196,13 +2268,121 @@ export function Composer(p: {
     }
     invalidatePendingSearch();
     activeCompletionCtx = null;
+    setIncludeIgnored(false);
+    setAtFileMode(false);
+    setPickerEverShown(false);
     updateSuggestions([]);
   }
   onCleanup(() => {
     invalidatePendingSearch();
+    dismissSecretNotice();
     activeCompletionCtx = null;
     dismissedCompletion = null;
   });
+  function dispatchAtFileSearch(
+    sessionKey: string,
+    tok: CaretToken,
+    parsedAt: Extract<ReturnType<typeof parseAtToken>, { mode: "file_only" | "mixed" }>,
+    includeIgnoredFlag: boolean,
+    delayMs: number,
+  ) {
+    invalidatePendingSearch();
+    if (!fileSearchAvailable()) {
+      return;
+    }
+    const seq = searchSeq;
+    const query = parsedAt.query;
+    const pm = projectMeta();
+    setFileSearchPending(true);
+    const run = () => {
+      searchTimer = undefined;
+      if (seq !== searchSeq || !isMounted) return;
+      void (p.client.isDraft(sessionKey)
+        ? call({
+            type: "search_project_files",
+            host_id: pm.hostId,
+            project_path: pm.path,
+            query,
+            include_ignored: includeIgnoredFlag,
+            limit: 8,
+          })
+        : call({
+            type: "search_session_files",
+            session_key: sessionKey,
+            query,
+            include_ignored: includeIgnoredFlag,
+            limit: 8,
+          })
+      )
+        .then((r) => {
+          const liveTok = findCaretTextToken(true);
+          if (
+            seq !== searchSeq ||
+            !isMounted ||
+            !liveTok ||
+            !matchesOccurrence(activeCompletionCtx, sessionKey, liveTok) ||
+            !matchesOccurrence(activeCompletionCtx, sessionKey, tok) ||
+            activeCompletionCtx?.mode !== parsedAt.mode
+          ) {
+            return;
+          }
+          setFileSearchPending(false);
+          activeCompletionCtx.fileEntries = r.entries;
+          if (parsedAt.mode === "mixed") {
+            const liveCatalogItems = matchCatalogSuggestions(
+              p.view.catalog,
+              parsedAt,
+              12,
+            );
+            updateSuggestions(
+              mergeMixedSuggestions(r.entries, liveCatalogItems, query, 12),
+              { preserveSelection: true },
+            );
+          } else {
+            updateSuggestions(
+              r.entries.map((e) => formatFileSuggestion(e.path, query)),
+              { preserveSelection: true },
+            );
+          }
+        })
+        .catch((e) => {
+          if (seq !== searchSeq || !isMounted) return;
+          setFileSearchPending(false);
+          info(String(e));
+        });
+    };
+    if (delayMs > 0) {
+      searchTimer = setTimeout(run, delayMs);
+    } else {
+      run();
+    }
+  }
+  function toggleIncludeIgnored() {
+    if (!fileSearchAvailable()) return;
+    const ctx = activeCompletionCtx;
+    if (!ctx || (ctx.mode !== "file_only" && ctx.mode !== "mixed")) return;
+    const liveTok = findCaretTextToken(true);
+    if (!liveTok || !matchesOccurrence(ctx, p.view.session_key, liveTok)) {
+      return;
+    }
+    const parsedAt = parseAtToken(liveTok.token);
+    if (!parsedAt || parsedAt.mode === "typed") return;
+    const next = !includeIgnored();
+    setIncludeIgnored(next);
+    ctx.fileEntries = null;
+    if (parsedAt.mode === "mixed") {
+      const liveCatalogItems = matchCatalogSuggestions(
+        p.view.catalog,
+        parsedAt,
+        12,
+      );
+      updateSuggestions(liveCatalogItems, { preserveSelection: true });
+    } else {
+      updateSuggestions([], { preserveSelection: false });
+    }
+    dispatchAtFileSearch(p.view.session_key, liveTok, parsedAt, next, 0);
+    el?.focus({ preventScroll: true });
+  }
   createEffect(() => {
     const sessionKey = p.view.session_key;
     const text = content();
@@ -2232,6 +2412,8 @@ export function Composer(p: {
         matchesOccurrence(activeCompletionCtx, sessionKey, tok) &&
         activeCompletionCtx?.mode === "slash";
       invalidatePendingSearch();
+      setIncludeIgnored(false);
+      setAtFileMode(false);
       activeCompletionCtx = {
         sessionKey,
         mode: "slash",
@@ -2270,6 +2452,8 @@ export function Composer(p: {
       const catalog = p.view.catalog;
       if (parsedAt.mode === "typed") {
         invalidatePendingSearch();
+        setIncludeIgnored(false);
+        setAtFileMode(false);
         activeCompletionCtx = {
           sessionKey,
           mode: parsedAt.mode,
@@ -2284,6 +2468,7 @@ export function Composer(p: {
         });
         return;
       }
+      setAtFileMode(true);
       const catalogItems =
         parsedAt.mode === "mixed"
           ? matchCatalogSuggestions(catalog, parsedAt, 12)
@@ -2306,8 +2491,7 @@ export function Composer(p: {
         }
         return;
       }
-      invalidatePendingSearch();
-      const seq = searchSeq;
+      const includeIgnoredFlag = untrack(includeIgnored);
       activeCompletionCtx = {
         sessionKey,
         mode: parsedAt.mode,
@@ -2318,67 +2502,12 @@ export function Composer(p: {
         fileEntries: null,
       };
       updateSuggestions(catalogItems, { preserveSelection: false });
-      const query = parsedAt.query;
-      const pm = projectMeta();
-      const timer = setTimeout(() => {
-        searchTimer = undefined;
-        if (seq !== searchSeq || !isMounted) return;
-        void (p.client.isDraft(sessionKey)
-          ? call({
-              type: "search_project_files",
-              host_id: pm.hostId,
-              project_path: pm.path,
-              query,
-              limit: 8,
-            })
-          : call({
-              type: "search_session_files",
-              session_key: sessionKey,
-              query,
-              limit: 8,
-            })
-        )
-          .then((r) => {
-            const liveTok = findCaretTextToken(true);
-            if (
-              seq !== searchSeq ||
-              !isMounted ||
-              !liveTok ||
-              !matchesOccurrence(activeCompletionCtx, sessionKey, liveTok) ||
-              !matchesOccurrence(activeCompletionCtx, sessionKey, tok) ||
-              activeCompletionCtx?.mode !== parsedAt.mode
-            ) {
-              return;
-            }
-            activeCompletionCtx.fileEntries = r.entries;
-            if (parsedAt.mode === "mixed") {
-              const liveCatalogItems = matchCatalogSuggestions(
-                p.view.catalog,
-                parsedAt,
-                12,
-              );
-              updateSuggestions(
-                mergeMixedSuggestions(r.entries, liveCatalogItems, query, 12),
-                { preserveSelection: true },
-              );
-            } else {
-              updateSuggestions(
-                r.entries.map((e) => formatFileSuggestion(e.path, query)),
-                { preserveSelection: true },
-              );
-            }
-          })
-          .catch((e) => {
-            if (seq !== searchSeq || !isMounted) return;
-            info(String(e));
-          });
-      }, 40);
-      searchTimer = timer;
+      dispatchAtFileSearch(sessionKey, tok, parsedAt, includeIgnoredFlag, 40);
       return;
     }
     dismissSuggestions();
   });
-  function complete(name: string) {
+  function complete(name: string, badge?: AtCategory) {
     const ctx = activeCompletionCtx;
     const tok = findCaretTextToken(true);
     const matchesPrefix =
@@ -2408,6 +2537,14 @@ export function Composer(p: {
     const sel = getSelection();
     sel?.removeAllRanges();
     sel?.addRange(r);
+    const isFileInsert =
+      badge === "file" ||
+      (!badge &&
+        (ctx.mode === "file_only" || ctx.mode === "mixed") &&
+        name.startsWith("@"));
+    if (isFileInsert && isLikelySecretFilePath(name)) {
+      showSecretNoticeForToken(name, tok.node, tok.start);
+    }
     dismissSuggestions();
   }
   async function deliverGuiFeedback(rawBody: string): Promise<boolean> {
@@ -2936,64 +3073,119 @@ export function Composer(p: {
           {preview()}
         </pre>
       </Show>
-      <Show when={suggestions().length}>
+      <Show when={secretNotice()}>
+        {(sn) => (
+          <div
+            class="secret-ref-notice"
+            data-secret-notice
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            style={{
+              left: `${sn().left}px`,
+              bottom: `${sn().bottom}px`,
+            }}
+          >
+            May contain secrets
+          </div>
+        )}
+      </Show>
+      <Show when={isPickerVisible()}>
         <div
-          ref={suggestionsEl}
-          class="suggestions"
-          role="listbox"
-          aria-label="Suggestions"
+          class="suggestions-popover"
           data-placement={sugPlacement()}
           style={{ "max-height": `${sugMaxHeight()}px` }}
         >
-          <For each={suggestions()}>
-            {(s, i) => (
-              <button
-                role="option"
-                class="suggestion-row"
-                classList={{ active: i() === sugIdx() }}
-                aria-selected={i() === sugIdx()}
-                data-suggestion-category={s.badge}
-                onMouseEnter={() => setSugIdx(i())}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => complete(s.value)}
-              >
-                <span class="suggestion-main">
-                  <Show
-                    when={s.pathBase}
-                    fallback={<span class="suggestion-name">{s.label}</span>}
+          <Show
+            when={suggestions().length}
+            fallback={
+              <div class="suggestions-empty" data-suggestions-empty>
+                {fileSearchPending() ? "Searching files…" : "No matching files"}
+              </div>
+            }
+          >
+            <div
+              ref={suggestionsEl}
+              class="suggestions"
+              role="listbox"
+              aria-label="Suggestions"
+              data-placement={sugPlacement()}
+            >
+              <For each={suggestions()}>
+                {(s, i) => (
+                  <button
+                    role="option"
+                    class="suggestion-row"
+                    classList={{ active: i() === sugIdx() }}
+                    aria-selected={i() === sugIdx()}
+                    data-suggestion-category={s.badge}
+                    onMouseEnter={() => setSugIdx(i())}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => complete(s.value, s.badge)}
                   >
-                    <span
-                      class="suggestion-name suggestion-file-path"
-                      title={s.label}
-                    >
-                      <Show when={s.pathDir}>
-                        <span class="suggestion-file-dir">{s.pathDir}</span>
+                    <span class="suggestion-main">
+                      <Show
+                        when={s.pathBase}
+                        fallback={<span class="suggestion-name">{s.label}</span>}
+                      >
+                        <span
+                          class="suggestion-name suggestion-file-path"
+                          title={s.label}
+                        >
+                          <Show when={s.pathDir}>
+                            <span class="suggestion-file-dir">{s.pathDir}</span>
+                          </Show>
+                          <span class="suggestion-file-base">{s.pathBase}</span>
+                        </span>
                       </Show>
-                      <span class="suggestion-file-base">{s.pathBase}</span>
+                      <Show when={s.aliases?.length}>
+                        <span
+                          class="suggestion-aliases"
+                          data-suggestion-aliases
+                        >
+                          {s.aliases!.join(", ")}
+                        </span>
+                      </Show>
+                      <Show when={s.badge}>
+                        <span
+                          class="suggestion-badge"
+                          data-suggestion-badge={s.badge}
+                        >
+                          {s.badge}
+                        </span>
+                      </Show>
                     </span>
-                  </Show>
-                  <Show when={s.aliases?.length}>
-                    <span class="suggestion-aliases" data-suggestion-aliases>
-                      {s.aliases!.join(", ")}
-                    </span>
-                  </Show>
-                  <Show when={s.badge}>
-                    <span
-                      class="suggestion-badge"
-                      data-suggestion-badge={s.badge}
-                    >
-                      {s.badge}
-                    </span>
-                  </Show>
-                </span>
-                <Show when={s.description}>
-                  <span class="suggestion-desc" data-suggestion-desc>
-                    {s.description}
-                  </span>
-                </Show>
+                    <Show when={s.description}>
+                      <span class="suggestion-desc" data-suggestion-desc>
+                        {s.description}
+                      </span>
+                    </Show>
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={atFileMode()}>
+            <div class="suggestions-footer">
+              <button
+                type="button"
+                class="suggestions-toggle"
+                data-include-ignored-toggle
+                aria-pressed={includeIgnored() ? "true" : "false"}
+                disabled={!fileSearchAvailable()}
+                title={
+                  fileSearchAvailable()
+                    ? "Include ignored files (Shift+Tab)"
+                    : "File search unavailable for remote drafts"
+                }
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => toggleIncludeIgnored()}
+              >
+                <span>Include ignored files</span>
+                <kbd class="suggestions-shortcut">⇧Tab</kbd>
               </button>
-            )}
-          </For>
+            </div>
+          </Show>
         </div>
       </Show>
       <Show when={status()}>
@@ -3516,12 +3708,27 @@ export function Composer(p: {
           }
           const sugs = suggestions();
           if (e.key === "Escape") {
-            if (sugs.length) {
+            if (sugs.length || isPickerVisible()) {
               e.preventDefault();
               e.stopPropagation();
               dismissSuggestions({ rememberToken: true });
             } else {
               dismissSuggestions({ rememberToken: true });
+            }
+            return;
+          }
+          if (
+            e.key === "Tab" &&
+            e.shiftKey &&
+            !e.metaKey &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            isAtFilePickerOpen()
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (fileSearchAvailable()) {
+              toggleIncludeIgnored();
             }
             return;
           }
@@ -3541,11 +3748,13 @@ export function Composer(p: {
             }
             if (e.key === "Tab") {
               e.preventDefault();
-              complete((sugs[sugIdx()] ?? sugs[0]).value);
+              const chosen = sugs[sugIdx()] ?? sugs[0];
+              complete(chosen.value, chosen.badge);
               return;
             }
             if (e.key === "Enter" && e.target === el) {
-              const picked = (sugs[sugIdx()] ?? sugs[0]).value;
+              const chosen = sugs[sugIdx()] ?? sugs[0];
+              const picked = chosen.value;
               const trimmed = content().trim();
               const isExactSlash =
                 picked.startsWith("/") &&
@@ -3556,7 +3765,7 @@ export function Composer(p: {
                 );
               if (!isExactSlash) {
                 e.preventDefault();
-                if (!e.repeat) complete(picked);
+                if (!e.repeat) complete(picked, chosen.badge);
                 return;
               }
             }
