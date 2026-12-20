@@ -55,6 +55,13 @@ pub fn sanitize_reload_text(raw: &str) -> String {
     }
 }
 
+fn is_auth_scheme(token: &str) -> bool {
+    let norm = token
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'))
+        .to_ascii_lowercase();
+    matches!(norm.as_str(), "bearer" | "basic" | "token" | "digest")
+}
+
 fn scrub_secrets_in_line(line: &str) -> String {
     let line = scrub_url_userinfo(line);
     let mut out = Vec::new();
@@ -64,7 +71,7 @@ fn scrub_secrets_in_line(line: &str) -> String {
         let tok = tokens[idx];
         let lower = tok.to_ascii_lowercase();
 
-        // "Bearer <token>" or "Basic <token>"
+        // Standalone "Bearer <token>" or "Basic <token>"
         if lower == "bearer" || lower == "basic" {
             out.push(tok.to_string());
             if idx + 1 < tokens.len() {
@@ -79,13 +86,28 @@ fn scrub_secrets_in_line(line: &str) -> String {
         // Inline key=value or key:value where key looks sensitive
         if let Some((prefix, sep)) = split_sensitive_kv(tok) {
             if tok.len() > prefix.len() + 1 {
+                let val_part = &tok[prefix.len() + 1..];
+                if is_auth_scheme(val_part) && idx + 1 < tokens.len() {
+                    // e.g. "Authorization=Bearer <jwt>" or "Authorization:Basic <b64>"
+                    out.push(format!("{prefix}{sep}{val_part}"));
+                    out.push("<redacted>".to_string());
+                    idx += 2;
+                    continue;
+                }
                 out.push(format!("{prefix}{sep}<redacted>"));
                 idx += 1;
                 continue;
             }
-            // "api_key:" followed by value in next token
+            // "Authorization:" or "api_key:" followed by value in next token(s)
             out.push(tok.to_string());
             if idx + 1 < tokens.len() {
+                if is_auth_scheme(tokens[idx + 1]) && idx + 2 < tokens.len() {
+                    // e.g. "Authorization: Bearer <jwt>" or "Authorization: Basic <b64>"
+                    out.push(tokens[idx + 1].to_string());
+                    out.push("<redacted>".to_string());
+                    idx += 3;
+                    continue;
+                }
                 out.push("<redacted>".to_string());
                 idx += 2;
                 continue;
@@ -239,6 +261,67 @@ fn redact_known_value(value: &Value) -> Value {
             Value::Object(out)
         }
     }
+}
+
+/// Builds a redacted `UnknownWireDiagnostic` combining both envelope-level `diagnostics`
+/// (from `decode_strict`) and payload-level `unknown_fields` on a reload SSE event
+/// (`reload_queued` or `reload_completed`). Returns `(Some(diagnostic), merged_field_paths)`
+/// if any unknown fields or envelope diagnostics were present.
+pub fn redact_reload_event_diagnostics(
+    wire_type: &str,
+    emitted_at: Option<String>,
+    envelope_diagnostics: &[UnknownWireDiagnostic],
+    payload_unknown_fields: &BTreeMap<String, Value>,
+) -> (Option<UnknownWireDiagnostic>, Vec<String>) {
+    let mut paths: Vec<String> = payload_unknown_fields.keys().cloned().collect();
+    let mut has_any_diag = !payload_unknown_fields.is_empty();
+
+    for diag in envelope_diagnostics {
+        has_any_diag = true;
+        for path in &diag.unhandled_field_paths {
+            // If `decode_strict` reported `event.<key>` and `<key>` is already in
+            // `payload_unknown_fields`, avoid duplicate entries for the same field.
+            if let Some(stripped) = path.strip_prefix("event.") {
+                if payload_unknown_fields.contains_key(stripped) {
+                    continue;
+                }
+            }
+            paths.push(path.clone());
+        }
+    }
+
+    paths.sort();
+    paths.dedup();
+
+    if !has_any_diag {
+        return (None, Vec::new());
+    }
+
+    let mut map = Map::new();
+    map.insert("type".to_string(), Value::String(wire_type.to_string()));
+    for path in &paths {
+        map.insert(path.clone(), Value::String("<redacted>".to_string()));
+    }
+    let raw_json = serde_json::to_string(&Value::Object(map))
+        .unwrap_or_else(|_| "\"<redacted>\"".to_string());
+
+    let diag = if paths.is_empty() {
+        UnknownWireDiagnostic::decode_error(
+            WireStreamKind::DaemonEvent,
+            Some(wire_type.to_string()),
+            emitted_at,
+            raw_json,
+        )
+    } else {
+        UnknownWireDiagnostic::unhandled_fields(
+            WireStreamKind::DaemonEvent,
+            Some(wire_type.to_string()),
+            emitted_at,
+            paths.clone(),
+            raw_json,
+        )
+    };
+    (Some(diag), paths)
 }
 
 /// Builds a redacted `UnknownWireDiagnostic` for unknown fields on an outer reload SSE event

@@ -48,6 +48,10 @@ impl SessionSubscriber {
         self.lock_reducer().reload_status()
     }
 
+    pub fn reload_event_seq(&self) -> u64 {
+        self.lock_reducer().reload_event_seq()
+    }
+
     pub fn reload_completed_seq(&self) -> u64 {
         self.lock_reducer().reload_completed_seq()
     }

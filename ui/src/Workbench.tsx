@@ -206,6 +206,8 @@ export function Workbench(p: {
   );
   let reloadBtnEl: HTMLButtonElement | undefined;
   let reloadPopoverEl: HTMLDivElement | undefined;
+  let reloadCloseEl: HTMLButtonElement | undefined;
+  let reloadRetryEl: HTMLButtonElement | undefined;
 
   function positionReloadPopover() {
     if (!reloadBtnEl) return;
@@ -229,6 +231,10 @@ export function Workbench(p: {
   createEffect(() => {
     if (!reloadOpen()) return;
     positionReloadPopover();
+    const rafId = requestAnimationFrame(() => {
+      if (!reloadOpen()) return;
+      (reloadRetryEl ?? reloadCloseEl)?.focus();
+    });
     const onResize = () => positionReloadPopover();
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
@@ -253,6 +259,7 @@ export function Workbench(p: {
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     onCleanup(() => {
+      cancelAnimationFrame(rafId);
       window.removeEventListener("resize", onResize);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
@@ -1325,7 +1332,13 @@ export function Workbench(p: {
                   <span class="truncate">{st().label}</span>
                 </button>
                 <Show when={reloadOpen()}>
-                  <Portal>
+                  <Portal
+                    mount={
+                      reloadBtnEl?.closest(".shell") ??
+                      document.querySelector(".shell") ??
+                      document.body
+                    }
+                  >
                     <div
                       ref={reloadPopoverEl}
                       class="wb-reload-popover"
@@ -1340,6 +1353,7 @@ export function Workbench(p: {
                       <div class="wb-reload-popover-head">
                         <strong>{st().label}</strong>
                         <button
+                          ref={reloadCloseEl}
                           type="button"
                           class="wb-reload-close"
                           aria-label="Close reload status"
@@ -1378,11 +1392,13 @@ export function Workbench(p: {
                       <Show when={st().can_retry && p.client?.reloadDaemon}>
                         <div class="wb-reload-actions">
                           <button
+                            ref={reloadRetryEl}
                             type="button"
                             class="primary"
                             data-reload-retry
                             onClick={() => {
                               setReloadOpen(false);
+                              reloadBtnEl?.focus();
                               void p.client?.reloadDaemon?.(sessionId);
                             }}
                           >

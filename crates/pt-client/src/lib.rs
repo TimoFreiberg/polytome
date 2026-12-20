@@ -19,10 +19,11 @@ pub use reducer::{
     SessionReducer,
 };
 pub use reload::{
-    parse_reload_response, redact_reload_decode_diagnostic, redact_reload_wire_json,
-    redact_unknown_reload_event_diagnostic, reload_status_from_error, reload_status_from_response,
-    reload_status_from_unknown_event, reload_status_reloading, reload_status_waiting_for_idle,
-    sanitize_reload_text, LABEL_NEEDS_ATTENTION, LABEL_RELOADING, LABEL_WAITING_FOR_IDLE,
+    parse_reload_response, redact_reload_decode_diagnostic, redact_reload_event_diagnostics,
+    redact_reload_wire_json, redact_unknown_reload_event_diagnostic, reload_status_from_error,
+    reload_status_from_response, reload_status_from_unknown_event, reload_status_reloading,
+    reload_status_waiting_for_idle, sanitize_reload_text, LABEL_NEEDS_ATTENTION, LABEL_RELOADING,
+    LABEL_WAITING_FOR_IDLE,
 };
 pub use sse::{DaemonEventStream, SyncEventStream, WireFrame};
 pub use subscriber::{

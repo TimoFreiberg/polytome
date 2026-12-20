@@ -2767,7 +2767,7 @@ input.jj-rev-input,
   padding: 3px 9px;
   border-radius: 999px;
   border: 1px solid var(--divider);
-  background: var(--panel);
+  background: var(--surface);
   color: var(--fg);
   font-size: 11.5px;
   line-height: 1.2;
@@ -2781,17 +2781,17 @@ input.jj-rev-input,
   height: 7px;
   border-radius: 50%;
   flex: none;
-  background: var(--accent, var(--gold));
+  background: var(--accent);
 }
 .wb-reload-status.is-attention {
-  border-color: color-mix(in srgb, var(--err, #d9534f) 55%, var(--divider));
-  color: var(--err, #d9534f);
+  border-color: color-mix(in srgb, var(--error) 55%, var(--divider));
+  color: var(--error);
 }
 .wb-reload-status.is-attention .wb-reload-dot {
-  background: var(--err, #d9534f);
+  background: var(--error);
 }
 .wb-reload-status.is-waiting .wb-reload-dot {
-  background: var(--gold, #c99700);
+  background: var(--warning);
 }
 .wb-reload-popover {
   position: fixed;

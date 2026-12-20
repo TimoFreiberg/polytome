@@ -348,3 +348,66 @@ async fn core_reload_missing_fields_fails_truthfully_and_sets_needs_attention() 
     drop(core);
     sim.shutdown().await;
 }
+
+#[tokio::test]
+async fn core_reload_preserves_sse_needs_attention_and_serializes_concurrent_calls() {
+    let state = TempDir::new("race-state");
+    let data = TempDir::new("race-data");
+    let sim = start_sim_with_record(data.path(), "reload-race").await;
+
+    // HTTP POST /reload returns clean 200 OK, while SSE reload_completed carries an
+    // unknown outer field -> HTTP response must NOT clobber the stricter SSE NeedsAttention!
+    let mut outer_extra = BTreeMap::new();
+    outer_extra.insert("sse_only_unknown".to_string(), json!("Bearer secret-sse-val"));
+    sim.controller()
+        .set_reload_behavior(SimReloadBehavior::ImmediateOutcome(SimReloadOutcome {
+            facets_changed: true,
+            outer_event_extra_fields: outer_extra,
+            ..SimReloadOutcome::default()
+        }));
+
+    let core = Core::with_options(core_options(state.path(), data.path()))
+        .await
+        .expect("start core");
+    let key = format!("local:{}", sim.session_id());
+
+    let _ = expect_ok(
+        &core
+            .rpc(json!({ "type": "subscribe_session", "session_key": key }))
+            .await,
+    );
+
+    // Fire two concurrent reload_daemon calls (e.g. Settings + /daemon-reload double-trigger)
+    let (r1, r2) = tokio::join!(
+        core.rpc(json!({ "type": "reload_daemon", "session_key": key })),
+        core.rpc(json!({ "type": "reload_daemon", "session_key": key })),
+    );
+    let _ = expect_ok(&r1);
+    let _ = expect_ok(&r2);
+    assert_eq!(sim.controller().reload_count(), 2);
+
+    // Give SSE delivery a brief moment, then resubscribe and verify NeedsAttention was preserved
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = expect_ok(
+        &core
+            .rpc(json!({ "type": "unsubscribe_session", "session_key": key }))
+            .await,
+    );
+    let snap = expect_ok(
+        &core
+            .rpc(json!({ "type": "subscribe_session", "session_key": key }))
+            .await,
+    )
+    .clone();
+    assert_eq!(
+        snap["header"]["reload_status"]["phase"], "needs_attention",
+        "HTTP 200 must not clobber SSE-derived NeedsAttention: {snap}"
+    );
+    assert_eq!(
+        snap["header"]["reload_status"]["unknown_fields"],
+        json!(["sse_only_unknown"])
+    );
+
+    drop(core);
+    sim.shutdown().await;
+}

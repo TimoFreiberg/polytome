@@ -22,7 +22,8 @@ use pt_bridge::{
     ProjectCandidateEntry, PromptDisposition, ReloadDaemonResponse, RpcEnvelopeResult, RpcError,
     SandboxContentKind, SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse,
     SessionActivitySummary, SessionAttachedState, SessionCatalogState, SessionEvidenceResponse,
-    SessionHeaderState, SessionLifecycleState, SessionReloadStatus, SessionSearchEntry,
+    SessionHeaderState, SessionLifecycleState, SessionReloadPhase, SessionReloadStatus,
+    SessionSearchEntry,
     SessionSearchEntryKind, SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
     SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse, TerminalListResponse,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
@@ -524,6 +525,7 @@ impl Core {
             }),
             subscriptions: StdMutex::new(HashMap::new()),
             reload_states: StdMutex::new(HashMap::new()),
+            reload_locks: StdMutex::new(HashMap::new()),
             sandbox: SandboxState::new(sandbox_port),
             external_url_opener: StdMutex::new(None),
             folder_picker_override: StdMutex::new(None),
@@ -668,6 +670,7 @@ pub(crate) struct Inner {
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     reload_states: StdMutex<HashMap<String, SessionReloadStatus>>,
+    reload_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
     folder_picker_override: StdMutex<Option<PathBuf>>,
@@ -694,6 +697,17 @@ impl Inner {
             .lock()
             .ok()
             .and_then(|states| states.get(session_key).cloned())
+    }
+
+    pub(crate) fn reload_lock_for(&self, session_key: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .reload_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks
+            .entry(session_key.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
     }
 
     pub(crate) fn set_persisted_reload_status(
@@ -2384,6 +2398,9 @@ async fn reload_session_daemon(
     inner: &Arc<Inner>,
     session_key: &str,
 ) -> Result<ReloadDaemonResponse, RpcError> {
+    let reload_lock = inner.reload_lock_for(session_key);
+    let _reload_guard = reload_lock.lock().await;
+
     let connection = match connect_session(inner, session_key).await {
         Ok(conn) => conn,
         Err(err) => {
@@ -2401,6 +2418,10 @@ async fn reload_session_daemon(
         .lock()
         .ok()
         .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+    let event_seq_before = subscriber
+        .as_ref()
+        .map(SessionSubscriber::reload_event_seq)
+        .unwrap_or(0);
     let completed_seq_before = subscriber
         .as_ref()
         .map(SessionSubscriber::reload_completed_seq)
@@ -2416,22 +2437,57 @@ async fn reload_session_daemon(
                     diagnostic: diagnostic.clone(),
                 });
             }
-            let completed_during_request = subscriber
+            let sse_events_arrived = subscriber
+                .as_ref()
+                .map(|sub| sub.reload_event_seq() > event_seq_before)
+                .unwrap_or(false);
+            let sse_completed = subscriber
                 .as_ref()
                 .map(|sub| sub.reload_completed_seq() > completed_seq_before)
                 .unwrap_or(false);
-            if fetched.value.queued && fetched.diagnostics.is_empty() && completed_during_request {
-                if let Some(sub) = subscriber.as_ref() {
-                    inner.set_persisted_reload_status(session_key, sub.reload_status());
-                }
+            let current_sub_status = subscriber.as_ref().and_then(SessionSubscriber::reload_status);
+            let sse_needs_attention = sse_events_arrived
+                && matches!(
+                    current_sub_status.as_ref().map(|s| s.phase),
+                    Some(SessionReloadPhase::NeedsAttention)
+                );
+
+            let http_status = reload_status_from_response(&fetched.value, &[]);
+            let preserve_sse_status = (sse_needs_attention
+                && http_status.as_ref().map(|s| s.phase)
+                    != Some(SessionReloadPhase::NeedsAttention))
+                || (fetched.value.queued && fetched.diagnostics.is_empty() && sse_completed);
+            if preserve_sse_status {
+                inner.set_persisted_reload_status(session_key, current_sub_status);
             } else {
-                let next_status = reload_status_from_response(&fetched.value, &[]);
-                inner.update_session_reload_status(session_key, next_status);
+                inner.update_session_reload_status(session_key, http_status);
             }
             Ok(fetched.value)
         }
         Err(err) => {
-            inner.update_session_reload_status(session_key, Some(reload_status_from_error(&err)));
+            let sse_events_arrived = subscriber
+                .as_ref()
+                .map(|sub| sub.reload_event_seq() > event_seq_before)
+                .unwrap_or(false);
+            let sse_completed = subscriber
+                .as_ref()
+                .map(|sub| sub.reload_completed_seq() > completed_seq_before)
+                .unwrap_or(false);
+            let current_sub_status = subscriber.as_ref().and_then(SessionSubscriber::reload_status);
+            let sse_needs_attention = sse_events_arrived
+                && matches!(
+                    current_sub_status.as_ref().map(|s| s.phase),
+                    Some(SessionReloadPhase::NeedsAttention)
+                );
+
+            let http_status = reload_status_from_error(&err);
+            if http_status.phase == SessionReloadPhase::WaitingForIdle
+                && (sse_completed || sse_needs_attention)
+            {
+                inner.set_persisted_reload_status(session_key, current_sub_status);
+            } else {
+                inner.update_session_reload_status(session_key, Some(http_status));
+            }
             Err(client_error_to_rpc(err))
         }
     }

@@ -395,3 +395,160 @@ async fn reload_queued_with_auto_delay_emits_reload_completed() {
     sub.shutdown().await;
     sim.shutdown().await;
 }
+
+#[test]
+fn reload_redacts_authorization_bearer_and_basic_schemes() {
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let basic_b64 = "YWxpY2U6c3VwZXJzZWNyZXRwYXNzd29yZA==";
+
+    let r1 = sanitize_reload_text(&format!("upstream rejected Authorization: Bearer {jwt}"));
+    assert!(!r1.contains(jwt), "leaked JWT in Authorization: Bearer: {r1}");
+    assert!(r1.contains("<redacted>"), "expected redaction marker: {r1}");
+
+    let r2 = sanitize_reload_text(&format!("header Authorization=Bearer {jwt} failed"));
+    assert!(!r2.contains(jwt), "leaked JWT in Authorization=Bearer: {r2}");
+    assert!(r2.contains("<redacted>"), "expected redaction marker: {r2}");
+
+    let r3 = sanitize_reload_text(&format!("proxy failed Authorization: Basic {basic_b64}"));
+    assert!(!r3.contains(basic_b64), "leaked Basic b64: {r3}");
+    assert!(r3.contains("<redacted>"), "expected redaction marker: {r3}");
+}
+
+#[test]
+fn reload_envelope_level_unknown_fields_emit_redacted_diagnostic_and_needs_attention() {
+    use pt_bridge::UnknownWireDiagnostic;
+    use pt_client::SessionReducer;
+    use pt_wire::{
+        DaemonEvent, DaemonEventEnvelope, ReloadCompletedDaemonEvent, ReloadQueuedDaemonEvent,
+        WireStreamKind,
+    };
+
+    let mut reducer = SessionReducer::new(test_metadata("env-unknown"));
+
+    // 1. Envelope-level unknown field on reload_queued
+    let env_diag_queued = UnknownWireDiagnostic::unhandled_fields(
+        WireStreamKind::DaemonEvent,
+        Some("reload_queued".to_string()),
+        Some("2026-12-20T00:00:00Z".to_string()),
+        vec!["envelope_secret_field".to_string()],
+        r#"{"envelope_secret_field":"sk-topsecretvalue999"}"#.to_string(),
+    );
+    let queued_env = DaemonEventEnvelope {
+        seq: Some(1),
+        emitted_at: "2026-12-20T00:00:00Z".to_string(),
+        session_id: "env-unknown".to_string(),
+        event: DaemonEvent::ReloadQueued(ReloadQueuedDaemonEvent {
+            unknown_fields: BTreeMap::new(),
+        }),
+        unknown_fields: BTreeMap::new(),
+    };
+    let evs = reducer.apply_daemon_event(&queued_env, std::slice::from_ref(&env_diag_queued));
+    let unknown_ev = evs
+        .iter()
+        .find_map(|e| match e {
+            BridgeEvent::SessionUnknownWire { diagnostic, .. } => Some(diagnostic),
+            _ => None,
+        })
+        .expect("must emit redacted SessionUnknownWire for envelope diagnostic");
+    assert!(!unknown_ev.raw_json.contains("sk-topsecretvalue999"));
+    assert!(unknown_ev
+        .unhandled_field_paths
+        .contains(&"envelope_secret_field".to_string()));
+    let st = reducer.reload_status().expect("needs_attention status");
+    assert_eq!(st.phase, SessionReloadPhase::NeedsAttention);
+    assert!(st.unknown_fields.contains(&"envelope_secret_field".to_string()));
+
+    // 2. Envelope-level unknown field on reload_completed with otherwise clean response
+    let env_diag_completed = UnknownWireDiagnostic::unhandled_fields(
+        WireStreamKind::DaemonEvent,
+        Some("reload_completed".to_string()),
+        Some("2026-12-20T00:00:01Z".to_string()),
+        vec!["envelope_trace_token".to_string()],
+        r#"{"envelope_trace_token":"Bearer secret-jwt-123"}"#.to_string(),
+    );
+    let completed_env = DaemonEventEnvelope {
+        seq: Some(2),
+        emitted_at: "2026-12-20T00:00:01Z".to_string(),
+        session_id: "env-unknown".to_string(),
+        event: DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
+            response: json!({
+                "queued": false,
+                "facets_changed": true,
+                "hooks_changed": false,
+                "permissions_changed": false,
+                "context_files_reloaded": false
+            }),
+            unknown_fields: BTreeMap::new(),
+        }),
+        unknown_fields: BTreeMap::new(),
+    };
+    let evs2 =
+        reducer.apply_daemon_event(&completed_env, std::slice::from_ref(&env_diag_completed));
+    let unknown_ev2 = evs2
+        .iter()
+        .find_map(|e| match e {
+            BridgeEvent::SessionUnknownWire { diagnostic, .. } => Some(diagnostic),
+            _ => None,
+        })
+        .expect("must emit redacted SessionUnknownWire for reload_completed envelope diagnostic");
+    assert!(!unknown_ev2.raw_json.contains("secret-jwt-123"));
+    let st2 = reducer
+        .reload_status()
+        .expect("must NOT clear reload_status when envelope had unknown fields");
+    assert_eq!(st2.phase, SessionReloadPhase::NeedsAttention);
+    assert!(st2.unknown_fields.contains(&"envelope_trace_token".to_string()));
+}
+
+#[tokio::test]
+async fn reload_epoch_change_clears_stale_waiting_status() {
+    let sim = SimDaemon::start(SimConfig::default())
+        .await
+        .expect("start sim");
+    sim.controller().set_reload_behavior(SimReloadBehavior::Queued {
+        delay_ms: None,
+        completion: SimReloadOutcome::default(),
+        queued_extra_fields: BTreeMap::new(),
+    });
+
+    let client = Arc::new(DaemonClient::new(
+        sim.base_url(),
+        ZeroizingToken::new(sim.token().to_string()),
+    ));
+    let mut sub = start_subscription(
+        client.clone(),
+        test_metadata(sim.session_id()),
+        SessionSubscriberConfig::default(),
+    )
+    .await
+    .expect("subscribe");
+    let _ = sub.drain_events();
+
+    let _ = client.reload_daemon().await.expect("queued reload");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(BridgeEvent::SessionHeaderUpdated { header, .. }) = sub.next_event().await {
+                if header.reload_status.as_ref().map(|s| s.phase)
+                    == Some(SessionReloadPhase::WaitingForIdle)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("waiting_for_idle observed");
+
+    // Simulate daemon restart (new daemon_epoch) and resync
+    sim.controller().set_daemon_epoch("restarted-epoch-2");
+    sub.subscriber()
+        .resync(pt_bridge::SnapshotReplaceReason::Resync)
+        .await
+        .expect("resync");
+    assert!(
+        sub.subscriber().reload_status().is_none(),
+        "stale WaitingForIdle status must clear on daemon epoch change"
+    );
+
+    sub.shutdown().await;
+    sim.shutdown().await;
+}

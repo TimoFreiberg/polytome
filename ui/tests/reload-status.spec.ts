@@ -296,14 +296,26 @@ test("Settings reload and /daemon-reload both drive the single session-header st
   await expect(statusBtn).toHaveAttribute("data-reload-phase", "waiting_for_idle");
   await expect(statusBtn).toContainText("Waiting for idle");
 
-  // Activating via click opens details popover without claiming credentials refreshed
+  // Activating via click opens details popover inside .shell with themed opaque background
   await statusBtn.click();
   const popover = page.locator("[data-reload-status-popover]");
   await expect(popover).toBeVisible();
+  const themeCheck = await popover.evaluate((el) => {
+    const bg = getComputedStyle(el).backgroundColor;
+    return {
+      inShell: !!el.closest(".shell"),
+      bg,
+    };
+  });
+  expect(themeCheck.inShell).toBe(true);
+  expect(themeCheck.bg).not.toBe("rgba(0, 0, 0, 0)");
+  expect(themeCheck.bg).not.toBe("transparent");
   await expect(popover).toContainText("Waiting for idle");
   await expect(popover).toContainText("does not rotate live credentials");
   await expect(popover).not.toContainText(/credentials refreshed/i);
   await expect(popover.locator("[data-reload-retry]")).toHaveCount(0);
+  // Initial focus moves to Close button when Retry is absent
+  await expect(popover.locator(".wb-reload-close")).toBeFocused();
 
   // Confirmed reload_completed clears the indicator completely
   h.setReloadStatus("local:sess-a", null);
@@ -390,18 +402,20 @@ test("Config needs attention shows details on keyboard Enter, persists across se
   await expect(statusBtn).toHaveAttribute("data-reload-phase", "needs_attention");
   await expect(statusBtn).toContainText("Config needs attention");
 
-  // Activate via keyboard Enter
+  // Activate via keyboard Enter -> focus moves into popover (Retry button)
   await statusBtn.focus();
   await page.keyboard.press("Enter");
   const popover = page.locator("[data-reload-status-popover]");
   await expect(popover).toBeVisible();
+  await expect(popover.locator("[data-reload-retry]")).toBeFocused();
   await expect(popover).toContainText("providers");
   await expect(popover).toContainText("Bearer <redacted>");
   await expect(popover).toContainText("future_flag");
   await expect(popover).toContainText("does not rotate live credentials");
 
-  // Click Retry -> invokes the same reload_daemon coordinator
+  // Click Retry -> invokes the same reload_daemon coordinator and restores focus to trigger
   await popover.locator("[data-reload-retry]").click();
+  await expect(statusBtn).toBeFocused();
   await expect.poll(() => h.reloadCalls.length).toBe(2);
   await expect(statusBtn).toHaveAttribute("data-reload-phase", "reloading");
 
