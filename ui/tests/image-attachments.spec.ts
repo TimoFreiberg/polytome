@@ -1247,9 +1247,20 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
   await expect(notice).toContainText("fake.jpg");
   await expect(notice).toContainText("mismatched.jpg");
 
-  // 5. SVG namespace & renderability validation: reject missing/wrong namespace SVGs
-  // while keeping valid namespaced SVG in the same batch.
+  // 5. SVG namespace, strict UTF-8, and renderability validation: reject missing/wrong
+  // namespace SVGs and namespaced SVGs containing invalid UTF-8 byte 0xFF while keeping
+  // the valid sibling SVG renderable.
   await page.evaluate(() => {
+    const encoder = new TextEncoder();
+    const prefix = encoder.encode(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><text>',
+    );
+    const suffix = encoder.encode("</text></svg>");
+    const invalidUtf8Svg = new Uint8Array(prefix.length + 1 + suffix.length);
+    invalidUtf8Svg.set(prefix, 0);
+    invalidUtf8Svg[prefix.length] = 0xff;
+    invalidUtf8Svg.set(suffix, prefix.length + 1);
+
     const input = document.querySelector<HTMLInputElement>(
       '.compose input[type="file"]',
     )!;
@@ -1269,15 +1280,22 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
         type: "image/svg+xml",
       }),
     );
+    dt.items.add(
+      new File([invalidUtf8Svg], "bad-utf8.svg", { type: "image/svg+xml" }),
+    );
     input.files = dt.files;
     input.dispatchEvent(new Event("change", { bubbles: true }));
   });
 
   await expect(thumbs).toHaveCount(3);
-  await expect(thumbs.nth(2).locator("img")).toHaveAttribute(
-    "src",
-    /^data:image\/svg\+xml;base64,/,
-  );
+  const svgImg = thumbs.nth(2).locator("img");
+  await expect(svgImg).toHaveAttribute("src", /^data:image\/svg\+xml;base64,/);
+  await expect
+    .poll(() =>
+      svgImg.evaluate((el) => (el as HTMLImageElement).naturalWidth > 0),
+    )
+    .toBe(true);
   await expect(notice).toContainText("missing-ns.svg");
   await expect(notice).toContainText("wrong-ns.svg");
+  await expect(notice).toContainText("bad-utf8.svg");
 });

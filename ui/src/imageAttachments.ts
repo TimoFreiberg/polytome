@@ -289,9 +289,9 @@ function isValidSvgText(text: string): boolean {
   );
 }
 
-async function verifySvgRenderable(svgText: string): Promise<void> {
+async function verifySvgRenderable(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
   if (typeof Image === "undefined" || typeof URL === "undefined") return;
-  const blob = new Blob([svgText], { type: "image/svg+xml" });
+  const blob = new Blob([bytes], { type: "image/svg+xml" });
   const url = URL.createObjectURL(blob);
   try {
     await new Promise<void>((resolve, reject) => {
@@ -422,23 +422,29 @@ export async function prepareImageAttachment(file: File): Promise<DraftImage> {
     throw new Error(formatCorruptImageMessage(file));
   }
 
-  // Vector SVGs are validated as namespaced, renderable SVG markup and not rasterized.
+  // Vector SVGs are validated as strict UTF-8, namespaced, renderable SVG bytes and not rasterized.
   if (mediaType === "image/svg+xml") {
     if (file.size > MAX_IMAGE_BYTES) {
       throw new Error("Image exceeds 4 MB limit.");
     }
-    const text = await file.text();
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw new Error(formatCorruptImageMessage(file));
+    }
     if (!isValidSvgText(text)) {
       throw new Error(formatCorruptImageMessage(file));
     }
     try {
-      await verifySvgRenderable(text);
+      await verifySvgRenderable(bytes);
     } catch {
       throw new Error(formatCorruptImageMessage(file));
     }
     return {
       media_type: mediaType,
-      data_base64: await blobToBase64(file),
+      data_base64: await blobToBase64(new Blob([bytes], { type: mediaType })),
     };
   }
 
