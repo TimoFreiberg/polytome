@@ -277,10 +277,6 @@ export function TooltipHost(props: {
     records: MutationRecord[],
   ) {
     if (target !== observedTarget || records.length === 0) return;
-    if (!target.isConnected) {
-      dismiss(false);
-      return;
-    }
 
     let titleMutated = false;
     let tooltipAttrMutated = false;
@@ -293,7 +289,6 @@ export function TooltipHost(props: {
         tooltipAttrMutated = true;
       }
     }
-    if (!titleMutated && !tooltipAttrMutated) return;
 
     if (titleMutated) {
       const hasAuthorTitle = target.hasAttribute("title");
@@ -315,6 +310,13 @@ export function TooltipHost(props: {
         }
       }
     }
+
+    if (!target.isConnected) {
+      dismiss(false);
+      return;
+    }
+
+    if (!titleMutated && !tooltipAttrMutated) return;
 
     const next = readTooltipContent(target);
     if (!next) {

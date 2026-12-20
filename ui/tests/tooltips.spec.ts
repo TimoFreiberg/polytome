@@ -916,4 +916,168 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
       document.getElementById("pt-title-remove")?.remove(),
     );
   });
+
+  test("synchronous title clear/removal + DOM removal while pending or open does not reinstate stale title on reinsertion", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    const tooltip = p.locator("[data-pt-tooltip]");
+
+    // Helper to create a button in the DOM and store a reference on window.
+    async function mountBtn(id: string, title: string, desc: string) {
+      await p.evaluate(
+        ({ id, title, desc }) => {
+          const btn = document.createElement("button");
+          btn.id = id;
+          btn.textContent = id;
+          btn.setAttribute("title", title);
+          btn.setAttribute("aria-describedby", desc);
+          btn.style.position = "fixed";
+          btn.style.left = "420px";
+          btn.style.top = "260px";
+          btn.style.zIndex = "9999";
+          document.body.appendChild(btn);
+          (window as unknown as Record<string, HTMLElement>)[`__${id}`] = btn;
+        },
+        { id, title, desc },
+      );
+    }
+
+    // 1. Open: synchronous el.title = ""; el.remove(); then reinsert.
+    await mountBtn("pt-sync-open-clear", "Stale open clear", "keep-1");
+    await p.locator("#pt-sync-open-clear").hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+
+    await p.evaluate(() => {
+      const btn = (window as unknown as Record<string, HTMLElement>)
+        .__pt_sync_open_clear ??
+        document.getElementById("pt-sync-open-clear")!;
+      btn.title = "";
+      btn.remove();
+    });
+    await expect(tooltip).toHaveCount(0);
+
+    // Reinsert into DOM and verify stale title was NOT reinstated.
+    await p.evaluate(() => {
+      const btn = (window as unknown as Record<string, HTMLElement>)[
+        "__pt-sync-open-clear"
+      ];
+      document.body.appendChild(btn);
+    });
+    const openClearBtn = p.locator("#pt-sync-open-clear");
+    await expect(openClearBtn).toHaveAttribute("title", "");
+    expect(await openClearBtn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(openClearBtn).toHaveAttribute("aria-describedby", "keep-1");
+    await p.evaluate(() => {
+      document.getElementById("pt-sync-open-clear")?.remove();
+      delete (window as unknown as Record<string, unknown>)[
+        "__pt-sync-open-clear"
+      ];
+    });
+
+    // Wait past warm window before pending test.
+    await p.mouse.move(640, 420);
+    await p.waitForTimeout(350);
+
+    // 2. Pending: synchronous el.title = ""; el.remove(); then reinsert.
+    await mountBtn("pt-sync-pend-clear", "Stale pending clear", "keep-2");
+    await p.locator("#pt-sync-pend-clear").hover();
+    await p.waitForTimeout(40);
+    await expect(tooltip).toHaveCount(0);
+
+    await p.evaluate(() => {
+      const btn = document.getElementById("pt-sync-pend-clear")!;
+      btn.title = "";
+      btn.remove();
+    });
+    await p.waitForTimeout(250);
+    await expect(tooltip).toHaveCount(0);
+
+    await p.evaluate(() => {
+      const btn = (window as unknown as Record<string, HTMLElement>)[
+        "__pt-sync-pend-clear"
+      ];
+      document.body.appendChild(btn);
+    });
+    const pendClearBtn = p.locator("#pt-sync-pend-clear");
+    await expect(pendClearBtn).toHaveAttribute("title", "");
+    expect(await pendClearBtn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(pendClearBtn).toHaveAttribute("aria-describedby", "keep-2");
+    await p.evaluate(() => {
+      document.getElementById("pt-sync-pend-clear")?.remove();
+      delete (window as unknown as Record<string, unknown>)[
+        "__pt-sync-pend-clear"
+      ];
+    });
+
+    // 3. Open: synchronous el.removeAttribute("title"); el.remove(); then reinsert.
+    await p.mouse.move(640, 420);
+    await p.waitForTimeout(350);
+    await mountBtn("pt-sync-open-rm", "Stale open remove", "keep-3");
+    await p.locator("#pt-sync-open-rm").hover();
+    await expect(tooltip).toBeVisible({ timeout: 500 });
+
+    await p.evaluate(() => {
+      const btn = document.getElementById("pt-sync-open-rm")!;
+      btn.removeAttribute("title");
+      btn.remove();
+    });
+    await expect(tooltip).toHaveCount(0);
+
+    await p.evaluate(() => {
+      const btn = (window as unknown as Record<string, HTMLElement>)[
+        "__pt-sync-open-rm"
+      ];
+      document.body.appendChild(btn);
+    });
+    const openRmBtn = p.locator("#pt-sync-open-rm");
+    expect(await openRmBtn.getAttribute("title")).toBeNull();
+    expect(await openRmBtn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(openRmBtn).toHaveAttribute("aria-describedby", "keep-3");
+    await p.evaluate(() => {
+      document.getElementById("pt-sync-open-rm")?.remove();
+      delete (window as unknown as Record<string, unknown>)[
+        "__pt-sync-open-rm"
+      ];
+    });
+
+    // 4. Pending: synchronous el.removeAttribute("title"); el.remove(); then reinsert.
+    await p.mouse.move(640, 420);
+    await p.waitForTimeout(350);
+    await mountBtn("pt-sync-pend-rm", "Stale pending remove", "keep-4");
+    await p.locator("#pt-sync-pend-rm").hover();
+    await p.waitForTimeout(40);
+    await expect(tooltip).toHaveCount(0);
+
+    await p.evaluate(() => {
+      const btn = document.getElementById("pt-sync-pend-rm")!;
+      btn.removeAttribute("title");
+      btn.remove();
+    });
+    await p.waitForTimeout(250);
+    await expect(tooltip).toHaveCount(0);
+
+    await p.evaluate(() => {
+      const btn = (window as unknown as Record<string, HTMLElement>)[
+        "__pt-sync-pend-rm"
+      ];
+      document.body.appendChild(btn);
+    });
+    const pendRmBtn = p.locator("#pt-sync-pend-rm");
+    expect(await pendRmBtn.getAttribute("title")).toBeNull();
+    expect(await pendRmBtn.getAttribute("data-pt-title-stash")).toBeNull();
+    await expect(pendRmBtn).toHaveAttribute("aria-describedby", "keep-4");
+    await p.evaluate(() => {
+      document.getElementById("pt-sync-pend-rm")?.remove();
+      delete (window as unknown as Record<string, unknown>)[
+        "__pt-sync-pend-rm"
+      ];
+    });
+  });
 });
