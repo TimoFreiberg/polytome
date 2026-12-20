@@ -496,3 +496,326 @@ test("N5: real pt-sim-fixture session populates OverviewPopover groups and opens
     await rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("FR 7–10 Search: RightSidebar seeds CommandPalette with trimmed one-time query on Enter/click, ignores blank whitespace, allows edits, and does not persist to shortcut open", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const historyQueries: string[] = [];
+  const textSearchQueries: string[] = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:search-seed",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "search-seed",
+              title: "Seeded Search Session",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Seeded Search Session",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: { jobs: [], artifacts: [], surfaces: [], flags: [], todos: [] },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "fs_catalog") {
+        data = {
+          entries: [
+            { rel_path: "src/needle.ts", size: 120 },
+            { rel_path: "src/needle-two.ts", size: 140 },
+            { rel_path: "src/alpha-file.ts", size: 100 },
+          ],
+        };
+      } else if (req.type === "list_historical_sessions") {
+        historyQueries.push(String(req.query ?? ""));
+        data = { entries: [] };
+      } else if (req.type === "search_conversations") {
+        textSearchQueries.push(String(req.query ?? ""));
+        data = { hits: [], warnings: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Seeded Search Session" })).toBeVisible();
+
+  await p.locator("[data-toggle-drawer]").click();
+  const rsSearch = p.locator("[data-rs-empty-search]");
+  await expect(rsSearch).toBeVisible();
+
+  const paletteInput = p.locator("[data-palette-input]");
+
+  // 1. Enter with leading/trailing whitespace seeds trimmed query before initial search, and allows edits.
+  await rsSearch.fill("  needle  ");
+  await rsSearch.press("Enter");
+  await expect(paletteInput).toBeVisible();
+  await expect(paletteInput).toHaveValue("needle");
+  await expect.poll(() => historyQueries.length).toBeGreaterThan(0);
+  expect(historyQueries[0]).toBe("needle");
+  await expect.poll(() => textSearchQueries.length).toBeGreaterThan(0);
+  expect(textSearchQueries[0]).toBe("needle");
+  await expect(p.locator('[data-palette-item="file:src/needle.ts"]')).toBeVisible();
+  await expect(p.locator('[data-palette-item="file:src/alpha-file.ts"]')).toHaveCount(0);
+
+  // Subsequent edits in the palette work normally.
+  await paletteInput.fill("needle-two");
+  await expect(paletteInput).toHaveValue("needle-two");
+  await expect(p.locator('[data-palette-item="file:src/needle-two.ts"]')).toBeVisible();
+  await expect(p.locator('[data-palette-item="file:src/needle.ts"]')).toHaveCount(0);
+
+  await p.keyboard.press("Escape");
+  await expect(paletteInput).toHaveCount(0);
+
+  // 2. Click on "Search … in command palette…" with whitespace seeds trimmed query.
+  const histBeforeClick = historyQueries.length;
+  await rsSearch.fill("  alpha-file  ");
+  const paletteAction = p.locator('[data-rs-action="palette"]');
+  await expect(paletteAction).toContainText("Search “alpha-file” in command palette");
+  await paletteAction.click();
+  await expect(paletteInput).toBeVisible();
+  await expect(paletteInput).toHaveValue("alpha-file");
+  await expect.poll(() => historyQueries.length).toBeGreaterThan(histBeforeClick);
+  expect(historyQueries[histBeforeClick]).toBe("alpha-file");
+  await expect(p.locator('[data-palette-item="file:src/alpha-file.ts"]')).toBeVisible();
+  await expect(p.locator('[data-palette-item="file:src/needle.ts"]')).toHaveCount(0);
+
+  await p.keyboard.press("Escape");
+  await expect(paletteInput).toHaveCount(0);
+
+  // 3. Subsequent unseeded shortcut opening (⌘K) does NOT retain the previous seeded query.
+  const histBeforeShortcut = historyQueries.length;
+  await p.keyboard.press("Meta+k");
+  await expect(paletteInput).toBeVisible();
+  await expect(paletteInput).toHaveValue("");
+  await expect.poll(() => historyQueries.length).toBeGreaterThan(histBeforeShortcut);
+  expect(historyQueries[histBeforeShortcut]).toBe("");
+
+  await p.keyboard.press("Escape");
+  await expect(paletteInput).toHaveCount(0);
+
+  // 4. Blank whitespace does not show palette action or seed junk when opening search from menu.
+  const histBeforeBlank = historyQueries.length;
+  await rsSearch.fill("   ");
+  await expect(p.locator('[data-rs-action="palette"]')).toHaveCount(0);
+  await p.locator("[data-rs-empty-menu]").click();
+  await p.locator("[data-rs-empty-menu-search]").click();
+  await expect(paletteInput).toBeVisible();
+  await expect(paletteInput).toHaveValue("");
+  await expect.poll(() => historyQueries.length).toBeGreaterThan(histBeforeBlank);
+  expect(historyQueries[histBeforeBlank]).toBe("");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("FR 7–10 OverviewPopover: relativizes only at project directory boundary (with trailing slash) and preserves absolute external paths", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const fsReadPaths: string[] = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:path-id",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "path-id",
+              title: "Path Identity",
+              project_path: "/repo/",
+              project_name: "repo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Path Identity",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/",
+            project_cwd: "/repo/",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [],
+            artifacts: [],
+            surfaces: [],
+            flags: [{ path: "repo2/a", mode: "" }],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = {
+          session_key: req.session_key,
+          entries: [
+            { call_id: "r1", turn_index: 0, kind: "read", abs_path: "/repo/a" },
+            { call_id: "r2", turn_index: 0, kind: "read", abs_path: "/repo2/a" },
+          ],
+        };
+      } else if (req.type === "fs_read") {
+        fsReadPaths.push(String(req.rel_path));
+        data = {
+          rel_path: req.rel_path,
+          content: `content of ${req.rel_path}\n`,
+          sha256: "abc",
+          size: 24,
+          truncated: false,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Path Identity" })).toBeVisible();
+
+  const trigger = p.locator("[data-overview-trigger]");
+  await trigger.click();
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+
+  // All three items (/repo/a -> a, /repo2/a -> /repo2/a, relative repo2/a -> repo2/a) must be distinct.
+  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("3");
+
+  const inRepoRow = popover.locator('[data-overview-item="file:read:a"]');
+  const externalAbsRow = popover.locator('[data-overview-item="file:read:/repo2/a"]');
+  const relativeSiblingRow = popover.locator('[data-overview-item="file:flag:repo2/a"]');
+
+  await expect(inRepoRow).toBeVisible();
+  await expect(inRepoRow.locator(".overview-badge")).toHaveText("a");
+
+  await expect(externalAbsRow).toBeVisible();
+  await expect(externalAbsRow.locator(".overview-badge")).toHaveText("/repo2/a");
+
+  await expect(relativeSiblingRow).toBeVisible();
+  await expect(relativeSiblingRow.locator(".overview-badge")).toHaveText("repo2/a");
+
+  // Open each target and verify distinct pane IDs and fs_read targets.
+  await inRepoRow.click();
+  await expect(p.locator('[data-pane="fs:a"]')).toBeVisible();
+
+  await trigger.click();
+  await popover.locator('[data-overview-item="file:read:/repo2/a"]').click();
+  await expect(p.locator('[data-pane="fs:/repo2/a"]')).toBeVisible();
+
+  await trigger.click();
+  await popover.locator('[data-overview-item="file:flag:repo2/a"]').click();
+  await expect(p.locator('[data-pane="fs:repo2/a"]')).toBeVisible();
+
+  await expect.poll(() => fsReadPaths).toEqual(["a", "/repo2/a", "repo2/a"]);
+  expect(pageErrors).toEqual([]);
+});

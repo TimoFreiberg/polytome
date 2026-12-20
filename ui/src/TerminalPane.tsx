@@ -8,9 +8,15 @@ import {
   type Setter,
 } from "solid-js";
 import { RotateCw, TerminalSquare } from "lucide-solid";
-import type { SessionViewSnapshot, StreamFrame } from "./bridge-contract";
+import type {
+  SessionViewSnapshot,
+  SessionWorkbenchState,
+  StreamFrame,
+  WorkbenchLayout,
+} from "./bridge-contract";
 import type { Live } from "./live";
-import type { Pane } from "./model";
+import { local, persist, type Pane } from "./model";
+import { MAX_CLOSED_TABS, normalizeWorkbenchState } from "./RightSidebar";
 import {
   decodeStreamBytes,
   subscribeStream,
@@ -50,8 +56,8 @@ interface SessionTerminalEntry {
   setClipboardNotice: Setter<string>;
   clipboardTimer: ReturnType<typeof setTimeout> | null;
   streamSub: StreamSubscription | null;
-  onClose: (() => void) | null;
   generation: number;
+  exitHandled: boolean;
   client: Live;
   disposeRoot: () => void;
 }
@@ -59,26 +65,111 @@ interface SessionTerminalEntry {
 type TerminalViewportEl = HTMLDivElement & { __ptGetTerminalText?: () => string };
 
 const sessionTerminals = new Map<string, SessionTerminalEntry>();
+const workbenchTerminalExitHandlers = new Map<string, () => void>();
+const explicitOpenSessions = new Set<string>();
 
-export function disposeSessionTerminal(sessionKey: string, rpc?: Rpc) {
+export function registerWorkbenchTerminalExitHandler(
+  sessionKey: string,
+  handler: () => void,
+): () => void {
+  workbenchTerminalExitHandlers.set(sessionKey, handler);
+  return () => {
+    if (workbenchTerminalExitHandlers.get(sessionKey) === handler) {
+      workbenchTerminalExitHandlers.delete(sessionKey);
+    }
+  };
+}
+
+export function markTerminalExplicitOpen(sessionKey: string) {
+  explicitOpenSessions.add(sessionKey);
+}
+
+function removeTerminalTabFromPersistedWorkbench(
+  sessionKey: string,
+  client?: Pick<Live, "putStore">,
+) {
+  const storageKey = "workbench:" + sessionKey;
+  const raw = local<unknown>(storageKey, null);
+  if (!raw) return;
+  const state = normalizeWorkbenchState(raw);
+  const idx = state.tabs.findIndex(
+    (t) => t.id === "terminal" || t.kind === "terminal",
+  );
+  if (idx < 0) return;
+  const closing = state.tabs[idx]!;
+  const nextTabs = state.tabs.filter((_, i) => i !== idx);
+  const nextClosed = [
+    ...(state.closed_tabs ?? []).filter((t) => t.id !== closing.id),
+    {
+      id: closing.id,
+      kind: closing.kind,
+      title: closing.title,
+      scroll_top: closing.scroll_top ?? 0,
+      closed_index: idx,
+    },
+  ].slice(-MAX_CLOSED_TABS);
+  let nextActive = state.active_tab_id;
+  let nextLayout: WorkbenchLayout =
+    state.layout ?? (state.open ? "split" : "hidden");
+  if (nextTabs.length === 0) {
+    nextActive = null;
+    nextLayout = "hidden";
+  } else if (nextActive === closing.id) {
+    const fallback = nextTabs[Math.max(0, idx - 1)] ?? nextTabs[0];
+    nextActive = fallback?.id ?? null;
+  }
+  const nextSnap: SessionWorkbenchState = {
+    open: nextLayout !== "hidden",
+    layout: nextLayout,
+    active_tab_id: nextActive,
+    ...(state.split_width !== undefined
+      ? { split_width: state.split_width }
+      : {}),
+    tabs: nextTabs,
+    closed_tabs: nextClosed,
+  };
+  persist(storageKey, nextSnap);
+  void client?.putStore?.("workbench_tabs", sessionKey, nextSnap).catch(() => {});
+}
+
+function notifyTerminalExited(sessionKey: string, client?: Pick<Live, "putStore">) {
+  explicitOpenSessions.delete(sessionKey);
+  const mountedHandler = workbenchTerminalExitHandlers.get(sessionKey);
+  if (mountedHandler) {
+    mountedHandler();
+    return;
+  }
+  removeTerminalTabFromPersistedWorkbench(sessionKey, client);
+}
+
+export function disposeSessionTerminal(
+  sessionKey: string,
+  rpc?: Rpc,
+  opts?: { closeTab?: boolean; client?: Pick<Live, "putStore"> },
+) {
+  explicitOpenSessions.delete(sessionKey);
   const entry = sessionTerminals.get(sessionKey);
-  if (!entry) return;
-  sessionTerminals.delete(sessionKey);
-  entry.generation += 1;
-  entry.streamSub?.unsubscribe();
-  entry.streamSub = null;
-  if (entry.clipboardTimer) {
-    clearTimeout(entry.clipboardTimer);
-    entry.clipboardTimer = null;
+  if (entry) {
+    sessionTerminals.delete(sessionKey);
+    entry.generation += 1;
+    entry.streamSub?.unsubscribe();
+    entry.streamSub = null;
+    if (entry.clipboardTimer) {
+      clearTimeout(entry.clipboardTimer);
+      entry.clipboardTimer = null;
+    }
+    const tid = entry.terminalId();
+    entry.setTerminalId(null);
+    if (tid) {
+      const call = rpc ?? entry.client.call;
+      void call({ type: "terminal_close", terminal_id: tid }).catch(() => {});
+    }
+    entry.handle.dispose();
+    entry.disposeRoot();
   }
-  const tid = entry.terminalId();
-  entry.setTerminalId(null);
-  if (tid) {
-    const call = rpc ?? entry.client.call;
-    void call({ type: "terminal_close", terminal_id: tid }).catch(() => {});
+  if (opts?.closeTab) {
+    notifyTerminalExited(sessionKey, opts.client ?? entry?.client);
   }
-  entry.handle.dispose();
-  entry.disposeRoot();
 }
 
 export function pruneSessionTerminals(retainedKeys: Set<string>, rpc?: Rpc) {
@@ -124,7 +215,7 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
       errorDetail, setErrorDetail,
       overflowDropped, setOverflowDropped, clipboardNotice, setClipboardNotice,
       clipboardTimer: null,
-      streamSub: null, onClose: null, generation: 0, client, disposeRoot,
+      streamSub: null, generation: 0, exitHandled: false, client, disposeRoot,
     };
     handle.onClipboardError((message) => {
       if (created.clipboardTimer) clearTimeout(created.clipboardTimer);
@@ -154,24 +245,76 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
   return entry;
 }
 
-function closeTerminalOnExit(entry: SessionTerminalEntry) {
-  entry.streamSub = null;
+function handleTerminalExit(
+  entry: SessionTerminalEntry,
+  expectedTerminalId: string,
+  expectedGen: number,
+) {
+  if (sessionTerminals.get(entry.sessionKey) !== entry) return;
+  if (entry.generation !== expectedGen) return;
+  if (entry.terminalId() !== expectedTerminalId) return;
+  if (entry.exitHandled) return;
+  entry.exitHandled = true;
+  const sessionKey = entry.sessionKey;
+  const client = entry.client;
   entry.setTerminalId(null);
-  const onClose = entry.onClose;
-  entry.onClose = null;
-  disposeSessionTerminal(entry.sessionKey);
-  onClose?.();
+  disposeSessionTerminal(sessionKey);
+  notifyTerminalExited(sessionKey, client);
 }
 
-function applyTerminalFrame(entry: SessionTerminalEntry, gen: number, frame: StreamFrame) {
-  if (entry.generation !== gen) return;
+function applyTerminalFrame(
+  entry: SessionTerminalEntry,
+  expectedTerminalId: string,
+  gen: number,
+  frame: StreamFrame,
+) {
+  if (
+    sessionTerminals.get(entry.sessionKey) !== entry ||
+    entry.generation !== gen ||
+    entry.terminalId() !== expectedTerminalId
+  ) {
+    return;
+  }
   if (frame.kind === "bytes") {
     entry.handle.write(decodeStreamBytes(frame.data_base64));
   } else if (frame.kind === "overflow") {
     entry.setOverflowDropped((prev) => prev + frame.dropped);
   } else if (frame.kind === "closed") {
-    closeTerminalOnExit(entry);
+    handleTerminalExit(entry, expectedTerminalId, gen);
   }
+}
+
+export async function reconcileTerminalsOnReconnect(rpc: Rpc): Promise<void> {
+  const snapshot = [...sessionTerminals.entries()];
+  await Promise.all(
+    snapshot.map(async ([sessionKey, entry]) => {
+      if (entry.status() !== "running") return;
+      const expectedGen = entry.generation;
+      const expectedTid = entry.terminalId();
+      if (!expectedTid) return;
+      try {
+        const listed = await rpc({
+          type: "terminal_list",
+          session_key: sessionKey,
+        });
+        if (
+          sessionTerminals.get(sessionKey) !== entry ||
+          entry.generation !== expectedGen ||
+          entry.terminalId() !== expectedTid
+        ) {
+          return;
+        }
+        const stillAlive = listed.terminals.some(
+          (t) => t.terminal_id === expectedTid && t.alive,
+        );
+        if (!stillAlive) {
+          handleTerminalExit(entry, expectedTid, expectedGen);
+        }
+      } catch {
+        // Ignore transient reconnect errors; authoritative state will be rechecked on next reconnect or attach.
+      }
+    }),
+  );
 }
 
 function syncTerminalSize(
@@ -197,9 +340,11 @@ function syncTerminalSize(
 
 async function startTerminal(
   entry: SessionTerminalEntry,
-  opts?: { clearBuffer?: boolean; attachExisting?: boolean },
+  opts?: { clearBuffer?: boolean; attachExisting?: boolean; spawnIfMissing?: boolean },
 ) {
+  const spawnIfMissing = opts?.spawnIfMissing ?? true;
   const gen = ++entry.generation;
+  entry.exitHandled = false;
   const prevId = entry.terminalId();
   entry.streamSub?.unsubscribe();
   entry.streamSub = null;
@@ -221,14 +366,14 @@ async function startTerminal(
         type: "terminal_list",
         session_key: entry.sessionKey,
       });
-      if (entry.generation !== gen) return;
+      if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
       const existing = [...listed.terminals].reverse().find((t) => t.alive);
       if (existing) {
         let buffering = true;
         let minLiveSeq = 0;
         const buffered: StreamFrame[] = [];
         const sub = subscribeStream(existing.stream_name, (frame) => {
-          if (entry.generation !== gen) return;
+          if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
           if (buffering) {
             buffered.push(frame);
           } else {
@@ -238,14 +383,14 @@ async function startTerminal(
             ) {
               return;
             }
-            applyTerminalFrame(entry, gen, frame);
+            applyTerminalFrame(entry, existing.terminal_id, gen, frame);
           }
         });
         entry.streamSub = sub;
         try {
           if (sub.ready) {
             await sub.ready;
-            if (entry.generation !== gen) {
+            if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) {
               sub.unsubscribe();
               if (entry.streamSub === sub) entry.streamSub = null;
               return;
@@ -255,7 +400,7 @@ async function startTerminal(
             type: "terminal_attach",
             terminal_id: existing.terminal_id,
           });
-          if (entry.generation !== gen) {
+          if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) {
             sub.unsubscribe();
             if (entry.streamSub === sub) entry.streamSub = null;
             return;
@@ -279,9 +424,13 @@ async function startTerminal(
               ) {
                 continue;
               }
-              applyTerminalFrame(entry, gen, frame);
+              applyTerminalFrame(entry, attached.terminal.terminal_id, gen, frame);
             }
-            if (entry.generation === gen && entry.status() === "running") {
+            if (
+              sessionTerminals.get(entry.sessionKey) === entry &&
+              entry.generation === gen &&
+              entry.status() === "running"
+            ) {
               syncTerminalSize(
                 entry,
                 attached.terminal.terminal_id,
@@ -293,14 +442,39 @@ async function startTerminal(
             return;
           }
         } catch {
-          // Existing PTY exited or disappeared; fall through to create a fresh PTY.
+          // Existing PTY exited or disappeared during attach.
         }
         sub.unsubscribe();
         if (entry.streamSub === sub) entry.streamSub = null;
-        if (entry.generation !== gen) return;
+        if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
       }
-    } catch {
-      if (entry.generation !== gen) return;
+      if (!spawnIfMissing) {
+        const sessionKey = entry.sessionKey;
+        const client = entry.client;
+        disposeSessionTerminal(sessionKey);
+        notifyTerminalExited(sessionKey, client);
+        return;
+      }
+    } catch (err) {
+      if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("unsupported_remote")) {
+        entry.setStatus("unsupported_remote");
+        entry.setErrorDetail("Not available over SSH yet");
+        return;
+      }
+      if (msg.startsWith("session_archived")) {
+        const sessionKey = entry.sessionKey;
+        const client = entry.client;
+        disposeSessionTerminal(sessionKey);
+        notifyTerminalExited(sessionKey, client);
+        return;
+      }
+      if (!spawnIfMissing) {
+        entry.setStatus("error");
+        entry.setErrorDetail(msg);
+        return;
+      }
     }
   }
 
@@ -313,7 +487,7 @@ async function startTerminal(
       cols: Math.max(20, fitted.cols || 80),
       rows: Math.max(5, fitted.rows || 24),
     });
-    if (entry.generation !== gen) {
+    if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) {
       void entry.client.call({ type: "terminal_close", terminal_id: info.terminal_id }).catch(() => {});
       return;
     }
@@ -323,18 +497,21 @@ async function startTerminal(
     entry.setRows(info.rows);
     entry.setStatus("running");
     entry.streamSub = subscribeStream(info.stream_name, (frame) => {
-      applyTerminalFrame(entry, gen, frame);
+      applyTerminalFrame(entry, info.terminal_id, gen, frame);
     });
     syncTerminalSize(entry, info.terminal_id, info.cols, info.rows);
     entry.handle.focus();
   } catch (err) {
-    if (entry.generation !== gen) return;
+    if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.startsWith("unsupported_remote")) {
       entry.setStatus("unsupported_remote");
       entry.setErrorDetail("Not available over SSH yet");
     } else if (msg.startsWith("session_archived")) {
-      closeTerminalOnExit(entry);
+      const sessionKey = entry.sessionKey;
+      const client = entry.client;
+      disposeSessionTerminal(sessionKey);
+      notifyTerminalExited(sessionKey, client);
     } else {
       entry.setStatus("error");
       entry.setErrorDetail(msg);
@@ -346,7 +523,6 @@ export function TerminalPane(p: {
   client: Live;
   view: SessionViewSnapshot;
   pane: Pane;
-  onClose?: () => void;
 }) {
   const sessionKey = p.view.session_key;
   const entry = getOrCreateEntry(p.client, sessionKey);
@@ -359,27 +535,26 @@ export function TerminalPane(p: {
   };
 
   onMount(() => {
-    const closeTab = () => p.onClose?.();
-    entry.onClose = closeTab;
     entry.handle.mount(viewportEl);
     viewportEl.__ptGetTerminalText = () => entry.handle.getText();
     if (entry.status() === "idle") {
-      void startTerminal(entry, { attachExisting: true });
+      const allowSpawn = explicitOpenSessions.delete(sessionKey);
+      void startTerminal(entry, { attachExisting: true, spawnIfMissing: allowSpawn });
     } else {
+      explicitOpenSessions.delete(sessionKey);
       requestAnimationFrame(() => {
         entry.handle.fit();
         entry.handle.focus();
       });
     }
     onCleanup(() => {
-      if (entry.onClose === closeTab) entry.onClose = null;
       delete viewportEl.__ptGetTerminalText;
       entry.handle.unmount();
     });
   });
 
   const onRestart = () => {
-    if (!isArchived()) void startTerminal(entry);
+    if (!isArchived()) void startTerminal(entry, { spawnIfMissing: true });
   };
 
   return (

@@ -46,10 +46,19 @@ type OverviewFileItem =
     };
 
 function normalizePathKey(raw: string, projectPath?: string): string {
-  const normRoot = projectPath?.replace(/\/+$/, "") || "";
-  let s = raw.trim();
-  if (normRoot && s.startsWith(`${normRoot}/`)) s = s.slice(normRoot.length + 1);
-  return s.replace(/^\.\//, "").replace(/^\/+/, "");
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const normRoot = projectPath?.trim().replace(/\/+$/, "") || "";
+  if (normRoot && trimmed.startsWith(`${normRoot}/`)) {
+    return trimmed
+      .slice(normRoot.length + 1)
+      .replace(/^\/+/, "")
+      .replace(/^(?:\.\/)+/, "");
+  }
+  if (trimmed.startsWith("/")) {
+    return trimmed.replace(/^\/+/, "/");
+  }
+  return trimmed.replace(/^(?:\.\/)+/, "");
 }
 
 const basenameOf = (path: string) => path.split("/").at(-1) || path;

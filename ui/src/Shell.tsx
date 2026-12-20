@@ -320,6 +320,7 @@ export function Shell(p: {
     return systemLight() ? "light" : "dark";
   });
   const [modal, setModal] = createSignal(""),
+    [paletteInitialQuery, setPaletteInitialQuery] = createSignal(""),
     [query, search] = createSignal(""),
     [record, setRecord] = createSignal<Action>(),
     [recordError, setRecordError] = createSignal(""),
@@ -908,6 +909,7 @@ export function Shell(p: {
           : null;
     }
     setModal(t);
+    if (t !== "Search sessions") setPaletteInitialQuery("");
     setRecordingAction(undefined);
     setRecordError("");
     search("");
@@ -2114,6 +2116,7 @@ export function Shell(p: {
     });
     const disposeCommands = registerCommandHandlers({
       search: () => {
+        setPaletteInitialQuery("");
         dialog("Search sessions");
       },
       projectPicker: () => {
@@ -2779,7 +2782,10 @@ export function Shell(p: {
               })
             }
             onLayoutChange={setWorkbenchLayout}
-            onOpenSearch={() => act("search")}
+            onOpenSearch={(initialQuery) => {
+              setPaletteInitialQuery(initialQuery?.trim() ?? "");
+              dialog("Search sessions");
+            }}
             onRecentFile={(relPath) =>
               recordRecentFile(
                 c.sessions().find((x) => x.id === sid),
@@ -2824,6 +2830,7 @@ export function Shell(p: {
           sessions={c.sessions()}
           currentSessionId={current()?.id}
           hasSession={!!current()}
+          initialQuery={paletteInitialQuery()}
           extraActions={paletteExtraActions()}
           fetchHistory={c.history}
           catalogCacheKey={recentFilesKeyOf(current()) || undefined}

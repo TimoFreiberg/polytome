@@ -2600,7 +2600,6 @@ export function Document(p: DocumentProps) {
           client={p.client}
           view={p.view}
           pane={p.pane}
-          onClose={() => p.api?.().closeTab(p.pane.id)}
         />
       );
     default:

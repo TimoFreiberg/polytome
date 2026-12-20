@@ -88,6 +88,7 @@ export interface CommandPaletteProps {
   readonly sessions: readonly Session[];
   readonly currentSessionId?: string;
   readonly hasSession: boolean;
+  readonly initialQuery?: string;
   readonly extraActions?: readonly PaletteExtraAction[];
   readonly fetchHistory?: (query: string) => Promise<HistoricalSessionEntry[]>;
   readonly catalogCacheKey?: string;
@@ -380,7 +381,8 @@ function buildSnippetParts(
 }
 
 export function CommandPalette(props: CommandPaletteProps) {
-  const [query, setQuery] = createSignal("");
+  const initialQuery = untrack(() => props.initialQuery?.trim() ?? "");
+  const [query, setQuery] = createSignal(initialQuery);
   const [activeItemId, setActiveItemId] = createSignal<string | null>(null);
   const [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>(
     [],
@@ -560,8 +562,14 @@ export function CommandPalette(props: CommandPaletteProps) {
     keyboardNavigating = false;
     window.addEventListener("mousemove", handlePointerMove, { passive: true });
     inputEl?.focus();
-    fetchHistoryFor("");
+    if (initialQuery && inputEl) {
+      inputEl.setSelectionRange(initialQuery.length, initialQuery.length);
+    }
+    fetchHistoryFor(initialQuery);
     fetchFilesCatalog();
+    if (initialQuery.length >= 2) {
+      fetchTextSearchFor(initialQuery);
+    }
   });
 
   onCleanup(() => {

@@ -22,6 +22,7 @@ import {
 import {
   disposeSessionTerminal,
   pruneSessionTerminals,
+  reconcileTerminalsOnReconnect,
 } from "./TerminalPane";
 import { applyKeyOverrides, keyOverrides, setKeySync } from "./keys";
 import {
@@ -1035,6 +1036,7 @@ export async function live(): Promise<Live> {
     },
     onReconnected: () => {
       void triggerLagRecovery();
+      void reconcileTerminalsOnReconnect(call);
     },
   });
   function reconnectNow() {
@@ -1789,7 +1791,7 @@ export async function live(): Promise<Live> {
         if (draft && draft.launching) throw Error("Session is still starting.");
         const next = drafts().filter((d) => d.id !== id);
         setDrafts(next);
-        disposeSessionTerminal(id, call);
+        disposeSessionTerminal(id, call, { closeTab: true, client: { putStore } });
         removeDraftStorage(id);
         persistDraftSessions(next);
         return "stopped";

@@ -754,3 +754,407 @@ test("FR #7: terminal startup error still displays error notice without closing 
   await expect(pane).toHaveAttribute("data-terminal-status", "error", { timeout: 10_000 });
   await expect(page.locator("[data-terminal-error]")).toContainText("PTY unavailable");
 });
+
+test("Terminal EOF ownership: collapse, session switch, repeated EOF, late EOF after replacement, and explicit reopen", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const createCalls: Array<Record<string, unknown>> = [];
+  const storeWrites: Array<{ namespace: string; key: string; value: Record<string, unknown> }> = [];
+  const streamIds = new Map<string, number>();
+  const allStreamIds = new Map<string, number>();
+  const aliveTerminals = new Map<string, { terminal_id: string; stream_name: string; cwd: string; cols: number; rows: number; alive: boolean }>();
+  let nextTermSeq = 0;
+  let sendRawStreamFrame: ((streamId: number, frame: Record<string, unknown>) => void) | null = null;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    sendRawStreamFrame = (streamId, frame) => {
+      ws.send(JSON.stringify({ stream_id: streamId, frame }));
+    };
+
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub) {
+        streamIds.set(parsed.stream_sub.stream, parsed.stream_sub.id);
+        allStreamIds.set(parsed.stream_sub.stream, parsed.stream_sub.id);
+        return;
+      }
+      if (parsed.stream_unsub) {
+        for (const [name, id] of streamIds.entries()) {
+          if (id === parsed.stream_unsub.id) streamIds.delete(name);
+        }
+        return;
+      }
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-a",
+              host_id: "local",
+              session_id: "sess-a",
+              title: "Session Alpha",
+              project_path: "/tmp/term-repo",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-19T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+            {
+              session_key: "local:sess-b",
+              host_id: "local",
+              session_id: "sess-b",
+              title: "Session Beta",
+              project_path: "/tmp/term-repo",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-19T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/term-repo",
+            cwd: "/tmp/term-repo",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        const list = [...aliveTerminals.values()].filter((t) => t.alive);
+        data = { terminals: req.session_key === "local:sess-a" ? list : [] };
+      } else if (req.type === "terminal_create") {
+        createCalls.push(req);
+        nextTermSeq += 1;
+        const terminalId = `term-${nextTermSeq}`;
+        const streamName = `term-stream-${nextTermSeq}`;
+        const info = {
+          terminal_id: terminalId,
+          stream_name: streamName,
+          cwd: "/tmp/term-repo",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+        aliveTerminals.set(terminalId, info);
+        data = info;
+      } else if (req.type === "terminal_close") {
+        aliveTerminals.delete(req.terminal_id);
+        data = { ok: true };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        storeWrites.push({
+          namespace: String(req.namespace),
+          key: String(req.key),
+          value: (req.value ?? {}) as Record<string, unknown>,
+        });
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  const alphaRow = page.locator(".session").filter({ hasText: "Session Alpha" });
+  const betaRow = page.locator(".session").filter({ hasText: "Session Beta" });
+  await expect(alphaRow).toBeVisible({ timeout: 10_000 });
+  await alphaRow.locator("button.fill").click();
+
+  const pane = page.locator("[data-terminal-pane]");
+
+  // 1. Collapse: open term-1, collapse sidebar, emit EOF while collapsed -> removes & persists once; returning does NOT spawn.
+  await page.keyboard.press("Meta+j");
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-1", { timeout: 10_000 });
+  await expect.poll(() => streamIds.has("term-stream-1")).toBe(true);
+  const stream1Id = allStreamIds.get("term-stream-1")!;
+
+  // Collapse right sidebar via drawer toggle (TerminalPane unmounts, Workbench stays mounted).
+  await page.locator("[data-toggle-drawer]").click();
+  await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
+
+  const writesBeforeCollapseEof = storeWrites.filter(
+    (w) => w.namespace === "workbench_tabs" && w.key === "local:sess-a",
+  ).length;
+  aliveTerminals.delete("term-1");
+  sendRawStreamFrame!(stream1Id, { kind: "closed", seq: 1, reason: "eof" });
+
+  // Wait for persisted removal (tabs: []) exactly once.
+  await expect
+    .poll(() =>
+      storeWrites.filter((w) => w.namespace === "workbench_tabs" && w.key === "local:sess-a").length,
+    )
+    .toBe(writesBeforeCollapseEof + 1);
+  const lastCollapseSnap = storeWrites
+    .filter((w) => w.namespace === "workbench_tabs" && w.key === "local:sess-a")
+    .at(-1)!.value;
+  expect(lastCollapseSnap.tabs).toEqual([]);
+
+  // Repeated EOF on term-1 must be a no-op (no duplicate persistence).
+  sendRawStreamFrame!(stream1Id, { kind: "closed", seq: 2, reason: "eof" });
+  await page.waitForTimeout(100);
+  expect(
+    storeWrites.filter((w) => w.namespace === "workbench_tabs" && w.key === "local:sess-a").length,
+  ).toBe(writesBeforeCollapseEof + 1);
+
+  // Returning to the collapsed sidebar must show the empty launcher and NEVER auto-spawn a replacement.
+  await page.locator("[data-toggle-drawer]").click();
+  await expect(page.locator("[data-rs-empty]")).toBeVisible();
+  await expect(pane).toHaveCount(0);
+  expect(createCalls).toHaveLength(1);
+
+  // 2. Session switch: explicitly reopen Terminal (term-2), switch to Beta, emit EOF while switched away.
+  await page.locator('[data-rs-action="terminal"]').click();
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-2", { timeout: 10_000 });
+  await expect.poll(() => streamIds.has("term-stream-2")).toBe(true);
+  const stream2Id = allStreamIds.get("term-stream-2")!;
+  expect(createCalls).toHaveLength(2);
+
+  await betaRow.locator("button.fill").click();
+  await expect(page.locator(".workbench-bar")).toContainText("Session Beta");
+
+  const writesBeforeSwitchEof = storeWrites.filter(
+    (w) => w.namespace === "workbench_tabs" && w.key === "local:sess-a",
+  ).length;
+  aliveTerminals.delete("term-2");
+  sendRawStreamFrame!(stream2Id, { kind: "closed", seq: 1, reason: "eof" });
+
+  await expect
+    .poll(() =>
+      storeWrites.filter((w) => w.namespace === "workbench_tabs" && w.key === "local:sess-a").length,
+    )
+    .toBe(writesBeforeSwitchEof + 1);
+  const lastSwitchSnap = storeWrites
+    .filter((w) => w.namespace === "workbench_tabs" && w.key === "local:sess-a")
+    .at(-1)!.value;
+  expect(lastSwitchSnap.tabs).toEqual([]);
+  expect(lastSwitchSnap.layout).toBe("hidden");
+
+  // Repeated EOF while switched away is ignored.
+  sendRawStreamFrame!(stream2Id, { kind: "closed", seq: 2, reason: "eof" });
+  await page.waitForTimeout(100);
+  expect(
+    storeWrites.filter((w) => w.namespace === "workbench_tabs" && w.key === "local:sess-a").length,
+  ).toBe(writesBeforeSwitchEof + 1);
+
+  // Switching back to Alpha must NOT auto-spawn a replacement terminal.
+  await alphaRow.locator("button.fill").click();
+  await expect(page.locator(".workbench-bar")).toContainText("Session Alpha");
+  await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
+  await expect(pane).toHaveCount(0);
+  expect(createCalls).toHaveLength(2);
+
+  // 3. Explicit reopen + late EOF after replacement (stale ID and stale generation ignored).
+  await page.keyboard.press("Meta+j");
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-3", { timeout: 10_000 });
+  await expect.poll(() => streamIds.has("term-stream-3")).toBe(true);
+  const stream3Id = allStreamIds.get("term-stream-3")!;
+  expect(createCalls).toHaveLength(3);
+
+  // Late EOF from term-1 and term-2 must NOT close term-3.
+  sendRawStreamFrame!(stream1Id, { kind: "closed", seq: 99, reason: "eof" });
+  sendRawStreamFrame!(stream2Id, { kind: "closed", seq: 99, reason: "eof" });
+  await page.waitForTimeout(100);
+  await expect(pane).toBeVisible();
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-3");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running");
+
+  // Restart replaces term-3 with term-4 on the same entry (new generation); late EOF on term-3 must be ignored.
+  await page.locator('[aria-label="Restart terminal"]').click();
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-4", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-status", "running");
+  expect(createCalls).toHaveLength(4);
+
+  sendRawStreamFrame!(stream3Id, { kind: "closed", seq: 50, reason: "eof" });
+  await page.waitForTimeout(100);
+  await expect(pane).toBeVisible();
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-4");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("Terminal EOF reconciliation: missed exit on reload/reconnect closes persisted tab without auto-spawn until explicit reopen", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const createCalls: Array<Record<string, unknown>> = [];
+  let listCallCount = 0;
+  let aliveInRust = false;
+  let nextTermSeq = 0;
+  let activeWs: { close: (opts?: { code?: number; reason?: string }) => void } | null = null;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    activeWs = ws;
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-rec",
+              host_id: "local",
+              session_id: "sess-rec",
+              title: "Reconcile Session",
+              project_path: "/tmp/term-repo",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-19T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {
+              "local:sess-rec": {
+                open: true,
+                layout: "split",
+                active_tab_id: "terminal",
+                tabs: [{ id: "terminal", kind: "terminal", title: "Terminal", scroll_top: 0 }],
+                closed_tabs: [],
+              },
+            },
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/term-repo",
+            cwd: "/tmp/term-repo",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        listCallCount += 1;
+        data = {
+          terminals: aliveInRust
+            ? [
+                {
+                  terminal_id: `term-${nextTermSeq}`,
+                  stream_name: `term-stream-${nextTermSeq}`,
+                  cwd: "/tmp/term-repo",
+                  cols: 80,
+                  rows: 24,
+                  alive: true,
+                },
+              ]
+            : [],
+        };
+      } else if (req.type === "terminal_create") {
+        createCalls.push(req);
+        nextTermSeq += 1;
+        aliveInRust = true;
+        data = {
+          terminal_id: `term-${nextTermSeq}`,
+          stream_name: `term-stream-${nextTermSeq}`,
+          cwd: "/tmp/term-repo",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_close" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: "Reconcile Session" })).toBeVisible({ timeout: 10_000 });
+
+  // 1. Persisted terminal tab with no alive PTY in Rust reconciles via terminal_list and closes WITHOUT calling terminal_create.
+  await expect.poll(() => listCallCount, { timeout: 5_000 }).toBeGreaterThan(0);
+  await expect(page.locator("[data-terminal-pane]")).toHaveCount(0, { timeout: 5_000 });
+  await expect(page.locator("[data-right-sidebar]")).toHaveCount(0, { timeout: 5_000 });
+  expect(createCalls).toHaveLength(0);
+
+  // 2. Explicit reopen via ⌘J spawns term-1.
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-1", { timeout: 10_000 });
+  expect(createCalls).toHaveLength(1);
+
+  // 3. Collapse sidebar, simulate missed exit while bridge WS disconnects, then reconnect -> reconciles and removes tab.
+  await page.locator("[data-toggle-drawer]").click();
+  await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
+
+  const listCountBeforeReconnect = listCallCount;
+  aliveInRust = false;
+  activeWs!.close({ code: 1012, reason: "simulated disconnect" });
+
+  await expect.poll(() => listCallCount, { timeout: 10_000 }).toBeGreaterThan(listCountBeforeReconnect);
+
+  // Expanding the sidebar after reconnect must show empty launcher (NOT auto-spawn a replacement).
+  await page.locator("[data-toggle-drawer]").click();
+  await expect(page.locator("[data-rs-empty]")).toBeVisible({ timeout: 5_000 });
+  await expect(pane).toHaveCount(0);
+  expect(createCalls).toHaveLength(1);
+
+  expect(pageErrors).toEqual([]);
+});

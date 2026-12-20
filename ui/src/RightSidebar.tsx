@@ -207,7 +207,7 @@ export function RightSidebar(p: {
   onConfirmDiscardClose?: (tabId: string) => void;
   onCancelClose?: () => void;
   onOpenPane: (pane: Pane, opts?: { pin?: boolean }) => void;
-  onOpenSearch?: () => void;
+  onOpenSearch?: (initialQuery?: string) => void;
   onToggleZoom: () => void;
   onCollapse: () => void;
 }) {
@@ -645,7 +645,9 @@ export function RightSidebar(p: {
                         p.onOpenPane(firstTask);
                         return;
                       }
-                      p.onOpenSearch?.();
+                      const trimmed = emptyQuery().trim();
+                      setEmptyQuery("");
+                      p.onOpenSearch?.(trimmed || undefined);
                     }
                   }}
                 />
@@ -680,7 +682,9 @@ export function RightSidebar(p: {
                         data-rs-empty-menu-search
                         onClick={() => {
                           setEmptyMenuOpen(false);
-                          p.onOpenSearch?.();
+                          const trimmed = emptyQuery().trim();
+                          setEmptyQuery("");
+                          p.onOpenSearch?.(trimmed || undefined);
                         }}
                       >
                         <Search />
@@ -750,7 +754,11 @@ export function RightSidebar(p: {
                   type="button"
                   class="rs-action-btn"
                   data-rs-action="palette"
-                  onClick={() => p.onOpenSearch?.()}
+                  onClick={() => {
+                    const trimmed = emptyQuery().trim();
+                    setEmptyQuery("");
+                    p.onOpenSearch?.(trimmed || undefined);
+                  }}
                 >
                   <Search class="rs-action-icon" />
                   <span class="truncate">

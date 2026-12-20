@@ -54,6 +54,10 @@ import {
   paneKindToTabKind,
   tabKindToPaneKind,
 } from "./RightSidebar";
+import {
+  markTerminalExplicitOpen,
+  registerWorkbenchTerminalExitHandler,
+} from "./TerminalPane";
 export type WorkbenchActions = {
   open: (pane: Pane, opts?: { pin?: boolean }) => void;
   openFile: (
@@ -113,7 +117,7 @@ export function Workbench(p: {
     opts?: { active?: () => boolean },
   ) => JSX.Element;
   onLayoutChange?: (layout: WorkbenchLayout) => void;
-  onOpenSearch?: () => void;
+  onOpenSearch?: (initialQuery?: string) => void;
   onRecentFile?: (relPath: string) => void;
 }) {
   const sessionId = p.session.id;
@@ -438,6 +442,12 @@ export function Workbench(p: {
     }, 120);
   }
 
+  const unregisterTerminalExit = registerWorkbenchTerminalExitHandler(
+    sessionId,
+    () => forceCloseTab(TERMINAL_PANE.id, { wasDirty: false }),
+  );
+  onCleanup(unregisterTerminalExit);
+
   createEffect(() => {
     p.onLayoutChange?.(effectiveLayout());
   });
@@ -474,6 +484,9 @@ export function Workbench(p: {
       return;
     }
     const pin = !!opts?.pin || pane.id === "files" || pane.kind === "terminal";
+    if (pane.id === TERMINAL_PANE.id || pane.kind === "terminal") {
+      markTerminalExplicitOpen(sessionId);
+    }
     const cur = tabs();
     const existing = cur.find((t) => t.id === pane.id);
     if (!existing) {
@@ -547,8 +560,11 @@ export function Workbench(p: {
       resolution?: ResolvedTranscriptPath | null;
     },
   ) {
-    const clean = relPath.replace(/^\/+/, "");
-    if (!clean) return;
+    const trimmed = relPath.trim();
+    const clean = trimmed.startsWith("/")
+      ? trimmed.replace(/^\/+/, "/")
+      : trimmed.replace(/^(?:\.\/)+/, "");
+    if (!clean || clean === "/") return;
     const id = `fs:${clean}`;
     const title = clean.split("/").at(-1) || clean;
     setFileResolution(sessionId, id, opts?.resolution ?? null);
@@ -739,6 +755,9 @@ export function Workbench(p: {
       title: entry.title,
       scroll_top: scrollTops.get(entry.id) ?? entry.scroll_top ?? 0,
     };
+    if (restored.id === TERMINAL_PANE.id || restored.kind === "terminal") {
+      markTerminalExplicitOpen(sessionId);
+    }
     if (restored.scroll_top > 0) {
       scrollTops.set(restored.id, restored.scroll_top);
       seedPaneScroll(sessionId, restored.id, restored.scroll_top);
