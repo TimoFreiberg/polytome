@@ -312,6 +312,31 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionReloadPhase {
+    Reloading,
+    WaitingForIdle,
+    NeedsAttention,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReloadStatus {
+    pub phase: SessionReloadPhase,
+    pub label: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_details: Vec<String>,
+    #[serde(default)]
+    pub deferred: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_fields: Vec<String>,
+    #[serde(default)]
+    pub can_retry: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionHeaderState {
     pub title: String,
@@ -339,6 +364,8 @@ pub struct SessionHeaderState {
     pub notification_autodrain_known: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub systemic_failure: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_status: Option<SessionReloadStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2114,10 +2141,36 @@ pub struct SetAutodrainResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadDaemonResponse {
-    #[serde(default = "bool_true")]
-    pub reloaded: bool,
+    #[serde(default)]
+    pub queued: bool,
+    pub facets_changed: bool,
+    pub hooks_changed: bool,
+    pub permissions_changed: bool,
+    pub context_files_reloaded: bool,
+    #[serde(default)]
+    pub extensions_changed: bool,
+    #[serde(default)]
+    pub subagents_changed: bool,
+    #[serde(default)]
+    pub skills_changed: bool,
+    #[serde(default)]
+    pub mcp_servers_changed: bool,
+    #[serde(default)]
+    pub permission_monitor_changed: bool,
+    #[serde(default)]
+    pub plugins_changed: bool,
+    #[serde(default)]
+    pub plugins_deferred: bool,
+    #[serde(default)]
+    pub failed: Vec<String>,
+    #[serde(default)]
+    pub failed_details: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warnings: Option<Vec<String>>,
+    pub resulting_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

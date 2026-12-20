@@ -19,17 +19,18 @@ use pt_bridge::{
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
     ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
-    ProjectCandidateEntry, PromptDisposition, RpcEnvelopeResult, RpcError, SandboxContentKind,
-    SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse, SessionActivitySummary,
-    SessionAttachedState, SessionCatalogState, SessionEvidenceResponse, SessionHeaderState,
-    SessionLifecycleState, SessionSearchEntry, SessionSearchEntryKind, SessionSummary,
-    SessionViewSnapshot, ShowDesktopNotificationResponse,
+    ProjectCandidateEntry, PromptDisposition, ReloadDaemonResponse, RpcEnvelopeResult, RpcError,
+    SandboxContentKind, SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse,
+    SessionActivitySummary, SessionAttachedState, SessionCatalogState, SessionEvidenceResponse,
+    SessionHeaderState, SessionLifecycleState, SessionReloadStatus, SessionSearchEntry,
+    SessionSearchEntryKind, SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
     SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse, TerminalListResponse,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
     WarmCacheStatus,
 };
 use pt_client::{
-    now_ms, project_subagent_history, scan_scratch_artifacts, start_subscription, ClientError,
+    now_ms, project_subagent_history, reload_status_from_error, reload_status_from_response,
+    reload_status_reloading, scan_scratch_artifacts, start_subscription, ClientError,
     DaemonClient, PluginHttpResponse, SessionMetadata, SessionSubscriber, SessionSubscriberConfig,
     ZeroizingToken,
 };
@@ -522,6 +523,7 @@ impl Core {
                 hosts: vec![local_host_summary()],
             }),
             subscriptions: StdMutex::new(HashMap::new()),
+            reload_states: StdMutex::new(HashMap::new()),
             sandbox: SandboxState::new(sandbox_port),
             external_url_opener: StdMutex::new(None),
             folder_picker_override: StdMutex::new(None),
@@ -665,6 +667,7 @@ pub(crate) struct Inner {
     prompt_history: PromptHistoryStore,
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
+    reload_states: StdMutex<HashMap<String, SessionReloadStatus>>,
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
     folder_picker_override: StdMutex<Option<PathBuf>>,
@@ -684,6 +687,48 @@ impl Inner {
 
     pub(crate) fn flush_session_deltas(&self, session_key: &str) {
         self.event_coalescer.flush_session(session_key);
+    }
+
+    pub(crate) fn get_reload_status(&self, session_key: &str) -> Option<SessionReloadStatus> {
+        self.reload_states
+            .lock()
+            .ok()
+            .and_then(|states| states.get(session_key).cloned())
+    }
+
+    pub(crate) fn set_persisted_reload_status(
+        &self,
+        session_key: &str,
+        status: Option<SessionReloadStatus>,
+    ) {
+        if let Ok(mut states) = self.reload_states.lock() {
+            match status {
+                Some(status) => {
+                    states.insert(session_key.to_string(), status);
+                }
+                None => {
+                    states.remove(session_key);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn update_session_reload_status(
+        &self,
+        session_key: &str,
+        status: Option<SessionReloadStatus>,
+    ) {
+        self.set_persisted_reload_status(session_key, status.clone());
+        let subscriber = self
+            .subscriptions
+            .lock()
+            .ok()
+            .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+        if let Some(subscriber) = subscriber {
+            if let Some(event) = subscriber.set_reload_status(status) {
+                self.emit_event(event);
+            }
+        }
     }
 
     pub(crate) fn deliver_badge_count(&self, count: usize) {
@@ -2335,6 +2380,63 @@ async fn connect_runtime(
     }
 }
 
+async fn reload_session_daemon(
+    inner: &Arc<Inner>,
+    session_key: &str,
+) -> Result<ReloadDaemonResponse, RpcError> {
+    let connection = match connect_session(inner, session_key).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            inner.update_session_reload_status(
+                session_key,
+                Some(reload_status_from_error(&ClientError::Transport(
+                    err.message.clone(),
+                ))),
+            );
+            return Err(err);
+        }
+    };
+    let subscriber = inner
+        .subscriptions
+        .lock()
+        .ok()
+        .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+    let completed_seq_before = subscriber
+        .as_ref()
+        .map(SessionSubscriber::reload_completed_seq)
+        .unwrap_or(0);
+
+    inner.update_session_reload_status(session_key, Some(reload_status_reloading()));
+
+    match connection.client.reload_daemon().await {
+        Ok(fetched) => {
+            for diagnostic in &fetched.diagnostics {
+                inner.emit_event(BridgeEvent::SessionUnknownWire {
+                    session_key: session_key.to_string(),
+                    diagnostic: diagnostic.clone(),
+                });
+            }
+            let completed_during_request = subscriber
+                .as_ref()
+                .map(|sub| sub.reload_completed_seq() > completed_seq_before)
+                .unwrap_or(false);
+            if fetched.value.queued && fetched.diagnostics.is_empty() && completed_during_request {
+                if let Some(sub) = subscriber.as_ref() {
+                    inner.set_persisted_reload_status(session_key, sub.reload_status());
+                }
+            } else {
+                let next_status = reload_status_from_response(&fetched.value, &[]);
+                inner.update_session_reload_status(session_key, next_status);
+            }
+            Ok(fetched.value)
+        }
+        Err(err) => {
+            inner.update_session_reload_status(session_key, Some(reload_status_from_error(&err)));
+            Err(client_error_to_rpc(err))
+        }
+    }
+}
+
 pub(crate) struct PluginProxyParts {
     pub method: Method,
     pub path: String,
@@ -2433,6 +2535,7 @@ async fn start_live_subscription(
         .unwrap_or_default();
     let config = SessionSubscriberConfig {
         initial_evidence,
+        initial_reload_status: inner.get_reload_status(session_key),
         ..SessionSubscriberConfig::default()
     };
     let mut subscription = start_subscription(client, metadata, config)
@@ -2496,6 +2599,11 @@ async fn start_live_subscription(
                     sync_session_evidence(&inner, &key, subscription.subscriber(), false, false);
                     last_evidence_revision = rev;
                 }
+            }
+            if let BridgeEvent::SessionHeaderUpdated { header, .. } = &event {
+                inner.set_persisted_reload_status(&key, header.reload_status.clone());
+            } else if let BridgeEvent::SessionSnapshotReplaced { snapshot, .. } = &event {
+                inner.set_persisted_reload_status(&key, snapshot.header.reload_status.clone());
             }
             inner.emit_event(event);
             if changed {
@@ -2616,6 +2724,7 @@ fn hydrate_stopped_snapshot(runtime: &SessionRuntime) -> SessionViewSnapshot {
                 .discreet_error
                 .as_ref()
                 .map(|msg| Value::String(msg.clone())),
+            reload_status: None,
         },
         catalog: SessionCatalogState {
             catalog_revision: String::new(),
@@ -3615,12 +3724,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             encode(response)
         }
         BridgeRequest::ReloadDaemon { session_key } => {
-            let connection = connect_session(inner, &session_key).await?;
-            let response = connection
-                .client
-                .reload_daemon()
-                .await
-                .map_err(client_error_to_rpc)?;
+            let response = reload_session_daemon(inner, &session_key).await?;
             encode(response)
         }
         BridgeRequest::ResetShell { session_key } => {

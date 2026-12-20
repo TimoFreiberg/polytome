@@ -4,6 +4,7 @@ pub mod client;
 pub mod error;
 pub mod evidence;
 pub mod reducer;
+pub mod reload;
 pub mod sse;
 pub mod subscriber;
 pub mod token;
@@ -16,6 +17,12 @@ pub use reducer::{
     parse_diff_preview_value, parse_rfc3339_ms, parse_uuid_v7_ms, project_subagent_history,
     scan_scratch_artifacts, BaselineInput, ProjectedToolResultMeta, SessionMetadata,
     SessionReducer,
+};
+pub use reload::{
+    parse_reload_response, redact_reload_decode_diagnostic, redact_reload_wire_json,
+    redact_unknown_reload_event_diagnostic, reload_status_from_error, reload_status_from_response,
+    reload_status_from_unknown_event, reload_status_reloading, reload_status_waiting_for_idle,
+    sanitize_reload_text, LABEL_NEEDS_ATTENTION, LABEL_RELOADING, LABEL_WAITING_FOR_IDLE,
 };
 pub use sse::{DaemonEventStream, SyncEventStream, WireFrame};
 pub use subscriber::{

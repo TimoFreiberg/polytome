@@ -3,6 +3,7 @@ import type {
   HistoricalSessionEntry,
   HostSummary,
   ProjectCandidateEntry,
+  SessionReloadStatus,
   ThemeCatalogEntry,
 } from "./bridge-contract";
 import type {
@@ -60,6 +61,7 @@ export type Session = {
   error?: string;
   warmUntil?: number;
   latestFyi?: string;
+  reloadStatus?: SessionReloadStatus | null;
   attachments: Pane[];
   prompt?: string;
   answer?: string;
@@ -103,6 +105,7 @@ export interface Client {
   toggleStar?: (id: string) => Promise<boolean>;
   setUnread?: (id: string, unread: boolean) => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;
+  reloadDaemon?: (id: string) => Promise<void>;
   checkLocalPath?: (path: string) => Promise<boolean>;
   revealInFinder?: (path: string) => Promise<void>;
   onNotificationFocus?: (cb: (sessionId: string) => void) => void;

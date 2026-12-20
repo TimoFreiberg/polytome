@@ -219,6 +219,7 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     latestFyi: v
       ? v.fyi_updates?.at(-1)?.trim() || undefined
       : x.latest_fyi?.trim() || undefined,
+    reloadStatus: v?.header.reload_status ?? null,
     attachments: attachments(v),
   };
 }
@@ -1261,10 +1262,14 @@ export async function live(): Promise<Live> {
           get: () =>
             key === "attachments"
               ? attachments(views[id])
-              : row(
-                  current(),
-                  key === "latestFyi" && active() === id ? views[id] : undefined,
-                )[key],
+              : key === "reloadStatus"
+                ? (views[id]?.header.reload_status ?? null)
+                : row(
+                    current(),
+                    key === "latestFyi" && active() === id
+                      ? views[id]
+                      : undefined,
+                  )[key],
         });
       stable.set(id, record);
     }
@@ -1708,6 +1713,14 @@ export async function live(): Promise<Live> {
       };
     },
     sessions: () => memoSessions(),
+    reloadDaemon: async (id) => {
+      if (!id || id.startsWith("new:")) return;
+      try {
+        await call({ type: "reload_daemon", session_key: id });
+      } catch {
+        // pt-core surfaces reload failures through header.reload_status.
+      }
+    },
     archived: () =>
       rows.archive.map((x) => ({
         id: x.session_key,

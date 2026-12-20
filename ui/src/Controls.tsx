@@ -1658,13 +1658,19 @@ export function SessionFooter(p: {
               </label>
               <button
                 type="button"
+                data-reload-daemon
                 disabled={off()}
-                onClick={() =>
-                  void run("reload", {
-                    type: "reload_daemon",
-                    session_key: key(),
-                  })
-                }
+                onClick={() => {
+                  openPopup("", true);
+                  void p
+                    .call({
+                      type: "reload_daemon",
+                      session_key: key(),
+                    })
+                    .catch(() => {
+                      // pt-core surfaces reload failures through header.reload_status.
+                    });
+                }}
               >
                 Reload daemon
               </button>
@@ -1681,6 +1687,10 @@ export function SessionFooter(p: {
                 Reset shell
               </button>
             </div>
+            <p class="muted pop-note" data-reload-scope-note>
+              Config reload updates daemon config and plugins. It does not
+              rotate live credentials or shell-only changes without restarting.
+            </p>
             <div class="pop-section">Permission monitor</div>
             <div class="row">
               <input

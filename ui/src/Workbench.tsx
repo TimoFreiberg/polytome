@@ -9,6 +9,7 @@ import {
   untrack,
   type JSX,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 import {
   Check,
   Copy,
@@ -197,6 +198,65 @@ export function Workbench(p: {
     );
     const minRight = Math.min(MIN_SIDEBAR_WIDTH, maxRight);
     return Math.round(Math.max(minRight, Math.min(maxRight, preferred)));
+  });
+
+  const [reloadOpen, setReloadOpen] = createSignal(false);
+  const [reloadPos, setReloadPos] = createSignal<{ top: number; left: number }>(
+    { top: 48, left: 16 },
+  );
+  let reloadBtnEl: HTMLButtonElement | undefined;
+  let reloadPopoverEl: HTMLDivElement | undefined;
+
+  function positionReloadPopover() {
+    if (!reloadBtnEl) return;
+    const rect = reloadBtnEl.getBoundingClientRect();
+    const popWidth = 320;
+    const margin = 12;
+    const left = Math.max(
+      margin,
+      Math.min(rect.left, window.innerWidth - popWidth - margin),
+    );
+    const top = Math.min(rect.bottom + 6, Math.max(margin, window.innerHeight - 160));
+    setReloadPos({ top, left });
+  }
+
+  createEffect(() => {
+    if (!p.session.reloadStatus) {
+      setReloadOpen(false);
+    }
+  });
+
+  createEffect(() => {
+    if (!reloadOpen()) return;
+    positionReloadPopover();
+    const onResize = () => positionReloadPopover();
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        !target ||
+        reloadPopoverEl?.contains(target) ||
+        reloadBtnEl?.contains(target)
+      ) {
+        return;
+      }
+      setReloadOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setReloadOpen(false);
+        reloadBtnEl?.focus();
+      }
+    };
+    window.addEventListener("resize", onResize);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    onCleanup(() => {
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    });
   });
 
   const rawSessionId = () =>
@@ -1243,6 +1303,99 @@ export function Workbench(p: {
               )}
             </Show>
           </div>
+          <Show when={p.session.reloadStatus}>
+            {(st) => (
+              <div class="wb-reload-wrap">
+                <button
+                  ref={reloadBtnEl}
+                  type="button"
+                  class="wb-reload-status"
+                  classList={{
+                    "is-attention": st().phase === "needs_attention",
+                    "is-waiting": st().phase === "waiting_for_idle",
+                    "is-reloading": st().phase === "reloading",
+                  }}
+                  data-reload-status
+                  data-reload-phase={st().phase}
+                  aria-haspopup="dialog"
+                  aria-expanded={reloadOpen()}
+                  onClick={() => setReloadOpen((open) => !open)}
+                >
+                  <span class="wb-reload-dot" aria-hidden="true" />
+                  <span class="truncate">{st().label}</span>
+                </button>
+                <Show when={reloadOpen()}>
+                  <Portal>
+                    <div
+                      ref={reloadPopoverEl}
+                      class="wb-reload-popover"
+                      data-reload-status-popover
+                      role="dialog"
+                      aria-label="Config reload status"
+                      style={{
+                        top: `${reloadPos().top}px`,
+                        left: `${reloadPos().left}px`,
+                      }}
+                    >
+                      <div class="wb-reload-popover-head">
+                        <strong>{st().label}</strong>
+                        <button
+                          type="button"
+                          class="wb-reload-close"
+                          aria-label="Close reload status"
+                          onClick={() => {
+                            setReloadOpen(false);
+                            reloadBtnEl?.focus();
+                          }}
+                        >
+                          <X />
+                        </button>
+                      </div>
+                      <p class="wb-reload-detail">{st().detail}</p>
+                      <Show when={(st().failed?.length ?? 0) > 0}>
+                        <div class="wb-reload-meta">
+                          <strong>Failed subsystems:</strong>{" "}
+                          {st().failed!.join(", ")}
+                        </div>
+                      </Show>
+                      <Show when={(st().failed_details?.length ?? 0) > 0}>
+                        <ul class="wb-reload-details-list">
+                          <For each={st().failed_details!}>
+                            {(entry) => <li>{entry}</li>}
+                          </For>
+                        </ul>
+                      </Show>
+                      <Show when={(st().unknown_fields?.length ?? 0) > 0}>
+                        <div class="wb-reload-meta">
+                          <strong>Unexpected fields:</strong>{" "}
+                          {st().unknown_fields!.join(", ")}
+                        </div>
+                      </Show>
+                      <p class="wb-reload-note muted">
+                        Config reload does not rotate live credentials or
+                        shell-only changes without restarting.
+                      </p>
+                      <Show when={st().can_retry && p.client?.reloadDaemon}>
+                        <div class="wb-reload-actions">
+                          <button
+                            type="button"
+                            class="primary"
+                            data-reload-retry
+                            onClick={() => {
+                              setReloadOpen(false);
+                              void p.client?.reloadDaemon?.(sessionId);
+                            }}
+                          >
+                            Retry
+                          </button>
+                        </div>
+                      </Show>
+                    </div>
+                  </Portal>
+                </Show>
+              </div>
+            )}
+          </Show>
           <div
             class="workbench-launchers"
             role="toolbar"

@@ -2730,7 +2730,11 @@ export function Composer(p: {
         await call({ type: "reset_shell", session_key });
         break;
       case "/daemon-reload":
-        await call({ type: "reload_daemon", session_key });
+        try {
+          await call({ type: "reload_daemon", session_key });
+        } catch {
+          // pt-core surfaces reload failures through header.reload_status.
+        }
         break;
       case "/star-session":
         await call({ type: "toggle_star", session_key });

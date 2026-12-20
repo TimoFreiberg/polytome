@@ -157,6 +157,22 @@ export interface ContextUsageGauge {
   source: string;
 }
 
+export type SessionReloadPhase =
+  | "reloading"
+  | "waiting_for_idle"
+  | "needs_attention";
+
+export interface SessionReloadStatus {
+  phase: SessionReloadPhase;
+  label: string;
+  detail: string;
+  failed?: string[];
+  failed_details?: string[];
+  deferred?: boolean;
+  unknown_fields?: string[];
+  can_retry?: boolean;
+}
+
 export interface SessionHeaderState {
   title: string;
   title_is_manual: boolean;
@@ -181,6 +197,7 @@ export interface SessionHeaderState {
   notification_autodrain: boolean;
   notification_autodrain_known?: boolean;
   systemic_failure?: unknown | null;
+  reload_status?: SessionReloadStatus | null;
 }
 
 export interface SessionCatalogState {

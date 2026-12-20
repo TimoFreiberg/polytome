@@ -24,6 +24,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::error::ClientError;
+use crate::reload::parse_reload_response;
 use crate::sse::{DaemonEventStream, SyncEventStream};
 use crate::token::ZeroizingToken;
 
@@ -1461,29 +1462,14 @@ impl DaemonClient {
         })
     }
 
-    pub async fn reload_daemon(&self) -> Result<ReloadDaemonResponse, ClientError> {
+    pub async fn reload_daemon(&self) -> Result<Fetched<ReloadDaemonResponse>, ClientError> {
         let value = self.post_value("/reload", None).await?;
-        let warnings = value
-            .get("failed")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        item.as_str()
-                            .map(str::to_string)
-                            .or_else(|| Some(item.to_string()))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .filter(|warnings| !warnings.is_empty());
-        Ok(ReloadDaemonResponse {
-            reloaded: value
-                .get("reloaded")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            warnings,
-        })
+        parse_reload_response(
+            &value,
+            pt_wire::WireStreamKind::HttpResponse,
+            "POST /reload",
+            None,
+        )
     }
 
     pub async fn reset_shell(&self) -> Result<Value, ClientError> {

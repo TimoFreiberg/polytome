@@ -727,6 +727,121 @@ pub enum SimTerminateBehavior {
     CloseHttpKeepProcess,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SimReloadOutcome {
+    pub facets_changed: bool,
+    pub hooks_changed: bool,
+    pub permissions_changed: bool,
+    pub context_files_reloaded: bool,
+    pub extensions_changed: bool,
+    pub subagents_changed: bool,
+    pub skills_changed: bool,
+    pub mcp_servers_changed: bool,
+    pub permission_monitor_changed: bool,
+    pub plugins_changed: bool,
+    pub plugins_deferred: bool,
+    pub failed: Vec<String>,
+    pub failed_details: Vec<String>,
+    pub resulting_cursor: Option<String>,
+    pub target_revision: Option<String>,
+    pub extra_fields: BTreeMap<String, Value>,
+    pub outer_event_extra_fields: BTreeMap<String, Value>,
+    pub raw_completed_response: Option<Value>,
+}
+
+impl SimReloadOutcome {
+    pub fn to_response_json(&self, queued: bool) -> Value {
+        if let Some(raw) = &self.raw_completed_response {
+            return raw.clone();
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("queued".to_string(), Value::Bool(queued));
+        obj.insert("facets_changed".to_string(), Value::Bool(self.facets_changed));
+        obj.insert("hooks_changed".to_string(), Value::Bool(self.hooks_changed));
+        obj.insert(
+            "permissions_changed".to_string(),
+            Value::Bool(self.permissions_changed),
+        );
+        obj.insert(
+            "context_files_reloaded".to_string(),
+            Value::Bool(self.context_files_reloaded),
+        );
+        obj.insert(
+            "extensions_changed".to_string(),
+            Value::Bool(self.extensions_changed),
+        );
+        obj.insert(
+            "subagents_changed".to_string(),
+            Value::Bool(self.subagents_changed),
+        );
+        obj.insert("skills_changed".to_string(), Value::Bool(self.skills_changed));
+        obj.insert(
+            "mcp_servers_changed".to_string(),
+            Value::Bool(self.mcp_servers_changed),
+        );
+        obj.insert(
+            "permission_monitor_changed".to_string(),
+            Value::Bool(self.permission_monitor_changed),
+        );
+        obj.insert(
+            "plugins_changed".to_string(),
+            Value::Bool(self.plugins_changed),
+        );
+        obj.insert(
+            "plugins_deferred".to_string(),
+            Value::Bool(self.plugins_deferred),
+        );
+        obj.insert(
+            "failed".to_string(),
+            Value::Array(self.failed.iter().cloned().map(Value::String).collect()),
+        );
+        obj.insert(
+            "failed_details".to_string(),
+            Value::Array(
+                self.failed_details
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+        if let Some(cursor) = &self.resulting_cursor {
+            obj.insert("resulting_cursor".to_string(), Value::String(cursor.clone()));
+        }
+        if let Some(rev) = &self.target_revision {
+            obj.insert("target_revision".to_string(), Value::String(rev.clone()));
+        }
+        for (k, v) in &self.extra_fields {
+            obj.insert(k.clone(), v.clone());
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum SimReloadBehavior {
+    /// Immediate synchronous clean reload.
+    #[default]
+    Immediate,
+    /// Immediate synchronous reload with a custom outcome (partial failure, deferred, unknown fields, etc.).
+    ImmediateOutcome(SimReloadOutcome),
+    /// Queued reload: returns HTTP 200 with `queued: true`, emits `reload_queued` SSE, and either
+    /// completes automatically after `delay_ms` or waits for `complete_queued_reload()`.
+    Queued {
+        delay_ms: Option<u64>,
+        completion: SimReloadOutcome,
+        queued_extra_fields: BTreeMap<String, Value>,
+    },
+    /// Returns an HTTP error status + `{ code, message }` body (e.g. 409, 422, 500).
+    HttpError {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// Returns a raw JSON body (e.g. `{}` or `{"reloaded": true}`) to test strict contract enforcement.
+    RawBody { status: u16, body: Value },
+}
+
 #[derive(Debug, Clone)]
 struct HistoryCheckpoint {
     expires_at: String,
@@ -853,6 +968,9 @@ struct SimState {
     last_rewind: Option<Value>,
     terminated: bool,
     terminate_behavior: SimTerminateBehavior,
+    reload_behavior: SimReloadBehavior,
+    reload_count: usize,
+    pending_queued_reload: Option<SimReloadOutcome>,
     sync_summary_delay_ms: u64,
     state_delay_ms: u64,
     fail_permission_monitor_gets: usize,
@@ -1091,6 +1209,56 @@ impl SimController {
 
     pub fn set_terminate_behavior(&self, behavior: SimTerminateBehavior) {
         self.shared.state().terminate_behavior = behavior;
+    }
+
+    pub fn set_reload_behavior(&self, behavior: SimReloadBehavior) {
+        let mut st = self.shared.state();
+        st.reload_behavior = behavior;
+        st.pending_queued_reload = None;
+    }
+
+    pub fn reload_count(&self) -> usize {
+        self.shared.state().reload_count
+    }
+
+    /// Emits `reload_completed` for a pending queued reload. Returns `true` if one was pending.
+    pub fn complete_queued_reload(&self) -> bool {
+        let mut st = self.shared.state();
+        let Some(outcome) = st.pending_queued_reload.take() else {
+            return false;
+        };
+        let response = outcome.to_response_json(false);
+        emit_event_locked(
+            &mut st,
+            &self.shared.live_tx,
+            DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
+                response,
+                unknown_fields: outcome.outer_event_extra_fields,
+            }),
+        );
+        true
+    }
+
+    pub fn emit_reload_queued(&self, unknown_fields: BTreeMap<String, Value>) {
+        let mut st = self.shared.state();
+        emit_event_locked(
+            &mut st,
+            &self.shared.live_tx,
+            DaemonEvent::ReloadQueued(ReloadQueuedDaemonEvent { unknown_fields }),
+        );
+    }
+
+    pub fn emit_reload_completed(&self, outcome: SimReloadOutcome) {
+        let mut st = self.shared.state();
+        let response = outcome.to_response_json(false);
+        emit_event_locked(
+            &mut st,
+            &self.shared.live_tx,
+            DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
+                response,
+                unknown_fields: outcome.outer_event_extra_fields,
+            }),
+        );
     }
 
     /// True once the daemon has answered a `/terminate` request, regardless of behavior.
@@ -2222,6 +2390,9 @@ impl SimDaemon {
             last_rewind: None,
             terminated: false,
             terminate_behavior: SimTerminateBehavior::Shutdown,
+            reload_behavior: SimReloadBehavior::Immediate,
+            reload_count: 0,
+            pending_queued_reload: None,
             sync_summary_delay_ms: 0,
             state_delay_ms: 0,
             fail_permission_monitor_gets: 0,
@@ -5493,35 +5664,96 @@ async fn post_feedback_report(Json(body): Json<Value>) -> Response {
 }
 
 async fn post_reload(State(shared): State<Arc<SimShared>>) -> Response {
-    let mut st = shared.state();
-    emit_event_locked(
-        &mut st,
-        &shared.live_tx,
-        DaemonEvent::ReloadQueued(ReloadQueuedDaemonEvent {
-            unknown_fields: BTreeMap::new(),
-        }),
-    );
-    let response = json!({
-        "facets_changed": false,
-        "hooks_changed": false,
-        "permissions_changed": false,
-        "context_files_reloaded": false,
-        "extensions_changed": false,
-        "mcp_servers_changed": false,
-        "permission_monitor_changed": false,
-        "plugins_changed": false,
-        "plugins_deferred": false,
-        "failed": [],
-    });
-    emit_event_locked(
-        &mut st,
-        &shared.live_tx,
-        DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
-            response: response.clone(),
-            unknown_fields: BTreeMap::new(),
-        }),
-    );
-    json_response(StatusCode::OK, &response)
+    let behavior = {
+        let mut st = shared.state();
+        st.reload_count += 1;
+        st.reload_behavior.clone()
+    };
+    match behavior {
+        SimReloadBehavior::Immediate => {
+            let outcome = SimReloadOutcome::default();
+            let response = outcome.to_response_json(false);
+            let mut st = shared.state();
+            emit_event_locked(
+                &mut st,
+                &shared.live_tx,
+                DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
+                    response: response.clone(),
+                    unknown_fields: BTreeMap::new(),
+                }),
+            );
+            json_response(StatusCode::OK, &response)
+        }
+        SimReloadBehavior::ImmediateOutcome(outcome) => {
+            let response = outcome.to_response_json(false);
+            let mut st = shared.state();
+            emit_event_locked(
+                &mut st,
+                &shared.live_tx,
+                DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
+                    response: response.clone(),
+                    unknown_fields: outcome.outer_event_extra_fields,
+                }),
+            );
+            json_response(StatusCode::OK, &response)
+        }
+        SimReloadBehavior::Queued {
+            delay_ms,
+            completion,
+            queued_extra_fields,
+        } => {
+            let queued_response = SimReloadOutcome::default().to_response_json(true);
+            {
+                let mut st = shared.state();
+                if delay_ms.is_none() {
+                    st.pending_queued_reload = Some(completion.clone());
+                }
+                emit_event_locked(
+                    &mut st,
+                    &shared.live_tx,
+                    DaemonEvent::ReloadQueued(ReloadQueuedDaemonEvent {
+                        unknown_fields: queued_extra_fields,
+                    }),
+                );
+            }
+            if let Some(delay) = delay_ms {
+                let shared_bg = shared.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let mut st = shared_bg.state();
+                    let response = completion.to_response_json(false);
+                    emit_event_locked(
+                        &mut st,
+                        &shared_bg.live_tx,
+                        DaemonEvent::ReloadCompleted(ReloadCompletedDaemonEvent {
+                            response,
+                            unknown_fields: completion.outer_event_extra_fields,
+                        }),
+                    );
+                });
+            }
+            json_response(StatusCode::OK, &queued_response)
+        }
+        SimReloadBehavior::HttpError {
+            status,
+            code,
+            message,
+        } => {
+            let status_code =
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            json_response(
+                status_code,
+                &json!({
+                    "code": code,
+                    "message": message,
+                }),
+            )
+        }
+        SimReloadBehavior::RawBody { status, body } => {
+            let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+            json_response(status_code, &body)
+        }
+    }
 }
 
 async fn post_reset_shell() -> Response {

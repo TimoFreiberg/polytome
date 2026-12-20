@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pt_bridge::{
-    BridgeEvent, EvidenceEntry, SessionSummary, SessionViewSnapshot, SnapshotReplaceReason,
-    UnknownWireDiagnostic,
+    BridgeEvent, EvidenceEntry, SessionReloadStatus, SessionSummary, SessionViewSnapshot,
+    SnapshotReplaceReason, UnknownWireDiagnostic,
 };
 use pt_wire::{
     DaemonEventEnvelope, PublicHistoryBodyV1, PublicHistoryPageV1, SyncRecordKindV1, SyncRecordV1,
@@ -42,6 +42,22 @@ impl SessionSubscriber {
 
     pub fn metadata(&self) -> &SessionMetadata {
         &self.metadata
+    }
+
+    pub fn reload_status(&self) -> Option<SessionReloadStatus> {
+        self.lock_reducer().reload_status()
+    }
+
+    pub fn reload_completed_seq(&self) -> u64 {
+        self.lock_reducer().reload_completed_seq()
+    }
+
+    pub fn seed_reload_status(&self, status: Option<SessionReloadStatus>) {
+        self.lock_reducer().seed_reload_status(status);
+    }
+
+    pub fn set_reload_status(&self, status: Option<SessionReloadStatus>) -> Option<BridgeEvent> {
+        self.lock_reducer().set_reload_status(status)
     }
 
     pub fn client(&self) -> &Arc<DaemonClient> {
@@ -356,6 +372,7 @@ pub struct SessionSubscriberConfig {
     pub cache_ttl_ms: i64,
     pub reconnect_delay_ms: u64,
     pub initial_evidence: Vec<EvidenceEntry>,
+    pub initial_reload_status: Option<SessionReloadStatus>,
 }
 
 impl Default for SessionSubscriberConfig {
@@ -364,6 +381,7 @@ impl Default for SessionSubscriberConfig {
             cache_ttl_ms: 300_000,
             reconnect_delay_ms: 50,
             initial_evidence: Vec::new(),
+            initial_reload_status: None,
         }
     }
 }
@@ -463,6 +481,9 @@ pub async fn start_subscription(
     subscriber.set_cache_ttl_ms(config.cache_ttl_ms);
     if !config.initial_evidence.is_empty() {
         subscriber.seed_evidence(config.initial_evidence);
+    }
+    if config.initial_reload_status.is_some() {
+        subscriber.seed_reload_status(config.initial_reload_status);
     }
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let baseline_events = subscriber

@@ -111,6 +111,26 @@ export interface AckResponse {
   header?: SessionHeaderState;
 }
 
+export interface ReloadDaemonResponse {
+  queued: boolean;
+  facets_changed: boolean;
+  hooks_changed: boolean;
+  permissions_changed: boolean;
+  context_files_reloaded: boolean;
+  extensions_changed?: boolean;
+  subagents_changed?: boolean;
+  skills_changed?: boolean;
+  mcp_servers_changed?: boolean;
+  permission_monitor_changed?: boolean;
+  plugins_changed?: boolean;
+  plugins_deferred?: boolean;
+  failed?: string[];
+  failed_details?: string[];
+  resulting_cursor?: string | null;
+  target_revision?: string | null;
+  unknown_fields?: string[];
+}
+
 export interface LocalShellResponse {
   command: string;
   exit_code: number | null;
@@ -359,7 +379,7 @@ export interface BridgeResponseMap {
   get_effective_tools: EffectiveToolsBridgeResponse;
   goal_control: AckResponse;
   set_autodrain: { notification_autodrain: boolean };
-  reload_daemon: { reloaded: true; warnings?: string[] };
+  reload_daemon: ReloadDaemonResponse;
   reset_shell: AckResponse;
   run_local_shell: LocalShellResponse;
   mcp_control: McpControlResponse;

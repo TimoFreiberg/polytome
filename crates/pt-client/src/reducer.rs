@@ -12,21 +12,28 @@ use pt_bridge::{
     EvidenceKind, FlaggedFileEntry, HeaderGoalSummary, HostId, InterrogativeKindTag,
     JobSummary, LifecycleMarkerItem, LifecycleMarkerType, PendingInterrogative, PluginSurfaceEntry,
     QueuedInputPreview, SessionActivitySummary, SessionAttachedState, SessionCatalogState,
-    SessionHeaderState, SessionKey, SessionLifecycleState, SessionSummary, SessionViewSnapshot,
-    SnapshotReplaceReason, TodoEntry, ToolInvocationDetail, ToolInvocationStatus, TranscriptItem,
-    TranscriptTurn, TurnCompletionState, TurnContentOrderItem, TurnKindTag, UnknownWireDiagnostic,
-    UserPromptAttachment, UserPromptSummary, WaitingInterrogativeSummary, WarmCacheStatus,
+    SessionHeaderState, SessionKey, SessionLifecycleState, SessionReloadStatus, SessionSummary,
+    SessionViewSnapshot, SnapshotReplaceReason, TodoEntry, ToolInvocationDetail,
+    ToolInvocationStatus, TranscriptItem, TranscriptTurn, TurnCompletionState,
+    TurnContentOrderItem, TurnKindTag, UnknownWireDiagnostic, UserPromptAttachment,
+    UserPromptSummary, WaitingInterrogativeSummary, WarmCacheStatus,
 };
 use pt_wire::{
     BlockDeltaPayload, ContentBlockKind, DaemonCatalogV1, DaemonEvent, DaemonEventEnvelope,
     InterrogativeType, PublicBlockV1, PublicHistoryBodyV1, PublicHistoryItemV1,
     PublicHistoryPageV1, PublicInterrogativePreviewV1, PublicToolResultBlockV1,
     PublicToolResultContentV1, SessionStateSnapshot, SessionSyncSnapshotV1, SyncRecordKindV1,
-    SyncRecordV1, ToolCallDaemonEvent, ToolResultDaemonEvent,
+    SyncRecordV1, ToolCallDaemonEvent, ToolResultDaemonEvent, WireStreamKind,
 };
 
 use crate::client::Fetched;
 use crate::evidence::merge_reopened_evidence;
+use crate::reload::{
+    parse_reload_response, redact_reload_decode_diagnostic,
+    redact_unknown_reload_event_diagnostic, reload_status_from_error,
+    reload_status_from_response, reload_status_from_unknown_event,
+    reload_status_waiting_for_idle,
+};
 
 /// Session identity and lifecycle metadata supplied by the host/fleet layer.
 #[derive(Debug, Clone)]
@@ -759,6 +766,8 @@ pub struct SessionReducer {
     subagent_cwds: HashMap<String, Vec<String>>,
     subagent_parent_turns: HashMap<String, (u64, Option<String>)>,
     removed_queue_item_revisions: HashMap<String, u64>,
+    reload_status: Option<SessionReloadStatus>,
+    reload_completed_seq: u64,
 }
 
 // ============================================================================
@@ -1747,7 +1756,35 @@ impl SessionReducer {
             subagent_cwds: HashMap::new(),
             subagent_parent_turns: HashMap::new(),
             removed_queue_item_revisions: HashMap::new(),
+            reload_status: None,
+            reload_completed_seq: 0,
         }
+    }
+
+    pub fn reload_status(&self) -> Option<SessionReloadStatus> {
+        self.reload_status.clone()
+    }
+
+    pub fn reload_completed_seq(&self) -> u64 {
+        self.reload_completed_seq
+    }
+
+    pub fn seed_reload_status(&mut self, status: Option<SessionReloadStatus>) {
+        self.reload_status = status;
+    }
+
+    pub fn set_reload_status(
+        &mut self,
+        status: Option<SessionReloadStatus>,
+    ) -> Option<BridgeEvent> {
+        if self.reload_status == status {
+            return None;
+        }
+        self.reload_status = status;
+        Some(BridgeEvent::SessionHeaderUpdated {
+            session_key: self.metadata.session_key.clone(),
+            header: self.header(),
+        })
     }
 
     pub fn evidence(&self) -> Vec<EvidenceEntry> {
@@ -2105,6 +2142,7 @@ impl SessionReducer {
             notification_autodrain: self.notification_autodrain,
             notification_autodrain_known: self.notification_autodrain_known,
             systemic_failure,
+            reload_status: self.reload_status.clone(),
         }
     }
 
@@ -3713,7 +3751,15 @@ impl SessionReducer {
         diagnostics: &[UnknownWireDiagnostic],
     ) -> Vec<BridgeEvent> {
         let event_ms = parse_rfc3339_ms(&envelope.emitted_at).unwrap_or_else(now_ms);
-        let mut events = self.record_unknown_diagnostics(diagnostics);
+        let is_reload_event = matches!(
+            &envelope.event,
+            DaemonEvent::ReloadQueued(_) | DaemonEvent::ReloadCompleted(_)
+        );
+        let mut events = if is_reload_event {
+            Vec::new()
+        } else {
+            self.record_unknown_diagnostics(diagnostics)
+        };
         if matches!(&envelope.event, DaemonEvent::Unknown(_)) && diagnostics.is_empty() {
             if let DaemonEvent::Unknown(variant) = &envelope.event {
                 events.extend(self.record_unknown_diagnostics(std::slice::from_ref(&variant.diagnostic)));
@@ -4154,6 +4200,75 @@ impl SessionReducer {
             }
             DaemonEvent::CompactionComplete(_) => {
                 self.state_refresh_requested = true;
+            }
+            DaemonEvent::ReloadQueued(event) => {
+                if !event.unknown_fields.is_empty() {
+                    let diag = redact_unknown_reload_event_diagnostic(
+                        "reload_queued",
+                        emitted_at.map(str::to_string),
+                        &event.unknown_fields,
+                    );
+                    let unknown_keys: Vec<String> = event.unknown_fields.keys().cloned().collect();
+                    events.extend(self.record_unknown_diagnostics(std::slice::from_ref(&diag)));
+                    if let Some(ev) = self.set_reload_status(Some(
+                        reload_status_from_unknown_event("reload_queued", unknown_keys),
+                    )) {
+                        events.push(ev);
+                    }
+                } else if let Some(ev) = self.set_reload_status(Some(
+                    reload_status_waiting_for_idle(
+                        "Reload queued; waiting for the current turn or active work to finish.",
+                    ),
+                )) {
+                    events.push(ev);
+                }
+            }
+            DaemonEvent::ReloadCompleted(event) => {
+                self.reload_completed_seq = self.reload_completed_seq.saturating_add(1);
+                let mut outer_unknown = Vec::new();
+                if !event.unknown_fields.is_empty() {
+                    let diag = redact_unknown_reload_event_diagnostic(
+                        "reload_completed",
+                        emitted_at.map(str::to_string),
+                        &event.unknown_fields,
+                    );
+                    outer_unknown = event.unknown_fields.keys().cloned().collect();
+                    events.extend(self.record_unknown_diagnostics(std::slice::from_ref(&diag)));
+                }
+                match parse_reload_response(
+                    &event.response,
+                    WireStreamKind::DaemonEvent,
+                    "reload_completed",
+                    emitted_at.map(str::to_string),
+                ) {
+                    Ok(fetched) => {
+                        if !fetched.diagnostics.is_empty() {
+                            events.extend(self.record_unknown_diagnostics(&fetched.diagnostics));
+                        }
+                        let next_status =
+                            reload_status_from_response(&fetched.value, &outer_unknown);
+                        if next_status.is_none() {
+                            self.catalog_refresh_requested = true;
+                            self.state_refresh_requested = true;
+                        }
+                        if let Some(ev) = self.set_reload_status(next_status) {
+                            events.push(ev);
+                        }
+                    }
+                    Err(err) => {
+                        let diag = redact_reload_decode_diagnostic(
+                            WireStreamKind::DaemonEvent,
+                            "reload_completed",
+                            emitted_at.map(str::to_string),
+                            &event.response,
+                        );
+                        events.extend(self.record_unknown_diagnostics(std::slice::from_ref(&diag)));
+                        let next_status = reload_status_from_error(&err);
+                        if let Some(ev) = self.set_reload_status(Some(next_status)) {
+                            events.push(ev);
+                        }
+                    }
+                }
             }
             _ => {}
         }
