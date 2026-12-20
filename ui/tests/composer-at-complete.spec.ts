@@ -137,8 +137,10 @@ async function setupMock(
 ) {
   const fileSearchQueries: string[] = [];
   const pendingSearches: DeferredSearch[] = [];
+  let emit: (event: Record<string, unknown>) => void = () => {};
 
   await page.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (event) => ws.send(JSON.stringify({ event }));
     ws.onMessage((raw) => {
       const msg = JSON.parse(String(raw));
       const req = msg.req ?? msg;
@@ -223,7 +225,7 @@ async function setupMock(
   await page.goto("/?pt_token=test");
   const composer = page.locator("[data-composer]");
   await expect(composer).toBeVisible();
-  return { composer, fileSearchQueries, pendingSearches };
+  return { composer, fileSearchQueries, pendingSearches, emit: (ev: Record<string, unknown>) => emit(ev) };
 }
 
 test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: completions", async ({
@@ -521,6 +523,42 @@ test("FR #27: ArrowLeft/ArrowRight within unchanged @xyz token preserves file re
 
   await page.keyboard.press("Tab");
   await expect(composer).toHaveText("@xyz2 ");
+});
+
+test("FR #27: session_catalog_updated removing a match while file search is pending is not resurrected on merge", async ({
+  page,
+}) => {
+  const { composer, pendingSearches, emit } = await setupMock(page, {
+    deferFileSearch: true,
+  });
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+
+  await composer.click();
+  await page.keyboard.type("@fast");
+  await expect(listbox).toBeVisible();
+  await expect(rows.filter({ hasText: "@skill:fast-check" })).toHaveCount(1);
+  await expect.poll(() => pendingSearches.length).toBe(1);
+
+  // While the file search is still pending, remove fast-check via live session_catalog_updated.
+  const updatedCatalog = makeSnapshot().catalog;
+  updatedCatalog.catalog_revision = "2";
+  updatedCatalog.skills = updatedCatalog.skills.filter(
+    (s) => s.name !== "fast-check",
+  );
+  emit({
+    type: "session_catalog_updated",
+    session_key: "local:at-1",
+    catalog: updatedCatalog,
+  });
+
+  await expect(rows.filter({ hasText: "@skill:fast-check" })).toHaveCount(0);
+
+  // Now resolve the pending file search -> merged list must include the file and NOT resurrect @skill:fast-check.
+  pendingSearches[0].resolve([{ path: "src/fast_path.rs", kind: "file" }]);
+
+  await expect(rows.filter({ hasText: "@src/fast_path.rs" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "@skill:fast-check" })).toHaveCount(0);
 });
 
 test("FR #27: range selection and chip-caret reject both keyboard and pointer completion insertion", async ({

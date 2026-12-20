@@ -1107,7 +1107,14 @@ export function SessionFooter(p: {
           </div>
           <Show when={flyoutModel()}>
             {(fm) => (
-              <Portal>
+              <Portal
+                mount={
+                  modelPopEl?.closest(".shell") ??
+                  rootEl?.closest(".shell") ??
+                  document.querySelector(".shell") ??
+                  document.body
+                }
+              >
                 <div
                   ref={effortFlyoutEl}
                   class="effort-flyout"

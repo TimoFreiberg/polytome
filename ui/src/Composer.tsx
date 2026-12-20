@@ -2238,8 +2238,13 @@ export function Composer(p: {
             }
             activeCompletionCtx.fileEntries = r.entries;
             if (parsedAt.mode === "mixed") {
+              const liveCatalogItems = matchCatalogSuggestions(
+                p.view.catalog,
+                parsedAt,
+                12,
+              );
               updateSuggestions(
-                mergeMixedSuggestions(r.entries, catalogItems, query, 12),
+                mergeMixedSuggestions(r.entries, liveCatalogItems, query, 12),
                 { preserveSelection: true },
               );
             } else {

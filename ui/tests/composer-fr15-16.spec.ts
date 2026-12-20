@@ -628,6 +628,46 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     await expect(modelPop).toBeVisible();
     await expect(flyout).toBeVisible();
 
+    const checkFlyoutThemeStyles = async () => {
+      return await page.evaluate(() => {
+        const pop = document.querySelector<HTMLElement>(
+          '[data-session-popup="model"]',
+        );
+        const fo = document.querySelector<HTMLElement>("[data-effort-flyout]");
+        if (!pop || !fo) return { ok: false, reason: "missing" };
+        const popStyle = getComputedStyle(pop);
+        const foStyle = getComputedStyle(fo);
+        const inShell = !!fo.closest(".shell");
+        const bgOpaque =
+          foStyle.backgroundColor !== "rgba(0, 0, 0, 0)" &&
+          foStyle.backgroundColor !== "transparent" &&
+          foStyle.backgroundColor === popStyle.backgroundColor;
+        const hasShadow =
+          foStyle.boxShadow !== "none" && foStyle.boxShadow.length > 0;
+        const hasBorder =
+          parseFloat(foStyle.borderTopWidth) > 0 &&
+          foStyle.borderTopStyle !== "none";
+        const colorMatches = foStyle.color === popStyle.color;
+        return {
+          ok: inShell && bgOpaque && hasShadow && hasBorder && colorMatches,
+          inShell,
+          bgOpaque,
+          hasShadow,
+          hasBorder,
+          colorMatches,
+          foBg: foStyle.backgroundColor,
+          popBg: popStyle.backgroundColor,
+          foColor: foStyle.color,
+          popColor: popStyle.color,
+          foShadow: foStyle.boxShadow,
+        };
+      });
+    };
+
+    // Verify theme styling at wide viewport (1340x870).
+    const wideStyles = await checkFlyoutThemeStyles();
+    expect(wideStyles.ok, JSON.stringify(wideStyles)).toBe(true);
+
     // Shrink viewport while sidebar and model popup + effort flyout remain open.
     await page.setViewportSize({ width: 760, height: 520 });
 
@@ -668,6 +708,10 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
         });
       })
       .toEqual({ ok: true, count: 4 });
+
+    // Verify theme styling remains opaque and themed after resize to 760x520.
+    const narrowStyles = await checkFlyoutThemeStyles();
+    expect(narrowStyles.ok, JSON.stringify(narrowStyles)).toBe(true);
 
     // Clicking an effort option in the portaled flyout must select it cleanly (not dismiss as outside click).
     await flyout.locator('[data-effort-option="high"]').click();
