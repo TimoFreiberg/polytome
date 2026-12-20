@@ -1276,3 +1276,51 @@ test("§1: unrelated drop resolution keeps include_ignored off", async ({
   expect(fileSearches[0].type).toBe("search_session_files");
   expect(fileSearches[0].include_ignored).toBeFalsy();
 });
+
+test("§1: typing @.env directly with zero tracked matches exposes toggle & Shift+Tab and reveals ignored files", async ({
+  page,
+}) => {
+  const { composer, fileSearches } = await setupIgnoredMock(page);
+  const popover = page.locator(".suggestions-popover");
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+  const toggle = page.locator("[data-include-ignored-toggle]");
+
+  await composer.click();
+  // Type @.env directly (zero tracked matches, zero catalog matches).
+  await page.keyboard.insertText("@.env");
+  await expect(popover).toBeVisible();
+  await expect(listbox).toHaveCount(0);
+  await expect(page.locator("[data-suggestions-empty]")).toHaveText(
+    "No matching files",
+  );
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(fileSearches.at(-1)).toMatchObject({
+    type: "search_session_files",
+    query: ".env",
+    include_ignored: false,
+  });
+
+  // Enable ignored files via Shift+Tab -> .env and .env.local appear immediately.
+  await page.keyboard.press("Shift+Tab");
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(listbox).toBeVisible();
+  await expect(rows.filter({ hasText: "@.env" })).toHaveCount(2);
+  expect(fileSearches.at(-1)).toMatchObject({
+    type: "search_session_files",
+    query: ".env",
+    include_ignored: true,
+  });
+
+  // Toggle back off via click -> empty state stays open with toggle reachable.
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(composer).toBeFocused();
+  await expect(popover).toBeVisible();
+  await expect(listbox).toHaveCount(0);
+
+  // Escape dismisses the empty picker cleanly.
+  await page.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+});

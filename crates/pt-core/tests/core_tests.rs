@@ -3362,6 +3362,7 @@ async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlink
 
     std::fs::create_dir_all(repo.join("src")).expect("src");
     std::fs::create_dir_all(repo.join("sub")).expect("sub");
+    std::fs::create_dir_all(repo.join("nested")).expect("nested");
     std::fs::create_dir_all(repo.join("target/debug")).expect("target");
     std::fs::create_dir_all(repo.join("dist")).expect("dist");
     std::fs::create_dir_all(repo.join(".git/objects")).expect(".git");
@@ -3374,8 +3375,10 @@ async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlink
         "sub/ignored.txt\ntarget/\ndist/\n*.log\n",
     )
     .expect("gitignore");
+    std::fs::write(repo.join("nested/.gitignore"), "local.out\n").expect("nested gitignore");
     std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").expect("main.rs");
     std::fs::write(repo.join("sub/ignored.txt"), "nested ignored\n").expect("ignored.txt");
+    std::fs::write(repo.join("nested/local.out"), "subdir ignored\n").expect("local.out");
     std::fs::write(repo.join("target/debug/app"), "bin\n").expect("target/debug/app");
     std::fs::write(repo.join("dist/bundle.js"), "js\n").expect("dist/bundle.js");
     std::fs::write(repo.join(".env"), "SECRET=1\n").expect(".env");
@@ -3389,6 +3392,12 @@ async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlink
         std::os::unix::fs::symlink(outside.join("leak.txt"), repo.join("escape-file.txt"))
             .expect("symlink file");
         std::os::unix::fs::symlink(&outside, repo.join("escape-dir")).expect("symlink dir");
+        std::os::unix::fs::symlink(repo.join(".git/HEAD"), repo.join("vcs-git-head-link"))
+            .expect("symlink .git/HEAD");
+        std::os::unix::fs::symlink(repo.join(".git"), repo.join("vcs-git-dir-link"))
+            .expect("symlink .git");
+        std::os::unix::fs::symlink(repo.join(".jj/store"), repo.join("vcs-jj-store-link"))
+            .expect("symlink .jj/store");
     }
 
     let core = Core::with_options(core_options(&state_dir, &data_dir))
@@ -3418,6 +3427,7 @@ async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlink
     ));
     assert!(default_paths.contains(&"src/main.rs".to_string()));
     assert!(!default_paths.contains(&"sub/ignored.txt".to_string()));
+    assert!(!default_paths.contains(&"nested/local.out".to_string()));
     assert!(!default_paths.contains(&"target/debug/app".to_string()));
     assert!(!default_paths.contains(&"dist/bundle.js".to_string()));
     assert!(!default_paths.contains(&".env".to_string()));
@@ -3425,7 +3435,9 @@ async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlink
     assert!(!default_paths.iter().any(|p| {
         p == ".git" || p.starts_with(".git/") || p == ".jj" || p.starts_with(".jj/")
     }));
-    assert!(!default_paths.iter().any(|p| p.contains("escape") || p.contains("leak")));
+    assert!(!default_paths
+        .iter()
+        .any(|p| p.contains("escape") || p.contains("leak") || p.contains("vcs-")));
 
     // 2. Local draft (no daemon) with include_ignored: true.
     let ignored_paths = collect_paths(expect_ok(
@@ -3442,6 +3454,7 @@ async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlink
     ));
     assert!(ignored_paths.contains(&"src/main.rs".to_string()));
     assert!(ignored_paths.contains(&"sub/ignored.txt".to_string()));
+    assert!(ignored_paths.contains(&"nested/local.out".to_string()));
     assert!(ignored_paths.contains(&"target/debug/app".to_string()));
     assert!(ignored_paths.contains(&"dist/bundle.js".to_string()));
     assert!(ignored_paths.contains(&".env".to_string()));
@@ -3449,7 +3462,24 @@ async fn search_project_files_honors_include_ignored_excludes_vcs_blocks_symlink
     assert!(!ignored_paths.iter().any(|p| {
         p == ".git" || p.starts_with(".git/") || p == ".jj" || p.starts_with(".jj/")
     }));
-    assert!(!ignored_paths.iter().any(|p| p.contains("escape") || p.contains("leak")));
+    assert!(!ignored_paths
+        .iter()
+        .any(|p| p.contains("escape") || p.contains("leak") || p.contains("vcs-")));
+
+    // 2b. Result limit is strictly bounded.
+    let limited_paths = collect_paths(expect_ok(
+        &core
+            .rpc(json!({
+                "type": "search_project_files",
+                "host_id": "local",
+                "project_path": repo.to_string_lossy(),
+                "query": "",
+                "include_ignored": true,
+                "limit": 3
+            }))
+            .await,
+    ));
+    assert_eq!(limited_paths.len(), 3);
 
     // 3. Remote draft MUST NEVER walk local disk, even when project_path exists locally.
     for include_ignored in [false, true] {

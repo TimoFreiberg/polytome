@@ -244,9 +244,10 @@ export function Composer(p: {
     [includeIgnored, setIncludeIgnored] = createSignal(false),
     [atFileMode, setAtFileMode] = createSignal(false),
     [fileSearchPending, setFileSearchPending] = createSignal(false),
-    [pickerEverShown, setPickerEverShown] = createSignal(false),
     [secretNotice, setSecretNotice] = createSignal<{
       token: string;
+      node: Text | null;
+      start: number;
       left: number;
       bottom: number;
     } | null>(null),
@@ -1505,7 +1506,7 @@ export function Composer(p: {
         cancelReverseSearch();
         return;
       }
-      if (suggestions().length) {
+      if (suggestions().length || isPickerVisible()) {
         e.preventDefault();
         dismissSuggestions({ rememberToken: true });
         return;
@@ -2124,15 +2125,11 @@ export function Composer(p: {
       }
     }
     if (next.length > 0) {
-      setPickerEverShown(true);
       updateSuggestionsPlacement();
     }
   }
   const isPickerVisible = () =>
-    suggestions().length > 0 ||
-    (atFileMode() &&
-      pickerEverShown() &&
-      (fileSearchPending() || includeIgnored()));
+    suggestions().length > 0 || (atFileMode() && fileSearchAvailable());
   const isAtFilePickerOpen = () => atFileMode() && isPickerVisible();
   const fileSearchAvailable = () => {
     const sessionKey = p.view.session_key;
@@ -2148,18 +2145,71 @@ export function Composer(p: {
     }
     setSecretNotice(null);
   }
-  function showSecretNoticeForToken(token: string, node: Text, start: number) {
-    dismissSecretNotice();
+  function findTokenRangeInComposer(
+    token: string,
+    preferredNode?: Text | null,
+    preferredStart?: number,
+  ): { node: Text; start: number } | null {
+    if (!el || !token) return null;
+    if (
+      preferredNode &&
+      preferredNode.isConnected &&
+      el.contains(preferredNode) &&
+      typeof preferredStart === "number" &&
+      preferredStart >= 0 &&
+      preferredNode.data.slice(preferredStart, preferredStart + token.length) ===
+        token
+    ) {
+      return { node: preferredNode, start: preferredStart };
+    }
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let cur = walker.nextNode() as Text | null;
+    while (cur) {
+      if (
+        !cur.parentElement?.closest(
+          ".chip, [data-composer-code-block], [data-paste-chip]",
+        )
+      ) {
+        let idx = cur.data.indexOf(token);
+        while (idx !== -1) {
+          const beforeOk = idx === 0 || /\s/.test(cur.data[idx - 1]);
+          const afterIdx = idx + token.length;
+          const afterOk =
+            afterIdx === cur.data.length || /\s/.test(cur.data[afterIdx]);
+          if (beforeOk && afterOk) {
+            return { node: cur, start: idx };
+          }
+          idx = cur.data.indexOf(token, idx + 1);
+        }
+      }
+      cur = walker.nextNode() as Text | null;
+    }
+    return null;
+  }
+  function computeSecretNoticePosition(
+    token: string,
+    preferredNode?: Text | null,
+    preferredStart?: number,
+  ): { node: Text | null; start: number; left: number; bottom: number } {
     let left = 12;
     let bottom = (composeEl?.getBoundingClientRect().height ?? 48) + 6;
-    if (composeEl && node.isConnected) {
+    const found = findTokenRangeInComposer(token, preferredNode, preferredStart);
+    if (composeEl && found) {
       try {
         const refRange = document.createRange();
-        refRange.setStart(node, start);
-        refRange.setEnd(node, Math.min(node.length, start + token.length));
+        refRange.setStart(found.node, found.start);
+        refRange.setEnd(
+          found.node,
+          Math.min(found.node.length, found.start + token.length),
+        );
         const refRect = refRange.getBoundingClientRect();
         const composeRect = composeEl.getBoundingClientRect();
+        const editorRect = el?.getBoundingClientRect() ?? composeRect;
         if (refRect.width > 0 || refRect.height > 0) {
+          const clampedTop = Math.max(
+            editorRect.top,
+            Math.min(refRect.top, editorRect.bottom),
+          );
           left = Math.max(
             8,
             Math.min(
@@ -2167,23 +2217,75 @@ export function Composer(p: {
               Math.max(8, composeRect.width - 180),
             ),
           );
-          bottom = Math.max(0, composeRect.bottom - refRect.top + 6);
+          bottom = Math.max(0, composeRect.bottom - clampedTop + 6);
         }
       } catch {
         // Fallback to default composer-anchored coordinates.
       }
     }
-    setSecretNotice({ token, left, bottom });
+    return {
+      node: found?.node ?? preferredNode ?? null,
+      start: found?.start ?? preferredStart ?? 0,
+      left,
+      bottom,
+    };
+  }
+  function showSecretNoticeForToken(token: string, node: Text, start: number) {
+    dismissSecretNotice();
+    const pos = computeSecretNoticePosition(token, node, start);
+    setSecretNotice({ token, ...pos });
     secretNoticeTimer = setTimeout(() => {
       secretNoticeTimer = undefined;
       setSecretNotice(null);
     }, 4000);
   }
-  createEffect(() => {
-    const currentText = content();
+  function updateSecretNoticePosition() {
     const active = untrack(secretNotice);
     if (!active) return;
+    const pos = computeSecretNoticePosition(
+      active.token,
+      active.node,
+      active.start,
+    );
+    if (
+      Math.abs(pos.left - active.left) > 0.5 ||
+      Math.abs(pos.bottom - active.bottom) > 0.5 ||
+      pos.node !== active.node ||
+      pos.start !== active.start
+    ) {
+      setSecretNotice({ token: active.token, ...pos });
+    }
+  }
+  createEffect(() => {
+    const currentText = content();
+    const active = secretNotice();
+    if (!active) return;
     if (!hasReferenceToken(currentText, active.token)) {
+      dismissSecretNotice();
+      return;
+    }
+    updateSecretNoticePosition();
+    const onReflow = () => updateSecretNoticePosition();
+    el?.addEventListener("scroll", onReflow, { passive: true });
+    window.addEventListener("resize", onReflow);
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined" && composeEl) {
+      ro = new ResizeObserver(onReflow);
+      ro.observe(composeEl);
+      if (el) ro.observe(el);
+    }
+    onCleanup(() => {
+      el?.removeEventListener("scroll", onReflow);
+      window.removeEventListener("resize", onReflow);
+      ro?.disconnect();
+    });
+  });
+  let lastSessionKey = p.view.session_key;
+  createEffect(() => {
+    const sk = p.view.session_key;
+    if (sk !== lastSessionKey) {
+      lastSessionKey = sk;
+      dismissSuggestions();
       dismissSecretNotice();
     }
   });
@@ -2270,7 +2372,6 @@ export function Composer(p: {
     activeCompletionCtx = null;
     setIncludeIgnored(false);
     setAtFileMode(false);
-    setPickerEverShown(false);
     updateSuggestions([]);
   }
   onCleanup(() => {

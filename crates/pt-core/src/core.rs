@@ -5767,6 +5767,16 @@ async fn search_project_files(
     Ok(SearchSessionFilesResponse { entries })
 }
 
+fn has_vcs_component(rel: &Path) -> bool {
+    rel.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Normal(name)
+                if name == std::ffi::OsStr::new(".git") || name == std::ffi::OsStr::new(".jj")
+        )
+    })
+}
+
 fn walk_local_project_files(
     root: &Path,
     query: &str,
@@ -5811,16 +5821,17 @@ fn walk_local_project_files(
             break;
         }
         let path = entry.path();
-        if entry.path_is_symlink() {
+        let is_dir = if entry.path_is_symlink() {
             let Ok(target) = std::fs::canonicalize(path) else {
                 continue;
             };
-            if !target.starts_with(&canon_root) {
+            let Ok(rel_target) = target.strip_prefix(&canon_root) else {
+                continue;
+            };
+            if has_vcs_component(rel_target) {
                 continue;
             }
-        }
-        let is_dir = if entry.path_is_symlink() {
-            path.is_dir()
+            target.is_dir()
         } else {
             entry.file_type().is_some_and(|ft| ft.is_dir())
         };
