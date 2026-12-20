@@ -672,6 +672,39 @@ test("FR #27: selecting text outside the composer cancels pending @ search and p
   await expect(listbox).toHaveCount(0);
 });
 
+test("FR #27: empty selection followed by session_catalog_updated does not resurrect @ picker", async ({
+  page,
+}) => {
+  const { composer, emit } = await setupMock(page);
+  const listbox = page.locator(".suggestions");
+
+  await composer.click();
+  await page.keyboard.insertText("@fast");
+  await expect(listbox).toBeVisible();
+
+  // Clear selection completely (rangeCount === 0).
+  await page.evaluate(() => {
+    window.getSelection()?.removeAllRanges();
+  });
+  await expect(listbox).toHaveCount(0);
+
+  // Emit a live session_catalog_updated with a new matching skill -> picker must stay closed.
+  const updatedCatalog = makeSnapshot().catalog;
+  updatedCatalog.catalog_revision = "5";
+  updatedCatalog.skills = [
+    ...updatedCatalog.skills,
+    { name: "fast-resurrect-check", description: "Should not reopen picker" },
+  ];
+  emit({
+    type: "session_catalog_updated",
+    session_key: "local:at-1",
+    catalog: updatedCatalog,
+  });
+
+  await page.waitForTimeout(100);
+  await expect(listbox).toHaveCount(0);
+});
+
 test("FR #27: range selection and chip-caret reject both keyboard and pointer completion insertion", async ({
   page,
 }) => {

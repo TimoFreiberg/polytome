@@ -2160,7 +2160,7 @@ export function Composer(p: {
       dismissSuggestions();
       return;
     }
-    const tok = findCaretTextToken();
+    const tok = findCaretTextToken(true);
     if (!tok || !tok.token) {
       dismissSuggestions();
       return;
