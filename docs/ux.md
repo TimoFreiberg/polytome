@@ -90,6 +90,19 @@ Treat a JJ diff as an explicitly scoped, read-only document. Provide a changed-f
 
 For completed turns, show an honest `"Edited N files (via tools)"` card built from Polytoken's built-in file tool results (`write_target` + bounded `DiffPreview`, explicitly excluding shell edits and truncated on rewind). Never label a dirty working copy as “Last turn”.
 
+## Composer and transcript follow-ups
+
+- Each `@` picker opens with ignored files excluded. Insert a reference such as `.env` immediately and briefly show “May contain secrets” directly above it. Keep focus in the composer and allow typing and sending without confirmation.
+- Inline Background must target the exact shell invocation shown. Wait for daemon-side identity checking before exposing the button. Keep `/bg-shell` as the current-tool command.
+
+## macOS launch environment
+
+When trusted local Polytoken config references missing exports, automatically query the user’s interactive login shell with a timeout. Preserve inherited values. Pass only the requested missing exports to local Polytoken child processes. Keep values out of the UI, logs and persistent storage.
+
+## Config reload
+
+After a config save, automatically reload app-managed local daemons once idle, including those shared with another client. Wait for turns, jobs, services and pending questions to finish. Keep SSH and externally managed daemons on manual reload. Reloading config cannot refresh a running daemon’s inherited environment.
+
 ## Deferred capabilities
 
 - **Side-chat, session fork, split conversations, and Promote:** Deferred until upstream Polytoken adds a native `/fork` primitive (no client-side session directory copying or synthetic transcript summaries).
