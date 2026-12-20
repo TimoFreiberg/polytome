@@ -4491,6 +4491,44 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   right: 18px;
 }
 
+.pt-tooltip {
+  position: fixed;
+  z-index: 1400;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 320px;
+  padding: 5px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--popup);
+  color: var(--fg);
+  font-family: var(--sans);
+  font-size: calc(13px * var(--pt-font-scale, 1));
+  line-height: 18px;
+  font-weight: 500;
+  box-shadow: 0 8px 18px rgba(15, 23, 42, 0.24);
+  pointer-events: none;
+  user-select: none;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+.pt-tooltip-label {
+  min-width: 0;
+}
+.pt-tooltip-kbd {
+  flex: none;
+  font-family: var(--sans);
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--divider);
+  background: var(--hover);
+  color: var(--mut);
+  white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .spin,
   .duration-spin {

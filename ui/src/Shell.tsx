@@ -9,6 +9,7 @@ import {
   type JSX,
 } from "solid-js";
 import { Portal } from "solid-js/web";
+import { TooltipHost } from "./Tooltip";
 import {
   Archive,
   FolderOpen,
@@ -3621,6 +3622,7 @@ export function Shell(p: {
           </div>
         )}
       </Show>
+      <TooltipHost mount={() => shellEl} />
     </div>
   );
 }
