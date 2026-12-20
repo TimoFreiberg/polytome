@@ -10,6 +10,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import { TooltipHost } from "./Tooltip";
+import { hasOpenModal } from "./Modal";
 import {
   Archive,
   FolderOpen,
@@ -1566,7 +1567,7 @@ export function Shell(p: {
       inEditable: isEditableTarget(
         event ? event.target : document.activeElement,
       ),
-      modalOpen: !!modal(),
+      modalOpen: !!modal() || hasOpenModal(),
       event,
     };
   }
@@ -1574,7 +1575,7 @@ export function Shell(p: {
     executeCommand(a, commandContext());
   }
   function key(e: KeyboardEvent) {
-    if (e.defaultPrevented || isImeEvent(e)) return;
+    if (e.defaultPrevented || isImeEvent(e) || hasOpenModal()) return;
     if (e.key === "Escape") {
       const hadHoverPreview = !!hoverPreview();
       dismissHoverPreview();

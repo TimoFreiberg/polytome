@@ -17,6 +17,7 @@ import {
   MoreHorizontal,
   X,
 } from "lucide-solid";
+import { hasOpenModal } from "./Modal";
 import type {
   ResolvedTranscriptPath,
   SessionWorkbenchState,
@@ -1026,6 +1027,7 @@ export function Workbench(p: {
       setOverviewOpen(!!detail?.open);
     };
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (hasOpenModal()) return;
       if (ev.key === "Escape" && overflowOpen()) {
         ev.preventDefault();
         ev.stopPropagation();

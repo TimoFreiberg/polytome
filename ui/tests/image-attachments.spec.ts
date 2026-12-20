@@ -43,20 +43,44 @@ function makeSummary() {
   };
 }
 
+type AttachmentHandler = (req: {
+  artifact_id: string;
+  offset?: number;
+}) =>
+  | {
+      ok: true;
+      data: {
+        artifact_id: string;
+        offset: number;
+        total_bytes?: number | null;
+        media_type?: string | null;
+        data_base64: string;
+      };
+    }
+  | { ok: false; error: { code: string; message: string } };
+
 async function setupMock(
   page: Page,
   opts: {
     turns: unknown[];
     attachments?: Record<string, { media_type: string; data_base64: string }>;
+    onReadAttachment?: AttachmentHandler;
   },
 ) {
-  const requestedArtifacts: string[] = [];
+  const requestedArtifacts: Array<{ artifact_id: string; offset?: number }> = [];
 
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
       const { id, req } = JSON.parse(String(raw));
       if (req.type === "read_attachment") {
-        requestedArtifacts.push(req.artifact_id);
+        requestedArtifacts.push({
+          artifact_id: req.artifact_id,
+          offset: req.offset,
+        });
+        if (opts.onReadAttachment) {
+          ws.send(JSON.stringify({ id, res: opts.onReadAttachment(req) }));
+          return;
+        }
         const found = opts.attachments?.[req.artifact_id];
         if (!found) {
           ws.send(
@@ -145,60 +169,73 @@ async function setupMock(
   return { requestedArtifacts };
 }
 
+function makeTurnWithAttachments(
+  turnId: string,
+  attachments: Array<{
+    attachment_id: string | null;
+    media_type: string;
+    byte_length: number;
+    availability: "available" | "unavailable";
+    text_fallback: string;
+  }>,
+) {
+  return {
+    kind: "turn",
+    turn_id: turnId,
+    generation: 1,
+    prompt_id: `p-${turnId}`,
+    user_prompt: {
+      text: "Check attached images",
+      images_count: attachments.length,
+      attachments,
+    },
+    activity_groups: [],
+    pre_answer_prose: [],
+    final_answer_markdown: "Done.",
+    completion: {
+      state: "completed_collapsed",
+      duration_ms: 400,
+    },
+    started_at_ms: Date.now() - 2000,
+    ended_at_ms: Date.now() - 1600,
+  };
+}
+
 test("FR #2: renders persisted user prompt images via read_attachment with fallbacks and lightbox", async ({
   page,
 }) => {
   const { requestedArtifacts } = await setupMock(page, {
     turns: [
-      {
-        kind: "turn",
-        turn_id: "turn-img-1",
-        generation: 1,
-        prompt_id: "p-img-1",
-        user_prompt: {
-          text: "Compare these two screenshots",
-          images_count: 4,
-          attachments: [
-            {
-              attachment_id: "att-red",
-              media_type: "image/png",
-              byte_length: 68,
-              availability: "available",
-              text_fallback: "red.png",
-            },
-            {
-              attachment_id: "att-blue",
-              media_type: "image/png",
-              byte_length: 68,
-              availability: "available",
-              text_fallback: "blue.png",
-            },
-            {
-              attachment_id: null,
-              media_type: "image/png",
-              byte_length: 120,
-              availability: "unavailable",
-              text_fallback: "expired.png",
-            },
-            {
-              attachment_id: "att-unsafe",
-              media_type: "text/html",
-              byte_length: 32,
-              availability: "available",
-              text_fallback: "not-an-image.html",
-            },
-          ],
+      makeTurnWithAttachments("turn-img-1", [
+        {
+          attachment_id: "att-red",
+          media_type: "image/png",
+          byte_length: 68,
+          availability: "available",
+          text_fallback: "red.png",
         },
-        activity_groups: [],
-        pre_answer_prose: [],
-        final_answer_markdown: "Both look good.",
-        completion: {
-          state: "completed_collapsed",
-          duration_ms: 400,
+        {
+          attachment_id: "att-blue",
+          media_type: "image/png",
+          byte_length: 70,
+          availability: "available",
+          text_fallback: "blue.png",
         },
-        started_at_ms: Date.now() - 2000,
-        ended_at_ms: Date.now() - 1600,
-      },
+        {
+          attachment_id: null,
+          media_type: "image/png",
+          byte_length: 120,
+          availability: "unavailable",
+          text_fallback: "expired.png",
+        },
+        {
+          attachment_id: "att-unsafe",
+          media_type: "text/html",
+          byte_length: 32,
+          availability: "available",
+          text_fallback: "not-an-image.html",
+        },
+      ]),
     ],
     attachments: {
       "att-red": { media_type: "image/png", data_base64: RED_PNG_B64 },
@@ -226,7 +263,9 @@ test("FR #2: renders persisted user prompt images via read_attachment with fallb
   await expect(fallbacks.nth(1)).toHaveText("not-an-image.html");
 
   // Unsafe MIME type was rejected without invoking read_attachment.
-  expect(requestedArtifacts).not.toContain("att-unsafe");
+  expect(requestedArtifacts.map((r) => r.artifact_id)).not.toContain(
+    "att-unsafe",
+  );
 
   // Clicking first thumbnail opens shared fullscreen lightbox with prev/next navigation.
   await thumbs.nth(0).click();
@@ -254,11 +293,529 @@ test("FR #2: renders persisted user prompt images via read_attachment with fallb
   await expect(lightbox).toHaveCount(0);
 });
 
-test("FR #18: composer thumbnail opens fullscreen lightbox and only X button removes image", async ({
+test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk, and retry after failure", async ({
+  page,
+}) => {
+  const redBytes = Buffer.from(RED_PNG_B64, "base64");
+  const blueBytes = Buffer.from(BLUE_PNG_B64, "base64");
+  const splitAt = 32;
+
+  await setupMock(page, {
+    turns: [
+      makeTurnWithAttachments("turn-chunk-1", [
+        {
+          attachment_id: "att-chunked-total",
+          media_type: "image/png",
+          byte_length: redBytes.length,
+          availability: "available",
+          text_fallback: "chunked.png",
+        },
+        {
+          attachment_id: "att-absent-total-eof",
+          media_type: "image/png",
+          byte_length: blueBytes.length,
+          availability: "available",
+          text_fallback: "eof-ok.png",
+        },
+        {
+          attachment_id: "att-premature-eof",
+          media_type: "image/png",
+          byte_length: redBytes.length,
+          availability: "available",
+          text_fallback: "truncated.png",
+        },
+        {
+          attachment_id: "att-oversized-first",
+          media_type: "image/png",
+          byte_length: 33 * 1024 * 1024,
+          availability: "available",
+          text_fallback: "too-large.png",
+        },
+      ]),
+    ],
+    onReadAttachment: (req) => {
+      const off = req.offset ?? 0;
+      if (req.artifact_id === "att-chunked-total") {
+        const slice =
+          off === 0
+            ? redBytes.subarray(0, splitAt)
+            : redBytes.subarray(off);
+        return {
+          ok: true,
+          data: {
+            artifact_id: req.artifact_id,
+            offset: off,
+            total_bytes: redBytes.length,
+            media_type: "image/png",
+            data_base64: slice.toString("base64"),
+          },
+        };
+      }
+      if (req.artifact_id === "att-absent-total-eof") {
+        if (off === 0) {
+          return {
+            ok: true,
+            data: {
+              artifact_id: req.artifact_id,
+              offset: 0,
+              total_bytes: null,
+              media_type: "image/png",
+              data_base64: blueBytes.subarray(0, splitAt).toString("base64"),
+            },
+          };
+        }
+        if (off === splitAt) {
+          return {
+            ok: true,
+            data: {
+              artifact_id: req.artifact_id,
+              offset: splitAt,
+              total_bytes: null,
+              media_type: "image/png",
+              data_base64: blueBytes.subarray(splitAt).toString("base64"),
+            },
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            artifact_id: req.artifact_id,
+            offset: off,
+            total_bytes: null,
+            media_type: "image/png",
+            data_base64: "",
+          },
+        };
+      }
+      if (req.artifact_id === "att-premature-eof") {
+        return {
+          ok: true,
+          data: {
+            artifact_id: req.artifact_id,
+            offset: off,
+            total_bytes: redBytes.length,
+            media_type: "image/png",
+            data_base64:
+              off === 0 ? redBytes.subarray(0, 16).toString("base64") : "",
+          },
+        };
+      }
+      if (req.artifact_id === "att-oversized-first") {
+        return {
+          ok: true,
+          data: {
+            artifact_id: req.artifact_id,
+            offset: 0,
+            total_bytes: 32 * 1024 * 1024 + 1,
+            media_type: "image/png",
+            data_base64: RED_PNG_B64,
+          },
+        };
+      }
+      return { ok: false, error: { code: "not_found", message: "missing" } };
+    },
+  });
+
+  await page.goto("/");
+
+  // Valid chunked (with total) and valid absent-total (with wire EOF) load cleanly.
+  const thumbs = page.locator("[data-prompt-image-thumb]");
+  await expect(thumbs).toHaveCount(2);
+  await expect(thumbs.nth(0).locator("img")).toHaveAttribute(
+    "src",
+    `data:image/png;base64,${RED_PNG_B64}`,
+  );
+  // Absent-total recombined bytes encode to canonical base64.
+  await expect(thumbs.nth(1).locator("img")).toHaveAttribute(
+    "src",
+    `data:image/png;base64,${blueBytes.toString("base64")}`,
+  );
+
+  // Premature EOF and oversized first chunk render error fallbacks.
+  const fallbacks = page.locator("[data-prompt-image-error]");
+  await expect(fallbacks).toHaveCount(2);
+  await expect(fallbacks.nth(0)).toHaveText("truncated.png");
+  await expect(fallbacks.nth(1)).toHaveText("too-large.png");
+
+  // Exercise exact integrity boundaries directly in the browser runtime:
+  // exact 64 chunks, 65th chunk rejection, exact byte limit, oversized first chunk,
+  // gaps, overlaps, overshoot, inconsistent totals, malformed base64, absent-total EOF,
+  // and retry after failure.
+  const integrityResult = await page.evaluate(async () => {
+    const modPath: string = "/src/attachmentCache.ts";
+    const mod = (await import(modPath)) as typeof import("../src/attachmentCache");
+    const {
+      AttachmentLruCache,
+      MAX_ATTACHMENT_BYTES,
+      MAX_ATTACHMENT_CHUNKS,
+      DEFAULT_ATTACHMENT_CACHE_BYTES,
+    } = mod;
+
+    const results: Record<string, boolean | string | number> = {
+      defaultBytes: DEFAULT_ATTACHMENT_CACHE_BYTES,
+      maxBytes: MAX_ATTACHMENT_BYTES,
+      maxChunks: MAX_ATTACHMENT_CHUNKS,
+    };
+
+    const expectReject = async (fn: () => Promise<unknown>): Promise<string> => {
+      try {
+        await fn();
+        return "RESOLVED_UNEXPECTEDLY";
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    };
+
+    const oneByteB64 = btoa("A"); // 1 byte
+
+    // 1. Exact 64 chunks with declared total succeeds.
+    {
+      const cache = new AttachmentLruCache();
+      let calls = 0;
+      const url = await cache.fetch("k-64", "a-64", "image/png", async (_id, off = 0) => {
+        calls += 1;
+        return {
+          artifact_id: "a-64",
+          offset: off,
+          total_bytes: 64,
+          media_type: "image/png",
+          data_base64: oneByteB64,
+        };
+      });
+      results.exact64Calls = calls;
+      results.exact64Ok = url === `data:image/png;base64,${btoa("A".repeat(64))}`;
+    }
+
+    // 2. 65 chunks rejected before appending.
+    {
+      const cache = new AttachmentLruCache();
+      let calls = 0;
+      results.chunk65Err = await expectReject(() =>
+        cache.fetch("k-65", "a-65", "image/png", async (_id, off = 0) => {
+          calls += 1;
+          return {
+            artifact_id: "a-65",
+            offset: off,
+            total_bytes: 65,
+            media_type: "image/png",
+            data_base64: oneByteB64,
+          };
+        }),
+      );
+      results.chunk65Calls = calls;
+      results.chunk65Cached = cache.has("k-65");
+    }
+
+    // 3. Exact byte limit succeeds; limit + 1 on first chunk rejected before appending.
+    {
+      const limit = 128;
+      const cache = new AttachmentLruCache({ maxAttachmentBytes: limit });
+      const exactData = btoa("B".repeat(limit));
+      const okUrl = await cache.fetch("k-exact-bytes", "a-eb", "image/png", async () => ({
+        artifact_id: "a-eb",
+        offset: 0,
+        total_bytes: limit,
+        media_type: "image/png",
+        data_base64: exactData,
+      }));
+      results.exactBytesOk = okUrl === `data:image/png;base64,${exactData}`;
+
+      const oversizedFirstData = btoa("B".repeat(limit + 1));
+      results.oversizedFirstErr = await expectReject(() =>
+        cache.fetch("k-over-first", "a-of", "image/png", async () => ({
+          artifact_id: "a-of",
+          offset: 0,
+          total_bytes: null,
+          media_type: "image/png",
+          data_base64: oversizedFirstData,
+        })),
+      );
+      results.oversizedFirstCached = cache.has("k-over-first");
+    }
+
+    // 4. Non-zero first offset, gap, overlap, overshoot, inconsistent total, malformed base64.
+    {
+      const cache = new AttachmentLruCache();
+      results.nonZeroFirstErr = await expectReject(() =>
+        cache.fetch("k-nz", "a-nz", "image/png", async () => ({
+          artifact_id: "a-nz",
+          offset: 4,
+          total_bytes: 8,
+          media_type: "image/png",
+          data_base64: btoa("1234"),
+        })),
+      );
+      results.gapErr = await expectReject(() =>
+        cache.fetch("k-gap", "a-gap", "image/png", async (_id, off = 0) => ({
+          artifact_id: "a-gap",
+          offset: off === 0 ? 0 : off + 2,
+          total_bytes: 8,
+          media_type: "image/png",
+          data_base64: btoa("1234"),
+        })),
+      );
+      results.overlapErr = await expectReject(() =>
+        cache.fetch("k-ov", "a-ov", "image/png", async (_id, off = 0) => ({
+          artifact_id: "a-ov",
+          offset: off === 0 ? 0 : off - 1,
+          total_bytes: 8,
+          media_type: "image/png",
+          data_base64: btoa("1234"),
+        })),
+      );
+      results.overshootErr = await expectReject(() =>
+        cache.fetch("k-os", "a-os", "image/png", async (_id, off = 0) => ({
+          artifact_id: "a-os",
+          offset: off,
+          total_bytes: 5,
+          media_type: "image/png",
+          data_base64: btoa("1234"),
+        })),
+      );
+      results.inconsistentTotalErr = await expectReject(() =>
+        cache.fetch("k-it", "a-it", "image/png", async (_id, off = 0) => ({
+          artifact_id: "a-it",
+          offset: off,
+          total_bytes: off === 0 ? 8 : 10,
+          media_type: "image/png",
+          data_base64: btoa("1234"),
+        })),
+      );
+      results.malformedB64Err = await expectReject(() =>
+        cache.fetch("k-b64", "a-b64", "image/png", async () => ({
+          artifact_id: "a-b64",
+          offset: 0,
+          total_bytes: 4,
+          media_type: "image/png",
+          data_base64: "not!valid!b64",
+        })),
+      );
+    }
+
+    // 5. Absent total_bytes without EOF fails & does not cache; retry after failure succeeds.
+    {
+      const cache = new AttachmentLruCache();
+      let attempt = 0;
+      results.absentNoEofErr = await expectReject(() =>
+        cache.fetch("k-retry", "a-retry", "image/png", async (_id, off = 0) => {
+          attempt += 1;
+          if (off === 0) {
+            return {
+              artifact_id: "a-retry",
+              offset: 0,
+              total_bytes: null,
+              media_type: "image/png",
+              data_base64: btoa("ABCD"),
+            };
+          }
+          throw new Error("Network drop before EOF");
+        }),
+      );
+      results.afterFailCached = cache.has("k-retry");
+      results.afterFailInFlight = cache.inFlightCount;
+
+      const retryUrl = await cache.fetch("k-retry", "a-retry", "image/png", async (_id, off = 0) => {
+        if (off === 0) {
+          return {
+            artifact_id: "a-retry",
+            offset: 0,
+            total_bytes: null,
+            media_type: "image/png",
+            data_base64: btoa("ABCD"),
+          };
+        }
+        return {
+          artifact_id: "a-retry",
+          offset: off,
+          total_bytes: null,
+          media_type: "image/png",
+          data_base64: "",
+        };
+      });
+      results.retryOk = retryUrl === `data:image/png;base64,${btoa("ABCD")}`;
+      results.afterRetryCached = cache.has("k-retry");
+      results.afterRetryInFlight = cache.inFlightCount;
+      results.initialAttemptCalls = attempt;
+    }
+
+    return results;
+  });
+
+  expect(integrityResult.defaultBytes).toBe(64 * 1024 * 1024);
+  expect(integrityResult.maxBytes).toBe(32 * 1024 * 1024);
+  expect(integrityResult.maxChunks).toBe(64);
+  expect(integrityResult.exact64Calls).toBe(64);
+  expect(integrityResult.exact64Ok).toBe(true);
+  expect(String(integrityResult.chunk65Err)).toContain("maximum chunk count");
+  expect(integrityResult.chunk65Calls).toBe(64);
+  expect(integrityResult.chunk65Cached).toBe(false);
+  expect(integrityResult.exactBytesOk).toBe(true);
+  expect(String(integrityResult.oversizedFirstErr)).toContain("32 MiB limit");
+  expect(integrityResult.oversizedFirstCached).toBe(false);
+  expect(String(integrityResult.nonZeroFirstErr)).toContain("Gap");
+  expect(String(integrityResult.gapErr)).toContain("Gap");
+  expect(String(integrityResult.overlapErr)).toContain("Overlapping");
+  expect(String(integrityResult.overshootErr)).toContain("exceeds declared total");
+  expect(String(integrityResult.inconsistentTotalErr)).toContain("Inconsistent");
+  expect(String(integrityResult.malformedB64Err)).toContain("Malformed base64");
+  expect(String(integrityResult.absentNoEofErr)).toContain("Network drop before EOF");
+  expect(integrityResult.afterFailCached).toBe(false);
+  expect(integrityResult.afterFailInFlight).toBe(0);
+  expect(integrityResult.retryOk).toBe(true);
+  expect(integrityResult.afterRetryCached).toBe(true);
+  expect(integrityResult.afterRetryInFlight).toBe(0);
+  expect(integrityResult.initialAttemptCalls).toBe(2);
+});
+
+test("FR #2: LRU cache budget handles concurrent readers, abort cleanup, replacements, mixed sizes, and eviction order", async ({
   page,
 }) => {
   await setupMock(page, { turns: [] });
   await page.goto("/");
+
+  const cacheResult = await page.evaluate(async () => {
+    const modPath: string = "/src/attachmentCache.ts";
+    const { AttachmentLruCache } = (await import(
+      modPath
+    )) as typeof import("../src/attachmentCache");
+
+    // 1. Concurrent readers share one in-flight fetch; aborting one keeps the other alive;
+    // aborting all clears inFlight immediately.
+    const dedupCache = new AttachmentLruCache({ maxCacheBytes: 1024 });
+    let rpcCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const reader = async () => {
+      rpcCalls += 1;
+      await gate;
+      return {
+        artifact_id: "shared",
+        offset: 0,
+        total_bytes: 3,
+        media_type: "image/png",
+        data_base64: btoa("XYZ"),
+      };
+    };
+
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = dedupCache.fetch("k-shared", "shared", "image/png", reader, c1.signal);
+    const p2 = dedupCache.fetch("k-shared", "shared", "image/png", reader, c2.signal);
+    const inFlightDuring = dedupCache.inFlightCount;
+
+    // Abort only reader 1; reader 2 should still complete cleanly.
+    c1.abort();
+    let p1Aborted = false;
+    try {
+      await p1;
+    } catch (err) {
+      p1Aborted = err instanceof Error && err.name === "AbortError";
+    }
+    release();
+    const url2 = await p2;
+    const inFlightAfterSuccess = dedupCache.inFlightCount;
+
+    // Abort sole reader -> clears inFlight immediately.
+    const c3 = new AbortController();
+    const never = new Promise<never>(() => {});
+    const p3 = dedupCache.fetch(
+      "k-abort-only",
+      "abort-only",
+      "image/png",
+      () => never,
+      c3.signal,
+    );
+    const inFlightBeforeAbort = dedupCache.inFlightCount;
+    c3.abort();
+    let p3Aborted = false;
+    try {
+      await p3;
+    } catch (err) {
+      p3Aborted = err instanceof Error && err.name === "AbortError";
+    }
+    const inFlightAfterAbort = dedupCache.inFlightCount;
+
+    // 2. LRU eviction order, recency refresh on hit, mixed sizes, and replacements.
+    // Budget: 100 ASCII bytes.
+    const lru = new AttachmentLruCache({ maxCacheBytes: 100 });
+    const makeUrl = (len: number, fill: string) => {
+      const prefix = "data:image/png;base64,";
+      return prefix + fill.repeat(Math.max(0, len - prefix.length));
+    };
+
+    lru.set("small-a", makeUrl(30, "a")); // used: 30, order: [small-a]
+    lru.set("med-b", makeUrl(40, "b")); // used: 70, order: [small-a, med-b]
+    lru.set("small-c", makeUrl(30, "c")); // used: 100, order: [small-a, med-b, small-c]
+    const bytesAtFull = lru.bytesUsed;
+
+    // Touch small-a -> refreshes recency: order becomes [med-b, small-c, small-a]
+    const hitA = lru.get("small-a") !== undefined;
+
+    // Insert large-d (55 bytes): must evict med-b (40) then small-c (30) -> leaves [small-a (30), large-d (55)] = 85
+    lru.set("large-d", makeUrl(55, "d"));
+    const keysAfterLarge = lru.keys();
+    const bytesAfterLarge = lru.bytesUsed;
+
+    // Replace small-a (30 bytes) with a larger 45-byte entry -> 45 + 55 = 100 (no eviction needed!)
+    lru.set("small-a", makeUrl(45, "A"));
+    const keysAfterReplaceFit = lru.keys();
+    const bytesAfterReplaceFit = lru.bytesUsed;
+
+    // Replace small-a (45 bytes) with an oversized 120-byte entry (> 100 budget):
+    // removes stale small-a, does not insert oversized, leaves large-d intact!
+    const storedOversized = lru.set("small-a", makeUrl(120, "Z"));
+    const keysAfterOversized = lru.keys();
+    const bytesAfterOversized = lru.bytesUsed;
+
+    return {
+      rpcCalls,
+      inFlightDuring,
+      p1Aborted,
+      url2,
+      inFlightAfterSuccess,
+      inFlightBeforeAbort,
+      p3Aborted,
+      inFlightAfterAbort,
+      bytesAtFull,
+      hitA,
+      keysAfterLarge,
+      bytesAfterLarge,
+      keysAfterReplaceFit,
+      bytesAfterReplaceFit,
+      storedOversized,
+      keysAfterOversized,
+      bytesAfterOversized,
+    };
+  });
+
+  expect(cacheResult.rpcCalls).toBe(1);
+  expect(cacheResult.inFlightDuring).toBe(1);
+  expect(cacheResult.p1Aborted).toBe(true);
+  expect(cacheResult.url2).toBe(`data:image/png;base64,${Buffer.from("XYZ").toString("base64")}`);
+  expect(cacheResult.inFlightAfterSuccess).toBe(0);
+  expect(cacheResult.inFlightBeforeAbort).toBe(1);
+  expect(cacheResult.p3Aborted).toBe(true);
+  expect(cacheResult.inFlightAfterAbort).toBe(0);
+
+  expect(cacheResult.bytesAtFull).toBe(100);
+  expect(cacheResult.hitA).toBe(true);
+  expect(cacheResult.keysAfterLarge).toEqual(["small-a", "large-d"]);
+  expect(cacheResult.bytesAfterLarge).toBe(85);
+  expect(cacheResult.keysAfterReplaceFit).toEqual(["large-d", "small-a"]);
+  expect(cacheResult.bytesAfterReplaceFit).toBe(100);
+  expect(cacheResult.storedOversized).toBe(false);
+  expect(cacheResult.keysAfterOversized).toEqual(["large-d"]);
+  expect(cacheResult.bytesAfterOversized).toBe(55);
+});
+
+test("FR #18: composer thumbnail opens fullscreen lightbox, traps focus, isolates shortcuts, and only X button removes image", async ({
+  page,
+}) => {
+  await setupMock(page, { turns: [] });
+  await page.goto("/");
+  await expect(page.locator(".compose")).toBeVisible();
 
   // Attach two PNGs via composer file input.
   await page.evaluate(
@@ -284,20 +841,84 @@ test("FR #18: composer thumbnail opens fullscreen lightbox and only X button rem
   const thumbs = page.locator(".compose [data-composer-image]");
   await expect(thumbs).toHaveCount(2);
 
-  // Click thumbnail preview button -> opens lightbox, does NOT delete image.
-  await thumbs.nth(0).locator("[data-composer-image-preview]").click();
+  // Open transcript find bar first (underlying layer) so we can verify Escape closes only the top layer.
+  const previewBtn = thumbs.nth(0).locator("[data-composer-image-preview]");
+  await previewBtn.focus();
+  await previewBtn.click();
+
   const lightbox = page.locator("[data-image-lightbox]");
   await expect(lightbox).toBeVisible();
+  await expect(lightbox).toHaveAttribute("role", "dialog");
+  await expect(lightbox).toHaveAttribute("aria-modal", "true");
+  await expect(lightbox).toHaveAttribute("aria-label", "Image preview");
   await expect(page.locator("[data-image-lightbox-counter]")).toHaveText(
     "1 / 2",
   );
   await expect(thumbs).toHaveCount(2);
 
-  // ArrowRight navigates to second image; backdrop click closes lightbox.
+  // Initial focus lands on Close button.
+  const closeBtn = page.locator("[data-image-lightbox-close]");
+  const prevBtn = page.locator("[data-image-lightbox-prev]");
+  const nextBtn = page.locator("[data-image-lightbox-next]");
+  await expect(closeBtn).toBeFocused();
+
+  // Tab wraps forward through Close -> Prev -> Next -> Close without ever reaching underlying Remove button.
+  await page.keyboard.press("Tab");
+  await expect(prevBtn).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(nextBtn).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(closeBtn).toBeFocused();
+
+  // Shift+Tab wraps backward: Close -> Next -> Prev -> Close.
+  await page.keyboard.press("Shift+Tab");
+  await expect(nextBtn).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(prevBtn).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(closeBtn).toBeFocused();
+
+  // Attempting to programmatically focus the underlying Remove button is pulled back into the modal.
+  const removeBtnStayedUnfocused = await page.evaluate(() => {
+    const removeBtn = document.querySelector<HTMLButtonElement>(
+      "[data-composer-image-remove]",
+    )!;
+    removeBtn.focus();
+    return document.activeElement !== removeBtn &&
+      !!document.activeElement?.closest("[data-image-lightbox]");
+  });
+  expect(removeBtnStayedUnfocused).toBe(true);
+
+  // Global shortcuts (e.g. Meta+K command palette, Meta+F transcript find) do not fire while modal is open.
+  await page.keyboard.press("Meta+KeyK");
+  await expect(page.locator(".modal")).toHaveCount(0);
+  await page.keyboard.press("Meta+KeyF");
+  await expect(page.locator("[data-find-input]")).toHaveCount(0);
+
+  // ArrowRight navigates to second image; Escape closes lightbox and restores focus to opener.
   await page.keyboard.press("ArrowRight");
   await expect(page.locator("[data-image-lightbox-counter]")).toHaveText(
     "2 / 2",
   );
+  await page.keyboard.press("Escape");
+  await expect(lightbox).toHaveCount(0);
+  await expect(previewBtn).toBeFocused();
+  await expect(thumbs).toHaveCount(2);
+
+  // Verify Escape closes ONLY the top layer when an underlying overlay (transcript find) is open.
+  await page.keyboard.press("Meta+KeyF");
+  await expect(page.locator("[data-find-input]")).toBeVisible();
+  await previewBtn.click();
+  await expect(lightbox).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(lightbox).toHaveCount(0);
+  await expect(page.locator("[data-find-input]")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-find-input]")).toHaveCount(0);
+
+  // Backdrop click closes lightbox.
+  await previewBtn.click();
+  await expect(lightbox).toBeVisible();
   await lightbox.click({ position: { x: 8, y: 8 } });
   await expect(lightbox).toHaveCount(0);
   await expect(thumbs).toHaveCount(2);
@@ -306,4 +927,200 @@ test("FR #18: composer thumbnail opens fullscreen lightbox and only X button rem
   await thumbs.nth(0).locator('[title="Remove image"]').click();
   await expect(thumbs).toHaveCount(1);
   await expect(lightbox).toHaveCount(0);
+});
+
+test("FR #18: modal restores safe fallback focus if opener is removed while lightbox is open", async ({
+  page,
+}) => {
+  await setupMock(page, { turns: [] });
+  await page.goto("/");
+  await expect(page.locator(".compose")).toBeVisible();
+
+  await page.evaluate((redB64) => {
+    const bin = atob(redB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const input = document.querySelector<HTMLInputElement>(
+      '.compose input[type="file"]',
+    )!;
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], "only.png", { type: "image/png" }));
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, RED_PNG_B64);
+
+  const previewBtn = page.locator(".compose [data-composer-image-preview]").first();
+  await previewBtn.click();
+  await expect(page.locator("[data-image-lightbox]")).toBeVisible();
+
+  // Disconnect the opener button while the modal is open, then press Escape.
+  await page.evaluate(() => {
+    const btn = document.querySelector("[data-composer-image-preview]");
+    btn?.remove();
+  });
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-image-lightbox]")).toHaveCount(0);
+
+  // Focus falls back safely to a connected element (the composer editor).
+  const fallbackFocused = await page.evaluate(() => {
+    const active = document.activeElement;
+    return !!active && active.isConnected && active !== document.body;
+  });
+  expect(fallbackFocused).toBe(true);
+});
+
+test("FR #18: image format validation shares safe MIME list, normalizes aliases, and rejects corrupt/AVIF/BMP without losing valid files", async ({
+  page,
+}) => {
+  await setupMock(page, { turns: [] });
+  await page.goto("/");
+  await expect(page.locator(".compose")).toBeVisible();
+
+  // Picker accept attribute uses the shared safe MIME list.
+  const fileInput = page.locator('.compose input[type="file"]');
+  await expect(fileInput).toHaveAttribute(
+    "accept",
+    "image/png,image/jpeg,image/gif,image/webp,image/svg+xml",
+  );
+
+  // Verify alias normalization directly.
+  const aliasChecks = await page.evaluate(async () => {
+    const modPath: string = "/src/imageAttachments.ts";
+    const { normalizeSafeImageMime } = (await import(
+      modPath
+    )) as typeof import("../src/imageAttachments");
+    return {
+      jpg: normalizeSafeImageMime("image/jpg"),
+      upperJpeg: normalizeSafeImageMime("IMAGE/JPEG; charset=utf-8"),
+      pjpeg: normalizeSafeImageMime("image/pjpeg"),
+      xPng: normalizeSafeImageMime("image/x-png"),
+      avif: normalizeSafeImageMime("image/avif"),
+      bmp: normalizeSafeImageMime("image/bmp"),
+      html: normalizeSafeImageMime("text/html"),
+    };
+  });
+  expect(aliasChecks).toEqual({
+    jpg: "image/jpeg",
+    upperJpeg: "image/jpeg",
+    pjpeg: "image/jpeg",
+    xPng: "image/png",
+    avif: null,
+    bmp: null,
+    html: null,
+  });
+
+  // 1. Picker: mixed batch with valid PNG, corrupt PNG, AVIF, and BMP.
+  await page.evaluate((redB64) => {
+    const bin = atob(redB64);
+    const pngBytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) pngBytes[i] = bin.charCodeAt(i);
+
+    const input = document.querySelector<HTMLInputElement>(
+      '.compose input[type="file"]',
+    )!;
+    const dt = new DataTransfer();
+    dt.items.add(new File([pngBytes], "valid.png", { type: "image/x-png" }));
+    dt.items.add(
+      new File([new Uint8Array([1, 2, 3, 4])], "corrupt.png", {
+        type: "image/png",
+      }),
+    );
+    dt.items.add(
+      new File([new Uint8Array([0, 0, 0, 12])], "photo.avif", {
+        type: "image/avif",
+      }),
+    );
+    dt.items.add(
+      new File([new Uint8Array([0x42, 0x4d, 0, 0])], "bitmap.bmp", {
+        type: "image/bmp",
+      }),
+    );
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, RED_PNG_B64);
+
+  const thumbs = page.locator(".compose [data-composer-image]");
+  await expect(thumbs).toHaveCount(1);
+  await expect(thumbs.nth(0).locator("img")).toHaveAttribute(
+    "src",
+    /^data:image\/png;base64,/,
+  );
+
+  const notice = page.locator(".compose .notice");
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText("corrupt.png");
+  await expect(notice).toContainText("photo.avif");
+  await expect(notice).toContainText("bitmap.bmp");
+  await expect(notice).toContainText("Use PNG, JPEG, GIF, WebP, or SVG.");
+
+  // Clear notice and remove first image before testing paste & drop.
+  await thumbs.nth(0).locator("[data-composer-image-remove]").click();
+  await expect(thumbs).toHaveCount(0);
+
+  // 2. Drop: mixed batch with valid blue PNG + unsupported AVIF + BMP + corrupt PNG.
+  await page.evaluate((blueB64) => {
+    const bin = atob(blueB64);
+    const pngBytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) pngBytes[i] = bin.charCodeAt(i);
+
+    const dt = new DataTransfer();
+    dt.items.add(new File([pngBytes], "dropped.png", { type: "image/png" }));
+    dt.items.add(
+      new File([new Uint8Array([0, 1, 2])], "dropped.avif", {
+        type: "image/avif",
+      }),
+    );
+    dt.items.add(
+      new File([new Uint8Array([0x42, 0x4d])], "dropped.bmp", {
+        type: "",
+      }),
+    );
+    dt.items.add(
+      new File([new Uint8Array([9, 9, 9])], "broken.png", {
+        type: "image/png",
+      }),
+    );
+    const editor = document.querySelector<HTMLElement>(
+      '.compose [contenteditable="true"]',
+    )!;
+    const ev = new DragEvent("drop", {
+      bubbles: true,
+      cancelable: true,
+      dataTransfer: dt,
+    });
+    editor.dispatchEvent(ev);
+  }, BLUE_PNG_B64);
+
+  await expect(thumbs).toHaveCount(1);
+  await expect(notice).toContainText("dropped.avif");
+  await expect(notice).toContainText("dropped.bmp");
+  await expect(notice).toContainText("broken.png");
+
+  // 3. Paste: mixed batch with valid red PNG + unsupported BMP.
+  await page.evaluate((redB64) => {
+    const bin = atob(redB64);
+    const pngBytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) pngBytes[i] = bin.charCodeAt(i);
+
+    const dt = new DataTransfer();
+    dt.items.add(new File([pngBytes], "pasted.png", { type: "IMAGE/PNG" }));
+    dt.items.add(
+      new File([new Uint8Array([0x42, 0x4d])], "pasted.bmp", {
+        type: "image/bmp",
+      }),
+    );
+    const editor = document.querySelector<HTMLElement>(
+      '.compose [contenteditable="true"]',
+    )!;
+    const ev = new ClipboardEvent("paste", {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    });
+    editor.dispatchEvent(ev);
+  }, RED_PNG_B64);
+
+  await expect(thumbs).toHaveCount(2);
+  await expect(notice).toContainText("pasted.bmp");
+  await expect(notice).toContainText("Use PNG, JPEG, GIF, WebP, or SVG.");
 });

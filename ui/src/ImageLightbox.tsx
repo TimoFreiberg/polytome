@@ -1,16 +1,7 @@
-import { Show, createEffect, createMemo, onCleanup } from "solid-js";
-import { Portal } from "solid-js/web";
+import { Show, createEffect, createMemo } from "solid-js";
 import { ChevronLeft, ChevronRight, X } from "lucide-solid";
-
-const SAFE_IMAGE_MIME_RE = /^image\/(png|jpeg|gif|webp|svg\+xml)$/;
-
-export function normalizeSafeImageMime(
-  mediaType?: string | null,
-): string | null {
-  if (!mediaType) return null;
-  const base = mediaType.split(";")[0].trim().toLowerCase();
-  return SAFE_IMAGE_MIME_RE.test(base) ? base : null;
-}
+import { Modal } from "./Modal";
+export { normalizeSafeImageMime } from "./imageAttachments";
 
 export interface LightboxImage {
   src: string;
@@ -21,6 +12,7 @@ export interface LightboxImage {
 export function ImageLightbox(p: {
   images: LightboxImage[];
   index: number;
+  opener?: HTMLElement | null;
   onIndexChange: (index: number) => void;
   onClose: () => void;
 }) {
@@ -59,109 +51,85 @@ export function ImageLightbox(p: {
     }
   });
 
-  createEffect(() => {
-    const prevFocus =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    queueMicrotask(() => closeBtnEl?.focus({ preventScroll: true }));
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        p.onClose();
-      } else if (e.key === "ArrowLeft" && p.images.length > 1) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        goPrev();
-      } else if (e.key === "ArrowRight" && p.images.length > 1) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        goNext();
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown, true);
-    onCleanup(() => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      if (prevFocus && prevFocus.isConnected) {
-        prevFocus.focus({ preventScroll: true });
-      }
-    });
-  });
-
   return (
     <Show when={current()}>
       {(img) => (
-        <Portal>
-          <div
-            class="image-lightbox-backdrop"
-            data-image-lightbox
-            role="dialog"
-            aria-modal="true"
-            aria-label="Image preview"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) p.onClose();
-            }}
+        <Modal
+          onClose={p.onClose}
+          ariaLabel="Image preview"
+          backdropClass="image-lightbox-backdrop"
+          backdropDataAttr="data-image-lightbox"
+          initialFocus={() => closeBtnEl}
+          restoreFocus={() => p.opener}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft" && p.images.length > 1) {
+              e.preventDefault();
+              goPrev();
+            } else if (e.key === "ArrowRight" && p.images.length > 1) {
+              e.preventDefault();
+              goNext();
+            }
+          }}
+        >
+          <button
+            ref={closeBtnEl}
+            type="button"
+            class="image-lightbox-close"
+            data-image-lightbox-close
+            title="Close (Esc)"
+            aria-label="Close image preview"
+            onClick={() => p.onClose()}
           >
+            <X />
+          </button>
+
+          <Show when={hasMultiple()}>
             <button
-              ref={closeBtnEl}
               type="button"
-              class="image-lightbox-close"
-              data-image-lightbox-close
-              title="Close (Esc)"
-              aria-label="Close image preview"
-              onClick={() => p.onClose()}
+              class="image-lightbox-nav image-lightbox-prev"
+              data-image-lightbox-prev
+              title="Previous image (Left arrow)"
+              aria-label="Previous image"
+              onClick={() => goPrev()}
             >
-              <X />
+              <ChevronLeft />
             </button>
+            <button
+              type="button"
+              class="image-lightbox-nav image-lightbox-next"
+              data-image-lightbox-next
+              title="Next image (Right arrow)"
+              aria-label="Next image"
+              onClick={() => goNext()}
+            >
+              <ChevronRight />
+            </button>
+          </Show>
 
-            <Show when={hasMultiple()}>
-              <button
-                type="button"
-                class="image-lightbox-nav image-lightbox-prev"
-                data-image-lightbox-prev
-                title="Previous image (Left arrow)"
-                aria-label="Previous image"
-                onClick={() => goPrev()}
-              >
-                <ChevronLeft />
-              </button>
-              <button
-                type="button"
-                class="image-lightbox-nav image-lightbox-next"
-                data-image-lightbox-next
-                title="Next image (Right arrow)"
-                aria-label="Next image"
-                onClick={() => goNext()}
-              >
-                <ChevronRight />
-              </button>
+          <div class="image-lightbox-stage">
+            <img
+              class="image-lightbox-img"
+              data-image-lightbox-img
+              src={img().src}
+              alt={img().alt}
+            />
+            <Show when={hasMultiple() || img().label}>
+              <div class="image-lightbox-caption">
+                <Show when={hasMultiple()}>
+                  <span
+                    class="image-lightbox-counter"
+                    data-image-lightbox-counter
+                  >
+                    {clampedIndex() + 1} / {p.images.length}
+                  </span>
+                </Show>
+                <Show when={img().label}>
+                  <span class="image-lightbox-label">{img().label}</span>
+                </Show>
+              </div>
             </Show>
-
-            <div class="image-lightbox-stage">
-              <img
-                class="image-lightbox-img"
-                data-image-lightbox-img
-                src={img().src}
-                alt={img().alt}
-              />
-              <Show when={hasMultiple() || img().label}>
-                <div class="image-lightbox-caption">
-                  <Show when={hasMultiple()}>
-                    <span class="image-lightbox-counter" data-image-lightbox-counter>
-                      {clampedIndex() + 1} / {p.images.length}
-                    </span>
-                  </Show>
-                  <Show when={img().label}>
-                    <span class="image-lightbox-label">{img().label}</span>
-                  </Show>
-                </div>
-              </Show>
-            </div>
           </div>
-        </Portal>
+        </Modal>
       )}
     </Show>
   );

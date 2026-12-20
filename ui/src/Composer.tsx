@@ -32,12 +32,13 @@ import { local, persist } from "./model";
 import { binding, isImeEvent, pretty, registerCommandHandlers } from "./keys";
 import type { StripActions } from "./Workbench";
 import { Point, type Reference, serialize } from "./point";
-import { prepareImageAttachment } from "./imageAttachments";
 import {
-  ImageLightbox,
+  SAFE_IMAGE_ACCEPT,
+  isImageCandidateFile,
   normalizeSafeImageMime,
-  type LightboxImage,
-} from "./ImageLightbox";
+  prepareImageAttachment,
+} from "./imageAttachments";
+import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import {
   cancelDraftSubmission,
   cloneDraftBasePayload,
@@ -250,6 +251,8 @@ export function Composer(p: {
     [previewImageIndex, setPreviewImageIndex] = createSignal<number | null>(
       null,
     ),
+    [previewImageOpener, setPreviewImageOpener] =
+      createSignal<HTMLElement | null>(null),
     [content, update] = createSignal("");
   const composerLightboxImages = (): LightboxImage[] =>
     images().flatMap((img, idx) => {
@@ -1467,19 +1470,21 @@ export function Composer(p: {
       window.removeEventListener("keydown", onWindowKey);
     });
   });
-  async function attach(files: FileList | File[] | null) {
+  async function attach(
+    files: FileList | File[] | null,
+    opts?: { strictImages?: boolean; suppressNotice?: boolean },
+  ): Promise<string[]> {
     const list = Array.from(files || []);
     let added = false;
+    const errors: string[] = [];
     for (const f of list) {
-      const isImage =
-        f.type.startsWith("image/") ||
-        /\.(?:png|jpe?g|gif|webp|svg)$/i.test(f.name);
-      if (!isImage) continue;
+      if (!opts?.strictImages && !isImageCandidateFile(f)) continue;
       let img: DraftImage;
       try {
         img = await prepareImageAttachment(f);
       } catch (err) {
-        info(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg && !errors.includes(msg)) errors.push(msg);
         continue;
       }
       if (!img.data_base64) continue;
@@ -1498,6 +1503,10 @@ export function Composer(p: {
       });
     }
     if (added) save();
+    if (errors.length && !opts?.suppressNotice) {
+      info(errors.join(" "));
+    }
+    return errors;
   }
   function insertPastedText(raw: string) {
     if (!raw) return;
@@ -1610,11 +1619,10 @@ export function Composer(p: {
       if (plain) insertPastedText(plain);
       return;
     }
-    const imageFiles = files.filter((f) =>
-      /^image\/(?:png|jpeg|jpg|gif|webp|svg\+xml)$/i.test(f.type) ||
-      /\.(?:png|jpe?g|gif|webp)$/i.test(f.name),
-    );
-    if (imageFiles.length) await attach(imageFiles);
+    const imageFiles = files.filter((f) => isImageCandidateFile(f));
+    const imageErrors = imageFiles.length
+      ? await attach(imageFiles, { suppressNotice: true })
+      : [];
 
     const otherFiles = files.filter((f) => !imageFiles.includes(f));
     const unsupported: string[] = [];
@@ -1644,8 +1652,12 @@ export function Composer(p: {
       }
       unsupported.push(f.name || "unnamed file");
     }
+    const notices = [...imageErrors];
     if (unsupported.length) {
-      info("Unsupported dropped file: " + unsupported.join(", "));
+      notices.push("Unsupported dropped file: " + unsupported.join(", "));
+    }
+    if (notices.length) {
+      info(notices.join(" "));
     }
   }
   createEffect(() => {
@@ -2721,13 +2733,14 @@ export function Composer(p: {
                     data-composer-image-preview
                     title="Preview image"
                     aria-label={`Preview attached image ${i() + 1}`}
-                    onClick={() => {
+                    onClick={(e) => {
                       const currentSrc = src();
                       if (!currentSrc) return;
                       const list = composerLightboxImages();
                       const matchIdx = list.findIndex(
                         (entry) => entry.src === currentSrc,
                       );
+                      setPreviewImageOpener(e.currentTarget);
                       setPreviewImageIndex(matchIdx >= 0 ? matchIdx : 0);
                     }}
                   >
@@ -2769,8 +2782,12 @@ export function Composer(p: {
         <ImageLightbox
           images={composerLightboxImages()}
           index={previewImageIndex()!}
+          opener={previewImageOpener()}
           onIndexChange={setPreviewImageIndex}
-          onClose={() => setPreviewImageIndex(null)}
+          onClose={() => {
+            setPreviewImageIndex(null);
+            setPreviewImageOpener(null);
+          }}
         />
       </Show>
       <Show when={reverseSearchOpen()}>
@@ -3112,12 +3129,12 @@ export function Composer(p: {
           <>
             <input
               type="file"
-              accept="image/*"
+              accept={SAFE_IMAGE_ACCEPT}
               hidden
               multiple
               ref={file}
               onChange={() => {
-                void attach(file.files);
+                void attach(file.files, { strictImages: true });
                 file.value = "";
               }}
             />

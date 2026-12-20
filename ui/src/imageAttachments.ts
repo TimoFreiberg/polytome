@@ -4,7 +4,30 @@ export const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const MAX_IMAGE_DIMENSION = 4096;
 const MAX_DOWNSCALE_ITERATIONS = 6;
 
-const MIME_BY_EXT: Record<string, string> = {
+export const SAFE_IMAGE_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/svg+xml",
+] as const;
+
+export type SafeImageMimeType = (typeof SAFE_IMAGE_MIME_TYPES)[number];
+
+export const SAFE_IMAGE_ACCEPT = SAFE_IMAGE_MIME_TYPES.join(",");
+
+const IMAGE_MIME_ALIASES: Readonly<Record<string, SafeImageMimeType>> = {
+  "image/png": "image/png",
+  "image/x-png": "image/png",
+  "image/jpeg": "image/jpeg",
+  "image/jpg": "image/jpeg",
+  "image/pjpeg": "image/jpeg",
+  "image/gif": "image/gif",
+  "image/webp": "image/webp",
+  "image/svg+xml": "image/svg+xml",
+};
+
+const SAFE_IMAGE_MIME_BY_EXT: Readonly<Record<string, SafeImageMimeType>> = {
   png: "image/png",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
@@ -13,12 +36,64 @@ const MIME_BY_EXT: Record<string, string> = {
   svg: "image/svg+xml",
 };
 
-function guessImageMime(file: File): string {
-  if (file.type && file.type.startsWith("image/")) {
-    return file.type === "image/jpg" ? "image/jpeg" : file.type;
+const UNSUPPORTED_IMAGE_EXT_RE =
+  /\.(?:avif|bmp|dib|heic|heif|ico|cur|jxl|tif|tiff|psd|raw|cr2|nef|arw)$/i;
+
+export function normalizeSafeImageMime(
+  mediaType?: string | null,
+): SafeImageMimeType | null {
+  if (!mediaType) return null;
+  const base = mediaType.split(";")[0].trim().toLowerCase();
+  return IMAGE_MIME_ALIASES[base] ?? null;
+}
+
+export function resolveImageFileMime(
+  file: Pick<File, "type" | "name">,
+): SafeImageMimeType | null {
+  const rawType = (file.type || "").split(";")[0].trim().toLowerCase();
+  if (rawType && rawType !== "application/octet-stream") {
+    return normalizeSafeImageMime(rawType);
   }
-  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-  return MIME_BY_EXT[ext] || "image/png";
+  const name = file.name || "";
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return null;
+  const ext = name.slice(dot + 1).toLowerCase();
+  return SAFE_IMAGE_MIME_BY_EXT[ext] ?? null;
+}
+
+export function isImageCandidateFile(
+  file: Pick<File, "type" | "name">,
+): boolean {
+  const rawType = (file.type || "").trim().toLowerCase();
+  if (rawType.startsWith("image/")) return true;
+  if (resolveImageFileMime(file) !== null) return true;
+  return UNSUPPORTED_IMAGE_EXT_RE.test(file.name || "");
+}
+
+function formatUnsupportedImageMessage(file: Pick<File, "name">): string {
+  const label = file.name?.trim();
+  return label
+    ? `Unsupported image format (${label}). Use PNG, JPEG, GIF, WebP, or SVG.`
+    : "Unsupported image format. Use PNG, JPEG, GIF, WebP, or SVG.";
+}
+
+function formatCorruptImageMessage(file: Pick<File, "name">): string {
+  const label = file.name?.trim();
+  return label
+    ? `Could not read ${label}. The image may be corrupt.`
+    : "Could not read image. The file may be corrupt.";
+}
+
+function hasGifHeader(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 14 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  );
 }
 
 /**
@@ -27,18 +102,7 @@ function guessImageMime(file: File): string {
  * if it is an animated multi-frame GIF.
  */
 export function isSingleFrameGif(bytes: Uint8Array): boolean {
-  if (bytes.length < 14) return true;
-  // Verify "GIF87a" or "GIF89a" header
-  if (
-    bytes[0] !== 0x47 ||
-    bytes[1] !== 0x49 ||
-    bytes[2] !== 0x46 ||
-    bytes[3] !== 0x38 ||
-    (bytes[4] !== 0x37 && bytes[4] !== 0x39) ||
-    bytes[5] !== 0x61
-  ) {
-    return true;
-  }
+  if (!hasGifHeader(bytes)) return true;
 
   const packed = bytes[10];
   let offset = 13;
@@ -89,6 +153,18 @@ export function isSingleFrameGif(bytes: Uint8Array): boolean {
   return frames <= 1;
 }
 
+function isValidSvgText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (typeof DOMParser === "undefined") {
+    return /<svg[\s>]/i.test(trimmed);
+  }
+  const doc = new DOMParser().parseFromString(trimmed, "image/svg+xml");
+  if (!doc || !doc.documentElement) return false;
+  if (doc.querySelector("parsererror")) return false;
+  return doc.documentElement.localName.toLowerCase() === "svg";
+}
+
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -113,18 +189,25 @@ async function decodeImage(blob: Blob): Promise<DecodedSource> {
   if (typeof createImageBitmap === "function") {
     try {
       const bitmap = await createImageBitmap(blob);
-      return {
-        source: bitmap,
-        width: bitmap.width,
-        height: bitmap.height,
-        cleanup: () => {
-          try {
-            bitmap.close();
-          } catch {
-            // ignore
-          }
-        },
-      };
+      if (bitmap.width > 0 && bitmap.height > 0) {
+        return {
+          source: bitmap,
+          width: bitmap.width,
+          height: bitmap.height,
+          cleanup: () => {
+            try {
+              bitmap.close();
+            } catch {
+              // ignore
+            }
+          },
+        };
+      }
+      try {
+        bitmap.close();
+      } catch {
+        // ignore
+      }
     } catch {
       // Fall through to HTMLImageElement fallback.
     }
@@ -137,10 +220,15 @@ async function decodeImage(blob: Blob): Promise<DecodedSource> {
       el.onerror = () => reject(new Error("Could not decode image"));
       el.src = url;
     });
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (width <= 0 || height <= 0) {
+      throw new Error("Could not decode image");
+    }
     return {
       source: img,
-      width: img.naturalWidth || img.width,
-      height: img.naturalHeight || img.height,
+      width,
+      height,
       cleanup: () => URL.revokeObjectURL(url),
     };
   } catch (err) {
@@ -186,47 +274,57 @@ async function renderScaledBlob(
 }
 
 export async function prepareImageAttachment(file: File): Promise<DraftImage> {
-  const mediaType = guessImageMime(file);
-  const isGif = mediaType === "image/gif";
+  const mediaType = resolveImageFileMime(file);
+  if (!mediaType) {
+    throw new Error(formatUnsupportedImageMessage(file));
+  }
+  if (file.size === 0) {
+    throw new Error(formatCorruptImageMessage(file));
+  }
 
+  // Vector SVGs are validated as SVG markup and not rasterized through canvas.
+  if (mediaType === "image/svg+xml") {
+    if (file.size > MAX_IMAGE_BYTES) {
+      throw new Error("Image exceeds 4 MB limit.");
+    }
+    const text = await file.text();
+    if (!isValidSvgText(text)) {
+      throw new Error(formatCorruptImageMessage(file));
+    }
+    return {
+      media_type: mediaType,
+      data_base64: await blobToBase64(file),
+    };
+  }
+
+  const isGif = mediaType === "image/gif";
+  let isAnimatedGif = false;
   if (isGif) {
     const bytes = new Uint8Array(await file.arrayBuffer());
-    if (!isSingleFrameGif(bytes)) {
+    if (!hasGifHeader(bytes)) {
+      throw new Error(formatCorruptImageMessage(file));
+    }
+    isAnimatedGif = !isSingleFrameGif(bytes);
+  }
+
+  let decoded: DecodedSource;
+  try {
+    decoded = await decodeImage(file);
+  } catch {
+    throw new Error(formatCorruptImageMessage(file));
+  }
+
+  try {
+    if (isAnimatedGif) {
       if (file.size > MAX_IMAGE_BYTES) {
-        throw new Error("Animated GIF exceeds 4 MB limit");
+        throw new Error("Animated GIF exceeds 4 MB limit.");
       }
       return {
         media_type: "image/gif",
         data_base64: await blobToBase64(file),
       };
     }
-  }
 
-  // Vector SVGs are not rasterized through canvas.
-  if (mediaType === "image/svg+xml") {
-    if (file.size > MAX_IMAGE_BYTES) {
-      throw new Error("Image exceeds 4 MB limit");
-    }
-    return {
-      media_type: mediaType,
-      data_base64: await blobToBase64(file),
-    };
-  }
-
-  let decoded: DecodedSource | null = null;
-  try {
-    decoded = await decodeImage(file);
-  } catch {
-    if (file.size > MAX_IMAGE_BYTES) {
-      throw new Error("Image exceeds 4 MB limit");
-    }
-    return {
-      media_type: mediaType,
-      data_base64: await blobToBase64(file),
-    };
-  }
-
-  try {
     const { source, width, height } = decoded;
     const needsResize =
       file.size > MAX_IMAGE_BYTES ||
@@ -251,7 +349,7 @@ export async function prepareImageAttachment(file: File): Promise<DraftImage> {
       targetH = Math.max(1, Math.round(targetH * dimScale));
     }
 
-    const outType =
+    const outType: SafeImageMimeType =
       mediaType === "image/jpeg" || mediaType === "image/webp"
         ? mediaType
         : "image/png";
@@ -295,11 +393,11 @@ export async function prepareImageAttachment(file: File): Promise<DraftImage> {
     }
 
     if (currentBlob.size > MAX_IMAGE_BYTES) {
-      throw new Error("Image exceeds 4 MB limit after downscaling");
+      throw new Error("Image exceeds 4 MB limit after downscaling.");
     }
 
     return {
-      media_type: currentBlob.type || outType,
+      media_type: normalizeSafeImageMime(currentBlob.type) ?? outType,
       data_base64: await blobToBase64(currentBlob),
     };
   } finally {

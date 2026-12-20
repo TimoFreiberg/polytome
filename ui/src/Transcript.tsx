@@ -29,7 +29,11 @@ import type {
   ToolInvocationDetail,
   UserPromptAttachment,
 } from "./bridge-contract";
-import type { ReadAttachmentResponse } from "./responses";
+import {
+  attachmentCache,
+  type ReadAttachmentFn,
+} from "./attachmentCache";
+import { hasOpenModal } from "./Modal";
 import {
   ImageLightbox,
   normalizeSafeImageMime,
@@ -865,108 +869,6 @@ function ToolRow(p: {
 type Turn = Extract<TranscriptItem, { kind: "turn" }>;
 type Marker = Extract<TranscriptItem, { kind: "lifecycle_marker" }>;
 
-type ReadAttachmentFn = (
-  artifactId: string,
-  offset?: number,
-) => Promise<ReadAttachmentResponse>;
-
-const MAX_ATTACHMENT_CACHE = 200;
-const MAX_ATTACHMENT_CHUNKS = 64;
-const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024;
-const attachmentDataUrlCache = new Map<string, string>();
-const attachmentInFlight = new Map<string, Promise<string>>();
-
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  const chunk = 0x8000;
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
-function cacheAttachmentDataUrl(key: string, url: string) {
-  if (attachmentDataUrlCache.size >= MAX_ATTACHMENT_CACHE) {
-    const oldest = attachmentDataUrlCache.keys().next().value;
-    if (oldest !== undefined) attachmentDataUrlCache.delete(oldest);
-  }
-  attachmentDataUrlCache.set(key, url);
-}
-
-async function fetchAttachmentDataUrl(
-  cacheKey: string,
-  artifactId: string,
-  declaredMediaType: string,
-  readAttachment: ReadAttachmentFn,
-): Promise<string> {
-  const cached = attachmentDataUrlCache.get(cacheKey);
-  if (cached) return cached;
-  const inflight = attachmentInFlight.get(cacheKey);
-  if (inflight) return inflight;
-
-  const task = (async () => {
-    const first = await readAttachment(artifactId, 0);
-    const mime =
-      normalizeSafeImageMime(first.media_type) ??
-      normalizeSafeImageMime(declaredMediaType);
-    if (!mime) {
-      throw new Error("Unsupported image type");
-    }
-    if (!first.data_base64) {
-      throw new Error("Empty image attachment");
-    }
-
-    let finalBase64 = first.data_base64;
-    if (first.total_bytes != null) {
-      const firstBytes = base64ToBytes(first.data_base64);
-      let loaded = first.offset + firstBytes.length;
-      if (loaded < first.total_bytes && firstBytes.length > 0) {
-        const chunks: Uint8Array[] = [firstBytes];
-        let totalLen = firstBytes.length;
-        for (let step = 1; step < MAX_ATTACHMENT_CHUNKS; step += 1) {
-          if (loaded >= first.total_bytes || totalLen >= MAX_ATTACHMENT_BYTES) {
-            break;
-          }
-          const next = await readAttachment(artifactId, loaded);
-          if (!next.data_base64) break;
-          const bytes = base64ToBytes(next.data_base64);
-          if (bytes.length === 0) break;
-          chunks.push(bytes);
-          totalLen += bytes.length;
-          loaded = next.offset + bytes.length;
-        }
-        const combined = new Uint8Array(totalLen);
-        let pos = 0;
-        for (const c of chunks) {
-          combined.set(c, pos);
-          pos += c.length;
-        }
-        finalBase64 = bytesToBase64(combined);
-      }
-    }
-
-    const dataUrl = `data:${mime};base64,${finalBase64}`;
-    cacheAttachmentDataUrl(cacheKey, dataUrl);
-    return dataUrl;
-  })();
-
-  attachmentInFlight.set(cacheKey, task);
-  try {
-    return await task;
-  } finally {
-    attachmentInFlight.delete(cacheKey);
-  }
-}
-
 type PromptAttachmentState =
   | { status: "loading" }
   | { status: "loaded"; src: string }
@@ -976,7 +878,11 @@ function UserPromptAttachments(p: {
   sessionKey?: string;
   attachments: UserPromptAttachment[];
   readAttachment?: ReadAttachmentFn;
-  onOpenLightbox: (images: LightboxImage[], index: number) => void;
+  onOpenLightbox: (
+    images: LightboxImage[],
+    index: number,
+    opener?: HTMLElement | null,
+  ) => void;
 }) {
   const [states, setStates] = createSignal<
     Record<number, PromptAttachmentState>
@@ -987,6 +893,7 @@ function UserPromptAttachments(p: {
     const reader = p.readAttachment;
     const sessionScope = p.sessionKey ?? "";
     let cancelled = false;
+    const controller = new AbortController();
 
     const initial: Record<number, PromptAttachmentState> = {};
     list.forEach((att, idx) => {
@@ -1007,12 +914,13 @@ function UserPromptAttachments(p: {
         return;
       }
       const cacheKey = `${sessionScope}\0${id}`;
-      const cached = attachmentDataUrlCache.get(cacheKey);
+      const cached = attachmentCache.get(cacheKey);
       if (cached) {
         initial[idx] = { status: "loaded", src: cached };
       } else {
         initial[idx] = { status: "loading" };
-        void fetchAttachmentDataUrl(cacheKey, id, safeMime, reader)
+        void attachmentCache
+          .fetch(cacheKey, id, safeMime, reader, controller.signal)
           .then((src) => {
             if (cancelled) return;
             setStates((prev) => ({ ...prev, [idx]: { status: "loaded", src } }));
@@ -1033,10 +941,11 @@ function UserPromptAttachments(p: {
 
     onCleanup(() => {
       cancelled = true;
+      controller.abort();
     });
   });
 
-  const openAt = (clickedIdx: number) => {
+  const openAt = (clickedIdx: number, opener?: HTMLElement | null) => {
     const currentStates = states();
     const loaded: Array<{ idx: number; item: LightboxImage }> = [];
     p.attachments.forEach((att, idx) => {
@@ -1057,6 +966,7 @@ function UserPromptAttachments(p: {
       p.onOpenLightbox(
         loaded.map((entry) => entry.item),
         matchIdx,
+        opener,
       );
     }
   };
@@ -1112,7 +1022,7 @@ function UserPromptAttachments(p: {
                 data-prompt-image-thumb
                 title="Preview image"
                 aria-label={`Preview attached image ${idx() + 1}`}
-                onClick={() => openAt(idx())}
+                onClick={(e) => openAt(idx(), e.currentTarget)}
               >
                 <img
                   src={
@@ -1610,7 +1520,11 @@ function TurnView(p: {
   t: () => Turn;
   sessionKey?: string;
   readAttachment?: ReadAttachmentFn;
-  onOpenLightbox: (images: LightboxImage[], index: number) => void;
+  onOpenLightbox: (
+    images: LightboxImage[],
+    index: number,
+    opener?: HTMLElement | null,
+  ) => void;
   notices: () => Marker[];
   editedFiles: () => TurnEditFile[];
   expanded: () => boolean;
@@ -2148,10 +2062,15 @@ export function Transcript(p: {
   const [lightbox, setLightbox] = createSignal<{
     images: LightboxImage[];
     index: number;
+    opener?: HTMLElement | null;
   } | null>(null);
-  const openLightbox = (images: LightboxImage[], index: number) => {
+  const openLightbox = (
+    images: LightboxImage[],
+    index: number,
+    opener?: HTMLElement | null,
+  ) => {
     if (images.length === 0) return;
-    setLightbox({ images, index });
+    setLightbox({ images, index, opener: opener ?? null });
   };
   const mountedAt = performance.now();
   createEffect(() => {
@@ -2894,7 +2813,7 @@ export function Transcript(p: {
     window.addEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
 
     const onWindowKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented) return;
+      if (e.isComposing || e.defaultPrevented || hasOpenModal()) return;
       if (
         (e.metaKey || e.ctrlKey) &&
         !e.shiftKey &&
@@ -3327,6 +3246,7 @@ export function Transcript(p: {
           <ImageLightbox
             images={lb().images}
             index={lb().index}
+            opener={lb().opener}
             onIndexChange={(index) =>
               setLightbox((prev) => (prev ? { ...prev, index } : null))
             }

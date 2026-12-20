@@ -1,5 +1,6 @@
 import { createSignal, onMount, onCleanup, Show } from "solid-js";
 import { Check } from "lucide-solid";
+import { hasOpenModal } from "./Modal";
 import {
   executeCommand,
   isEditableEditingKey,
@@ -299,12 +300,12 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     return {
       hasSession: true,
       inEditable: isEditableTarget(e.target),
-      modalOpen: !!document.querySelector(".modal"),
+      modalOpen: !!document.querySelector(".modal") || hasOpenModal(),
       event: e,
     };
   }
   function key(e: KeyboardEvent) {
-    if (isRecordingShortcut()) return;
+    if (isRecordingShortcut() || hasOpenModal()) return;
     const a = keyAction(e);
     const isDedicatedPointHotkey =
       (e.metaKey || e.ctrlKey) &&
