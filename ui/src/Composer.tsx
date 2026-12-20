@@ -1443,11 +1443,10 @@ export function Composer(p: {
       }
       if (suggestions().length) {
         e.preventDefault();
-        dismissSuggestions();
+        dismissSuggestions({ rememberToken: true });
         return;
       }
-      invalidatePendingSearch();
-      activeCompletionCtx = null;
+      dismissSuggestions({ rememberToken: true });
       const turn = activeTurn();
       if (turn) {
         const generation =
@@ -2088,6 +2087,10 @@ export function Composer(p: {
     token: string;
     fileEntries: Array<{ path: string }> | null;
   } | null = null;
+  let dismissedCompletion: {
+    sessionKey: string;
+    token: string;
+  } | null = null;
   function invalidatePendingSearch() {
     searchSeq += 1;
     if (searchTimer !== undefined) {
@@ -2095,7 +2098,15 @@ export function Composer(p: {
       searchTimer = undefined;
     }
   }
-  function dismissSuggestions() {
+  function dismissSuggestions(opts?: { rememberToken?: boolean }) {
+    if (opts?.rememberToken) {
+      const token = activeCompletionCtx?.token ?? findCaretTextToken()?.token;
+      if (token) {
+        dismissedCompletion = { sessionKey: p.view.session_key, token };
+      }
+    } else {
+      dismissedCompletion = null;
+    }
     invalidatePendingSearch();
     activeCompletionCtx = null;
     updateSuggestions([]);
@@ -2103,6 +2114,7 @@ export function Composer(p: {
   onCleanup(() => {
     invalidatePendingSearch();
     activeCompletionCtx = null;
+    dismissedCompletion = null;
   });
   createEffect(() => {
     const sessionKey = p.view.session_key;
@@ -2116,6 +2128,15 @@ export function Composer(p: {
     if (!tok || !tok.token) {
       dismissSuggestions();
       return;
+    }
+    if (dismissedCompletion) {
+      if (
+        dismissedCompletion.sessionKey === sessionKey &&
+        dismissedCompletion.token === tok.token
+      ) {
+        return;
+      }
+      dismissedCompletion = null;
     }
     if (
       /^\s*\/\S+$/.test(text) &&
@@ -3085,6 +3106,7 @@ export function Composer(p: {
           }
         }}
         onInput={() => {
+          dismissedCompletion = null;
           setSuppressSuggest(false);
           if (!applyingHistory) {
             if (reverseSearchOpen()) resetReverseSearchState();
@@ -3174,10 +3196,9 @@ export function Composer(p: {
             if (sugs.length) {
               e.preventDefault();
               e.stopPropagation();
-              dismissSuggestions();
+              dismissSuggestions({ rememberToken: true });
             } else {
-              invalidatePendingSearch();
-              activeCompletionCtx = null;
+              dismissSuggestions({ rememberToken: true });
             }
             return;
           }

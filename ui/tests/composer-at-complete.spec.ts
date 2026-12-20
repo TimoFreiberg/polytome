@@ -238,7 +238,9 @@ test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: 
   await composer.click();
 
   // 1. @skill: and @s: preserve chosen prefix and accept via Tab and Enter
-  await page.keyboard.type("Run @skill:REV");
+  // Use insertText so typed prefixes arrive atomically without >40ms inter-keystroke
+  // pauses triggering intermediate bare-@ mixed file searches under parallel load.
+  await page.keyboard.insertText("Run @skill:REV");
   await expect(listbox).toBeVisible();
   await expect(rows).toHaveCount(1);
   await expect(rows.first().locator(".suggestion-name")).toHaveText(
@@ -251,7 +253,7 @@ test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: 
   await expect(composer).toHaveText("Run @skill:review-brief ");
   await expect(listbox).toHaveCount(0);
 
-  await page.keyboard.type("and @s:qg");
+  await page.keyboard.insertText("and @s:qg");
   await expect(rows).toHaveCount(1);
   await expect(rows.first().locator(".suggestion-name")).toHaveText(
     "@s:quality-gate",
@@ -262,7 +264,7 @@ test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: 
   );
 
   // 2. @subagent: and @a: with ArrowDown + Enter and click
-  await page.keyboard.type("via @a:");
+  await page.keyboard.insertText("via @a:");
   await expect(rows).toHaveCount(2);
   await expect(rows.first().locator("[data-suggestion-badge]")).toHaveText(
     "subagent",
@@ -274,7 +276,7 @@ test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: 
     "Run @skill:review-brief and @s:quality-gate via @a:plan-reviewer ",
   );
 
-  await page.keyboard.type("or @subagent:fast");
+  await page.keyboard.insertText("or @subagent:fast");
   await expect(rows).toHaveCount(1);
   await expect(rows.first().locator(".suggestion-name")).toHaveText(
     "@subagent:fast-explorer",
@@ -286,7 +288,7 @@ test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: 
 
   // 3. @model: and @m: fuzzy matching (case-insensitive)
   await composer.fill("");
-  await page.keyboard.type("Use @m:C4");
+  await page.keyboard.insertText("Use @m:C4");
   await expect(rows).toHaveCount(1);
   await expect(rows.first().locator(".suggestion-name")).toHaveText(
     "@m:anthropic/claude-4",
@@ -297,7 +299,7 @@ test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: 
   await page.keyboard.press("Tab");
   await expect(composer).toHaveText("Use @m:anthropic/claude-4 ");
 
-  await page.keyboard.type("vs @model:gpt");
+  await page.keyboard.insertText("vs @model:gpt");
   await expect(rows).toHaveCount(1);
   await expect(rows.first().locator(".suggestion-name")).toHaveText(
     "@model:openai/gpt-5.4",
@@ -308,7 +310,7 @@ test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: 
   );
 
   // 4. @modelgroup: and @mg:
-  await page.keyboard.type("in @mg:rev");
+  await page.keyboard.insertText("in @mg:rev");
   await expect(rows).toHaveCount(1);
   await expect(rows.first().locator(".suggestion-name")).toHaveText(
     "@mg:review-council",
@@ -324,11 +326,12 @@ test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: 
     "Use @m:anthropic/claude-4 vs @model:openai/gpt-5.4 in @mg:review-council ",
   );
 
-  await page.keyboard.type("or @modelgroup:fast");
+  await page.keyboard.insertText("or @modelgroup:fast");
   await expect(rows).toHaveCount(1);
   await expect(rows.first().locator(".suggestion-name")).toHaveText(
     "@modelgroup:fast-tier",
   );
+  await page.waitForTimeout(100);
   await rows.first().click();
   await expect(composer).toHaveText(
     "Use @m:anthropic/claude-4 vs @model:openai/gpt-5.4 in @mg:review-council or @modelgroup:fast-tier ",
@@ -412,9 +415,10 @@ test("FR #27: delayed results after Escape do not reopen picker and last catalog
   await composer.click();
 
   // 1. Type @fast -> catalog matches appear immediately while file search is in-flight.
-  await page.keyboard.type("@fast");
+  await page.keyboard.insertText("@fast");
   await expect(listbox).toBeVisible();
   await expect.poll(() => pendingSearches.length).toBe(1);
+  expect(pendingSearches[0].query).toBe("fast");
 
   // Press Escape to dismiss while the file search is still pending.
   await page.keyboard.press("Escape");
@@ -428,7 +432,7 @@ test("FR #27: delayed results after Escape do not reopen picker and last catalog
 
   // 2. Last catalog match disappearing: typing 'z' (@fastz) clears stale catalog rows immediately
   // before the async file search resolves.
-  await page.keyboard.type("z");
+  await page.keyboard.insertText("z");
   await expect(listbox).toHaveCount(0);
   await expect.poll(() => pendingSearches.length).toBe(2);
   expect(pendingSearches[1].query).toBe("fastz");
@@ -448,9 +452,10 @@ test("FR #27: explicit arrow selection survives async file merge by stable row i
   const rows = listbox.locator(".suggestion-row");
 
   await composer.click();
-  await page.keyboard.type("@fast");
+  await page.keyboard.insertText("@fast");
   await expect(listbox).toBeVisible();
   await expect.poll(() => pendingSearches.length).toBe(1);
+  expect(pendingSearches[0].query).toBe("fast");
 
   // Move explicit arrow selection to the second catalog row.
   await page.keyboard.press("ArrowDown");
@@ -490,8 +495,9 @@ test("FR #27: ArrowLeft/ArrowRight within unchanged @xyz token preserves file re
   const rows = listbox.locator(".suggestion-row");
 
   await composer.click();
-  await page.keyboard.type("@xyz");
+  await page.keyboard.insertText("@xyz");
   await expect.poll(() => pendingSearches.length).toBe(1);
+  expect(pendingSearches[0].query).toBe("xyz");
   pendingSearches[0].resolve([
     { path: "xyz1", kind: "file" },
     { path: "xyz2", kind: "file" },
@@ -535,10 +541,11 @@ test("FR #27: session_catalog_updated removing a match while file search is pend
   const rows = listbox.locator(".suggestion-row");
 
   await composer.click();
-  await page.keyboard.type("@fast");
+  await page.keyboard.insertText("@fast");
   await expect(listbox).toBeVisible();
   await expect(rows.filter({ hasText: "@skill:fast-check" })).toHaveCount(1);
   await expect.poll(() => pendingSearches.length).toBe(1);
+  expect(pendingSearches[0].query).toBe("fast");
 
   // While the file search is still pending, remove fast-check via live session_catalog_updated.
   const updatedCatalog = makeSnapshot().catalog;
@@ -559,6 +566,39 @@ test("FR #27: session_catalog_updated removing a match while file search is pend
 
   await expect(rows.filter({ hasText: "@src/fast_path.rs" })).toHaveCount(1);
   await expect(rows.filter({ hasText: "@skill:fast-check" })).toHaveCount(0);
+});
+
+test("FR #27: Escape dismissal stays closed across live session_catalog_updated without extra file searches", async ({
+  page,
+}) => {
+  const { composer, fileSearchQueries, emit } = await setupMock(page);
+  const listbox = page.locator(".suggestions");
+
+  await composer.click();
+  await page.keyboard.insertText("@fast");
+  await expect(listbox).toBeVisible();
+  await expect.poll(() => fileSearchQueries.length).toBe(1);
+
+  await page.keyboard.press("Escape");
+  await expect(listbox).toHaveCount(0);
+  const searchesAtEscape = fileSearchQueries.length;
+
+  // Emit a live session_catalog_updated while the caret remains on @fast.
+  const updatedCatalog = makeSnapshot().catalog;
+  updatedCatalog.catalog_revision = "3";
+  updatedCatalog.skills = [
+    ...updatedCatalog.skills,
+    { name: "fast-extra", description: "Newly added skill" },
+  ];
+  emit({
+    type: "session_catalog_updated",
+    session_key: "local:at-1",
+    catalog: updatedCatalog,
+  });
+
+  await page.waitForTimeout(100);
+  await expect(listbox).toHaveCount(0);
+  expect(fileSearchQueries.length).toBe(searchesAtEscape);
 });
 
 test("FR #27: range selection and chip-caret reject both keyboard and pointer completion insertion", async ({
