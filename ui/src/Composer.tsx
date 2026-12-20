@@ -39,6 +39,7 @@ import {
   prepareImageAttachment,
 } from "./imageAttachments";
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
+import { Modal, hasOpenModal } from "./Modal";
 import {
   cancelDraftSubmission,
   cloneDraftBasePayload,
@@ -185,6 +186,17 @@ type SuggestionItem = {
   badge?: AtCategory;
 };
 
+type ComposerDialogState = {
+  kind: "clear" | "feedback";
+  sessionKey: string;
+  draftId: string;
+  submittedText: string;
+  histKey: string;
+  pending: boolean;
+  settled: boolean;
+  cancelled: boolean;
+};
+
 export function Composer(p: {
   client: Live;
   view: SessionViewSnapshot;
@@ -205,6 +217,8 @@ export function Composer(p: {
     suggestionsEl: HTMLDivElement | undefined,
     file!: HTMLInputElement,
     historySearchInputEl: HTMLInputElement | undefined,
+    clearCancelBtnEl: HTMLButtonElement | undefined,
+    feedbackTextareaEl: HTMLTextAreaElement | undefined,
     range: Range | undefined,
     peekTimer: number | undefined,
     historyIdx = -1,
@@ -254,7 +268,41 @@ export function Composer(p: {
     ),
     [previewImageOpener, setPreviewImageOpener] =
       createSignal<HTMLElement | null>(null),
+    [activeDialog, setActiveDialog] = createSignal<ComposerDialogState | null>(
+      null,
+    ),
+    [feedbackText, setFeedbackText] = createSignal(""),
+    [dialogPending, setDialogPending] = createSignal(false),
+    [dialogError, setDialogError] = createSignal<string | null>(null),
     [content, update] = createSignal("");
+  const dialogIdPrefix =
+    "composer-dialog-" + Math.random().toString(36).slice(2, 9);
+
+  function invalidateActiveDialog() {
+    const d = untrack(activeDialog);
+    if (!d) return;
+    d.cancelled = true;
+    cancelDraftSubmission(d.sessionKey, d.draftId);
+    setActiveDialog(null);
+    setDialogPending(false);
+    setDialogError(null);
+    setFeedbackText("");
+  }
+
+  function cancelActiveDialog() {
+    const d = untrack(activeDialog);
+    if (!d || d.pending) return;
+    invalidateActiveDialog();
+  }
+
+  createEffect(() => {
+    const currentKey = p.view.session_key;
+    const d = untrack(activeDialog);
+    if (d && d.sessionKey !== currentKey) {
+      invalidateActiveDialog();
+    }
+  });
+  onCleanup(() => invalidateActiveDialog());
   const composerLightboxImages = (): LightboxImage[] =>
     images().flatMap((img, idx) => {
       const mime = normalizeSafeImageMime(img.media_type);
@@ -1424,7 +1472,8 @@ export function Composer(p: {
         isImeEvent(e) ||
         e.defaultPrevented ||
         e.repeat ||
-        e.key !== "Escape"
+        e.key !== "Escape" ||
+        hasOpenModal()
       )
         return;
       if (
@@ -2425,9 +2474,8 @@ export function Composer(p: {
     }
     switch (cmd) {
       case "/clear":
-        if (!confirm("Clear the working context?")) return false;
-        await call({ type: "clear_context", session_key });
-        break;
+      case "/feedback":
+        return false;
       case "/compact":
         await call({
           type: "compact_context",
@@ -2547,19 +2595,6 @@ export function Composer(p: {
       case "/refresh":
         await p.client.refresh(id);
         break;
-      case "/feedback": {
-        const report = arg || prompt("Feedback to share with Polytoken");
-        if (!report || !confirm("Send this feedback report to Polytoken?"))
-          return false;
-        await call({
-          type: "submit_feedback_report",
-          session_key,
-          message: report,
-          artifact_ids: [],
-        });
-        info("Report submitted");
-        break;
-      }
       case "/theme":
         window.dispatchEvent(
           new CustomEvent("pt-ui-command", {
@@ -2600,8 +2635,87 @@ export function Composer(p: {
     }
     return true;
   }
+  async function submitActiveDialog() {
+    const d = untrack(activeDialog);
+    if (
+      !d ||
+      d.pending ||
+      d.settled ||
+      d.cancelled ||
+      !isMounted ||
+      p.view.session_key !== d.sessionKey
+    ) {
+      return;
+    }
+    let message = "";
+    if (d.kind === "feedback") {
+      message = untrack(feedbackText).trim();
+      if (!message) return;
+    }
+    d.pending = true;
+    setDialogPending(true);
+    setDialogError(null);
+    try {
+      if (d.kind === "clear") {
+        await call({ type: "clear_context", session_key: d.sessionKey });
+      } else {
+        await call({
+          type: "submit_feedback_report",
+          session_key: d.sessionKey,
+          message,
+          artifact_ids: [],
+        });
+      }
+      if (d.cancelled || d.settled) return;
+      d.settled = true;
+      if (d.submittedText) {
+        const prevHist =
+          d.histKey === histKey
+            ? untrack(localSent)
+            : local<string[]>(d.histKey, []);
+        const nextHistory = [
+          ...prevHist.filter(
+            (_, i, a) => i < a.length - 1 || a[i] !== d.submittedText,
+          ),
+          d.submittedText,
+        ].slice(-100);
+        if (
+          d.histKey === histKey &&
+          isMounted &&
+          p.view.session_key === d.sessionKey
+        ) {
+          setLocalSent(nextHistory);
+        }
+        persist(d.histKey, nextHistory);
+      }
+      reconcileAcceptedDraft(d.sessionKey, d.draftId, writeDraftStore);
+      if (isMounted && p.view.session_key === d.sessionKey) {
+        historyIdx = -1;
+        stashedDraft = null;
+        resetReverseSearchState();
+        pasteUndoStack = [];
+        if (d.kind === "feedback") {
+          info("Report submitted");
+        }
+        setActiveDialog(null);
+        setDialogPending(false);
+        setDialogError(null);
+        setFeedbackText("");
+      }
+    } catch (err) {
+      d.pending = false;
+      if (d.cancelled || !isMounted || p.view.session_key !== d.sessionKey) {
+        return;
+      }
+      setDialogPending(false);
+      setDialogError(
+        err instanceof Error && err.message ? err.message : String(err),
+      );
+    }
+  }
   async function sendGuiFeedback() {
-    if (sending() || !p.client.boot.dev_ui_feedback_enabled) return;
+    if (sending() || activeDialog() || !p.client.boot.dev_ui_feedback_enabled)
+      return;
     resetReverseSearchState();
     syncContent();
     const raw = content();
@@ -2625,12 +2739,47 @@ export function Composer(p: {
     }
   }
   async function send() {
-    if (sending()) return;
+    if (sending() || activeDialog()) return;
     resetReverseSearchState();
     syncContent();
     const raw = content(),
       text = raw.trim();
     if (!text && !images().length) return;
+    if (text.startsWith("/")) {
+      const [rawCmd] = text.split(/\s+/);
+      const cmd =
+        p.client.boot.slash_commands.find(
+          (s) => s.canonical === rawCmd || s.aliases.includes(rawCmd),
+        )?.canonical || rawCmd;
+      if (cmd === "/clear" || cmd === "/feedback") {
+        if (p.client.isDraft(id)) {
+          info("Send a message to start this session first.");
+          return;
+        }
+        const draft = crypto.randomUUID();
+        recordDraftSubmission(id, draft);
+        info("");
+        setDialogPending(false);
+        setDialogError(null);
+        if (cmd === "/feedback") {
+          const rawBody = raw.replace(/^\s*\S+[ \t]*\n?/, "");
+          setFeedbackText(rawBody);
+        } else {
+          setFeedbackText("");
+        }
+        setActiveDialog({
+          kind: cmd === "/clear" ? "clear" : "feedback",
+          sessionKey: id,
+          draftId: draft,
+          submittedText: text,
+          histKey,
+          pending: false,
+          settled: false,
+          cancelled: false,
+        });
+        return;
+      }
+    }
     const draft = crypto.randomUUID();
     recordDraftSubmission(id, draft);
     if (!text.startsWith("/")) {
@@ -2998,6 +3147,129 @@ export function Composer(p: {
             setPreviewImageOpener(null);
           }}
         />
+      </Show>
+      <Show when={activeDialog()}>
+        {(dlg) => (
+          <Modal
+            onClose={cancelActiveDialog}
+            ariaLabelledBy={`${dialogIdPrefix}-title`}
+            ariaDescribedBy={`${dialogIdPrefix}-desc`}
+            backdropClass="overlay composer-dialog-backdrop"
+            dialogClass="modal composer-dialog"
+            closeOnBackdropClick={!dialogPending()}
+            initialFocus={() =>
+              dlg().kind === "clear" ? clearCancelBtnEl : feedbackTextareaEl
+            }
+            restoreFocus={() => el}
+            fallbackFocus={() => el}
+          >
+            <div
+              class="composer-dialog-content"
+              data-composer-dialog={dlg().kind}
+            >
+              <Show
+                when={dlg().kind === "clear"}
+                fallback={
+                  <>
+                    <h3
+                      id={`${dialogIdPrefix}-title`}
+                      class="composer-dialog-title"
+                    >
+                      Send feedback to Polytoken
+                    </h3>
+                    <p
+                      id={`${dialogIdPrefix}-desc`}
+                      class="composer-dialog-desc"
+                    >
+                      Share a bug report or suggestion for this session with
+                      Polytoken. No artifacts are attached.
+                    </p>
+                    <textarea
+                      ref={(node) => {
+                        feedbackTextareaEl = node;
+                        queueMicrotask(() => {
+                          if (node.isConnected) {
+                            const len = node.value.length;
+                            node.setSelectionRange(len, len);
+                          }
+                        });
+                      }}
+                      class="composer-feedback-input"
+                      data-composer-feedback-input
+                      aria-label="Feedback report"
+                      placeholder="Describe what happened or what you expected…"
+                      rows={5}
+                      value={feedbackText()}
+                      disabled={dialogPending()}
+                      onInput={(e) => {
+                        setFeedbackText(e.currentTarget.value);
+                        if (dialogError()) setDialogError(null);
+                      }}
+                    />
+                  </>
+                }
+              >
+                <h3
+                  id={`${dialogIdPrefix}-title`}
+                  class="composer-dialog-title"
+                >
+                  Clear working context?
+                </h3>
+                <p id={`${dialogIdPrefix}-desc`} class="composer-dialog-desc">
+                  Clears the model&apos;s working context for this session.
+                  Prior transcript messages stay visible, but future turns start
+                  without that context.
+                </p>
+              </Show>
+              <Show when={dialogError()}>
+                {(err) => (
+                  <div
+                    class="composer-dialog-error"
+                    role="alert"
+                    data-composer-dialog-error
+                  >
+                    {err()}
+                  </div>
+                )}
+              </Show>
+              <div class="composer-dialog-actions">
+                <button
+                  ref={clearCancelBtnEl}
+                  type="button"
+                  data-composer-dialog-cancel
+                  disabled={dialogPending()}
+                  onClick={cancelActiveDialog}
+                >
+                  Cancel
+                </button>
+                <Show
+                  when={dlg().kind === "clear"}
+                  fallback={
+                    <button
+                      type="button"
+                      class="primary"
+                      data-composer-dialog-confirm
+                      disabled={dialogPending() || !feedbackText().trim()}
+                      onClick={() => void submitActiveDialog()}
+                    >
+                      {dialogPending() ? "Sending…" : "Send"}
+                    </button>
+                  }
+                >
+                  <button
+                    type="button"
+                    class="danger"
+                    data-composer-dialog-confirm
+                    disabled={dialogPending()}
+                    onClick={() => void submitActiveDialog()}
+                  >
+                    {dialogPending() ? "Clearing…" : "Clear context"}
+                  </button>
+                </Show>
+              </div>
+            </div>
+          </Modal>
+        )}
       </Show>
       <Show when={reverseSearchOpen()}>
         <div
