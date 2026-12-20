@@ -16,25 +16,25 @@ export type SafeImageMimeType = (typeof SAFE_IMAGE_MIME_TYPES)[number];
 
 export const SAFE_IMAGE_ACCEPT = SAFE_IMAGE_MIME_TYPES.join(",");
 
-const IMAGE_MIME_ALIASES: Readonly<Record<string, SafeImageMimeType>> = {
-  "image/png": "image/png",
-  "image/x-png": "image/png",
-  "image/jpeg": "image/jpeg",
-  "image/jpg": "image/jpeg",
-  "image/pjpeg": "image/jpeg",
-  "image/gif": "image/gif",
-  "image/webp": "image/webp",
-  "image/svg+xml": "image/svg+xml",
-};
+const IMAGE_MIME_ALIASES: ReadonlyMap<string, SafeImageMimeType> = new Map([
+  ["image/png", "image/png"],
+  ["image/x-png", "image/png"],
+  ["image/jpeg", "image/jpeg"],
+  ["image/jpg", "image/jpeg"],
+  ["image/pjpeg", "image/jpeg"],
+  ["image/gif", "image/gif"],
+  ["image/webp", "image/webp"],
+  ["image/svg+xml", "image/svg+xml"],
+]);
 
-const SAFE_IMAGE_MIME_BY_EXT: Readonly<Record<string, SafeImageMimeType>> = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  gif: "image/gif",
-  webp: "image/webp",
-  svg: "image/svg+xml",
-};
+const SAFE_IMAGE_MIME_BY_EXT: ReadonlyMap<string, SafeImageMimeType> = new Map([
+  ["png", "image/png"],
+  ["jpg", "image/jpeg"],
+  ["jpeg", "image/jpeg"],
+  ["gif", "image/gif"],
+  ["webp", "image/webp"],
+  ["svg", "image/svg+xml"],
+]);
 
 const UNSUPPORTED_IMAGE_EXT_RE =
   /\.(?:avif|bmp|dib|heic|heif|ico|cur|jxl|tif|tiff|psd|raw|cr2|nef|arw)$/i;
@@ -44,7 +44,7 @@ export function normalizeSafeImageMime(
 ): SafeImageMimeType | null {
   if (!mediaType) return null;
   const base = mediaType.split(";")[0].trim().toLowerCase();
-  return IMAGE_MIME_ALIASES[base] ?? null;
+  return IMAGE_MIME_ALIASES.get(base) ?? null;
 }
 
 export function resolveImageFileMime(
@@ -58,7 +58,7 @@ export function resolveImageFileMime(
   const dot = name.lastIndexOf(".");
   if (dot < 0) return null;
   const ext = name.slice(dot + 1).toLowerCase();
-  return SAFE_IMAGE_MIME_BY_EXT[ext] ?? null;
+  return SAFE_IMAGE_MIME_BY_EXT.get(ext) ?? null;
 }
 
 export function isImageCandidateFile(
@@ -269,16 +269,40 @@ export function isSingleFrameGif(bytes: Uint8Array): boolean {
   return frames <= 1;
 }
 
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
 function isValidSvgText(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
   if (typeof DOMParser === "undefined") {
-    return /<svg[\s>]/i.test(trimmed);
+    return (
+      /<svg[\s>]/i.test(trimmed) &&
+      trimmed.includes(`xmlns="${SVG_NAMESPACE}"`)
+    );
   }
   const doc = new DOMParser().parseFromString(trimmed, "image/svg+xml");
   if (!doc || !doc.documentElement) return false;
   if (doc.querySelector("parsererror")) return false;
-  return doc.documentElement.localName.toLowerCase() === "svg";
+  return (
+    doc.documentElement.localName === "svg" &&
+    doc.documentElement.namespaceURI === SVG_NAMESPACE
+  );
+}
+
+async function verifySvgRenderable(svgText: string): Promise<void> {
+  if (typeof Image === "undefined" || typeof URL === "undefined") return;
+  const blob = new Blob([svgText], { type: "image/svg+xml" });
+  const url = URL.createObjectURL(blob);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve();
+      el.onerror = () => reject(new Error("Could not decode SVG image"));
+      el.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -398,13 +422,18 @@ export async function prepareImageAttachment(file: File): Promise<DraftImage> {
     throw new Error(formatCorruptImageMessage(file));
   }
 
-  // Vector SVGs are validated as SVG markup and not rasterized through canvas.
+  // Vector SVGs are validated as namespaced, renderable SVG markup and not rasterized.
   if (mediaType === "image/svg+xml") {
     if (file.size > MAX_IMAGE_BYTES) {
       throw new Error("Image exceeds 4 MB limit.");
     }
     const text = await file.text();
     if (!isValidSvgText(text)) {
+      throw new Error(formatCorruptImageMessage(file));
+    }
+    try {
+      await verifySvgRenderable(text);
+    } catch {
       throw new Error(formatCorruptImageMessage(file));
     }
     return {

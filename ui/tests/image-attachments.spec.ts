@@ -641,6 +641,34 @@ test("FR #2: attachment chunk integrity, octet-stream fallback, absent-total rej
           data_base64: btoa("1234"),
         })),
       );
+      results.protoConstructorErr = await expectReject(() =>
+        cache.fetch("k-proto-ctor", "a-proto-ctor", "image/png", async () => ({
+          artifact_id: "a-proto-ctor",
+          offset: 0,
+          total_bytes: 4,
+          media_type: "constructor",
+          data_base64: btoa("1234"),
+        })),
+      );
+      results.protoConstructorCached = cache.has("k-proto-ctor");
+      results.protoToStringErr = await expectReject(() =>
+        cache.fetch("k-proto-str", "a-proto-str", "image/png", async () => ({
+          artifact_id: "a-proto-str",
+          offset: 0,
+          total_bytes: 4,
+          media_type: "toString",
+          data_base64: btoa("1234"),
+        })),
+      );
+      results.protoDunderErr = await expectReject(() =>
+        cache.fetch("k-proto-dunder", "a-proto-dunder", "image/png", async () => ({
+          artifact_id: "a-proto-dunder",
+          offset: 0,
+          total_bytes: 4,
+          media_type: "__proto__",
+          data_base64: btoa("1234"),
+        })),
+      );
     }
 
     // 5. Premature EOF fails & does not cache; retry after failure succeeds.
@@ -699,6 +727,10 @@ test("FR #2: attachment chunk integrity, octet-stream fallback, absent-total rej
   expect(String(integrityResult.absentTotalErr)).toContain("Missing attachment total size");
   expect(integrityResult.absentTotalCached).toBe(false);
   expect(String(integrityResult.unsafeOctetDeclaredErr)).toContain("Unsupported image type");
+  expect(String(integrityResult.protoConstructorErr)).toContain("Unsupported image type");
+  expect(integrityResult.protoConstructorCached).toBe(false);
+  expect(String(integrityResult.protoToStringErr)).toContain("Unsupported image type");
+  expect(String(integrityResult.protoDunderErr)).toContain("Unsupported image type");
   expect(String(integrityResult.prematureEofErr)).toContain("Premature EOF");
   expect(integrityResult.afterFailCached).toBe(false);
   expect(integrityResult.afterFailInFlight).toBe(0);
@@ -1024,10 +1056,10 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
     "image/png,image/jpeg,image/gif,image/webp,image/svg+xml",
   );
 
-  // Verify alias normalization directly.
+  // Verify alias normalization and prototype-key rejection directly.
   const aliasChecks = await page.evaluate(async () => {
     const modPath: string = "/src/imageAttachments.ts";
-    const { normalizeSafeImageMime } = (await import(
+    const { normalizeSafeImageMime, resolveImageFileMime } = (await import(
       modPath
     )) as typeof import("../src/imageAttachments");
     return {
@@ -1038,6 +1070,12 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
       avif: normalizeSafeImageMime("image/avif"),
       bmp: normalizeSafeImageMime("image/bmp"),
       html: normalizeSafeImageMime("text/html"),
+      ctorMime: normalizeSafeImageMime("constructor"),
+      toStringMime: normalizeSafeImageMime("toString"),
+      protoMime: normalizeSafeImageMime("__proto__"),
+      ctorExt: resolveImageFileMime({ name: "evil.constructor", type: "" }),
+      toStringExt: resolveImageFileMime({ name: "evil.toString", type: "" }),
+      protoExt: resolveImageFileMime({ name: "evil.__proto__", type: "" }),
     };
   });
   expect(aliasChecks).toEqual({
@@ -1048,6 +1086,12 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
     avif: null,
     bmp: null,
     html: null,
+    ctorMime: null,
+    toStringMime: null,
+    protoMime: null,
+    ctorExt: null,
+    toStringExt: null,
+    protoExt: null,
   });
 
   // 1. Picker: mixed batch with valid PNG, corrupt PNG, AVIF, and BMP.
@@ -1202,4 +1246,38 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
   await expect(notice).toContainText("fake.png");
   await expect(notice).toContainText("fake.jpg");
   await expect(notice).toContainText("mismatched.jpg");
+
+  // 5. SVG namespace & renderability validation: reject missing/wrong namespace SVGs
+  // while keeping valid namespaced SVG in the same batch.
+  await page.evaluate(() => {
+    const input = document.querySelector<HTMLInputElement>(
+      '.compose input[type="file"]',
+    )!;
+    const dt = new DataTransfer();
+    dt.items.add(
+      new File(
+        ['<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="green"/></svg>'],
+        "valid.svg",
+        { type: "image/svg+xml" },
+      ),
+    );
+    dt.items.add(
+      new File(["<svg/>"], "missing-ns.svg", { type: "image/svg+xml" }),
+    );
+    dt.items.add(
+      new File(['<svg xmlns="urn:other"/>'], "wrong-ns.svg", {
+        type: "image/svg+xml",
+      }),
+    );
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+
+  await expect(thumbs).toHaveCount(3);
+  await expect(thumbs.nth(2).locator("img")).toHaveAttribute(
+    "src",
+    /^data:image\/svg\+xml;base64,/,
+  );
+  await expect(notice).toContainText("missing-ns.svg");
+  await expect(notice).toContainText("wrong-ns.svg");
 });
