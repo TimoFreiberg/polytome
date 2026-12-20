@@ -648,6 +648,30 @@ test("FR #27: Escape dismissal tracks token occurrence identity across identical
   await expect.poll(() => fileSearchQueries.length).toBe(searchesAtEscape + 1);
 });
 
+test("FR #27: selecting text outside the composer cancels pending @ search and prevents stale picker", async ({
+  page,
+}) => {
+  const { composer, pendingSearches } = await setupMock(page, {
+    deferFileSearch: true,
+  });
+  const listbox = page.locator(".suggestions");
+
+  await composer.click();
+  await page.keyboard.insertText("@xyz");
+  await expect.poll(() => pendingSearches.length).toBe(1);
+  expect(pendingSearches[0].query).toBe("xyz");
+
+  // Double-click the session title outside the composer to move selection outside.
+  const titleEl = page.getByText("At Reference Completion").first();
+  await expect(titleEl).toBeVisible();
+  await titleEl.dblclick();
+
+  // Resolve the deferred search after selection left the composer -> picker must stay closed.
+  pendingSearches[0].resolve([{ path: "xyz.rs", kind: "file" }]);
+  await page.waitForTimeout(100);
+  await expect(listbox).toHaveCount(0);
+});
+
 test("FR #27: range selection and chip-caret reject both keyboard and pointer completion insertion", async ({
   page,
 }) => {

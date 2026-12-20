@@ -1315,6 +1315,8 @@ export function Composer(p: {
         range = sel.getRangeAt(0).cloneRange();
       }
       bumpCaret((n) => n + 1);
+    } else if (activeCompletionCtx || suggestions().length) {
+      dismissSuggestions();
     }
   }
   function insert(value: DraftPart) {
@@ -2286,9 +2288,12 @@ export function Composer(p: {
             })
         )
           .then((r) => {
+            const liveTok = findCaretTextToken(true);
             if (
               seq !== searchSeq ||
               !isMounted ||
+              !liveTok ||
+              !matchesOccurrence(activeCompletionCtx, sessionKey, liveTok) ||
               !matchesOccurrence(activeCompletionCtx, sessionKey, tok) ||
               activeCompletionCtx?.mode !== parsedAt.mode
             ) {
