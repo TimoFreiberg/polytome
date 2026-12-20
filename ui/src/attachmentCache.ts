@@ -61,6 +61,10 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+function isGenericBinaryMime(mediaType: string): boolean {
+  return mediaType.split(";")[0].trim().toLowerCase() === "application/octet-stream";
+}
+
 function isSafeNonNegativeInt(n: unknown): n is number {
   return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 }
@@ -180,10 +184,13 @@ export class AttachmentLruCache {
     let expectedOffset = 0;
     let totalLen = 0;
     let chunkCount = 0;
-    let declaredTotal: number | null | undefined = undefined;
+    let declaredTotal: number | undefined = undefined;
     let mime: SafeImageMimeType | null = null;
 
     while (true) {
+      if (chunkCount >= this.maxChunks) {
+        throw new Error("Image attachment exceeds maximum chunk count");
+      }
       checkAborted();
       const chunk = await readAttachment(artifactId, expectedOffset);
       checkAborted();
@@ -205,10 +212,15 @@ export class AttachmentLruCache {
       }
 
       // Validate media_type on first chunk and consistency on subsequent chunks.
+      // Polytoken's /attachments/{id} route returns application/octet-stream when
+      // no hint is passed, so generic binary responses fall back to the prompt's
+      // declared safe image MIME.
       const chunkRawMime =
         typeof chunk.media_type === "string" ? chunk.media_type.trim() : "";
+      const hasSpecificChunkMime =
+        chunkRawMime.length > 0 && !isGenericBinaryMime(chunkRawMime);
       if (chunkCount === 0) {
-        if (chunkRawMime) {
+        if (hasSpecificChunkMime) {
           mime = normalizeSafeImageMime(chunkRawMime);
           if (!mime) {
             throw new Error("Unsupported image type");
@@ -219,95 +231,67 @@ export class AttachmentLruCache {
             throw new Error("Unsupported image type");
           }
         }
-      } else if (chunkRawMime) {
+      } else if (hasSpecificChunkMime) {
         const nextMime = normalizeSafeImageMime(chunkRawMime);
         if (!nextMime || nextMime !== mime) {
           throw new Error("Inconsistent attachment media type");
         }
       }
 
-      // Validate declared total_bytes consistency and bounds before decoding/appending.
-      const hasTotal = chunk.total_bytes != null;
+      // Validate declared total_bytes presence, bounds, and consistency before decoding.
+      // The wire contract has no absent-total EOF signal, so total_bytes is required.
+      if (chunk.total_bytes == null) {
+        throw new Error("Missing attachment total size");
+      }
       if (declaredTotal === undefined) {
-        if (hasTotal) {
-          if (!isSafeNonNegativeInt(chunk.total_bytes)) {
-            throw new Error("Invalid attachment total size");
-          }
-          if (chunk.total_bytes === 0) {
-            throw new Error("Empty image attachment");
-          }
-          if (chunk.total_bytes > this.maxAttachmentBytes) {
-            throw new Error("Image attachment exceeds 32 MiB limit");
-          }
-          declaredTotal = chunk.total_bytes;
-        } else {
-          declaredTotal = null;
+        if (!isSafeNonNegativeInt(chunk.total_bytes)) {
+          throw new Error("Invalid attachment total size");
         }
-      } else if (declaredTotal === null) {
-        if (hasTotal) {
-          throw new Error("Inconsistent attachment total size");
+        if (chunk.total_bytes === 0) {
+          throw new Error("Empty image attachment");
         }
-      } else {
-        if (!hasTotal || chunk.total_bytes !== declaredTotal) {
-          throw new Error("Inconsistent attachment total size");
+        if (chunk.total_bytes > this.maxAttachmentBytes) {
+          throw new Error("Image attachment exceeds 32 MiB limit");
         }
+        declaredTotal = chunk.total_bytes;
+      } else if (chunk.total_bytes !== declaredTotal) {
+        throw new Error("Inconsistent attachment total size");
       }
 
-      // Decode and enforce byte budget BEFORE appending.
+      // Enforce chunk count and byte budget BEFORE decoding/appending.
+      if (chunkCount >= this.maxChunks) {
+        throw new Error("Image attachment exceeds maximum chunk count");
+      }
       const remainingBudget = this.maxAttachmentBytes - totalLen;
       const bytes = decodeStrictBase64(chunk.data_base64, remainingBudget);
 
-      if (declaredTotal !== null) {
-        if (bytes.length === 0) {
-          throw new Error("Premature EOF in image attachment");
-        }
-        if (chunkCount >= this.maxChunks) {
-          throw new Error("Image attachment exceeds maximum chunk count");
-        }
-        if (totalLen + bytes.length > this.maxAttachmentBytes) {
-          throw new Error("Image attachment exceeds 32 MiB limit");
-        }
-        if (totalLen + bytes.length > declaredTotal) {
-          throw new Error("Image attachment exceeds declared total size");
-        }
-        if (chunkCount === 0) firstChunkBase64 = chunk.data_base64;
-        chunks.push(bytes);
-        totalLen += bytes.length;
-        expectedOffset += bytes.length;
-        chunkCount += 1;
+      if (bytes.length === 0) {
+        throw new Error("Premature EOF in image attachment");
+      }
+      if (totalLen + bytes.length > this.maxAttachmentBytes) {
+        throw new Error("Image attachment exceeds 32 MiB limit");
+      }
+      if (totalLen + bytes.length > declaredTotal) {
+        throw new Error("Image attachment exceeds declared total size");
+      }
+      if (chunkCount === 0) firstChunkBase64 = chunk.data_base64;
+      chunks.push(bytes);
+      totalLen += bytes.length;
+      expectedOffset += bytes.length;
+      chunkCount += 1;
 
-        if (expectedOffset === declaredTotal) {
-          break;
-        }
-        if (chunkCount >= this.maxChunks) {
-          throw new Error("Image attachment exceeds maximum chunk count");
-        }
-      } else {
-        // Absent total_bytes: wire completion signal is an empty chunk at offset === expectedOffset.
-        if (bytes.length === 0) {
-          if (chunkCount === 0) {
-            throw new Error("Empty image attachment");
-          }
-          break;
-        }
-        if (chunkCount >= this.maxChunks) {
-          throw new Error("Image attachment exceeds maximum chunk count");
-        }
-        if (totalLen + bytes.length > this.maxAttachmentBytes) {
-          throw new Error("Image attachment exceeds 32 MiB limit");
-        }
-        if (chunkCount === 0) firstChunkBase64 = chunk.data_base64;
-        chunks.push(bytes);
-        totalLen += bytes.length;
-        expectedOffset += bytes.length;
-        chunkCount += 1;
+      if (expectedOffset === declaredTotal) {
+        break;
+      }
+      if (chunkCount >= this.maxChunks) {
+        throw new Error("Image attachment exceeds maximum chunk count");
       }
     }
 
-    if (!mime || totalLen === 0) {
+    if (!mime || totalLen === 0 || declaredTotal === undefined) {
       throw new Error("Empty image attachment");
     }
-    if (declaredTotal !== null && expectedOffset !== declaredTotal) {
+    if (expectedOffset !== declaredTotal) {
       throw new Error("Truncated image attachment");
     }
 

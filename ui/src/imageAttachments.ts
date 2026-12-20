@@ -84,6 +84,122 @@ function formatCorruptImageMessage(file: Pick<File, "name">): string {
     : "Could not read image. The file may be corrupt.";
 }
 
+function formatMismatchedImageMessage(
+  file: Pick<File, "name">,
+  expectedMime: SafeImageMimeType,
+): string {
+  const label = file.name?.trim();
+  return label
+    ? `Image content does not match ${expectedMime} (${label}).`
+    : `Image content does not match ${expectedMime}.`;
+}
+
+export function detectRasterImageMime(
+  bytes: Uint8Array,
+): Exclude<SafeImageMimeType, "image/svg+xml"> | null {
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // JPEG: FF D8 FF
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+  // GIF: GIF87a or GIF89a
+  if (hasGifHeader(bytes)) {
+    return "image/gif";
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function isKnownUnsupportedImageMagic(bytes: Uint8Array): boolean {
+  // BMP: "BM"
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return true;
+  }
+  // ISO BMFF (AVIF / HEIC / HEIF): ....ftyp(avif|avis|heic|heix|hevc|hevx|mif1|msf1)
+  if (
+    bytes.length >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    const brand = String.fromCharCode(
+      bytes[8],
+      bytes[9],
+      bytes[10],
+      bytes[11],
+    );
+    if (
+      brand === "avif" ||
+      brand === "avis" ||
+      brand === "heic" ||
+      brand === "heix" ||
+      brand === "hevc" ||
+      brand === "hevx" ||
+      brand === "mif1" ||
+      brand === "msf1"
+    ) {
+      return true;
+    }
+  }
+  // TIFF: "II*\0" or "MM\0*"
+  if (
+    bytes.length >= 4 &&
+    ((bytes[0] === 0x49 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x2a &&
+      bytes[3] === 0x00) ||
+      (bytes[0] === 0x4d &&
+        bytes[1] === 0x4d &&
+        bytes[2] === 0x00 &&
+        bytes[3] === 0x2a))
+  ) {
+    return true;
+  }
+  // ICO: 00 00 01 00
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x00 &&
+    bytes[2] === 0x01 &&
+    bytes[3] === 0x00
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function hasGifHeader(bytes: Uint8Array): boolean {
   return (
     bytes.length >= 14 &&
@@ -297,15 +413,20 @@ export async function prepareImageAttachment(file: File): Promise<DraftImage> {
     };
   }
 
-  const isGif = mediaType === "image/gif";
-  let isAnimatedGif = false;
-  if (isGif) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    if (!hasGifHeader(bytes)) {
-      throw new Error(formatCorruptImageMessage(file));
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const detectedMime = detectRasterImageMime(bytes);
+  if (!detectedMime) {
+    if (isKnownUnsupportedImageMagic(bytes)) {
+      throw new Error(formatUnsupportedImageMessage(file));
     }
-    isAnimatedGif = !isSingleFrameGif(bytes);
+    throw new Error(formatCorruptImageMessage(file));
   }
+  if (detectedMime !== mediaType) {
+    throw new Error(formatMismatchedImageMessage(file, mediaType));
+  }
+
+  const isGif = mediaType === "image/gif";
+  const isAnimatedGif = isGif ? !isSingleFrameGif(bytes) : false;
 
   let decoded: DecodedSource;
   try {

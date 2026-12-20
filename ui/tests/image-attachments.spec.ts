@@ -293,7 +293,7 @@ test("FR #2: renders persisted user prompt images via read_attachment with fallb
   await expect(lightbox).toHaveCount(0);
 });
 
-test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk, and retry after failure", async ({
+test("FR #2: attachment chunk integrity, octet-stream fallback, absent-total rejection, oversized first chunk, and retry after failure", async ({
   page,
 }) => {
   const redBytes = Buffer.from(RED_PNG_B64, "base64");
@@ -311,11 +311,18 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
           text_fallback: "chunked.png",
         },
         {
-          attachment_id: "att-absent-total-eof",
+          attachment_id: "att-octet-stream",
           media_type: "image/png",
           byte_length: blueBytes.length,
           availability: "available",
-          text_fallback: "eof-ok.png",
+          text_fallback: "octet-blue.png",
+        },
+        {
+          attachment_id: "att-absent-total",
+          media_type: "image/png",
+          byte_length: blueBytes.length,
+          availability: "available",
+          text_fallback: "no-total.png",
         },
         {
           attachment_id: "att-premature-eof",
@@ -330,6 +337,13 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
           byte_length: 33 * 1024 * 1024,
           availability: "available",
           text_fallback: "too-large.png",
+        },
+        {
+          attachment_id: "att-unsafe-chunk-mime",
+          media_type: "image/png",
+          byte_length: redBytes.length,
+          availability: "available",
+          text_fallback: "unsafe-chunk.html",
         },
       ]),
     ],
@@ -351,39 +365,32 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
           },
         };
       }
-      if (req.artifact_id === "att-absent-total-eof") {
-        if (off === 0) {
-          return {
-            ok: true,
-            data: {
-              artifact_id: req.artifact_id,
-              offset: 0,
-              total_bytes: null,
-              media_type: "image/png",
-              data_base64: blueBytes.subarray(0, splitAt).toString("base64"),
-            },
-          };
-        }
-        if (off === splitAt) {
-          return {
-            ok: true,
-            data: {
-              artifact_id: req.artifact_id,
-              offset: splitAt,
-              total_bytes: null,
-              media_type: "image/png",
-              data_base64: blueBytes.subarray(splitAt).toString("base64"),
-            },
-          };
-        }
+      if (req.artifact_id === "att-octet-stream") {
+        // Matches Polytoken's /attachments/{id} route returning application/octet-stream.
+        const slice =
+          off === 0
+            ? blueBytes.subarray(0, splitAt)
+            : blueBytes.subarray(off);
         return {
           ok: true,
           data: {
             artifact_id: req.artifact_id,
             offset: off,
+            total_bytes: blueBytes.length,
+            media_type: "application/octet-stream",
+            data_base64: slice.toString("base64"),
+          },
+        };
+      }
+      if (req.artifact_id === "att-absent-total") {
+        return {
+          ok: true,
+          data: {
+            artifact_id: req.artifact_id,
+            offset: 0,
             total_bytes: null,
-            media_type: "image/png",
-            data_base64: "",
+            media_type: "application/octet-stream",
+            data_base64: blueBytes.toString("base64"),
           },
         };
       }
@@ -412,35 +419,48 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
           },
         };
       }
+      if (req.artifact_id === "att-unsafe-chunk-mime") {
+        return {
+          ok: true,
+          data: {
+            artifact_id: req.artifact_id,
+            offset: 0,
+            total_bytes: redBytes.length,
+            media_type: "text/html",
+            data_base64: RED_PNG_B64,
+          },
+        };
+      }
       return { ok: false, error: { code: "not_found", message: "missing" } };
     },
   });
 
   await page.goto("/");
 
-  // Valid chunked (with total) and valid absent-total (with wire EOF) load cleanly.
+  // Valid chunked image and application/octet-stream image (with safe declared MIME) load cleanly.
   const thumbs = page.locator("[data-prompt-image-thumb]");
   await expect(thumbs).toHaveCount(2);
   await expect(thumbs.nth(0).locator("img")).toHaveAttribute(
     "src",
     `data:image/png;base64,${RED_PNG_B64}`,
   );
-  // Absent-total recombined bytes encode to canonical base64.
   await expect(thumbs.nth(1).locator("img")).toHaveAttribute(
     "src",
     `data:image/png;base64,${blueBytes.toString("base64")}`,
   );
 
-  // Premature EOF and oversized first chunk render error fallbacks.
+  // Absent total_bytes, premature EOF, oversized first chunk, and unsafe chunk MIME render fallbacks.
   const fallbacks = page.locator("[data-prompt-image-error]");
-  await expect(fallbacks).toHaveCount(2);
-  await expect(fallbacks.nth(0)).toHaveText("truncated.png");
-  await expect(fallbacks.nth(1)).toHaveText("too-large.png");
+  await expect(fallbacks).toHaveCount(4);
+  await expect(fallbacks.nth(0)).toHaveText("no-total.png");
+  await expect(fallbacks.nth(1)).toHaveText("truncated.png");
+  await expect(fallbacks.nth(2)).toHaveText("too-large.png");
+  await expect(fallbacks.nth(3)).toHaveText("unsafe-chunk.html");
 
   // Exercise exact integrity boundaries directly in the browser runtime:
-  // exact 64 chunks, 65th chunk rejection, exact byte limit, oversized first chunk,
-  // gaps, overlaps, overshoot, inconsistent totals, malformed base64, absent-total EOF,
-  // and retry after failure.
+  // exact 64 chunks, 65th chunk rejection before decode (atob <= 64), exact byte limit,
+  // oversized first chunk, application/octet-stream fallback, absent total_bytes rejection,
+  // gaps, overlaps, overshoot, inconsistent totals, malformed base64, and retry after failure.
   const integrityResult = await page.evaluate(async () => {
     const modPath: string = "/src/attachmentCache.ts";
     const mod = (await import(modPath)) as typeof import("../src/attachmentCache");
@@ -478,7 +498,7 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
           artifact_id: "a-64",
           offset: off,
           total_bytes: 64,
-          media_type: "image/png",
+          media_type: "application/octet-stream",
           data_base64: oneByteB64,
         };
       });
@@ -486,27 +506,38 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
       results.exact64Ok = url === `data:image/png;base64,${btoa("A".repeat(64))}`;
     }
 
-    // 2. 65 chunks rejected before appending.
+    // 2. 65 chunks rejected BEFORE fetching or decoding a 65th chunk (atob <= 64).
     {
       const cache = new AttachmentLruCache();
       let calls = 0;
-      results.chunk65Err = await expectReject(() =>
-        cache.fetch("k-65", "a-65", "image/png", async (_id, off = 0) => {
-          calls += 1;
-          return {
-            artifact_id: "a-65",
-            offset: off,
-            total_bytes: 65,
-            media_type: "image/png",
-            data_base64: oneByteB64,
-          };
-        }),
-      );
+      let atobCalls = 0;
+      const origAtob = window.atob.bind(window);
+      window.atob = (data: string) => {
+        atobCalls += 1;
+        return origAtob(data);
+      };
+      try {
+        results.chunk65Err = await expectReject(() =>
+          cache.fetch("k-65", "a-65", "image/png", async (_id, off = 0) => {
+            calls += 1;
+            return {
+              artifact_id: "a-65",
+              offset: off,
+              total_bytes: 65,
+              media_type: "image/png",
+              data_base64: oneByteB64,
+            };
+          }),
+        );
+      } finally {
+        window.atob = origAtob;
+      }
       results.chunk65Calls = calls;
+      results.chunk65AtobCalls = atobCalls;
       results.chunk65Cached = cache.has("k-65");
     }
 
-    // 3. Exact byte limit succeeds; limit + 1 on first chunk rejected before appending.
+    // 3. Exact byte limit succeeds; limit + 1 on first chunk rejected before decoding/appending.
     {
       const limit = 128;
       const cache = new AttachmentLruCache({ maxAttachmentBytes: limit });
@@ -525,7 +556,7 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
         cache.fetch("k-over-first", "a-of", "image/png", async () => ({
           artifact_id: "a-of",
           offset: 0,
-          total_bytes: null,
+          total_bytes: limit,
           media_type: "image/png",
           data_base64: oversizedFirstData,
         })),
@@ -533,7 +564,8 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
       results.oversizedFirstCached = cache.has("k-over-first");
     }
 
-    // 4. Non-zero first offset, gap, overlap, overshoot, inconsistent total, malformed base64.
+    // 4. Non-zero first offset, gap, overlap, overshoot, inconsistent total, malformed base64,
+    // absent total_bytes, and unsafe declared MIME with application/octet-stream.
     {
       const cache = new AttachmentLruCache();
       results.nonZeroFirstErr = await expectReject(() =>
@@ -590,49 +622,54 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
           data_base64: "not!valid!b64",
         })),
       );
+      results.absentTotalErr = await expectReject(() =>
+        cache.fetch("k-no-total", "a-no-total", "image/png", async () => ({
+          artifact_id: "a-no-total",
+          offset: 0,
+          total_bytes: null,
+          media_type: "application/octet-stream",
+          data_base64: btoa("1234"),
+        })),
+      );
+      results.absentTotalCached = cache.has("k-no-total");
+      results.unsafeOctetDeclaredErr = await expectReject(() =>
+        cache.fetch("k-unsafe-decl", "a-unsafe-decl", "text/html", async () => ({
+          artifact_id: "a-unsafe-decl",
+          offset: 0,
+          total_bytes: 4,
+          media_type: "application/octet-stream",
+          data_base64: btoa("1234"),
+        })),
+      );
     }
 
-    // 5. Absent total_bytes without EOF fails & does not cache; retry after failure succeeds.
+    // 5. Premature EOF fails & does not cache; retry after failure succeeds.
     {
       const cache = new AttachmentLruCache();
       let attempt = 0;
-      results.absentNoEofErr = await expectReject(() =>
+      results.prematureEofErr = await expectReject(() =>
         cache.fetch("k-retry", "a-retry", "image/png", async (_id, off = 0) => {
           attempt += 1;
-          if (off === 0) {
-            return {
-              artifact_id: "a-retry",
-              offset: 0,
-              total_bytes: null,
-              media_type: "image/png",
-              data_base64: btoa("ABCD"),
-            };
-          }
-          throw new Error("Network drop before EOF");
+          return {
+            artifact_id: "a-retry",
+            offset: off,
+            total_bytes: 8,
+            media_type: "application/octet-stream",
+            data_base64: off === 0 ? btoa("ABCD") : "",
+          };
         }),
       );
       results.afterFailCached = cache.has("k-retry");
       results.afterFailInFlight = cache.inFlightCount;
 
-      const retryUrl = await cache.fetch("k-retry", "a-retry", "image/png", async (_id, off = 0) => {
-        if (off === 0) {
-          return {
-            artifact_id: "a-retry",
-            offset: 0,
-            total_bytes: null,
-            media_type: "image/png",
-            data_base64: btoa("ABCD"),
-          };
-        }
-        return {
-          artifact_id: "a-retry",
-          offset: off,
-          total_bytes: null,
-          media_type: "image/png",
-          data_base64: "",
-        };
-      });
-      results.retryOk = retryUrl === `data:image/png;base64,${btoa("ABCD")}`;
+      const retryUrl = await cache.fetch("k-retry", "a-retry", "image/png", async (_id, off = 0) => ({
+        artifact_id: "a-retry",
+        offset: off,
+        total_bytes: 8,
+        media_type: "application/octet-stream",
+        data_base64: off === 0 ? btoa("ABCD") : btoa("EFGH"),
+      }));
+      results.retryOk = retryUrl === `data:image/png;base64,${btoa("ABCDEFGH")}`;
       results.afterRetryCached = cache.has("k-retry");
       results.afterRetryInFlight = cache.inFlightCount;
       results.initialAttemptCalls = attempt;
@@ -648,6 +685,7 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
   expect(integrityResult.exact64Ok).toBe(true);
   expect(String(integrityResult.chunk65Err)).toContain("maximum chunk count");
   expect(integrityResult.chunk65Calls).toBe(64);
+  expect(integrityResult.chunk65AtobCalls).toBe(64);
   expect(integrityResult.chunk65Cached).toBe(false);
   expect(integrityResult.exactBytesOk).toBe(true);
   expect(String(integrityResult.oversizedFirstErr)).toContain("32 MiB limit");
@@ -658,7 +696,10 @@ test("FR #2: attachment chunk integrity, absent-total EOF, oversized first chunk
   expect(String(integrityResult.overshootErr)).toContain("exceeds declared total");
   expect(String(integrityResult.inconsistentTotalErr)).toContain("Inconsistent");
   expect(String(integrityResult.malformedB64Err)).toContain("Malformed base64");
-  expect(String(integrityResult.absentNoEofErr)).toContain("Network drop before EOF");
+  expect(String(integrityResult.absentTotalErr)).toContain("Missing attachment total size");
+  expect(integrityResult.absentTotalCached).toBe(false);
+  expect(String(integrityResult.unsafeOctetDeclaredErr)).toContain("Unsupported image type");
+  expect(String(integrityResult.prematureEofErr)).toContain("Premature EOF");
   expect(integrityResult.afterFailCached).toBe(false);
   expect(integrityResult.afterFailInFlight).toBe(0);
   expect(integrityResult.retryOk).toBe(true);
@@ -1123,4 +1164,42 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
   await expect(thumbs).toHaveCount(2);
   await expect(notice).toContainText("pasted.bmp");
   await expect(notice).toContainText("Use PNG, JPEG, GIF, WebP, or SVG.");
+
+  // 4. Magic-byte validation: reject mislabeled valid BMP-as-PNG, AVIF-as-JPEG, and PNG-as-JPEG
+  // without losing existing valid chips.
+  await page.evaluate((redB64) => {
+    const bin = atob(redB64);
+    const pngBytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) pngBytes[i] = bin.charCodeAt(i);
+
+    // Valid 1x1 24-bit BMP (decodable by browsers, but unsupported by magic bytes).
+    const validBmpBytes = new Uint8Array([
+      0x42, 0x4d, 0x3a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+      0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+      0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0xff, 0x00,
+    ]);
+    // AVIF ftyp header bytes labeled as JPEG.
+    const avifBytes = new Uint8Array([
+      0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66,
+      0x00, 0x00, 0x00, 0x00, 0x61, 0x76, 0x69, 0x66,
+    ]);
+
+    const input = document.querySelector<HTMLInputElement>(
+      '.compose input[type="file"]',
+    )!;
+    const dt = new DataTransfer();
+    dt.items.add(new File([validBmpBytes], "fake.png", { type: "image/png" }));
+    dt.items.add(new File([avifBytes], "fake.jpg", { type: "image/jpeg" }));
+    dt.items.add(new File([pngBytes], "mismatched.jpg", { type: "image/jpeg" }));
+    input.files = dt.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, RED_PNG_B64);
+
+  // None of the three mislabeled files were added; existing 2 valid chips remain intact.
+  await expect(thumbs).toHaveCount(2);
+  await expect(notice).toContainText("fake.png");
+  await expect(notice).toContainText("fake.jpg");
+  await expect(notice).toContainText("mismatched.jpg");
 });
