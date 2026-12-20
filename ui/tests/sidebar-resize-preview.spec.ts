@@ -217,10 +217,18 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
     await p.keyboard.press("Escape");
     await expect(card).toHaveCount(0);
 
-    // Hover again and dismiss on window resize.
+    // Hover again and verify window resize keeps the preview repositioned within viewport.
     await rowA.hover();
     await expect(card).toBeVisible();
-    await p.setViewportSize({ width: 1200, height: 870 });
+    await p.setViewportSize({ width: 1200, height: 600 });
+    await expect(card).toBeVisible();
+    const resizedBox = await card.boundingBox();
+    expect(resizedBox).not.toBeNull();
+    expect(resizedBox!.x).toBeGreaterThanOrEqual(0);
+    expect(resizedBox!.y).toBeGreaterThanOrEqual(0);
+    expect(resizedBox!.x + resizedBox!.width).toBeLessThanOrEqual(1200);
+    expect(resizedBox!.y + resizedBox!.height).toBeLessThanOrEqual(600);
+    await p.keyboard.press("Escape");
     await expect(card).toHaveCount(0);
   });
 
@@ -405,5 +413,290 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
         ),
       )
       .toBe(`${stored}px`);
+  });
+
+  test("wide saved left sidebar clamps for split at 920px, below split breakpoint, and restores on expansion without overwriting storage", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    // Pre-seed a wide saved sidebar preference (420px) before loading.
+    await p.addInitScript(() => {
+      localStorage.setItem("pt:left-sidebar-width", "420");
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    const shell = p.locator(".shell");
+    const sidebar = p.locator("aside.sidebar");
+    const workbench = p.locator("[data-workbench]");
+    const mainPane = p.locator(".workbench-main");
+    const rightSidebar = p.locator("[data-right-sidebar]");
+
+    const cssLeftWidth = () =>
+      shell.evaluate((el) =>
+        Number.parseInt(
+          (el as HTMLElement).style
+            .getPropertyValue("--left-sidebar-width")
+            .trim(),
+          10,
+        ),
+      );
+    const storedWidth = () =>
+      p.evaluate(() => localStorage.getItem("pt:left-sidebar-width"));
+
+    // At 1340px with split closed, rendered width matches saved 420px.
+    await expect.poll(cssLeftWidth).toBe(420);
+    expect(await storedWidth()).toBe("420");
+
+    // Open a pane so the workbench enters split layout at 1340px (still fits 420px).
+    await p.locator('[data-open-pane="report"]').click();
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
+    await expect(rightSidebar).toBeVisible();
+    await expect.poll(cssLeftWidth).toBe(420);
+
+    // Shrink to 920px (still above 900px split breakpoint -> split remains open).
+    // Must reserve 280px main + 240px right + dividers -> left sidebar clamps to <= 400px.
+    await p.setViewportSize({ width: 920, height: 870 });
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
+    await expect.poll(cssLeftWidth).toBeLessThanOrEqual(400);
+    const at920 = await p.evaluate(() => {
+      const sb = document.querySelector("aside.sidebar")!.getBoundingClientRect();
+      const mn = document.querySelector(".workbench-main")!.getBoundingClientRect();
+      const rs = document.querySelector("[data-right-sidebar]")!.getBoundingClientRect();
+      const wb = document.querySelector("[data-workbench]")!;
+      return {
+        sidebarW: Math.round(sb.width),
+        mainW: Math.round(mn.width),
+        rightW: Math.round(rs.width),
+        wbOverflow: wb.scrollWidth > wb.clientWidth + 1,
+      };
+    });
+    expect(at920.sidebarW).toBeLessThanOrEqual(400);
+    expect(at920.mainW).toBeGreaterThanOrEqual(280);
+    expect(at920.rightW).toBeGreaterThanOrEqual(240);
+    expect(at920.wbOverflow).toBe(false);
+    // Stored preference must remain untouched!
+    expect(await storedWidth()).toBe("420");
+
+    // Closing split at 920px relaxes the clamp (floor(920*0.45)=414) without touching storage;
+    // reopening split immediately re-clamps to <= 400px.
+    await p.locator("[data-toggle-drawer]").click();
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "hidden");
+    await expect.poll(cssLeftWidth).toBe(414);
+    expect(await storedWidth()).toBe("420");
+    await p.locator("[data-toggle-drawer]").click();
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
+    await expect.poll(cssLeftWidth).toBeLessThanOrEqual(400);
+    expect(await storedWidth()).toBe("420");
+
+    // Shrink below the 900px split breakpoint (860px -> workbench switches to "full").
+    // Rendered width clamps to floor(860 * 0.45) = 387px; stored preference stays "420".
+    await p.setViewportSize({ width: 860, height: 870 });
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "full");
+    await expect.poll(cssLeftWidth).toBe(387);
+    expect(await storedWidth()).toBe("420");
+
+    // Expand back to 1340px -> split returns and rendered width restores to saved 420px!
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
+    await expect.poll(cssLeftWidth).toBe(420);
+    const restoredBox = await sidebar.boundingBox();
+    expect(Math.round(restoredBox!.width)).toBe(420);
+    expect(await storedWidth()).toBe("420");
+
+    // Verify dragging the left resizer rightward at 920px with split open uses the same clamp.
+    await p.setViewportSize({ width: 920, height: 870 });
+    await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
+    const resizer = p.locator("[data-left-sidebar-resizer]");
+    const rBox = await resizer.boundingBox();
+    expect(rBox).not.toBeNull();
+    await p.mouse.move(rBox!.x + rBox!.width / 2, rBox!.y + rBox!.height / 2);
+    await p.mouse.down();
+    await p.mouse.move(650, rBox!.y + rBox!.height / 2, { steps: 6 });
+    const draggedWidth = await cssLeftWidth();
+    expect(draggedWidth).toBeLessThanOrEqual(400);
+    await p.mouse.up();
+    const afterDragMain = await mainPane.boundingBox();
+    const afterDragRight = await rightSidebar.boundingBox();
+    expect(Math.round(afterDragMain!.width)).toBeGreaterThanOrEqual(280);
+    expect(Math.round(afterDragRight!.width)).toBeGreaterThanOrEqual(240);
+  });
+
+  test("growing a bottom-row preview via live /fyi keeps all edges inside the viewport and scrolls tall content", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    const sessions = Array.from({ length: 9 }, (_, i) => ({
+      session_key: `local:s${i + 1}`,
+      session_id: `s${i + 1}`,
+      host_id: "local",
+      title: `Session ${i + 1}`,
+      project_name: "atlas",
+      activity: {},
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+      warm_cache: { state: "unknown_or_cold" },
+      lifecycle: "live",
+      latest_fyi: i === 8 ? "Line 1: initial short FYI" : `Brief note ${i + 1}`,
+    }));
+    const baseView = {
+      header: {
+        active_model: "Model",
+        permission_monitor: "ask",
+        active_facet: "execute",
+      },
+      catalog: { models: [], facets: [], mcp_servers: [] },
+      transcript: [],
+      interrogatives: [],
+      attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+      queued_inputs: [],
+    };
+    let emit = (_event: unknown) => {};
+    await p.routeWebSocket("**/api/bridge*", (ws) => {
+      emit = (event) => ws.send(JSON.stringify({ event }));
+      ws.onMessage((m) => {
+        const { req, id } = JSON.parse(String(m));
+        let data: unknown = { applied: true };
+        if (req.type === "get_bootstrap") {
+          data = {
+            sessions,
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            dev_ui_feedback_enabled: true,
+          };
+        } else if (req.type === "subscribe_session") {
+          data = {
+            ...baseView,
+            session_key: req.session_key,
+            fyi_updates: [],
+          };
+        }
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      });
+    });
+
+    await p.setViewportSize({ width: 1100, height: 500 });
+    await p.goto("/?pt_token=test");
+
+    const bottomRow = p.locator(
+      'aside.sidebar .session.row[data-session-id="local:s9"]',
+    );
+    const firstRow = p.locator(
+      'aside.sidebar .session.row[data-session-id="local:s1"]',
+    );
+    const card = p.locator("[data-session-preview-card]");
+    await expect(bottomRow).toBeVisible();
+    await bottomRow.scrollIntoViewIfNeeded();
+
+    // Open preview on the bottom-most row.
+    await bottomRow.hover();
+    await expect(card).toBeVisible();
+    await expect(card.locator("[data-session-preview-fyi]")).toContainText(
+      "Line 1: initial short FYI",
+    );
+
+    const cardMetrics = () =>
+      card.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return {
+          top: r.top,
+          bottom: r.bottom,
+          left: r.left,
+          right: r.right,
+          height: r.height,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          overflowY: style.overflowY,
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+        };
+      });
+
+    const initial = await cardMetrics();
+    expect(initial.top).toBeGreaterThanOrEqual(0);
+    expect(initial.bottom).toBeLessThanOrEqual(initial.vh);
+    expect(initial.left).toBeGreaterThanOrEqual(0);
+    expect(initial.right).toBeLessThanOrEqual(initial.vw);
+
+    // Grow the preview moderately via live /fyi while open -> ResizeObserver repositions upward.
+    const mediumFyi = Array.from(
+      { length: 8 },
+      (_, i) => `Line ${i + 1}: live progress update from worker`,
+    ).join("\n");
+    emit({
+      type: "sessions_updated",
+      sessions: sessions.map((s) =>
+        s.session_key === "local:s9" ? { ...s, latest_fyi: mediumFyi } : s,
+      ),
+      archived_recent: [],
+    });
+    await expect(card.locator("[data-session-preview-fyi]")).toContainText(
+      "Line 8: live progress update from worker",
+    );
+    await expect
+      .poll(async () => {
+        const m = await cardMetrics();
+        return (
+          m.top >= 0 &&
+          m.bottom <= m.vh &&
+          m.left >= 0 &&
+          m.right <= m.vw &&
+          m.top < initial.top
+        );
+      })
+      .toBe(true);
+
+    // Grow the preview to very tall content (40 lines) -> capped within viewport & scrollable!
+    const tallFyi = Array.from(
+      { length: 40 },
+      (_, i) => `Line ${i + 1}: detailed live /fyi telemetry line`,
+    ).join("\n");
+    emit({
+      type: "sessions_updated",
+      sessions: sessions.map((s) =>
+        s.session_key === "local:s9" ? { ...s, latest_fyi: tallFyi } : s,
+      ),
+      archived_recent: [],
+    });
+    await expect(card.locator("[data-session-preview-fyi]")).toContainText(
+      "Line 40: detailed live /fyi telemetry line",
+    );
+    await expect
+      .poll(async () => {
+        const m = await cardMetrics();
+        return (
+          m.top >= 0 &&
+          m.bottom <= m.vh &&
+          m.left >= 0 &&
+          m.right <= m.vw &&
+          m.overflowY === "auto" &&
+          m.scrollHeight > m.clientHeight
+        );
+      })
+      .toBe(true);
+
+    // Verify internal scrolling actually reaches the bottom of the tall content.
+    const scrolled = await card.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      return {
+        scrollTop: el.scrollTop,
+        atBottom: el.scrollTop + el.clientHeight >= el.scrollHeight - 2,
+      };
+    });
+    expect(scrolled.scrollTop).toBeGreaterThan(0);
+    expect(scrolled.atBottom).toBe(true);
+
+    // Switching to another row and dismissing disconnects cleanly without errors.
+    await firstRow.scrollIntoViewIfNeeded();
+    await firstRow.hover();
+    await expect(card).toHaveAttribute("data-session-preview-id", "local:s1");
+    await p.keyboard.press("Escape");
+    await expect(card).toHaveCount(0);
   });
 });

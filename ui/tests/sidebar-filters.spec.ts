@@ -292,6 +292,132 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     await expect(filterMenu.locator("[data-clear-all-unreads]")).toHaveCount(0);
   });
 
+  test("filter menu supports keyboard-only navigation, Tab dismissal without stealing focus, and viewport clamping in a short window", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    // Short window so the filter menu must clamp max-height and scroll internally.
+    await p.setViewportSize({ width: 960, height: 260 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    const trigger = p.locator("[data-sidebar-filter-trigger]");
+    const menu = p.locator("[data-sidebar-filter-menu]");
+    const sessionIds = () =>
+      p
+        .locator("[data-session-id]")
+        .evaluateAll((els) =>
+          els.map((el) => el.getAttribute("data-session-id")),
+        );
+
+    // Focus trigger and open with ArrowDown -> checked option ("all") receives focus.
+    await trigger.focus();
+    await expect(trigger).toBeFocused();
+    await p.keyboard.press("ArrowDown");
+    await expect(menu).toBeVisible();
+    await expect(menu.locator('[data-filter-option="all"]')).toBeFocused();
+
+    // Menu must stay clamped within the short 320px viewport and scroll internally.
+    const clampInfo = await menu.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return {
+        top: r.top,
+        bottom: r.bottom,
+        left: r.left,
+        right: r.right,
+        vh: window.innerHeight,
+        vw: window.innerWidth,
+        overflowY: style.overflowY,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      };
+    });
+    expect(clampInfo.top).toBeGreaterThanOrEqual(0);
+    expect(clampInfo.bottom).toBeLessThanOrEqual(clampInfo.vh);
+    expect(clampInfo.left).toBeGreaterThanOrEqual(0);
+    expect(clampInfo.right).toBeLessThanOrEqual(clampInfo.vw);
+    expect(clampInfo.overflowY).toBe("auto");
+    expect(clampInfo.scrollHeight).toBeGreaterThan(clampInfo.clientHeight);
+
+    // End jumps to the last enabled option ("Mark all as read" since demo has 1 unread)
+    // and scrolls it into view inside the clamped menu.
+    await p.keyboard.press("End");
+    const lastOption = menu.locator("[data-clear-all-unreads]");
+    await expect(lastOption).toBeFocused();
+    const lastVisible = await menu.evaluate((el) => {
+      const active = document.activeElement as HTMLElement | null;
+      if (!active) return false;
+      const mr = el.getBoundingClientRect();
+      const ar = active.getBoundingClientRect();
+      return ar.top >= mr.top - 1 && ar.bottom <= mr.bottom + 1;
+    });
+    expect(lastVisible).toBe(true);
+
+    // Home jumps back to the first option ("all") and scrolls it into view.
+    await p.keyboard.press("Home");
+    await expect(menu.locator('[data-filter-option="all"]')).toBeFocused();
+
+    // ArrowDown twice -> "running", then Enter activates and returns focus to trigger.
+    await p.keyboard.press("ArrowDown");
+    await expect(menu.locator('[data-filter-option="waiting"]')).toBeFocused();
+    await p.keyboard.press("ArrowDown");
+    await expect(menu.locator('[data-filter-option="running"]')).toBeFocused();
+    await p.keyboard.press("Enter");
+    await expect(menu).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(trigger).toHaveAttribute("data-filter-active", "running");
+    expect(await sessionIds()).toEqual(["b", "d"]);
+
+    // Re-open with Space -> currently checked option ("running") is focused!
+    await p.keyboard.press("Space");
+    await expect(menu).toBeVisible();
+    await expect(menu.locator('[data-filter-option="running"]')).toBeFocused();
+
+    // ArrowUp -> "waiting", Escape closes and returns focus to trigger without changing filter.
+    await p.keyboard.press("ArrowUp");
+    await expect(menu.locator('[data-filter-option="waiting"]')).toBeFocused();
+    await p.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    expect(await sessionIds()).toEqual(["b", "d"]);
+
+    // Re-open with Enter -> Space on "Clear filter" resets filter and returns focus to trigger.
+    await p.keyboard.press("Enter");
+    await expect(menu).toBeVisible();
+    await expect(menu.locator('[data-filter-option="running"]')).toBeFocused();
+    await p.keyboard.press("End");
+    await p.keyboard.press("ArrowUp");
+    await expect(menu.locator("[data-filter-clear]")).toBeFocused();
+    await p.keyboard.press("Space");
+    await expect(menu).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    expect(await sessionIds()).toEqual(["a", "b", "c", "d", "e", "f"]);
+
+    // Re-open with ArrowUp -> Tab must dismiss the menu WITHOUT stealing Tab
+    // (focus moves naturally to the next focusable control outside the trigger and menu).
+    await p.keyboard.press("ArrowUp");
+    await expect(menu).toBeVisible();
+    await expect(menu.locator('[data-filter-option="all"]')).toBeFocused();
+    await p.keyboard.press("Tab");
+    await expect(menu).toHaveCount(0);
+    const focusAfterTab = await p.evaluate(() => {
+      const el = document.activeElement;
+      return {
+        hasTarget: !!el && el !== document.body,
+        isTrigger: !!el?.matches("[data-sidebar-filter-trigger]"),
+        inMenu: !!el?.closest("[data-sidebar-filter-menu]"),
+      };
+    });
+    expect(focusAfterTab).toEqual({
+      hasTarget: true,
+      isTrigger: false,
+      inMenu: false,
+    });
+  });
+
   test("live host persists pinned projects and starred sessions across page reload", async ({
     page: p,
   }) => {

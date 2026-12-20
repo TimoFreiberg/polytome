@@ -176,9 +176,12 @@ function Cache(p: { until: number }) {
 const LEFT_SIDEBAR_MIN = 120;
 const LEFT_SIDEBAR_MAX = 420;
 const WORKBENCH_MIN_WIDTH = 280;
+const RIGHT_SIDEBAR_MIN_WIDTH = 240;
 const LEFT_SIDEBAR_STORAGE_KEY = "left-sidebar-width";
 const HOVER_PREVIEW_DELAY_MS = 200;
 const HOVER_PREVIEW_WIDTH = 304;
+const FILTER_MENU_MARGIN = 8;
+const FILTER_MENU_GAP = 4;
 
 function clampLeftSidebarPreference(width: number): number {
   return Math.round(
@@ -186,18 +189,38 @@ function clampLeftSidebarPreference(width: number): number {
   );
 }
 
+function measureHorizontalLayoutWidth(el: Element | null | undefined): number {
+  if (!el || typeof window === "undefined") return 0;
+  const style = window.getComputedStyle(el);
+  if (style.display === "none") return 0;
+  const rect = el.getBoundingClientRect();
+  const ml = Number.parseFloat(style.marginLeft) || 0;
+  const mr = Number.parseFloat(style.marginRight) || 0;
+  return Math.max(0, Math.round(rect.width + ml + mr));
+}
+
 function clampLeftSidebarWidth(
   width: number,
-  viewportWidth =
-    typeof window !== "undefined" && window.innerWidth > 0
-      ? window.innerWidth
-      : 0,
+  opts: {
+    viewportWidth?: number;
+    splitOpen?: boolean;
+    dividerWidth?: number;
+  } = {},
 ): number {
+  const viewportWidth =
+    opts.viewportWidth ??
+    (typeof window !== "undefined" && window.innerWidth > 0
+      ? window.innerWidth
+      : 0);
+  const reserved =
+    WORKBENCH_MIN_WIDTH +
+    (opts.splitOpen ? RIGHT_SIDEBAR_MIN_WIDTH : 0) +
+    Math.max(0, opts.dividerWidth ?? 0);
   const vwMax =
     viewportWidth > 0
       ? Math.min(
           Math.floor(viewportWidth * 0.45),
-          viewportWidth - WORKBENCH_MIN_WIDTH,
+          viewportWidth - reserved,
         )
       : LEFT_SIDEBAR_MAX;
   const maxWidth = Math.max(
@@ -348,9 +371,11 @@ export function Shell(p: {
     } | null>(null),
     [activityFilter, setActivityFilter] = createSignal<ActivityFilter>("all"),
     [activityViewActive, setActivityViewActive] = createSignal(false),
-    [filterMenu, setFilterMenu] = createSignal<{ x: number; y: number } | null>(
-      null,
-    ),
+    [filterMenu, setFilterMenu] = createSignal<{
+      x: number;
+      y: number;
+      maxHeight: number;
+    } | null>(null),
     [renamingId, setRenamingId] = createSignal(""),
     [renameDraft, setRenameDraft] = createSignal(""),
     [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>([]),
@@ -556,10 +581,44 @@ export function Shell(p: {
   const [viewportWidth, setViewportWidth] = createSignal(
     typeof window !== "undefined" ? window.innerWidth : 0,
   );
+  const [workbenchLayout, setWorkbenchLayout] =
+    createSignal<WorkbenchLayout>("hidden");
+  const [draggingLeftResize, setDraggingLeftResize] = createSignal(false);
+  let shellEl: HTMLDivElement | undefined;
+  let sidebarEl: HTMLElement | undefined;
+  let stopLeftResizeDrag: (() => void) | undefined;
+
+  const isSplitOpen = createMemo(
+    () => !!current() && workbenchLayout() === "split",
+  );
+  function currentDividerWidth(splitOpen: boolean): number {
+    let total = measureHorizontalLayoutWidth(
+      shellEl?.querySelector("[data-left-sidebar-resizer]"),
+    );
+    if (splitOpen) {
+      total += measureHorizontalLayoutWidth(
+        shellEl?.querySelector("[data-workbench-resizer]"),
+      );
+    }
+    return total;
+  }
+  function clampRenderedLeftSidebarWidth(
+    width: number,
+    vw = viewportWidth(),
+  ): number {
+    const splitOpen = isSplitOpen();
+    return clampLeftSidebarWidth(width, {
+      viewportWidth: vw,
+      splitOpen,
+      dividerWidth: currentDividerWidth(splitOpen),
+    });
+  }
   const effectiveLeftSidebarWidth = createMemo(() => {
     const lw = leftSidebarWidth();
     if (lw === null) return null;
-    return clampLeftSidebarWidth(lw, viewportWidth());
+    // Track side() so divider measurement stays reactive when sidebar toggles.
+    side();
+    return clampRenderedLeftSidebarWidth(lw, viewportWidth());
   });
   const shellStyle = createMemo(() => {
     const base = { ...themeStyle() };
@@ -569,18 +628,20 @@ export function Shell(p: {
     }
     return base;
   });
-  const [draggingLeftResize, setDraggingLeftResize] = createSignal(false);
-  let shellEl: HTMLDivElement | undefined;
-  let sidebarEl: HTMLElement | undefined;
-  let stopLeftResizeDrag: (() => void) | undefined;
 
   const [hoverPreview, setHoverPreview] = createSignal<{
     sessionId: string;
+    anchor: HTMLElement;
+  } | null>(null);
+  const [hoverPreviewPos, setHoverPreviewPos] = createSignal<{
     left: number;
     top: number;
-  } | null>(null);
+    maxHeight: number;
+  }>({ left: 12, top: 44, maxHeight: 400 });
   let hoverPreviewTimer: number | undefined;
-  let hoverPreviewCardEl: HTMLDivElement | undefined;
+  const [hoverPreviewCardEl, setHoverPreviewCardEl] = createSignal<
+    HTMLDivElement | undefined
+  >(undefined);
 
   const hoveredPreviewSession = createMemo(() => {
     const cur = hoverPreview();
@@ -593,6 +654,73 @@ export function Shell(p: {
     hoverPreviewTimer = undefined;
     setHoverPreview(null);
   }
+
+  function computeHoverPreviewPosition(
+    anchor: HTMLElement,
+    cardEl?: HTMLElement,
+  ): { left: number; top: number; maxHeight: number } {
+    const rect = anchor.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const marginX = 12;
+    const marginBottom = 12;
+    const marginTop = vh >= 240 ? 44 : 8;
+    const maxHeight = Math.max(80, vh - marginTop - marginBottom);
+    const cardWidth = cardEl
+      ? Math.ceil(cardEl.getBoundingClientRect().width)
+      : Math.min(HOVER_PREVIEW_WIDTH, Math.max(120, vw - marginX * 2));
+    const cardHeight = cardEl
+      ? Math.min(maxHeight, Math.ceil(cardEl.getBoundingClientRect().height))
+      : Math.min(maxHeight, 120);
+    const left = Math.max(
+      marginX,
+      Math.min(Math.round(rect.right + 10), vw - cardWidth - marginX),
+    );
+    const top = Math.max(
+      marginTop,
+      Math.min(Math.round(rect.top - 4), vh - cardHeight - marginBottom),
+    );
+    return { left, top, maxHeight };
+  }
+
+  function repositionHoverPreview() {
+    const cur = hoverPreview();
+    if (!cur) return;
+    if (!cur.anchor.isConnected) {
+      dismissHoverPreview();
+      return;
+    }
+    const next = computeHoverPreviewPosition(cur.anchor, hoverPreviewCardEl());
+    setHoverPreviewPos((prev) =>
+      prev.left === next.left &&
+      prev.top === next.top &&
+      prev.maxHeight === next.maxHeight
+        ? prev
+        : next,
+    );
+  }
+
+  createEffect(() => {
+    const target = hoverPreview();
+    const card = hoverPreviewCardEl();
+    if (!target || !card || !hoveredPreviewSession()) return;
+    repositionHoverPreview();
+    const raf = requestAnimationFrame(repositionHoverPreview);
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        repositionHoverPreview();
+      });
+      ro.observe(card);
+    }
+    const onViewportChange = () => repositionHoverPreview();
+    window.addEventListener("resize", onViewportChange);
+    onCleanup(() => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener("resize", onViewportChange);
+    });
+  });
 
   function scheduleHoverPreview(sessionId: string, rowEl: HTMLElement) {
     clearTimeout(hoverPreviewTimer);
@@ -609,35 +737,8 @@ export function Shell(p: {
       ) {
         return;
       }
-      const rect = rowEl.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const left = Math.max(
-        12,
-        Math.min(Math.round(rect.right + 10), vw - HOVER_PREVIEW_WIDTH - 12),
-      );
-      const top = Math.max(44, Math.min(Math.round(rect.top - 4), vh - 120));
-      setHoverPreview({ sessionId, left, top });
-      requestAnimationFrame(() => {
-        const card = hoverPreviewCardEl;
-        const cur = hoverPreview();
-        if (!card || !cur || cur.sessionId !== sessionId) return;
-        const cardRect = card.getBoundingClientRect();
-        const clampedLeft = Math.max(
-          12,
-          Math.min(cur.left, window.innerWidth - Math.ceil(cardRect.width) - 12),
-        );
-        const clampedTop = Math.max(
-          44,
-          Math.min(
-            cur.top,
-            window.innerHeight - Math.ceil(cardRect.height) - 12,
-          ),
-        );
-        if (clampedLeft !== cur.left || clampedTop !== cur.top) {
-          setHoverPreview({ sessionId, left: clampedLeft, top: clampedTop });
-        }
-      });
+      setHoverPreviewPos(computeHoverPreviewPosition(rowEl));
+      setHoverPreview({ sessionId, anchor: rowEl });
     }, HOVER_PREVIEW_DELAY_MS);
   }
 
@@ -656,7 +757,10 @@ export function Shell(p: {
     const startWidth = sidebarEl.getBoundingClientRect().width;
     const startX = e.clientX;
     let pendingWidth: number | null = null;
-    let committedWidth = clampLeftSidebarWidth(startWidth);
+    let committedWidth = clampRenderedLeftSidebarWidth(
+      startWidth,
+      window.innerWidth,
+    );
     let rafId = 0;
 
     shellEl.dataset.resizing = "true";
@@ -674,7 +778,10 @@ export function Shell(p: {
         return;
       }
       const delta = ev.clientX - startX;
-      pendingWidth = clampLeftSidebarWidth(startWidth + delta);
+      pendingWidth = clampRenderedLeftSidebarWidth(
+        startWidth + delta,
+        window.innerWidth,
+      );
       if (!rafId) {
         rafId = requestAnimationFrame(() => {
           rafId = 0;
@@ -824,9 +931,7 @@ export function Shell(p: {
     });
   }
   const [navStack, setNavStack] = createSignal<string[]>([]),
-    [navIndex, setNavIndex] = createSignal(-1),
-    [workbenchLayout, setWorkbenchLayout] =
-      createSignal<WorkbenchLayout>("hidden");
+    [navIndex, setNavIndex] = createSignal(-1);
   let modalReturnEl: HTMLElement | null = null,
     modalReturnRange: Range | null = null,
     api: StripActions,
@@ -1893,23 +1998,257 @@ export function Shell(p: {
   });
 
   let filterTriggerEl: HTMLButtonElement | undefined;
-  function toggleFilterMenu() {
+  const [filterMenuEl, setFilterMenuEl] = createSignal<
+    HTMLDivElement | undefined
+  >(undefined);
+  let filterMenuPointerDown = false;
+  let filterMenuFocusOnOpen = false;
+
+  function computeFilterMenuPosition(menuEl?: HTMLElement): {
+    x: number;
+    y: number;
+    maxHeight: number;
+  } {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = filterTriggerEl?.getBoundingClientRect();
+    const measuredW = menuEl
+      ? Math.ceil(menuEl.getBoundingClientRect().width)
+      : 0;
+    const menuW = Math.min(
+      measuredW > 0 ? measuredW : 200,
+      Math.max(120, vw - FILTER_MENU_MARGIN * 2),
+    );
+    const measuredH = menuEl ? Math.ceil(menuEl.scrollHeight) : 0;
+    const naturalH = measuredH > 0 ? measuredH : 260;
+    const maxViewportH = Math.max(80, vh - FILTER_MENU_MARGIN * 2);
+
+    const x = rect
+      ? Math.max(
+          FILTER_MENU_MARGIN,
+          Math.min(
+            Math.round(rect.right - menuW),
+            vw - menuW - FILTER_MENU_MARGIN,
+          ),
+        )
+      : Math.max(
+          FILTER_MENU_MARGIN,
+          Math.min(16, vw - menuW - FILTER_MENU_MARGIN),
+        );
+
+    if (!rect) {
+      const maxHeight = Math.min(
+        maxViewportH,
+        Math.max(80, vh - 120 - FILTER_MENU_MARGIN),
+      );
+      const y = Math.max(
+        FILTER_MENU_MARGIN,
+        Math.min(120, vh - FILTER_MENU_MARGIN - Math.min(naturalH, maxHeight)),
+      );
+      return { x, y, maxHeight };
+    }
+
+    const spaceBelow = Math.floor(
+      vh - (rect.bottom + FILTER_MENU_GAP) - FILTER_MENU_MARGIN,
+    );
+    const spaceAbove = Math.floor(
+      rect.top - FILTER_MENU_GAP - FILTER_MENU_MARGIN,
+    );
+
+    let y: number;
+    let maxHeight: number;
+    if (naturalH <= spaceBelow) {
+      y = Math.round(rect.bottom + FILTER_MENU_GAP);
+      maxHeight = Math.max(80, spaceBelow);
+    } else if (naturalH <= spaceAbove) {
+      y = Math.max(
+        FILTER_MENU_MARGIN,
+        Math.round(rect.top - FILTER_MENU_GAP - naturalH),
+      );
+      maxHeight = Math.max(80, spaceAbove);
+    } else if (spaceBelow >= spaceAbove && spaceBelow >= 100) {
+      y = Math.max(FILTER_MENU_MARGIN, Math.round(rect.bottom + FILTER_MENU_GAP));
+      maxHeight = Math.max(80, Math.floor(vh - y - FILTER_MENU_MARGIN));
+    } else if (spaceAbove > spaceBelow && spaceAbove >= 100) {
+      maxHeight = Math.max(80, spaceAbove);
+      y = Math.max(
+        FILTER_MENU_MARGIN,
+        Math.round(rect.top - FILTER_MENU_GAP - Math.min(naturalH, maxHeight)),
+      );
+    } else {
+      maxHeight = maxViewportH;
+      y = Math.max(
+        FILTER_MENU_MARGIN,
+        Math.min(
+          Math.round(rect.bottom + FILTER_MENU_GAP),
+          vh - FILTER_MENU_MARGIN - Math.min(naturalH, maxHeight),
+        ),
+      );
+    }
+    return { x, y, maxHeight: Math.min(maxHeight, maxViewportH) };
+  }
+
+  function filterMenuItems(): HTMLButtonElement[] {
+    const el = filterMenuEl();
+    if (!el) return [];
+    return Array.from(
+      el.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitemradio"]:not(:disabled), [role="menuitem"]:not(:disabled)',
+      ),
+    );
+  }
+
+  function focusFilterMenuItem(item: HTMLButtonElement | undefined) {
+    if (!item) return;
+    item.focus({ preventScroll: true });
+    item.scrollIntoView({ block: "nearest" });
+  }
+
+  function focusInitialFilterMenuItem() {
+    const items = filterMenuItems();
+    if (items.length === 0) return;
+    const checked = items.find(
+      (el) =>
+        el.getAttribute("role") === "menuitemradio" &&
+        el.getAttribute("aria-checked") === "true",
+    );
+    focusFilterMenuItem(checked ?? items[0]);
+  }
+
+  function openFilterMenu(focusItem: boolean) {
+    setCtxMenu(null);
+    setProjMenu(null);
+    filterMenuFocusOnOpen = focusItem;
+    setFilterMenu(computeFilterMenuPosition());
+  }
+
+  function toggleFilterMenu(e?: MouseEvent) {
     if (filterMenu()) {
       setFilterMenu(null);
       return;
     }
-    setCtxMenu(null);
-    setProjMenu(null);
-    const rect = filterTriggerEl?.getBoundingClientRect();
-    const menuWidth = 200;
-    const x = rect
-      ? Math.max(8, Math.min(rect.right - menuWidth, innerWidth - menuWidth - 8))
-      : 16;
-    const y = rect
-      ? Math.max(8, Math.min(rect.bottom + 4, innerHeight - 260))
-      : 120;
-    setFilterMenu({ x, y });
+    openFilterMenu(!e || e.detail === 0);
   }
+
+  function onFilterTriggerKeyDown(e: KeyboardEvent) {
+    if (
+      e.key === "ArrowDown" ||
+      e.key === "ArrowUp" ||
+      e.key === "Enter" ||
+      e.key === " "
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!filterMenu()) {
+        openFilterMenu(true);
+      } else {
+        focusInitialFilterMenuItem();
+      }
+    } else if (e.key === "Escape" && filterMenu()) {
+      e.preventDefault();
+      e.stopPropagation();
+      setFilterMenu(null);
+      filterTriggerEl?.focus();
+    }
+  }
+
+  function onFilterMenuKeyDown(e: KeyboardEvent) {
+    const items = filterMenuItems();
+    if (items.length === 0) return;
+    const active = document.activeElement as HTMLButtonElement | null;
+    const idx = active ? items.indexOf(active) : -1;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = items[idx >= 0 ? (idx + 1) % items.length : 0];
+      focusFilterMenuItem(next);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      const prev =
+        items[
+          idx >= 0 ? (idx - 1 + items.length) % items.length : items.length - 1
+        ];
+      focusFilterMenuItem(prev);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      e.stopPropagation();
+      focusFilterMenuItem(items[0]);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      e.stopPropagation();
+      focusFilterMenuItem(items[items.length - 1]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setFilterMenu(null);
+      filterTriggerEl?.focus();
+    } else if (e.key === "Enter" || e.key === " ") {
+      if (idx >= 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        items[idx]!.click();
+        filterTriggerEl?.focus();
+      }
+    }
+  }
+
+  function onFilterFocusOut(e: FocusEvent) {
+    if (!filterMenu()) return;
+    const next = e.relatedTarget as Node | null;
+    if (
+      next &&
+      (filterMenuEl()?.contains(next) || filterTriggerEl?.contains(next))
+    ) {
+      return;
+    }
+    if (next) {
+      setFilterMenu(null);
+      return;
+    }
+    // WebKit may set relatedTarget=null on pointer click inside the menu.
+    requestAnimationFrame(() => {
+      if (!filterMenu() || filterMenuPointerDown) return;
+      const active = document.activeElement;
+      if (
+        active &&
+        (filterMenuEl()?.contains(active) || filterTriggerEl?.contains(active))
+      ) {
+        return;
+      }
+      setFilterMenu(null);
+    });
+  }
+
+  createEffect(() => {
+    const menuEl = filterMenuEl();
+    if (!menuEl) return;
+    const reposition = () => {
+      const next = computeFilterMenuPosition(menuEl);
+      setFilterMenu((cur) =>
+        cur &&
+        cur.x === next.x &&
+        cur.y === next.y &&
+        cur.maxHeight === next.maxHeight
+          ? cur
+          : cur
+            ? next
+            : null,
+      );
+    };
+    reposition();
+    if (filterMenuFocusOnOpen) {
+      filterMenuFocusOnOpen = false;
+      focusInitialFilterMenuItem();
+    }
+    const raf = requestAnimationFrame(reposition);
+    window.addEventListener("resize", reposition);
+    onCleanup(() => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", reposition);
+    });
+  });
   function toggleActivityView() {
     const next = !activityViewActive();
     setActivityViewActive(next);
@@ -2266,7 +2605,6 @@ export function Shell(p: {
     });
     const onWindowResize = () => {
       setViewportWidth(window.innerWidth);
-      dismissHoverPreview();
     };
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
@@ -2466,6 +2804,8 @@ export function Shell(p: {
                 aria-haspopup="menu"
                 aria-expanded={!!filterMenu()}
                 onClick={toggleFilterMenu}
+                onKeyDown={onFilterTriggerKeyDown}
+                onFocusOut={onFilterFocusOut}
               >
                 <ListFilter />
                 <Show when={activityFilter() !== "all"}>
@@ -2476,6 +2816,116 @@ export function Shell(p: {
                   />
                 </Show>
               </button>
+              <Show when={filterMenu()}>
+                {(menu) => (
+                  <div
+                    ref={(el) => {
+                      setFilterMenuEl(el);
+                      onCleanup(() =>
+                        setFilterMenuEl((cur) => (cur === el ? undefined : cur)),
+                      );
+                    }}
+                    class="context-menu sidebar-filter-menu"
+                    data-sidebar-filter-menu
+                    role="menu"
+                    aria-label="Filter sessions by activity"
+                    style={{
+                      left: menu().x + "px",
+                      top: menu().y + "px",
+                      "max-height": menu().maxHeight + "px",
+                    }}
+                    onKeyDown={onFilterMenuKeyDown}
+                    onFocusOut={onFilterFocusOut}
+                    onPointerDown={() => {
+                      filterMenuPointerDown = true;
+                      requestAnimationFrame(() => {
+                        filterMenuPointerDown = false;
+                      });
+                    }}
+                  >
+                    <For each={ACTIVITY_FILTERS}>
+                      {(f) => {
+                        const count = () =>
+                          f.id === "all"
+                            ? c.sessions().length
+                            : c
+                                .sessions()
+                                .filter((s) => matchesActivityFilter(s, f.id))
+                                .length;
+                        const selected = () =>
+                          !activityViewActive() && activityFilter() === f.id;
+                        return (
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            tabIndex={-1}
+                            class="sidebar-filter-item"
+                            classList={{ active: selected() }}
+                            data-filter-option={f.id}
+                            aria-checked={selected()}
+                            onClick={() => {
+                              setActivityViewActive(false);
+                              setActivityFilter(f.id);
+                              setFilterMenu(null);
+                            }}
+                          >
+                            <span
+                              class="sidebar-filter-check"
+                              aria-hidden="true"
+                            >
+                              <Show when={selected()}>
+                                <Check />
+                              </Show>
+                            </span>
+                            <span class="fill truncate">{f.label}</span>
+                            <small
+                              class="sidebar-filter-count"
+                              data-filter-count={f.id}
+                            >
+                              {count()}
+                            </small>
+                          </button>
+                        );
+                      }}
+                    </For>
+                    <Show
+                      when={activityFilter() !== "all" || activityViewActive()}
+                    >
+                      <div class="sidebar-filter-sep" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        tabIndex={-1}
+                        class="sidebar-filter-action"
+                        data-filter-clear
+                        onClick={() => {
+                          setActivityViewActive(false);
+                          setActivityFilter("all");
+                          setFilterMenu(null);
+                        }}
+                      >
+                        Clear filter
+                      </button>
+                    </Show>
+                    <Show when={unreadCount() > 0 && c.setUnread}>
+                      <div class="sidebar-filter-sep" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        tabIndex={-1}
+                        class="sidebar-filter-action"
+                        data-clear-all-unreads
+                        onClick={() => {
+                          setFilterMenu(null);
+                          void clearAllUnreads();
+                        }}
+                      >
+                        Mark all as read
+                      </button>
+                    </Show>
+                  </div>
+                )}
+              </Show>
             </div>
           </div>
           <div class="fill scroll" onScroll={() => dismissHoverPreview()}>
@@ -2601,7 +3051,16 @@ export function Shell(p: {
                             onMouseEnter={(e) =>
                               scheduleHoverPreview(x.id, e.currentTarget)
                             }
-                            onMouseLeave={() => dismissHoverPreview()}
+                            onMouseLeave={(e) => {
+                              const next = e.relatedTarget as Node | null;
+                              if (
+                                next &&
+                                hoverPreviewCardEl()?.contains(next)
+                              ) {
+                                return;
+                              }
+                              dismissHoverPreview();
+                            }}
                             onPointerDown={() => dismissHoverPreview()}
                             onContextMenu={(e) => {
                               dismissHoverPreview();
@@ -3389,7 +3848,7 @@ export function Shell(p: {
       </Show>
       <Show when={hoverPreview() && hoveredPreviewSession()}>
         {(_) => {
-          const preview = () => hoverPreview()!;
+          const previewPos = () => hoverPreviewPos();
           const sess = () => hoveredPreviewSession()!;
           const badge = () => sessionStatusBadge(sess());
           const projectLabel = () =>
@@ -3399,14 +3858,28 @@ export function Shell(p: {
           return (
             <Portal mount={shellEl}>
               <div
-                ref={hoverPreviewCardEl}
+                ref={(el) => {
+                  setHoverPreviewCardEl(el);
+                  onCleanup(() =>
+                    setHoverPreviewCardEl((cur) =>
+                      cur === el ? undefined : cur,
+                    ),
+                  );
+                }}
                 class="session-preview-card"
                 data-session-preview-card
                 data-session-preview-id={sess().id}
                 role="tooltip"
                 style={{
-                  left: `${preview().left}px`,
-                  top: `${preview().top}px`,
+                  left: `${previewPos().left}px`,
+                  top: `${previewPos().top}px`,
+                  "max-height": `${previewPos().maxHeight}px`,
+                }}
+                onMouseLeave={(e) => {
+                  const next = e.relatedTarget as Node | null;
+                  const anchor = hoverPreview()?.anchor;
+                  if (next && anchor?.contains(next)) return;
+                  dismissHoverPreview();
                 }}
               >
                 <div
@@ -3442,89 +3915,6 @@ export function Shell(p: {
             </Portal>
           );
         }}
-      </Show>
-      <Show when={filterMenu()}>
-        {(menu) => (
-          <div
-            class="context-menu sidebar-filter-menu"
-            data-sidebar-filter-menu
-            role="menu"
-            aria-label="Filter sessions by activity"
-            style={{ left: menu().x + "px", top: menu().y + "px" }}
-          >
-            <For each={ACTIVITY_FILTERS}>
-              {(f) => {
-                const count = () =>
-                  f.id === "all"
-                    ? c.sessions().length
-                    : c
-                        .sessions()
-                        .filter((s) => matchesActivityFilter(s, f.id)).length;
-                const selected = () =>
-                  !activityViewActive() && activityFilter() === f.id;
-                return (
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    class="sidebar-filter-item"
-                    classList={{ active: selected() }}
-                    data-filter-option={f.id}
-                    aria-checked={selected()}
-                    onClick={() => {
-                      setActivityViewActive(false);
-                      setActivityFilter(f.id);
-                      setFilterMenu(null);
-                    }}
-                  >
-                    <span class="sidebar-filter-check" aria-hidden="true">
-                      <Show when={selected()}>
-                        <Check />
-                      </Show>
-                    </span>
-                    <span class="fill truncate">{f.label}</span>
-                    <small
-                      class="sidebar-filter-count"
-                      data-filter-count={f.id}
-                    >
-                      {count()}
-                    </small>
-                  </button>
-                );
-              }}
-            </For>
-            <Show when={activityFilter() !== "all" || activityViewActive()}>
-              <div class="sidebar-filter-sep" role="separator" />
-              <button
-                type="button"
-                role="menuitem"
-                class="sidebar-filter-action"
-                data-filter-clear
-                onClick={() => {
-                  setActivityViewActive(false);
-                  setActivityFilter("all");
-                  setFilterMenu(null);
-                }}
-              >
-                Clear filter
-              </button>
-            </Show>
-            <Show when={unreadCount() > 0 && c.setUnread}>
-              <div class="sidebar-filter-sep" role="separator" />
-              <button
-                type="button"
-                role="menuitem"
-                class="sidebar-filter-action"
-                data-clear-all-unreads
-                onClick={() => {
-                  setFilterMenu(null);
-                  void clearAllUnreads();
-                }}
-              >
-                Mark all as read
-              </button>
-            </Show>
-          </div>
-        )}
       </Show>
       <Show when={ctxMenu()}>
         {(menu) => {

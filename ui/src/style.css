@@ -1655,6 +1655,12 @@ article img {
 }
 .sidebar-filter-menu {
   min-width: 196px;
+  max-width: calc(100vw - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.sidebar-filter-menu > * {
+  flex: none;
 }
 .sidebar-filter-item {
   display: flex;
@@ -2769,20 +2775,22 @@ input.jj-rev-input,
   z-index: 90;
   width: 304px;
   max-width: calc(100vw - 24px);
-  max-height: calc(100vh - 56px);
-  overflow: hidden;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--divider);
   background: var(--popup);
   color: var(--fg);
   box-shadow: var(--shadow);
-  pointer-events: none;
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 .session-preview-title {
+  flex: none;
   font-size: calc(13.5px * var(--pt-font-scale, 1));
   font-weight: 600;
   line-height: 1.35;
@@ -2791,6 +2799,7 @@ input.jj-rev-input,
   overflow-wrap: anywhere;
 }
 .session-preview-meta {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2834,6 +2843,7 @@ input.jj-rev-input,
   color: var(--error);
 }
 .session-preview-fyi {
+  flex: none;
   padding: 8px 10px;
   border-radius: 8px;
   background: color-mix(in srgb, var(--fg) 4%, var(--surface));
@@ -2856,11 +2866,6 @@ input.jj-rev-input,
   color: var(--fg);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 6;
-  line-clamp: 6;
-  overflow: hidden;
 }
 .workbench-main.floating {
   position: absolute;
