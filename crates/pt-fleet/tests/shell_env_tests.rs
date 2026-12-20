@@ -829,3 +829,121 @@ exec /bin/sh -c "$4" "$5" "$6" "$7"
         Some("bash-secret-77")
     );
 }
+
+#[tokio::test]
+async fn data_only_isolation_strips_inherited_config_path_from_spawned_child() {
+    let tmp = TempDir::new("strip-config-path");
+    let data_dir = tmp.path().join("data");
+    let export_dir = tmp.path().join("exports");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let record_file = tmp.path().join("recorded-isolated.jsonl");
+    let fake_polytoken = tmp.path().join("bin/polytoken");
+    write_recording_polytoken(
+        &fake_polytoken,
+        &record_file,
+        1,
+        &tmp.path().join("unused-cred.json"),
+    );
+
+    // Spawn with data_dir_override = true and config_dir_override = None.
+    let provider = LocalHostProvider::new(&data_dir, &fake_polytoken)
+        .with_data_dir_override(true)
+        .with_shell_env_options(ShellEnvOptions {
+            ambient_env_override: Some(AmbientConfigEnv {
+                polytoken_config_path: Some("/ambient/operator/config".into()),
+                ..AmbientConfigEnv::default()
+            }),
+            ..ShellEnvOptions::default()
+        });
+
+    let exported = provider
+        .export_session_html("sess-iso-1", &export_dir)
+        .await
+        .expect("isolated export-session should succeed");
+    assert!(exported.is_file());
+
+    let invocations = read_recorded_invocations(&record_file);
+    assert_eq!(invocations.len(), 1);
+    let env = invocations[0]["env"].as_object().expect("env object");
+    assert!(
+        !env.contains_key("POLYTOKEN_CONFIG_PATH"),
+        "data-only isolated child must not inherit POLYTOKEN_CONFIG_PATH"
+    );
+    assert_eq!(
+        env.get("POLYTOKEN_DATA_PATH").and_then(|v| v.as_str()),
+        Some(data_dir.to_string_lossy().as_ref())
+    );
+}
+
+#[tokio::test]
+async fn cancelling_probe_future_kills_login_shell_process_group() {
+    let tmp = TempDir::new("cancel-cleanup");
+    let config_dir = tmp.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.yaml"),
+        "providers:\n  p:\n    auth:\n      key: ${CANCEL_KEY}\n",
+    )
+    .unwrap();
+
+    let pid_file = tmp.path().join("grandchild.pid");
+    let fake_zsh = tmp.path().join("shells/zsh");
+    write_executable(
+        &fake_zsh,
+        &format!(
+            r#"#!/bin/sh
+sleep 30 &
+echo "$!" > "{pid_file}"
+wait
+"#,
+            pid_file = pid_file.display()
+        ),
+    );
+
+    let cfg = config_dir.clone();
+    let handle = tokio::spawn(async move {
+        let _ = pt_fleet::resolve_missing_polytoken_child_env(
+            Some(&cfg),
+            None,
+            &ShellEnvOptions {
+                shell_override: Some(fake_zsh),
+                helper_bin_override: Some(probe_bin()),
+                timeout: Duration::from_secs(10),
+                inherited_env_override: Some(BTreeMap::new()),
+                ..ShellEnvOptions::default()
+            },
+        )
+        .await;
+    });
+
+    // Wait until the fake shell writes its grandchild PID.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let grandchild_pid: i32 = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                break pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "grandchild pid was never written");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // Cancel the probe future while the shell is still running.
+    handle.abort();
+    let _ = handle.await;
+
+    // Verify the grandchild process in the shell's process group is terminated promptly.
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < kill_deadline,
+            "grandchild pid {grandchild_pid} survived probe cancellation"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

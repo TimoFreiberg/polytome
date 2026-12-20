@@ -491,7 +491,7 @@ impl Core {
         let search = Arc::new(ConversationSearchIndex::new(&state_dir, &data_dir));
         let prompt_history = PromptHistoryStore::from_core_dirs(
             options.polytoken_data_dir_override.as_deref(),
-            config_dir.as_deref(),
+            options.polytoken_config_dir_override.as_deref(),
         );
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,

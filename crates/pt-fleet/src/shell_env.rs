@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -299,18 +299,27 @@ fn scan_command(input: &str) -> Option<usize> {
     None
 }
 
-/// Verify that `path` is a trusted local user config file and return `Ok(true)` if readable,
-/// `Ok(false)` if missing, or `Err` if untrusted (e.g. world-writable or owned by another user).
-pub fn verify_trusted_user_config_file(path: &Path) -> Result<bool, FleetError> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+/// Open `path` once and verify on the open file descriptor that it is a trusted local user
+/// config file (regular file, bounded size, non-world-writable parent and file, owned by current
+/// user or user-owned symlink to a read-only root-owned file).
+///
+/// Returns `Ok(None)` when `path` does not exist, `Ok(Some(file))` when trusted, or `Err`
+/// when untrusted or unreadable.
+fn open_and_verify_trusted_user_config_file(
+    path: &Path,
+) -> Result<Option<std::fs::File>, FleetError> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(FleetError::ShellEnv(
-                "Unable to inspect local Polytoken config file metadata.".to_string(),
+                "Unable to open local Polytoken config file.".to_string(),
             ));
         }
     };
+    let meta = file.metadata().map_err(|_| {
+        FleetError::ShellEnv("Unable to inspect local Polytoken config file metadata.".to_string())
+    })?;
     if !meta.is_file() {
         return Err(FleetError::ShellEnv(
             "Local Polytoken config path is not a regular file.".to_string(),
@@ -326,15 +335,24 @@ pub fn verify_trusted_user_config_file(path: &Path) -> Result<bool, FleetError> 
     {
         use std::os::unix::fs::MetadataExt;
         let euid = unsafe { libc::geteuid() };
-        if let Some(parent) = path.parent() {
-            if let Ok(parent_meta) = std::fs::metadata(parent) {
-                if (parent_meta.mode() & 0o002) != 0 {
-                    return Err(FleetError::ShellEnv(
-                        "Refusing to read Polytoken config from a world-writable directory."
-                            .to_string(),
-                    ));
-                }
-            }
+        let parent = path.parent().ok_or_else(|| {
+            FleetError::ShellEnv("Local Polytoken config path has no parent directory.".to_string())
+        })?;
+        let parent_meta = std::fs::metadata(parent).map_err(|_| {
+            FleetError::ShellEnv(
+                "Unable to inspect local Polytoken config parent directory metadata.".to_string(),
+            )
+        })?;
+        if (parent_meta.mode() & 0o002) != 0 {
+            return Err(FleetError::ShellEnv(
+                "Refusing to read Polytoken config from a world-writable directory.".to_string(),
+            ));
+        }
+        if parent_meta.uid() != euid && parent_meta.uid() != 0 {
+            return Err(FleetError::ShellEnv(
+                "Refusing to read Polytoken config from a directory owned by another user."
+                    .to_string(),
+            ));
         }
         if (meta.mode() & 0o002) != 0 {
             return Err(FleetError::ShellEnv(
@@ -358,17 +376,35 @@ pub fn verify_trusted_user_config_file(path: &Path) -> Result<bool, FleetError> 
         }
     }
 
-    Ok(true)
+    Ok(Some(file))
 }
 
-/// Read and parse a trusted user `config.yaml` file.
+/// Verify that `path` is a trusted local user config file and return `Ok(true)` if readable,
+/// `Ok(false)` if missing, or `Err` if untrusted (e.g. world-writable or owned by another user).
+pub fn verify_trusted_user_config_file(path: &Path) -> Result<bool, FleetError> {
+    Ok(open_and_verify_trusted_user_config_file(path)?.is_some())
+}
+
+/// Read and parse a trusted user `config.yaml` file from a single validated descriptor with a
+/// bounded read cap.
 pub fn discover_config_env_requirements_from_file(
     path: &Path,
 ) -> Result<DiscoveredEnvRequirements, FleetError> {
-    if !verify_trusted_user_config_file(path)? {
+    let Some(file) = open_and_verify_trusted_user_config_file(path)? else {
         return Ok(DiscoveredEnvRequirements::default());
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| {
+            FleetError::ShellEnv("Unable to read local Polytoken config file.".to_string())
+        })?;
+    if (bytes.len() as u64) > MAX_CONFIG_FILE_BYTES {
+        return Err(FleetError::ShellEnv(
+            "Local Polytoken config file exceeds the maximum supported size.".to_string(),
+        ));
     }
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = String::from_utf8(bytes) else {
         return Ok(DiscoveredEnvRequirements::default());
     };
     Ok(discover_config_env_requirements_from_str(&raw))
@@ -504,19 +540,27 @@ where
     0
 }
 
-/// Extract the nonce-framed JSON payload from raw probe stdout, discarding startup noise.
+/// Extract the nonce-framed JSON payload from raw probe stdout, discarding startup noise
+/// (including any non-UTF-8 bytes outside the framed region).
 pub fn parse_framed_probe_output(
     raw: &[u8],
     nonce: &str,
     requested: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, String>, &'static str> {
-    let text = std::str::from_utf8(raw).map_err(|_| "invalid_utf8")?;
     let begin = begin_marker(nonce);
     let end = end_marker(nonce);
-    let start_idx = text.rfind(&begin).ok_or("missing_begin_marker")? + begin.len();
-    let rest = &text[start_idx..];
-    let end_idx = rest.find(&end).ok_or("missing_end_marker")?;
-    let json_slice = &rest[..end_idx];
+    let begin_bytes = begin.as_bytes();
+    let end_bytes = end.as_bytes();
+    let start_pos = raw
+        .windows(begin_bytes.len())
+        .rposition(|window| window == begin_bytes)
+        .ok_or("missing_begin_marker")?;
+    let rest = &raw[start_pos + begin_bytes.len()..];
+    let end_pos = rest
+        .windows(end_bytes.len())
+        .position(|window| window == end_bytes)
+        .ok_or("missing_end_marker")?;
+    let json_slice = std::str::from_utf8(&rest[..end_pos]).map_err(|_| "invalid_utf8")?;
     let parsed: BTreeMap<String, String> =
         serde_json::from_str(json_slice).map_err(|_| "invalid_json")?;
     let mut validated = BTreeMap::new();
@@ -615,16 +659,36 @@ fn resolve_user_shell(options: &ShellEnvOptions) -> Option<PathBuf> {
 fn lookup_passwd_shell() -> Option<PathBuf> {
     unsafe {
         let uid = libc::geteuid();
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() || (*pw).pw_shell.is_null() {
-            return None;
-        }
-        let cstr = std::ffi::CStr::from_ptr((*pw).pw_shell);
-        let text = cstr.to_str().ok()?.trim();
-        if text.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(text))
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let initial = match libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) {
+            n if n > 0 => usize::try_from(n).unwrap_or(16_384).clamp(1024, 65_536),
+            _ => 16_384,
+        };
+        let mut buf_len = initial;
+        loop {
+            let mut buf = vec![0u8; buf_len];
+            let rc = libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            );
+            if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+                buf_len *= 2;
+                continue;
+            }
+            if rc != 0 || result.is_null() || pwd.pw_shell.is_null() {
+                return None;
+            }
+            let cstr = std::ffi::CStr::from_ptr(pwd.pw_shell);
+            let text = cstr.to_str().ok()?.trim();
+            return if text.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(text))
+            };
         }
     }
 }
@@ -665,6 +729,44 @@ fn format_missing_names_suffix(missing_required: &[String]) -> String {
             " Missing required variable(s): {}.",
             missing_required.join(", ")
         )
+    }
+}
+
+struct ShellProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+impl ShellProcessGroupGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        {
+            let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+            Self { pgid }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+}
+
+impl Drop for ShellProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -776,7 +878,8 @@ pub async fn resolve_missing_polytoken_child_env(
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     for (k, v) in &options.shell_extra_env {
         cmd.env(k, v);
     }
@@ -793,6 +896,7 @@ pub async fn resolve_missing_polytoken_child_env(
             missing_env_remediation(shell_hint)
         ))
     })?;
+    let mut pgid_guard = ShellProcessGroupGuard::new(&child);
 
     let mut stdout = child.stdout.take().ok_or_else(|| {
         FleetError::ShellEnv(
@@ -819,9 +923,13 @@ pub async fn resolve_missing_polytoken_child_env(
     };
 
     let (raw_stdout, status) = match tokio::time::timeout(options.timeout, read_fut).await {
-        Ok(Ok(pair)) => pair,
+        Ok(Ok(pair)) => {
+            pgid_guard.disarm();
+            pair
+        }
         Ok(Err("oversized")) => {
             terminate_shell_process(&mut child).await;
+            pgid_guard.disarm();
             return Err(FleetError::ShellEnv(format!(
                 "Login shell output exceeded the {} KiB limit while resolving Polytoken config environment variables.{} Reduce startup output or export variables in your launch environment.",
                 max_bytes / 1024,
@@ -830,6 +938,7 @@ pub async fn resolve_missing_polytoken_child_env(
         }
         Ok(Err(_)) => {
             terminate_shell_process(&mut child).await;
+            pgid_guard.disarm();
             return Err(FleetError::ShellEnv(format!(
                 "Failed while reading environment probe response from login shell.{} {}",
                 format_missing_names_suffix(&missing_required),
@@ -838,6 +947,7 @@ pub async fn resolve_missing_polytoken_child_env(
         }
         Err(_) => {
             terminate_shell_process(&mut child).await;
+            pgid_guard.disarm();
             return Err(FleetError::ShellEnv(format!(
                 "Login shell timed out after {} ms while resolving Polytoken config environment variables.{} Check shell startup files for interactive prompts or slow commands.",
                 options.timeout.as_millis(),
@@ -1112,5 +1222,46 @@ mcp_servers:
         assert!(msg.contains("world-writable"), "unexpected err: {msg}");
         assert!(!msg.contains("SECRET_KEY"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_framed_probe_output_ignores_non_utf8_startup_and_trailing_noise() {
+        let nonce = "fedcba9876543210fedcba9876543210";
+        let mut raw = vec![0xff, 0xfe, 0x00, 0x80, b'\n'];
+        raw.extend_from_slice(begin_marker(nonce).as_bytes());
+        raw.extend_from_slice(br#"{"API_KEY":"ok-value"}"#);
+        raw.extend_from_slice(end_marker(nonce).as_bytes());
+        raw.extend_from_slice(&[b'\n', 0xc3, 0x28, 0xff]);
+
+        let requested = BTreeSet::from(["API_KEY".to_string()]);
+        let parsed = parse_framed_probe_output(&raw, nonce, &requested)
+            .expect("non-UTF-8 noise outside markers must be ignored");
+        assert_eq!(parsed.get("API_KEY").map(String::as_str), Some("ok-value"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_oversized_config_file_without_reading_unbounded_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-fleet-oversized-cfg-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cfg = dir.join("config.yaml");
+        let oversized = vec![b'a'; (MAX_CONFIG_FILE_BYTES as usize) + 64];
+        std::fs::write(&cfg, &oversized).expect("write oversized");
+        let err = discover_config_env_requirements_from_file(&cfg)
+            .expect_err("oversized config must fail");
+        assert!(err.to_string().contains("exceeds the maximum supported size"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_passwd_shell_via_getpwuid_r_is_safe_and_non_empty() {
+        let shell = lookup_passwd_shell();
+        if let Some(path) = shell {
+            assert!(!path.as_os_str().is_empty());
+        }
     }
 }

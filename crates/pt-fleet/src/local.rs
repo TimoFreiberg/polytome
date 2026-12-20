@@ -354,6 +354,9 @@ impl LocalHostProvider {
         command.env("POLYTOKEN_DATA_PATH", &self.polytoken_data_dir);
         if let Some(config_dir) = &self.polytoken_config_dir_override {
             command.env("POLYTOKEN_CONFIG_PATH", config_dir);
+        } else if self.has_data_dir_override {
+            command.env_remove("POLYTOKEN_CONFIG_PATH");
+            command.env_remove("POLYTOKEN_CONFIG_DIR");
         }
     }
 
@@ -798,4 +801,31 @@ fn matches_query(query: &str, fields: &[&str]) -> bool {
         .collect::<Vec<_>>()
         .join(" ");
     haystack.contains(&needle) || is_subsequence(&needle, &haystack)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn apply_env_strips_ambient_config_vars_when_data_override_has_no_config_override() {
+        let provider = LocalHostProvider::new("/tmp/iso-data", "/usr/bin/true")
+            .with_data_dir_override(true);
+        let mut cmd = tokio::process::Command::new("/usr/bin/true");
+        provider.apply_env(&mut cmd, &BTreeMap::new());
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.as_std().get_envs().collect();
+        assert!(
+            envs.contains(&(OsStr::new("POLYTOKEN_CONFIG_PATH"), None)),
+            "POLYTOKEN_CONFIG_PATH must be explicitly removed; got {envs:?}"
+        );
+        assert!(
+            envs.contains(&(OsStr::new("POLYTOKEN_CONFIG_DIR"), None)),
+            "POLYTOKEN_CONFIG_DIR must be explicitly removed; got {envs:?}"
+        );
+        assert!(envs.contains(&(
+            OsStr::new("POLYTOKEN_DATA_PATH"),
+            Some(OsStr::new("/tmp/iso-data"))
+        )));
+    }
 }

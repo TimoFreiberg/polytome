@@ -250,48 +250,42 @@ fn trim_records_per_kind(records: &mut Vec<PromptHistoryRecordV2>, max_entries: 
 /// Resolve `<config_dir>/prompt_history` while keeping isolated test/headless runs strictly
 /// separated from the operator's `~/.config/polytoken`.
 ///
-/// - When `polytoken_data_dir_override` is `Some` (isolated test/headless run), always resolve
-///   from the isolated `polytoken_config_dir` (or sibling `config` directory) and never read
-///   ambient `POLYTOKEN_CONFIG_PATH` / `POLYTOKEN_CONFIG_DIR`.
-/// - When `polytoken_data_dir_override` is `None` (normal operator run), follow upstream
-///   Polytoken precedence: `POLYTOKEN_CONFIG_PATH` (literal config root, no `/polytoken` suffix)
-///   -> `XDG_CONFIG_HOME/polytoken` -> `HOME/.config/polytoken`.
+/// Precedence (matching `pt_fleet::resolve_polytoken_config_root_with_env` and §4.1):
+/// 1. Explicit `polytoken_config_dir` override when `Some`.
+/// 2. When `polytoken_data_dir_override` is `Some` (isolated test/headless run) without an
+///    explicit `polytoken_config_dir`, use the isolated sibling `<data_dir>/../config/prompt_history`
+///    and never read ambient operator config env vars.
+/// 3. Otherwise delegate to [`pt_fleet::resolve_polytoken_config_root_with_env`] with the full
+///    ambient env (including `POLYTOKEN_DATA_DIR` / `POLYTOKEN_DATA_PATH` isolation, then
+///    `POLYTOKEN_CONFIG_PATH` literally -> `XDG_CONFIG_HOME/polytoken` -> `HOME/.config/polytoken`),
+///    and never consult `themes.rs`'s separate `POLYTOKEN_CONFIG_DIR`.
 pub fn resolve_prompt_history_base_dir(
     polytoken_data_dir_override: Option<&Path>,
     polytoken_config_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    if polytoken_data_dir_override.is_some() {
+    if polytoken_data_dir_override.is_some() || polytoken_config_dir.is_some() {
         return resolve_prompt_history_base_dir_with_env(
             polytoken_data_dir_override,
             polytoken_config_dir,
-            None,
-            None,
-            None,
+            &pt_fleet::AmbientConfigEnv::default(),
         );
     }
-    let config_path = std::env::var("POLYTOKEN_CONFIG_PATH").ok();
-    let xdg_config_home = std::env::var("XDG_CONFIG_HOME").ok();
-    let home = std::env::var_os("HOME");
     resolve_prompt_history_base_dir_with_env(
         None,
-        polytoken_config_dir,
-        config_path.as_deref(),
-        xdg_config_home.as_deref(),
-        home.as_deref(),
+        None,
+        &pt_fleet::AmbientConfigEnv::from_process(),
     )
 }
 
 fn resolve_prompt_history_base_dir_with_env(
     polytoken_data_dir_override: Option<&Path>,
     polytoken_config_dir: Option<&Path>,
-    polytoken_config_path: Option<&str>,
-    xdg_config_home: Option<&str>,
-    home: Option<&std::ffi::OsStr>,
+    ambient: &pt_fleet::AmbientConfigEnv,
 ) -> Option<PathBuf> {
+    if let Some(cfg) = polytoken_config_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(cfg.join(PROMPT_HISTORY_DIR_NAME));
+    }
     if let Some(data_dir) = polytoken_data_dir_override {
-        if let Some(cfg) = polytoken_config_dir {
-            return Some(cfg.join(PROMPT_HISTORY_DIR_NAME));
-        }
         let isolated_cfg = data_dir
             .parent()
             .map(|p| p.join("config"))
@@ -299,20 +293,8 @@ fn resolve_prompt_history_base_dir_with_env(
         return Some(isolated_cfg.join(PROMPT_HISTORY_DIR_NAME));
     }
 
-    // Non-isolated resolution shares the upstream Polytoken precedence helper in `pt-fleet`
-    // (`POLYTOKEN_CONFIG_PATH` literally -> `XDG_CONFIG_HOME/polytoken` -> `HOME/.config/polytoken`)
-    // and intentionally does not consult `themes.rs`'s separate `POLYTOKEN_CONFIG_DIR`.
-    let ambient = pt_fleet::AmbientConfigEnv {
-        polytoken_config_path: polytoken_config_path.map(str::to_string),
-        polytoken_data_dir: None,
-        polytoken_data_path: None,
-        xdg_config_home: xdg_config_home.map(str::to_string),
-        home: home.map(std::ffi::OsStr::to_os_string),
-    };
-    if let Some(resolved) = pt_fleet::resolve_polytoken_config_root_with_env(None, None, &ambient) {
-        return Some(resolved.config_dir.join(PROMPT_HISTORY_DIR_NAME));
-    }
-    polytoken_config_dir.map(|cfg| cfg.join(PROMPT_HISTORY_DIR_NAME))
+    pt_fleet::resolve_polytoken_config_root_with_env(None, None, ambient)
+        .map(|resolved| resolved.config_dir.join(PROMPT_HISTORY_DIR_NAME))
 }
 
 /// Validate that a prompt history request targets the local host.
@@ -632,26 +614,26 @@ mod tests {
     fn isolated_override_ignores_ambient_config_env() {
         let data_dir = Path::new("/tmp/pt-isolated/data");
         let isolated_cfg = Path::new("/tmp/pt-isolated/config");
+        let ambient = pt_fleet::AmbientConfigEnv {
+            polytoken_config_path: Some("/ambient/polytoken-config-path".into()),
+            polytoken_data_dir: None,
+            polytoken_data_path: None,
+            xdg_config_home: Some("/ambient/xdg".into()),
+            home: Some(std::ffi::OsString::from("/ambient/home")),
+        };
 
         let resolved_with_cfg = resolve_prompt_history_base_dir_with_env(
             Some(data_dir),
             Some(isolated_cfg),
-            Some("/ambient/polytoken-config-path"),
-            Some("/ambient/xdg"),
-            Some(std::ffi::OsStr::new("/ambient/home")),
+            &ambient,
         );
         assert_eq!(
             resolved_with_cfg,
             Some(PathBuf::from("/tmp/pt-isolated/config/prompt_history"))
         );
 
-        let resolved_without_cfg = resolve_prompt_history_base_dir_with_env(
-            Some(data_dir),
-            None,
-            Some("/ambient/polytoken-config-path"),
-            Some("/ambient/xdg"),
-            Some(std::ffi::OsStr::new("/ambient/home")),
-        );
+        let resolved_without_cfg =
+            resolve_prompt_history_base_dir_with_env(Some(data_dir), None, &ambient);
         assert_eq!(
             resolved_without_cfg,
             Some(PathBuf::from("/tmp/pt-isolated/config/prompt_history"))
@@ -659,41 +641,71 @@ mod tests {
     }
 
     #[test]
-    fn non_isolated_honors_polytoken_config_path_literally_and_xdg_fallback() {
-        // POLYTOKEN_CONFIG_PATH is used literally without appending `polytoken`.
-        let resolved_explicit = resolve_prompt_history_base_dir_with_env(
+    fn non_isolated_honors_explicit_config_first_then_data_override_isolation_then_ambient_precedence() {
+        let ambient_full = pt_fleet::AmbientConfigEnv {
+            polytoken_config_path: Some("/custom/config-root".into()),
+            polytoken_data_dir: None,
+            polytoken_data_path: None,
+            xdg_config_home: Some("/xdg/config".into()),
+            home: Some(std::ffi::OsString::from("/Users/tester")),
+        };
+
+        // Explicit isolated config dir wins first even when data_dir_override is None.
+        let resolved_explicit_dir = resolve_prompt_history_base_dir_with_env(
             None,
-            Some(Path::new("/ignored/fallback")),
-            Some("/custom/config-root"),
-            Some("/xdg/config"),
-            Some(std::ffi::OsStr::new("/Users/tester")),
+            Some(Path::new("/explicit/config-override")),
+            &ambient_full,
         );
+        assert_eq!(
+            resolved_explicit_dir,
+            Some(PathBuf::from("/explicit/config-override/prompt_history"))
+        );
+
+        // Ambient POLYTOKEN_DATA_DIR / POLYTOKEN_DATA_PATH without matching POLYTOKEN_CONFIG_PATH
+        // disables ambient XDG/HOME lookup.
+        let ambient_data_only = pt_fleet::AmbientConfigEnv {
+            polytoken_config_path: None,
+            polytoken_data_dir: Some("/tmp/pt-data-override".into()),
+            polytoken_data_path: None,
+            xdg_config_home: Some("/xdg/config".into()),
+            home: Some(std::ffi::OsString::from("/Users/tester")),
+        };
+        assert_eq!(
+            resolve_prompt_history_base_dir_with_env(None, None, &ambient_data_only),
+            None
+        );
+
+        // POLYTOKEN_CONFIG_PATH is used literally without appending `polytoken`.
+        let resolved_explicit =
+            resolve_prompt_history_base_dir_with_env(None, None, &ambient_full);
         assert_eq!(
             resolved_explicit,
             Some(PathBuf::from("/custom/config-root/prompt_history"))
         );
 
         // Falls back to XDG_CONFIG_HOME/polytoken when POLYTOKEN_CONFIG_PATH is unset/blank.
-        let resolved_xdg = resolve_prompt_history_base_dir_with_env(
-            None,
-            None,
-            Some("   "),
-            Some("/xdg/config"),
-            Some(std::ffi::OsStr::new("/Users/tester")),
-        );
+        let ambient_xdg = pt_fleet::AmbientConfigEnv {
+            polytoken_config_path: Some("   ".into()),
+            polytoken_data_dir: None,
+            polytoken_data_path: None,
+            xdg_config_home: Some("/xdg/config".into()),
+            home: Some(std::ffi::OsString::from("/Users/tester")),
+        };
+        let resolved_xdg = resolve_prompt_history_base_dir_with_env(None, None, &ambient_xdg);
         assert_eq!(
             resolved_xdg,
             Some(PathBuf::from("/xdg/config/polytoken/prompt_history"))
         );
 
         // Falls back to HOME/.config/polytoken when both POLYTOKEN_CONFIG_PATH and XDG_CONFIG_HOME are unset.
-        let resolved_home = resolve_prompt_history_base_dir_with_env(
-            None,
-            None,
-            None,
-            None,
-            Some(std::ffi::OsStr::new("/Users/tester")),
-        );
+        let ambient_home = pt_fleet::AmbientConfigEnv {
+            polytoken_config_path: None,
+            polytoken_data_dir: None,
+            polytoken_data_path: None,
+            xdg_config_home: None,
+            home: Some(std::ffi::OsString::from("/Users/tester")),
+        };
+        let resolved_home = resolve_prompt_history_base_dir_with_env(None, None, &ambient_home);
         assert_eq!(
             resolved_home,
             Some(PathBuf::from(
