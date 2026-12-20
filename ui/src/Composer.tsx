@@ -2081,16 +2081,32 @@ export function Composer(p: {
   });
   let searchSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
-  let activeCompletionCtx: {
+  type TokenOccurrence = {
     sessionKey: string;
+    token: string;
+    node: Text;
+    start: number;
+    end: number;
+  };
+  let activeCompletionCtx: (TokenOccurrence & {
     mode: "slash" | "typed" | "file_only" | "mixed";
-    token: string;
     fileEntries: Array<{ path: string }> | null;
-  } | null = null;
-  let dismissedCompletion: {
-    sessionKey: string;
-    token: string;
-  } | null = null;
+  }) | null = null;
+  let dismissedCompletion: TokenOccurrence | null = null;
+  function matchesOccurrence(
+    occ: TokenOccurrence | null | undefined,
+    sessionKey: string,
+    tok: CaretToken,
+  ): boolean {
+    return (
+      !!occ &&
+      occ.sessionKey === sessionKey &&
+      occ.token === tok.token &&
+      occ.node === tok.node &&
+      occ.start === tok.start &&
+      occ.end === tok.end
+    );
+  }
   function invalidatePendingSearch() {
     searchSeq += 1;
     if (searchTimer !== undefined) {
@@ -2100,9 +2116,27 @@ export function Composer(p: {
   }
   function dismissSuggestions(opts?: { rememberToken?: boolean }) {
     if (opts?.rememberToken) {
-      const token = activeCompletionCtx?.token ?? findCaretTextToken()?.token;
-      if (token) {
-        dismissedCompletion = { sessionKey: p.view.session_key, token };
+      const liveTok = findCaretTextToken();
+      const occ =
+        liveTok && liveTok.token
+          ? {
+              sessionKey: p.view.session_key,
+              token: liveTok.token,
+              node: liveTok.node,
+              start: liveTok.start,
+              end: liveTok.end,
+            }
+          : activeCompletionCtx
+            ? {
+                sessionKey: activeCompletionCtx.sessionKey,
+                token: activeCompletionCtx.token,
+                node: activeCompletionCtx.node,
+                start: activeCompletionCtx.start,
+                end: activeCompletionCtx.end,
+              }
+            : null;
+      if (occ) {
+        dismissedCompletion = occ;
       }
     } else {
       dismissedCompletion = null;
@@ -2130,10 +2164,7 @@ export function Composer(p: {
       return;
     }
     if (dismissedCompletion) {
-      if (
-        dismissedCompletion.sessionKey === sessionKey &&
-        dismissedCompletion.token === tok.token
-      ) {
+      if (matchesOccurrence(dismissedCompletion, sessionKey, tok)) {
         return;
       }
       dismissedCompletion = null;
@@ -2145,14 +2176,16 @@ export function Composer(p: {
     ) {
       const q = text.trim();
       const sameContext =
-        activeCompletionCtx?.sessionKey === sessionKey &&
-        activeCompletionCtx.mode === "slash" &&
-        activeCompletionCtx.token === tok.token;
+        matchesOccurrence(activeCompletionCtx, sessionKey, tok) &&
+        activeCompletionCtx?.mode === "slash";
       invalidatePendingSearch();
       activeCompletionCtx = {
         sessionKey,
         mode: "slash",
         token: tok.token,
+        node: tok.node,
+        start: tok.start,
+        end: tok.end,
         fileEntries: null,
       };
       updateSuggestions(
@@ -2179,9 +2212,8 @@ export function Composer(p: {
     const parsedAt = parseAtToken(word);
     if (parsedAt) {
       const sameContext =
-        activeCompletionCtx?.sessionKey === sessionKey &&
-        activeCompletionCtx.mode === parsedAt.mode &&
-        activeCompletionCtx.token === word;
+        matchesOccurrence(activeCompletionCtx, sessionKey, tok) &&
+        activeCompletionCtx?.mode === parsedAt.mode;
       const catalog = p.view.catalog;
       if (parsedAt.mode === "typed") {
         invalidatePendingSearch();
@@ -2189,6 +2221,9 @@ export function Composer(p: {
           sessionKey,
           mode: parsedAt.mode,
           token: word,
+          node: tok.node,
+          start: tok.start,
+          end: tok.end,
           fileEntries: null,
         };
         updateSuggestions(matchCatalogSuggestions(catalog, parsedAt, 12), {
@@ -2224,6 +2259,9 @@ export function Composer(p: {
         sessionKey,
         mode: parsedAt.mode,
         token: word,
+        node: tok.node,
+        start: tok.start,
+        end: tok.end,
         fileEntries: null,
       };
       updateSuggestions(catalogItems, { preserveSelection: false });
@@ -2251,9 +2289,8 @@ export function Composer(p: {
             if (
               seq !== searchSeq ||
               !isMounted ||
-              activeCompletionCtx?.sessionKey !== sessionKey ||
-              activeCompletionCtx.mode !== parsedAt.mode ||
-              activeCompletionCtx.token !== word
+              !matchesOccurrence(activeCompletionCtx, sessionKey, tok) ||
+              activeCompletionCtx?.mode !== parsedAt.mode
             ) {
               return;
             }
@@ -2294,9 +2331,8 @@ export function Composer(p: {
         (name.startsWith("/") && tok.token.startsWith("/")));
     const matchesContext =
       !!ctx &&
-      ctx.sessionKey === p.view.session_key &&
       !!tok &&
-      tok.token === ctx.token &&
+      matchesOccurrence(ctx, p.view.session_key, tok) &&
       (ctx.mode === "slash"
         ? !el?.querySelector(".chip")
         : parseAtToken(tok.token)?.mode === ctx.mode);

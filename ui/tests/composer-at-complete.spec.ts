@@ -601,6 +601,53 @@ test("FR #27: Escape dismissal stays closed across live session_catalog_updated 
   expect(fileSearchQueries.length).toBe(searchesAtEscape);
 });
 
+test("FR #27: Escape dismissal tracks token occurrence identity across identical @fast occurrences", async ({
+  page,
+}) => {
+  const { composer, fileSearchQueries, emit } = await setupMock(page);
+  const listbox = page.locator(".suggestions");
+
+  await composer.click();
+  await page.keyboard.insertText("@fast @fast");
+  await expect(listbox).toBeVisible();
+  await expect.poll(() => fileSearchQueries.length).toBe(1);
+
+  // Dismiss the second @fast occurrence with Escape.
+  await page.keyboard.press("Escape");
+  await expect(listbox).toHaveCount(0);
+  const searchesAtEscape = fileSearchQueries.length;
+
+  // Live catalog update AND ArrowLeft within the second @fast occurrence keep it dismissed.
+  const updatedCatalog = makeSnapshot().catalog;
+  updatedCatalog.catalog_revision = "4";
+  updatedCatalog.skills = [
+    ...updatedCatalog.skills,
+    { name: "fast-again", description: "Another fast skill" },
+  ];
+  emit({
+    type: "session_catalog_updated",
+    session_key: "local:at-1",
+    catalog: updatedCatalog,
+  });
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(100);
+  await expect(listbox).toHaveCount(0);
+  expect(fileSearchQueries.length).toBe(searchesAtEscape);
+
+  // Moving/clicking into the FIRST @fast occurrence opens completion cleanly.
+  await composer.evaluate((el) => {
+    const tn = el.firstChild as Text;
+    const r = document.createRange();
+    r.setStart(tn, 3); // inside first "@fast" (indices 0..5)
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  await expect(listbox).toBeVisible();
+  await expect.poll(() => fileSearchQueries.length).toBe(searchesAtEscape + 1);
+});
+
 test("FR #27: range selection and chip-caret reject both keyboard and pointer completion insertion", async ({
   page,
 }) => {
