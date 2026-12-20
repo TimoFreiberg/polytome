@@ -288,6 +288,9 @@ small svg.lucide {
   overflow: hidden;
   white-space: nowrap;
 }
+.preserve-space {
+  white-space: pre;
+}
 .gold,
 .spin {
   color: var(--gold);

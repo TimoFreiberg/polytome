@@ -34,6 +34,7 @@ import type {
 } from "./bridge-contract";
 import type { Pane, PaneKind } from "./model";
 import { binding, pretty } from "./keys";
+import { formatBoundaryWhitespace } from "./OverviewPopover";
 
 const VALID_TAB_KINDS = new Set<WorkbenchTabKind>([
   "job",
@@ -472,7 +473,7 @@ export function RightSidebar(p: {
                     }}
                   >
                     <Icon />
-                    <span class="truncate">{tab.title}</span>
+                    <span class="truncate preserve-space">{formatBoundaryWhitespace(tab.title)}</span>
                     <Show when={isDirty()}>
                       <span
                         class="rs-tab-dirty-dot"

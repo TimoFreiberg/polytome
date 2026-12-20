@@ -935,23 +935,37 @@ test("OverviewPopover & Workbench: preserves significant leading/trailing filena
   const popover = p.locator("[data-overview-popover]");
   await expect(popover).toBeVisible();
 
-  // All 3 whitespace-distinct filenames must appear without collapsing.
+  // All 3 whitespace-distinct filenames must appear without collapsing and render visibly distinct labels.
   await expect(popover.locator('[data-overview-count="files"]')).toHaveText("3");
-  await expect(popover.locator('[data-overview-item="file:flag: notes.md"]')).toBeVisible();
-  await expect(popover.locator('[data-overview-item="file:flag:notes.md"]')).toBeVisible();
-  await expect(popover.locator('[data-overview-item="file:flag:notes.md "]')).toBeVisible();
+  const leadingRow = popover.locator('[data-overview-item="file:flag: notes.md"]');
+  const plainRow = popover.locator('[data-overview-item="file:flag:notes.md"]');
+  const trailingRow = popover.locator('[data-overview-item="file:flag:notes.md "]');
+  await expect(leadingRow).toBeVisible();
+  await expect(plainRow).toBeVisible();
+  await expect(trailingRow).toBeVisible();
 
-  // Clicking each opens a distinct pane ID and requests the exact untrimmed rel_path.
-  await popover.locator('[data-overview-item="file:flag: notes.md"]').click();
+  await expect(leadingRow.locator(".overview-row-main")).toHaveText("␣notes.md");
+  await expect(leadingRow.locator(".overview-badge")).toHaveText("␣notes.md");
+  await expect(leadingRow.locator(".overview-row-main")).toHaveCSS("white-space", "pre");
+  await expect(plainRow.locator(".overview-row-main")).toHaveText("notes.md");
+  await expect(plainRow.locator(".overview-badge")).toHaveText("notes.md");
+  await expect(trailingRow.locator(".overview-row-main")).toHaveText("notes.md␣");
+  await expect(trailingRow.locator(".overview-badge")).toHaveText("notes.md␣");
+
+  // Clicking each opens a distinct pane ID, renders a distinct tab label, and requests the exact untrimmed rel_path.
+  await leadingRow.click();
   await expect(p.locator('[data-pane="fs: notes.md"]')).toBeVisible();
+  await expect(p.locator('[data-tab-id="fs: notes.md"] .rs-tab-btn .preserve-space')).toHaveText("␣notes.md");
 
   await trigger.click();
   await popover.locator('[data-overview-item="file:flag:notes.md"]').click();
   await expect(p.locator('[data-pane="fs:notes.md"]')).toBeVisible();
+  await expect(p.locator('[data-tab-id="fs:notes.md"] .rs-tab-btn .preserve-space')).toHaveText("notes.md");
 
   await trigger.click();
   await popover.locator('[data-overview-item="file:flag:notes.md "]').click();
   await expect(p.locator('[data-pane="fs:notes.md "]')).toBeVisible();
+  await expect(p.locator('[data-tab-id="fs:notes.md "] .rs-tab-btn .preserve-space')).toHaveText("notes.md␣");
 
   await expect.poll(() => fsReadPaths).toEqual([" notes.md", "notes.md", "notes.md "]);
   expect(pageErrors).toEqual([]);

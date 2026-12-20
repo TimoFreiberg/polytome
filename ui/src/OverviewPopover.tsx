@@ -62,6 +62,13 @@ function normalizePathKey(raw: string, projectPath?: string): string {
 
 const basenameOf = (path: string) => path.split("/").at(-1) || path;
 
+export function formatBoundaryWhitespace(text: string): string {
+  if (!text || (!/^\s/.test(text) && !/\s$/.test(text))) return text;
+  return text
+    .replace(/^\s+/, (m) => m.replace(/ /g, "␣"))
+    .replace(/\s+$/, (m) => m.replace(/ /g, "␣"));
+}
+
 export function OverviewPopover(p: {
   open: boolean;
   view: SessionViewSnapshot;
@@ -236,7 +243,7 @@ export function OverviewPopover(p: {
                             }}
                           >
                             <span class={`diff-status ${badge.cls}`} title={badge.label}>{badge.code}</span>
-                            <span class="overview-row-main truncate">{file.displayPath}</span>
+                            <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(file.displayPath)}</span>
                             <Show when={file.workspace}>
                               {(ws) => <span class="overview-badge mono">.workspaces/{ws()}</span>}
                             </Show>
@@ -290,8 +297,8 @@ export function OverviewPopover(p: {
                           >
                             <Globe class="overview-icon" />
                           </Show>
-                          <span class="overview-row-main truncate">{item.title}</span>
-                          <span class="overview-badge mono truncate">{item.subtitle}</span>
+                          <span class="overview-row-main truncate preserve-space">{formatBoundaryWhitespace(item.title)}</span>
+                          <span class="overview-badge mono truncate preserve-space">{formatBoundaryWhitespace(item.subtitle)}</span>
                         </button>
                       </li>
                     )}

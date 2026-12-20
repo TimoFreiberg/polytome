@@ -1303,3 +1303,316 @@ test("Terminal attach disconnect: transient bridge disconnect during terminal_at
   expect(createCalls).toHaveLength(0);
   expect(pageErrors).toEqual([]);
 });
+
+test("Terminal attach Retry: transient attach error while connected retries reattach without calling terminal_create", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const createCalls: Array<Record<string, unknown>> = [];
+  let attachAttempts = 0;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      if (req.type === "terminal_attach") {
+        attachAttempts += 1;
+        if (attachAttempts === 1) {
+          ws.send(
+            JSON.stringify({
+              id,
+              res: { ok: false, error: { code: "io_error", message: "transient attach busy" } },
+            }),
+          );
+          return;
+        }
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: true,
+              data: {
+                terminal: {
+                  terminal_id: "term-live-retry",
+                  stream_name: "term-stream-retry",
+                  cwd: "/tmp/term-repo",
+                  cols: 80,
+                  rows: 24,
+                  alive: true,
+                },
+                scrollback_base64: Buffer.from("RETRY_REATTACH_OK\r\n", "utf8").toString("base64"),
+                scrollback_seq: 3,
+              },
+            },
+          }),
+        );
+        return;
+      }
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-retry",
+              host_id: "local",
+              session_id: "sess-retry",
+              title: "Retry Attach Session",
+              project_path: "/tmp/term-repo",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-19T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {
+              "local:sess-retry": {
+                open: true,
+                layout: "split",
+                active_tab_id: "terminal",
+                tabs: [{ id: "terminal", kind: "terminal", title: "Terminal", scroll_top: 0 }],
+                closed_tabs: [],
+              },
+            },
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/term-repo",
+            cwd: "/tmp/term-repo",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = {
+          terminals: [
+            {
+              terminal_id: "term-live-retry",
+              stream_name: "term-stream-retry",
+              cwd: "/tmp/term-repo",
+              cols: 80,
+              rows: 24,
+              alive: true,
+            },
+          ],
+        };
+      } else if (req.type === "terminal_create") {
+        createCalls.push(req);
+        data = {
+          terminal_id: "term-unexpected",
+          stream_name: "term-stream-unexpected",
+          cwd: "/tmp/term-repo",
+          cols: 80,
+          rows: 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_close" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: "Retry Attach Session" })).toBeVisible({ timeout: 10_000 });
+
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "error", { timeout: 10_000 });
+  await expect(page.locator("[data-terminal-error]")).toContainText("transient attach busy");
+  expect(createCalls).toHaveLength(0);
+
+  // Clicking Retry must reattach to term-live-retry without calling terminal_create.
+  await page.locator("[data-terminal-error] button", { hasText: "Retry" }).click();
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-live-retry");
+  await expect.poll(() => terminalText(page), { timeout: 10_000 }).toContain("RETRY_REATTACH_OK");
+  expect(attachAttempts).toBe(2);
+  expect(createCalls).toHaveLength(0);
+  expect(pageErrors).toEqual([]);
+});
+
+test("Terminal pinned reattach ID: if original PTY exits while another PTY is alive during disconnect, reconnect closes tab instead of attaching to other PTY", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const createCalls: Array<Record<string, unknown>> = [];
+  const attachedIds: string[] = [];
+  let origAlive = true;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub || parsed.stream_unsub) return;
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-pin-id",
+              host_id: "local",
+              session_id: "sess-pin-id",
+              title: "Pinned Reattach Session",
+              project_path: "/tmp/term-repo",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-19T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          dev_ui_feedback_enabled: false,
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {
+              "local:sess-pin-id": {
+                open: true,
+                layout: "split",
+                active_tab_id: "terminal",
+                tabs: [{ id: "terminal", kind: "terminal", title: "Terminal", scroll_top: 0 }],
+                closed_tabs: [],
+              },
+            },
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/term-repo",
+            cwd: "/tmp/term-repo",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        const terminals = [
+          {
+            terminal_id: "term-other",
+            stream_name: "term-stream-other",
+            cwd: "/tmp/term-repo",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+        ];
+        if (origAlive) {
+          terminals.push({
+            terminal_id: "term-orig",
+            stream_name: "term-stream-orig",
+            cwd: "/tmp/term-repo",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          });
+        }
+        data = { terminals };
+      } else if (req.type === "terminal_attach") {
+        attachedIds.push(String(req.terminal_id));
+        if (req.terminal_id === "term-orig" && origAlive) {
+          // Original PTY exits while bridge disconnects mid-attach; term-other stays alive.
+          origAlive = false;
+          ws.close({ code: 1012, reason: "disconnect while orig exits" });
+          return;
+        }
+        data = {
+          terminal: {
+            terminal_id: req.terminal_id,
+            stream_name: `term-stream-${req.terminal_id}`,
+            cwd: "/tmp/term-repo",
+            cols: 80,
+            rows: 24,
+            alive: true,
+          },
+          scrollback_base64: "",
+          scrollback_seq: 1,
+        };
+      } else if (req.type === "terminal_create") {
+        createCalls.push(req);
+        data = {
+          terminal_id: "term-unexpected",
+          stream_name: "term-stream-unexpected",
+          cwd: "/tmp/term-repo",
+          cols: 80,
+          rows: 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_close" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: "Pinned Reattach Session" })).toBeVisible({ timeout: 10_000 });
+
+  // On reconnect, term-orig is gone while term-other is still alive: tab MUST close instead of attaching to term-other.
+  await expect(page.locator("[data-terminal-pane]")).toHaveCount(0, { timeout: 10_000 });
+  await expect(page.locator("[data-right-sidebar]")).toHaveCount(0, { timeout: 10_000 });
+  expect(attachedIds).toEqual(["term-orig"]);
+  expect(createCalls).toHaveLength(0);
+  expect(pageErrors).toEqual([]);
+});

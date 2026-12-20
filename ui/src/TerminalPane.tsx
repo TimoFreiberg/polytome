@@ -60,6 +60,7 @@ interface SessionTerminalEntry {
   generation: number;
   exitHandled: boolean;
   pendingReattach: boolean;
+  pendingReattachTerminalId: string | null;
   client: Live;
   disposeRoot: () => void;
 }
@@ -217,7 +218,7 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
       errorDetail, setErrorDetail,
       overflowDropped, setOverflowDropped, clipboardNotice, setClipboardNotice,
       clipboardTimer: null,
-      streamSub: null, generation: 0, exitHandled: false, pendingReattach: false, client, disposeRoot,
+      streamSub: null, generation: 0, exitHandled: false, pendingReattach: false, pendingReattachTerminalId: null, client, disposeRoot,
     };
     handle.onClipboardError((message) => {
       if (created.clipboardTimer) clearTimeout(created.clipboardTimer);
@@ -307,7 +308,11 @@ export async function reconcileTerminalsOnReconnect(rpc: Rpc): Promise<void> {
   await Promise.all(
     snapshot.map(async ([sessionKey, entry]) => {
       if (entry.pendingReattach) {
-        await startTerminal(entry, { attachExisting: true, spawnIfMissing: false });
+        await startTerminal(entry, {
+          attachExisting: true,
+          spawnIfMissing: false,
+          expectedTerminalId: entry.pendingReattachTerminalId,
+        });
         return;
       }
       if (entry.status() !== "running") return;
@@ -362,12 +367,19 @@ function syncTerminalSize(
 
 async function startTerminal(
   entry: SessionTerminalEntry,
-  opts?: { clearBuffer?: boolean; attachExisting?: boolean; spawnIfMissing?: boolean },
+  opts?: {
+    clearBuffer?: boolean;
+    attachExisting?: boolean;
+    spawnIfMissing?: boolean;
+    expectedTerminalId?: string | null;
+  },
 ) {
   const spawnIfMissing = opts?.spawnIfMissing ?? true;
+  const expectedTid = opts?.expectedTerminalId ?? null;
   const gen = ++entry.generation;
   entry.exitHandled = false;
   entry.pendingReattach = false;
+  entry.pendingReattachTerminalId = null;
   const prevId = entry.terminalId();
   entry.streamSub?.unsubscribe();
   entry.streamSub = null;
@@ -390,7 +402,9 @@ async function startTerminal(
         session_key: entry.sessionKey,
       });
       if (entry.generation !== gen || sessionTerminals.get(entry.sessionKey) !== entry) return;
-      const existing = [...listed.terminals].reverse().find((t) => t.alive);
+      const existing = expectedTid
+        ? listed.terminals.find((t) => t.terminal_id === expectedTid && t.alive)
+        : [...listed.terminals].reverse().find((t) => t.alive);
       if (existing) {
         let buffering = true;
         let minLiveSeq = 0;
@@ -471,6 +485,7 @@ async function startTerminal(
           if (!isAuthoritativeTerminalGoneError(attachErr)) {
             const msg = attachErr instanceof Error ? attachErr.message : String(attachErr);
             entry.pendingReattach = true;
+            entry.pendingReattachTerminalId = existing.terminal_id;
             entry.setStatus("error");
             entry.setErrorDetail(msg);
             return;
@@ -513,6 +528,7 @@ async function startTerminal(
       }
       if (!spawnIfMissing) {
         entry.pendingReattach = true;
+        entry.pendingReattachTerminalId = expectedTid;
         entry.setStatus("error");
         entry.setErrorDetail(msg);
         return;
@@ -599,6 +615,19 @@ export function TerminalPane(p: {
     if (!isArchived()) void startTerminal(entry, { spawnIfMissing: true });
   };
 
+  const onRetry = () => {
+    if (isArchived()) return;
+    if (entry.pendingReattach) {
+      void startTerminal(entry, {
+        attachExisting: true,
+        spawnIfMissing: false,
+        expectedTerminalId: entry.pendingReattachTerminalId,
+      });
+    } else {
+      void startTerminal(entry, { spawnIfMissing: true });
+    }
+  };
+
   return (
     <div
       class="terminal-pane"
@@ -673,7 +702,7 @@ export function TerminalPane(p: {
       <Show when={entry.status() === "error"}>
         <div class="term-banner error" data-terminal-error role="alert">
           <span class="truncate">{entry.errorDetail() || "Terminal error"}</span>
-          <button type="button" onClick={onRestart}>Retry</button>
+          <button type="button" onClick={onRetry}>Retry</button>
         </div>
       </Show>
 
