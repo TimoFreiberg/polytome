@@ -1283,6 +1283,20 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
     dt.items.add(
       new File([invalidUtf8Svg], "bad-utf8.svg", { type: "image/svg+xml" }),
     );
+    dt.items.add(
+      new File(
+        ['<svg xmlns="http://www.w3.org/2000/svg" width="0" height="150"><rect width="16" height="16" fill="red"/></svg>'],
+        "zero-width.svg",
+        { type: "image/svg+xml" },
+      ),
+    );
+    dt.items.add(
+      new File(
+        ['<svg xmlns="http://www.w3.org/2000/svg" width="150" height="0"><rect width="16" height="16" fill="red"/></svg>'],
+        "zero-height.svg",
+        { type: "image/svg+xml" },
+      ),
+    );
     input.files = dt.files;
     input.dispatchEvent(new Event("change", { bubbles: true }));
   });
@@ -1298,4 +1312,6 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
   await expect(notice).toContainText("missing-ns.svg");
   await expect(notice).toContainText("wrong-ns.svg");
   await expect(notice).toContainText("bad-utf8.svg");
+  await expect(notice).toContainText("zero-width.svg");
+  await expect(notice).toContainText("zero-height.svg");
 });

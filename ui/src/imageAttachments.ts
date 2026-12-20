@@ -296,7 +296,13 @@ async function verifySvgRenderable(bytes: Uint8Array<ArrayBuffer>): Promise<void
   try {
     await new Promise<void>((resolve, reject) => {
       const el = new Image();
-      el.onload = () => resolve();
+      el.onload = () => {
+        if (el.naturalWidth <= 0 || el.naturalHeight <= 0) {
+          reject(new Error("SVG image has zero dimensions"));
+          return;
+        }
+        resolve();
+      };
       el.onerror = () => reject(new Error("Could not decode SVG image"));
       el.src = url;
     });
