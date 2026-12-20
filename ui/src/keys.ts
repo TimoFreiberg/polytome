@@ -472,22 +472,26 @@ const LEGACY_PREVIOUS_DEFAULTS: Partial<Record<Action, readonly string[]>> = {
   prevPane: ["Alt+ArrowLeft"],
   toggleDrawer: ["Meta+Shift+KeyD", "Ctrl+Shift+KeyD"],
   toggleSidebar: ["Meta+Backslash", "Ctrl+Backslash"],
+  ...(!isMacPlatform ? { toggleTerminal: ["Meta+KeyJ"] } : {}),
 };
 
-function overridesFromMap(current: KeyMap): Record<string, string[]> {
-  const overrides: Record<string, string[]> = {};
-  for (const action of ACTIONS) {
-    if (current[action] && current[action] !== defaults[action]) {
-      overrides[action] = [current[action]];
-    }
+const [extraCommands, setExtraCommands] = createSignal<readonly CommandSpec[]>(
+  [],
+);
+
+function cloneOverrides(
+  overrides: Record<string, string[]>,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [action, chords] of Object.entries(overrides)) {
+    out[action] = [...chords];
   }
-  return overrides;
+  return out;
 }
 
-function persistKeys(nextKeys: KeyMap): void {
+function persistOverrides(overrides: Record<string, string[]>): void {
   try {
     if (typeof localStorage === "undefined") return;
-    const overrides = overridesFromMap(nextKeys);
     if (Object.keys(overrides).length === 0) {
       localStorage.removeItem(STORAGE_KEY);
     } else {
@@ -511,21 +515,85 @@ function cloneDefaults(): KeyMap {
   return { ...defaults };
 }
 
-function sanitizeKeys(raw: unknown): { map: KeyMap; needsRewrite: boolean } {
+function resolveKeyMap(overrides: Record<string, string[]> | undefined): {
+  map: KeyMap;
+  normalizedOverrides: Record<string, string[]>;
+} {
+  const next = {} as KeyMap;
+  const normalizedOverrides: Record<string, string[]> = {};
+  const assigned = new Set<Action>();
+  const used = new Set<string>();
+  const extraChords = new Set(
+    extraCommands().flatMap((cmd) => cmd.defaultKeys),
+  );
+
+  // Pass 1: reserve valid explicit user overrides (including explicit
+  // unbinding `[]`) first so defaults cannot silently discard saved overrides.
+  for (const action of ACTIONS) {
+    const raw = overrides?.[action];
+    if (raw === undefined) continue;
+    if (Array.isArray(raw) && raw.length === 0) {
+      next[action] = "";
+      assigned.add(action);
+      normalizedOverrides[action] = [];
+      continue;
+    }
+    const chord = Array.isArray(raw) ? raw[0] : undefined;
+    const normalized = typeof chord === "string" ? normalizeChord(chord) : null;
+    if (
+      normalized !== null &&
+      !RESERVED_CHORD_OWNERS.has(normalized) &&
+      !used.has(normalized) &&
+      !extraChords.has(normalized)
+    ) {
+      next[action] = normalized;
+      used.add(normalized);
+      assigned.add(action);
+      if (normalized !== defaults[action]) {
+        normalizedOverrides[action] = [normalized];
+      }
+    }
+  }
+
+  // Pass 2: fill unclaimed defaults; displace defaults whose chord was claimed
+  // by an explicit user override.
+  for (const action of ACTIONS) {
+    if (assigned.has(action)) continue;
+    const def = defaults[action];
+    if (!used.has(def) && !extraChords.has(def)) {
+      next[action] = def;
+      used.add(def);
+    } else {
+      next[action] = "";
+    }
+  }
+
+  return { map: next, normalizedOverrides };
+}
+
+function sanitizeKeys(raw: unknown): {
+  map: KeyMap;
+  overrides: Record<string, string[]>;
+  needsRewrite: boolean;
+} {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return { map: cloneDefaults(), needsRewrite: true };
+    return { map: cloneDefaults(), overrides: {}, needsRewrite: true };
   }
 
   const record = raw as Record<string, unknown>;
-  const sanitized = {} as KeyMap;
-  const assigned = new Set<Action>();
+  const parsedOverrides: Record<string, string[]> = {};
   const used = new Set<string>();
   let needsRewrite = false;
 
-  // Pass 1: reserve valid explicit entries from storage.
+  // Validate stored entries and migrate legacy full-keymap default records.
   for (const action of ACTIONS) {
     const rawValue = record[action];
     if (rawValue === undefined) continue;
+
+    if (Array.isArray(rawValue) && rawValue.length === 0) {
+      parsedOverrides[action] = [];
+      continue;
+    }
 
     let rawChord: string;
     let isLegacyString = false;
@@ -538,13 +606,14 @@ function sanitizeKeys(raw: unknown): { map: KeyMap; needsRewrite: boolean } {
       typeof rawValue[0] === "string"
     ) {
       rawChord = rawValue[0];
+      if (rawValue.length > 1) needsRewrite = true;
     } else {
-      return { map: cloneDefaults(), needsRewrite: true };
+      return { map: cloneDefaults(), overrides: {}, needsRewrite: true };
     }
 
     const normalized = normalizeChord(rawChord);
     if (normalized === null) {
-      return { map: cloneDefaults(), needsRewrite: true };
+      return { map: cloneDefaults(), overrides: {}, needsRewrite: true };
     }
 
     if (
@@ -555,54 +624,41 @@ function sanitizeKeys(raw: unknown): { map: KeyMap; needsRewrite: boolean } {
     }
 
     if (RESERVED_CHORD_OWNERS.has(normalized) || used.has(normalized)) {
-      return { map: cloneDefaults(), needsRewrite: true };
+      return { map: cloneDefaults(), overrides: {}, needsRewrite: true };
     }
 
     if (normalized === defaults[action]) {
       needsRewrite = true;
+    } else {
+      parsedOverrides[action] = [normalized];
     }
 
     used.add(normalized);
-    sanitized[action] = normalized;
-    assigned.add(action);
   }
 
-  // Pass 2: fill unclaimed defaults; displace defaults whose chord was claimed
-  // by an explicit user override.
-  for (const action of ACTIONS) {
-    if (assigned.has(action)) continue;
-    const def = defaults[action];
-    if (!used.has(def)) {
-      sanitized[action] = def;
-      used.add(def);
-    } else {
-      sanitized[action] = "";
-    }
-  }
-
-  return { map: sanitized, needsRewrite };
+  const { map, normalizedOverrides } = resolveKeyMap(parsedOverrides);
+  return { map, overrides: normalizedOverrides, needsRewrite };
 }
 
-function loadKeys(): KeyMap {
+function loadKeys(): { map: KeyMap; overrides: Record<string, string[]> } {
   const stored = readStoredKeys();
-  if (stored === null) return cloneDefaults();
+  if (stored === null) return { map: cloneDefaults(), overrides: {} };
 
   try {
-    const { map, needsRewrite } = sanitizeKeys(JSON.parse(stored));
+    const { map, overrides, needsRewrite } = sanitizeKeys(JSON.parse(stored));
     if (needsRewrite) {
-      persistKeys(map);
+      persistOverrides(overrides);
     }
-    return map;
+    return { map, overrides };
   } catch {
     clearStoredKeys();
-    return cloneDefaults();
+    return { map: cloneDefaults(), overrides: {} };
   }
 }
 
-const [keys, setKeys] = createSignal<KeyMap>(loadKeys());
-const [extraCommands, setExtraCommands] = createSignal<readonly CommandSpec[]>(
-  [],
-);
+const initialKeys = loadKeys();
+let persistedOverrides: Record<string, string[]> = initialKeys.overrides;
+const [keys, setKeys] = createSignal<KeyMap>(initialKeys.map);
 
 interface HandlerEntry {
   readonly token: symbol;
@@ -823,52 +879,17 @@ let keySync: KeySync | undefined;
 
 /** Expose only the bindings that differ from defaults as override arrays. */
 export function keyOverrides(): Record<string, string[]> {
-  return overridesFromMap(keys());
+  return cloneOverrides(persistedOverrides);
 }
 
 /** Apply durable keymap overrides loaded from the client store. */
 export function applyKeyOverrides(
   overrides: Record<string, string[]> | undefined,
 ): void {
-  const next = {} as KeyMap;
-  const assigned = new Set<Action>();
-  const used = new Set<string>();
-  const extraChords = new Set(
-    extraCommands().flatMap((cmd) => cmd.defaultKeys),
-  );
-
-  // Pass 1: reserve valid explicit user overrides first so newly added
-  // defaults cannot silently discard a saved override.
-  for (const action of ACTIONS) {
-    const chord = overrides?.[action]?.[0];
-    const normalized = chord ? normalizeChord(chord) : null;
-    if (
-      normalized !== null &&
-      !RESERVED_CHORD_OWNERS.has(normalized) &&
-      !used.has(normalized) &&
-      !extraChords.has(normalized)
-    ) {
-      next[action] = normalized;
-      used.add(normalized);
-      assigned.add(action);
-    }
-  }
-
-  // Pass 2: fill unclaimed defaults; displace defaults whose chord was claimed
-  // by an explicit user override.
-  for (const action of ACTIONS) {
-    if (assigned.has(action)) continue;
-    const def = defaults[action];
-    if (!used.has(def) && !extraChords.has(def)) {
-      next[action] = def;
-      used.add(def);
-    } else {
-      next[action] = "";
-    }
-  }
-
-  setKeys(next);
-  persistKeys(next);
+  const { map, normalizedOverrides } = resolveKeyMap(overrides);
+  persistedOverrides = normalizedOverrides;
+  setKeys(map);
+  persistOverrides(normalizedOverrides);
 }
 
 export function setKeySync(sync: KeySync | undefined): void {
@@ -997,16 +1018,24 @@ export function rebind(action: Action, chord: string): boolean {
   const current = keys();
   if (current[action] === normalized) return true;
 
-  const next: KeyMap = { ...current };
-  next[action] = normalized;
-  setKeys(next);
-  persistKeys(next);
+  const nextOverrides = cloneOverrides(persistedOverrides);
+  if (normalized === defaults[action]) {
+    delete nextOverrides[action];
+  } else {
+    nextOverrides[action] = [normalized];
+  }
+  const { map, normalizedOverrides } = resolveKeyMap(nextOverrides);
+  persistedOverrides = normalizedOverrides;
+  setKeys(map);
+  persistOverrides(normalizedOverrides);
   keySync?.(keyOverrides());
   return true;
 }
 
 export function resetKeys(): void {
-  setKeys(cloneDefaults());
+  const { map, normalizedOverrides } = resolveKeyMap({});
+  persistedOverrides = normalizedOverrides;
+  setKeys(map);
   clearStoredKeys();
   keySync?.({});
 }

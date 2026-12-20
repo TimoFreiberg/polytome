@@ -126,8 +126,17 @@ const ALL_FILES = [
   { path: "docs/review.md", kind: "file" },
 ];
 
-async function setupMock(page: Page) {
+type DeferredSearch = {
+  query: string;
+  resolve: (entries: Array<{ path: string; kind: string }>) => void;
+};
+
+async function setupMock(
+  page: Page,
+  opts?: { deferFileSearch?: boolean },
+) {
   const fileSearchQueries: string[] = [];
+  const pendingSearches: DeferredSearch[] = [];
 
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
@@ -191,6 +200,13 @@ async function setupMock(page: Page) {
         const entries = q
           ? ALL_FILES.filter((f) => f.path.toLowerCase().includes(q))
           : ALL_FILES;
+        if (opts?.deferFileSearch) {
+          pendingSearches.push({
+            query: q,
+            resolve: (customEntries) => reply({ entries: customEntries }),
+          });
+          return;
+        }
         reply({ entries });
         return;
       }
@@ -207,7 +223,7 @@ async function setupMock(page: Page) {
   await page.goto("/?pt_token=test");
   const composer = page.locator("[data-composer]");
   await expect(composer).toBeVisible();
-  return { composer, fileSearchQueries };
+  return { composer, fileSearchQueries, pendingSearches };
 }
 
 test("FR #27: typed @skill:/@s:, @subagent:/@a:, @model:/@m:, @modelgroup:/@mg: completions", async ({
@@ -380,4 +396,205 @@ test("FR #27: bare @<query> cross-category fuzzy matching, mid-text replacement,
   await expect(rows.first()).toContainText("/model");
   await page.keyboard.press("Tab");
   await expect(composer).toHaveText("/model ");
+});
+
+test("FR #27: delayed results after Escape do not reopen picker and last catalog match disappearing clears immediately", async ({
+  page,
+}) => {
+  const { composer, pendingSearches } = await setupMock(page, {
+    deferFileSearch: true,
+  });
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+
+  await composer.click();
+
+  // 1. Type @fast -> catalog matches appear immediately while file search is in-flight.
+  await page.keyboard.type("@fast");
+  await expect(listbox).toBeVisible();
+  await expect.poll(() => pendingSearches.length).toBe(1);
+
+  // Press Escape to dismiss while the file search is still pending.
+  await page.keyboard.press("Escape");
+  await expect(listbox).toHaveCount(0);
+
+  // Now resolve the delayed file search -> must NOT reopen the picker.
+  pendingSearches[0].resolve([{ path: "src/fast_path.rs", kind: "file" }]);
+  await page.waitForTimeout(80);
+  await expect(listbox).toHaveCount(0);
+  await expect(composer).toHaveText("@fast");
+
+  // 2. Last catalog match disappearing: typing 'z' (@fastz) clears stale catalog rows immediately
+  // before the async file search resolves.
+  await page.keyboard.type("z");
+  await expect(listbox).toHaveCount(0);
+  await expect.poll(() => pendingSearches.length).toBe(2);
+  expect(pendingSearches[1].query).toBe("fastz");
+  // Resolve with no files -> still empty.
+  pendingSearches[1].resolve([]);
+  await page.waitForTimeout(50);
+  await expect(listbox).toHaveCount(0);
+});
+
+test("FR #27: explicit arrow selection survives async file merge by stable row identity", async ({
+  page,
+}) => {
+  const { composer, pendingSearches } = await setupMock(page, {
+    deferFileSearch: true,
+  });
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+
+  await composer.click();
+  await page.keyboard.type("@fast");
+  await expect(listbox).toBeVisible();
+  await expect.poll(() => pendingSearches.length).toBe(1);
+
+  // Move explicit arrow selection to the second catalog row.
+  await page.keyboard.press("ArrowDown");
+  const chosenBefore = await rows
+    .locator('[aria-selected="true"] .suggestion-name')
+    .or(listbox.locator('.suggestion-row[aria-selected="true"] .suggestion-name'))
+    .first()
+    .textContent();
+  expect(chosenBefore).toBeTruthy();
+
+  // Resolve file search with an exact-name file "fast" (score 1000) that sorts to index 0,
+  // shifting all catalog items down.
+  pendingSearches[0].resolve([
+    { path: "fast", kind: "file" },
+    { path: "fast", kind: "file" }, // duplicate should merge cleanly by identity
+  ]);
+
+  await expect(rows.first().locator(".suggestion-name")).toHaveText("@fast");
+  // The previously arrow-selected catalog row must still be selected after merge.
+  const chosenAfter = await listbox
+    .locator('.suggestion-row[aria-selected="true"] .suggestion-name')
+    .textContent();
+  expect(chosenAfter).toBe(chosenBefore);
+
+  // Accepting inserts the preserved arrow-selected row, not the newly prepended index 0 file.
+  await page.keyboard.press("Tab");
+  await expect(composer).toHaveText(`${chosenBefore} `);
+});
+
+test("FR #27: range selection and chip-caret reject both keyboard and pointer completion insertion", async ({
+  page,
+}) => {
+  const { composer } = await setupMock(page);
+  const listbox = page.locator(".suggestions");
+  const rows = listbox.locator(".suggestion-row");
+
+  await composer.click();
+  await page.keyboard.type("Check @s:rev");
+  await expect(rows).toHaveCount(1);
+
+  // 1a. Non-collapsed range selection rejects keyboard (Tab) insertion.
+  await composer.evaluate((el) => {
+    const tn = el.firstChild as Text;
+    const r = document.createRange();
+    r.setStart(tn, 6);
+    r.setEnd(tn, tn.data.length);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  await page.keyboard.press("Tab");
+  await expect(composer).toHaveText("Check @s:rev");
+  await expect(listbox).toHaveCount(0);
+
+  // 1b. Non-collapsed range selection rejects pointer click insertion.
+  await composer.evaluate((el) => {
+    const tn = el.firstChild as Text;
+    const r = document.createRange();
+    r.setStart(tn, tn.data.length);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  await composer.dispatchEvent("keyup");
+  await expect(rows).toHaveCount(1);
+  await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>("[data-composer]")!;
+    const tn = el.firstChild as Text;
+    const r = document.createRange();
+    r.setStart(tn, 6);
+    r.setEnd(tn, tn.data.length);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    // Synchronously click the suggestion button before selectionchange clears it.
+    document.querySelector<HTMLButtonElement>(".suggestion-row")?.click();
+  });
+  await expect(composer).toHaveText("Check @s:rev");
+  await expect(listbox).toHaveCount(0);
+
+  // 2. Chip-caret rejects both keyboard and pointer insertion.
+  await composer.evaluate((el) => {
+    el.textContent = "";
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.contentEditable = "false";
+    const btn = document.createElement("button");
+    btn.textContent = "@s:rev";
+    chip.append(btn);
+    const after = document.createTextNode(" @s:rev");
+    el.append(chip, after);
+    const r = document.createRange();
+    r.setStart(after, after.data.length);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+  await expect(rows).toHaveCount(1);
+
+  // 2a. Move collapsed caret inside the chip's text node and press Tab -> rejected.
+  await page.evaluate(() => {
+    const chipBtn = document.querySelector<HTMLElement>(
+      "[data-composer] .chip button",
+    )!;
+    const tn = chipBtn.firstChild as Text;
+    const r = document.createRange();
+    r.setStart(tn, tn.data.length);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  await page.keyboard.press("Tab");
+  await expect(composer.locator(".chip button")).toHaveText("@s:rev");
+  await expect(composer).toContainText(" @s:rev");
+  await expect(composer).not.toContainText("@s:review-brief");
+
+  // 2b. Reopen suggestions on trailing text, move caret into chip, and click suggestion -> rejected.
+  await composer.evaluate((el) => {
+    const after = el.lastChild as Text;
+    const r = document.createRange();
+    r.setStart(after, after.data.length);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+  });
+  await composer.dispatchEvent("keyup");
+  await expect(rows).toHaveCount(1);
+  await page.evaluate(() => {
+    const chipBtn = document.querySelector<HTMLElement>(
+      "[data-composer] .chip button",
+    )!;
+    const tn = chipBtn.firstChild as Text;
+    const r = document.createRange();
+    r.setStart(tn, tn.data.length);
+    r.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    document.querySelector<HTMLButtonElement>(".suggestion-row")?.click();
+  });
+  await expect(composer.locator(".chip button")).toHaveText("@s:rev");
+  await expect(composer).not.toContainText("@s:review-brief");
+  await expect(listbox).toHaveCount(0);
 });

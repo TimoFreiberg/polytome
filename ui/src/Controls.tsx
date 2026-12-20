@@ -339,13 +339,14 @@ export function SessionFooter(p: {
   }
 
   function positionFlyout(idx: number) {
-    if (!modelPopEl) return;
+    if (!modelPopEl || !modelPopEl.isConnected) return;
     const popRect = modelPopEl.getBoundingClientRect();
     const rowEl = modelPopEl.querySelector<HTMLElement>(
       `[data-model-idx="${idx}"]`,
     );
-    const flyoutW = effortFlyoutEl?.offsetWidth || 184;
-    const flyoutH = effortFlyoutEl?.offsetHeight || 168;
+    const flyoutEl = effortFlyoutEl?.isConnected ? effortFlyoutEl : undefined;
+    const flyoutW = flyoutEl?.offsetWidth || 184;
+    const flyoutH = flyoutEl?.offsetHeight || 168;
     const spaceRight = window.innerWidth - popRect.right - 8;
     const spaceLeft = popRect.left - 8;
     if (spaceRight >= flyoutW + 6) {
@@ -819,6 +820,27 @@ export function SessionFooter(p: {
         requestAnimationFrame(() => positionFlyout(activeModelIdx()));
       }
     }
+  });
+  createEffect(() => {
+    if (popup() !== "model" || !flyoutModel()) return;
+    activeModelIdx();
+    const reposition = () => {
+      if (popup() !== "model" || !flyoutOpen() || !modelPopEl?.isConnected) {
+        return;
+      }
+      positionFlyout(activeModelIdx());
+    };
+    queueMicrotask(reposition);
+    window.addEventListener("resize", reposition);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", reposition);
+    const listEl = modelPopEl?.querySelector<HTMLElement>(".pop-list");
+    listEl?.addEventListener("scroll", reposition, { passive: true });
+    onCleanup(() => {
+      window.removeEventListener("resize", reposition);
+      vv?.removeEventListener("resize", reposition);
+      listEl?.removeEventListener("scroll", reposition);
+    });
   });
   const usageMetrics = createMemo(() => computeUsageMetrics(h().context_usage));
 

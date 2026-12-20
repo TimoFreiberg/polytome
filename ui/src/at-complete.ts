@@ -3,6 +3,7 @@ import type { SessionCatalogState } from "./bridge-contract";
 export type AtCategory = "skill" | "subagent" | "model" | "group" | "file";
 
 export interface AtSuggestion {
+  id: string;
   value: string;
   label: string;
   pathDir?: string;
@@ -155,6 +156,7 @@ export function matchCatalogSuggestions(
       if (score === null) continue;
       const value = prefix + s.name;
       results.push({
+        id: `skill:${s.name}`,
         value,
         label: value,
         description: s.description || undefined,
@@ -171,6 +173,7 @@ export function matchCatalogSuggestions(
       if (score === null) continue;
       const value = prefix + a.name;
       results.push({
+        id: `subagent:${a.name}`,
         value,
         label: value,
         description: a.description || undefined,
@@ -191,6 +194,7 @@ export function matchCatalogSuggestions(
           ? m.provider
           : undefined;
       results.push({
+        id: `model:${m.locator}`,
         value,
         label: value,
         description: desc,
@@ -207,6 +211,7 @@ export function matchCatalogSuggestions(
       if (score === null) continue;
       const value = prefix + g.name;
       results.push({
+        id: `group:${g.name}`,
         value,
         label: value,
         description: g.members?.length ? g.members.join(", ") : undefined,
@@ -217,7 +222,10 @@ export function matchCatalogSuggestions(
   }
 
   results.sort(
-    (a, b) => b.score - a.score || a.label.localeCompare(b.label),
+    (a, b) =>
+      b.score - a.score ||
+      a.label.localeCompare(b.label) ||
+      a.id.localeCompare(b.id),
   );
   return results.slice(0, limit);
 }
@@ -233,6 +241,7 @@ export function formatFileSuggestion(
     slashIdx > 0 ? (fuzzyScore(query, full.slice(slashIdx + 1)) ?? 0) : 0;
   const score = Math.max(pathScore, baseScore, 50);
   return {
+    id: `file:${path}`,
     value: full,
     label: full,
     pathDir: slashIdx > 0 ? full.slice(0, slashIdx + 1) : "",
@@ -248,8 +257,22 @@ export function mergeMixedSuggestions(
   query: string,
   limit = 12,
 ): AtSuggestion[] {
-  const fileItems = fileEntries.map((e) => formatFileSuggestion(e.path, query));
-  const combined = [...fileItems, ...catalogItems];
-  combined.sort((a, b) => b.score - a.score);
+  const byId = new Map<string, AtSuggestion>();
+  for (const item of [
+    ...fileEntries.map((e) => formatFileSuggestion(e.path, query)),
+    ...catalogItems,
+  ]) {
+    const existing = byId.get(item.id);
+    if (!existing || item.score > existing.score) {
+      byId.set(item.id, item);
+    }
+  }
+  const combined = Array.from(byId.values());
+  combined.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.label.localeCompare(b.label) ||
+      a.id.localeCompare(b.id),
+  );
   return combined.slice(0, limit);
 }

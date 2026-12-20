@@ -509,4 +509,101 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(narrowBox!.x).toBeGreaterThanOrEqual(7);
     expect(narrowBox!.x + narrowBox!.width).toBeLessThanOrEqual(500 - 7);
   });
+
+  test("effort flyout repositions live on viewport resize near all edges and cleans up listeners on close", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.addInitScript(() => {
+      let activeResizeListeners = 0;
+      const origAdd = window.addEventListener.bind(window);
+      const origRemove = window.removeEventListener.bind(window);
+      const tracked = new Set<EventListenerOrEventListenerObject>();
+      window.addEventListener = function (
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+      ) {
+        if (type === "resize" && listener && !tracked.has(listener)) {
+          tracked.add(listener);
+          activeResizeListeners += 1;
+        }
+        return origAdd(type, listener as EventListenerOrEventListenerObject, options);
+      } as typeof window.addEventListener;
+      window.removeEventListener = function (
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | EventListenerOptions,
+      ) {
+        if (type === "resize" && listener && tracked.has(listener)) {
+          tracked.delete(listener);
+          activeResizeListeners -= 1;
+        }
+        return origRemove(type, listener as EventListenerOrEventListenerObject, options);
+      } as typeof window.removeEventListener;
+      (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount =
+        () => activeResizeListeners;
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+    await page.getByRole("button", { name: "Hide sidebar" }).click();
+
+    const beforeCount = await page.evaluate(() =>
+      (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount(),
+    );
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    const modelPop = page.locator('[data-session-popup="model"]');
+    const flyout = page.locator("[data-effort-flyout]");
+
+    await modelBtn.click();
+    await expect(modelPop).toBeVisible();
+    await expect(flyout).toBeVisible();
+    await expect(flyout).toHaveAttribute("data-side", "right");
+
+    const openCount = await page.evaluate(() =>
+      (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount(),
+    );
+    expect(openCount).toBeGreaterThan(beforeCount);
+
+    // Shrink width while open -> flyout clamps horizontally within [7, 460 - 7].
+    await page.setViewportSize({ width: 460, height: 800 });
+    await expect
+      .poll(async () => {
+        const box = await flyout.boundingBox();
+        return box ? box.x >= 7 && box.x + box.width <= 460 - 7 : false;
+      })
+      .toBe(true);
+
+    // Shrink height while open -> flyout clamps vertically within viewport.
+    await page.setViewportSize({ width: 460, height: 340 });
+    await expect
+      .poll(async () => {
+        const box = await flyout.boundingBox();
+        return box ? box.y >= 7 && box.y + box.height <= 340 - 6 : false;
+      })
+      .toBe(true);
+
+    // Expand back -> flyout restores to right side without reopening.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(flyout).toHaveAttribute("data-side", "right");
+
+    // Close during resize: close popup inside a resize burst, verify zero errors and listener cleanup.
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("resize"));
+      document.querySelector<HTMLButtonElement>('[data-session-popup="model"] button[title="Close"]')?.click();
+      window.dispatchEvent(new Event("resize"));
+    });
+    await expect(modelPop).toHaveCount(0);
+    await expect(flyout).toHaveCount(0);
+
+    const afterCloseCount = await page.evaluate(() =>
+      (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount(),
+    );
+    expect(afterCloseCount).toBe(beforeCount);
+  });
 });

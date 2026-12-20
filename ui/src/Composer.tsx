@@ -174,6 +174,7 @@ const TEXT_DROP_EXT_RE =
   /\.(?:txt|md|markdown|json|jsonl|toml|yaml|yml|rs|ts|tsx|js|jsx|mjs|cjs|py|sh|zsh|bash|css|html|svg|xml|sql|go|c|h|cc|cpp|java|kt|swift|rb|nix|lock|log|csv)$/i;
 
 type SuggestionItem = {
+  id: string;
   value: string;
   label: string;
   pathDir?: string;
@@ -1053,7 +1054,7 @@ export function Composer(p: {
       parts: parts(),
       images: images(),
     });
-    updateSuggestions([]);
+    dismissSuggestions();
     setReverseSearchQuery("");
     setReverseSearchIdx(0);
     setHistoryNotice(null);
@@ -1306,10 +1307,13 @@ export function Composer(p: {
         sel.anchorNode instanceof HTMLElement
           ? sel.anchorNode
           : sel.anchorNode?.parentElement;
-      if (anchorEl?.closest("[data-composer-code-block], [data-paste-chip]")) {
-        return;
+      if (
+        !anchorEl?.closest(
+          ".chip, [data-composer-code-block], [data-paste-chip]",
+        )
+      ) {
+        range = sel.getRangeAt(0).cloneRange();
       }
-      range = sel.getRangeAt(0).cloneRange();
       bumpCaret((n) => n + 1);
     }
   }
@@ -1439,9 +1443,11 @@ export function Composer(p: {
       }
       if (suggestions().length) {
         e.preventDefault();
-        suggest([]);
+        dismissSuggestions();
         return;
       }
+      invalidatePendingSearch();
+      activeCompletionCtx = null;
       const turn = activeTurn();
       if (turn) {
         const generation =
@@ -1898,7 +1904,7 @@ export function Composer(p: {
       }
     }
 
-    updateSuggestions([]);
+    dismissSuggestions();
     save();
     const ta = blockEl.querySelector<HTMLTextAreaElement>(
       "[data-composer-code-input]",
@@ -1912,33 +1918,66 @@ export function Composer(p: {
     end: number;
     token: string;
   };
-  function findCaretTextToken(): CaretToken | null {
+  function findCaretTextToken(liveOnly = false): CaretToken | null {
     if (!el) return null;
     const sel = getSelection();
-    const r =
-      sel?.rangeCount && el.contains(sel.anchorNode)
-        ? sel.getRangeAt(0)
-        : range && el.contains(range.startContainer)
-          ? range
-          : null;
+    let r: Range | null = null;
+    if (sel && sel.rangeCount > 0) {
+      if (!el.contains(sel.anchorNode) || !el.contains(sel.focusNode)) {
+        return null;
+      }
+      r = sel.getRangeAt(0);
+    } else if (
+      !liveOnly &&
+      range &&
+      range.startContainer.isConnected &&
+      el.contains(range.startContainer) &&
+      el.contains(range.endContainer)
+    ) {
+      r = range;
+    }
     if (!r || !r.collapsed) return null;
+    if (!r.startContainer.isConnected || !el.contains(r.startContainer)) {
+      return null;
+    }
+    const containerEl =
+      r.startContainer instanceof Element
+        ? r.startContainer
+        : r.startContainer.parentElement;
+    if (
+      containerEl?.closest(
+        ".chip, [data-composer-code-block], [data-paste-chip]",
+      )
+    ) {
+      return null;
+    }
     let node: Text | null = null;
     let offset = 0;
     if (r.startContainer.nodeType === Node.TEXT_NODE) {
       node = r.startContainer as Text;
       offset = r.startOffset;
     } else if (r.startContainer instanceof HTMLElement) {
-      const prev =
-        r.startOffset > 0
-          ? r.startContainer.childNodes[r.startOffset - 1]
-          : null;
-      if (prev?.nodeType === Node.TEXT_NODE) {
-        node = prev as Text;
-        offset = node.data.length;
+      if (r.startOffset > 0) {
+        const prev = r.startContainer.childNodes[r.startOffset - 1];
+        if (prev?.nodeType === Node.TEXT_NODE) {
+          node = prev as Text;
+          offset = node.data.length;
+        }
+      } else if (
+        r.startContainer === el &&
+        el.childNodes.length === 1 &&
+        el.childNodes[0]?.nodeType === Node.TEXT_NODE
+      ) {
+        node = el.childNodes[0] as Text;
+        offset = 0;
       }
     }
     if (!node) return null;
-    if (node.parentElement?.closest("[data-composer-code-block], [data-paste-chip]")) {
+    if (
+      node.parentElement?.closest(
+        ".chip, [data-composer-code-block], [data-paste-chip]",
+      )
+    ) {
       return null;
     }
     const data = node.data;
@@ -1982,12 +2021,18 @@ export function Composer(p: {
     setSugPlacement(layout.placement);
     setSugMaxHeight(layout.maxHeight);
   }
-  function updateSuggestions(next: SuggestionItem[]) {
+  function updateSuggestions(
+    next: SuggestionItem[],
+    opts?: { preserveSelection?: boolean },
+  ) {
     const prev = untrack(suggestions);
+    const prevIdx = untrack(sugIdx);
+    const moved = untrack(sugMoved);
     const same =
       prev.length === next.length &&
       prev.every(
         (v, i) =>
+          v.id === next[i].id &&
           v.value === next[i].value &&
           v.description === next[i].description &&
           v.badge === next[i].badge &&
@@ -1995,8 +2040,25 @@ export function Composer(p: {
       );
     if (!same) {
       suggest(next);
-      setSugIdx(0);
-      setSugMoved(false);
+      if (next.length === 0) {
+        setSugIdx(0);
+        setSugMoved(false);
+      } else if (opts?.preserveSelection && moved) {
+        const prevSelected = prev[prevIdx];
+        const nextIdx = prevSelected
+          ? next.findIndex((item) => item.id === prevSelected.id)
+          : -1;
+        if (nextIdx >= 0) {
+          setSugIdx(nextIdx);
+          setSugMoved(true);
+        } else {
+          setSugIdx(0);
+          setSugMoved(false);
+        }
+      } else {
+        setSugIdx(0);
+        setSugMoved(false);
+      }
     }
     if (next.length > 0) {
       updateSuggestionsPlacement();
@@ -2019,17 +2081,53 @@ export function Composer(p: {
     });
   });
   let searchSeq = 0;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeCompletionCtx: {
+    sessionKey: string;
+    mode: "slash" | "typed" | "file_only" | "mixed";
+    token: string;
+  } | null = null;
+  function invalidatePendingSearch() {
+    searchSeq += 1;
+    if (searchTimer !== undefined) {
+      clearTimeout(searchTimer);
+      searchTimer = undefined;
+    }
+  }
+  function dismissSuggestions() {
+    invalidatePendingSearch();
+    activeCompletionCtx = null;
+    updateSuggestions([]);
+  }
+  onCleanup(() => {
+    invalidatePendingSearch();
+    activeCompletionCtx = null;
+  });
   createEffect(() => {
+    const sessionKey = p.view.session_key;
     const text = content();
     caretTick();
     if (suppressSuggest()) {
-      searchSeq += 1;
-      updateSuggestions([]);
+      dismissSuggestions();
       return;
     }
-    if (/^\s*\/\S+$/.test(text) && !el?.querySelector(".chip")) {
+    const tok = findCaretTextToken();
+    if (!tok || !tok.token) {
+      dismissSuggestions();
+      return;
+    }
+    if (
+      /^\s*\/\S+$/.test(text) &&
+      !el?.querySelector(".chip") &&
+      tok.token.startsWith("/")
+    ) {
       const q = text.trim();
-      searchSeq += 1;
+      const sameContext =
+        activeCompletionCtx?.sessionKey === sessionKey &&
+        activeCompletionCtx.mode === "slash" &&
+        activeCompletionCtx.token === tok.token;
+      invalidatePendingSearch();
+      activeCompletionCtx = { sessionKey, mode: "slash", token: tok.token };
       updateSuggestions(
         p.client.boot.slash_commands
           .filter(
@@ -2039,116 +2137,127 @@ export function Composer(p: {
           )
           .slice(0, 7)
           .map((s) => ({
+            id: `slash:${s.canonical}`,
             value: s.canonical,
             label: s.canonical,
             description: s.description || undefined,
             aliases: s.aliases?.length ? s.aliases : undefined,
             category: s.category || undefined,
           })),
+        { preserveSelection: sameContext },
       );
       return;
     }
-    const tok = findCaretTextToken();
-    const word = tok ? tok.token : text.split(/\s/).at(-1) || "";
+    const word = tok.token;
     const parsedAt = parseAtToken(word);
     if (parsedAt) {
-      const seq = ++searchSeq;
+      const sameContext =
+        activeCompletionCtx?.sessionKey === sessionKey &&
+        activeCompletionCtx.mode === parsedAt.mode &&
+        activeCompletionCtx.token === word;
+      invalidatePendingSearch();
+      const seq = searchSeq;
+      activeCompletionCtx = { sessionKey, mode: parsedAt.mode, token: word };
       const catalog = p.view.catalog;
       if (parsedAt.mode === "typed") {
-        updateSuggestions(matchCatalogSuggestions(catalog, parsedAt, 12));
+        updateSuggestions(matchCatalogSuggestions(catalog, parsedAt, 12), {
+          preserveSelection: sameContext,
+        });
         return;
       }
       const catalogItems =
         parsedAt.mode === "mixed"
           ? matchCatalogSuggestions(catalog, parsedAt, 12)
           : [];
-      if (catalogItems.length > 0) {
-        updateSuggestions(catalogItems);
-      }
+      updateSuggestions(catalogItems, { preserveSelection: sameContext });
       const query = parsedAt.query;
       const pm = projectMeta();
-      const timer = setTimeout(
-        () =>
-          void (p.client.isDraft(id)
-            ? call({
-                type: "search_project_files",
-                host_id: pm.hostId,
-                project_path: pm.path,
-                query,
-                limit: 8,
-              })
-            : call({
-                type: "search_session_files",
-                session_key: id,
-                query,
-                limit: 8,
-              })
-          )
-            .then((r) => {
-              if (seq !== searchSeq) return;
-              if (parsedAt.mode === "mixed") {
-                updateSuggestions(
-                  mergeMixedSuggestions(r.entries, catalogItems, query, 12),
-                );
-              } else {
-                updateSuggestions(
-                  r.entries.map((e) => formatFileSuggestion(e.path, query)),
-                );
-              }
+      const timer = setTimeout(() => {
+        searchTimer = undefined;
+        if (seq !== searchSeq || !isMounted) return;
+        void (p.client.isDraft(sessionKey)
+          ? call({
+              type: "search_project_files",
+              host_id: pm.hostId,
+              project_path: pm.path,
+              query,
+              limit: 8,
             })
-            .catch((e) => info(String(e))),
-        40,
-      );
-      onCleanup(() => clearTimeout(timer));
+          : call({
+              type: "search_session_files",
+              session_key: sessionKey,
+              query,
+              limit: 8,
+            })
+        )
+          .then((r) => {
+            if (
+              seq !== searchSeq ||
+              !isMounted ||
+              activeCompletionCtx?.sessionKey !== sessionKey ||
+              activeCompletionCtx.mode !== parsedAt.mode ||
+              activeCompletionCtx.token !== word
+            ) {
+              return;
+            }
+            if (parsedAt.mode === "mixed") {
+              updateSuggestions(
+                mergeMixedSuggestions(r.entries, catalogItems, query, 12),
+                { preserveSelection: true },
+              );
+            } else {
+              updateSuggestions(
+                r.entries.map((e) => formatFileSuggestion(e.path, query)),
+                { preserveSelection: true },
+              );
+            }
+          })
+          .catch((e) => {
+            if (seq !== searchSeq || !isMounted) return;
+            info(String(e));
+          });
+      }, 40);
+      searchTimer = timer;
+      onCleanup(() => {
+        if (searchTimer === timer) searchTimer = undefined;
+        clearTimeout(timer);
+      });
       return;
     }
-    searchSeq += 1;
-    updateSuggestions([]);
+    dismissSuggestions();
   });
   function complete(name: string) {
-    const tok = findCaretTextToken();
-    const replacement = name + " ";
-    if (
-      tok &&
+    const ctx = activeCompletionCtx;
+    const tok = findCaretTextToken(true);
+    const matchesPrefix =
+      !!tok &&
       ((name.startsWith("@") && tok.token.startsWith("@")) ||
-        (name.startsWith("/") && tok.token.startsWith("/")))
-    ) {
-      tok.node.replaceData(tok.start, tok.end - tok.start, replacement);
-      const nextOffset = tok.start + replacement.length;
-      const r = document.createRange();
-      r.setStart(tok.node, nextOffset);
-      r.collapse(true);
-      range = r.cloneRange();
-      save();
-      el.focus();
-      const sel = getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(r);
-      updateSuggestions([]);
+        (name.startsWith("/") && tok.token.startsWith("/")));
+    const matchesContext =
+      !!ctx &&
+      ctx.sessionKey === p.view.session_key &&
+      !!tok &&
+      tok.token === ctx.token &&
+      (ctx.mode === "slash"
+        ? !el?.querySelector(".chip")
+        : parseAtToken(tok.token)?.mode === ctx.mode);
+    if (!tok || !matchesPrefix || !matchesContext) {
+      dismissSuggestions();
       return;
     }
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    let lastText: Text | null = null;
-    while (walker.nextNode()) lastText = walker.currentNode as Text;
-    if (lastText) {
-      let start = lastText.data.length;
-      while (start > 0 && !/\s/.test(lastText.data[start - 1])) start -= 1;
-      lastText.replaceData(start, lastText.data.length - start, replacement);
-      const nextOffset = start + replacement.length;
-      const r = document.createRange();
-      r.setStart(lastText, nextOffset);
-      r.collapse(true);
-      range = r.cloneRange();
-      save();
-      el.focus();
-      const sel = getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(r);
-      updateSuggestions([]);
-      return;
-    }
-    insert(replacement);
-    updateSuggestions([]);
+    const replacement = name + " ";
+    tok.node.replaceData(tok.start, tok.end - tok.start, replacement);
+    const nextOffset = tok.start + replacement.length;
+    const r = document.createRange();
+    r.setStart(tok.node, nextOffset);
+    r.collapse(true);
+    range = r.cloneRange();
+    save();
+    el.focus();
+    const sel = getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(r);
+    dismissSuggestions();
   }
   async function deliverGuiFeedback(rawBody: string): Promise<boolean> {
     if (!p.client.boot.dev_ui_feedback_enabled) {
@@ -3027,7 +3136,10 @@ export function Composer(p: {
             if (sugs.length) {
               e.preventDefault();
               e.stopPropagation();
-              updateSuggestions([]);
+              dismissSuggestions();
+            } else {
+              invalidatePendingSearch();
+              activeCompletionCtx = null;
             }
             return;
           }
