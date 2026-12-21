@@ -31,23 +31,28 @@ use pt_bridge::{
 };
 use pt_client::{
     now_ms, project_subagent_history, reload_status_from_error, reload_status_from_response,
-    reload_status_reloading, scan_scratch_artifacts, start_subscription, ClientError,
-    DaemonClient, PluginHttpResponse, SessionMetadata, SessionSubscriber, SessionSubscriberConfig,
-    ZeroizingToken,
+    reload_status_reloading, reload_status_waiting_for_idle, scan_scratch_artifacts,
+    start_subscription, ClientError, DaemonClient, PluginHttpResponse, SessionMetadata,
+    SessionSubscriber, SessionSubscriberConfig, ZeroizingToken,
 };
 use pt_fleet::{
     expand_tilde_local, get_jj_diff, host_fs_for_host, inspect_local_daemon_presence,
     jj_file_lines, job_is_active, plural, query_live_archive_risk, resolve_local_jj_workspace,
-    terminate_and_verify_daemon,
-    ArchiveDecision, DiscoveredSession, FleetError, HostDaemonPresence, HostFsError,
-    LocalHostProvider, LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider,
-    SshRunner, SystemSshRunner,
+    resolve_polytoken_config_root, terminate_and_verify_daemon, ArchiveDecision, DiscoveredSession,
+    FleetError, HostDaemonPresence, HostFsError, LocalHostProvider, LocalTunnel, SessionRecord,
+    SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
 };
 use pt_wire::{DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1, SyncSummaryV1};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
+
+use crate::config_watch::{
+    AutoReloadCoordinator, ConfigWatcherHandle, ConfigWatcherStatus, EpochVerifyResult,
+    ManagedDaemonInstance, PendingReloadOrigin, QueuedClearOutcome, RetryOutcome,
+    DEFAULT_CONFIG_WATCH_DEBOUNCE, DEFAULT_QUEUED_RELOAD_TIMEOUT,
+};
 
 use crate::evidence::merge_reopened_evidence;
 use crate::prompt_history::{ensure_local_host, PromptHistoryStore};
@@ -98,6 +103,8 @@ pub struct CoreOptions {
     pub polytoken_data_dir_override: Option<PathBuf>,
     pub polytoken_config_dir_override: Option<PathBuf>,
     pub polytoken_bin_override: Option<PathBuf>,
+    pub config_watch_debounce_override: Option<Duration>,
+    pub config_reload_queued_timeout_override: Option<Duration>,
     pub on_desktop_notification: Option<DesktopNotificationHandler>,
     pub on_badge_count_change: Option<BadgeCountHandler>,
 }
@@ -118,6 +125,14 @@ impl std::fmt::Debug for CoreOptions {
             )
             .field("polytoken_bin_override", &self.polytoken_bin_override)
             .field(
+                "config_watch_debounce_override",
+                &self.config_watch_debounce_override,
+            )
+            .field(
+                "config_reload_queued_timeout_override",
+                &self.config_reload_queued_timeout_override,
+            )
+            .field(
                 "on_desktop_notification",
                 &self.on_desktop_notification.is_some(),
             )
@@ -135,6 +150,8 @@ impl Default for CoreOptions {
             polytoken_data_dir_override: None,
             polytoken_config_dir_override: None,
             polytoken_bin_override: None,
+            config_watch_debounce_override: None,
+            config_reload_queued_timeout_override: None,
             on_desktop_notification: None,
             on_badge_count_change: None,
         }
@@ -266,6 +283,7 @@ fn event_session_key(event: &BridgeEvent) -> Option<&str> {
         BridgeEvent::HostsUpdated { .. }
         | BridgeEvent::SessionsUpdated { .. }
         | BridgeEvent::NotificationActivated { .. }
+        | BridgeEvent::ConfigWatcherStatus { .. }
         | BridgeEvent::BridgeLagged => None,
     }
 }
@@ -420,6 +438,8 @@ pub struct Core {
     ssh_watcher: JoinHandle<()>,
     sandbox_task: JoinHandle<()>,
     delta_flush_task: JoinHandle<()>,
+    auto_reload_task: JoinHandle<()>,
+    _config_watcher: Option<ConfigWatcherHandle>,
 }
 
 impl Drop for Core {
@@ -428,6 +448,7 @@ impl Drop for Core {
         self.ssh_watcher.abort();
         self.sandbox_task.abort();
         self.delta_flush_task.abort();
+        self.auto_reload_task.abort();
         if let Ok(mut subscriptions) = self.inner.subscriptions.lock() {
             for (_, entry) in subscriptions.drain() {
                 entry.task.abort();
@@ -495,6 +516,22 @@ impl Core {
             options.polytoken_data_dir_override.as_deref(),
             options.polytoken_config_dir_override.as_deref(),
         );
+        let resolved_watch_config = resolve_polytoken_config_root(
+            options.polytoken_config_dir_override.as_deref(),
+            options.polytoken_data_dir_override.as_deref(),
+        );
+        let initial_watcher_status = match &resolved_watch_config {
+            Some(resolved) => {
+                ConfigWatcherStatus::active(resolved.config_file.to_string_lossy().into_owned())
+            }
+            None => ConfigWatcherStatus::disabled(),
+        };
+        let config_watch_debounce = options
+            .config_watch_debounce_override
+            .unwrap_or(DEFAULT_CONFIG_WATCH_DEBOUNCE);
+        let queued_reload_timeout = options
+            .config_reload_queued_timeout_override
+            .unwrap_or(DEFAULT_QUEUED_RELOAD_TIMEOUT);
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
             dev_ui_feedback_enabled: options.dev_ui_feedback_enabled,
@@ -526,6 +563,8 @@ impl Core {
             subscriptions: StdMutex::new(HashMap::new()),
             reload_states: StdMutex::new(HashMap::new()),
             reload_locks: StdMutex::new(HashMap::new()),
+            auto_reload: AutoReloadCoordinator::new(initial_watcher_status),
+            queued_reload_timeout,
             sandbox: SandboxState::new(sandbox_port),
             external_url_opener: StdMutex::new(None),
             folder_picker_override: StdMutex::new(None),
@@ -537,6 +576,45 @@ impl Core {
             sleep_inhibitor: StdMutex::new(SleepInhibitor::new()),
             external_launcher: StdMutex::new(None),
         });
+        let config_watcher = if let Some(resolved) = resolved_watch_config {
+            let weak_gen = Arc::downgrade(&inner);
+            let weak_status = Arc::downgrade(&inner);
+            let config_path_str = resolved.config_file.to_string_lossy().into_owned();
+            match ConfigWatcherHandle::start(
+                resolved.config_dir,
+                resolved.config_file,
+                config_watch_debounce,
+                move |gen| {
+                    if let Some(inner) = weak_gen.upgrade() {
+                        inner.auto_reload.on_config_generation(gen);
+                    }
+                },
+                move |status| {
+                    if let Some(inner) = weak_status.upgrade() {
+                        inner.auto_reload.set_watcher_status(status.clone());
+                        inner.emit_event(BridgeEvent::ConfigWatcherStatus {
+                            active: status.active,
+                            config_path: status.config_path,
+                            error: status.error,
+                        });
+                    }
+                },
+            ) {
+                Ok(handle) => Some(handle),
+                Err(err_msg) => {
+                    let failed = ConfigWatcherStatus::failed(Some(config_path_str), err_msg);
+                    inner.auto_reload.set_watcher_status(failed.clone());
+                    inner.emit_event(BridgeEvent::ConfigWatcherStatus {
+                        active: failed.active,
+                        config_path: failed.config_path,
+                        error: failed.error,
+                    });
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
             sandbox::SandboxContext {
@@ -552,13 +630,20 @@ impl Core {
         let local_watcher = tokio::spawn(watch_local_fleet(Arc::downgrade(&inner)));
         let ssh_watcher = tokio::spawn(watch_ssh_fleet(Arc::downgrade(&inner)));
         let delta_flush_task = tokio::spawn(Arc::clone(&event_coalescer).run_flush_loop());
+        let auto_reload_task = tokio::spawn(run_auto_reload_scheduler(Arc::downgrade(&inner)));
         Ok(Self {
             inner,
             local_watcher,
             ssh_watcher,
             sandbox_task,
             delta_flush_task,
+            auto_reload_task,
+            _config_watcher: config_watcher,
         })
+    }
+
+    pub fn config_watcher_status(&self) -> ConfigWatcherStatus {
+        self.inner.auto_reload.watcher_status()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
@@ -671,6 +756,8 @@ pub(crate) struct Inner {
     subscriptions: StdMutex<HashMap<String, SubscriptionEntry>>,
     reload_states: StdMutex<HashMap<String, SessionReloadStatus>>,
     reload_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    auto_reload: AutoReloadCoordinator,
+    queued_reload_timeout: Duration,
     sandbox: SandboxState,
     external_url_opener: StdMutex<Option<PathBuf>>,
     folder_picker_override: StdMutex<Option<PathBuf>>,
@@ -708,6 +795,91 @@ impl Inner {
             .entry(session_key.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
+    }
+
+    pub(crate) fn register_managed_local_daemon(
+        &self,
+        discovered: &DiscoveredSession,
+        gen_before_launch: u64,
+        initial_epoch: Option<String>,
+    ) {
+        if discovered.summary.host_id != "local"
+            || discovered.summary.lifecycle != SessionLifecycleState::Live
+            || discovered.summary.activity.discreet_error.is_some()
+        {
+            return;
+        }
+        self.auto_reload.register_managed(
+            discovered.session_key(),
+            discovered.session_id().to_string(),
+            discovered.pid(),
+            discovered.port(),
+            initial_epoch,
+            gen_before_launch,
+        );
+    }
+
+    fn clear_pending_reload_status_on_retire(&self, session_key: &str) {
+        if matches!(
+            self.get_reload_status(session_key).map(|s| s.phase),
+            Some(SessionReloadPhase::Reloading | SessionReloadPhase::WaitingForIdle)
+        ) {
+            self.update_session_reload_status(session_key, None);
+        }
+    }
+
+    pub(crate) fn retire_managed_local_daemon(&self, session_key: &str) {
+        if self.auto_reload.retire_session(session_key) {
+            self.clear_pending_reload_status_on_retire(session_key);
+        }
+    }
+
+    pub(crate) fn retire_managed_local_daemon_if_token(
+        &self,
+        session_key: &str,
+        expected_token: u64,
+    ) {
+        if self.auto_reload.retire_if_token(session_key, expected_token) {
+            self.clear_pending_reload_status_on_retire(session_key);
+        }
+    }
+
+    pub(crate) fn managed_local_instance(&self, session_key: &str) -> Option<ManagedDaemonInstance> {
+        self.auto_reload.get_instance(session_key)
+    }
+
+    fn reconcile_managed_local_daemons(&self, fleet: &FleetState) {
+        let retired = self.auto_reload.reconcile_with(|key, inst| {
+            fleet.sessions.get(key).is_some_and(|rt| {
+                rt.ssh_alias.is_none()
+                    && rt.summary.lifecycle == SessionLifecycleState::Live
+                    && rt.summary.session_id == inst.session_id
+                    && rt.record.as_ref().and_then(|r| r.pid) == inst.pid
+                    && rt.record.as_ref().and_then(|r| r.port) == inst.port
+            })
+        });
+        for key in retired {
+            self.clear_pending_reload_status_on_retire(&key);
+        }
+    }
+
+    pub(crate) fn bind_or_verify_managed_epoch(
+        &self,
+        session_key: &str,
+        expected_token: u64,
+        epoch: &str,
+    ) -> bool {
+        match self
+            .auto_reload
+            .bind_or_verify_epoch(session_key, expected_token, epoch)
+        {
+            EpochVerifyResult::Matched => true,
+            EpochVerifyResult::MismatchedAndRetired => {
+                self.clear_pending_reload_status_on_retire(session_key);
+                false
+            }
+            EpochVerifyResult::StaleOrAbsent => false,
+        }
     }
 
     pub(crate) fn set_persisted_reload_status(
@@ -1362,17 +1534,6 @@ fn runtime_from_ssh(discovered: SshDiscoveredSession) -> SessionRuntime {
     }
 }
 
-fn runtime_from_summary(summary: SessionSummary, session_dir: Option<PathBuf>) -> SessionRuntime {
-    SessionRuntime {
-        summary,
-        session_dir,
-        record: None,
-        token: None,
-        ssh_alias: None,
-        artifacts: Vec::new(),
-    }
-}
-
 fn runtime_from_archived(entry: &ArchivedSessionEntry) -> SessionRuntime {
     SessionRuntime {
         summary: SessionSummary {
@@ -1526,6 +1687,7 @@ async fn poll_single_unsubscribed_session(
     inner: Arc<Inner>,
     runtime: SessionRuntime,
     mut tracker: BackgroundTracker,
+    managed_token: Option<u64>,
 ) -> Option<BackgroundPollOutcome> {
     let session_key = runtime.summary.session_key.clone();
     if runtime.record.as_ref().and_then(|r| r.port).is_none() || runtime.token.is_none() {
@@ -1592,6 +1754,14 @@ async fn poll_single_unsubscribed_session(
     let (Ok(sync), Ok(state)) = (sync_res, state_res) else {
         return None;
     };
+
+    if let Some(expected_token) = managed_token {
+        inner.bind_or_verify_managed_epoch(
+            &runtime.summary.session_key,
+            expected_token,
+            &sync.value.daemon_epoch,
+        );
+    }
 
     let turn_in_flight = state.value.turn_in_flight
         || sync
@@ -1841,7 +2011,7 @@ enum DiscoveryScope {
 }
 
 struct ScopeCommitResult {
-    poll_targets: Vec<(SessionRuntime, BackgroundTracker)>,
+    poll_targets: Vec<(SessionRuntime, BackgroundTracker, Option<u64>)>,
     removed_keys: Vec<String>,
     changed_sessions: bool,
     changed_hosts: bool,
@@ -2003,7 +2173,10 @@ async fn commit_scope_and_collect_polls(
         .unwrap_or_default();
 
     let is_local_scope = matches!(scope, DiscoveryScope::Local { .. });
-    let poll_targets: Vec<(SessionRuntime, BackgroundTracker)> = fleet
+    if matches!(scope, DiscoveryScope::Local { ok: true }) {
+        inner.reconcile_managed_local_daemons(&fleet);
+    }
+    let poll_targets: Vec<(SessionRuntime, BackgroundTracker, Option<u64>)> = fleet
         .order
         .iter()
         .filter(|key| !subscribed_keys.contains(*key))
@@ -2015,8 +2188,20 @@ async fn commit_scope_and_collect_polls(
             if rt.summary.lifecycle != SessionLifecycleState::Live {
                 return None;
             }
+            let managed_token = if rt.ssh_alias.is_none() {
+                inner
+                    .managed_local_instance(key)
+                    .filter(|inst| {
+                        rt.summary.session_id == inst.session_id
+                            && rt.record.as_ref().and_then(|r| r.pid) == inst.pid
+                            && rt.record.as_ref().and_then(|r| r.port) == inst.port
+                    })
+                    .map(|inst| inst.instance_token)
+            } else {
+                None
+            };
             let tracker = fleet.bg_trackers.get(key).cloned().unwrap_or_default();
-            Some((rt.clone(), tracker))
+            Some((rt.clone(), tracker, managed_token))
         })
         .collect();
 
@@ -2031,17 +2216,17 @@ async fn commit_scope_and_collect_polls(
 
 async fn run_polls_and_apply(
     inner: &Arc<Inner>,
-    poll_targets: Vec<(SessionRuntime, BackgroundTracker)>,
+    poll_targets: Vec<(SessionRuntime, BackgroundTracker, Option<u64>)>,
 ) -> bool {
     if poll_targets.is_empty() {
         return false;
     }
     let mut poll_outcomes = Vec::new();
     let mut join_set = JoinSet::new();
-    for (runtime, tracker) in poll_targets {
+    for (runtime, tracker, managed_token) in poll_targets {
         let inner_clone = inner.clone();
         join_set.spawn(async move {
-            poll_single_unsubscribed_session(inner_clone, runtime, tracker).await
+            poll_single_unsubscribed_session(inner_clone, runtime, tracker, managed_token).await
         });
     }
     while let Some(res) = join_set.join_next().await {
@@ -2154,6 +2339,11 @@ async fn refresh_local_fleet(inner: &Arc<Inner>, emit_changes: bool) -> Result<(
         stop_subscription(inner, &key);
     }
     let local_poll_changed = run_polls_and_apply(inner, local_commit.poll_targets).await;
+    if (local_commit.changed_sessions || local_poll_changed)
+        && inner.auto_reload.has_any_active_dirty()
+    {
+        inner.auto_reload.notify_wake();
+    }
     if emit_changes {
         if local_commit.changed_hosts {
             inner.emit_hosts_updated().await;
@@ -2427,16 +2617,97 @@ fn merge_needs_attention(
     http
 }
 
+fn job_status_is_terminal(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "completed"
+            | "succeeded"
+            | "success"
+            | "done"
+            | "failed"
+            | "error"
+            | "errored"
+            | "cancelled"
+            | "canceled"
+            | "killed"
+            | "exited"
+            | "stopped"
+            | "terminated"
+            | "timed_out"
+            | "timeout"
+    )
+}
+
+fn reload_status_queued_timeout() -> SessionReloadStatus {
+    SessionReloadStatus {
+        phase: SessionReloadPhase::NeedsAttention,
+        label: "Config needs attention".to_string(),
+        detail: "Queued config reload could not be confirmed before timing out. Retry manually or save config again."
+            .to_string(),
+        failed: Vec::new(),
+        failed_details: Vec::new(),
+        deferred: false,
+        unknown_fields: Vec::new(),
+        can_retry: true,
+    }
+}
+
+fn reload_status_unreachable_exhausted() -> SessionReloadStatus {
+    SessionReloadStatus {
+        phase: SessionReloadPhase::NeedsAttention,
+        label: "Config needs attention".to_string(),
+        detail: "Automatic config reload could not verify daemon activity after retries. Retry manually."
+            .to_string(),
+        failed: Vec::new(),
+        failed_details: Vec::new(),
+        deferred: false,
+        unknown_fields: Vec::new(),
+        can_retry: true,
+    }
+}
+
+fn reload_status_queued_unconfirmed_exhausted() -> SessionReloadStatus {
+    SessionReloadStatus {
+        phase: SessionReloadPhase::NeedsAttention,
+        label: "Config needs attention".to_string(),
+        detail: "Queued config reload completed without confirming config adoption after retries. Retry manually or save config again."
+            .to_string(),
+        failed: Vec::new(),
+        failed_details: Vec::new(),
+        deferred: false,
+        unknown_fields: Vec::new(),
+        can_retry: true,
+    }
+}
+
 async fn reload_session_daemon(
     inner: &Arc<Inner>,
     session_key: &str,
 ) -> Result<ReloadDaemonResponse, RpcError> {
     let reload_lock = inner.reload_lock_for(session_key);
     let _reload_guard = reload_lock.lock().await;
+    let managed_token = inner
+        .managed_local_instance(session_key)
+        .map(|inst| inst.instance_token);
+    let dirty_gen_at_start = managed_token
+        .and_then(|tok| inner.auto_reload.dirty_generation_for(session_key, tok));
+    if let Some(tok) = managed_token {
+        inner
+            .auto_reload
+            .set_pending_origin(session_key, tok, PendingReloadOrigin::ManualInFlight);
+    }
 
     let connection = match connect_session(inner, session_key).await {
         Ok(conn) => conn,
         Err(err) => {
+            if let Some(tok) = managed_token {
+                if !inner.auto_reload.is_current_token(session_key, tok) {
+                    return Err(err);
+                }
+                inner
+                    .auto_reload
+                    .set_pending_origin(session_key, tok, PendingReloadOrigin::None);
+            }
             inner.update_session_reload_status(
                 session_key,
                 Some(reload_status_from_error(&ClientError::Transport(
@@ -2460,9 +2731,37 @@ async fn reload_session_daemon(
         .map(SessionSubscriber::reload_completed_seq)
         .unwrap_or(0);
 
+    // Revalidate managed instance token after connect_session().await before publishing Reloading.
+    if let Some(tok) = managed_token {
+        if !inner.auto_reload.is_current_token(session_key, tok) {
+            return Err(rpc_error(
+                "session_replaced",
+                "managed session instance was replaced before reload dispatch",
+            ));
+        }
+    }
+
     inner.update_session_reload_status(session_key, Some(reload_status_reloading()));
 
-    match connection.client.reload_daemon().await {
+    let reload_result = connection.client.reload_daemon().await;
+
+    // If this was a managed local instance that was retired or replaced while HTTP was in flight,
+    // discard stale status publication and coordinator origin updates.
+    if let Some(tok) = managed_token {
+        if !inner.auto_reload.is_current_token(session_key, tok) {
+            return match reload_result {
+                Ok(fetched) => Ok(fetched.value),
+                Err(err) => {
+                    let http_status = reload_status_from_error(&err);
+                    let mut rpc_error = client_error_to_rpc(err);
+                    rpc_error.message = http_status.detail;
+                    Err(rpc_error)
+                }
+            };
+        }
+    }
+
+    match reload_result {
         Ok(fetched) => {
             for diagnostic in &fetched.diagnostics {
                 inner.emit_event(BridgeEvent::SessionUnknownWire {
@@ -2486,6 +2785,20 @@ async fn reload_session_daemon(
                 );
 
             let http_status = reload_status_from_response(&fetched.value, &[]);
+            let clean_immediate = !sse_needs_attention
+                && !fetched.value.queued
+                && fetched.value.failed.is_empty()
+                && !fetched.value.plugins_deferred
+                && fetched.value.unknown_fields.is_empty()
+                && fetched.diagnostics.is_empty();
+            let pure_queued_pending = fetched.value.queued
+                && !sse_completed
+                && !sse_needs_attention
+                && fetched.value.failed.is_empty()
+                && !fetched.value.plugins_deferred
+                && fetched.value.unknown_fields.is_empty()
+                && fetched.diagnostics.is_empty();
+
             match (sse_needs_attention, current_sub_status, http_status) {
                 (true, Some(sse_st), Some(http_st))
                     if http_st.phase == SessionReloadPhase::NeedsAttention =>
@@ -2503,6 +2816,36 @@ async fn reload_session_daemon(
                 }
                 (false, _, http_st) => {
                     inner.update_session_reload_status(session_key, http_st);
+                }
+            }
+            if let Some(tok) = managed_token {
+                if clean_immediate {
+                    if let Some(gen) = dirty_gen_at_start {
+                        inner
+                            .auto_reload
+                            .confirm_generation_if_unchanged(session_key, tok, gen);
+                    } else {
+                        inner.auto_reload.set_pending_origin(
+                            session_key,
+                            tok,
+                            PendingReloadOrigin::None,
+                        );
+                    }
+                } else if pure_queued_pending {
+                    inner.auto_reload.set_pending_origin(
+                        session_key,
+                        tok,
+                        PendingReloadOrigin::DaemonQueued {
+                            generation: dirty_gen_at_start,
+                            deadline: tokio::time::Instant::now() + inner.queued_reload_timeout,
+                        },
+                    );
+                } else {
+                    inner.auto_reload.set_pending_origin(
+                        session_key,
+                        tok,
+                        PendingReloadOrigin::None,
+                    );
                 }
             }
             Ok(fetched.value)
@@ -2523,10 +2866,512 @@ async fn reload_session_daemon(
                     Some(SessionReloadPhase::NeedsAttention)
                 );
 
+            let is_already_queued = matches!(
+                &err,
+                ClientError::OperationConflict { code, .. } if code == "reload_already_queued"
+            );
             let http_status = reload_status_from_error(&err);
-            // The caller can display the RPC error independently of the header.
             let mut rpc_error = client_error_to_rpc(err);
             rpc_error.message = http_status.detail.clone();
+            if http_status.phase == SessionReloadPhase::WaitingForIdle
+                && (sse_completed || sse_needs_attention)
+            {
+                inner.set_persisted_reload_status(session_key, current_sub_status);
+                if let Some(tok) = managed_token {
+                    inner.auto_reload.set_pending_origin(
+                        session_key,
+                        tok,
+                        PendingReloadOrigin::None,
+                    );
+                }
+            } else if sse_needs_attention
+                && http_status.phase == SessionReloadPhase::NeedsAttention
+            {
+                let merged = match current_sub_status {
+                    Some(sse_st) => merge_needs_attention(sse_st, http_status),
+                    None => http_status,
+                };
+                inner.update_session_reload_status(session_key, Some(merged));
+                if let Some(tok) = managed_token {
+                    inner.auto_reload.set_pending_origin(
+                        session_key,
+                        tok,
+                        PendingReloadOrigin::None,
+                    );
+                }
+            } else {
+                inner.update_session_reload_status(session_key, Some(http_status));
+                if let Some(tok) = managed_token {
+                    if is_already_queued {
+                        inner.auto_reload.set_pending_origin(
+                            session_key,
+                            tok,
+                            PendingReloadOrigin::DaemonQueued {
+                                generation: dirty_gen_at_start,
+                                deadline: tokio::time::Instant::now() + inner.queued_reload_timeout,
+                            },
+                        );
+                    } else {
+                        inner.auto_reload.set_pending_origin(
+                            session_key,
+                            tok,
+                            PendingReloadOrigin::None,
+                        );
+                    }
+                }
+            }
+            Err(rpc_error)
+        }
+    }
+}
+
+enum AutoReloadProbe {
+    Admitted(Arc<DaemonClient>),
+    Retired,
+    Busy { reasons: Vec<String> },
+    PendingReload,
+    Unreachable,
+}
+
+/// Strictly read-only admission probe (never mutates reload status or coordinator state;
+/// only binds/verifies `daemon_epoch` on the managed instance).
+async fn probe_auto_reload_admission(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    expected_token: u64,
+) -> AutoReloadProbe {
+    let Some(expected) = inner.managed_local_instance(session_key) else {
+        return AutoReloadProbe::Retired;
+    };
+    if expected.instance_token != expected_token {
+        return AutoReloadProbe::Retired;
+    }
+
+    let runtime = {
+        let fleet = inner.fleet.lock().await;
+        fleet.sessions.get(session_key).cloned()
+    };
+    let Some(runtime) = runtime else {
+        return AutoReloadProbe::Retired;
+    };
+    if runtime.ssh_alias.is_some()
+        || runtime.summary.lifecycle != SessionLifecycleState::Live
+        || runtime.summary.session_id != expected.session_id
+        || runtime.record.as_ref().and_then(|r| r.pid) != expected.pid
+        || runtime.record.as_ref().and_then(|r| r.port) != expected.port
+    {
+        return AutoReloadProbe::Retired;
+    }
+
+    // Block automation if another reload is already in flight or daemon-queued (before timeout).
+    match inner.auto_reload.pending_origin(session_key) {
+        PendingReloadOrigin::ManualInFlight => return AutoReloadProbe::PendingReload,
+        PendingReloadOrigin::DaemonQueued { deadline, .. }
+            if tokio::time::Instant::now() < deadline =>
+        {
+            return AutoReloadProbe::PendingReload;
+        }
+        PendingReloadOrigin::None
+        | PendingReloadOrigin::SchedulerHold
+        | PendingReloadOrigin::DaemonQueued { .. } => {}
+    }
+
+    if let Some(status) = inner.get_reload_status(session_key) {
+        match status.phase {
+            SessionReloadPhase::Reloading => return AutoReloadProbe::PendingReload,
+            SessionReloadPhase::WaitingForIdle
+                if !matches!(
+                    inner.auto_reload.pending_origin(session_key),
+                    PendingReloadOrigin::SchedulerHold | PendingReloadOrigin::DaemonQueued { .. }
+                ) =>
+            {
+                return AutoReloadProbe::PendingReload;
+            }
+            _ => {}
+        }
+    }
+
+    let Ok(connection) = connect_runtime(inner, &runtime).await else {
+        return AutoReloadProbe::Unreachable;
+    };
+    let client = connection.client;
+
+    let fetched = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(client.get_sync(), client.get_state(), client.get_jobs())
+    })
+    .await;
+    let Ok((Ok(sync), Ok(state), Ok(jobs))) = fetched else {
+        return AutoReloadProbe::Unreachable;
+    };
+
+    if !inner.bind_or_verify_managed_epoch(session_key, expected_token, &sync.value.daemon_epoch) {
+        return AutoReloadProbe::Retired;
+    }
+
+    // Affirmative evidence of inactivity required: unknown wire diagnostics on sync/state
+    // or unrecognized job statuses block automation.
+    let mut reasons = Vec::new();
+    if !sync.diagnostics.is_empty() || !state.diagnostics.is_empty() {
+        reasons.push("unrecognized daemon activity fields".to_string());
+    }
+
+    let turn_in_flight = state.value.turn_in_flight
+        || sync
+            .value
+            .turn
+            .as_ref()
+            .is_some_and(|t| t.phase != "idle");
+    let mut active_job_count = 0usize;
+    let mut active_service_count = 0usize;
+    let mut unknown_job_status = false;
+    for job in &jobs {
+        if job_is_active(&job.status) {
+            if job.job_kind == "service" {
+                active_service_count += 1;
+            } else {
+                active_job_count += 1;
+            }
+        } else if !job_status_is_terminal(&job.status) {
+            unknown_job_status = true;
+        }
+    }
+    let mut sync_job_count = 0usize;
+    let mut sync_service_count = 0usize;
+    for job in &sync.value.jobs {
+        if job_is_active(&job.status) {
+            if job.kind == "service" {
+                sync_service_count += 1;
+            } else {
+                sync_job_count += 1;
+            }
+        } else if !job_status_is_terminal(&job.status) {
+            unknown_job_status = true;
+        }
+    }
+    active_job_count = active_job_count.max(sync_job_count);
+    active_service_count = active_service_count.max(sync_service_count);
+    let waiting_interrogative =
+        !sync.value.interrogatives.is_empty() || !state.value.pending_interrogatives.is_empty();
+
+    if turn_in_flight {
+        reasons.push("active turn".to_string());
+    }
+    if active_job_count > 0 {
+        reasons.push(format!(
+            "{active_job_count} running job{}",
+            plural(active_job_count)
+        ));
+    }
+    if active_service_count > 0 {
+        reasons.push(format!(
+            "{active_service_count} active service{}",
+            plural(active_service_count)
+        ));
+    }
+    if waiting_interrogative {
+        reasons.push("pending question or approval".to_string());
+    }
+    if unknown_job_status {
+        reasons.push("unrecognized job status".to_string());
+    }
+
+    if !reasons.is_empty() {
+        return AutoReloadProbe::Busy { reasons };
+    }
+
+    AutoReloadProbe::Admitted(client)
+}
+
+fn preserves_existing_needs_attention(inner: &Inner, session_key: &str) -> bool {
+    matches!(
+        inner.get_reload_status(session_key).map(|s| s.phase),
+        Some(SessionReloadPhase::NeedsAttention)
+    )
+}
+
+async fn attempt_auto_reload_for_session(
+    inner: &Arc<Inner>,
+    session_key: &str,
+    expected_token: u64,
+) {
+    // Strictly read-only preflight before taking the per-session reload lock.
+    let Some(inst) = inner.managed_local_instance(session_key) else {
+        return;
+    };
+    if inst.instance_token != expected_token {
+        return;
+    }
+    match inner.auto_reload.pending_origin(session_key) {
+        PendingReloadOrigin::ManualInFlight => return,
+        PendingReloadOrigin::DaemonQueued { deadline, .. }
+            if tokio::time::Instant::now() < deadline =>
+        {
+            return;
+        }
+        PendingReloadOrigin::None
+        | PendingReloadOrigin::SchedulerHold
+        | PendingReloadOrigin::DaemonQueued { .. } => {}
+    }
+
+    let reload_lock = inner.reload_lock_for(session_key);
+    let _reload_guard = reload_lock.lock().await;
+
+    // Re-verify instance identity inside the lock.
+    let Some(inst) = inner.managed_local_instance(session_key) else {
+        return;
+    };
+    if inst.instance_token != expected_token {
+        return;
+    }
+
+    // Reconcile timed-out daemon-queued reloads (even when no subscriber is mounted).
+    if let PendingReloadOrigin::DaemonQueued {
+        generation: queued_gen,
+        deadline,
+    } = inner.auto_reload.pending_origin(session_key)
+    {
+        if tokio::time::Instant::now() < deadline {
+            return;
+        }
+        inner.auto_reload.set_pending_origin(
+            session_key,
+            expected_token,
+            PendingReloadOrigin::None,
+        );
+        if let Some(qgen) = queued_gen {
+            inner
+                .auto_reload
+                .mark_failed_generation(session_key, expected_token, qgen);
+        }
+        if !preserves_existing_needs_attention(inner, session_key) {
+            inner.update_session_reload_status(session_key, Some(reload_status_queued_timeout()));
+        }
+        // If a newer generation (> qgen) is already waiting, fall through and attempt it now!
+        let next_gen = inner
+            .auto_reload
+            .dirty_generation_for(session_key, expected_token);
+        if next_gen.is_none() || next_gen == queued_gen {
+            return;
+        }
+    }
+
+    let Some(gen) = inner
+        .auto_reload
+        .dirty_generation_for(session_key, expected_token)
+    else {
+        return;
+    };
+
+    // Perform full read-only admission probe inside the lock, then apply state transitions under the lock.
+    let client = match probe_auto_reload_admission(inner, session_key, expected_token).await {
+        AutoReloadProbe::Admitted(client) => client,
+        AutoReloadProbe::Retired => {
+            inner.retire_managed_local_daemon_if_token(session_key, expected_token);
+            return;
+        }
+        AutoReloadProbe::PendingReload => return,
+        AutoReloadProbe::Unreachable => {
+            if inner
+                .auto_reload
+                .schedule_transient_retry(session_key, expected_token, gen)
+                == RetryOutcome::Exhausted
+                && !preserves_existing_needs_attention(inner, session_key)
+            {
+                inner.update_session_reload_status(
+                    session_key,
+                    Some(reload_status_unreachable_exhausted()),
+                );
+            }
+            return;
+        }
+        AutoReloadProbe::Busy { reasons } => {
+            if !inner.auto_reload.set_pending_origin(
+                session_key,
+                expected_token,
+                PendingReloadOrigin::SchedulerHold,
+            ) {
+                return;
+            }
+            // Preserve any unresolved NeedsAttention diagnostics rather than overwriting with WaitingForIdle.
+            if !preserves_existing_needs_attention(inner, session_key) {
+                inner.update_session_reload_status(
+                    session_key,
+                    Some(reload_status_waiting_for_idle(format!(
+                        "Config changed; waiting for idle ({}).",
+                        reasons.join(", ")
+                    ))),
+                );
+            }
+            return;
+        }
+    };
+
+    let subscriber = inner
+        .subscriptions
+        .lock()
+        .ok()
+        .and_then(|subs| subs.get(session_key).map(|entry| entry.subscriber.clone()));
+    let event_seq_before = subscriber
+        .as_ref()
+        .map(SessionSubscriber::reload_event_seq)
+        .unwrap_or(0);
+    let completed_seq_before = subscriber
+        .as_ref()
+        .map(SessionSubscriber::reload_completed_seq)
+        .unwrap_or(0);
+
+    if !inner.auto_reload.set_pending_origin(
+        session_key,
+        expected_token,
+        PendingReloadOrigin::None,
+    ) {
+        return;
+    }
+    inner.update_session_reload_status(session_key, Some(reload_status_reloading()));
+
+    let reload_result = client.reload_daemon().await;
+
+    // Validate instance_token before publishing HTTP results or updating coordinator state.
+    if !inner.auto_reload.is_current_token(session_key, expected_token) {
+        return;
+    }
+
+    match reload_result {
+        Ok(fetched) => {
+            for diagnostic in &fetched.diagnostics {
+                inner.emit_event(BridgeEvent::SessionUnknownWire {
+                    session_key: session_key.to_string(),
+                    diagnostic: diagnostic.clone(),
+                });
+            }
+            let sse_events_arrived = subscriber
+                .as_ref()
+                .map(|sub| sub.reload_event_seq() > event_seq_before)
+                .unwrap_or(false);
+            let sse_completed = subscriber
+                .as_ref()
+                .map(|sub| sub.reload_completed_seq() > completed_seq_before)
+                .unwrap_or(false);
+            let current_sub_status = subscriber.as_ref().and_then(SessionSubscriber::reload_status);
+            let sse_needs_attention = sse_events_arrived
+                && matches!(
+                    current_sub_status.as_ref().map(|s| s.phase),
+                    Some(SessionReloadPhase::NeedsAttention)
+                );
+
+            let http_status = reload_status_from_response(&fetched.value, &[]);
+            let is_clean_immediate = !sse_needs_attention
+                && !fetched.value.queued
+                && fetched.value.failed.is_empty()
+                && !fetched.value.plugins_deferred
+                && fetched.value.unknown_fields.is_empty()
+                && fetched.diagnostics.is_empty();
+
+            if is_clean_immediate {
+                inner
+                    .auto_reload
+                    .confirm_generation_if_unchanged(session_key, expected_token, gen);
+                inner.update_session_reload_status(session_key, None);
+                if let Some(sub) = subscriber {
+                    if let Ok(events) = sub.refresh_state().await {
+                        for ev in events {
+                            inner.emit_event(ev);
+                        }
+                    }
+                    if let Ok(events) = sub.refresh_catalog().await {
+                        for ev in events {
+                            inner.emit_event(ev);
+                        }
+                    }
+                }
+            } else {
+                match (sse_needs_attention, current_sub_status, http_status) {
+                    (true, Some(sse_st), Some(http_st))
+                        if http_st.phase == SessionReloadPhase::NeedsAttention =>
+                    {
+                        let merged = merge_needs_attention(sse_st, http_st);
+                        inner.update_session_reload_status(session_key, Some(merged));
+                    }
+                    (true, sse_st, _) => {
+                        inner.set_persisted_reload_status(session_key, sse_st);
+                    }
+                    (false, sse_st, _)
+                        if fetched.value.queued
+                            && fetched.diagnostics.is_empty()
+                            && sse_completed =>
+                    {
+                        inner.set_persisted_reload_status(session_key, sse_st);
+                    }
+                    (false, _, http_st) => {
+                        inner.update_session_reload_status(session_key, http_st);
+                    }
+                }
+
+                let is_pure_queued = fetched.value.queued
+                    && fetched.value.failed.is_empty()
+                    && !fetched.value.plugins_deferred
+                    && fetched.value.unknown_fields.is_empty()
+                    && fetched.diagnostics.is_empty()
+                    && !sse_needs_attention;
+                if is_pure_queued {
+                    if sse_completed {
+                        if inner.auto_reload.schedule_transient_retry(
+                            session_key,
+                            expected_token,
+                            gen,
+                        ) == RetryOutcome::Exhausted
+                            && !preserves_existing_needs_attention(inner, session_key)
+                        {
+                            inner.update_session_reload_status(
+                                session_key,
+                                Some(reload_status_queued_unconfirmed_exhausted()),
+                            );
+                        }
+                    } else {
+                        inner.auto_reload.set_pending_origin(
+                            session_key,
+                            expected_token,
+                            PendingReloadOrigin::DaemonQueued {
+                                generation: Some(gen),
+                                deadline: tokio::time::Instant::now() + inner.queued_reload_timeout,
+                            },
+                        );
+                    }
+                } else {
+                    inner
+                        .auto_reload
+                        .mark_failed_generation(session_key, expected_token, gen);
+                }
+            }
+        }
+        Err(err) => {
+            let sse_events_arrived = subscriber
+                .as_ref()
+                .map(|sub| sub.reload_event_seq() > event_seq_before)
+                .unwrap_or(false);
+            let sse_completed = subscriber
+                .as_ref()
+                .map(|sub| sub.reload_completed_seq() > completed_seq_before)
+                .unwrap_or(false);
+            let current_sub_status = subscriber.as_ref().and_then(SessionSubscriber::reload_status);
+            let sse_needs_attention = sse_events_arrived
+                && matches!(
+                    current_sub_status.as_ref().map(|s| s.phase),
+                    Some(SessionReloadPhase::NeedsAttention)
+                );
+
+            let is_already_queued = matches!(
+                &err,
+                ClientError::OperationConflict { code, .. } if code == "reload_already_queued"
+            );
+            let is_transient = matches!(
+                err,
+                ClientError::Transport(_)
+                    | ClientError::ResyncRequired { .. }
+                    | ClientError::OperationConflict { .. }
+            ) || matches!(err, ClientError::Http { status, .. } if status >= 500);
+
+            let http_status = reload_status_from_error(&err);
             if http_status.phase == SessionReloadPhase::WaitingForIdle
                 && (sse_completed || sse_needs_attention)
             {
@@ -2542,7 +3387,59 @@ async fn reload_session_daemon(
             } else {
                 inner.update_session_reload_status(session_key, Some(http_status));
             }
-            Err(rpc_error)
+
+            if is_already_queued {
+                inner.auto_reload.set_pending_origin(
+                    session_key,
+                    expected_token,
+                    PendingReloadOrigin::DaemonQueued {
+                        generation: Some(gen),
+                        deadline: tokio::time::Instant::now() + inner.queued_reload_timeout,
+                    },
+                );
+            } else if is_transient {
+                inner
+                    .auto_reload
+                    .schedule_transient_retry(session_key, expected_token, gen);
+            } else {
+                inner
+                    .auto_reload
+                    .mark_failed_generation(session_key, expected_token, gen);
+            }
+        }
+    }
+}
+
+async fn run_auto_reload_scheduler(weak: Weak<Inner>) {
+    let Some(wake) = weak.upgrade().map(|inner| inner.auto_reload.wake_handle()) else {
+        return;
+    };
+    loop {
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+        let now = tokio::time::Instant::now();
+        let (due, _, _, _) = inner.auto_reload.collect_due(now);
+        for (session_key, instance_token) in due {
+            attempt_auto_reload_for_session(&inner, &session_key, instance_token).await;
+        }
+        let (_, any_pending_work, earliest_deadline, has_scheduler_hold) =
+            inner.auto_reload.collect_due(tokio::time::Instant::now());
+        drop(inner);
+        if !any_pending_work {
+            wake.notified().await;
+        } else {
+            let sleep_until = match (earliest_deadline, has_scheduler_hold) {
+                (Some(deadline), true) => {
+                    deadline.min(tokio::time::Instant::now() + Duration::from_millis(250))
+                }
+                (Some(deadline), false) => deadline,
+                (None, _) => tokio::time::Instant::now() + Duration::from_millis(250),
+            };
+            tokio::select! {
+                _ = tokio::time::sleep_until(sleep_until) => {}
+                _ = wake.notified() => {}
+            }
         }
     }
 }
@@ -2710,14 +3607,31 @@ async fn start_live_subscription(
                     last_evidence_revision = rev;
                 }
             }
-            if let BridgeEvent::SessionHeaderUpdated { header, .. } = &event {
-                inner.set_persisted_reload_status(&key, header.reload_status.clone());
-            } else if let BridgeEvent::SessionSnapshotReplaced { snapshot, .. } = &event {
-                inner.set_persisted_reload_status(&key, snapshot.header.reload_status.clone());
-            }
+            let cleared_status = match &event {
+                BridgeEvent::SessionHeaderUpdated { header, .. } => {
+                    inner.set_persisted_reload_status(&key, header.reload_status.clone());
+                    header.reload_status.is_none()
+                }
+                BridgeEvent::SessionSnapshotReplaced { snapshot, .. } => {
+                    inner.set_persisted_reload_status(&key, snapshot.header.reload_status.clone());
+                    snapshot.header.reload_status.is_none()
+                }
+                _ => false,
+            };
             inner.emit_event(event);
+            if cleared_status
+                && inner.auto_reload.on_sse_queued_cleared(&key) == QueuedClearOutcome::Exhausted
+            {
+                inner.update_session_reload_status(
+                    &key,
+                    Some(reload_status_queued_unconfirmed_exhausted()),
+                );
+            }
             if changed {
                 inner.emit_sessions_updated().await;
+                if inner.auto_reload.has_any_active_dirty() {
+                    inner.auto_reload.notify_wake();
+                }
             }
         }
     });
@@ -2904,6 +3818,8 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     "Project path must not be empty",
                 ));
             }
+            let gen_before_launch = inner.auto_reload.current_generation();
+            let mut local_managed_discovered: Option<DiscoveredSession> = None;
             let mut runtime = if host_id == "local" {
                 let expanded = expand_tilde_local(trimmed_path);
                 if !expanded.is_dir() {
@@ -2913,7 +3829,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     ));
                 }
                 let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
-                let summary = inner
+                let discovered = inner
                     .local
                     .create_session(
                         &canonical,
@@ -2929,15 +3845,8 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 {
                     let _ = inner.prompt_history.append(&canonical, prompt);
                 }
-                match inner
-                    .local
-                    .discover_session_by_id(&summary.session_id)
-                    .await
-                    .map_err(fleet_error_to_rpc)?
-                {
-                    Some(discovered) => runtime_from_local(discovered),
-                    None => runtime_from_summary(summary, None),
-                }
+                local_managed_discovered = Some(discovered.clone());
+                runtime_from_local(discovered)
             } else if let Some(alias) = host_id.strip_prefix("ssh:") {
                 let config = ssh_config(inner, alias).await?;
                 let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
@@ -3025,6 +3934,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 Some(config_errors.join("; "))
             };
             let session = register_session(inner, runtime).await?;
+            if let Some(discovered) = local_managed_discovered {
+                let initial_epoch = match discovered.daemon_client() {
+                    Ok(client) => tokio::time::timeout(
+                        Duration::from_millis(300),
+                        client.get_sync_summary(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .map(|f| f.value.daemon_epoch),
+                    Err(_) => None,
+                };
+                inner.register_managed_local_daemon(&discovered, gen_before_launch, initial_epoch);
+            }
             if !is_scratch_project(&session.project_path, &session.project_name) {
                 if let Ok(mut store) = inner.store.lock() {
                     let _ = store.record_recent_project(
@@ -3044,21 +3967,22 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             host_id,
             session_id,
         } => {
+            let gen_before_launch = inner.auto_reload.current_generation();
+            let mut local_managed_discovered: Option<DiscoveredSession> = None;
             let runtime = if host_id == "local" {
-                let summary = inner
+                let confirmed_stopped = matches!(
+                    inner.local.discover_session_by_id(&session_id).await,
+                    Ok(Some(d)) if d.summary.lifecycle == SessionLifecycleState::Stopped
+                );
+                let discovered = inner
                     .local
                     .resume_session(&session_id)
                     .await
                     .map_err(fleet_error_to_rpc)?;
-                match inner
-                    .local
-                    .discover_session_by_id(&summary.session_id)
-                    .await
-                    .map_err(fleet_error_to_rpc)?
-                {
-                    Some(discovered) => runtime_from_local(discovered),
-                    None => runtime_from_summary(summary, None),
+                if confirmed_stopped {
+                    local_managed_discovered = Some(discovered.clone());
                 }
+                runtime_from_local(discovered)
             } else if let Some(alias) = host_id.strip_prefix("ssh:") {
                 let config = ssh_config(inner, alias).await?;
                 let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
@@ -3074,6 +3998,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 ));
             };
             let session = register_session(inner, runtime).await?;
+            if let Some(discovered) = local_managed_discovered {
+                let initial_epoch = match discovered.daemon_client() {
+                    Ok(client) => tokio::time::timeout(
+                        Duration::from_millis(300),
+                        client.get_sync_summary(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .map(|f| f.value.daemon_epoch),
+                    Err(_) => None,
+                };
+                inner.register_managed_local_daemon(&discovered, gen_before_launch, initial_epoch);
+            }
             encode(CreateOrResumeSessionResponse {
                 session,
                 config_error: None,
@@ -4565,6 +5503,7 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
         themes: resolved_themes.themes,
         configured_theme_id: resolved_themes.configured_theme_id,
         configured_theme_variant: resolved_themes.configured_theme_variant,
+        config_watcher_status: Some(inner.auto_reload.watcher_status()),
         slash_commands: pt_wire::builtin_slash_commands(),
         tui_actions: pt_wire::builtin_tui_actions(),
         tools: pt_wire::builtin_tools(),
@@ -5003,6 +5942,7 @@ async fn archive_session(
             )
         };
         stop_subscription(inner, session_key);
+        inner.retire_managed_local_daemon(session_key);
         invalidate_local_search_index(inner, session_key).await;
         let pty = Arc::clone(&inner.pty);
         let key_for_pty = session_key.to_string();
@@ -5041,6 +5981,7 @@ async fn archive_session(
         }
     };
     stop_subscription(inner, session_key);
+    inner.retire_managed_local_daemon(session_key);
     invalidate_local_search_index(inner, session_key).await;
     let pty = Arc::clone(&inner.pty);
     let key_for_pty = session_key.to_string();

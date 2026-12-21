@@ -20,6 +20,12 @@ export type RpcEnvelopeResult<T> =
 // 1. BOOTSTRAP, FLEET & SIDEBAR SUMMARIES
 // ============================================================================
 
+export interface ConfigWatcherStatus {
+  active: boolean;
+  config_path?: string | null;
+  error?: string | null;
+}
+
 export interface BootstrapSnapshot {
   app_mode: "desktop" | "headless_dev";
   dev_ui_feedback_enabled: boolean;
@@ -30,6 +36,7 @@ export interface BootstrapSnapshot {
   themes: ThemeCatalogEntry[];
   configured_theme_id?: string | null;
   configured_theme_variant?: string | null;
+  config_watcher_status?: ConfigWatcherStatus | null;
   slash_commands: SlashCommandMeta[];
   tui_actions: TuiActionMeta[];
   tools: ToolMeta[];
@@ -1154,6 +1161,12 @@ export type BridgeEvent =
   | {
       type: "notification_activated";
       session_key: SessionKey;
+    }
+  | {
+      type: "config_watcher_status";
+      active: boolean;
+      config_path?: string | null;
+      error?: string | null;
     }
   | { type: "bridge_lagged" };
 

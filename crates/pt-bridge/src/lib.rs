@@ -111,6 +111,41 @@ pub enum AppMode {
     HeadlessDev,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigWatcherStatus {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ConfigWatcherStatus {
+    pub fn disabled() -> Self {
+        Self {
+            active: false,
+            config_path: None,
+            error: None,
+        }
+    }
+
+    pub fn active(config_path: String) -> Self {
+        Self {
+            active: true,
+            config_path: Some(config_path),
+            error: None,
+        }
+    }
+
+    pub fn failed(config_path: Option<String>, error: String) -> Self {
+        Self {
+            active: false,
+            config_path,
+            error: Some(error),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BootstrapSnapshot {
     pub app_mode: AppMode,
@@ -124,6 +159,8 @@ pub struct BootstrapSnapshot {
     pub configured_theme_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_theme_variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_watcher_status: Option<ConfigWatcherStatus>,
     pub slash_commands: Vec<SlashCommandMeta>,
     pub tui_actions: Vec<TuiActionMeta>,
     pub tools: Vec<ToolMeta>,
@@ -1898,6 +1935,13 @@ pub enum BridgeEvent {
     NotificationActivated {
         session_key: SessionKey,
     },
+    ConfigWatcherStatus {
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     BridgeLagged,
 }
 
@@ -3131,6 +3175,19 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&activated).expect("encodes"),
             activated_json
+        );
+
+        let watcher_status_json = json!({
+            "type": "config_watcher_status",
+            "active": false,
+            "config_path": "/tmp/cfg/config.yaml",
+            "error": "watch limit exceeded"
+        });
+        let watcher_status: BridgeEvent = serde_json::from_value(watcher_status_json.clone())
+            .expect("decodes config_watcher_status");
+        assert_eq!(
+            serde_json::to_value(&watcher_status).expect("encodes"),
+            watcher_status_json
         );
     }
 

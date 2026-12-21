@@ -1,5 +1,6 @@
 import type {
   ClientStoreSnapshot,
+  ConfigWatcherStatus,
   HistoricalSessionEntry,
   HostSummary,
   ProjectCandidateEntry,
@@ -121,6 +122,7 @@ export interface Client {
   ) => Promise<SearchConversationsResponse>;
   resume?: (host_id: string, session_id: string) => Promise<string>;
   hosts?: () => HostSummary[];
+  configWatcherStatus?: () => ConfigWatcherStatus | null;
   configure?: (hosts: SshHostInput[]) => Promise<void>;
   themes?: () => ThemeCatalogEntry[];
   configuredTheme?: () => {

@@ -327,6 +327,7 @@ struct MockHostState {
     fail_next_tunnels: usize,
     fail_next_commands: usize,
     command_delay_ms: u64,
+    new_session_stdout: Option<String>,
 }
 
 /// Deterministic `SshRunner` that keeps remote sessions and credentials in memory and
@@ -388,6 +389,10 @@ impl MockSshRunner {
 
     pub fn set_command_delay_ms(&self, alias: &str, delay_ms: u64) {
         self.with_host(alias, |host| host.command_delay_ms = delay_ms);
+    }
+
+    pub fn set_new_session_stdout(&self, alias: &str, stdout: impl Into<String>) {
+        self.with_host(alias, |host| host.new_session_stdout = Some(stdout.into()));
     }
 
     pub fn remove_session(&self, alias: &str, session_id: &str) {
@@ -585,7 +590,18 @@ impl SshRunner for MockSshRunner {
                     stderr: String::new(),
                 });
             }
-            if command.contains(" new --no-attach") || command.contains(" continue ") {
+            if command.contains(" new --no-attach") {
+                let stdout = host
+                    .new_session_stdout
+                    .clone()
+                    .unwrap_or_else(|| "session_id=000001-mock\nport=4000\n".to_string());
+                return Ok(SshOutput {
+                    status: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                });
+            }
+            if command.contains(" continue ") {
                 return Ok(SshOutput {
                     status: Some(0),
                     stdout: "session_id=000001-mock\nport=4000\n".to_string(),
@@ -731,23 +747,6 @@ fn parse_discovery_blocks(stdout: &str) -> Result<Vec<RemoteBlock>, FleetError> 
     }
     flush(&mut current, &mut blocks);
     Ok(blocks)
-}
-
-fn extract_output_field(text: &str, key: &str) -> Option<String> {
-    for line in text.lines() {
-        if let Some(position) = line.find(key) {
-            let rest = &line[position + key.len()..];
-            let rest = rest.trim_start_matches(['=', ':', ' ', '"']);
-            let value: String = rest
-                .chars()
-                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-                .collect();
-            if !value.is_empty() {
-                return Some(value);
-            }
-        }
-    }
-    None
 }
 
 /// An on-demand local TCP loopback tunnel forwarding to a remote HTTP port over SSH.
@@ -1105,23 +1104,23 @@ impl SshHostProvider {
                 output.stderr.trim()
             )));
         }
-        let session_id = extract_output_field(&output.stdout, "session_id")
-            .or_else(|| extract_output_field(&output.stderr, "session_id"));
+        let session_id = crate::extract_output_field(&output.stdout, "session_id")
+            .or_else(|| crate::extract_output_field(&output.stderr, "session_id"))
+            .ok_or_else(|| {
+                FleetError::Ssh(format!(
+                    "remote new session on {} did not report a session_id",
+                    self.config.alias
+                ))
+            })?;
         let sessions = self.discover_sessions().await?;
-        if let Some(session_id) = session_id {
-            if let Some(session) = sessions
-                .into_iter()
-                .find(|session| session.session_id() == session_id)
-            {
-                return Ok(session);
-            }
-            return Err(FleetError::Timeout(format!(
-                "remote session {session_id} was not discovered"
-            )));
-        }
-        sessions.into_iter().next().ok_or_else(|| {
-            FleetError::Timeout("no remote session appeared after new".to_string())
-        })
+        sessions
+            .into_iter()
+            .find(|session| session.session_id() == session_id)
+            .ok_or_else(|| {
+                FleetError::Timeout(format!(
+                    "remote session {session_id} was not discovered"
+                ))
+            })
     }
 
     pub async fn resume_session(
@@ -1206,5 +1205,40 @@ fn quote_remote_tilde_path(raw: &str) -> String {
         format!("\"$HOME\"/{}", shell_quote(rest))
     } else {
         shell_quote(trimmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_session_fails_loudly_when_remote_output_omits_session_id() {
+        let runner = Arc::new(MockSshRunner::new());
+        runner.add_session(
+            "devbox",
+            MockRemoteSession::new("unrelated-live-sess", "/srv/other", 4123, "tok-other"),
+        );
+        runner.set_new_session_stdout("devbox", "port=4567\n");
+
+        let config = SshHostConfig {
+            alias: "devbox".to_string(),
+            data_path: None,
+            polytoken_bin: None,
+        };
+        let provider = SshHostProvider::new(config, runner);
+        let err = provider
+            .create_session("/srv/app", None, None, None)
+            .await
+            .expect_err("create_session must fail loudly when remote output omits session_id");
+        match err {
+            FleetError::Ssh(msg) => {
+                assert!(
+                    msg.contains("session_id"),
+                    "error message should mention session_id, got: {msg}"
+                );
+            }
+            other => panic!("expected FleetError::Ssh, got: {other:?}"),
+        }
     }
 }

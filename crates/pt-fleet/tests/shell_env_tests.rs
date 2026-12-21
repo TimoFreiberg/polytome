@@ -294,14 +294,14 @@ exec /bin/sh -c "$4" "$5" "$6" "$7" "$8" "$9" "${{10:-}}"
         .create_session(&project_dir, None, None, None)
         .await
         .expect("create_session should succeed");
-    assert_eq!(created.session_id, "sess-new-1");
+    assert_eq!(created.session_id(), "sess-new-1");
 
     // 2. Spawn path: `continue` (`resume_session`)
     let resumed = provider
         .resume_session("sess-resume-2")
         .await
         .expect("resume_session should succeed");
-    assert_eq!(resumed.session_id, "sess-resume-2");
+    assert_eq!(resumed.session_id(), "sess-resume-2");
 
     // 3. Spawn path: `export-session` (`export_session_html`)
     let exported = provider

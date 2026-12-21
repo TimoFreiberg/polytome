@@ -618,6 +618,13 @@ impl LocalHostProvider {
         loop {
             if let Some(discovered) = self.discover_session_by_id(session_id).await? {
                 if discovered.summary.lifecycle == SessionLifecycleState::Live {
+                    if discovered.session_id() != session_id {
+                        return Err(FleetError::Spawn(format!(
+                            "discovered session_id '{}' does not match requested session_id '{}'",
+                            discovered.session_id(),
+                            session_id
+                        )));
+                    }
                     return Ok(discovered);
                 }
             }
@@ -636,13 +643,7 @@ impl LocalHostProvider {
         model: Option<&str>,
         facet: Option<&str>,
         initial_prompt: Option<&str>,
-    ) -> Result<SessionSummary, FleetError> {
-        let before = self
-            .session_dirs()
-            .await
-            .into_iter()
-            .filter_map(|dir| dir.file_name().and_then(|name| name.to_str()).map(str::to_string))
-            .collect::<std::collections::HashSet<_>>();
+    ) -> Result<DiscoveredSession, FleetError> {
         let extra_env = self.resolve_missing_child_env().await?;
         let bin = self.resolved_polytoken_bin();
         let mut command = tokio::process::Command::new(&bin);
@@ -672,35 +673,17 @@ impl LocalHostProvider {
             });
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let session_id = extract_output_value(&stdout, "session_id");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(session_id) = &session_id {
-                if let Some(discovered) = self.discover_session_by_id(session_id).await? {
-                    if discovered.summary.lifecycle == SessionLifecycleState::Live {
-                        return Ok(discovered.summary);
-                    }
-                }
-            } else {
-                let discovered = self.discover_sessions().await?;
-                for session in discovered {
-                    if !before.contains(&session.summary.session_id)
-                        && session.summary.lifecycle == SessionLifecycleState::Live
-                    {
-                        return Ok(session.summary);
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(FleetError::Timeout(
-                    "new session did not become live".to_string(),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let session_id = crate::extract_output_field(&stdout, "session_id").ok_or_else(|| {
+            FleetError::Spawn(format!(
+                "{} new --no-attach did not report a session_id",
+                bin.display()
+            ))
+        })?;
+        self.wait_for_live_session(&session_id, Duration::from_secs(10))
+            .await
     }
 
-    pub async fn resume_session(&self, session_id: &str) -> Result<SessionSummary, FleetError> {
+    pub async fn resume_session(&self, session_id: &str) -> Result<DiscoveredSession, FleetError> {
         let extra_env = self.resolve_missing_child_env().await?;
         let bin = self.resolved_polytoken_bin();
         let mut command = tokio::process::Command::new(&bin);
@@ -719,10 +702,8 @@ impl LocalHostProvider {
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
-        let discovered = self
-            .wait_for_live_session(session_id, Duration::from_secs(10))
-            .await?;
-        Ok(discovered.summary)
+        self.wait_for_live_session(session_id, Duration::from_secs(10))
+            .await
     }
 
     pub async fn export_session_html(
@@ -769,23 +750,6 @@ impl LocalHostProvider {
     }
 }
 
-fn extract_output_value(text: &str, key: &str) -> Option<String> {
-    for line in text.lines() {
-        if let Some(position) = line.find(key) {
-            let rest = &line[position + key.len()..];
-            let rest = rest.trim_start_matches(['=', ':', ' ', '"']);
-            let value: String = rest
-                .chars()
-                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-                .collect();
-            if !value.is_empty() {
-                return Some(value);
-            }
-        }
-    }
-    None
-}
-
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
     let mut haystack_chars = haystack.chars();
     needle
@@ -827,5 +791,237 @@ mod tests {
             OsStr::new("POLYTOKEN_DATA_PATH"),
             Some(OsStr::new("/tmp/iso-data"))
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_session_fails_loudly_when_session_id_missing_even_with_live_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use uuid::Uuid;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = TempDir(
+            std::env::temp_dir().join(format!("pt-fleet-local-create-{}", Uuid::new_v4().simple())),
+        );
+        let data_dir = root.0.join("data");
+        let project_dir = root.0.join("project");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+
+        let token = "test-live-token";
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind health listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        let health_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"status":"ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let write_live_session = |sid: &str| {
+            let sdir = data_dir.join("sessions-v1").join(sid);
+            std::fs::create_dir_all(&sdir).expect("create session dir");
+            let cred_path = sdir.join("credential.json");
+            std::fs::write(
+                &cred_path,
+                serde_json::json!({
+                    "version": 1,
+                    "kind": "polytoken-daemon-credential",
+                    "token": token,
+                })
+                .to_string(),
+            )
+            .expect("write cred");
+            std::fs::write(
+                sdir.join("session.json"),
+                serde_json::json!({
+                    "session_id": sid,
+                    "project_path": project_dir.to_string_lossy(),
+                    "title": format!("Session {sid}"),
+                })
+                .to_string(),
+            )
+            .expect("write session.json");
+            std::fs::write(
+                sdir.join("record.json"),
+                serde_json::json!({
+                    "session_id": sid,
+                    "pid": std::process::id(),
+                    "port": port,
+                    "started_at": "2026-12-20T00:00:00Z",
+                    "project_path": project_dir.to_string_lossy(),
+                    "credential_file_path": cred_path.to_string_lossy(),
+                })
+                .to_string(),
+            )
+            .expect("write record.json");
+        };
+
+        // Pre-existing live session in data_dir.
+        write_live_session("existing-live-sess");
+
+        // Fake polytoken that exits 0 and even creates a new live session dir, but omits session_id from stdout.
+        let fake_missing_bin = root.0.join("polytoken-missing-id");
+        let missing_script = format!(
+            "#!/bin/sh\nset -eu\nSDIR=\"$POLYTOKEN_DATA_PATH/sessions-v1/unreported-new-sess\"\nmkdir -p \"$SDIR\"\nprintf '{{\"version\":1,\"kind\":\"polytoken-daemon-credential\",\"token\":\"{token}\"}}\\n' > \"$SDIR/credential.json\"\nprintf '{{\"session_id\":\"unreported-new-sess\",\"project_path\":\"{proj}\",\"title\":\"Unreported\"}}\\n' > \"$SDIR/session.json\"\nprintf '{{\"session_id\":\"unreported-new-sess\",\"pid\":{pid},\"port\":{port},\"started_at\":\"2026-12-20T00:00:00Z\",\"project_path\":\"{proj}\",\"credential_file_path\":\"'\"$SDIR\"'/credential.json\"}}\\n' > \"$SDIR/record.json\"\necho \"port={port}\"\n",
+            token = token,
+            proj = project_dir.display(),
+            pid = std::process::id(),
+            port = port,
+        );
+        std::fs::write(&fake_missing_bin, missing_script).expect("write fake bin");
+        std::fs::set_permissions(&fake_missing_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bin");
+
+        let provider_missing = LocalHostProvider::new(&data_dir, &fake_missing_bin)
+            .with_data_dir_override(true);
+        let err = provider_missing
+            .create_session(&project_dir, None, None, None)
+            .await
+            .expect_err("create_session must fail loudly when session_id is missing from stdout");
+        match err {
+            FleetError::Spawn(msg) => {
+                assert!(
+                    msg.contains("session_id"),
+                    "error message should mention session_id, got: {msg}"
+                );
+            }
+            other => panic!("expected FleetError::Spawn, got: {other:?}"),
+        }
+
+        // Also verify happy path returns full DiscoveredSession (record + token intact).
+        let fake_ok_bin = root.0.join("polytoken-ok");
+        let ok_script = format!(
+            "#!/bin/sh\nset -eu\nSDIR=\"$POLYTOKEN_DATA_PATH/sessions-v1/reported-new-sess\"\nmkdir -p \"$SDIR\"\nprintf '{{\"version\":1,\"kind\":\"polytoken-daemon-credential\",\"token\":\"{token}\"}}\\n' > \"$SDIR/credential.json\"\nprintf '{{\"session_id\":\"reported-new-sess\",\"project_path\":\"{proj}\",\"title\":\"Reported\"}}\\n' > \"$SDIR/session.json\"\nprintf '{{\"session_id\":\"reported-new-sess\",\"pid\":{pid},\"port\":{port},\"started_at\":\"2026-12-20T00:00:00Z\",\"project_path\":\"{proj}\",\"credential_file_path\":\"'\"$SDIR\"'/credential.json\"}}\\n' > \"$SDIR/record.json\"\necho \"session_id=reported-new-sess\"\n",
+            token = token,
+            proj = project_dir.display(),
+            pid = std::process::id(),
+            port = port,
+        );
+        std::fs::write(&fake_ok_bin, ok_script).expect("write ok bin");
+        std::fs::set_permissions(&fake_ok_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod ok bin");
+
+        let provider_ok = LocalHostProvider::new(&data_dir, &fake_ok_bin)
+            .with_data_dir_override(true);
+        let discovered = provider_ok
+            .create_session(&project_dir, None, None, None)
+            .await
+            .expect("create_session should succeed when session_id is printed");
+        assert_eq!(discovered.session_id(), "reported-new-sess");
+        assert_eq!(discovered.port(), Some(port));
+        assert_eq!(discovered.pid(), Some(std::process::id()));
+        assert_eq!(
+            discovered
+                .record
+                .as_ref()
+                .and_then(|r| r.started_at.as_deref()),
+            Some("2026-12-20T00:00:00Z")
+        );
+        assert!(discovered.token.is_some());
+
+        health_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_session_rejects_mismatched_discovered_session_id() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use uuid::Uuid;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = TempDir(std::env::temp_dir().join(format!(
+            "pt-fleet-local-mismatch-{}",
+            Uuid::new_v4().simple()
+        )));
+        let data_dir = root.0.join("data");
+        let project_dir = root.0.join("project");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+
+        let token = "test-mismatch-token";
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind health listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        let health_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"status":"ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Directory is named `requested-sess`, but record.json and session.json claim `different-sess`.
+        let fake_bin = root.0.join("polytoken-mismatch");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nSDIR=\"$POLYTOKEN_DATA_PATH/sessions-v1/requested-sess\"\nmkdir -p \"$SDIR\"\nprintf '{{\"version\":1,\"kind\":\"polytoken-daemon-credential\",\"token\":\"{token}\"}}\\n' > \"$SDIR/credential.json\"\nprintf '{{\"session_id\":\"different-sess\",\"project_path\":\"{proj}\",\"title\":\"Mismatched\"}}\\n' > \"$SDIR/session.json\"\nprintf '{{\"session_id\":\"different-sess\",\"pid\":{pid},\"port\":{port},\"started_at\":\"2026-12-20T00:00:00Z\",\"project_path\":\"{proj}\",\"credential_file_path\":\"'\"$SDIR\"'/credential.json\"}}\\n' > \"$SDIR/record.json\"\necho \"session_id=requested-sess port={port}\"\n",
+            token = token,
+            proj = project_dir.display(),
+            pid = std::process::id(),
+            port = port,
+        );
+        std::fs::write(&fake_bin, script).expect("write fake bin");
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake bin");
+
+        let provider =
+            LocalHostProvider::new(&data_dir, &fake_bin).with_data_dir_override(true);
+        let err = provider
+            .create_session(&project_dir, None, None, None)
+            .await
+            .expect_err("create_session must reject mismatched record/session ID");
+        match err {
+            FleetError::Spawn(msg) => {
+                assert!(
+                    msg.contains("different-sess") && msg.contains("requested-sess"),
+                    "error message should mention both discovered and requested IDs, got: {msg}"
+                );
+            }
+            other => panic!("expected FleetError::Spawn, got: {other:?}"),
+        }
+
+        health_handle.abort();
     }
 }

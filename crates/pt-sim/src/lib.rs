@@ -827,6 +827,10 @@ pub enum SimReloadBehavior {
     ImmediateOutcome(SimReloadOutcome),
     /// Read a nonsecret `variables.provider` identity from a test-only JSON file on each reload.
     FixtureProvider { path: PathBuf },
+    /// Same as `FixtureProvider`, but reads the fixture file at dispatch start and then sleeps
+    /// `delay_ms` before returning HTTP 200 (used to deterministically exercise config edits
+    /// arriving during an in-flight HTTP reload).
+    DelayedFixtureProvider { path: PathBuf, delay_ms: u64 },
     /// Queued reload: returns HTTP 200 with `queued: true`, emits `reload_queued` SSE, and either
     /// completes automatically after `delay_ms` or waits for `complete_queued_reload()`.
     Queued {
@@ -5710,6 +5714,29 @@ async fn post_reload(State(shared): State<Arc<SimShared>>) -> Response {
                     value.get("variables")?.get("provider")?.as_str().map(str::to_owned)
                 })
                 .filter(|provider| !provider.is_empty());
+            let mut st = shared.state();
+            let outcome = if let Some(provider) = provider {
+                st.fixture_provider = Some(provider);
+                SimReloadOutcome::default()
+            } else {
+                SimReloadOutcome {
+                    failed: vec!["fixture_config".to_string()],
+                    ..SimReloadOutcome::default()
+                }
+            };
+            complete_reload_locked(&mut st, &shared, outcome)
+        }
+        SimReloadBehavior::DelayedFixtureProvider { path, delay_ms } => {
+            // Read the file at dispatch start so a newer edit during `delay_ms` is NOT
+            // accidentally absorbed by the earlier reload!
+            let provider = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|value| {
+                    value.get("variables")?.get("provider")?.as_str().map(str::to_owned)
+                })
+                .filter(|provider| !provider.is_empty());
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             let mut st = shared.state();
             let outcome = if let Some(provider) = provider {
                 st.fixture_provider = Some(provider);

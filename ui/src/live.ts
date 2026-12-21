@@ -4,6 +4,7 @@ import type {
   BootstrapSnapshot,
   BridgeEvent,
   ClientStoreSnapshot,
+  ConfigWatcherStatus,
   ProjectCandidateEntry,
   SessionViewSnapshot,
   SessionSummary,
@@ -725,7 +726,10 @@ export async function live(): Promise<Live> {
     });
   };
   let fleetEventEpoch = 0;
+  const [configWatcherStatus, setConfigWatcherStatus] =
+    createSignal<ConfigWatcherStatus | null>(null);
   let hostsEventEpoch = 0;
+  let configWatcherEventEpoch = 0;
   const inFlightSnapshotBuffers = new Map<
     string,
     Set<BridgeEvent[]>
@@ -907,6 +911,7 @@ export async function live(): Promise<Live> {
         lagNeedsRerun = false;
         const fleetStart = fleetEventEpoch;
         const hostsStart = hostsEventEpoch;
+        const configWatcherStart = configWatcherEventEpoch;
         const target = active();
         const targetGen = generation;
 
@@ -929,6 +934,9 @@ export async function live(): Promise<Live> {
             }
             if (hostsEventEpoch === hostsStart) {
               update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+            }
+            if (configWatcherEventEpoch === configWatcherStart) {
+              setConfigWatcherStatus(res.config_watcher_status ?? null);
             }
           });
           notifyArchiveSettled(settled);
@@ -985,6 +993,15 @@ export async function live(): Promise<Live> {
     if (e.type === "hosts_updated") {
       hostsEventEpoch += 1;
       update("hosts", reconcile(e.hosts ?? [], { key: "host_id" }));
+      return;
+    }
+    if (e.type === "config_watcher_status") {
+      configWatcherEventEpoch += 1;
+      setConfigWatcherStatus({
+        active: e.active,
+        config_path: e.config_path ?? null,
+        error: e.error ?? null,
+      });
       return;
     }
     if (e.type === "sessions_updated") {
@@ -1063,6 +1080,7 @@ export async function live(): Promise<Live> {
   update("sessions", bootFleet.sessions);
   update("archive", bootFleet.archive);
   update("hosts", boot.hosts ?? []);
+  setConfigWatcherStatus(boot.config_watcher_status ?? null);
   hydrateClientStore(boot.client_store);
   refreshUnsentDraftFlags();
   setKeySync((overrides) => {
@@ -1731,6 +1749,7 @@ export async function live(): Promise<Live> {
         attachments: [],
       })),
     hosts: () => rows.hosts,
+    configWatcherStatus,
     themes: () => boot.themes ?? [],
     configuredTheme: () => {
       const v = (boot.configured_theme_variant || "auto").toLowerCase();

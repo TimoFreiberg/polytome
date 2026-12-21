@@ -585,6 +585,29 @@ export function Shell(p: {
   const [workbenchLayout, setWorkbenchLayout] =
     createSignal<WorkbenchLayout>("hidden");
   const [draggingLeftResize, setDraggingLeftResize] = createSignal(false);
+  const [dismissedWatcherErrorKey, setDismissedWatcherErrorKey] = createSignal<
+    string | null
+  >(null);
+  const [watcherDetailsOpen, setWatcherDetailsOpen] = createSignal(false);
+  const visibleWatcherError = createMemo(() => {
+    const status = p.client.configWatcherStatus?.();
+    if (!status || status.active || !status.error) return null;
+    const configPath = status.config_path ?? null;
+    const key = `${configPath ?? ""}\0${status.error}`;
+    if (dismissedWatcherErrorKey() === key) return null;
+    return {
+      key,
+      configPath,
+      error: status.error,
+    };
+  });
+  createEffect(() => {
+    const status = p.client.configWatcherStatus?.();
+    if (!status || status.active || !status.error) {
+      setDismissedWatcherErrorKey(null);
+      setWatcherDetailsOpen(false);
+    }
+  });
   let shellEl: HTMLDivElement | undefined;
   let sidebarEl: HTMLElement | undefined;
   let stopLeftResizeDrag: (() => void) | undefined;
@@ -3214,6 +3237,55 @@ export function Shell(p: {
               }}
             </For>
           </div>
+          <Show when={visibleWatcherError()}>
+            {(err) => (
+              <div
+                class="sidebar-watcher-notice"
+                role="status"
+                data-config-watcher-notice
+              >
+                <div class="sidebar-watcher-notice-row">
+                  <CircleAlert class="sidebar-watcher-notice-icon" />
+                  <div class="sidebar-watcher-notice-body">
+                    <div class="sidebar-watcher-notice-title">
+                      Config watch paused
+                    </div>
+                    <div class="sidebar-watcher-notice-sub">
+                      Manual <code>/daemon-reload</code> still works.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="sidebar-watcher-notice-close"
+                    title="Dismiss"
+                    aria-label="Dismiss config watch notice"
+                    onClick={() => {
+                      setDismissedWatcherErrorKey(err().key);
+                      setWatcherDetailsOpen(false);
+                    }}
+                  >
+                    <X />
+                  </button>
+                </div>
+                <Show when={watcherDetailsOpen()}>
+                  <div class="sidebar-watcher-notice-details">
+                    {err().configPath
+                      ? `${err().configPath}: ${err().error}`
+                      : err().error}
+                  </div>
+                </Show>
+                <div class="sidebar-watcher-notice-actions">
+                  <button
+                    type="button"
+                    class="sidebar-watcher-notice-link"
+                    onClick={() => setWatcherDetailsOpen((open) => !open)}
+                  >
+                    {watcherDetailsOpen() ? "Hide details" : "Details"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </Show>
           <div class="row sidebar-footer">
             <button
               title="Archive"
