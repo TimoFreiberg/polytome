@@ -100,10 +100,63 @@ enum TranscriptSlot {
     Unknown(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DraftEntry {
-    Prose(usize),
-    Group(usize),
+#[derive(Debug, Clone)]
+enum StepBlock {
+    Text(String),
+    Tool(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct CommittedStep {
+    blocks: Vec<StepBlock>,
+}
+
+#[derive(Debug, Clone)]
+enum LiveSegmentBlock {
+    Text {
+        block_index: Option<u32>,
+        text: String,
+        open: bool,
+    },
+    Tool(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct LiveSegment {
+    blocks: Vec<LiveSegmentBlock>,
+    anchor: Option<u64>,
+    has_tools: bool,
+    closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LiveFloor {
+    #[default]
+    Uninitialized,
+    FromStart,
+    After(Option<u64>),
+}
+
+#[derive(Debug, Clone, Default)]
+struct LiveOverlay {
+    segments: Vec<LiveSegment>,
+    floor: LiveFloor,
+}
+
+#[derive(Debug, Clone)]
+struct StoredTool {
+    detail: ToolInvocationDetail,
+    committed_input: Option<(serde_json::Value, bool)>,
+    live_input: Option<(serde_json::Value, bool)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StoredToolResult {
+    content: Option<String>,
+    content_from_committed: bool,
+    content_truncated: bool,
+    is_error: Option<bool>,
+    is_error_from_committed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -112,23 +165,14 @@ struct TurnTracker {
     prompt_id: Option<String>,
     generation: Option<u64>,
     user_prompt: Option<UserPromptSummary>,
-    entries: Vec<DraftEntry>,
-    prose: Vec<String>,
-    prose_steps: Vec<u32>,
-    next_message_step: u32,
-    live_message_step: Option<u32>,
-    groups: Vec<DeterministicActivityGroup>,
-    history_prose_originals: HashMap<usize, String>,
-    sealed_history_prose: HashSet<usize>,
-    adopted_history_prose: HashSet<usize>,
-    seen_assistant_raw_indices: HashSet<u64>,
-    open_text_blocks: HashMap<u32, usize>,
-    speculative_text_blocks: HashMap<u32, (usize, String)>,
+    committed: BTreeMap<u64, CommittedStep>,
+    live: LiveOverlay,
+    tools: HashMap<String, StoredTool>,
+    tool_results: HashMap<String, StoredToolResult>,
+    tool_started_ms: HashMap<String, i64>,
     active_thinking: Option<String>,
     active_thinking_block: Option<u32>,
-    tool_locations: HashMap<String, (usize, usize)>,
-    tool_results: HashMap<String, (Option<String>, bool)>,
-    tool_started_ms: HashMap<String, i64>,
+    active_thinking_bindable: bool,
     started_at_ms: Option<i64>,
     last_activity_ms: Option<i64>,
     last_assistant_emitted_ms: Option<i64>,
@@ -146,23 +190,14 @@ impl TurnTracker {
             prompt_id: None,
             generation: None,
             user_prompt: None,
-            entries: Vec::new(),
-            prose: Vec::new(),
-            prose_steps: Vec::new(),
-            next_message_step: 1,
-            live_message_step: None,
-            groups: Vec::new(),
-            history_prose_originals: HashMap::new(),
-            sealed_history_prose: HashSet::new(),
-            adopted_history_prose: HashSet::new(),
-            seen_assistant_raw_indices: HashSet::new(),
-            open_text_blocks: HashMap::new(),
-            speculative_text_blocks: HashMap::new(),
-            active_thinking: None,
-            active_thinking_block: None,
-            tool_locations: HashMap::new(),
+            committed: BTreeMap::new(),
+            live: LiveOverlay::default(),
+            tools: HashMap::new(),
             tool_results: HashMap::new(),
             tool_started_ms: HashMap::new(),
+            active_thinking: None,
+            active_thinking_block: None,
+            active_thinking_bindable: false,
             started_at_ms: started_ms,
             last_activity_ms: None,
             last_assistant_emitted_ms: None,
@@ -176,47 +211,59 @@ impl TurnTracker {
         }
     }
 
-    fn alloc_step(&mut self) -> u32 {
-        let step = self.next_message_step;
-        self.next_message_step = self.next_message_step.saturating_add(1);
-        step
-    }
-
-    fn current_or_new_live_step(&mut self) -> u32 {
-        if let Some(step) = self.live_message_step {
-            step
-        } else {
-            let step = self.alloc_step();
-            self.live_message_step = Some(step);
-            step
+    fn mark_observed_from_start(&mut self) {
+        if self.live.floor == LiveFloor::Uninitialized
+            && self.committed.is_empty()
+            && self.live.segments.is_empty()
+        {
+            self.live.floor = LiveFloor::FromStart;
         }
     }
 
-    fn seal_all_history_prose(&mut self) {
-        self.sealed_history_prose
-            .extend(self.history_prose_originals.keys().copied());
+    fn close_all_open_text_blocks(&mut self) {
+        for seg in &mut self.live.segments {
+            for block in &mut seg.blocks {
+                if let LiveSegmentBlock::Text { open, .. } = block {
+                    *open = false;
+                }
+            }
+        }
     }
 
-    fn flush_all_open_text_blocks(&mut self) {
-        let spec_keys: Vec<u32> = self.speculative_text_blocks.keys().copied().collect();
-        for block_idx in spec_keys {
-            self.close_text_block(block_idx);
-        }
-        let open_keys: Vec<u32> = self.open_text_blocks.keys().copied().collect();
-        for block_idx in open_keys {
-            self.close_text_block(block_idx);
+    fn invalidate_seeded_continuations(&mut self) {
+        self.active_thinking_bindable = false;
+        for seg in &mut self.live.segments {
+            for block in &mut seg.blocks {
+                if let LiveSegmentBlock::Text {
+                    block_index: None,
+                    open,
+                    ..
+                } = block
+                {
+                    *open = false;
+                }
+            }
         }
     }
 
     fn begin_live_message(&mut self) {
-        self.flush_all_open_text_blocks();
-        let step = self.alloc_step();
-        self.live_message_step = Some(step);
+        self.close_all_open_text_blocks();
+        self.invalidate_seeded_continuations();
+        if let Some(last) = self.live.segments.last_mut() {
+            if last.has_tools {
+                last.closed = true;
+            }
+        }
     }
 
     fn end_live_message(&mut self) {
-        self.flush_all_open_text_blocks();
-        self.live_message_step = None;
+        self.close_all_open_text_blocks();
+        self.invalidate_seeded_continuations();
+        if let Some(last) = self.live.segments.last_mut() {
+            if last.has_tools {
+                last.closed = true;
+            }
+        }
     }
 
     fn touch_activity(&mut self, at_ms: Option<i64>) {
@@ -228,12 +275,14 @@ impl TurnTracker {
     fn clear_active_thinking(&mut self) {
         self.active_thinking = None;
         self.active_thinking_block = None;
+        self.active_thinking_bindable = false;
     }
 
-    fn set_active_thinking(&mut self, text: &str) {
+    fn set_active_thinking(&mut self, text: &str, bindable: bool) {
         if !text.trim().is_empty() {
             self.active_thinking = Some(text.to_string());
             self.active_thinking_block = None;
+            self.active_thinking_bindable = bindable;
         }
     }
 
@@ -241,7 +290,7 @@ impl TurnTracker {
         if self.has_outcome || self.inferred_outcome {
             return false;
         }
-        self.flush_all_open_text_blocks();
+        self.close_all_open_text_blocks();
         self.clear_active_thinking();
         let elapsed_end = self.ended_at_ms.or(self.last_activity_ms);
         let duration_ms = self.duration_ms(elapsed_end);
@@ -289,202 +338,402 @@ impl TurnTracker {
         }
     }
 
+    fn committed_raw_index_for_call_id(&self, call_id: &str) -> Option<u64> {
+        self.committed.iter().find_map(|(&raw_index, step)| {
+            step.blocks
+                .iter()
+                .any(|block| matches!(block, StepBlock::Tool(id) if id == call_id))
+                .then_some(raw_index)
+        })
+    }
+
+    fn ensure_open_tail_segment(&mut self) -> &mut LiveSegment {
+        if self.live.floor == LiveFloor::Uninitialized {
+            self.live.floor = LiveFloor::After(self.committed.keys().next_back().copied());
+        }
+        if self
+            .live
+            .segments
+            .last()
+            .is_none_or(|seg| seg.has_tools || seg.anchor.is_some())
+        {
+            self.live.segments.push(LiveSegment::default());
+        }
+        self.live
+            .segments
+            .last_mut()
+            .expect("tail segment was just pushed")
+    }
+
     fn append_text_delta(&mut self, block_index: u32, text: &str) -> bool {
         if !text.is_empty() {
             self.clear_active_thinking();
         }
-        if let Some(&prose_index) = self.open_text_blocks.get(&block_index) {
-            if let Some(prose) = self.prose.get_mut(prose_index) {
-                prose.push_str(text);
-            }
+        let seg = self.ensure_open_tail_segment();
+        if let Some(LiveSegmentBlock::Text { text: buf, .. }) =
+            seg.blocks.iter_mut().rev().find(|block| {
+                matches!(
+                    block,
+                    LiveSegmentBlock::Text {
+                        block_index: Some(idx),
+                        open: true,
+                        ..
+                    } if *idx == block_index
+                )
+            })
+        {
+            buf.push_str(text);
             return !text.is_empty();
         }
-        if let Some((adopted_idx, mut buf)) = self.speculative_text_blocks.remove(&block_index) {
+        // Bind a trailing open seeded block from sync.active_blocks to the first live delta.
+        if let Some(LiveSegmentBlock::Text {
+            block_index: idx @ None,
+            text: buf,
+            open: true,
+        }) = seg.blocks.last_mut()
+        {
+            *idx = Some(block_index);
             buf.push_str(text);
-            let still_matches = self
-                .history_prose_originals
-                .get(&adopted_idx)
-                .is_some_and(|orig| orig.starts_with(buf.as_str()));
-            if still_matches {
-                self.speculative_text_blocks
-                    .insert(block_index, (adopted_idx, buf));
-                return !text.is_empty();
-            }
-            // Diverged from the earlier history block: leave the history slot untouched
-            // and materialize a brand-new prose slot at the end of the turn!
-            self.adopted_history_prose.remove(&adopted_idx);
-            let step = self.current_or_new_live_step();
-            let prose_index = self.prose.len();
-            self.prose.push(buf);
-            self.prose_steps.push(step);
-            self.entries.push(DraftEntry::Prose(prose_index));
-            self.open_text_blocks.insert(block_index, prose_index);
-            return true;
+            return !text.is_empty();
         }
         if text.is_empty() {
             return false;
         }
-        // Only unsealed history prose slots (not followed by a tool call or MessageStart)
-        // may be speculatively matched against delayed daemon_stream replay deltas,
-        // without mutating the history slot in place.
-        let adopted = (0..self.prose.len()).find(|index| {
-            !self.sealed_history_prose.contains(index)
-                && !self.adopted_history_prose.contains(index)
-                && self
-                    .history_prose_originals
-                    .get(index)
-                    .is_some_and(|original| original.starts_with(text))
+        seg.blocks.push(LiveSegmentBlock::Text {
+            block_index: Some(block_index),
+            text: text.to_string(),
+            open: true,
         });
-        if let Some(prose_index) = adopted {
-            self.adopted_history_prose.insert(prose_index);
-            self.speculative_text_blocks
-                .insert(block_index, (prose_index, text.to_string()));
-            return true;
-        }
-        let step = self.current_or_new_live_step();
-        let prose_index = self.prose.len();
-        self.prose.push(text.to_string());
-        self.prose_steps.push(step);
-        self.entries.push(DraftEntry::Prose(prose_index));
-        self.open_text_blocks.insert(block_index, prose_index);
         true
     }
 
     fn close_text_block(&mut self, block_index: u32) {
-        if let Some((adopted_idx, buf)) = self.speculative_text_blocks.remove(&block_index) {
-            let exact_match = self
-                .history_prose_originals
-                .get(&adopted_idx)
-                .is_some_and(|orig| orig == &buf);
-            if !exact_match && !buf.is_empty() {
-                self.adopted_history_prose.remove(&adopted_idx);
-                let step = self.current_or_new_live_step();
-                let prose_index = self.prose.len();
-                self.prose.push(buf);
-                self.prose_steps.push(step);
-                self.entries.push(DraftEntry::Prose(prose_index));
-            }
-            return;
-        }
-        let _ = self.open_text_blocks.remove(&block_index);
-    }
-
-    fn push_history_prose_with_step(&mut self, text: &str, step: u32) -> Option<usize> {
-        if text.is_empty() {
-            return None;
-        }
-        self.clear_active_thinking();
-        let prose_index = self.prose.len();
-        self.prose.push(text.to_string());
-        self.prose_steps.push(step);
-        self.entries.push(DraftEntry::Prose(prose_index));
-        self.history_prose_originals
-            .insert(prose_index, text.to_string());
-        Some(prose_index)
-    }
-
-    fn push_static_prose(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.clear_active_thinking();
-        let step = self.current_or_new_live_step();
-        let prose_index = self.prose.len();
-        self.prose.push(text.to_string());
-        self.prose_steps.push(step);
-        self.entries.push(DraftEntry::Prose(prose_index));
-    }
-
-    fn push_tool_detail(&mut self, mut detail: ToolInvocationDetail) {
-        self.clear_active_thinking();
-        if let Some((content, is_error)) = self.tool_results.get(&detail.tool_use_id).cloned() {
-            apply_result_to_detail(&mut detail, content, is_error);
-        }
-        if let Some(&(group_index, item_index)) = self.tool_locations.get(&detail.tool_use_id) {
-            if let Some(group) = self.groups.get_mut(group_index) {
-                if let Some(item) = group.items.get_mut(item_index) {
-                    *item = detail;
+        if let Some(seg) = self.live.segments.last_mut() {
+            if !seg.has_tools && seg.anchor.is_none() {
+                for block in seg.blocks.iter_mut().rev() {
+                    if let LiveSegmentBlock::Text {
+                        block_index: Some(idx),
+                        open,
+                        ..
+                    } = block
+                    {
+                        if *idx == block_index && *open {
+                            *open = false;
+                            return;
+                        }
+                    }
                 }
-                refresh_group(group);
+                if let Some(LiveSegmentBlock::Text {
+                    block_index: None,
+                    open,
+                    ..
+                }) = seg.blocks.last_mut()
+                {
+                    if *open {
+                        *open = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_stored_result_to_detail(detail: &mut ToolInvocationDetail, stored: &StoredToolResult) {
+        detail.status = if stored.is_error == Some(true) {
+            ToolInvocationStatus::Error
+        } else {
+            ToolInvocationStatus::Ok
+        };
+        if stored.content.is_some() {
+            detail.output_text = stored.content.clone();
+        }
+    }
+
+    fn upsert_tool_detail(
+        &mut self,
+        mut detail: ToolInvocationDetail,
+        from_committed: bool,
+        input_truncated: bool,
+    ) {
+        if let Some(stored_res) = self.tool_results.get(&detail.tool_use_id) {
+            Self::apply_stored_result_to_detail(&mut detail, stored_res);
+        }
+        if let Some(stored) = self.tools.get_mut(&detail.tool_use_id) {
+            let existing = &mut stored.detail;
+            if existing.tool_name.is_empty() || (from_committed && !detail.tool_name.is_empty()) {
+                existing.tool_name = detail.tool_name;
+            }
+            if from_committed {
+                update_source_tool_input(
+                    &mut stored.committed_input,
+                    detail.input_json,
+                    input_truncated,
+                );
+            } else {
+                update_source_tool_input(
+                    &mut stored.live_input,
+                    detail.input_json,
+                    input_truncated,
+                );
+            }
+            existing.input_json = resolve_merged_tool_input(
+                stored.committed_input.as_ref(),
+                stored.live_input.as_ref(),
+            );
+            existing.category = categorize_tool(&existing.tool_name, &existing.input_json);
+            existing.summary_label =
+                item_summary_label(existing.category, &existing.tool_name, &existing.input_json);
+
+            if let Some(stored_res) = self.tool_results.get(&existing.tool_use_id) {
+                Self::apply_stored_result_to_detail(existing, stored_res);
+            } else if existing.status == ToolInvocationStatus::Running
+                && detail.status != ToolInvocationStatus::Running
+            {
+                existing.status = detail.status;
+            }
+            if existing.duration_ms.is_none() && detail.duration_ms.is_some() {
+                existing.duration_ms = detail.duration_ms;
+            }
+            if existing.diff_preview.is_none() && detail.diff_preview.is_some() {
+                existing.diff_preview = detail.diff_preview;
+            }
+            if existing.images.is_none() && detail.images.is_some() {
+                existing.images = detail.images;
+            }
+            if existing.promoted_job_handle.is_none() && detail.promoted_job_handle.is_some() {
+                existing.promoted_job_handle = detail.promoted_job_handle;
             }
             return;
         }
         let call_id = detail.tool_use_id.clone();
-        let category = detail.category;
-        let trailing_group = self
-            .entries
-            .iter()
-            .rev()
-            .find_map(|entry| match *entry {
-                DraftEntry::Group(group_index) => Some(Some(group_index)),
-                DraftEntry::Prose(prose_index) => {
-                    if self.prose.get(prose_index).is_some_and(|s| !s.is_empty()) {
-                        Some(None)
-                    } else {
-                        None
+        let initial_slot = (!detail.input_json.is_null())
+            .then(|| (detail.input_json.clone(), input_truncated));
+        let (committed_input, live_input) = if from_committed {
+            (initial_slot, None)
+        } else {
+            (None, initial_slot)
+        };
+        self.tools.insert(
+            call_id,
+            StoredTool {
+                detail,
+                committed_input,
+                live_input,
+            },
+        );
+    }
+
+    fn record_live_tool_call(
+        &mut self,
+        detail: ToolInvocationDetail,
+        raw_history_index: Option<u64>,
+        input_truncated: bool,
+    ) {
+        self.clear_active_thinking();
+        let call_id = detail.tool_use_id.clone();
+        self.upsert_tool_detail(detail, false, input_truncated);
+        let anchor = raw_history_index.or_else(|| self.committed_raw_index_for_call_id(&call_id));
+        if let Some(a) = anchor {
+            if let Some(last) = self.live.segments.last_mut() {
+                if last.anchor == Some(a) {
+                    if !last
+                        .blocks
+                        .iter()
+                        .any(|b| matches!(b, LiveSegmentBlock::Tool(id) if id == &call_id))
+                    {
+                        last.blocks.push(LiveSegmentBlock::Tool(call_id));
+                    }
+                    last.has_tools = true;
+                    return;
+                }
+            }
+        }
+        if let Some(last) = self.live.segments.last_mut() {
+            if !last.has_tools && last.anchor.is_none() {
+                for block in &mut last.blocks {
+                    if let LiveSegmentBlock::Text { open, .. } = block {
+                        *open = false;
                     }
                 }
-            })
-            .flatten();
-        if let Some(group_index) = trailing_group {
-            let item_index = self.groups[group_index].items.len();
-            self.groups[group_index].items.push(detail);
-            refresh_group(&mut self.groups[group_index]);
-            self.tool_locations.insert(call_id, (group_index, item_index));
-            return;
+                last.blocks.push(LiveSegmentBlock::Tool(call_id));
+                last.has_tools = true;
+                last.anchor = anchor;
+                last.closed = false;
+                return;
+            }
+            if anchor.is_none() && last.has_tools && last.anchor.is_none() && !last.closed {
+                if !last
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b, LiveSegmentBlock::Tool(id) if id == &call_id))
+                {
+                    last.blocks.push(LiveSegmentBlock::Tool(call_id));
+                }
+                return;
+            }
         }
-        let group_index = self.groups.len();
-        let mut group = DeterministicActivityGroup {
-            group_id: format!("grp-{}-{group_index}", self.turn_id),
-            kind: category,
-            label: String::new(),
-            metric: None,
-            in_progress: false,
-            items: vec![detail],
-        };
-        refresh_group(&mut group);
-        self.groups.push(group);
-        self.entries.push(DraftEntry::Group(group_index));
-        self.tool_locations.insert(call_id, (group_index, 0));
+        self.live.segments.push(LiveSegment {
+            blocks: vec![LiveSegmentBlock::Tool(call_id)],
+            anchor,
+            has_tools: true,
+            closed: false,
+        });
+    }
+
+    fn seed_live_from_active_blocks(&mut self, blocks: &[PublicBlockV1]) {
+        self.live.floor = LiveFloor::After(self.committed.keys().next_back().copied());
+        let last_idx = blocks.len().saturating_sub(1);
+        for (idx, block) in blocks.iter().enumerate() {
+            let is_final = idx == last_idx;
+            match block {
+                PublicBlockV1::Text(text) => {
+                    if text.text.text.is_empty() {
+                        continue;
+                    }
+                    self.clear_active_thinking();
+                    let seg = self.ensure_open_tail_segment();
+                    for existing in &mut seg.blocks {
+                        if let LiveSegmentBlock::Text { open, .. } = existing {
+                            *open = false;
+                        }
+                    }
+                    seg.blocks.push(LiveSegmentBlock::Text {
+                        block_index: None,
+                        text: text.text.text.clone(),
+                        open: is_final,
+                    });
+                }
+                PublicBlockV1::Thinking(thinking) => {
+                    self.close_all_open_text_blocks();
+                    self.set_active_thinking(&thinking.text.text, is_final);
+                }
+                PublicBlockV1::ToolUse(tool_use) => {
+                    let detail = tool_detail_from_parts(
+                        tool_use.id.clone(),
+                        tool_use.name.clone(),
+                        tool_use.input.value.clone(),
+                        None,
+                    );
+                    self.record_live_tool_call(detail, None, tool_use.input.truncated);
+                }
+                PublicBlockV1::ToolResult(result) => {
+                    let (text, is_error, truncated) = tool_result_block_parts(result);
+                    self.apply_tool_result_by_id(
+                        &result.tool_use_id,
+                        text,
+                        is_error,
+                        false,
+                        truncated,
+                    );
+                }
+                PublicBlockV1::Image(_) | PublicBlockV1::Unknown(_) => {}
+            }
+        }
     }
 
     fn apply_tool_result_by_id(
         &mut self,
         call_id: &str,
         content: Option<String>,
-        is_error: bool,
+        is_error: Option<bool>,
+        from_committed: bool,
+        content_truncated: bool,
     ) -> bool {
-        self.clear_active_thinking();
-        self.flush_all_open_text_blocks();
-        self.seal_all_history_prose();
-        self.live_message_step = None;
-        self.tool_results
-            .insert(call_id.to_string(), (content.clone(), is_error));
-        if let Some(&(group_index, item_index)) = self.tool_locations.get(call_id) {
-            let started = self.tool_started_ms.get(call_id).copied();
-            let duration_ms = started.map(|start| {
-                let elapsed = now_ms().saturating_sub(start);
-                elapsed.max(0) as u64
-            });
-            if let Some(group) = self.groups.get_mut(group_index) {
-                if let Some(item) = group.items.get_mut(item_index) {
-                    item.status = if is_error {
-                        ToolInvocationStatus::Error
-                    } else {
-                        ToolInvocationStatus::Ok
-                    };
-                    if content.is_some() {
-                        item.output_text = content;
-                    }
-                    if duration_ms.is_some() {
-                        item.duration_ms = duration_ms;
-                    }
+        if !from_committed {
+            self.clear_active_thinking();
+            if let Some(last) = self.live.segments.last_mut() {
+                if last.has_tools {
+                    last.closed = true;
                 }
-                refresh_group(group);
+            }
+        }
+        let stored = self.tool_results.entry(call_id.to_string()).or_default();
+        let incoming_nonempty = content.as_deref().is_some_and(|s| !s.is_empty());
+        let existing_nonempty = stored.content.as_deref().is_some_and(|s| !s.is_empty());
+        if incoming_nonempty {
+            let should_replace = !existing_nonempty
+                || (stored.content_truncated && !content_truncated)
+                || (stored.content_truncated == content_truncated
+                    && ((from_committed && !stored.content_from_committed)
+                        || (from_committed == stored.content_from_committed
+                            && content.as_deref().map_or(0, str::len)
+                                > stored.content.as_deref().map_or(0, str::len))));
+            if should_replace {
+                stored.content = content;
+                stored.content_from_committed = from_committed;
+                stored.content_truncated = content_truncated;
+            }
+        } else if !existing_nonempty && stored.content.is_none() && content.is_some() {
+            stored.content = content;
+            stored.content_from_committed = from_committed;
+            stored.content_truncated = content_truncated;
+        }
+        if let Some(err) = is_error {
+            let should_replace = stored.is_error.is_none()
+                || (from_committed && !stored.is_error_from_committed)
+                || (from_committed == stored.is_error_from_committed && err);
+            if should_replace {
+                stored.is_error = Some(err);
+                stored.is_error_from_committed = from_committed;
+            }
+        }
+        let snapshot = stored.clone();
+        if let Some(stored_tool) = self.tools.get_mut(call_id) {
+            let item = &mut stored_tool.detail;
+            Self::apply_stored_result_to_detail(item, &snapshot);
+            if item.duration_ms.is_none() {
+                if let Some(started) = self.tool_started_ms.get(call_id).copied() {
+                    let elapsed = now_ms().saturating_sub(started);
+                    item.duration_ms = Some(elapsed.max(0) as u64);
+                }
             }
             return true;
         }
         false
+    }
+
+    fn seal_retained_tool_segments(&mut self) {
+        for seg in &mut self.live.segments {
+            if seg.has_tools {
+                seg.closed = true;
+            }
+        }
+    }
+
+    fn on_retry_wait(&mut self) -> bool {
+        let had_thinking = self.active_thinking.is_some();
+        self.clear_active_thinking();
+        let dropped_tail = if self
+            .live
+            .segments
+            .last()
+            .is_some_and(|seg| !seg.has_tools && seg.anchor.is_none())
+        {
+            self.live.segments.pop();
+            true
+        } else {
+            false
+        };
+        self.seal_retained_tool_segments();
+        had_thinking || dropped_tail
+    }
+
+    fn on_stream_discontinuity(&mut self) -> bool {
+        let had_thinking = self.active_thinking.is_some();
+        self.clear_active_thinking();
+        let dropped_tail = if self
+            .live
+            .segments
+            .last()
+            .is_some_and(|seg| !seg.has_tools && seg.anchor.is_none())
+        {
+            self.live.segments.pop();
+            true
+        } else {
+            false
+        };
+        self.seal_retained_tool_segments();
+        self.live.floor = LiveFloor::After(self.committed.keys().next_back().copied());
+        had_thinking || dropped_tail
     }
 
     fn append_thinking_delta(&mut self, block_index: u32, text: &str) -> bool {
@@ -495,86 +744,67 @@ impl TurnTracker {
             self.active_thinking
                 .get_or_insert_with(String::new)
                 .push_str(text);
+        } else if self.active_thinking_bindable && self.active_thinking.is_some() {
+            self.active_thinking_block = Some(block_index);
+            self.active_thinking_bindable = false;
+            if let Some(thinking) = self.active_thinking.as_mut() {
+                thinking.push_str(text);
+            }
         } else {
             self.active_thinking = Some(text.to_string());
             self.active_thinking_block = Some(block_index);
+            self.active_thinking_bindable = false;
         }
         true
     }
 
     fn close_thinking_block(&mut self, block_index: u32) {
-        if self.active_thinking_block == Some(block_index) {
+        if self.active_thinking_block == Some(block_index) || self.active_thinking_bindable {
             self.active_thinking_block = None;
+            self.active_thinking_bindable = false;
         }
     }
 
     fn apply_history_assistant_blocks(&mut self, raw_index: u64, blocks: &[PublicBlockV1]) {
-        if !self.seen_assistant_raw_indices.insert(raw_index) {
+        if self.committed.contains_key(&raw_index) {
             return;
         }
-        self.flush_all_open_text_blocks();
-        self.active_thinking_block = None;
-        self.live_message_step = None;
-        let msg_step = self.alloc_step();
-        let mut unfinalized_prose: std::collections::VecDeque<usize> = (0..self.prose.len())
-            .filter(|idx| !self.history_prose_originals.contains_key(idx))
-            .collect();
-        let mut msg_prose_indices = Vec::new();
-
+        let mut step = CommittedStep::default();
         for block in blocks {
             match block {
                 PublicBlockV1::Text(text) => {
                     if text.text.text.is_empty() {
                         continue;
                     }
-                    self.clear_active_thinking();
-                    if let Some(live_idx) = unfinalized_prose.pop_front() {
-                        if let Some(slot) = self.prose.get_mut(live_idx) {
-                            *slot = text.text.text.clone();
-                        }
-                        if let Some(step_slot) = self.prose_steps.get_mut(live_idx) {
-                            *step_slot = msg_step;
-                        }
-                        self.history_prose_originals
-                            .insert(live_idx, text.text.text.clone());
-                        msg_prose_indices.push(live_idx);
-                    } else if let Some(idx) =
-                        self.push_history_prose_with_step(&text.text.text, msg_step)
-                    {
-                        msg_prose_indices.push(idx);
-                    }
+                    step.blocks.push(StepBlock::Text(text.text.text.clone()));
                 }
-                PublicBlockV1::Thinking(thinking) => {
-                    if thinking.text.text.trim().is_empty() {
-                        continue;
-                    }
-                    self.set_active_thinking(&thinking.text.text);
+                PublicBlockV1::Thinking(_) => {
+                    // Incremental history must not clobber live streaming thinking.
                 }
                 PublicBlockV1::ToolUse(tool_use) => {
-                    // Any prose emitted before a tool_use cannot be adopted by a post-tool message step.
-                    for &idx in &msg_prose_indices {
-                        self.sealed_history_prose.insert(idx);
-                    }
                     let detail = tool_detail_from_parts(
                         tool_use.id.clone(),
                         tool_use.name.clone(),
                         tool_use.input.value.clone(),
                         None,
                     );
-                    self.push_tool_detail(detail);
+                    self.upsert_tool_detail(detail, true, tool_use.input.truncated);
+                    step.blocks.push(StepBlock::Tool(tool_use.id.clone()));
                 }
                 PublicBlockV1::ToolResult(result) => {
-                    let (text, is_error) = tool_result_block_parts(result);
-                    self.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
+                    let (text, is_error, truncated) = tool_result_block_parts(result);
+                    self.apply_tool_result_by_id(
+                        &result.tool_use_id,
+                        text,
+                        is_error,
+                        true,
+                        truncated,
+                    );
                 }
                 PublicBlockV1::Image(_) | PublicBlockV1::Unknown(_) => {}
             }
         }
-        for leftover_idx in unfinalized_prose {
-            if let Some(slot) = self.prose.get_mut(leftover_idx) {
-                slot.clear();
-            }
-        }
+        self.committed.insert(raw_index, step);
     }
 
     fn duration_ms(&self, end_ms: Option<i64>) -> Option<u64> {
@@ -587,83 +817,294 @@ impl TurnTracker {
         }
     }
 
-    fn materialize(&self) -> TranscriptTurn {
-        enum SeqItem<'a> {
-            Prose(usize, u32, &'a str),
-            Group(usize),
+    fn visible_steps(&self) -> Vec<Vec<VisibleBlock<'_>>> {
+        // Keyed by (sort_raw_index, layer_tiebreak, seg_idx):
+        //   (n, 0, seg_idx)    -> unindexed segment with prev_anchor=None and next_anchor=Some(n)
+        //   (r, 1, 0)          -> committed step at raw_index r
+        //   (r, 2, seg_idx)    -> unresolved numerically anchored live segment at anchor r
+        //   (p, 3, seg_idx)    -> unresolved call-ID-only segment after preceding anchor p
+        //   (u64::MAX, 0, idx) -> unresolved call-ID-only segment with neither prev nor next anchor
+        //   (u64::MAX, 1, idx) -> eligible open unanchored tail
+        let mut keyed: Vec<((u64, u8, usize), Vec<VisibleBlock<'_>>)> = Vec::new();
+
+        for (&raw_index, step) in &self.committed {
+            let mut blocks = Vec::new();
+            for block in &step.blocks {
+                match block {
+                    StepBlock::Text(text) if !text.is_empty() => {
+                        blocks.push(VisibleBlock::Text(text.as_str()));
+                    }
+                    StepBlock::Tool(call_id) if self.tools.contains_key(call_id) => {
+                        blocks.push(VisibleBlock::Tool(call_id.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+            if !blocks.is_empty() {
+                keyed.push(((raw_index, 1, 0), blocks));
+            }
         }
-        let mut seq = Vec::new();
-        for entry in &self.entries {
-            match *entry {
-                DraftEntry::Prose(index) => {
-                    if let Some(text) = self.prose.get(index) {
-                        if !text.is_empty() {
-                            let step = self.prose_steps.get(index).copied().unwrap_or(0);
-                            seq.push(SeqItem::Prose(index, step, text.as_str()));
+
+        // Precompute each segment's resolved anchor so unindexed segments with prev_anchor=None
+        // can be bounded before the next resolved anchor.
+        let resolved_anchors: Vec<Option<u64>> = self
+            .live
+            .segments
+            .iter()
+            .map(|seg| {
+                if let Some(r) = seg.anchor {
+                    Some(r)
+                } else if seg.has_tools {
+                    seg.blocks
+                        .iter()
+                        .filter_map(|b| match b {
+                            LiveSegmentBlock::Tool(call_id) => {
+                                self.committed_raw_index_for_call_id(call_id)
+                            }
+                            LiveSegmentBlock::Text { .. } => None,
+                        })
+                        .max()
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let established_floor = match self.live.floor {
+            LiveFloor::Uninitialized | LiveFloor::FromStart => None,
+            LiveFloor::After(floor) => floor,
+        };
+        let mut last_resolved_anchor: Option<u64> = None;
+
+        for (seg_idx, seg) in self.live.segments.iter().enumerate() {
+            if seg.has_tools || seg.anchor.is_some() {
+                if let Some(r) = seg.anchor {
+                    last_resolved_anchor =
+                        Some(last_resolved_anchor.map_or(r, |prev| prev.max(r)));
+                    if self.committed.contains_key(&r) {
+                        continue;
+                    }
+                    let mut blocks = Vec::new();
+                    for block in &seg.blocks {
+                        match block {
+                            LiveSegmentBlock::Text { text, .. } if !text.is_empty() => {
+                                blocks.push(VisibleBlock::Text(text.as_str()));
+                            }
+                            LiveSegmentBlock::Tool(call_id)
+                                if self.tools.contains_key(call_id) =>
+                            {
+                                blocks.push(VisibleBlock::Tool(call_id.as_str()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !blocks.is_empty() {
+                        keyed.push(((r, 2, seg_idx), blocks));
+                    }
+                } else {
+                    // Unindexed tool-bearing segment: only suppress entirely if ALL tool calls are committed.
+                    // On partial match, suppress prose (already in committed) and emit unresolved tools
+                    // before/after the first matched tool to preserve original tool order.
+                    let prev_anchor = last_resolved_anchor;
+                    let mut total_tools = 0usize;
+                    let mut committed_tools = 0usize;
+                    let mut max_matched_anchor: Option<u64> = None;
+                    let mut first_match: Option<(usize, u64)> = None;
+                    for (block_idx, block) in seg.blocks.iter().enumerate() {
+                        if let LiveSegmentBlock::Tool(call_id) = block {
+                            total_tools += 1;
+                            if let Some(r) = self.committed_raw_index_for_call_id(call_id) {
+                                committed_tools += 1;
+                                if first_match.is_none() {
+                                    first_match = Some((block_idx, r));
+                                }
+                                max_matched_anchor =
+                                    Some(max_matched_anchor.map_or(r, |prev| prev.max(r)));
+                            }
+                        }
+                    }
+                    if let Some(r) = max_matched_anchor {
+                        last_resolved_anchor =
+                            Some(last_resolved_anchor.map_or(r, |prev| prev.max(r)));
+                    }
+                    if total_tools > 0 && committed_tools == total_tools {
+                        continue;
+                    }
+                    if let Some((first_pos, first_r)) = first_match {
+                        let mut before_blocks = Vec::new();
+                        let mut after_blocks = Vec::new();
+                        for (block_idx, block) in seg.blocks.iter().enumerate() {
+                            if let LiveSegmentBlock::Tool(call_id) = block {
+                                if self.tools.contains_key(call_id)
+                                    && self.committed_raw_index_for_call_id(call_id).is_none()
+                                {
+                                    if block_idx < first_pos {
+                                        before_blocks.push(VisibleBlock::Tool(call_id.as_str()));
+                                    } else {
+                                        after_blocks.push(VisibleBlock::Tool(call_id.as_str()));
+                                    }
+                                }
+                            }
+                        }
+                        if !before_blocks.is_empty() {
+                            keyed.push(((first_r, 0, seg_idx), before_blocks));
+                        }
+                        if !after_blocks.is_empty() {
+                            let after_r = max_matched_anchor.unwrap_or(first_r);
+                            keyed.push(((after_r, 3, seg_idx), after_blocks));
+                        }
+                    } else {
+                        let mut blocks = Vec::new();
+                        for block in &seg.blocks {
+                            match block {
+                                LiveSegmentBlock::Text { text, .. } if !text.is_empty() => {
+                                    blocks.push(VisibleBlock::Text(text.as_str()));
+                                }
+                                LiveSegmentBlock::Tool(call_id)
+                                    if self.tools.contains_key(call_id) =>
+                                {
+                                    blocks.push(VisibleBlock::Tool(call_id.as_str()));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !blocks.is_empty() {
+                            let key = if let Some(p) = prev_anchor {
+                                (p, 3, seg_idx)
+                            } else if let Some(n) = resolved_anchors[seg_idx + 1..]
+                                .iter()
+                                .copied()
+                                .flatten()
+                                .next()
+                            {
+                                (n, 0, seg_idx)
+                            } else {
+                                (u64::MAX, 0, seg_idx)
+                            };
+                            keyed.push((key, blocks));
                         }
                     }
                 }
-                DraftEntry::Group(index) => {
-                    if let Some(group) = self.groups.get(index) {
-                        if !group.items.is_empty() {
-                            seq.push(SeqItem::Group(index));
+            } else {
+                let tail_floor = match (last_resolved_anchor, established_floor) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let superseded_by_committed = match tail_floor {
+                    Some(floor) => self
+                        .committed
+                        .keys()
+                        .next_back()
+                        .is_some_and(|&max_r| max_r > floor),
+                    None => !self.committed.is_empty(),
+                };
+                if superseded_by_committed {
+                    continue;
+                }
+                let mut blocks = Vec::new();
+                for block in &seg.blocks {
+                    if let LiveSegmentBlock::Text { text, .. } = block {
+                        if !text.is_empty() {
+                            blocks.push(VisibleBlock::Text(text.as_str()));
                         }
                     }
+                }
+                if !blocks.is_empty() {
+                    keyed.push(((u64::MAX, 1, seg_idx), blocks));
                 }
             }
         }
 
-        let mut final_answer: Option<String> = None;
-        let mut moved_prose: HashSet<usize> = HashSet::new();
+        keyed.sort_by_key(|(key, _)| *key);
+        keyed.into_iter().map(|(_, blocks)| blocks).collect()
+    }
+
+    fn materialize(&self) -> TranscriptTurn {
+        let steps = self.visible_steps();
         let collapsed = matches!(
             self.completion,
             TurnCompletionState::CompletedCollapsed { .. }
         );
+
+        let mut final_answer: Option<String> = None;
+        let mut promoted_last_step_from: Option<usize> = None;
         if collapsed {
-            if let Some(&SeqItem::Prose(_, final_step, _)) = seq.last() {
-                let mut trailing_rev = Vec::new();
-                for item in seq.iter().rev() {
-                    match *item {
-                        SeqItem::Prose(index, step, _) if step == final_step => {
-                            trailing_rev.push(index);
-                        }
-                        _ => break,
+            if let Some(last_step) = steps.last() {
+                let mut first_trailing_text = last_step.len();
+                for (idx, block) in last_step.iter().enumerate().rev() {
+                    if matches!(block, VisibleBlock::Text(_)) {
+                        first_trailing_text = idx;
+                    } else {
+                        break;
                     }
                 }
-                trailing_rev.reverse();
-                if !trailing_rev.is_empty() {
-                    let text = trailing_rev
+                if first_trailing_text < last_step.len() {
+                    let text = last_step[first_trailing_text..]
                         .iter()
-                        .filter_map(|index| self.prose.get(*index).map(String::as_str))
+                        .filter_map(|block| match block {
+                            VisibleBlock::Text(s) => Some(*s),
+                            VisibleBlock::Tool(_) => None,
+                        })
                         .collect::<Vec<_>>()
                         .join("\n\n");
                     final_answer = Some(text);
-                    moved_prose.extend(trailing_rev);
+                    promoted_last_step_from = Some(first_trailing_text);
                 }
             }
         }
 
         let mut pre_answer_prose = Vec::new();
+        let mut activity_groups: Vec<DeterministicActivityGroup> = Vec::new();
         let mut content_order = Vec::new();
-        for item in seq {
-            match item {
-                SeqItem::Prose(index, _, _) if moved_prose.contains(&index) => {}
-                SeqItem::Prose(_, _, text) => {
-                    let prose_index = pre_answer_prose.len();
-                    pre_answer_prose.push(text.to_string());
-                    content_order.push(TurnContentOrderItem::Prose { prose_index });
-                }
-                SeqItem::Group(group_index) => {
-                    if let Some(group) = self.groups.get(group_index) {
-                        content_order.push(TurnContentOrderItem::ActivityGroup {
-                            group_id: group.group_id.clone(),
-                        });
+        let mut emitted_tools: HashSet<&str> = HashSet::new();
+        let mut last_group_index: Option<usize> = None;
+        let last_step_idx = steps.len().saturating_sub(1);
+
+        for (step_idx, step) in steps.iter().enumerate() {
+            let block_limit = if step_idx == last_step_idx {
+                promoted_last_step_from.unwrap_or(step.len())
+            } else {
+                step.len()
+            };
+            for block in &step[..block_limit] {
+                match *block {
+                    VisibleBlock::Text(text) => {
+                        let prose_index = pre_answer_prose.len();
+                        pre_answer_prose.push(text.to_string());
+                        content_order.push(TurnContentOrderItem::Prose { prose_index });
+                        last_group_index = None;
+                    }
+                    VisibleBlock::Tool(call_id) => {
+                        if !emitted_tools.insert(call_id) {
+                            continue;
+                        }
+                        let Some(detail) = self.tools.get(call_id).map(|s| s.detail.clone()) else {
+                            continue;
+                        };
+                        if let Some(group_index) = last_group_index {
+                            activity_groups[group_index].items.push(detail);
+                            refresh_group(&mut activity_groups[group_index]);
+                        } else {
+                            let group_index = activity_groups.len();
+                            let mut group = DeterministicActivityGroup {
+                                group_id: format!("grp-{}-{group_index}", self.turn_id),
+                                kind: detail.category,
+                                label: String::new(),
+                                metric: None,
+                                in_progress: false,
+                                items: vec![detail],
+                            };
+                            refresh_group(&mut group);
+                            let group_id = group.group_id.clone();
+                            activity_groups.push(group);
+                            content_order.push(TurnContentOrderItem::ActivityGroup { group_id });
+                            last_group_index = Some(group_index);
+                        }
                     }
                 }
             }
         }
 
-        let mut activity_groups = self.groups.clone();
         if !self.has_outcome
             && matches!(self.completion, TurnCompletionState::InProgress { .. })
         {
@@ -713,6 +1154,12 @@ impl TurnTracker {
             completion: self.completion.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum VisibleBlock<'a> {
+    Text(&'a str),
+    Tool(&'a str),
 }
 
 #[derive(Debug, Clone)]
@@ -1330,34 +1777,114 @@ fn tool_detail_from_parts(
     detail
 }
 
-fn apply_result_to_detail(
-    detail: &mut ToolInvocationDetail,
-    content: Option<String>,
-    is_error: bool,
+fn update_source_tool_input(
+    slot: &mut Option<(serde_json::Value, bool)>,
+    incoming: serde_json::Value,
+    incoming_truncated: bool,
 ) {
-    detail.status = if is_error {
-        ToolInvocationStatus::Error
-    } else {
-        ToolInvocationStatus::Ok
+    if incoming.is_null() {
+        return;
+    }
+    let Some((existing, existing_truncated)) = slot.as_mut() else {
+        *slot = Some((incoming, incoming_truncated));
+        return;
     };
-    if content.is_some() {
-        detail.output_text = content;
+    if existing.is_null() {
+        *existing = incoming;
+        *existing_truncated = incoming_truncated;
+        return;
+    }
+    let incoming_preferred = if *existing_truncated != incoming_truncated {
+        !incoming_truncated
+    } else {
+        true
+    };
+    match (existing.as_object_mut(), incoming) {
+        (Some(existing_map), serde_json::Value::Object(incoming_map)) => {
+            for (k, v) in incoming_map {
+                match existing_map.get(&k) {
+                    None => {
+                        existing_map.insert(k, v);
+                    }
+                    Some(prev) => {
+                        if incoming_preferred && (!v.is_null() || prev.is_null()) {
+                            existing_map.insert(k, v);
+                        }
+                    }
+                }
+            }
+            if *existing_truncated && !incoming_truncated {
+                *existing_truncated = false;
+            }
+        }
+        (_, incoming) if incoming_preferred => {
+            *existing = incoming;
+            *existing_truncated = incoming_truncated;
+        }
+        _ => {}
     }
 }
 
-fn tool_result_block_parts(block: &PublicToolResultBlockV1) -> (Option<String>, bool) {
+fn merge_json_with_primary(
+    primary: &serde_json::Value,
+    secondary: &serde_json::Value,
+) -> serde_json::Value {
+    match (primary, secondary) {
+        (serde_json::Value::Object(p_map), serde_json::Value::Object(s_map)) => {
+            let mut merged = p_map.clone();
+            for (k, v) in s_map {
+                match merged.get(k) {
+                    None => {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    Some(existing) if existing.is_null() && !v.is_null() => {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    _ => {}
+                }
+            }
+            serde_json::Value::Object(merged)
+        }
+        (serde_json::Value::Null, _) => secondary.clone(),
+        _ => primary.clone(),
+    }
+}
+
+fn resolve_merged_tool_input(
+    committed: Option<&(serde_json::Value, bool)>,
+    live: Option<&(serde_json::Value, bool)>,
+) -> serde_json::Value {
+    match (committed, live) {
+        (Some((c_val, c_trunc)), Some((l_val, l_trunc))) => {
+            if *c_trunc && !*l_trunc {
+                merge_json_with_primary(l_val, c_val)
+            } else {
+                merge_json_with_primary(c_val, l_val)
+            }
+        }
+        (Some((v, _)), None) | (None, Some((v, _))) => v.clone(),
+        (None, None) => serde_json::Value::Null,
+    }
+}
+
+fn tool_result_block_parts(block: &PublicToolResultBlockV1) -> (Option<String>, Option<bool>, bool) {
     let mut text = String::new();
+    let mut truncated = false;
     for content in &block.content {
         if let PublicToolResultContentV1::Text(part) = content {
             if !text.is_empty() {
                 text.push('\n');
             }
             text.push_str(&part.text.text);
+            if part.text.truncated {
+                truncated = true;
+            }
         }
     }
     (
         if text.is_empty() { None } else { Some(text) },
-        block.is_error.unwrap_or(false),
+        block.is_error,
+        truncated,
     )
 }
 
@@ -2776,38 +3303,7 @@ impl SessionReducer {
                 }
                 turn.set_started(started);
                 turn.set_phase(turn_state.phase.clone());
-            }
-            for block in &sync_value.active_blocks {
-                match block {
-                    PublicBlockV1::Text(text) => {
-                        if let Some(turn) = self.turns.get_mut(&turn_id) {
-                            turn.push_static_prose(&text.text.text);
-                        }
-                    }
-                    PublicBlockV1::Thinking(thinking) => {
-                        if let Some(turn) = self.turns.get_mut(&turn_id) {
-                            turn.set_active_thinking(&thinking.text.text);
-                        }
-                    }
-                    PublicBlockV1::ToolUse(tool_use) => {
-                        let detail = tool_detail_from_parts(
-                            tool_use.id.clone(),
-                            tool_use.name.clone(),
-                            tool_use.input.value.clone(),
-                            None,
-                        );
-                        if let Some(turn) = self.turns.get_mut(&turn_id) {
-                            turn.push_tool_detail(detail);
-                        }
-                    }
-                    PublicBlockV1::ToolResult(result) => {
-                        let (text, is_error) = tool_result_block_parts(result);
-                        if let Some(turn) = self.turns.get_mut(&turn_id) {
-                            turn.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
-                        }
-                    }
-                    PublicBlockV1::Image(_) | PublicBlockV1::Unknown(_) => {}
-                }
+                turn.seed_live_from_active_blocks(&sync_value.active_blocks);
             }
             self.live_turn_in_flight = true;
         }
@@ -3149,6 +3645,7 @@ impl SessionReducer {
                     attachments,
                 };
                 let turn = self.ensure_turn(&turn_id, user_ts_ms);
+                turn.mark_observed_from_start();
                 if let Some(ts) = user_ts_ms {
                     if turn.started_at_ms.is_none() {
                         turn.started_at_ms = Some(ts);
@@ -3230,8 +3727,14 @@ impl SessionReducer {
                 turn.prompt_id = Some(turn_id.clone());
                 for block in &body.results {
                     if let PublicBlockV1::ToolResult(result) = block {
-                        let (text, is_error) = tool_result_block_parts(result);
-                        turn.apply_tool_result_by_id(&result.tool_use_id, text, is_error);
+                        let (text, is_error, truncated) = tool_result_block_parts(result);
+                        turn.apply_tool_result_by_id(
+                            &result.tool_use_id,
+                            text,
+                            is_error,
+                            true,
+                            truncated,
+                        );
                     }
                 }
                 for block in &body.results {
@@ -3266,7 +3769,7 @@ impl SessionReducer {
                 let start_hint = parse_uuid_v7_ms(&turn_id);
                 let completed = is_completed_outcome(&body.outcome);
                 let turn = self.ensure_turn(&turn_id, start_hint);
-                turn.flush_all_open_text_blocks();
+                turn.close_all_open_text_blocks();
                 turn.clear_active_thinking();
                 turn.prompt_id = Some(turn_id.clone());
                 let duration_ms = turn.duration_ms(ended_ms);
@@ -3428,6 +3931,7 @@ impl SessionReducer {
                     events.extend(self.turn_delta_events(&id));
                 }
                 let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                turn.mark_observed_from_start();
                 turn.prompt_id = Some(body.prompt_id.clone());
                 turn.touch_activity(Some(emitted_ms));
                 turn.reopen_if_inferred(emitted_ms, None);
@@ -3508,6 +4012,7 @@ impl SessionReducer {
                     });
                 }
                 let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                turn.mark_observed_from_start();
                 turn.set_started(emitted_ms);
                 turn.prompt_id = Some(body.prompt_id.clone());
                 turn.generation = Some(body.generation);
@@ -3530,6 +4035,7 @@ impl SessionReducer {
                     }
                 }
                 let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
+                turn.mark_observed_from_start();
                 turn.prompt_id = Some(body.prompt_id.clone());
                 turn.generation = Some(body.generation);
                 turn.touch_activity(Some(emitted_ms));
@@ -3563,7 +4069,7 @@ impl SessionReducer {
                 let mut completed_now = false;
                 {
                     let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
-                    turn.flush_all_open_text_blocks();
+                    turn.close_all_open_text_blocks();
                     turn.clear_active_thinking();
                     turn.prompt_id = Some(body.prompt_id.clone());
                     turn.generation = Some(body.generation);
@@ -3598,7 +4104,7 @@ impl SessionReducer {
                 let last_error;
                 {
                     let turn = self.ensure_turn(&body.prompt_id, Some(emitted_ms));
-                    turn.flush_all_open_text_blocks();
+                    turn.close_all_open_text_blocks();
                     turn.clear_active_thinking();
                     turn.prompt_id = Some(body.prompt_id.clone());
                     turn.generation = Some(body.generation);
@@ -3778,6 +4284,7 @@ impl SessionReducer {
             DaemonEvent::MessageStart(event) => {
                 if event.subagent_handle.is_none() {
                     let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                    turn.mark_observed_from_start();
                     turn.prompt_id = Some(event.prompt_id.clone());
                     turn.set_started(event_ms);
                     turn.begin_live_message();
@@ -3789,11 +4296,14 @@ impl SessionReducer {
                 }
             }
             DaemonEvent::ContentBlockStart(event) => {
-                if event.subagent_handle.is_none()
-                    && matches!(&event.block_type, ContentBlockKind::Text(_))
-                {
-                    let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
-                    turn.prompt_id = Some(event.prompt_id.clone());
+                if event.subagent_handle.is_none() {
+                    if matches!(&event.block_type, ContentBlockKind::Text(_)) {
+                        let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
+                        turn.prompt_id = Some(event.prompt_id.clone());
+                        turn.invalidate_seeded_continuations();
+                    } else if let Some(turn) = self.turns.get_mut(&event.prompt_id) {
+                        turn.invalidate_seeded_continuations();
+                    }
                 }
             }
             DaemonEvent::ContentBlockDelta(event) => {
@@ -3888,7 +4398,7 @@ impl SessionReducer {
                 let completed = is_completed_outcome(&event.outcome);
                 {
                     let turn = self.ensure_turn(&event.prompt_id, Some(event_ms));
-                    turn.flush_all_open_text_blocks();
+                    turn.close_all_open_text_blocks();
                     turn.clear_active_thinking();
                     turn.prompt_id = Some(event.prompt_id.clone());
                     let duration_ms = turn.duration_ms(Some(ended_ms));
@@ -3915,6 +4425,23 @@ impl SessionReducer {
                 }
                 self.live_turn_in_flight = false;
                 events.extend(self.turn_delta_events(&event.prompt_id));
+            }
+            DaemonEvent::RetryWait(event) => {
+                if event.subagent_handle.is_none() {
+                    if let Some(turn) = self.turns.get_mut(&event.prompt_id) {
+                        if !turn.has_outcome
+                            && matches!(turn.completion, TurnCompletionState::InProgress { .. })
+                            && turn.on_retry_wait()
+                        {
+                            events.extend(self.turn_delta_events(&event.prompt_id));
+                        }
+                    }
+                }
+            }
+            DaemonEvent::StreamDiscontinuity(event) => {
+                if event.subagent_handle.is_none() {
+                    events.extend(self.on_daemon_disconnected());
+                }
             }
             DaemonEvent::SessionIdle(_) => {
                 self.live_turn_in_flight = false;
@@ -4292,6 +4819,34 @@ impl SessionReducer {
         events
     }
 
+    pub fn on_daemon_disconnected(&mut self) -> Vec<BridgeEvent> {
+        let active_turn_ids: Vec<String> = self
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                TranscriptSlot::Turn(turn_id) => Some(turn_id.clone()),
+                _ => None,
+            })
+            .filter(|turn_id| {
+                self.turns.get(turn_id).is_some_and(|turn| {
+                    !turn.has_outcome
+                        && matches!(turn.completion, TurnCompletionState::InProgress { .. })
+                })
+            })
+            .collect();
+        let mut events = Vec::new();
+        for turn_id in active_turn_ids {
+            let changed = self
+                .turns
+                .get_mut(&turn_id)
+                .is_some_and(|turn| turn.on_stream_discontinuity());
+            if changed {
+                events.extend(self.turn_delta_events(&turn_id));
+            }
+        }
+        events
+    }
+
     fn apply_tool_call_event(&mut self, event: &ToolCallDaemonEvent, event_ms: i64) {
         let input = event.input.clone().unwrap_or(serde_json::Value::Null);
         if event.name == "conversation_update" {
@@ -4316,7 +4871,7 @@ impl SessionReducer {
         turn.prompt_id = Some(event.prompt_id.clone());
         turn.touch_activity(Some(event_ms));
         turn.tool_started_ms.insert(event.call_id.clone(), event_ms);
-        turn.push_tool_detail(detail);
+        turn.record_live_tool_call(detail, event.raw_history_index, false);
     }
 
     fn apply_tool_result_event(&mut self, event: &ToolResultDaemonEvent) {
@@ -4325,7 +4880,9 @@ impl SessionReducer {
         turn.apply_tool_result_by_id(
             &event.call_id,
             event.content.clone(),
-            event.is_error.unwrap_or(false),
+            event.is_error,
+            false,
+            false,
         );
     }
 
@@ -4996,6 +5553,1423 @@ mod tests {
         assert_eq!(
             sub_turn.user_prompt.as_ref().map(|p| &p.attachments),
             Some(&with_images.attachments)
+        );
+    }
+
+    fn test_reducer() -> SessionReducer {
+        SessionReducer::new(SessionMetadata::local("sess-turn-tracker", "/tmp/project"))
+    }
+
+    fn envelope(event: DaemonEvent) -> DaemonEventEnvelope {
+        DaemonEventEnvelope {
+            seq: None,
+            emitted_at: "2026-12-20T21:00:00Z".to_string(),
+            session_id: "sess-turn-tracker".to_string(),
+            event,
+            unknown_fields: BTreeMap::new(),
+        }
+    }
+
+    fn send_daemon(reducer: &mut SessionReducer, event: DaemonEvent) {
+        let _ = reducer.apply_daemon_event(&envelope(event), &[]);
+    }
+
+    fn send_turn_started(reducer: &mut SessionReducer, prompt_id: &str) {
+        let record: SyncRecordV1 = serde_json::from_value(serde_json::json!({
+            "revision": "1",
+            "lineage": "main",
+            "emitted_at": "2026-12-20T21:00:00Z",
+            "record": {
+                "type": "turn_started",
+                "prompt_id": prompt_id,
+                "generation": 1
+            }
+        }))
+        .expect("turn_started record");
+        let _ = reducer.apply_sync_record(&record, &[]);
+    }
+
+    fn send_history(reducer: &mut SessionReducer, raw_index: u64, prompt_id: &str, body: serde_json::Value) {
+        let page: PublicHistoryPageV1 = serde_json::from_value(serde_json::json!({
+            "checkpoint_id": "cp",
+            "expires_at": "",
+            "items": [{
+                "raw_index": raw_index,
+                "lineage": "main",
+                "prompt_id": prompt_id,
+                "emitted_at": "2026-12-20T21:00:01Z",
+                "attribution": { "provenance": "model", "secret_coverage": "none" },
+                "body": body,
+            }],
+            "total_items": raw_index + 1,
+            "truncated": false,
+        }))
+        .expect("history page");
+        let _ = reducer.apply_history_page_incremental(&page, &[]);
+    }
+
+    fn text_block(s: &str) -> serde_json::Value {
+        serde_json::json!({ "type": "text", "text": { "text": s, "truncated": false } })
+    }
+
+    fn tool_use_block(id: &str, name: &str, input: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "type": "tool_use",
+            "id": id,
+            "name": name,
+            "input": { "value": input, "truncated": false }
+        })
+    }
+
+    fn tool_result_history(id: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "tool_result",
+            "results": [{
+                "type": "tool_result",
+                "tool_use_id": id,
+                "is_error": false,
+                "content": [{ "type": "text", "text": { "text": text, "truncated": false } }]
+            }]
+        })
+    }
+
+    fn text_delta(prompt_id: &str, block_index: u32, text: &str) -> DaemonEvent {
+        DaemonEvent::ContentBlockDelta(pt_wire::ContentBlockDeltaDaemonEvent {
+            block_index,
+            delta: BlockDeltaPayload::Text(pt_wire::TextDeltaPayload {
+                text: text.to_string(),
+                unknown_fields: BTreeMap::new(),
+            }),
+            prompt_id: prompt_id.to_string(),
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        })
+    }
+
+    fn block_stop(prompt_id: &str, block_index: u32) -> DaemonEvent {
+        DaemonEvent::ContentBlockStop(pt_wire::ContentBlockStopDaemonEvent {
+            block_index,
+            prompt_id: prompt_id.to_string(),
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        })
+    }
+
+    fn message_start(prompt_id: &str) -> DaemonEvent {
+        DaemonEvent::MessageStart(pt_wire::MessageStartDaemonEvent {
+            prompt_id: prompt_id.to_string(),
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        })
+    }
+
+    fn tool_call_ev(
+        prompt_id: &str,
+        call_id: &str,
+        name: &str,
+        input: Option<serde_json::Value>,
+        raw_history_index: Option<u64>,
+    ) -> DaemonEvent {
+        DaemonEvent::ToolCall(ToolCallDaemonEvent {
+            call_id: call_id.to_string(),
+            input,
+            name: name.to_string(),
+            prompt_id: prompt_id.to_string(),
+            raw_history_index,
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        })
+    }
+
+    fn tool_result_ev(prompt_id: &str, call_id: &str, content: &str) -> DaemonEvent {
+        DaemonEvent::ToolResult(ToolResultDaemonEvent {
+            call_id: call_id.to_string(),
+            content: Some(content.to_string()),
+            content_full: None,
+            is_error: Some(false),
+            prompt_id: prompt_id.to_string(),
+            subagent_handle: None,
+            write_target: None,
+            unknown_fields: BTreeMap::new(),
+        })
+    }
+
+    fn turn_outcome_ev(prompt_id: &str, outcome: &str) -> DaemonEvent {
+        DaemonEvent::TurnOutcomeV1(pt_wire::TurnOutcomeV1DaemonEvent {
+            ended_at: "2026-12-20T21:00:05Z".to_string(),
+            outcome: outcome.to_string(),
+            prompt_id: prompt_id.to_string(),
+            superseded_by: None,
+            unknown_fields: BTreeMap::new(),
+        })
+    }
+
+    fn get_turn(reducer: &SessionReducer, prompt_id: &str) -> TranscriptTurn {
+        reducer
+            .snapshot()
+            .transcript
+            .into_iter()
+            .find_map(|item| match item {
+                TranscriptItem::Turn(t) if t.turn_id == prompt_id => Some(t),
+                _ => None,
+            })
+            .expect("turn present")
+    }
+
+    #[test]
+    fn turn_tracker_live_before_history_suppresses_anchored_segment_without_duplication() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p1");
+        send_daemon(&mut r, text_delta("p1", 0, "Working"));
+        send_daemon(&mut r, text_delta("p1", 0, " on it."));
+        send_daemon(&mut r, block_stop("p1", 0));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p1",
+                "c1",
+                "shell_exec",
+                Some(serde_json::json!({ "command": "echo hi" })),
+                Some(1),
+            ),
+        );
+
+        let before = get_turn(&r, "p1");
+        assert_eq!(before.pre_answer_prose, vec!["Working on it."]);
+        assert_eq!(before.activity_groups.len(), 1);
+        assert_eq!(before.activity_groups[0].items.len(), 1);
+        assert_eq!(
+            before.activity_groups[0].items[0].status,
+            ToolInvocationStatus::Running
+        );
+
+        send_history(
+            &mut r,
+            1,
+            "p1",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Working on it."),
+                    tool_use_block("c1", "shell_exec", serde_json::json!({ "command": "echo hi" }))
+                ]
+            }),
+        );
+        send_history(&mut r, 2, "p1", tool_result_history("c1", "hi\n"));
+
+        let after = get_turn(&r, "p1");
+        assert_eq!(after.pre_answer_prose, vec!["Working on it."]);
+        assert_eq!(after.activity_groups.len(), 1);
+        assert_eq!(after.activity_groups[0].items.len(), 1);
+        assert_eq!(after.activity_groups[0].items[0].status, ToolInvocationStatus::Ok);
+        assert_eq!(
+            after.activity_groups[0].items[0].output_text.as_deref(),
+            Some("hi\n")
+        );
+    }
+
+    #[test]
+    fn turn_tracker_history_before_live_preserves_tool_result_and_renders_trailing_prose() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p2");
+        send_history(
+            &mut r,
+            1,
+            "p2",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Working on it."),
+                    tool_use_block("c1", "shell_exec", serde_json::json!({ "command": "echo hi" }))
+                ]
+            }),
+        );
+        send_history(&mut r, 2, "p2", tool_result_history("c1", "hi\n"));
+
+        // Delayed live stream replay for committed step 1 (with sparse input on ToolCall).
+        send_daemon(&mut r, message_start("p2"));
+        send_daemon(&mut r, text_delta("p2", 0, "Working"));
+        assert_eq!(get_turn(&r, "p2").pre_answer_prose, vec!["Working on it."]);
+        send_daemon(&mut r, text_delta("p2", 0, " on it."));
+        assert_eq!(get_turn(&r, "p2").pre_answer_prose, vec!["Working on it."]);
+        send_daemon(&mut r, block_stop("p2", 0));
+        send_daemon(&mut r, tool_call_ev("p2", "c1", "shell_exec", None, Some(1)));
+
+        let mid = get_turn(&r, "p2");
+        assert_eq!(mid.pre_answer_prose, vec!["Working on it."]);
+        assert_eq!(mid.activity_groups.len(), 1);
+        assert_eq!(mid.activity_groups[0].label, "echo hi");
+        assert_eq!(mid.activity_groups[0].items[0].status, ToolInvocationStatus::Ok);
+        assert_eq!(
+            mid.activity_groups[0].items[0].output_text.as_deref(),
+            Some("hi\n")
+        );
+
+        // Trailing live prose after the anchored tool batch must render and promote on outcome.
+        send_daemon(&mut r, text_delta("p2", 1, "Done."));
+        send_daemon(&mut r, block_stop("p2", 1));
+        assert_eq!(
+            get_turn(&r, "p2").pre_answer_prose,
+            vec!["Working on it.", "Done."]
+        );
+
+        send_daemon(&mut r, turn_outcome_ev("p2", "completed"));
+        let done = get_turn(&r, "p2");
+        assert_eq!(done.pre_answer_prose, vec!["Working on it."]);
+        assert_eq!(done.final_answer_markdown.as_deref(), Some("Done."));
+    }
+
+    #[test]
+    fn turn_tracker_history_between_live_text_chunks_never_duplicates_suffix() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p3");
+        send_daemon(&mut r, text_delta("p3", 0, "Working"));
+        assert_eq!(get_turn(&r, "p3").pre_answer_prose, vec!["Working"]);
+
+        // History commits full AssistantMessage before the second live chunk arrives.
+        send_history(
+            &mut r,
+            1,
+            "p3",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Working on it."),
+                    tool_use_block("c1", "file_read", serde_json::json!({ "path": "a.rs" }))
+                ]
+            }),
+        );
+        assert_eq!(get_turn(&r, "p3").pre_answer_prose, vec!["Working on it."]);
+
+        // Second live chunk arrives after history commit — must NOT emit " on it." as a second slot.
+        send_daemon(&mut r, text_delta("p3", 0, " on it."));
+        send_daemon(&mut r, block_stop("p3", 0));
+        assert_eq!(get_turn(&r, "p3").pre_answer_prose, vec!["Working on it."]);
+
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p3",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                Some(1),
+            ),
+        );
+        send_daemon(&mut r, text_delta("p3", 0, "All set."));
+        assert_eq!(
+            get_turn(&r, "p3").pre_answer_prose,
+            vec!["Working on it.", "All set."]
+        );
+    }
+
+    #[test]
+    fn turn_tracker_preserves_repeated_identical_prose_across_separate_tool_steps() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p4");
+
+        // Step 1: "Checking now." + tool 1
+        send_daemon(&mut r, text_delta("p4", 0, "Checking now."));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p4",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                Some(1),
+            ),
+        );
+        send_history(
+            &mut r,
+            1,
+            "p4",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Checking now."),
+                    tool_use_block("c1", "file_read", serde_json::json!({ "path": "a.rs" }))
+                ]
+            }),
+        );
+        send_history(&mut r, 2, "p4", tool_result_history("c1", "a"));
+
+        // Step 2: identical prose "Checking now." + tool 2
+        send_daemon(&mut r, text_delta("p4", 0, "Checking now."));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p4",
+                "c2",
+                "file_read",
+                Some(serde_json::json!({ "path": "b.rs" })),
+                Some(3),
+            ),
+        );
+        let live_step2 = get_turn(&r, "p4");
+        assert_eq!(
+            live_step2.pre_answer_prose,
+            vec!["Checking now.", "Checking now."]
+        );
+        assert_eq!(live_step2.activity_groups.len(), 2);
+
+        send_history(
+            &mut r,
+            3,
+            "p4",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Checking now."),
+                    tool_use_block("c2", "file_read", serde_json::json!({ "path": "b.rs" }))
+                ]
+            }),
+        );
+        let committed_step2 = get_turn(&r, "p4");
+        assert_eq!(
+            committed_step2.pre_answer_prose,
+            vec!["Checking now.", "Checking now."]
+        );
+        assert_eq!(committed_step2.activity_groups.len(), 2);
+    }
+
+    #[test]
+    fn turn_tracker_retry_wait_clears_abandoned_open_tail_without_touching_committed_steps() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p5");
+        send_history(
+            &mut r,
+            1,
+            "p5",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Committed step."),
+                    tool_use_block("c1", "file_read", serde_json::json!({ "path": "a.rs" }))
+                ]
+            }),
+        );
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p5",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                Some(1),
+            ),
+        );
+        send_daemon(&mut r, text_delta("p5", 0, "Abandoned partial answer"));
+        assert_eq!(
+            get_turn(&r, "p5").pre_answer_prose,
+            vec!["Committed step.", "Abandoned partial answer"]
+        );
+
+        send_daemon(
+            &mut r,
+            DaemonEvent::RetryWait(pt_wire::RetryWaitDaemonEvent {
+                attempt: 1,
+                delay_ms: 500,
+                error_summary: "rate limit".to_string(),
+                error_type: "rate_limit".to_string(),
+                max_retries: 3,
+                prompt_id: "p5".to_string(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(get_turn(&r, "p5").pre_answer_prose, vec!["Committed step."]);
+
+        // Retry succeeds with fresh prose.
+        send_daemon(&mut r, text_delta("p5", 0, "Clean retry answer."));
+        assert_eq!(
+            get_turn(&r, "p5").pre_answer_prose,
+            vec!["Committed step.", "Clean retry answer."]
+        );
+    }
+
+    #[test]
+    fn turn_tracker_stream_discontinuity_and_disconnect_drop_tail_and_set_floor() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p6");
+        send_daemon(&mut r, text_delta("p6", 0, "Step 1."));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p6",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                Some(1),
+            ),
+        );
+        // Anchored segment 0 is uncommitted so far; open tail begins streaming.
+        send_daemon(&mut r, text_delta("p6", 0, "Truncated tail"));
+        assert_eq!(
+            get_turn(&r, "p6").pre_answer_prose,
+            vec!["Step 1.", "Truncated tail"]
+        );
+
+        send_daemon(
+            &mut r,
+            DaemonEvent::StreamDiscontinuity(pt_wire::StreamDiscontinuityDaemonEvent {
+                missed: 4,
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        // Open tail is dropped; anchored segment 0 stays intact.
+        let after_disc = get_turn(&r, "p6");
+        assert_eq!(after_disc.pre_answer_prose, vec!["Step 1."]);
+        assert_eq!(after_disc.activity_groups.len(), 1);
+
+        // Commit step 1 and step 2, then simulate daemon disconnect and later step 3 prose.
+        send_history(
+            &mut r,
+            1,
+            "p6",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Step 1."),
+                    tool_use_block("c1", "file_read", serde_json::json!({ "path": "a.rs" }))
+                ]
+            }),
+        );
+        send_history(
+            &mut r,
+            2,
+            "p6",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [text_block("Step 2.")]
+            }),
+        );
+        send_daemon(&mut r, text_delta("p6", 0, "Stale partial"));
+        let _ = r.on_daemon_disconnected();
+        assert_eq!(
+            get_turn(&r, "p6").pre_answer_prose,
+            vec!["Step 1.", "Step 2."]
+        );
+
+        // Post-reconnect live prose for step 3 renders above floor=2 and deduplicates on commit 3.
+        send_daemon(&mut r, text_delta("p6", 0, "Step 3."));
+        assert_eq!(
+            get_turn(&r, "p6").pre_answer_prose,
+            vec!["Step 1.", "Step 2.", "Step 3."]
+        );
+        send_history(
+            &mut r,
+            3,
+            "p6",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [text_block("Step 3.")]
+            }),
+        );
+        assert_eq!(
+            get_turn(&r, "p6").pre_answer_prose,
+            vec!["Step 1.", "Step 2.", "Step 3."]
+        );
+    }
+
+    #[test]
+    fn turn_tracker_tool_call_without_raw_history_index_anchors_via_call_id() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p7");
+        send_daemon(&mut r, text_delta("p7", 0, "Inspecting."));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p7",
+                "c-no-idx",
+                "file_read",
+                Some(serde_json::json!({ "path": "lib.rs" })),
+                None,
+            ),
+        );
+        send_daemon(&mut r, tool_result_ev("p7", "c-no-idx", "fn main() {}"));
+        send_daemon(&mut r, text_delta("p7", 0, "Finished."));
+
+        let before = get_turn(&r, "p7");
+        assert_eq!(before.pre_answer_prose, vec!["Inspecting.", "Finished."]);
+        assert_eq!(before.activity_groups.len(), 1);
+        assert_eq!(before.activity_groups[0].items.len(), 1);
+
+        // History commits step 1 with the matching call_id: segment 0 anchors dynamically to 1
+        // and suppresses itself, while trailing "Finished." stays visible with tail_floor = 1.
+        send_history(
+            &mut r,
+            1,
+            "p7",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Inspecting."),
+                    tool_use_block("c-no-idx", "file_read", serde_json::json!({ "path": "lib.rs" }))
+                ]
+            }),
+        );
+        let after_commit1 = get_turn(&r, "p7");
+        assert_eq!(
+            after_commit1.pre_answer_prose,
+            vec!["Inspecting.", "Finished."]
+        );
+        assert_eq!(after_commit1.activity_groups.len(), 1);
+        assert_eq!(after_commit1.activity_groups[0].items.len(), 1);
+
+        // When step 2 commits, trailing "Finished." is superseded without duplication.
+        send_history(
+            &mut r,
+            2,
+            "p7",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [text_block("Finished.")]
+            }),
+        );
+        send_daemon(&mut r, turn_outcome_ev("p7", "completed"));
+        let final_turn = get_turn(&r, "p7");
+        assert_eq!(final_turn.pre_answer_prose, vec!["Inspecting."]);
+        assert_eq!(final_turn.final_answer_markdown.as_deref(), Some("Finished."));
+    }
+
+    fn thinking_delta(prompt_id: &str, block_index: u32, text: &str) -> DaemonEvent {
+        DaemonEvent::ContentBlockDelta(pt_wire::ContentBlockDeltaDaemonEvent {
+            block_index,
+            delta: BlockDeltaPayload::Thinking(pt_wire::TextDeltaPayload {
+                text: text.to_string(),
+                unknown_fields: BTreeMap::new(),
+            }),
+            prompt_id: prompt_id.to_string(),
+            subagent_handle: None,
+            unknown_fields: BTreeMap::new(),
+        })
+    }
+
+    fn make_baseline(
+        prompt_id: &str,
+        history_items: Vec<PublicHistoryItemV1>,
+        active_blocks: Vec<PublicBlockV1>,
+    ) -> BaselineInput {
+        let sync: SessionSyncSnapshotV1 = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "daemon_epoch": "ep-1",
+            "cursor": "10",
+            "catalog_revision": "1",
+            "actions": {
+                "can_submit_prompt": true,
+                "can_cancel_turn": true,
+                "can_queue_input": true,
+                "can_dequeue_newest": false,
+                "can_switch_selection": true,
+                "can_compact": true
+            },
+            "turn": {
+                "generation": 1,
+                "phase": "streaming",
+                "prompt_id": prompt_id,
+                "cancel_requested": false
+            },
+            "active_blocks": active_blocks,
+            "queue": { "revision": "0", "items": [] },
+            "interrogatives": [],
+            "selections": { "facet": "default", "model": "test-model" },
+            "context": {},
+            "notification_count": 0,
+            "history": {
+                "checkpoint_id": "cp-1",
+                "lineage": "main",
+                "total_items": history_items.len(),
+                "expires_at": "2099-01-01T00:00:00Z"
+            }
+        }))
+        .expect("sync snapshot");
+        let state: SessionStateSnapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "sess-turn-tracker",
+            "active_facet": "default",
+            "session_title": "Test"
+        }))
+        .expect("state snapshot");
+        let daemon_state: DaemonCatalogV1 = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "daemon_epoch": "ep-1",
+            "catalog_revision": "1"
+        }))
+        .expect("catalog snapshot");
+        BaselineInput {
+            sync: Fetched {
+                value: sync,
+                diagnostics: Vec::new(),
+            },
+            state: Fetched {
+                value: state,
+                diagnostics: Vec::new(),
+            },
+            daemon_state: Fetched {
+                value: daemon_state,
+                diagnostics: Vec::new(),
+            },
+            history_items,
+            history_diagnostics: Vec::new(),
+            projected_tool_meta: HashMap::new(),
+            jobs: Vec::new(),
+            permission_monitor: None,
+            notification_autodrain: None,
+            monitor_seq_before: 0,
+            autodrain_seq_before: 0,
+        }
+    }
+
+    #[test]
+    fn turn_tracker_out_of_order_committed_step_preserves_chronological_order_and_final_answer() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p-ooo");
+
+        // Live segment anchored at raw_index = 1 arrives before history commits raw_index = 1.
+        send_daemon(&mut r, text_delta("p-ooo", 0, "Inspecting."));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-ooo",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                Some(1),
+            ),
+        );
+        let step1_live = get_turn(&r, "p-ooo");
+        assert_eq!(step1_live.pre_answer_prose, vec!["Inspecting."]);
+        assert_eq!(
+            step1_live.content_order,
+            Some(vec![
+                TurnContentOrderItem::Prose { prose_index: 0 },
+                TurnContentOrderItem::ActivityGroup {
+                    group_id: "grp-p-ooo-0".to_string()
+                },
+            ])
+        );
+
+        // Committed step 3 arrives before committed step 1.
+        send_history(
+            &mut r,
+            3,
+            "p-ooo",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [text_block("Done.")]
+            }),
+        );
+        let mid = get_turn(&r, "p-ooo");
+        assert_eq!(mid.pre_answer_prose, vec!["Inspecting.", "Done."]);
+        assert_eq!(
+            mid.content_order,
+            Some(vec![
+                TurnContentOrderItem::Prose { prose_index: 0 },
+                TurnContentOrderItem::ActivityGroup {
+                    group_id: "grp-p-ooo-0".to_string()
+                },
+                TurnContentOrderItem::Prose { prose_index: 1 },
+            ])
+        );
+
+        // Completing the turn promotes step 3 ("Done.") to final_answer_markdown.
+        send_daemon(&mut r, turn_outcome_ev("p-ooo", "completed"));
+        let done = get_turn(&r, "p-ooo");
+        assert_eq!(done.pre_answer_prose, vec!["Inspecting."]);
+        assert_eq!(done.final_answer_markdown.as_deref(), Some("Done."));
+        assert_eq!(
+            done.content_order,
+            Some(vec![
+                TurnContentOrderItem::Prose { prose_index: 0 },
+                TurnContentOrderItem::ActivityGroup {
+                    group_id: "grp-p-ooo-0".to_string()
+                },
+            ])
+        );
+
+        // Late committed step 1 suppresses anchored live segment 1 without changing output.
+        send_history(
+            &mut r,
+            1,
+            "p-ooo",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Inspecting."),
+                    tool_use_block("c1", "file_read", serde_json::json!({ "path": "a.rs" }))
+                ]
+            }),
+        );
+        let settled = get_turn(&r, "p-ooo");
+        assert_eq!(settled.pre_answer_prose, vec!["Inspecting."]);
+        assert_eq!(settled.final_answer_markdown.as_deref(), Some("Done."));
+        assert_eq!(settled.content_order, done.content_order);
+    }
+
+    #[test]
+    fn turn_tracker_explicit_floor_from_baseline_is_not_bumped_by_late_deltas() {
+        let mut r = test_reducer();
+        let hist_item: PublicHistoryItemV1 = serde_json::from_value(serde_json::json!({
+            "raw_index": 1,
+            "lineage": "main",
+            "prompt_id": "p-floor",
+            "emitted_at": "2026-12-20T21:00:01Z",
+            "attribution": { "provenance": "model", "secret_coverage": "none" },
+            "body": {
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Step 1."),
+                    tool_use_block("c1", "file_read", serde_json::json!({ "path": "a.rs" }))
+                ]
+            }
+        }))
+        .expect("history item");
+
+        // Baseline establishes floor = After(Some(1)) with NO active_blocks.
+        let _ = r.replace_baseline(
+            make_baseline("p-floor", vec![hist_item], Vec::new()),
+            SnapshotReplaceReason::Initial,
+        );
+        let after_base = get_turn(&r, "p-floor");
+        assert_eq!(after_base.pre_answer_prose, vec!["Step 1."]);
+        assert_eq!(after_base.content_order.as_ref().map(Vec::len), Some(2));
+
+        // History commits step 2 before delayed live deltas for step 2 arrive.
+        send_history(
+            &mut r,
+            2,
+            "p-floor",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [text_block("Done.")]
+            }),
+        );
+        let after_commit = get_turn(&r, "p-floor");
+        assert_eq!(after_commit.pre_answer_prose, vec!["Step 1.", "Done."]);
+        assert_eq!(after_commit.content_order.as_ref().map(Vec::len), Some(3));
+
+        // Delayed live deltas for step 2 must NOT bump floor to 2 or duplicate "Done.".
+        send_daemon(&mut r, text_delta("p-floor", 0, "Done."));
+        send_daemon(&mut r, block_stop("p-floor", 0));
+        let after_late = get_turn(&r, "p-floor");
+        assert_eq!(after_late.pre_answer_prose, vec!["Step 1.", "Done."]);
+        assert_eq!(after_late.content_order.as_ref().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn turn_tracker_monotonic_tool_enrichment_and_history_preserves_live_thinking() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p-mono");
+
+        // Start live tool call to establish tool_started_ms, then commit richer history.
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-mono",
+                "c1",
+                "shell_exec",
+                Some(serde_json::json!({ "cwd": "/live" })),
+                Some(1),
+            ),
+        );
+        send_history(
+            &mut r,
+            1,
+            "p-mono",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [tool_use_block(
+                    "c1",
+                    "shell_exec",
+                    serde_json::json!({ "command": "cargo test", "cwd": "/repo" })
+                )]
+            }),
+        );
+        send_history(
+            &mut r,
+            2,
+            "p-mono",
+            serde_json::json!({
+                "type": "tool_result",
+                "results": [{
+                    "type": "tool_result",
+                    "tool_use_id": "c1",
+                    "is_error": true,
+                    "content": [{ "type": "text", "text": { "text": "failed: 1 error", "truncated": false } }]
+                }]
+            }),
+        );
+
+        let committed_turn = get_turn(&r, "p-mono");
+        let first_duration = committed_turn.activity_groups[0].items[0].duration_ms;
+        assert!(first_duration.is_some());
+        assert_eq!(committed_turn.activity_groups[0].label, "cargo test");
+        assert_eq!(
+            committed_turn.activity_groups[0].items[0].status,
+            ToolInvocationStatus::Error
+        );
+        assert_eq!(
+            committed_turn.activity_groups[0].items[0]
+                .output_text
+                .as_deref(),
+            Some("failed: 1 error")
+        );
+
+        // Delayed partial live ToolCall must preserve committed keys and merge complementary keys.
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-mono",
+                "c1",
+                "shell_exec",
+                Some(serde_json::json!({ "cwd": "/stale", "extra": true })),
+                Some(1),
+            ),
+        );
+        // Delayed live ToolResult with empty output and omitted is_error must NOT erase output,
+        // downgrade Error -> Ok, or overwrite duration_ms.
+        send_daemon(
+            &mut r,
+            DaemonEvent::ToolResult(ToolResultDaemonEvent {
+                call_id: "c1".to_string(),
+                content: Some(String::new()),
+                content_full: None,
+                is_error: None,
+                prompt_id: "p-mono".to_string(),
+                subagent_handle: None,
+                write_target: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+
+        let after_sparse = get_turn(&r, "p-mono");
+        let item = &after_sparse.activity_groups[0].items[0];
+        assert_eq!(after_sparse.activity_groups[0].label, "cargo test");
+        assert_eq!(
+            item.input_json,
+            serde_json::json!({ "command": "cargo test", "cwd": "/repo", "extra": true })
+        );
+        assert_eq!(item.status, ToolInvocationStatus::Error);
+        assert_eq!(item.output_text.as_deref(), Some("failed: 1 error"));
+        assert_eq!(item.duration_ms, first_duration);
+
+        // Live thinking streaming for a newer step must NOT be clobbered by delayed history items.
+        send_daemon(&mut r, thinking_delta("p-mono", 0, "Analyzing failure..."));
+        assert!(get_turn(&r, "p-mono")
+            .activity_groups
+            .iter()
+            .any(|g| g.label == "Thinking"));
+        send_history(
+            &mut r,
+            3,
+            "p-mono",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    { "type": "thinking", "text": { "text": "Old thinking", "truncated": false } },
+                    text_block("Earlier note.")
+                ]
+            }),
+        );
+        let with_thinking = get_turn(&r, "p-mono");
+        let thinking_group = with_thinking
+            .activity_groups
+            .iter()
+            .find(|g| g.label == "Thinking")
+            .expect("live thinking preserved across incremental history");
+        assert_eq!(
+            thinking_group.items[0].output_text.as_deref(),
+            Some("Analyzing failure...")
+        );
+    }
+
+    #[test]
+    fn turn_tracker_retry_wait_seals_tool_segment_and_is_noop_after_completion() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p-retry");
+
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-retry",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                None,
+            ),
+        );
+        // RetryWait seals the retained unindexed tool segment so a later unindexed call cannot merge into it.
+        send_daemon(
+            &mut r,
+            DaemonEvent::RetryWait(pt_wire::RetryWaitDaemonEvent {
+                attempt: 1,
+                delay_ms: 200,
+                error_summary: "transient".to_string(),
+                error_type: "transient".to_string(),
+                max_retries: 3,
+                prompt_id: "p-retry".to_string(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-retry",
+                "c2",
+                "file_read",
+                Some(serde_json::json!({ "path": "b.rs" })),
+                None,
+            ),
+        );
+
+        // Commit only c1: c2 must remain visible (no premature suppression) and c1 must not duplicate.
+        send_history(
+            &mut r,
+            1,
+            "p-retry",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [tool_use_block("c1", "file_read", serde_json::json!({ "path": "a.rs" }))]
+            }),
+        );
+        let partial = get_turn(&r, "p-retry");
+        assert_eq!(partial.activity_groups.len(), 1);
+        let ids: Vec<&str> = partial.activity_groups[0]
+            .items
+            .iter()
+            .map(|i| i.tool_use_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c1", "c2"]);
+
+        // Complete with uncommitted trailing prose, then send late RetryWait -> must be a no-op.
+        send_daemon(&mut r, text_delta("p-retry", 0, "Final."));
+        send_daemon(&mut r, turn_outcome_ev("p-retry", "completed"));
+        assert_eq!(
+            get_turn(&r, "p-retry").final_answer_markdown.as_deref(),
+            Some("Final.")
+        );
+        send_daemon(
+            &mut r,
+            DaemonEvent::RetryWait(pt_wire::RetryWaitDaemonEvent {
+                attempt: 2,
+                delay_ms: 400,
+                error_summary: "late".to_string(),
+                error_type: "late".to_string(),
+                max_retries: 3,
+                prompt_id: "p-retry".to_string(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(
+            get_turn(&r, "p-retry").final_answer_markdown.as_deref(),
+            Some("Final.")
+        );
+    }
+
+    #[test]
+    fn turn_tracker_baseline_active_blocks_continue_text_and_thinking_seamlessly() {
+        // Case A: thinking continuation from sync.active_blocks
+        let mut r_think = test_reducer();
+        let active_thinking_block: PublicBlockV1 = serde_json::from_value(serde_json::json!({
+            "type": "thinking",
+            "text": { "text": "Plan", "truncated": false }
+        }))
+        .expect("thinking block");
+        let _ = r_think.replace_baseline(
+            make_baseline("p-cont-think", Vec::new(), vec![active_thinking_block]),
+            SnapshotReplaceReason::Initial,
+        );
+        send_daemon(&mut r_think, thinking_delta("p-cont-think", 0, "ning."));
+        let turn_think = get_turn(&r_think, "p-cont-think");
+        assert_eq!(turn_think.activity_groups.len(), 1);
+        assert_eq!(turn_think.activity_groups[0].label, "Thinking");
+        assert_eq!(
+            turn_think.activity_groups[0].items[0]
+                .output_text
+                .as_deref(),
+            Some("Planning.")
+        );
+
+        // Case B: text continuation from sync.active_blocks
+        let mut r_text = test_reducer();
+        let active_text_block: PublicBlockV1 =
+            serde_json::from_value(text_block("Hel")).expect("text block");
+        let _ = r_text.replace_baseline(
+            make_baseline("p-cont-text", Vec::new(), vec![active_text_block]),
+            SnapshotReplaceReason::Initial,
+        );
+        send_daemon(&mut r_text, text_delta("p-cont-text", 0, "lo"));
+        let turn_text = get_turn(&r_text, "p-cont-text");
+        assert_eq!(turn_text.pre_answer_prose, vec!["Hello"]);
+        assert_eq!(
+            turn_text.content_order,
+            Some(vec![TurnContentOrderItem::Prose { prose_index: 0 }])
+        );
+    }
+
+    #[test]
+    fn turn_tracker_unindexed_segment_before_later_indexed_segment_preserves_order() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p-unidx-order");
+
+        send_daemon(&mut r, text_delta("p-unidx-order", 0, "First"));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-unidx-order",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                None,
+            ),
+        );
+        send_daemon(&mut r, text_delta("p-unidx-order", 0, "Second"));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-unidx-order",
+                "c2",
+                "file_read",
+                Some(serde_json::json!({ "path": "b.rs" })),
+                Some(3),
+            ),
+        );
+
+        let turn = get_turn(&r, "p-unidx-order");
+        assert_eq!(turn.pre_answer_prose, vec!["First", "Second"]);
+        assert_eq!(turn.activity_groups.len(), 2);
+        assert_eq!(turn.activity_groups[0].items[0].tool_use_id, "c1");
+        assert_eq!(turn.activity_groups[1].items[0].tool_use_id, "c2");
+        assert_eq!(
+            turn.content_order,
+            Some(vec![
+                TurnContentOrderItem::Prose { prose_index: 0 },
+                TurnContentOrderItem::ActivityGroup {
+                    group_id: turn.activity_groups[0].group_id.clone()
+                },
+                TurnContentOrderItem::Prose { prose_index: 1 },
+                TurnContentOrderItem::ActivityGroup {
+                    group_id: turn.activity_groups[1].group_id.clone()
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn turn_tracker_partial_reconciled_unindexed_segment_does_not_duplicate_prose() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p-partial");
+
+        send_daemon(&mut r, text_delta("p-partial", 0, "Working"));
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-partial",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                None,
+            ),
+        );
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-partial",
+                "c2",
+                "file_read",
+                Some(serde_json::json!({ "path": "b.rs" })),
+                None,
+            ),
+        );
+
+        // History commits [Text("Working"), Tool(c1)] only; c2 is still uncommitted.
+        send_history(
+            &mut r,
+            1,
+            "p-partial",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Working"),
+                    tool_use_block("c1", "file_read", serde_json::json!({ "path": "a.rs" }))
+                ]
+            }),
+        );
+
+        let turn = get_turn(&r, "p-partial");
+        assert_eq!(turn.pre_answer_prose, vec!["Working"]);
+        assert_eq!(turn.activity_groups.len(), 1);
+        let ids: Vec<&str> = turn.activity_groups[0]
+            .items
+            .iter()
+            .map(|i| i.tool_use_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c1", "c2"]);
+
+        // Reverse permutation: history commits [Text("Working"), Tool(c2)] while c1 is still uncommitted.
+        // Order must stay c1 -> c2 without duplicating "Working".
+        let mut r_rev = test_reducer();
+        send_turn_started(&mut r_rev, "p-partial-rev");
+        send_daemon(&mut r_rev, text_delta("p-partial-rev", 0, "Working"));
+        send_daemon(
+            &mut r_rev,
+            tool_call_ev(
+                "p-partial-rev",
+                "c1",
+                "file_read",
+                Some(serde_json::json!({ "path": "a.rs" })),
+                None,
+            ),
+        );
+        send_daemon(
+            &mut r_rev,
+            tool_call_ev(
+                "p-partial-rev",
+                "c2",
+                "file_read",
+                Some(serde_json::json!({ "path": "b.rs" })),
+                None,
+            ),
+        );
+        send_history(
+            &mut r_rev,
+            1,
+            "p-partial-rev",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [
+                    text_block("Working"),
+                    tool_use_block("c2", "file_read", serde_json::json!({ "path": "b.rs" }))
+                ]
+            }),
+        );
+        let turn_rev = get_turn(&r_rev, "p-partial-rev");
+        assert_eq!(turn_rev.pre_answer_prose, vec!["Working"]);
+        let ids_rev: Vec<&str> = turn_rev
+            .activity_groups
+            .iter()
+            .flat_map(|g| g.items.iter().map(|i| i.tool_use_id.as_str()))
+            .collect();
+        assert_eq!(ids_rev, vec!["c1", "c2"]);
+    }
+
+    #[test]
+    fn turn_tracker_tool_input_provenance_allows_complete_live_to_replace_truncated_committed() {
+        let mut r = test_reducer();
+        send_turn_started(&mut r, "p-prov");
+
+        // 1. Truncated committed input: {"command": "cargo..."}
+        send_history(
+            &mut r,
+            1,
+            "p-prov",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [{
+                    "type": "tool_use",
+                    "id": "c1",
+                    "name": "shell_exec",
+                    "input": { "value": { "command": "cargo..." }, "truncated": true }
+                }]
+            }),
+        );
+        assert_eq!(get_turn(&r, "p-prov").activity_groups[0].label, "cargo...");
+
+        // 2. Complete complementary live input: {"cwd": "/repo"}
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-prov",
+                "c1",
+                "shell_exec",
+                Some(serde_json::json!({ "cwd": "/repo" })),
+                Some(1),
+            ),
+        );
+        let mid = get_turn(&r, "p-prov");
+        assert_eq!(
+            mid.activity_groups[0].items[0].input_json,
+            serde_json::json!({ "command": "cargo...", "cwd": "/repo" })
+        );
+
+        // 3. Subsequent complete live input: {"command": "cargo test", "cwd": "/repo"}
+        // Must replace the truncated committed "command" value!
+        send_daemon(
+            &mut r,
+            tool_call_ev(
+                "p-prov",
+                "c1",
+                "shell_exec",
+                Some(serde_json::json!({ "command": "cargo test", "cwd": "/repo" })),
+                Some(1),
+            ),
+        );
+        let after = get_turn(&r, "p-prov");
+        assert_eq!(after.activity_groups[0].label, "cargo test");
+        assert_eq!(
+            after.activity_groups[0].items[0].input_json,
+            serde_json::json!({ "command": "cargo test", "cwd": "/repo" })
+        );
+    }
+
+    #[test]
+    fn turn_tracker_complete_live_tool_output_beats_truncated_committed_in_both_orders() {
+        let truncated_result = serde_json::json!({
+            "type": "tool_result",
+            "results": [{
+                "type": "tool_result",
+                "tool_use_id": "c1",
+                "is_error": false,
+                "content": [{ "type": "text", "text": { "text": "short...", "truncated": true } }]
+            }]
+        });
+
+        // Order A: complete live output first, then truncated committed history.
+        let mut r_live_first = test_reducer();
+        send_turn_started(&mut r_live_first, "p-trunc-a");
+        send_daemon(
+            &mut r_live_first,
+            tool_call_ev(
+                "p-trunc-a",
+                "c1",
+                "shell_exec",
+                Some(serde_json::json!({ "command": "echo full" })),
+                Some(1),
+            ),
+        );
+        send_daemon(&mut r_live_first, tool_result_ev("p-trunc-a", "c1", "full complete output"));
+        send_history(&mut r_live_first, 2, "p-trunc-a", truncated_result.clone());
+        assert_eq!(
+            get_turn(&r_live_first, "p-trunc-a").activity_groups[0].items[0]
+                .output_text
+                .as_deref(),
+            Some("full complete output")
+        );
+
+        // Order B: truncated committed history first, then complete live output.
+        let mut r_hist_first = test_reducer();
+        send_turn_started(&mut r_hist_first, "p-trunc-b");
+        send_history(
+            &mut r_hist_first,
+            1,
+            "p-trunc-b",
+            serde_json::json!({
+                "type": "assistant_message",
+                "blocks": [tool_use_block("c1", "shell_exec", serde_json::json!({ "command": "echo full" }))]
+            }),
+        );
+        send_history(&mut r_hist_first, 2, "p-trunc-b", truncated_result);
+        assert_eq!(
+            get_turn(&r_hist_first, "p-trunc-b").activity_groups[0].items[0]
+                .output_text
+                .as_deref(),
+            Some("short...")
+        );
+        send_daemon(&mut r_hist_first, tool_result_ev("p-trunc-b", "c1", "full complete output"));
+        assert_eq!(
+            get_turn(&r_hist_first, "p-trunc-b").activity_groups[0].items[0]
+                .output_text
+                .as_deref(),
+            Some("full complete output")
+        );
+    }
+
+    #[test]
+    fn turn_tracker_seeded_continuation_invalidated_on_message_and_block_boundaries() {
+        let earlier_text: PublicBlockV1 =
+            serde_json::from_value(text_block("Earlier")).expect("text block");
+        let plan_thinking: PublicBlockV1 = serde_json::from_value(serde_json::json!({
+            "type": "thinking",
+            "text": { "text": "Plan", "truncated": false }
+        }))
+        .expect("thinking block");
+
+        // (a) Baseline [Text("Earlier"), Thinking("Plan")] followed by MessageStart + thinking delta:
+        // must NOT append to "Plan".
+        let mut r_a = test_reducer();
+        let _ = r_a.replace_baseline(
+            make_baseline(
+                "p-bound-a",
+                Vec::new(),
+                vec![earlier_text.clone(), plan_thinking.clone()],
+            ),
+            SnapshotReplaceReason::Initial,
+        );
+        send_daemon(&mut r_a, message_start("p-bound-a"));
+        send_daemon(&mut r_a, thinking_delta("p-bound-a", 0, "Fresh thought"));
+        let turn_a = get_turn(&r_a, "p-bound-a");
+        let thinking_a = turn_a
+            .activity_groups
+            .iter()
+            .find(|g| g.label == "Thinking")
+            .expect("thinking group");
+        assert_eq!(
+            thinking_a.items[0].output_text.as_deref(),
+            Some("Fresh thought")
+        );
+
+        // (b) Baseline [Text("Earlier"), Thinking("Plan")] followed by ContentBlockStart(Text) + text delta:
+        // must create a separate prose block instead of appending to "Earlier".
+        let mut r_b = test_reducer();
+        let _ = r_b.replace_baseline(
+            make_baseline(
+                "p-bound-b",
+                Vec::new(),
+                vec![earlier_text.clone(), plan_thinking],
+            ),
+            SnapshotReplaceReason::Initial,
+        );
+        send_daemon(
+            &mut r_b,
+            DaemonEvent::ContentBlockStart(pt_wire::ContentBlockStartDaemonEvent {
+                block_index: 0,
+                block_type: ContentBlockKind::Text(pt_wire::UnitBlockKind::default()),
+                prompt_id: "p-bound-b".to_string(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        send_daemon(&mut r_b, text_delta("p-bound-b", 0, "Later"));
+        let turn_b = get_turn(&r_b, "p-bound-b");
+        assert_eq!(turn_b.pre_answer_prose, vec!["Earlier", "Later"]);
+        assert_eq!(
+            turn_b.content_order,
+            Some(vec![
+                TurnContentOrderItem::Prose { prose_index: 0 },
+                TurnContentOrderItem::Prose { prose_index: 1 },
+            ])
+        );
+
+        // (c) Baseline containing ONLY [Text("Earlier")] (open/bindable) followed by
+        // ContentBlockStart(Text) + text delta: must invalidate seeded continuation and
+        // create a separate prose block instead of appending to "Earlier".
+        let mut r_c = test_reducer();
+        let _ = r_c.replace_baseline(
+            make_baseline("p-bound-c", Vec::new(), vec![earlier_text]),
+            SnapshotReplaceReason::Initial,
+        );
+        send_daemon(
+            &mut r_c,
+            DaemonEvent::ContentBlockStart(pt_wire::ContentBlockStartDaemonEvent {
+                block_index: 0,
+                block_type: ContentBlockKind::Text(pt_wire::UnitBlockKind::default()),
+                prompt_id: "p-bound-c".to_string(),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        send_daemon(&mut r_c, text_delta("p-bound-c", 0, "Later"));
+        let turn_c = get_turn(&r_c, "p-bound-c");
+        assert_eq!(turn_c.pre_answer_prose, vec!["Earlier", "Later"]);
+        assert_eq!(
+            turn_c.content_order,
+            Some(vec![
+                TurnContentOrderItem::Prose { prose_index: 0 },
+                TurnContentOrderItem::Prose { prose_index: 1 },
+            ])
         );
     }
 }

@@ -344,6 +344,10 @@ impl SessionSubscriber {
             .ingest_unknown_diagnostics(diagnostics)
     }
 
+    pub fn on_daemon_disconnected(&self) -> Vec<BridgeEvent> {
+        self.lock_reducer().on_daemon_disconnected()
+    }
+
     pub async fn refresh_state(&self) -> Result<Vec<BridgeEvent>, ClientError> {
         let page = self.client.get_state().await?;
         let Fetched {
@@ -837,6 +841,10 @@ async fn run_subscription(
                 }
                 Some(Inbound::DaemonDisconnected) => {
                     daemon_task.abort();
+                    let events = subscriber.on_daemon_disconnected();
+                    if !forward(&events_tx, events) {
+                        break;
+                    }
                     tokio::time::sleep(delay).await;
                     daemon_task = tokio::spawn(daemon_reader_loop(
                         subscriber.clone(),
