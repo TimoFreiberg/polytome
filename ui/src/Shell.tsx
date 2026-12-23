@@ -6094,7 +6094,7 @@ export function Shell(p: {
               }}
             >
               <div data-quit-confirm-modal style={{ padding: "18px 20px", "max-width": "440px" }}>
-                <h2 style={{ margin: "0 0 8px", "font-size": "15px" }}>
+                <h2 style={{ margin: "0 0 8px", "font-size": "calc(15px * var(--pt-font-scale, 1))" }}>
                   Unsaved changes
                 </h2>
                 <p class="muted" style={{ margin: "0 0 14px", "line-height": "1.45" }}>

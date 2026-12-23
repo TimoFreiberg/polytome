@@ -36,6 +36,7 @@ import type {
 import type { Pane, PaneKind } from "./model";
 import { formatBoundaryWhitespace } from "./OverviewPopover";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { binding, pretty } from "./keys";
 
 const VALID_TAB_KINDS = new Set<WorkbenchTabKind>([
   "job",
@@ -866,11 +867,14 @@ export function RightSidebar(p: {
             type="button"
             class="rs-zoom"
             data-right-sidebar-zoom
-            title={
-              p.layout === "full"
-                ? "Restore split view"
-                : "Maximize right sidebar"
-            }
+            title={(() => {
+              const label =
+                p.layout === "full"
+                  ? "Restore split view"
+                  : "Maximize right sidebar";
+              const chord = binding("zoom");
+              return chord ? `${label} (${pretty(chord)})` : label;
+            })()}
             aria-label={
               p.layout === "full"
                 ? "Restore split view"
@@ -891,7 +895,11 @@ export function RightSidebar(p: {
           class="rs-collapse"
           data-right-sidebar-close
           data-toggle-drawer
-          title="Collapse right sidebar"
+          title={
+            binding("toggleDrawer")
+              ? `Collapse right sidebar (${pretty(binding("toggleDrawer"))})`
+              : "Collapse right sidebar"
+          }
           aria-label="Collapse right sidebar"
           aria-expanded={true}
           onClick={(e) => {
