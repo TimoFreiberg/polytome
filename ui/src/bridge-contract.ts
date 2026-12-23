@@ -506,9 +506,20 @@ export interface VcsSnapshot {
   resolved_to_commit?: string | null;
 }
 
+export interface VcsCommitSummary {
+  commit_id: string;
+  change_id?: string | null;
+  short_id: string;
+  author?: string | null;
+  subject: string;
+  body?: string | null;
+}
+
 export interface VcsDiffDocument extends VcsSnapshot {
   spec_label: string;
   snapshot_only?: boolean;
+  truncated_reason?: string | null;
+  commits?: VcsCommitSummary[];
   files: Array<{
     path: string;
     old_path?: string | null;

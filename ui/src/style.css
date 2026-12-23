@@ -3449,12 +3449,68 @@ input.jj-rev-input,
   align-items: baseline;
   gap: 4px;
   padding-left: 20px;
-  font-size: calc(12px * var(--pt-font-scale, 1));
+  padding-right: 10px;
+  font-size: var(--diffs-font-size, calc(12px * var(--pt-font-scale, 1)));
+  line-height: var(--diffs-line-height, 1.8);
+}
+.diff-line .ln {
+  width: 4ch;
+  min-width: 4ch;
+  text-align: right;
+  flex-shrink: 0;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.diff-line .ln-new {
+  margin-right: 4px;
+}
+.diff-line .sign {
+  width: 1ch;
+  flex-shrink: 0;
+  text-align: center;
+  user-select: none;
+  color: var(--dim);
+}
+.diff-line.add .sign,
+.diff-split-cell.add .sign {
+  color: var(--diff-add);
+  font-weight: 600;
+}
+.diff-line.del .sign,
+.diff-split-cell.del .sign {
+  color: var(--diff-del);
+  font-weight: 600;
+}
+.diff-line .diff-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre;
+}
+.diff-viewer[data-diff-wrap="true"] .diff-line .diff-text,
+.diff-viewer[data-diff-wrap="true"] .diff-split-cell .diff-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-x: visible;
+}
+.diff-word-add {
+  background: color-mix(in srgb, var(--diff-add) 28%, transparent);
+  border-radius: 2px;
+}
+.diff-word-del {
+  background: color-mix(in srgb, var(--diff-del) 28%, transparent);
+  border-radius: 2px;
+}
+.diff-ws {
+  color: var(--dim);
+  opacity: 0.55;
+  user-select: none;
 }
 .diff-comment-btn {
   position: absolute;
   left: 2px;
-  top: 0;
+  top: 2px;
   width: 16px;
   height: 16px;
   padding: 0;
@@ -3515,12 +3571,12 @@ input.jj-rev-input,
 .tok-punctuation { color: var(--syn-punctuation); }
 
 .diff-line.add {
-  color: var(--diff-add);
-  background: color-mix(in srgb, var(--diff-add) 10%, transparent);
+  color: var(--fg);
+  background: color-mix(in srgb, var(--diff-add) 11%, transparent);
 }
 .diff-line.del {
-  color: var(--diff-del);
-  background: color-mix(in srgb, var(--diff-del) 10%, transparent);
+  color: var(--fg);
+  background: color-mix(in srgb, var(--diff-del) 11%, transparent);
 }
 .diff-line.ctx {
   color: var(--diff-ctx);
@@ -4501,6 +4557,7 @@ input.jj-rev-input,
   display: none;
 }
 .rs-pane > .document.scroll,
+.rs-pane > .diff-viewer,
 .rs-pane > pre.scroll {
   flex: 1;
   min-height: 0;
@@ -5082,8 +5139,27 @@ input.jj-rev-input,
 .md-body blockquote.md-callout-caution { border-left-color: var(--error); background: color-mix(in srgb, var(--error) 10%, var(--rail)); }
 .md-body blockquote.md-callout-caution .md-callout-title { color: var(--error); }
 
-/* DiffViewer: preset comparison bar, file list, status badges, hunk jumping, collapse-all (F1–F3) */
-.diff-viewer { padding-top: 6px; }
+/* DiffViewer: preset comparison bar, commit tabs, hierarchical file tree sidebar, layout & polish */
+.diff-viewer {
+  --diffs-font-size: calc(12px * var(--pt-font-scale, 1));
+  --diffs-line-height: 1.8;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+.diff-viewer.is-resizing-sidebar {
+  user-select: none;
+  cursor: col-resize;
+}
+.diff-top-chrome {
+  flex: none;
+  padding: 6px 12px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
 .diff-rev-form {
   padding-bottom: 6px;
   margin-bottom: 6px;
@@ -5139,9 +5215,104 @@ input.jj-rev-input,
   padding: 0 9px;
   font-size: 12px;
 }
+.diff-commit-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 0 0 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.diff-commit-tab {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--box);
+  color: var(--mut);
+  font-size: 11.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.diff-commit-tab svg.lucide {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+.diff-commit-tab:hover {
+  color: var(--fg);
+  background: var(--hover);
+}
+.diff-commit-tab.active {
+  color: var(--fg);
+  background: var(--active);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  font-weight: 500;
+}
+.diff-commit-change {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 11px;
+}
+.diff-commit-hash {
+  font-size: 11px;
+}
+.diff-commit-subject {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.diff-commit-detail {
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--rail);
+  font-size: 12px;
+}
+.diff-commit-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+.diff-commit-detail-subject {
+  font-weight: 500;
+  color: var(--fg);
+}
+.diff-commit-author {
+  font-size: 11.5px;
+}
+.diff-commit-detail-body {
+  margin: 4px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  max-height: 84px;
+  overflow-y: auto;
+}
 .diff-loading {
   font-size: 11.5px;
   font-style: italic;
+}
+.diff-doc-truncated {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--line));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning) 12%, var(--rail));
+  color: var(--warning);
+  font-size: 11px;
+  font-weight: 500;
 }
 .diff-viewer[data-diff-loading="true"] .diff-file {
   opacity: 0.65;
@@ -5187,8 +5358,6 @@ input.jj-rev-input,
   justify-content: space-between;
   gap: 4px;
   padding: 2px 0 6px;
-  margin-bottom: 6px;
-  border-bottom: 1px solid var(--line);
   background: transparent;
   font-size: 12px;
 }
@@ -5228,6 +5397,10 @@ input.jj-rev-input,
   background: var(--bg);
   color: var(--fg);
 }
+.diff-tool-btn.active {
+  background: var(--active);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
 .diff-tool-btn:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--gold) 55%, var(--line));
 }
@@ -5242,32 +5415,244 @@ input.jj-rev-input,
   border-radius: 3px;
   background: var(--rail);
 }
+.diff-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.diff-sidebar {
+  flex: none;
+  width: var(--diff-sidebar-width, 224px);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--line);
+  background: var(--rail);
+  overflow: hidden;
+}
+.diff-sidebar-head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.diff-tree-search {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.diff-tree-search svg.lucide {
+  width: 12px;
+  height: 12px;
+  color: var(--mut);
+  flex: none;
+}
+.diff-tree-filter-input {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11.5px;
+  outline: none;
+}
+.diff-viewed-progress {
+  font-size: 11px;
+  padding: 0 2px;
+}
+.diff-sidebar-resizer {
+  flex: none;
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+.diff-sidebar-resizer:hover,
+.diff-viewer.is-resizing-sidebar .diff-sidebar-resizer {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.diff-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 8px 12px;
+}
+.diff-main-inner {
+  max-width: none;
+}
 .diff-file-list {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 1px;
-  max-height: 140px;
   overflow-y: auto;
-  padding: 2px;
-  margin-bottom: 4px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--box);
+  padding: 4px;
 }
-.diff-file-list-item {
+.diff-tree-empty {
+  padding: 10px 8px;
+  font-size: 11.5px;
+  text-align: center;
+}
+.diff-tree-dir-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   width: 100%;
   padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mut);
+  font-size: 11.5px;
+  text-align: left;
+}
+.diff-tree-dir-btn:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+.diff-tree-chevron,
+.diff-tree-folder-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--mut);
+}
+.diff-tree-chevron svg.lucide,
+.diff-tree-folder-icon svg.lucide {
+  width: 12px;
+  height: 12px;
+}
+.diff-tree-dir-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+}
+.diff-tree-dir-count {
+  flex: none;
+  font-size: 10.5px;
+}
+.diff-file-list-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
   border: 1px solid transparent;
   border-radius: 4px;
+  background: transparent;
+}
+.diff-file-item-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 5px 2px 2px;
+  border: 0;
   background: transparent;
   color: var(--fg);
   text-align: left;
   font-size: 12px;
 }
-.workbench[data-workbench-layout="full"] .diff-viewer {
+.diff-file-list-item:hover {
+  background: var(--hover);
+  z-index: 6;
+}
+.diff-file-list-item:hover .diff-file-item-path {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
+  position: relative;
+  background: var(--hover);
+  padding-right: 6px;
+}
+.diff-file-list-item.active {
+  background: var(--active);
+  border-color: color-mix(in srgb, var(--gold) 45%, transparent);
+}
+.diff-file-list-item.collapsed .diff-file-item-path,
+.diff-file-list-item.viewed .diff-file-item-path {
+  opacity: 0.65;
+}
+.diff-file-list-item.viewed .diff-file-item-path {
+  text-decoration: line-through;
+}
+.diff-file-item-path { flex: 1; min-width: 0; font-size: 12px; }
+.diff-file-comment-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+.diff-file-comment-badge svg.lucide {
+  width: 10px;
+  height: 10px;
+}
+.diff-viewer.is-stacked-sidebar .diff-top-chrome {
+  padding: 4px 8px 0;
+}
+.diff-viewer.is-stacked-sidebar .diff-rev-form {
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+}
+.diff-viewer.is-stacked-sidebar .diff-toolbar {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 0 4px;
+  gap: 6px;
+}
+.diff-viewer.is-stacked-sidebar .diff-toolbar::-webkit-scrollbar {
+  display: none;
+}
+.diff-viewer.is-stacked-sidebar .diff-toolbar-meta,
+.diff-viewer.is-stacked-sidebar .diff-toolbar-actions {
+  flex: none;
+  flex-wrap: nowrap;
+}
+.diff-viewer.is-stacked-sidebar .diff-tool-btn kbd {
+  display: none;
+}
+.diff-viewer.is-stacked-sidebar .diff-workspace {
+  flex-direction: column;
+}
+.diff-viewer.is-stacked-sidebar .diff-sidebar {
+  width: 100%;
+  border-right: 0;
+  border-bottom: 1px solid var(--line);
+}
+.diff-viewer.is-stacked-sidebar .diff-sidebar-head {
+  flex-direction: row;
+  align-items: center;
+  padding: 3px 6px;
+}
+.diff-viewer.is-stacked-sidebar .diff-tree-search {
+  flex: 1;
+}
+.diff-viewer.is-stacked-sidebar .diff-file-list {
+  max-height: 76px;
+  padding: 2px 6px;
+}
+.diff-viewer.is-stacked-sidebar .diff-main {
+  padding: 4px 8px;
+}
+.workbench[data-workbench-layout="full"] .diff-main {
   padding-bottom: 84px;
 }
 @media (max-width: 900px) {
@@ -5288,21 +5673,11 @@ input.jj-rev-input,
     padding: 5px 11px;
     box-shadow: none;
   }
-  .workbench[data-workbench-layout="full"] .diff-viewer {
+  .workbench[data-workbench-layout="full"] .diff-main {
     padding-bottom: 24px;
   }
-  .diff-viewer { padding-top: 4px; }
-  .diff-file-list { max-height: 92px; }
+  .diff-top-chrome { padding: 4px 8px 0; }
 }
-.diff-file-list-item:hover {
-  background: var(--hover);
-}
-.diff-file-list-item.active {
-  background: var(--active);
-  border-color: color-mix(in srgb, var(--gold) 45%, transparent);
-}
-.diff-file-list-item.collapsed .diff-file-item-path { opacity: 0.7; }
-.diff-file-item-path { flex: 1; min-width: 0; font-size: 12px; }
 .diff-counts {
   flex: none;
   font-size: 11.5px;
@@ -5348,24 +5723,101 @@ input.jj-rev-input,
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--box);
-  overflow: hidden;
+  overflow: clip;
 }
 .diff-file-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 6px 10px;
-  border: 0;
+  min-height: 40px;
+  height: 40px;
+  box-sizing: border-box;
+  padding: 0 10px 0 0;
   border-bottom: 1px solid var(--line);
-  border-radius: 0;
   background: var(--rail);
   color: var(--fg);
-  text-align: left;
   font-size: 12.5px;
 }
 .diff-file.collapsed .diff-file-head { border-bottom-color: transparent; }
-.diff-file-head:hover { background: color-mix(in srgb, var(--active) 55%, var(--rail)); }
+.diff-file-head:hover { background: color-mix(in srgb, var(--active) 45%, var(--rail)); }
+.diff-file-head-toggle {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px 0 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font-size: inherit;
+}
+.diff-file-head-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.diff-file-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--mut);
+  font-size: 11px;
+}
+.diff-file-action-btn:hover {
+  color: var(--fg);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.diff-file-action-btn svg.lucide {
+  width: 12px;
+  height: 12px;
+}
+.diff-viewed-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--mut);
+  cursor: pointer;
+  user-select: none;
+}
+.diff-viewed-label input[type="checkbox"] {
+  appearance: auto;
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.diff-file.viewed .diff-viewed-label {
+  color: var(--fg);
+}
+.diff-generated-badge {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--mut) 35%, var(--line));
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--mut);
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+.diff-file-notice {
+  padding: 8px 12px;
+  font-size: 12px;
+}
 .diff-file-chevron {
   flex: none;
   display: inline-flex;
@@ -5473,12 +5925,23 @@ input.jj-rev-input,
   gap: 3px;
   min-width: 0;
   padding: 0 6px 0 18px;
+  font-size: var(--diffs-font-size, calc(12px * var(--pt-font-scale, 1)));
+  line-height: var(--diffs-line-height, 1.8);
   white-space: pre;
   overflow: hidden;
 }
 .diff-split-cell.right { border-left: 1px solid color-mix(in srgb, var(--line) 75%, transparent); }
 .diff-split-cell .diff-comment-btn { left: 1px; }
-.diff-split-cell .ln { min-width: 2.2em; margin-right: 2px; flex-shrink: 0; }
+.diff-split-cell .ln {
+  width: 4ch;
+  min-width: 4ch;
+  text-align: right;
+  margin-right: 2px;
+  flex-shrink: 0;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
 .diff-split-cell .sign { flex-shrink: 0; }
 .diff-split-cell .diff-text {
   flex: 1;
@@ -5488,12 +5951,12 @@ input.jj-rev-input,
   scrollbar-width: thin;
 }
 .diff-split-cell.add {
-  color: var(--diff-add);
-  background: color-mix(in srgb, var(--diff-add) 10%, transparent);
+  color: var(--fg);
+  background: color-mix(in srgb, var(--diff-add) 11%, transparent);
 }
 .diff-split-cell.del {
-  color: var(--diff-del);
-  background: color-mix(in srgb, var(--diff-del) 10%, transparent);
+  color: var(--fg);
+  background: color-mix(in srgb, var(--diff-del) 11%, transparent);
 }
 .diff-split-cell.ctx { color: var(--diff-ctx); }
 .diff-split-cell.empty { background: color-mix(in srgb, var(--rail) 65%, transparent); }

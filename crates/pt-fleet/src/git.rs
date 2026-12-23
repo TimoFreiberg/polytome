@@ -120,7 +120,7 @@ impl Drop for TempDiffDir {
 use crate::env::{apply_augmented_path, resolve_executable};
 use crate::error::FleetError;
 use crate::vcs::Repo;
-use pt_bridge::{VcsDiffDocument,VcsDiffSide,VcsDiffSpec};
+use pt_bridge::{VcsCommitSummary, VcsDiffDocument, VcsDiffSide, VcsDiffSpec};
 fn git_command_failed(args: &[&str], out: &std::process::Output) -> FleetError {
     FleetError::CommandFailed {
         command: format!("git {}", args.join(" ")),
@@ -701,6 +701,62 @@ pub(crate) async fn diff(
     compare(repo, label, old, new, live, paths).await
 }
 
+async fn list_commits(repo: &Repo<'_>, old: &str, new: &str) -> Vec<VcsCommitSummary> {
+    if old == new || matches!(new, GIT_EMPTY_TREE_SHA1 | GIT_EMPTY_TREE_SHA256) {
+        return Vec::new();
+    }
+    let range = if matches!(old, GIT_EMPTY_TREE_SHA1 | GIT_EMPTY_TREE_SHA256) {
+        new.to_string()
+    } else {
+        format!("{old}..{new}")
+    };
+    let Ok(raw) = repo
+        .git(&[
+            "log",
+            "--reverse",
+            "-n",
+            "50",
+            "--format=%H%x1f%h%x1f%an%x1f%s%x1f%b%x1e",
+            &range,
+        ])
+        .await
+    else {
+        return Vec::new();
+    };
+    parse_git_commits(&raw)
+}
+
+fn parse_git_commits(raw: &str) -> Vec<VcsCommitSummary> {
+    let mut commits = Vec::new();
+    for record in raw.split('\x1e') {
+        let record = record.trim_start_matches(['\r', '\n']);
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(5, '\x1f');
+        let Some(commit_id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let short_id = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&commit_id[..commit_id.len().min(8)]);
+        let author = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        let subject = parts.next().unwrap_or("").trim();
+        let body = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        commits.push(VcsCommitSummary {
+            commit_id: commit_id.to_string(),
+            change_id: None,
+            short_id: short_id.to_string(),
+            author: author.map(str::to_string),
+            subject: subject.to_string(),
+            body: body.map(str::to_string),
+        });
+    }
+    commits
+}
+
 async fn compare(
     repo: &Repo<'_>,
     label: String,
@@ -721,7 +777,10 @@ async fn compare(
             let common = repo
                 .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
                 .await?;
-            return local_live(repo, Path::new(common.trim_end()), pin, label, paths).await;
+            let mut doc =
+                local_live(repo, Path::new(common.trim_end()), pin, label, paths).await?;
+            doc.commits = list_commits(repo, &old, &new).await;
+            return Ok(doc);
         }
         let (seed, base, direction) = if side == VcsDiffSide::New {
             (&new, &old, "forward")
@@ -756,6 +815,7 @@ async fn compare(
     };
     let mut doc = crate::jj::parse_git_unified_diff(label, &normalize_git_hunk_headers(&raw));
     doc.snapshot = pin;
+    doc.commits = list_commits(repo, &old, &new).await;
     Ok(doc)
 }
 

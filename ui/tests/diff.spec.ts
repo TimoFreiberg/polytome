@@ -101,7 +101,7 @@ test("F1: diff file list with status & counts, click-to-scroll, collapse-all, n/
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
-    await page.getByRole("button", { name: "F1 Diff Viewer", exact: true }).click();
+    await page.locator("aside").getByRole("button", { name: /F1 Diff Viewer/ }).first().click();
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
@@ -330,7 +330,7 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
-    await page.getByRole("button", { name: "F2 Split Diff", exact: true }).click();
+    await page.locator("aside").getByRole("button", { name: /F2 Split Diff/ }).first().click();
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
@@ -356,7 +356,7 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
 
     // Reloading preserves both the maximized sidebar layout and Split preference.
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.getByRole("button", { name: "F2 Split Diff", exact: true }).click();
+    await page.locator("aside").getByRole("button", { name: /F2 Split Diff/ }).first().click();
     await expect(diffViewer).toBeVisible({ timeout: 15_000 });
     await expect(diffViewer).toHaveAttribute("data-diff-preferred-mode", "split");
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
@@ -645,7 +645,7 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
-    await page.getByRole("button", { name: "F3 Preset Diff", exact: true }).click();
+    await page.locator("aside").getByRole("button", { name: /F3 Preset Diff/ }).first().click();
     await expect(page.locator("[data-composer]")).toBeVisible();
 
     await page.locator("[data-toggle-drawer]").click();
@@ -951,7 +951,7 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
-    await page.getByRole("button", { name: "H4 Diff Hardening", exact: true }).click();
+    await page.locator("aside").getByRole("button", { name: /H4 Diff Hardening/ }).first().click();
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
@@ -1226,7 +1226,7 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
-    await page.getByRole("button", { name: "H4 Boundary Checks", exact: true }).click();
+    await page.locator("aside").getByRole("button", { name: /H4 Boundary Checks/ }).first().click();
     await expect(page.locator("[data-composer]")).toBeVisible();
 
     await page.locator("[data-toggle-drawer]").click();
@@ -1441,11 +1441,251 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
     );
 
     // Gap 201: only "Show 20 more lines" (no "Expand all" button).
-    const gap201Card = diffPane.locator('[data-diff-file="src/gap_201.ts"]');
-    await expect(gap201Card.locator('[data-diff-expand="src/gap_201.ts:1"]')).toHaveText(
+    const gap201Card = diffPane.locator('[data-diff-file="src/gap_021.ts"]');
+    await expect(gap201Card).toBeVisible();
+    const gap201Real = diffPane.locator('[data-diff-file="src/gap_201.ts"]');
+    await expect(gap201Real.locator('[data-diff-expand="src/gap_201.ts:1"]')).toHaveText(
       "Show 20 more lines",
     );
-    await expect(gap201Card.locator('[data-diff-expand-all="src/gap_201.ts:1"]')).toHaveCount(0);
+    await expect(gap201Real.locator('[data-diff-expand-all="src/gap_201.ts:1"]')).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await repo?.cleanup();
+    await rm(runtimeDir, { recursive: true, force: true });
+  }
+});
+
+test("P0/P1: syntax highlighting, word diffs, auto/wrap/whitespace toggles, EOF expansion, tree sidebar, viewed, lockfile auto-collapse, and commit tabs", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-p0p1-diff-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const runJj = (args: string[], cwd: string, env: NodeJS.ProcessEnv) => {
+    const res = spawnSync("jj", ["--no-pager", ...args], {
+      cwd,
+      env,
+      encoding: "utf8",
+    });
+    if (res.status !== 0) {
+      throw new Error(`jj ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+    }
+  };
+
+  try {
+    repo = await createFixtureRepo();
+
+    // Create a clean base bookmark `main` on @-, then make 2 distinct commits + working copy edits
+    // so Branch (trunk()..@) has multiple commits for commit tabs testing.
+    runJj(["bookmark", "create", "main", "-r", "@-"], repo.repoDir, repo.jjEnv);
+    runJj(
+      ["config", "set", "--repo", 'revset-aliases."trunk()"', "main"],
+      repo.repoDir,
+      repo.jjEnv,
+    );
+
+    // Base file with 15 lines so editing line 1 leaves trailing EOF lines to expand.
+    const eofLines = Array.from(
+      { length: 15 },
+      (_, idx) => `export const eofLine${idx + 1} = "val_${idx + 1}";`,
+    );
+    await mkdir(join(repo.repoDir, "src", "nested"), { recursive: true });
+    await writeFile(
+      join(repo.repoDir, "src", "nested", "sample.ts"),
+      `${eofLines.join("\n")}\n`,
+    );
+    runJj(["commit", "-m", "feat: add nested sample\n\nDetailed body for commit one."], repo.repoDir, repo.jjEnv);
+
+    // Commit 2: modify line 1 with a partial word change (for word-level diff) and add a lockfile + generated file.
+    const editedEofLines = [...eofLines];
+    editedEofLines[0] = 'export const eofLine1 = "val_updated_1";';
+    await writeFile(
+      join(repo.repoDir, "src", "nested", "sample.ts"),
+      `${editedEofLines.join("\n")}\n`,
+    );
+    await writeFile(
+      join(repo.repoDir, "Cargo.lock"),
+      "# auto-generated lockfile\nversion = 3\n",
+    );
+    await writeFile(
+      join(repo.repoDir, "src", "schema.gen.ts"),
+      "export const generated = true;\n",
+    );
+    runJj(["commit", "-m", "chore: update sample and lockfile"], repo.repoDir, repo.jjEnv);
+
+    // Working copy (@): add one more file.
+    await writeFile(
+      join(repo.repoDir, "src", "wc_extra.ts"),
+      'export const greeting = "hello world";\n',
+    );
+
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0p0p1-diff-ux",
+        "--title",
+        "P0P1 Diff UX",
+        "--scenario",
+        "file-tools",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    await nextLine(fixture, "pt-sim-fixture");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.locator("aside").getByRole("button", { name: /P0P1 Diff UX/ }).first().click();
+    await expect(page.locator("[data-composer]")).toBeVisible();
+
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="review"]').dblclick();
+    const diffPane = page.locator('[data-pane="jj"]');
+    const diffViewer = diffPane.locator("[data-diff-viewer]");
+    await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+
+    // Switch to Branch preset so we get all 3 commits + all files.
+    await diffPane.locator("[data-diff-preset]").selectOption("trunk_to_wc");
+
+    // 1. Commit tabs: All + individual commits in range.
+    const commitTabs = diffPane.locator("[data-diff-commit-tabs]");
+    await expect(commitTabs).toBeVisible({ timeout: 15_000 });
+    await expect(commitTabs.locator('[data-diff-commit-tab="all"]')).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const individualTabs = commitTabs.locator('[data-diff-commit-tab]:not([data-diff-commit-tab="all"])');
+    const commitTabCount = await individualTabs.count();
+    expect(commitTabCount).toBeGreaterThanOrEqual(2);
+
+    // Click the second commit tab ("chore: update sample and lockfile") and verify commit detail + scoped files.
+    const updateTab = individualTabs.filter({ hasText: "chore: update sample and lockfile" }).first();
+    await updateTab.click();
+    await expect(updateTab).toHaveAttribute("aria-selected", "true");
+    await expect(diffPane.locator("[data-diff-commit-detail]")).toContainText(
+      "chore: update sample and lockfile",
+    );
+
+    // 2. Auto-collapse lockfile & generated file.
+    await expect(diffPane.locator('[data-diff-file="Cargo.lock"]')).toHaveAttribute(
+      "data-collapsed",
+      "true",
+    );
+    await expect(diffPane.locator('[data-diff-file="src/schema.gen.ts"]')).toHaveAttribute(
+      "data-collapsed",
+      "true",
+    );
+    await expect(diffPane.locator('[data-diff-file="src/nested/sample.ts"]')).toHaveAttribute(
+      "data-collapsed",
+      "false",
+    );
+
+    // 3. Syntax highlighting + intra-line word-level diff + Word diffs toggle.
+    const sampleCard = diffPane.locator('[data-diff-file="src/nested/sample.ts"]');
+    await expect(sampleCard.locator(".tok-keyword").first()).toBeVisible({ timeout: 10_000 });
+    await expect(sampleCard.locator(".diff-word-add").first()).toBeVisible();
+    await expect(sampleCard.locator(".diff-word-del").first()).toBeVisible();
+
+    // Toggling Word diffs off removes .diff-word-add / .diff-word-del.
+    await diffPane.locator("[data-diff-word-diff-toggle]").click();
+    await expect(diffViewer).toHaveAttribute("data-diff-word-diffs", "false");
+    await expect(sampleCard.locator(".diff-word-add")).toHaveCount(0);
+    await diffPane.locator("[data-diff-word-diff-toggle]").click();
+    await expect(sampleCard.locator(".diff-word-add").first()).toBeVisible();
+
+    // 4. Dual old/new line-number gutters in unified mode.
+    await diffPane.locator('[data-diff-mode-btn="unified"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+    const firstAddLine = sampleCard.locator(".diff-line.add").first();
+    await expect(firstAddLine.locator("[data-diff-old-line]")).toHaveCount(1);
+    await expect(firstAddLine.locator("[data-diff-new-line]")).toHaveText("1");
+
+    // 5. Trailing EOF context expansion after the last hunk.
+    const eofBtn = sampleCard.locator('[data-diff-expand="src/nested/sample.ts:eof"]');
+    await expect(eofBtn).toBeVisible();
+    await expect(sampleCard).not.toContainText("eofLine15");
+    await eofBtn.click();
+    await expect(sampleCard).toContainText("eofLine15", { timeout: 10_000 });
+    await expect(eofBtn).toHaveCount(0);
+
+    // 6. Auto mode switches to Split when maximized (>= 800px) and Unified when narrow.
+    await diffPane.locator('[data-diff-mode-btn="auto"]').click();
+    await expect(diffViewer).toHaveAttribute("data-diff-preferred-mode", "auto");
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
+    await page.locator("[data-right-sidebar-zoom]").click();
+    await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
+
+    // 7. Wrap toggle (`w` shortcut) & Whitespace toggle.
+    await diffPane.locator(".diff-spec-label").click();
+    await page.keyboard.press("w");
+    await expect(diffViewer).toHaveAttribute("data-diff-wrap", "true");
+    await page.keyboard.press("w");
+    await expect(diffViewer).toHaveAttribute("data-diff-wrap", "false");
+
+    await diffPane.locator("[data-diff-whitespace-toggle]").click();
+    await expect(diffViewer).toHaveAttribute("data-diff-whitespace", "true");
+    await expect(sampleCard.locator(".diff-ws").first()).toBeVisible();
+    await diffPane.locator("[data-diff-whitespace-toggle]").click();
+    await expect(sampleCard.locator(".diff-ws")).toHaveCount(0);
+
+    // 8. Hierarchical directory tree sidebar, search filter, `b` toggle, Viewed checkbox, and Open file.
+    const sidebar = diffPane.locator("[data-diff-sidebar]");
+    await expect(sidebar).toBeVisible();
+    await expect(sidebar.locator("[data-diff-tree-dir]").first()).toBeVisible();
+
+    const treeFilter = sidebar.locator("[data-diff-tree-filter]");
+    await treeFilter.fill("sample");
+    await expect(sidebar.locator("[data-diff-file-item]")).toHaveCount(1);
+    await treeFilter.fill("");
+    await expect(sidebar.locator("[data-diff-file-item]")).toHaveCount(3);
+
+    // `b` shortcut hides and restores the sidebar.
+    await diffPane.locator(".diff-spec-label").click();
+    await page.keyboard.press("b");
+    await expect(sidebar).toHaveCount(0);
+    await page.keyboard.press("b");
+    await expect(sidebar).toBeVisible();
+
+    // Viewed checkbox auto-collapses the file card and updates viewed progress.
+    const viewedCheckbox = sampleCard.locator('[data-diff-viewed-checkbox="src/nested/sample.ts"]');
+    await viewedCheckbox.check();
+    await expect(sampleCard).toHaveAttribute("data-collapsed", "true");
+    await expect(sidebar.locator("[data-diff-viewed-progress]")).toContainText("1/3 viewed");
+    await viewedCheckbox.uncheck();
+    await expect(sampleCard).toHaveAttribute("data-collapsed", "false");
+
+    // Clicking `All` commit tab restores the full branch range including src/wc_extra.ts.
+    await commitTabs.locator('[data-diff-commit-tab="all"]').click();
+    await expect(diffPane.locator('[data-diff-file-item="src/wc_extra.ts"]')).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // Clicking "Open" opens the file in an editable CodeMirror tab.
+    await diffPane.locator('[data-diff-open-file="src/wc_extra.ts"]').click();
+    await expect(page.locator(".cm-editor").first()).toBeVisible({ timeout: 10_000 });
 
     expect(pageErrors).toEqual([]);
   } finally {

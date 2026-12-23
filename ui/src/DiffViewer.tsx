@@ -15,9 +15,21 @@ import {
   ChevronUp,
   ChevronsDownUp,
   ChevronsUpDown,
+  ExternalLink,
+  Folder,
+  FolderOpen,
+  GitCommitHorizontal,
+  MessageSquare,
+  PanelLeft,
+  Search,
   UnfoldVertical,
+  WrapText,
 } from "lucide-solid";
-import type { VcsDiffDocument, VcsDiffSpec } from "./bridge-contract";
+import type {
+  VcsCommitSummary,
+  VcsDiffDocument,
+  VcsDiffSpec,
+} from "./bridge-contract";
 import { RpcCallError } from "./transport";
 import { writeClipboard } from "./model";
 import { isEditableTarget, isImeEvent, isRecordingShortcut } from "./keys";
@@ -26,11 +38,22 @@ import {
   usePaneScrollMemory,
   type DocumentProps,
 } from "./Documents";
+import {
+  computeWordDiff,
+  getCachedDiffLanguage,
+  highlightLines,
+  isAutoCollapsedFile,
+  loadDiffLanguage,
+  mergeSyntaxAndWordSpans,
+  type RenderedSpan,
+  type WordDiffSpan,
+} from "./diff-highlight";
 
 type DiffFileEntry = VcsDiffDocument["files"][number];
 type DiffHunkEntry = DiffFileEntry["hunks"][number];
 type DiffLineEntry = DiffHunkEntry["lines"][number];
-type DiffViewMode = "unified" | "split";
+type DiffViewMode = "auto" | "unified" | "split";
+type EffectiveDiffMode = "unified" | "split";
 type BuiltinDiffPresetId = "working_copy" | "parent_to_wc" | "trunk_to_wc";
 type DiffPresetId = BuiltinDiffPresetId | "custom" | "custom_range";
 type DiffFetchResult =
@@ -193,13 +216,17 @@ type CommentAnchor = {
 
 type SplitRow = {
   left: DiffLineEntry | null;
+  leftIdx: number;
   right: DiffLineEntry | null;
+  rightIdx: number;
 };
 
 type ExpandedGapState = {
   lines: DiffLineEntry[];
   loading: boolean;
   error: string | null;
+  hasMore?: boolean;
+  totalLines?: number | null;
 };
 
 type GapDescriptor = {
@@ -215,21 +242,49 @@ type GapDescriptor = {
   path: string;
 };
 
+type DiffTreeNode =
+  | {
+      kind: "dir";
+      id: string;
+      name: string;
+      children: DiffTreeNode[];
+      fileCount: number;
+    }
+  | {
+      kind: "file";
+      id: string;
+      name: string;
+      file: DiffFileEntry;
+    };
+
 const DIFF_MODE_STORAGE_KEY = "pt.diff.mode";
+const DIFF_WRAP_STORAGE_KEY = "pt.diff.wrap";
+const DIFF_WS_STORAGE_KEY = "pt.diff.whitespace";
+const DIFF_WORD_STORAGE_KEY = "pt.diff.wordDiff";
+const DIFF_SIDEBAR_OPEN_KEY = "pt.diff.sidebarOpen";
+const DIFF_SIDEBAR_WIDTH_KEY = "pt.diff.sidebarWidth";
+
 const EXPAND_STEP = 20;
 const MAX_EXPAND_ALL_GAP = 200;
 const INITIAL_VISIBLE_FILES = 50;
 const VISIBLE_FILES_STEP = 50;
 const NARROW_VIEWPORT_PX = 860;
 const NARROW_CONTAINER_PX = 600;
+const AUTO_SPLIT_MIN_PX = 800;
+const SIDEBAR_MIN_WIDTH = 160;
+const SIDEBAR_MAX_WIDTH = 420;
+const SIDEBAR_DEFAULT_WIDTH = 224;
+const VIRTUALIZE_ROW_THRESHOLD = 200;
+const VIRTUALIZE_OVERSCAN = 36;
+const ESTIMATED_ROW_HEIGHT_PX = 22;
 
 function readStoredDiffMode(): DiffViewMode {
   try {
-    return window.localStorage.getItem(DIFF_MODE_STORAGE_KEY) === "split"
-      ? "split"
-      : "unified";
+    const val = window.localStorage.getItem(DIFF_MODE_STORAGE_KEY);
+    if (val === "unified" || val === "split" || val === "auto") return val;
+    return "auto";
   } catch {
-    return "unified";
+    return "auto";
   }
 }
 
@@ -238,6 +293,45 @@ function writeStoredDiffMode(mode: DiffViewMode): void {
     window.localStorage.setItem(DIFF_MODE_STORAGE_KEY, mode);
   } catch {
     // Ignore storage errors in restricted contexts.
+  }
+}
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const val = window.localStorage.getItem(key);
+    if (val === "true") return true;
+    if (val === "false") return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStoredBool(key: string, value: boolean): void {
+  try {
+    window.localStorage.setItem(key, value ? "true" : "false");
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function readStoredSidebarWidth(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(DIFF_SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= SIDEBAR_MIN_WIDTH && raw <= SIDEBAR_MAX_WIDTH) {
+      return raw;
+    }
+    return SIDEBAR_DEFAULT_WIDTH;
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function writeStoredSidebarWidth(width: number): void {
+  try {
+    window.localStorage.setItem(DIFF_SIDEBAR_WIDTH_KEY, String(Math.round(width)));
+  } catch {
+    // Ignore storage errors.
   }
 }
 
@@ -267,29 +361,146 @@ function buildSplitRows(lines: DiffLineEntry[]): SplitRow[] {
   while (i < lines.length) {
     const line = lines[i]!;
     if (line.kind === "context") {
-      rows.push({ left: line, right: line });
+      rows.push({ left: line, leftIdx: i, right: line, rightIdx: i });
       i += 1;
       continue;
     }
-    const dels: DiffLineEntry[] = [];
-    const adds: DiffLineEntry[] = [];
+    const dels: Array<{ line: DiffLineEntry; idx: number }> = [];
+    const adds: Array<{ line: DiffLineEntry; idx: number }> = [];
     while (i < lines.length && lines[i]!.kind === "del") {
-      dels.push(lines[i]!);
+      dels.push({ line: lines[i]!, idx: i });
       i += 1;
     }
     while (i < lines.length && lines[i]!.kind === "add") {
-      adds.push(lines[i]!);
+      adds.push({ line: lines[i]!, idx: i });
       i += 1;
     }
     const count = Math.max(dels.length, adds.length);
     for (let j = 0; j < count; j += 1) {
       rows.push({
-        left: dels[j] ?? null,
-        right: adds[j] ?? null,
+        left: dels[j]?.line ?? null,
+        leftIdx: dels[j]?.idx ?? -1,
+        right: adds[j]?.line ?? null,
+        rightIdx: adds[j]?.idx ?? -1,
       });
     }
   }
   return rows;
+}
+
+function computeLineWordDiffs(
+  lines: DiffLineEntry[],
+): Map<number, WordDiffSpan[]> {
+  const map = new Map<number, WordDiffSpan[]>();
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i]!.kind === "context") {
+      i += 1;
+      continue;
+    }
+    const dels: number[] = [];
+    const adds: number[] = [];
+    while (i < lines.length && lines[i]!.kind === "del") {
+      dels.push(i);
+      i += 1;
+    }
+    while (i < lines.length && lines[i]!.kind === "add") {
+      adds.push(i);
+      i += 1;
+    }
+    const pairs = Math.min(dels.length, adds.length);
+    for (let j = 0; j < pairs; j += 1) {
+      const delIdx = dels[j]!;
+      const addIdx = adds[j]!;
+      const result = computeWordDiff(lines[delIdx]!.text, lines[addIdx]!.text);
+      if (result) {
+        map.set(delIdx, result.oldSpans);
+        map.set(addIdx, result.newSpans);
+      }
+    }
+  }
+  return map;
+}
+
+function buildDiffFileTree(files: DiffFileEntry[]): DiffTreeNode[] {
+  interface MutableDir {
+    name: string;
+    path: string;
+    dirs: Map<string, MutableDir>;
+    files: Array<{ name: string; file: DiffFileEntry }>;
+  }
+
+  const root: MutableDir = {
+    name: "",
+    path: "",
+    dirs: new Map(),
+    files: [],
+  };
+
+  for (const file of files) {
+    const parts = file.path.split("/").filter(Boolean);
+    if (parts.length === 0) continue;
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i]!;
+      let child = cur.dirs.get(seg);
+      if (!child) {
+        child = {
+          name: seg,
+          path: cur.path ? `${cur.path}/${seg}` : seg,
+          dirs: new Map(),
+          files: [],
+        };
+        cur.dirs.set(seg, child);
+      }
+      cur = child;
+    }
+    cur.files.push({ name: parts[parts.length - 1]!, file });
+  }
+
+  function convert(dir: MutableDir): { nodes: DiffTreeNode[]; count: number } {
+    const out: DiffTreeNode[] = [];
+    let count = 0;
+
+    const sortedDirs = [...dir.dirs.values()].sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (let sub of sortedDirs) {
+      // Compact single-child directory chains (e.g. src/components/diff).
+      let label = sub.name;
+      while (sub.files.length === 0 && sub.dirs.size === 1) {
+        const only = [...sub.dirs.values()][0]!;
+        label = `${label}/${only.name}`;
+        sub = only;
+      }
+      const childRes = convert(sub);
+      count += childRes.count;
+      out.push({
+        kind: "dir",
+        id: sub.path,
+        name: label,
+        children: childRes.nodes,
+        fileCount: childRes.count,
+      });
+    }
+
+    const sortedFiles = [...dir.files].sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const f of sortedFiles) {
+      count += 1;
+      out.push({
+        kind: "file",
+        id: f.file.path,
+        name: f.name,
+        file: f.file,
+      });
+    }
+
+    return { nodes: out, count };
+  }
+
+  return convert(root).nodes;
 }
 
 type HunkRef = {
@@ -344,7 +555,11 @@ function fileCounts(file: DiffFileEntry): {
 }
 
 function displayFilePath(file: DiffFileEntry): string {
-  if ((file.status === "renamed" || file.status === "copied") && file.old_path && file.old_path !== file.path) {
+  if (
+    (file.status === "renamed" || file.status === "copied") &&
+    file.old_path &&
+    file.old_path !== file.path
+  ) {
     return `${file.old_path} → ${file.path}`;
   }
   return file.path;
@@ -361,12 +576,78 @@ function isInNonNavigableContext(target: EventTarget | null): boolean {
   return checkEl(target) || checkEl(document.activeElement);
 }
 
+function renderSpanTextWithWhitespace(text: string, showWhitespace: boolean) {
+  if (!showWhitespace || (!text.includes(" ") && !text.includes("\t"))) {
+    return text;
+  }
+  const parts: Array<{ text: string; ws: boolean }> = [];
+  let buf = "";
+  const flush = () => {
+    if (buf) {
+      parts.push({ text: buf, ws: false });
+      buf = "";
+    }
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === " ") {
+      flush();
+      parts.push({ text: "·", ws: true });
+    } else if (ch === "\t") {
+      flush();
+      parts.push({ text: "→   ", ws: true });
+    } else {
+      buf += ch;
+    }
+  }
+  flush();
+  return (
+    <For each={parts}>
+      {(part) =>
+        part.ws ? <span class="diff-ws">{part.text}</span> : part.text
+      }
+    </For>
+  );
+}
+
+function renderHighlightedLine(
+  spans: RenderedSpan[],
+  fallbackText: string,
+  showWhitespace: boolean,
+) {
+  if (spans.length === 0) {
+    return renderSpanTextWithWhitespace(fallbackText, showWhitespace);
+  }
+  return (
+    <For each={spans}>
+      {(sp) => {
+        const cls = sp.diff
+          ? sp.cls
+            ? `${sp.cls} diff-word-${sp.diff}`
+            : `diff-word-${sp.diff}`
+          : sp.cls;
+        if (!cls) {
+          return renderSpanTextWithWhitespace(sp.text, showWhitespace);
+        }
+        return (
+          <span class={cls}>
+            {renderSpanTextWithWhitespace(sp.text, showWhitespace)}
+          </span>
+        );
+      }}
+    </For>
+  );
+}
+
 export function DiffViewer(p: DocumentProps) {
+  let rootEl: HTMLDivElement | undefined;
   let scroller: HTMLDivElement | undefined;
   let revInputEl: HTMLInputElement | undefined;
   let fromInputEl: HTMLInputElement | undefined;
   let commentFormEl: HTMLFormElement | undefined;
   let commentScrollRaf = 0;
+  let scrollRaf = 0;
+
   const [preset, setPreset] = createSignal<DiffPresetId>("working_copy");
   const [revision, edit] = createSignal("@");
   const [fromRev, setFromRev] = createSignal("@-");
@@ -377,21 +658,74 @@ export function DiffViewer(p: DocumentProps) {
   const [filterPaths, setFilterPaths] = createSignal<string[]>([]);
   const [filterBanner, setFilterBanner] = createSignal<string>("");
   const [refreshSeq, setRefreshSeq] = createSignal<number>(0);
+
+  // Commit tabs state: remembers the range's commits when drilling into a single commit tab.
+  const [rangeCommits, setRangeCommits] = createSignal<VcsCommitSummary[]>([]);
+  const [rangeBaseSpec, setRangeBaseSpec] = createSignal<VcsDiffSpec | null>(
+    null,
+  );
+  const [selectedCommitId, setSelectedCommitId] = createSignal<string | null>(
+    null,
+  );
+
+  // Per-line commenting & comment counts
   const [commentingAnchor, setCommentingAnchor] =
     createSignal<CommentAnchor | null>(null);
   const [commentText, setCommentText] = createSignal("");
+  const [commentCounts, setCommentCounts] = createSignal<
+    Record<string, number>
+  >({});
+
+  // Collapse, viewed, navigation, and expansion state
   const [collapsedFiles, setCollapsedFiles] = createSignal<
+    Record<string, boolean>
+  >({});
+  const [viewedFiles, setViewedFiles] = createSignal<Record<string, boolean>>(
+    {},
+  );
+  const [collapsedDirs, setCollapsedDirs] = createSignal<
     Record<string, boolean>
   >({});
   const [activeHunkIndex, setActiveHunkIndex] = createSignal<number>(-1);
   const [activeFilePath, setActiveFilePath] = createSignal<string | null>(null);
+
+  // Layout & rendering toggles
   const [preferredMode, setPreferredMode] = createSignal<DiffViewMode>(
     readStoredDiffMode(),
   );
+  const [wrapLines, setWrapLines] = createSignal<boolean>(
+    readStoredBool(DIFF_WRAP_STORAGE_KEY, false),
+  );
+  const [showWhitespace, setShowWhitespace] = createSignal<boolean>(
+    readStoredBool(DIFF_WS_STORAGE_KEY, false),
+  );
+  const [showWordDiffs, setShowWordDiffs] = createSignal<boolean>(
+    readStoredBool(DIFF_WORD_STORAGE_KEY, true),
+  );
+
+  // Sidebar state
+  const [sidebarOpen, setSidebarOpen] = createSignal<boolean>(
+    readStoredBool(DIFF_SIDEBAR_OPEN_KEY, true),
+  );
+  const [sidebarWidth, setSidebarWidth] = createSignal<number>(
+    readStoredSidebarWidth(),
+  );
+  const [treeFilter, setTreeFilter] = createSignal<string>("");
+  const [resizingSidebar, setResizingSidebar] = createSignal<boolean>(false);
+
+  // Viewport / container dimensions & scroll position (for virtualization)
   const [viewportWidth, setViewportWidth] = createSignal<number>(
     typeof window !== "undefined" ? window.innerWidth : 1280,
   );
   const [containerWidth, setContainerWidth] = createSignal<number>(0);
+  const [viewerWidth, setViewerWidth] = createSignal<number>(0);
+  const [scrollTop, setScrollTop] = createSignal<number>(0);
+  const [scrollerHeight, setScrollerHeight] = createSignal<number>(600);
+
+  // Language highlight cache version bump
+  const [langVersion, setLangVersion] = createSignal<number>(0);
+
+  // Context expansion & file pagination
   const [expandedGaps, setExpandedGaps] = createSignal<
     Record<string, ExpandedGapState>
   >({});
@@ -434,7 +768,6 @@ export function DiffViewer(p: DocumentProps) {
   let lastAppliedFilterKey = "";
 
   createEffect(() => {
-    // Re-discover workspaces and sync any active filter request when switching sessions.
     const sessionKey = p.view.session_key;
     const req = diffFilterMap()[sessionKey];
     const reqKey = req ? `${sessionKey}:${req.seq}` : `${sessionKey}:none`;
@@ -445,6 +778,9 @@ export function DiffViewer(p: DocumentProps) {
         setFilterBanner(req.banner);
         setPreset("working_copy");
         edit("@");
+        setSelectedCommitId(null);
+        setRangeCommits([]);
+        setRangeBaseSpec(null);
         apply({ kind: "working_copy" });
         setWorkspace(req.workspace ?? "");
         setRefreshSeq((n) => n + 1);
@@ -541,7 +877,8 @@ export function DiffViewer(p: DocumentProps) {
     return res.error;
   });
 
-  const diffHostId = () => p.client.summary(p.view.session_key)?.host_id ?? "local";
+  const diffHostId = () =>
+    p.client.summary(p.view.session_key)?.host_id ?? "local";
   const diffIsRemote = () => diffHostId() !== "local";
   const diffProjectRoot = () =>
     p.client.summary(p.view.session_key)?.project_path ||
@@ -558,16 +895,33 @@ export function DiffViewer(p: DocumentProps) {
     }
   });
 
+  const isExternalWorkspace = () => {
+    const ws = loadedWorkspace();
+    return Boolean(ws && ws.startsWith("/"));
+  };
+
+  const diffEffectiveRoot = () => {
+    const ws = loadedWorkspace();
+    if (ws && ws.startsWith("/")) return ws.replace(/\/+$/, "");
+    return diffProjectRoot().replace(/\/+$/, "");
+  };
+
   const diffWorkspaceRelPath = () => {
     const ws = loadedWorkspace();
-    return ws ? `${workspaceLabel(ws)}` : "";
+    if (!ws || ws.startsWith("/")) return "";
+    return workspaceLabel(ws);
   };
 
   const diffTargetRelPath = () => {
     const wsRel = diffWorkspaceRelPath();
     const filtered = filterPaths()[0];
     if (!filtered) return wsRel;
-    const clean = normalizeDiffPath(filtered);
+    const extRoot = isExternalWorkspace() ? diffEffectiveRoot() : "";
+    let rel = filtered.trim();
+    if (extRoot && rel.startsWith(`${extRoot}/`)) {
+      rel = rel.slice(extRoot.length + 1);
+    }
+    const clean = normalizeDiffPath(rel);
     if (!clean) return wsRel;
     if (!wsRel) return clean;
     if (clean === wsRel || clean.startsWith(`${wsRel}/`)) return clean;
@@ -576,9 +930,11 @@ export function DiffViewer(p: DocumentProps) {
 
   const diffCopyTarget = () => {
     const rel = diffTargetRelPath();
-    const root = diffProjectRoot().replace(/\/+$/, "");
-    if (!rel) return diffProjectRoot();
-    if (filterPaths()[0] && !diffWorkspaceRelPath()) return rel;
+    const root = diffEffectiveRoot();
+    if (!rel) return root || diffProjectRoot();
+    if (filterPaths()[0] && !diffWorkspaceRelPath() && !isExternalWorkspace()) {
+      return rel;
+    }
     return root ? `${root}/${rel}` : rel;
   };
 
@@ -599,7 +955,7 @@ export function DiffViewer(p: DocumentProps) {
 
   async function openDiffInEditor() {
     if (isStale()) return;
-    const root = diffProjectRoot();
+    const root = diffEffectiveRoot();
     if (!root || diffIsRemote()) return;
     setExternalOpenError("");
     const relPath = diffTargetRelPath();
@@ -617,7 +973,7 @@ export function DiffViewer(p: DocumentProps) {
 
   async function openDiffInTerminal() {
     if (isStale()) return;
-    const root = diffProjectRoot();
+    const root = diffEffectiveRoot();
     if (!root || diffIsRemote()) return;
     setExternalOpenError("");
     const relPath = diffTargetRelPath();
@@ -633,13 +989,52 @@ export function DiffViewer(p: DocumentProps) {
     }
   }
 
+  function openFileInTab(filePath: string) {
+    const wsRel = diffWorkspaceRelPath();
+    const clean = normalizeDiffPath(filePath);
+    const relPath =
+      wsRel && !clean.startsWith(`${wsRel}/`) ? `${wsRel}/${clean}` : clean;
+    if (p.api) {
+      p.api().openFile(relPath, { pin: true });
+    } else {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", {
+          detail: {
+            session_key: p.view.session_key,
+            rel_path: relPath,
+            pin: true,
+          },
+        }),
+      );
+    }
+  }
+
   usePaneScrollMemory(() => scroller, scrollKey, false);
 
+  // Sync range commits whenever a non-single-commit-tab diff loads.
   createEffect(() => {
-    // Reset per-document UI state whenever the query or diff snapshot changes.
+    const doc = diffDoc();
+    if (!doc) return;
+    if (selectedCommitId() === null) {
+      setRangeCommits(doc.commits ?? []);
+      setRangeBaseSpec(spec());
+    }
+  });
+
+  // Reset per-document UI state and auto-collapse lockfiles/generated files when the diff changes.
+  createEffect(() => {
     diffQuery();
-    data();
-    setCollapsedFiles({});
+    const res = data();
+    const initialCollapsed: Record<string, boolean> = {};
+    if (res?.ok) {
+      for (const f of res.doc.files) {
+        if (isAutoCollapsedFile(f.path)) {
+          initialCollapsed[f.path] = true;
+        }
+      }
+    }
+    setCollapsedFiles(initialCollapsed);
+    setViewedFiles({});
     setActiveHunkIndex(-1);
     setActiveFilePath(null);
     setCommentingAnchor(null);
@@ -649,15 +1044,38 @@ export function DiffViewer(p: DocumentProps) {
     setExternalOpenError("");
   });
 
+  // Load CodeMirror / Lezer languages asynchronously for all files in the diff.
+  createEffect(() => {
+    const list = diffDoc()?.files ?? [];
+    for (const f of list) {
+      if (f.is_binary) continue;
+      if (getCachedDiffLanguage(f.path)) continue;
+      void loadDiffLanguage(f.path).then((lang) => {
+        if (lang) setLangVersion((v) => v + 1);
+      });
+    }
+  });
+
   const isNarrow = createMemo(
     () =>
       viewportWidth() < NARROW_VIEWPORT_PX ||
       (containerWidth() > 0 && containerWidth() < NARROW_CONTAINER_PX),
   );
 
-  const effectiveMode = createMemo<DiffViewMode>(() =>
-    preferredMode() === "split" && !isNarrow() ? "split" : "unified",
+  const isStackedSidebar = createMemo(
+    () =>
+      viewportWidth() < NARROW_VIEWPORT_PX ||
+      (viewerWidth() > 0 && viewerWidth() < 640),
   );
+
+  const effectiveMode = createMemo<EffectiveDiffMode>(() => {
+    const pref = preferredMode();
+    if (pref === "unified") return "unified";
+    if (pref === "auto") {
+      return containerWidth() >= AUTO_SPLIT_MIN_PX ? "split" : "unified";
+    }
+    return !isNarrow() ? "split" : "unified";
+  });
 
   const narrowFallback = createMemo(
     () => preferredMode() === "split" && isNarrow(),
@@ -666,6 +1084,54 @@ export function DiffViewer(p: DocumentProps) {
   function selectMode(next: DiffViewMode) {
     setPreferredMode(next);
     writeStoredDiffMode(next);
+  }
+
+  function toggleWrap() {
+    const next = !wrapLines();
+    setWrapLines(next);
+    writeStoredBool(DIFF_WRAP_STORAGE_KEY, next);
+  }
+
+  function toggleWhitespace() {
+    const next = !showWhitespace();
+    setShowWhitespace(next);
+    writeStoredBool(DIFF_WS_STORAGE_KEY, next);
+  }
+
+  function toggleWordDiffs() {
+    const next = !showWordDiffs();
+    setShowWordDiffs(next);
+    writeStoredBool(DIFF_WORD_STORAGE_KEY, next);
+  }
+
+  function toggleSidebar() {
+    const next = !sidebarOpen();
+    setSidebarOpen(next);
+    writeStoredBool(DIFF_SIDEBAR_OPEN_KEY, next);
+  }
+
+  function startSidebarResize(ev: PointerEvent) {
+    ev.preventDefault();
+    const startX = ev.clientX;
+    const startW = sidebarWidth();
+    setResizingSidebar(true);
+    const onMove = (moveEv: PointerEvent) => {
+      const next = Math.max(
+        SIDEBAR_MIN_WIDTH,
+        Math.min(SIDEBAR_MAX_WIDTH, startW + (moveEv.clientX - startX)),
+      );
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      setResizingSidebar(false);
+      writeStoredSidebarWidth(sidebarWidth());
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }
 
   function gapDescriptor(
@@ -696,14 +1162,18 @@ export function DiffViewer(p: DocumentProps) {
         fetchCount,
         startLine,
         endLine,
-        oldBase: isDeleted ? startLine : startLine + (curBounds.oldStart - curBounds.newStart),
+        oldBase: isDeleted
+          ? startLine
+          : startLine + (curBounds.oldStart - curBounds.newStart),
         newBase: isDeleted ? null : startLine,
         side,
         path,
       };
     }
 
-    const prevBounds = file.hunks[hi - 1] ? parseHunkBounds(file.hunks[hi - 1]!) : null;
+    const prevBounds = file.hunks[hi - 1]
+      ? parseHunkBounds(file.hunks[hi - 1]!)
+      : null;
     if (!prevBounds) return null;
     const curStart = isDeleted ? curBounds.oldStart : curBounds.newStart;
     const prevEnd = isDeleted ? prevBounds.oldEnd : prevBounds.newEnd;
@@ -740,7 +1210,13 @@ export function DiffViewer(p: DocumentProps) {
     if (current?.loading) return;
     const requestSpec = spec();
     const requestWorkspace = loadedWorkspace() || undefined;
-    const { resolved_from_commit, resolved_to_commit, operation_id, live_tree, live_side } = loadedDoc;
+    const {
+      resolved_from_commit,
+      resolved_to_commit,
+      operation_id,
+      live_tree,
+      live_side,
+    } = loadedDoc;
 
     setExpandedGaps((prev) => ({
       ...prev,
@@ -755,14 +1231,22 @@ export function DiffViewer(p: DocumentProps) {
       const res = await p.client.call({
         type: "get_vcs_file_lines",
         session_key: p.view.session_key,
-        resolved_from_commit, resolved_to_commit, operation_id, live_tree, live_side,
+        resolved_from_commit,
+        resolved_to_commit,
+        operation_id,
+        live_tree,
+        live_side,
         side: gap.side,
         path: gap.path,
         start_line: gap.startLine,
         end_line: gap.endLine,
         workspace: requestWorkspace,
       });
-      if (diffDoc() !== loadedDoc || spec() !== requestSpec || (workspace() || undefined) !== requestWorkspace) {
+      if (
+        diffDoc() !== loadedDoc ||
+        spec() !== requestSpec ||
+        (workspace() || undefined) !== requestWorkspace
+      ) {
         return;
       }
       const fetched: DiffLineEntry[] = res.lines.map((text, idx) => ({
@@ -790,7 +1274,11 @@ export function DiffViewer(p: DocumentProps) {
         };
       });
     } catch (err) {
-      if (diffDoc() !== loadedDoc || spec() !== requestSpec || (workspace() || undefined) !== requestWorkspace) {
+      if (
+        diffDoc() !== loadedDoc ||
+        spec() !== requestSpec ||
+        (workspace() || undefined) !== requestWorkspace
+      ) {
         return;
       }
       setExpandedGaps((prev) => ({
@@ -799,6 +1287,111 @@ export function DiffViewer(p: DocumentProps) {
           lines: prev[gap.key]?.lines ?? [],
           loading: false,
           error: String(err),
+        },
+      }));
+    }
+  }
+
+  async function expandEofGap(file: DiffFileEntry) {
+    if (isStale()) return;
+    const loadedDoc = diffDoc();
+    if (!loadedDoc || file.hunks.length === 0) return;
+    const lastHunk = file.hunks[file.hunks.length - 1]!;
+    const lastBounds = parseHunkBounds(lastHunk);
+    if (!lastBounds) return;
+
+    const key = `${file.path}:eof`;
+    const current = expandedGaps()[key];
+    if (current?.loading || current?.hasMore === false) return;
+
+    const isDeleted = file.status === "deleted";
+    const side: "old" | "new" = isDeleted ? "old" : "new";
+    const path = isDeleted ? (file.old_path ?? file.path) : file.path;
+    const expandedCount = current?.lines.length ?? 0;
+    const anchorEnd = isDeleted ? lastBounds.oldEnd : lastBounds.newEnd;
+    const startLine = anchorEnd + 1 + expandedCount;
+    const endLine = startLine + EXPAND_STEP - 1;
+    const oldBase = lastBounds.oldEnd + 1 + expandedCount;
+    const newBase = isDeleted ? null : startLine;
+
+    const requestSpec = spec();
+    const requestWorkspace = loadedWorkspace() || undefined;
+    const {
+      resolved_from_commit,
+      resolved_to_commit,
+      operation_id,
+      live_tree,
+      live_side,
+    } = loadedDoc;
+
+    setExpandedGaps((prev) => ({
+      ...prev,
+      [key]: {
+        lines: prev[key]?.lines ?? [],
+        loading: true,
+        error: null,
+        hasMore: prev[key]?.hasMore,
+        totalLines: prev[key]?.totalLines,
+      },
+    }));
+
+    try {
+      const res = await p.client.call({
+        type: "get_vcs_file_lines",
+        session_key: p.view.session_key,
+        resolved_from_commit,
+        resolved_to_commit,
+        operation_id,
+        live_tree,
+        live_side,
+        side,
+        path,
+        start_line: startLine,
+        end_line: endLine,
+        workspace: requestWorkspace,
+      });
+      if (
+        diffDoc() !== loadedDoc ||
+        spec() !== requestSpec ||
+        (workspace() || undefined) !== requestWorkspace
+      ) {
+        return;
+      }
+      const fetched: DiffLineEntry[] = res.lines.map((text, idx) => ({
+        kind: "context",
+        old_line: oldBase + idx > 0 ? oldBase + idx : null,
+        new_line: newBase != null ? newBase + idx : null,
+        text,
+      }));
+      setExpandedGaps((prev) => {
+        const existing = prev[key]?.lines ?? [];
+        return {
+          ...prev,
+          [key]: {
+            lines: [...existing, ...fetched],
+            loading: false,
+            error: null,
+            hasMore: res.has_more,
+            totalLines: res.total_lines,
+          },
+        };
+      });
+    } catch (err) {
+      if (
+        diffDoc() !== loadedDoc ||
+        spec() !== requestSpec ||
+        (workspace() || undefined) !== requestWorkspace
+      ) {
+        return;
+      }
+      setExpandedGaps((prev) => ({
+        ...prev,
+        [key]: {
+          lines: prev[key]?.lines ?? [],
+          loading: false,
+          error: String(err),
+          hasMore: prev[key]?.hasMore,
+          totalLines: prev[key]?.totalLines,
         },
       }));
     }
@@ -842,10 +1435,32 @@ export function DiffViewer(p: DocumentProps) {
     return list.filter((f) => matches(f.path) || matches(f.old_path));
   });
 
+  const sidebarFilteredFiles = createMemo(() => {
+    const q = treeFilter().trim().toLowerCase();
+    const list = files();
+    if (!q) return list;
+    return list.filter(
+      (f) =>
+        f.path.toLowerCase().includes(q) ||
+        (f.old_path?.toLowerCase().includes(q) ?? false),
+    );
+  });
+
+  const fileTree = createMemo(() => buildDiffFileTree(sidebarFilteredFiles()));
+
   const visibleFiles = createMemo(() => files().slice(0, visibleFileLimit()));
   const remainingFileCount = createMemo(() =>
     Math.max(0, files().length - visibleFiles().length),
   );
+
+  const viewedCount = createMemo(() => {
+    const map = viewedFiles();
+    let count = 0;
+    for (const f of files()) {
+      if (map[f.path]) count += 1;
+    }
+    return count;
+  });
 
   const totals = createMemo(() => {
     let additions = 0;
@@ -889,6 +1504,28 @@ export function DiffViewer(p: DocumentProps) {
     return list.every((f) => !!map[f.path]);
   });
 
+  const activeCommit = createMemo<VcsCommitSummary | null>(() => {
+    const id = selectedCommitId();
+    if (!id) return null;
+    return rangeCommits().find((c) => c.commit_id === id) ?? null;
+  });
+
+  const showCommitTabs = createMemo(
+    () => rangeCommits().length > 1 || selectedCommitId() !== null,
+  );
+
+  function selectCommitTab(commitId: string | null) {
+    if (commitId === selectedCommitId()) return;
+    if (commitId === null) {
+      const base = rangeBaseSpec();
+      setSelectedCommitId(null);
+      if (base) apply({ ...base });
+      return;
+    }
+    setSelectedCommitId(commitId);
+    apply({ kind: "revision", rev: commitId });
+  }
+
   function isFileCollapsed(path: string): boolean {
     return !!collapsedFiles()[path];
   }
@@ -906,6 +1543,34 @@ export function DiffViewer(p: DocumentProps) {
 
   function toggleFile(path: string) {
     setFileCollapsed(path, !isFileCollapsed(path));
+  }
+
+  function isFileViewed(path: string): boolean {
+    return !!viewedFiles()[path];
+  }
+
+  function setFileViewed(path: string, viewed: boolean) {
+    batch(() => {
+      setViewedFiles((prev) => {
+        if (!!prev[path] === viewed) return prev;
+        if (!viewed) {
+          const { [path]: _, ...rest } = prev;
+          return rest;
+        }
+        return { ...prev, [path]: true };
+      });
+      setFileCollapsed(path, viewed);
+    });
+  }
+
+  function toggleDirCollapsed(dirId: string) {
+    setCollapsedDirs((prev) => {
+      if (prev[dirId]) {
+        const { [dirId]: _, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [dirId]: true };
+    });
   }
 
   function toggleCollapseAll() {
@@ -931,20 +1596,23 @@ export function DiffViewer(p: DocumentProps) {
     const targetRect = target.getBoundingClientRect();
     const relTop = targetRect.top - containerRect.top;
     const relBottom = targetRect.bottom - containerRect.top;
-    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    const maxScroll = Math.max(
+      0,
+      container.scrollHeight - container.clientHeight,
+    );
 
     if (mode === "hunk") {
-      // Preserve scroll when the hunk is already comfortably inside the viewport.
       const comfortablyVisible =
-        relTop >= 12 &&
+        relTop >= 44 &&
         (relBottom <= container.clientHeight - 12 ||
           relTop <= container.clientHeight * 0.55);
       if (comfortablyVisible) return;
     }
 
+    const offset = mode === "hunk" ? 44 : 8;
     const desiredTop = Math.max(
       0,
-      Math.min(maxScroll, container.scrollTop + relTop - 12),
+      Math.min(maxScroll, container.scrollTop + relTop - offset),
     );
     container.scrollTop = desiredTop;
   }
@@ -1025,8 +1693,8 @@ export function DiffViewer(p: DocumentProps) {
     const formRect = formEl.getBoundingClientRect();
     if (formRect.bottom > usableBottom) {
       container.scrollTop += formRect.bottom - usableBottom;
-    } else if (formRect.top < containerRect.top + 12) {
-      container.scrollTop -= containerRect.top + 12 - formRect.top;
+    } else if (formRect.top < containerRect.top + 44) {
+      container.scrollTop -= containerRect.top + 44 - formRect.top;
     }
   }
 
@@ -1051,7 +1719,11 @@ export function DiffViewer(p: DocumentProps) {
   onMount(() => {
     const onResize = () => {
       setViewportWidth(window.innerWidth);
-      if (scroller) setContainerWidth(scroller.clientWidth);
+      if (scroller) {
+        setContainerWidth(scroller.clientWidth);
+        setScrollerHeight(scroller.clientHeight || 600);
+      }
+      if (rootEl) setViewerWidth(rootEl.clientWidth);
       if (commentingAnchor()) {
         scheduleEnsureCommentFormInView();
       }
@@ -1063,35 +1735,70 @@ export function DiffViewer(p: DocumentProps) {
         cancelAnimationFrame(commentScrollRaf);
         commentScrollRaf = 0;
       }
+      if (scrollRaf) {
+        cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
     });
 
-    if (scroller && typeof ResizeObserver !== "undefined") {
-      setContainerWidth(scroller.clientWidth);
-      const ro = new ResizeObserver((entries) => {
-        const width = entries[0]?.contentRect.width ?? scroller?.clientWidth ?? 0;
-        setContainerWidth(width);
+    if (typeof ResizeObserver !== "undefined") {
+      if (scroller) {
+        setContainerWidth(scroller.clientWidth);
+        setScrollerHeight(scroller.clientHeight || 600);
+      }
+      if (rootEl) {
+        setViewerWidth(rootEl.clientWidth);
+      }
+      const ro = new ResizeObserver(() => {
+        if (scroller) {
+          setContainerWidth(scroller.clientWidth);
+          setScrollerHeight(scroller.clientHeight || 600);
+        }
+        if (rootEl) {
+          setViewerWidth(rootEl.clientWidth);
+        }
         if (commentingAnchor()) {
           scheduleEnsureCommentFormInView();
         }
       });
-      ro.observe(scroller);
+      if (scroller) ro.observe(scroller);
+      if (rootEl) ro.observe(rootEl);
       onCleanup(() => ro.disconnect());
     }
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeEvent(ev)) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
-      if (ev.key !== "n" && ev.key !== "p") return;
-      if (!scroller?.isConnected || scroller.offsetParent === null) return;
+      if (!rootEl?.isConnected || rootEl.offsetParent === null) return;
       if (isRecordingShortcut() || isInNonNavigableContext(ev.target)) return;
-      if (hunks().length === 0) return;
-      ev.preventDefault();
-      ev.stopPropagation();
-      jumpToHunk(ev.key === "n" ? 1 : -1);
+      if (ev.key === "n" || ev.key === "p") {
+        if (hunks().length === 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        jumpToHunk(ev.key === "n" ? 1 : -1);
+      } else if (ev.key === "w") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggleWrap();
+      } else if (ev.key === "b") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggleSidebar();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     onCleanup(() => window.removeEventListener("keydown", onKeyDown));
   });
+
+  function onScrollerScroll() {
+    if (!scroller || scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      if (scroller) {
+        setScrollTop(scroller.scrollTop);
+      }
+    });
+  }
 
   function openCommentBox(anchor: CommentAnchor) {
     if (isStale()) return;
@@ -1114,6 +1821,7 @@ export function DiffViewer(p: DocumentProps) {
 
   function submitLineComment(
     ev: Event,
+    filePath: string,
     shortLabel: string,
     origin: string,
     text: string,
@@ -1137,11 +1845,16 @@ export function DiffViewer(p: DocumentProps) {
         },
       }),
     );
+    setCommentCounts((prev) => ({
+      ...prev,
+      [filePath]: (prev[filePath] ?? 0) + 1,
+    }));
     setCommentingAnchor(null);
     setCommentText("");
   }
 
   function renderCommentForm(
+    filePath: string,
     shortLabel: string,
     origin: string,
     text: string,
@@ -1157,7 +1870,9 @@ export function DiffViewer(p: DocumentProps) {
         }}
         class="diff-comment-form row"
         data-diff-comment-form
-        onSubmit={(ev) => submitLineComment(ev, shortLabel, origin, text)}
+        onSubmit={(ev) =>
+          submitLineComment(ev, filePath, shortLabel, origin, text)
+        }
       >
         <input
           ref={(el) => {
@@ -1218,12 +1933,14 @@ export function DiffViewer(p: DocumentProps) {
   function renderSplitCell(
     col: "left" | "right",
     line: DiffLineEntry | null,
+    spans: RenderedSpan[],
     lineKey: string,
     filePath: string,
     revLabel: string,
   ) {
     const side: "old" | "new" = col === "left" ? "old" : "new";
-    const lineNum = col === "left" ? (line?.old_line ?? null) : (line?.new_line ?? null);
+    const lineNum =
+      col === "left" ? (line?.old_line ?? null) : (line?.new_line ?? null);
     const meta = line ? lineMeta(filePath, revLabel, side, lineNum) : null;
     const cls = !line
       ? "empty"
@@ -1276,7 +1993,9 @@ export function DiffViewer(p: DocumentProps) {
               </button>
               <span class="ln">{lineNum ?? ""}</span>
               <span class="sign">{sign}</span>
-              <span class="diff-text">{ln().text}</span>
+              <span class="diff-text">
+                {renderHighlightedLine(spans, ln().text, showWhitespace())}
+              </span>
             </>
           )}
         </Show>
@@ -1289,138 +2008,380 @@ export function DiffViewer(p: DocumentProps) {
     filePath: string,
     revLabel: string,
   ) {
+    let blockEl: HTMLDivElement | undefined;
+
+    const highlighted = createMemo(() => {
+      langVersion();
+      const list = lines();
+      const lang = getCachedDiffLanguage(filePath);
+      const syntax = highlightLines(
+        list.map((l) => l.text),
+        lang,
+      );
+      const wordMap = showWordDiffs() ? computeLineWordDiffs(list) : null;
+      return list.map((l, idx): RenderedSpan[] => {
+        const syn = syntax[idx] ?? [];
+        if (wordMap && (l.kind === "add" || l.kind === "del")) {
+          const wSpans = wordMap.get(idx) ?? null;
+          return mergeSyntaxAndWordSpans(syn, wSpans, l.kind);
+        }
+        return syn.map((s) => ({ text: s.text, cls: s.cls }));
+      });
+    });
+
+    const splitRows = createMemo(() => buildSplitRows(lines()));
+
+    const virtualWindow = createMemo(() => {
+      const total =
+        effectiveMode() === "split" ? splitRows().length : lines().length;
+      if (total <= VIRTUALIZE_ROW_THRESHOLD || wrapLines()) {
+        return {
+          virtualized: false,
+          start: 0,
+          end: total,
+          padTop: 0,
+          padBottom: 0,
+        };
+      }
+      const st = scrollTop();
+      const vh = scrollerHeight();
+      const blockTop = blockEl ? blockEl.offsetTop : 0;
+      const relTop = Math.max(0, st - blockTop);
+      const visibleStart = Math.floor(relTop / ESTIMATED_ROW_HEIGHT_PX);
+      const visibleCount = Math.ceil(vh / ESTIMATED_ROW_HEIGHT_PX) + 1;
+      const start = Math.max(0, visibleStart - VIRTUALIZE_OVERSCAN);
+      const end = Math.min(
+        total,
+        visibleStart + visibleCount + VIRTUALIZE_OVERSCAN,
+      );
+      return {
+        virtualized: true,
+        start,
+        end,
+        padTop: start * ESTIMATED_ROW_HEIGHT_PX,
+        padBottom: Math.max(0, (total - end) * ESTIMATED_ROW_HEIGHT_PX),
+      };
+    });
+
+    const unifiedSlice = createMemo(() => {
+      const list = lines();
+      const win = virtualWindow();
+      const start = win.start;
+      const end = win.end;
+      const out: Array<{ line: DiffLineEntry; idx: number }> = [];
+      for (let i = start; i < end; i += 1) {
+        out.push({ line: list[i]!, idx: i });
+      }
+      return out;
+    });
+
+    const splitSlice = createMemo(() => {
+      const rows = splitRows();
+      const win = virtualWindow();
+      return rows.slice(win.start, win.end);
+    });
+
     return (
-      <Show
-        when={effectiveMode() === "split"}
-        fallback={
-          <For each={lines()}>
-            {(l) => {
-              const lineClass = l.kind === "context" ? "ctx" : l.kind;
-              const side =
-                l.kind === "del" ? "old" : l.kind === "add" ? "new" : "ctx";
-              const lineNum =
-                l.kind === "del" ? l.old_line : (l.new_line ?? l.old_line);
-              const { origin, shortLabel } = lineMeta(filePath, revLabel, side, lineNum);
-              const keySide: "old" | "new" =
-                l.kind === "del" ? "old" : l.new_line != null ? "new" : "old";
-              const lineKey = commentLineKey(filePath, keySide, lineNum);
-              const altOldKey =
-                l.kind === "context" && l.old_line != null
-                  ? commentLineKey(filePath, "old", l.old_line)
-                  : null;
-              const activeAnchor = () => {
-                const a = commentingAnchor();
-                if (!a) return null;
-                if (a.key === lineKey || (altOldKey !== null && a.key === altOldKey)) {
-                  return a;
-                }
-                return null;
-              };
-              return (
-                <>
-                  <div
-                    class={`diff-line ${lineClass}`}
-                    data-origin={origin}
-                    data-diff-side={side}
-                    data-diff-line={lineNum ?? ""}
-                  >
-                    <button
-                      type="button"
-                      class="diff-comment-btn"
-                      data-diff-comment-btn
-                      disabled={isStale()}
-                      title={`Comment on ${shortLabel}`}
-                      aria-label={`Comment on ${shortLabel}`}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        openCommentBox(
-                          activeAnchor() ?? {
-                            key: lineKey,
-                            filePath,
-                            revLabel,
-                            side,
-                            lineNumber: lineNum,
-                            text: l.text,
-                          },
+      <div
+        ref={blockEl}
+        class="diff-lines-block"
+        data-diff-virtualized={virtualWindow().virtualized ? "true" : undefined}
+      >
+        <Show when={virtualWindow().padTop > 0}>
+          <div style={{ height: `${virtualWindow().padTop}px` }} aria-hidden="true" />
+        </Show>
+        <Show
+          when={effectiveMode() === "split"}
+          fallback={
+            <For each={unifiedSlice()}>
+              {(entry) => {
+                const l = entry.line;
+                const lineClass = l.kind === "context" ? "ctx" : l.kind;
+                const side =
+                  l.kind === "del" ? "old" : l.kind === "add" ? "new" : "ctx";
+                const lineNum =
+                  l.kind === "del" ? l.old_line : (l.new_line ?? l.old_line);
+                const { origin, shortLabel } = lineMeta(
+                  filePath,
+                  revLabel,
+                  side,
+                  lineNum,
+                );
+                const keySide: "old" | "new" =
+                  l.kind === "del" ? "old" : l.new_line != null ? "new" : "old";
+                const lineKey = commentLineKey(filePath, keySide, lineNum);
+                const altOldKey =
+                  l.kind === "context" && l.old_line != null
+                    ? commentLineKey(filePath, "old", l.old_line)
+                    : null;
+                const activeAnchor = () => {
+                  const a = commentingAnchor();
+                  if (!a) return null;
+                  if (
+                    a.key === lineKey ||
+                    (altOldKey !== null && a.key === altOldKey)
+                  ) {
+                    return a;
+                  }
+                  return null;
+                };
+                const spans = () => highlighted()[entry.idx] ?? [];
+                return (
+                  <>
+                    <div
+                      class={`diff-line ${lineClass}`}
+                      data-origin={origin}
+                      data-diff-side={side}
+                      data-diff-line={lineNum ?? ""}
+                    >
+                      <button
+                        type="button"
+                        class="diff-comment-btn"
+                        data-diff-comment-btn
+                        disabled={isStale()}
+                        title={`Comment on ${shortLabel}`}
+                        aria-label={`Comment on ${shortLabel}`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          openCommentBox(
+                            activeAnchor() ?? {
+                              key: lineKey,
+                              filePath,
+                              revLabel,
+                              side,
+                              lineNumber: lineNum,
+                              text: l.text,
+                            },
+                          );
+                        }}
+                      >
+                        +
+                      </button>
+                      <span
+                        class="ln ln-old"
+                        data-diff-old-line={l.old_line ?? ""}
+                      >
+                        {l.old_line ?? ""}
+                      </span>
+                      <span
+                        class="ln ln-new"
+                        data-diff-new-line={l.new_line ?? ""}
+                      >
+                        {l.new_line ?? ""}
+                      </span>
+                      <span class="sign">
+                        {l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}
+                      </span>
+                      <span class="diff-text">
+                        {renderHighlightedLine(
+                          spans(),
+                          l.text,
+                          showWhitespace(),
+                        )}
+                      </span>
+                    </div>
+                    <Show when={activeAnchor()} keyed>
+                      {(anchor) => {
+                        const meta = lineMeta(
+                          anchor.filePath,
+                          anchor.revLabel,
+                          anchor.side,
+                          anchor.lineNumber,
+                        );
+                        return renderCommentForm(
+                          anchor.filePath,
+                          meta.shortLabel,
+                          meta.origin,
+                          anchor.text,
                         );
                       }}
-                    >
-                      +
-                    </button>
-                    <span class="ln">{lineNum ?? ""}</span>
-                    <span class="sign">
-                      {l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "}
+                    </Show>
+                  </>
+                );
+              }}
+            </For>
+          }
+        >
+          <div class="diff-split-table" data-diff-split-table>
+            <For each={splitSlice()}>
+              {(row) => {
+                const leftKey = row.left
+                  ? commentLineKey(filePath, "old", row.left.old_line)
+                  : "";
+                const rightKey = row.right
+                  ? commentLineKey(filePath, "new", row.right.new_line)
+                  : "";
+                const activeAnchor = () => {
+                  const a = commentingAnchor();
+                  if (!a) return null;
+                  if (
+                    (row.left && a.key === leftKey) ||
+                    (row.right && a.key === rightKey)
+                  ) {
+                    return a;
+                  }
+                  return null;
+                };
+                const leftSpans = () =>
+                  row.leftIdx >= 0 ? (highlighted()[row.leftIdx] ?? []) : [];
+                const rightSpans = () =>
+                  row.rightIdx >= 0 ? (highlighted()[row.rightIdx] ?? []) : [];
+                return (
+                  <>
+                    <div class="diff-split-row" data-diff-split-row>
+                      {renderSplitCell(
+                        "left",
+                        row.left,
+                        leftSpans(),
+                        leftKey,
+                        filePath,
+                        revLabel,
+                      )}
+                      {renderSplitCell(
+                        "right",
+                        row.right,
+                        rightSpans(),
+                        rightKey,
+                        filePath,
+                        revLabel,
+                      )}
+                    </div>
+                    <Show when={activeAnchor()} keyed>
+                      {(anchor) => {
+                        const meta = lineMeta(
+                          anchor.filePath,
+                          anchor.revLabel,
+                          anchor.side,
+                          anchor.lineNumber,
+                        );
+                        return renderCommentForm(
+                          anchor.filePath,
+                          meta.shortLabel,
+                          meta.origin,
+                          anchor.text,
+                        );
+                      }}
+                    </Show>
+                  </>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+        <Show when={virtualWindow().padBottom > 0}>
+          <div
+            style={{ height: `${virtualWindow().padBottom}px` }}
+            aria-hidden="true"
+          />
+        </Show>
+      </div>
+    );
+  }
+
+  function renderTreeNodes(nodes: DiffTreeNode[], depth: number) {
+    return (
+      <For each={nodes}>
+        {(node) => {
+          if (node.kind === "dir") {
+            const isDirClosed = () => !!collapsedDirs()[node.id];
+            return (
+              <div class="diff-tree-dir" data-diff-tree-dir={node.id}>
+                <button
+                  type="button"
+                  class="diff-tree-dir-btn"
+                  style={{ "padding-left": `${6 + depth * 12}px` }}
+                  aria-expanded={!isDirClosed()}
+                  onClick={() => toggleDirCollapsed(node.id)}
+                  title={node.id}
+                >
+                  <span class="diff-tree-chevron">
+                    <Show when={isDirClosed()} fallback={<ChevronDown />}>
+                      <ChevronRight />
+                    </Show>
+                  </span>
+                  <span class="diff-tree-folder-icon">
+                    <Show when={isDirClosed()} fallback={<FolderOpen />}>
+                      <Folder />
+                    </Show>
+                  </span>
+                  <span class="diff-tree-dir-name mono truncate">
+                    {node.name}
+                  </span>
+                  <span class="diff-tree-dir-count muted">
+                    {node.fileCount}
+                  </span>
+                </button>
+                <Show when={!isDirClosed()}>
+                  <div class="diff-tree-children">
+                    {renderTreeNodes(node.children, depth + 1)}
+                  </div>
+                </Show>
+              </div>
+            );
+          }
+
+          const f = node.file;
+          const meta = statusMeta(f.status);
+          const counts = fileCounts(f);
+          const label = displayFilePath(f);
+          const comments = () => commentCounts()[f.path] ?? 0;
+          const viewed = () => isFileViewed(f.path);
+          return (
+            <div
+              class="diff-file-list-item"
+              classList={{
+                active: activeFilePath() === f.path,
+                collapsed: isFileCollapsed(f.path),
+                viewed: viewed(),
+              }}
+              style={{ "padding-left": `${6 + depth * 12}px` }}
+              data-diff-file-item={f.path}
+              data-viewed={viewed() ? "true" : "false"}
+              title={`${meta.label}: ${label}`}
+            >
+              <button
+                type="button"
+                class="diff-file-item-btn"
+                onClick={() => jumpToFile(f.path)}
+              >
+                <span
+                  class={`diff-status ${meta.cls}`}
+                  data-diff-status={meta.cls}
+                  aria-label={meta.label}
+                >
+                  {meta.code}
+                </span>
+                <span class="diff-file-item-path mono truncate">
+                  {node.name}
+                </span>
+                <Show when={comments() > 0}>
+                  <span
+                    class="diff-file-comment-badge mono"
+                    data-diff-file-comments={comments()}
+                    title={`${comments()} ${comments() === 1 ? "comment" : "comments"}`}
+                  >
+                    <MessageSquare />
+                    {comments()}
+                  </span>
+                </Show>
+                <Show
+                  when={f.is_binary}
+                  fallback={
+                    <span class="diff-counts mono">
+                      <span class="diff-add">+{counts.additions}</span>{" "}
+                      <span class="diff-del">−{counts.deletions}</span>
                     </span>
-                    <span class="diff-text">{l.text}</span>
-                  </div>
-                  <Show when={activeAnchor()} keyed>
-                    {(anchor) => {
-                      const meta = lineMeta(
-                        anchor.filePath,
-                        anchor.revLabel,
-                        anchor.side,
-                        anchor.lineNumber,
-                      );
-                      return renderCommentForm(
-                        meta.shortLabel,
-                        meta.origin,
-                        anchor.text,
-                      );
-                    }}
-                  </Show>
-                </>
-              );
-            }}
-          </For>
-        }
-      >
-        <div class="diff-split-table" data-diff-split-table>
-          <For each={buildSplitRows(lines())}>
-            {(row) => {
-              const leftKey = row.left
-                ? commentLineKey(filePath, "old", row.left.old_line)
-                : "";
-              const rightKey = row.right
-                ? commentLineKey(filePath, "new", row.right.new_line)
-                : "";
-              const activeAnchor = () => {
-                const a = commentingAnchor();
-                if (!a) return null;
-                if (
-                  (row.left && a.key === leftKey) ||
-                  (row.right && a.key === rightKey)
-                ) {
-                  return a;
-                }
-                return null;
-              };
-              return (
-                <>
-                  <div class="diff-split-row" data-diff-split-row>
-                    {renderSplitCell("left", row.left, leftKey, filePath, revLabel)}
-                    {renderSplitCell("right", row.right, rightKey, filePath, revLabel)}
-                  </div>
-                  <Show when={activeAnchor()} keyed>
-                    {(anchor) => {
-                      const meta = lineMeta(
-                        anchor.filePath,
-                        anchor.revLabel,
-                        anchor.side,
-                        anchor.lineNumber,
-                      );
-                      return renderCommentForm(
-                        meta.shortLabel,
-                        meta.origin,
-                        anchor.text,
-                      );
-                    }}
-                  </Show>
-                </>
-              );
-            }}
-          </For>
-        </div>
-      </Show>
+                  }
+                >
+                  <span class="diff-binary-badge mono" data-diff-binary-badge>
+                    Binary
+                  </span>
+                </Show>
+              </button>
+            </div>
+          );
+        }}
+      </For>
     );
   }
 
@@ -1455,14 +2416,22 @@ export function DiffViewer(p: DocumentProps) {
     }
     const found = DIFF_PRESETS.find((item) => item.id === next);
     if (!found) return;
-    edit(found.revText);
-    apply({ ...found.spec });
+    batch(() => {
+      setSelectedCommitId(null);
+      setRangeCommits([]);
+      setRangeBaseSpec(null);
+      edit(found.revText);
+      apply({ ...found.spec });
+    });
   }
 
   function selectWorkspace(next: string) {
     if (next === workspace()) return;
     batch(() => {
       setWorkspace(next);
+      setSelectedCommitId(null);
+      setRangeCommits([]);
+      setRangeBaseSpec(null);
       setFilterPaths([]);
       setFilterBanner("");
     });
@@ -1479,27 +2448,46 @@ export function DiffViewer(p: DocumentProps) {
     if (preset() === "custom_range") {
       const rangeSpec = resolveRangeInputSpec(fromRev(), toRev());
       if (!rangeSpec) return;
-      apply(rangeSpec);
+      batch(() => {
+        setSelectedCommitId(null);
+        setRangeCommits([]);
+        setRangeBaseSpec(null);
+        apply(rangeSpec);
+      });
       return;
     }
     const resolved = resolveRevsetInputSpec(revision());
     if (!resolved) return;
-    setPreset(resolved.preset);
-    apply(resolved.spec);
+    batch(() => {
+      setSelectedCommitId(null);
+      setRangeCommits([]);
+      setRangeBaseSpec(null);
+      setPreset(resolved.preset);
+      apply(resolved.spec);
+    });
   }
 
   return (
     <div
-      class="scroll document diff-viewer"
-      ref={scroller}
+      class="diff-viewer"
+      classList={{
+        "is-resizing-sidebar": resizingSidebar(),
+        "is-stacked-sidebar": isStackedSidebar(),
+      }}
+      ref={rootEl}
       data-diff-viewer
       data-diff-preferred-mode={preferredMode()}
       data-diff-effective-mode={effectiveMode()}
       data-diff-narrow-fallback={narrowFallback() ? "true" : "false"}
+      data-diff-wrap={wrapLines() ? "true" : "false"}
+      data-diff-whitespace={showWhitespace() ? "true" : "false"}
+      data-diff-word-diffs={showWordDiffs() ? "true" : "false"}
+      data-diff-sidebar-open={sidebarOpen() ? "true" : "false"}
       data-diff-loading={isStale() ? "true" : "false"}
       data-diff-loaded-workspace={loadedWorkspace() ?? ""}
+      style={{ "--diff-sidebar-width": `${sidebarWidth()}px` }}
     >
-      <div class="doc-inner">
+      <div class="diff-top-chrome">
         <form
           class="diff-compare-bar diff-rev-form"
           data-diff-compare-bar
@@ -1516,7 +2504,9 @@ export function DiffViewer(p: DocumentProps) {
               {(item) => <option value={item.id}>{item.label}</option>}
             </For>
             <option value="custom">Revision or range…</option>
-            <option value="custom_range">Custom endpoints (--from / --to)…</option>
+            <option value="custom_range">
+              Custom endpoints (--from / --to)…
+            </option>
           </select>
           <Show when={workspaces().length > 0 || workspace() !== ""}>
             <select
@@ -1589,6 +2579,93 @@ export function DiffViewer(p: DocumentProps) {
           </div>
         </form>
 
+        <Show when={showCommitTabs()}>
+          <div
+            class="diff-commit-tabs"
+            role="tablist"
+            aria-label="Commits in range"
+            data-diff-commit-tabs
+          >
+            <button
+              type="button"
+              role="tab"
+              class="diff-commit-tab"
+              classList={{ active: selectedCommitId() === null }}
+              aria-selected={selectedCommitId() === null}
+              data-diff-commit-tab="all"
+              onClick={() => selectCommitTab(null)}
+            >
+              <GitCommitHorizontal />
+              <span>All ({rangeCommits().length})</span>
+            </button>
+            <For each={rangeCommits()}>
+              {(c) => {
+                const isActive = () => selectedCommitId() === c.commit_id;
+                const title = [
+                  c.change_id ? `${c.change_id} (${c.short_id})` : c.short_id,
+                  c.author ? `by ${c.author}` : "",
+                  c.subject || "(no description)",
+                  c.body ?? "",
+                ]
+                  .filter(Boolean)
+                  .join("\n");
+                return (
+                  <button
+                    type="button"
+                    role="tab"
+                    class="diff-commit-tab"
+                    classList={{ active: isActive() }}
+                    aria-selected={isActive()}
+                    data-diff-commit-tab={c.commit_id}
+                    title={title}
+                    onClick={() => selectCommitTab(c.commit_id)}
+                  >
+                    <Show when={c.change_id}>
+                      {(cid) => (
+                        <span class="diff-commit-change mono">{cid()}</span>
+                      )}
+                    </Show>
+                    <span class="diff-commit-hash mono muted">
+                      {c.short_id}
+                    </span>
+                    <span class="diff-commit-subject truncate">
+                      {c.subject || "(no description)"}
+                    </span>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={activeCommit()}>
+          {(c) => (
+            <div class="diff-commit-detail" data-diff-commit-detail>
+              <div class="diff-commit-detail-head">
+                <Show when={c().change_id}>
+                  {(cid) => (
+                    <span class="diff-commit-change mono">{cid()}</span>
+                  )}
+                </Show>
+                <span class="diff-commit-hash mono muted">{c().short_id}</span>
+                <Show when={c().author}>
+                  {(author) => (
+                    <span class="diff-commit-author muted">{author()}</span>
+                  )}
+                </Show>
+                <span class="diff-commit-detail-subject">
+                  {c().subject || "(no description)"}
+                </span>
+              </div>
+              <Show when={c().body}>
+                {(body) => (
+                  <pre class="diff-commit-detail-body mono muted">{body()}</pre>
+                )}
+              </Show>
+            </div>
+          )}
+        </Show>
+
         <Show when={isFiltered()}>
           <div class="diff-filter-banner" data-diff-filter-banner role="status">
             <span class="diff-filter-label">{activeFilterBanner()}</span>
@@ -1608,412 +2685,748 @@ export function DiffViewer(p: DocumentProps) {
           </div>
         </Show>
 
-        <Show
-          when={!diffError()}
-          fallback={
-            <Show
-              when={isDiffTooLarge()}
-              fallback={
-                <div class="diff-error" data-diff-error role="alert">
-                  <div class="diff-error-title">Diff failed</div>
-                  <pre class="diff-error-detail mono">{diffError()}</pre>
+        <Show when={!diffError() && diffDoc()}>
+          {(d) => (
+            <div
+              class="diff-toolbar"
+              data-diff-toolbar
+              data-diff-snapshot-only={d().snapshot_only ? "true" : "false"}
+            >
+              <div class="diff-toolbar-meta">
+                <Show when={files().length > 0}>
+                  <button
+                    type="button"
+                    class="diff-tool-btn diff-sidebar-toggle-btn"
+                    classList={{ active: sidebarOpen() }}
+                    data-diff-sidebar-toggle
+                    aria-pressed={sidebarOpen()}
+                    title="Toggle file tree sidebar (b)"
+                    aria-label="Toggle file tree sidebar (b)"
+                    onClick={toggleSidebar}
+                  >
+                    <PanelLeft />
+                    <kbd>b</kbd>
+                  </button>
+                </Show>
+                <span class="diff-spec-label">{d().spec_label}</span>
+                <Show when={files().length > 0}>
+                  <span class="muted">·</span>
+                  <span class="muted" data-diff-file-count>
+                    {files().length} {files().length === 1 ? "file" : "files"}
+                  </span>
+                  <span class="diff-counts mono">
+                    <span class="diff-add">+{totals().additions}</span>{" "}
+                    <span class="diff-del">−{totals().deletions}</span>
+                  </span>
+                </Show>
+                <Show when={d().truncated_reason}>
+                  {(reason) => (
+                    <span
+                      class="diff-doc-truncated"
+                      data-diff-doc-truncated
+                      role="status"
+                    >
+                      {reason()}
+                    </span>
+                  )}
+                </Show>
+                <Show when={isStale()}>
+                  <span
+                    class="diff-loading muted"
+                    data-diff-loading-indicator
+                    role="status"
+                  >
+                    Loading…
+                  </span>
+                </Show>
+              </div>
+              <Show when={files().length > 0}>
+                <div class="diff-toolbar-actions">
+                  <div
+                    class="diff-mode-toggle"
+                    role="group"
+                    aria-label="Diff layout"
+                    data-diff-mode-toggle
+                  >
+                    <button
+                      type="button"
+                      class="diff-mode-btn"
+                      classList={{ active: preferredMode() === "auto" }}
+                      data-diff-mode-btn="auto"
+                      aria-pressed={preferredMode() === "auto"}
+                      title="Auto-switch between Unified and Split at 800px"
+                      onClick={() => selectMode("auto")}
+                    >
+                      Auto
+                    </button>
+                    <button
+                      type="button"
+                      class="diff-mode-btn"
+                      classList={{ active: preferredMode() === "unified" }}
+                      data-diff-mode-btn="unified"
+                      aria-pressed={preferredMode() === "unified"}
+                      onClick={() => selectMode("unified")}
+                    >
+                      Unified
+                    </button>
+                    <button
+                      type="button"
+                      class="diff-mode-btn"
+                      classList={{
+                        active: preferredMode() === "split",
+                        fallback: narrowFallback(),
+                      }}
+                      data-diff-mode-btn="split"
+                      aria-pressed={preferredMode() === "split"}
+                      title={
+                        narrowFallback()
+                          ? "Split view uses Unified automatically in narrow layouts"
+                          : "Side-by-side diff"
+                      }
+                      onClick={() => selectMode("split")}
+                    >
+                      Split
+                      <Show when={narrowFallback()}>
+                        <span class="diff-mode-auto"> (auto)</span>
+                      </Show>
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    class="diff-tool-btn"
+                    classList={{ active: wrapLines() }}
+                    data-diff-wrap-toggle
+                    aria-pressed={wrapLines()}
+                    title="Toggle line wrap (w)"
+                    onClick={toggleWrap}
+                  >
+                    <WrapText />
+                    <span>Wrap</span>
+                    <kbd>w</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    class="diff-tool-btn"
+                    classList={{ active: showWhitespace() }}
+                    data-diff-whitespace-toggle
+                    aria-pressed={showWhitespace()}
+                    title="Show whitespace characters"
+                    onClick={toggleWhitespace}
+                  >
+                    <span>Whitespace</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="diff-tool-btn"
+                    classList={{ active: showWordDiffs() }}
+                    data-diff-word-diff-toggle
+                    aria-pressed={showWordDiffs()}
+                    title="Highlight intra-line word changes"
+                    onClick={toggleWordDiffs}
+                  >
+                    <span>Word diffs</span>
+                  </button>
+                  <div
+                    class="diff-hunk-nav"
+                    role="group"
+                    aria-label="Hunk navigation"
+                  >
+                    <button
+                      type="button"
+                      class="diff-tool-btn"
+                      data-diff-prev-hunk
+                      disabled={hunks().length === 0}
+                      title="Previous hunk (p)"
+                      aria-label="Previous hunk (p)"
+                      onClick={() => jumpToHunk(-1)}
+                    >
+                      <ChevronUp />
+                      <kbd>p</kbd>
+                    </button>
+                    <span
+                      class="diff-hunk-counter mono muted"
+                      data-diff-hunk-counter
+                    >
+                      {activeHunkIndex() >= 0
+                        ? `${activeHunkIndex() + 1}/${hunks().length}`
+                        : `${hunks().length} ${hunks().length === 1 ? "hunk" : "hunks"}`}
+                    </span>
+                    <button
+                      type="button"
+                      class="diff-tool-btn"
+                      data-diff-next-hunk
+                      disabled={hunks().length === 0}
+                      title="Next hunk (n)"
+                      aria-label="Next hunk (n)"
+                      onClick={() => jumpToHunk(1)}
+                    >
+                      <ChevronDown />
+                      <kbd>n</kbd>
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    class="diff-tool-btn"
+                    data-diff-collapse-all
+                    aria-pressed={allCollapsed()}
+                    onClick={toggleCollapseAll}
+                  >
+                    <Show when={allCollapsed()} fallback={<ChevronsDownUp />}>
+                      <ChevronsUpDown />
+                    </Show>
+                    <span>
+                      {allCollapsed() ? "Expand all" : "Collapse all"}
+                    </span>
+                  </button>
                 </div>
+              </Show>
+            </div>
+          )}
+        </Show>
+      </div>
+
+      <div class="diff-workspace">
+        <Show when={!diffError() && diffDoc() && files().length > 0 && sidebarOpen()}>
+          <aside class="diff-sidebar" data-diff-sidebar>
+            <Show
+              when={
+                !isStackedSidebar() ||
+                files().length > 5 ||
+                treeFilter() !== "" ||
+                viewedCount() > 0
               }
             >
-              <div
-                class="diff-error diff-too-large"
-                data-diff-error
-                data-diff-too-large
-                data-diff-stale={isStale() ? "true" : "false"}
-                role={isStale() ? "status" : "alert"}
-              >
-                <div class="diff-error-title">
-                  {isStale() ? "Loading diff…" : "Diff too large to display"}
+              <div class="diff-sidebar-head">
+                <div class="diff-tree-search">
+                  <Search />
+                  <input
+                    type="text"
+                    class="diff-tree-filter-input"
+                    data-diff-tree-filter
+                    aria-label="Filter changed files"
+                    placeholder="Filter files…"
+                    value={treeFilter()}
+                    onInput={(ev) => setTreeFilter(ev.currentTarget.value)}
+                  />
                 </div>
-                <p class="diff-error-detail">
-                  {isStale()
-                    ? "Fetching diff for the selected workspace…"
-                    : diffTooLargeDetail()}
-                </p>
-                <div class="diff-error-actions">
-                  <button
-                    type="button"
-                    class="primary"
-                    data-open-in-editor
-                    data-diff-open-in-editor
-                    disabled={isStale() || diffIsRemote() || !diffProjectRoot()}
-                    title={
-                      diffIsRemote()
-                        ? "Not available over SSH yet"
-                        : "Open in editor"
-                    }
-                    onClick={() => void openDiffInEditor()}
+                <Show when={viewedCount() > 0}>
+                  <span
+                    class="diff-viewed-progress muted mono"
+                    data-diff-viewed-progress
                   >
-                    Open in editor
-                  </button>
-                  <button
-                    type="button"
-                    data-open-in-terminal
-                    data-diff-open-in-terminal
-                    disabled={isStale() || diffIsRemote() || !diffProjectRoot()}
-                    title={
-                      diffIsRemote()
-                        ? "Not available over SSH yet"
-                        : "Open in terminal"
-                    }
-                    onClick={() => void openDiffInTerminal()}
-                  >
-                    Open in terminal
-                  </button>
-                  <button
-                    type="button"
-                    data-diff-copy-path
-                    disabled={isStale() || !diffCopyTarget()}
-                    title="Copy path"
-                    onClick={() => void copyDiffPath()}
-                  >
-                    {copiedDiffPath() ? "Copied" : "Copy path"}
-                  </button>
-                </div>
-                <Show when={externalOpenError()}>
-                  <p class="error">{externalOpenError()}</p>
+                    {viewedCount()}/{files().length} viewed
+                  </span>
                 </Show>
               </div>
             </Show>
-          }
+            <nav
+              class="diff-file-list"
+              data-diff-file-list
+              aria-label="Changed files"
+            >
+              <Show
+                when={fileTree().length > 0}
+                fallback={
+                  <div class="diff-tree-empty muted">No matching files</div>
+                }
+              >
+                {renderTreeNodes(fileTree(), 0)}
+              </Show>
+            </nav>
+          </aside>
+          <Show when={!isStackedSidebar()}>
+            <div
+              class="diff-sidebar-resizer"
+              data-diff-sidebar-resizer
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize file tree sidebar"
+              onPointerDown={startSidebarResize}
+            />
+          </Show>
+        </Show>
+
+        <div
+          class="scroll document diff-main"
+          ref={scroller}
+          onScroll={onScrollerScroll}
         >
-          <Show when={diffDoc()}>
-            {(d) => (
-              <>
-                <div
-                  class="diff-toolbar"
-                  data-diff-toolbar
-                  data-diff-snapshot-only={d().snapshot_only ? "true" : "false"}
+          <div class="doc-inner diff-main-inner">
+            <Show
+              when={!diffError()}
+              fallback={
+                <Show
+                  when={isDiffTooLarge()}
+                  fallback={
+                    <div class="diff-error" data-diff-error role="alert">
+                      <div class="diff-error-title">Diff failed</div>
+                      <pre class="diff-error-detail mono">{diffError()}</pre>
+                    </div>
+                  }
                 >
-                  <div class="diff-toolbar-meta">
-                    <span class="diff-spec-label">{d().spec_label}</span>
-                    <Show when={files().length > 0}>
-                      <span class="muted">·</span>
-                      <span class="muted" data-diff-file-count>
-                        {files().length} {files().length === 1 ? "file" : "files"}
-                      </span>
-                      <span class="diff-counts mono">
-                        <span class="diff-add">+{totals().additions}</span>{" "}
-                        <span class="diff-del">−{totals().deletions}</span>
-                      </span>
-                    </Show>
-                    <Show when={isStale()}>
-                      <span
-                        class="diff-loading muted"
-                        data-diff-loading-indicator
-                        role="status"
-                      >
-                        Loading…
-                      </span>
-                    </Show>
-                  </div>
-                  <Show when={files().length > 0}>
-                    <div class="diff-toolbar-actions">
-                      <div
-                        class="diff-mode-toggle"
-                        role="group"
-                        aria-label="Diff layout"
-                        data-diff-mode-toggle
-                      >
-                        <button
-                          type="button"
-                          class="diff-mode-btn"
-                          classList={{ active: preferredMode() === "unified" }}
-                          data-diff-mode-btn="unified"
-                          aria-pressed={preferredMode() === "unified"}
-                          onClick={() => selectMode("unified")}
-                        >
-                          Unified
-                        </button>
-                        <button
-                          type="button"
-                          class="diff-mode-btn"
-                          classList={{
-                            active: preferredMode() === "split",
-                            fallback: narrowFallback(),
-                          }}
-                          data-diff-mode-btn="split"
-                          aria-pressed={preferredMode() === "split"}
-                          title={
-                            narrowFallback()
-                              ? "Split view uses Unified automatically in narrow layouts"
-                              : "Side-by-side diff"
-                          }
-                          onClick={() => selectMode("split")}
-                        >
-                          Split
-                          <Show when={narrowFallback()}>
-                            <span class="diff-mode-auto"> (auto)</span>
-                          </Show>
-                        </button>
-                      </div>
-                      <div class="diff-hunk-nav" role="group" aria-label="Hunk navigation">
-                        <button
-                          type="button"
-                          class="diff-tool-btn"
-                          data-diff-prev-hunk
-                          disabled={hunks().length === 0}
-                          title="Previous hunk (p)"
-                          aria-label="Previous hunk (p)"
-                          onClick={() => jumpToHunk(-1)}
-                        >
-                          <ChevronUp />
-                          <kbd>p</kbd>
-                        </button>
-                        <span class="diff-hunk-counter mono muted" data-diff-hunk-counter>
-                          {activeHunkIndex() >= 0
-                            ? `${activeHunkIndex() + 1}/${hunks().length}`
-                            : `${hunks().length} ${hunks().length === 1 ? "hunk" : "hunks"}`}
-                        </span>
-                        <button
-                          type="button"
-                          class="diff-tool-btn"
-                          data-diff-next-hunk
-                          disabled={hunks().length === 0}
-                          title="Next hunk (n)"
-                          aria-label="Next hunk (n)"
-                          onClick={() => jumpToHunk(1)}
-                        >
-                          <ChevronDown />
-                          <kbd>n</kbd>
-                        </button>
-                      </div>
+                  <div
+                    class="diff-error diff-too-large"
+                    data-diff-error
+                    data-diff-too-large
+                    data-diff-stale={isStale() ? "true" : "false"}
+                    role={isStale() ? "status" : "alert"}
+                  >
+                    <div class="diff-error-title">
+                      {isStale() ? "Loading diff…" : "Diff too large to display"}
+                    </div>
+                    <p class="diff-error-detail">
+                      {isStale()
+                        ? "Fetching diff for the selected workspace…"
+                        : diffTooLargeDetail()}
+                    </p>
+                    <div class="diff-error-actions">
                       <button
                         type="button"
-                        class="diff-tool-btn"
-                        data-diff-collapse-all
-                        aria-pressed={allCollapsed()}
-                        onClick={toggleCollapseAll}
+                        class="primary"
+                        data-open-in-editor
+                        data-diff-open-in-editor
+                        disabled={
+                          isStale() || diffIsRemote() || !diffProjectRoot()
+                        }
+                        title={
+                          diffIsRemote()
+                            ? "Not available over SSH yet"
+                            : "Open in editor"
+                        }
+                        onClick={() => void openDiffInEditor()}
                       >
-                        <Show when={allCollapsed()} fallback={<ChevronsDownUp />}>
-                          <ChevronsUpDown />
-                        </Show>
-                        <span>{allCollapsed() ? "Expand all" : "Collapse all"}</span>
+                        Open in editor
+                      </button>
+                      <button
+                        type="button"
+                        data-open-in-terminal
+                        data-diff-open-in-terminal
+                        disabled={
+                          isStale() || diffIsRemote() || !diffProjectRoot()
+                        }
+                        title={
+                          diffIsRemote()
+                            ? "Not available over SSH yet"
+                            : "Open in terminal"
+                        }
+                        onClick={() => void openDiffInTerminal()}
+                      >
+                        Open in terminal
+                      </button>
+                      <button
+                        type="button"
+                        data-diff-copy-path
+                        disabled={isStale() || !diffCopyTarget()}
+                        title="Copy path"
+                        onClick={() => void copyDiffPath()}
+                      >
+                        {copiedDiffPath() ? "Copied" : "Copy path"}
                       </button>
                     </div>
-                  </Show>
-                </div>
-
-                <Show when={files().length > 0}>
-                  <nav
-                    class="diff-file-list"
-                    data-diff-file-list
-                    aria-label="Changed files"
-                  >
-                    <For each={files()}>
-                      {(f) => {
+                    <Show when={externalOpenError()}>
+                      <p class="error">{externalOpenError()}</p>
+                    </Show>
+                  </div>
+                </Show>
+              }
+            >
+              <Show when={diffDoc()}>
+                {(d) => (
+                  <>
+                    <For
+                      each={visibleFiles()}
+                      fallback={
+                        <p
+                          class={isFiltered() ? "muted" : undefined}
+                          data-diff-filtered-empty={
+                            isFiltered() ? "true" : undefined
+                          }
+                        >
+                          {isFiltered()
+                            ? "No working-copy changes for these files"
+                            : "No differences"}
+                        </p>
+                      }
+                    >
+                      {(f, fi) => {
                         const meta = statusMeta(f.status);
                         const counts = fileCounts(f);
                         const label = displayFilePath(f);
+                        const collapsed = () => isFileCollapsed(f.path);
+                        const viewed = () => isFileViewed(f.path);
+                        const autoCollapsed = isAutoCollapsedFile(f.path);
+                        const eofKey = `${f.path}:eof`;
+                        const eofState = () => expandedGaps()[eofKey];
+                        const canExpandEof = () =>
+                          f.hunks.length > 0 &&
+                          !f.is_binary &&
+                          !f.truncated_reason &&
+                          eofState()?.hasMore !== false;
                         return (
-                          <button
-                            type="button"
-                            class="diff-file-list-item"
+                          <section
+                            class="diff-file"
                             classList={{
-                              active: activeFilePath() === f.path,
-                              collapsed: isFileCollapsed(f.path),
+                              collapsed: collapsed(),
+                              viewed: viewed(),
                             }}
-                            data-diff-file-item={f.path}
-                            onClick={() => jumpToFile(f.path)}
-                            title={`${meta.label}: ${label}`}
+                            data-diff-file={f.path}
+                            data-collapsed={collapsed() ? "true" : "false"}
+                            data-viewed={viewed() ? "true" : "false"}
+                            data-diff-auto-collapsed={
+                              autoCollapsed ? "true" : undefined
+                            }
+                            ref={(el) => {
+                              fileEls.set(f.path, el);
+                              onCleanup(() => {
+                                if (fileEls.get(f.path) === el) {
+                                  fileEls.delete(f.path);
+                                }
+                              });
+                            }}
                           >
-                            <span
-                              class={`diff-status ${meta.cls}`}
-                              data-diff-status={meta.cls}
-                              aria-label={meta.label}
-                            >
-                              {meta.code}
-                            </span>
-                            <span class="diff-file-item-path mono truncate">
-                              {label}
-                            </span>
-                            <Show
-                              when={f.is_binary}
-                              fallback={
-                                <span class="diff-counts mono">
-                                  <span class="diff-add">+{counts.additions}</span>{" "}
-                                  <span class="diff-del">−{counts.deletions}</span>
-                                </span>
-                              }
-                            >
-                              <span
-                                class="diff-binary-badge mono"
-                                data-diff-binary-badge
+                            <div class="diff-file-head">
+                              <button
+                                type="button"
+                                class="diff-file-head-toggle"
+                                data-diff-file-toggle={f.path}
+                                aria-expanded={!collapsed()}
+                                onClick={() => toggleFile(f.path)}
                               >
-                                Binary
-                              </span>
-                            </Show>
-                          </button>
-                        );
-                      }}
-                    </For>
-                  </nav>
-                </Show>
-
-                <For
-                  each={visibleFiles()}
-                  fallback={
-                    <p
-                      class={isFiltered() ? "muted" : undefined}
-                      data-diff-filtered-empty={isFiltered() ? "true" : undefined}
-                    >
-                      {isFiltered()
-                        ? "No working-copy changes for these files"
-                        : "No differences"}
-                    </p>
-                  }
-                >
-                  {(f, fi) => {
-                    const meta = statusMeta(f.status);
-                    const counts = fileCounts(f);
-                    const label = displayFilePath(f);
-                    const collapsed = () => isFileCollapsed(f.path);
-                    return (
-                      <section
-                        class="diff-file"
-                        classList={{ collapsed: collapsed() }}
-                        data-diff-file={f.path}
-                        data-collapsed={collapsed() ? "true" : "false"}
-                        ref={(el) => {
-                          fileEls.set(f.path, el);
-                          onCleanup(() => {
-                            if (fileEls.get(f.path) === el) {
-                              fileEls.delete(f.path);
-                            }
-                          });
-                        }}
-                      >
-                        <button
-                          type="button"
-                          class="diff-file-head"
-                          data-diff-file-toggle={f.path}
-                          aria-expanded={!collapsed()}
-                          onClick={() => toggleFile(f.path)}
-                        >
-                          <span class="diff-file-chevron">
-                            <Show when={collapsed()} fallback={<ChevronDown />}>
-                              <ChevronRight />
-                            </Show>
-                          </span>
-                          <span
-                            class={`diff-status ${meta.cls}`}
-                            data-diff-status={meta.cls}
-                            title={meta.label}
-                          >
-                            {meta.code}
-                          </span>
-                          <span class="diff-file-path mono truncate">
-                            {label}
-                          </span>
-                          <Show
-                            when={f.is_binary}
-                            fallback={
-                              <span class="diff-counts mono">
-                                <span class="diff-add">+{counts.additions}</span>{" "}
-                                <span class="diff-del">−{counts.deletions}</span>
-                              </span>
-                            }
-                          >
-                            <span
-                              class="diff-binary-badge mono"
-                              data-diff-binary-badge
-                            >
-                              Binary
-                            </span>
-                          </Show>
-                        </button>
-
-                        <Show when={!collapsed()}>
-                          <div class="diff-file-body" data-diff-file-body={f.path}>
-                            <Show when={f.truncated_reason}>
-                              <div class="muted" data-diff-truncated={f.path}>{f.truncated_reason}</div>
-                            </Show>
-                            <Show when={f.mode_changed}>
-                              <div class="muted">File mode changed</div>
-                            </Show>
-                            <Show
-                              when={
-                                !f.hunks.length &&
-                                !f.is_binary &&
-                                !f.truncated_reason &&
-                                (f.status === "renamed" ||
-                                  f.status === "copied" ||
-                                  !f.mode_changed)
-                              }
-                            >
-                              <div class="muted">
-                                {f.status === "renamed"
-                                  ? "File renamed without content changes"
-                                  : f.status === "copied"
-                                    ? "File copied without content changes"
-                                    : f.status === "deleted"
-                                      ? "Empty file deleted"
-                                      : "Empty file added"}
+                                <span class="diff-file-chevron">
+                                  <Show
+                                    when={collapsed()}
+                                    fallback={<ChevronDown />}
+                                  >
+                                    <ChevronRight />
+                                  </Show>
+                                </span>
+                                <span
+                                  class={`diff-status ${meta.cls}`}
+                                  data-diff-status={meta.cls}
+                                  title={meta.label}
+                                >
+                                  {meta.code}
+                                </span>
+                                <span
+                                  class="diff-file-path mono truncate"
+                                  title={label}
+                                >
+                                  {label}
+                                </span>
+                                <Show when={autoCollapsed}>
+                                  <span
+                                    class="diff-generated-badge mono"
+                                    data-diff-generated-badge
+                                  >
+                                    Generated
+                                  </span>
+                                </Show>
+                                <Show
+                                  when={f.is_binary}
+                                  fallback={
+                                    <span class="diff-counts mono">
+                                      <span class="diff-add">
+                                        +{counts.additions}
+                                      </span>{" "}
+                                      <span class="diff-del">
+                                        −{counts.deletions}
+                                      </span>
+                                    </span>
+                                  }
+                                >
+                                  <span
+                                    class="diff-binary-badge mono"
+                                    data-diff-binary-badge
+                                  >
+                                    Binary
+                                  </span>
+                                </Show>
+                              </button>
+                              <div class="diff-file-head-actions">
+                                <Show when={f.status !== "deleted"}>
+                                  <button
+                                    type="button"
+                                    class="diff-file-action-btn"
+                                    data-diff-open-file={f.path}
+                                    title={`Open ${f.path} in editor`}
+                                    aria-label={`Open ${f.path} in editor`}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      openFileInTab(f.path);
+                                    }}
+                                  >
+                                    <ExternalLink />
+                                    <span>Open</span>
+                                  </button>
+                                </Show>
+                                <label
+                                  class="diff-viewed-label"
+                                  onClick={(ev) => ev.stopPropagation()}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    data-diff-viewed-checkbox={f.path}
+                                    checked={viewed()}
+                                    onChange={(ev) =>
+                                      setFileViewed(
+                                        f.path,
+                                        ev.currentTarget.checked,
+                                      )
+                                    }
+                                  />
+                                  <span>Viewed</span>
+                                </label>
                               </div>
-                            </Show>
-                            <Show
-                              when={f.is_binary}
-                              fallback={
-                                <For each={f.hunks}>
-                                  {(h, hi) => {
-                                    const hunkId = () => `${fi()}:${hi()}`;
-                                    const isActiveHunk = () =>
-                                      activeHunkId() === hunkId();
-                                    const gap = () => gapDescriptor(f, hi());
-                                    const gapState = () => {
-                                      const g = gap();
-                                      return g ? expandedGaps()[g.key] : undefined;
-                                    };
-                                    const renderExpanderBar = () => {
-                                      const g = gap();
-                                      if (!g || g.remaining <= 0) return null;
-                                      const state = gapState();
-                                      const count = g.fetchCount;
-                                      const showStep = g.remaining > EXPAND_STEP;
-                                      const showExpandAll = g.remaining <= MAX_EXPAND_ALL_GAP;
-                                      const stepLabel = state?.loading
-                                        ? "Loading context…"
-                                        : `Show ${count} more ${count === 1 ? "line" : "lines"}`;
-                                      const expandAllLabel =
-                                        state?.loading && !showStep
-                                          ? "Loading context…"
-                                          : `Expand all (${g.remaining} ${g.remaining === 1 ? "line" : "lines"})`;
-                                      return (
-                                        <div class="diff-expand-wrap">
-                                          <div class="diff-expand-actions">
-                                            <Show when={showStep}>
-                                              <button
-                                                type="button"
-                                                class="diff-expand-bar"
-                                                data-diff-expand={g.key}
-                                                disabled={state?.loading}
-                                                onClick={() => void expandGap(f, hi(), false)}
-                                              >
-                                                <UnfoldVertical />
-                                                <span>{stepLabel}</span>
-                                              </button>
-                                            </Show>
-                                            <Show when={showExpandAll}>
-                                              <button
-                                                type="button"
-                                                class="diff-expand-bar diff-expand-all"
-                                                data-diff-expand-all={g.key}
-                                                disabled={state?.loading}
-                                                onClick={() => void expandGap(f, hi(), true)}
-                                              >
-                                                <Show when={!showStep}>
-                                                  <UnfoldVertical />
+                            </div>
+
+                            <Show when={!collapsed()}>
+                              <div
+                                class="diff-file-body"
+                                data-diff-file-body={f.path}
+                              >
+                                <Show when={f.truncated_reason}>
+                                  <div
+                                    class="muted diff-file-notice"
+                                    data-diff-truncated={f.path}
+                                  >
+                                    {f.truncated_reason}
+                                  </div>
+                                </Show>
+                                <Show when={f.mode_changed}>
+                                  <div class="muted diff-file-notice">
+                                    File mode changed
+                                  </div>
+                                </Show>
+                                <Show
+                                  when={
+                                    !f.hunks.length &&
+                                    !f.is_binary &&
+                                    !f.truncated_reason &&
+                                    (f.status === "renamed" ||
+                                      f.status === "copied" ||
+                                      !f.mode_changed)
+                                  }
+                                >
+                                  <div class="muted diff-file-notice">
+                                    {f.status === "renamed"
+                                      ? "File renamed without content changes"
+                                      : f.status === "copied"
+                                        ? "File copied without content changes"
+                                        : f.status === "deleted"
+                                          ? "Empty file deleted"
+                                          : "Empty file added"}
+                                  </div>
+                                </Show>
+                                <Show
+                                  when={f.is_binary}
+                                  fallback={
+                                    <>
+                                      <For each={f.hunks}>
+                                        {(h, hi) => {
+                                          const hunkId = () =>
+                                            `${fi()}:${hi()}`;
+                                          const isActiveHunk = () =>
+                                            activeHunkId() === hunkId();
+                                          const gap = () =>
+                                            gapDescriptor(f, hi());
+                                          const gapState = () => {
+                                            const g = gap();
+                                            return g
+                                              ? expandedGaps()[g.key]
+                                              : undefined;
+                                          };
+                                          const renderExpanderBar = () => {
+                                            const g = gap();
+                                            if (!g || g.remaining <= 0)
+                                              return null;
+                                            const state = gapState();
+                                            const count = g.fetchCount;
+                                            const showStep =
+                                              g.remaining > EXPAND_STEP;
+                                            const showExpandAll =
+                                              g.remaining <= MAX_EXPAND_ALL_GAP;
+                                            const stepLabel = state?.loading
+                                              ? "Loading context…"
+                                              : `Show ${count} more ${count === 1 ? "line" : "lines"}`;
+                                            const expandAllLabel =
+                                              state?.loading && !showStep
+                                                ? "Loading context…"
+                                                : `Expand all (${g.remaining} ${g.remaining === 1 ? "line" : "lines"})`;
+                                            return (
+                                              <div class="diff-expand-wrap">
+                                                <div class="diff-expand-actions">
+                                                  <Show when={showStep}>
+                                                    <button
+                                                      type="button"
+                                                      class="diff-expand-bar"
+                                                      data-diff-expand={g.key}
+                                                      disabled={state?.loading}
+                                                      onClick={() =>
+                                                        void expandGap(
+                                                          f,
+                                                          hi(),
+                                                          false,
+                                                        )
+                                                      }
+                                                    >
+                                                      <UnfoldVertical />
+                                                      <span>{stepLabel}</span>
+                                                    </button>
+                                                  </Show>
+                                                  <Show when={showExpandAll}>
+                                                    <button
+                                                      type="button"
+                                                      class="diff-expand-bar diff-expand-all"
+                                                      data-diff-expand-all={
+                                                        g.key
+                                                      }
+                                                      disabled={state?.loading}
+                                                      onClick={() =>
+                                                        void expandGap(
+                                                          f,
+                                                          hi(),
+                                                          true,
+                                                        )
+                                                      }
+                                                    >
+                                                      <Show when={!showStep}>
+                                                        <UnfoldVertical />
+                                                      </Show>
+                                                      <span>
+                                                        {expandAllLabel}
+                                                      </span>
+                                                    </button>
+                                                  </Show>
+                                                </div>
+                                                <Show when={state?.error}>
+                                                  {(err) => (
+                                                    <span
+                                                      class="diff-expand-error error"
+                                                      data-diff-expand-error
+                                                    >
+                                                      {err()}
+                                                    </span>
+                                                  )}
                                                 </Show>
-                                                <span>{expandAllLabel}</span>
-                                              </button>
-                                            </Show>
+                                              </div>
+                                            );
+                                          };
+                                          const renderExpandedBlock = () => {
+                                            const state = gapState();
+                                            if (
+                                              !state ||
+                                              state.lines.length === 0
+                                            )
+                                              return null;
+                                            return (
+                                              <pre
+                                                class="diff-hunk diff-expanded-context"
+                                                data-diff-expanded-context={`${f.path}:${hi()}`}
+                                              >
+                                                {renderDiffLines(
+                                                  () => state.lines,
+                                                  f.path,
+                                                  d().spec_label,
+                                                )}
+                                              </pre>
+                                            );
+                                          };
+                                          return (
+                                            <>
+                                              <Show
+                                                when={gap()?.direction === "up"}
+                                              >
+                                                {renderExpanderBar()}
+                                                {renderExpandedBlock()}
+                                              </Show>
+                                              <Show
+                                                when={
+                                                  gap()?.direction === "down"
+                                                }
+                                              >
+                                                {renderExpandedBlock()}
+                                                {renderExpanderBar()}
+                                              </Show>
+                                              <pre
+                                                class="diff-hunk"
+                                                classList={{
+                                                  "active-hunk": isActiveHunk(),
+                                                  "is-split":
+                                                    effectiveMode() === "split",
+                                                }}
+                                                data-diff-hunk-id={hunkId()}
+                                                data-active-hunk={
+                                                  isActiveHunk()
+                                                    ? "true"
+                                                    : undefined
+                                                }
+                                                data-origin={
+                                                  loadedWorkspace()
+                                                    ? `${workspaceLabel(loadedWorkspace()!)}/${f.path} ${h.header}`
+                                                    : `${f.path} ${h.header}`
+                                                }
+                                                ref={(el) => {
+                                                  const id = hunkId();
+                                                  hunkEls.set(id, el);
+                                                  onCleanup(() => {
+                                                    if (
+                                                      hunkEls.get(id) === el
+                                                    ) {
+                                                      hunkEls.delete(id);
+                                                    }
+                                                  });
+                                                }}
+                                              >
+                                                <span class="muted diff-hunk-header">
+                                                  {h.header}
+                                                </span>
+                                                {renderDiffLines(
+                                                  () => h.lines,
+                                                  f.path,
+                                                  d().spec_label,
+                                                )}
+                                              </pre>
+                                            </>
+                                          );
+                                        }}
+                                      </For>
+                                      <Show
+                                        when={
+                                          (eofState()?.lines.length ?? 0) > 0
+                                        }
+                                      >
+                                        <pre
+                                          class="diff-hunk diff-expanded-context"
+                                          data-diff-expanded-context={eofKey}
+                                        >
+                                          {renderDiffLines(
+                                            () => eofState()?.lines ?? [],
+                                            f.path,
+                                            d().spec_label,
+                                          )}
+                                        </pre>
+                                      </Show>
+                                      <Show when={canExpandEof()}>
+                                        <div class="diff-expand-wrap diff-expand-eof">
+                                          <div class="diff-expand-actions">
+                                            <button
+                                              type="button"
+                                              class="diff-expand-bar"
+                                              data-diff-expand={eofKey}
+                                              disabled={eofState()?.loading}
+                                              onClick={() =>
+                                                void expandEofGap(f)
+                                              }
+                                            >
+                                              <UnfoldVertical />
+                                              <span>
+                                                {eofState()?.loading
+                                                  ? "Loading context…"
+                                                  : `Show ${EXPAND_STEP} more lines`}
+                                              </span>
+                                            </button>
                                           </div>
-                                          <Show when={state?.error}>
+                                          <Show when={eofState()?.error}>
                                             {(err) => (
                                               <span
                                                 class="diff-expand-error error"
@@ -2024,123 +3437,65 @@ export function DiffViewer(p: DocumentProps) {
                                             )}
                                           </Show>
                                         </div>
-                                      );
-                                    };
-                                    const renderExpandedBlock = () => {
-                                      const state = gapState();
-                                      if (!state || state.lines.length === 0)
-                                        return null;
-                                      return (
-                                        <pre
-                                          class="diff-hunk diff-expanded-context"
-                                          data-diff-expanded-context={`${f.path}:${hi()}`}
-                                        >
-                                          {renderDiffLines(
-                                            () => state.lines,
-                                            f.path,
-                                            d().spec_label,
-                                          )}
-                                        </pre>
-                                      );
-                                    };
-                                    return (
-                                      <>
-                                        <Show when={gap()?.direction === "up"}>
-                                          {renderExpanderBar()}
-                                          {renderExpandedBlock()}
-                                        </Show>
-                                        <Show when={gap()?.direction === "down"}>
-                                          {renderExpandedBlock()}
-                                          {renderExpanderBar()}
-                                        </Show>
-                                        <pre
-                                          class="diff-hunk"
-                                          classList={{
-                                            "active-hunk": isActiveHunk(),
-                                            "is-split": effectiveMode() === "split",
-                                          }}
-                                          data-diff-hunk-id={hunkId()}
-                                          data-active-hunk={
-                                            isActiveHunk() ? "true" : undefined
-                                          }
-                                          data-origin={
-                                            loadedWorkspace()
-                                              ? `${workspaceLabel(loadedWorkspace()!)}/${f.path} ${h.header}`
-                                              : `${f.path} ${h.header}`
-                                          }
-                                          ref={(el) => {
-                                            const id = hunkId();
-                                            hunkEls.set(id, el);
-                                            onCleanup(() => {
-                                              if (hunkEls.get(id) === el) {
-                                                hunkEls.delete(id);
-                                              }
-                                            });
-                                          }}
-                                        >
-                                          <span class="muted diff-hunk-header">
-                                            {h.header}
-                                          </span>
-                                          {renderDiffLines(
-                                            () => h.lines,
-                                            f.path,
-                                            d().spec_label,
-                                          )}
-                                        </pre>
-                                      </>
-                                    );
-                                  }}
-                                </For>
-                              }
-                            >
-                              <div
-                                class="diff-binary-body muted"
-                                data-diff-binary-body={f.path}
-                              >
-                                Binary file — diff not shown
+                                      </Show>
+                                    </>
+                                  }
+                                >
+                                  <div
+                                    class="diff-binary-body muted"
+                                    data-diff-binary-body={f.path}
+                                  >
+                                    Binary file — diff not shown
+                                  </div>
+                                </Show>
                               </div>
                             </Show>
-                          </div>
+                          </section>
+                        );
+                      }}
+                    </For>
+                    <Show when={remainingFileCount() > 0}>
+                      <div class="diff-more-files" data-diff-more-files>
+                        <button
+                          type="button"
+                          class="diff-tool-btn"
+                          data-diff-show-more-files
+                          onClick={() =>
+                            setVisibleFileLimit((n) => n + VISIBLE_FILES_STEP)
+                          }
+                        >
+                          Show{" "}
+                          {Math.min(VISIBLE_FILES_STEP, remainingFileCount())}{" "}
+                          more{" "}
+                          {Math.min(
+                            VISIBLE_FILES_STEP,
+                            remainingFileCount(),
+                          ) === 1
+                            ? "file"
+                            : "files"}
+                        </button>
+                        <Show when={remainingFileCount() > VISIBLE_FILES_STEP}>
+                          <button
+                            type="button"
+                            class="diff-tool-btn"
+                            data-diff-show-all-files
+                            onClick={() => setVisibleFileLimit(files().length)}
+                          >
+                            Show all {files().length} files
+                          </button>
                         </Show>
-                      </section>
-                    );
-                  }}
-                </For>
-                <Show when={remainingFileCount() > 0}>
-                  <div class="diff-more-files" data-diff-more-files>
-                    <button
-                      type="button"
-                      class="diff-tool-btn"
-                      data-diff-show-more-files
-                      onClick={() =>
-                        setVisibleFileLimit((n) => n + VISIBLE_FILES_STEP)
-                      }
-                    >
-                      Show {Math.min(VISIBLE_FILES_STEP, remainingFileCount())}{" "}
-                      more{" "}
-                      {Math.min(VISIBLE_FILES_STEP, remainingFileCount()) === 1
-                        ? "file"
-                        : "files"}
-                    </button>
-                    <Show when={remainingFileCount() > VISIBLE_FILES_STEP}>
-                      <button
-                        type="button"
-                        class="diff-tool-btn"
-                        data-diff-show-all-files
-                        onClick={() => setVisibleFileLimit(files().length)}
-                      >
-                        Show all {files().length} files
-                      </button>
+                        <span class="muted">
+                          Showing {visibleFiles().length} of {files().length}{" "}
+                          files
+                        </span>
+                      </div>
                     </Show>
-                    <span class="muted">
-                      Showing {visibleFiles().length} of {files().length} files
-                    </span>
-                  </div>
-                </Show>
-              </>
-            )}
-          </Show>
-        </Show>
+                  </>
+                )}
+              </Show>
+            </Show>
+          </div>
+        </div>
       </div>
     </div>
   );

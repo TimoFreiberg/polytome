@@ -1,7 +1,7 @@
 //! Safe `jj diff --git` execution and deterministic unified-diff parsing.
 use pt_bridge::{
-    DiffFileStatus, DiffLineKind, VcsDiffDocument, VcsDiffFile, VcsDiffHunk, VcsDiffLine, VcsDiffSide,
-    VcsDiffSpec,
+    DiffFileStatus, DiffLineKind, VcsCommitSummary, VcsDiffDocument, VcsDiffFile, VcsDiffHunk,
+    VcsDiffLine, VcsDiffSide, VcsDiffSpec,
 };
 use crate::vcs::{Repo,validate_operand};
 use std::path::{Path,PathBuf};
@@ -473,6 +473,7 @@ pub(crate) fn parse_preview(spec_label:String, raw_diff:&str)->VcsDiffDocument {
         snapshot: VcsSnapshot::default(),
         snapshot_only: false,
         truncated_reason: doc_truncated_reason,
+        commits: Vec::new(),
         files,
     }
 }
@@ -709,6 +710,67 @@ pub(crate) async fn diff(
     compare(repo, op, label, rev, (from, to), paths, references_wc).await
 }
 
+async fn list_commits(repo: &Repo<'_>, op: &str, revset: &str) -> Vec<VcsCommitSummary> {
+    const TEMPLATE: &str =
+        r#"commit_id ++ "\x1f" ++ change_id.short(8) ++ "\x1f" ++ commit_id.short(8) ++ "\x1f" ++ author.name() ++ "\x1f" ++ description.first_line() ++ "\x1f" ++ description ++ "\x1e""#;
+    let Ok(raw) = repo
+        .jj(
+            Some(op),
+            &[
+                "log",
+                "--no-graph",
+                "--reversed",
+                "--limit",
+                "50",
+                "-r",
+                revset,
+                "-T",
+                TEMPLATE,
+            ],
+        )
+        .await
+    else {
+        return Vec::new();
+    };
+    parse_jj_commits(&raw)
+}
+
+fn parse_jj_commits(raw: &str) -> Vec<VcsCommitSummary> {
+    let mut commits = Vec::new();
+    for record in raw.split('\x1e') {
+        let record = record.trim_start_matches(['\r', '\n']);
+        if record.is_empty() {
+            continue;
+        }
+        let mut parts = record.splitn(6, '\x1f');
+        let Some(commit_id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let change_id = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        let short_id = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&commit_id[..commit_id.len().min(8)]);
+        let author = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        let subject = parts.next().unwrap_or("").trim();
+        let full_desc = parts.next().unwrap_or("");
+        let body = full_desc
+            .split_once('\n')
+            .map(|(_, rest)| rest.trim())
+            .filter(|s| !s.is_empty());
+        commits.push(VcsCommitSummary {
+            commit_id: commit_id.to_string(),
+            change_id: change_id.map(str::to_string),
+            short_id: short_id.to_string(),
+            author: author.map(str::to_string),
+            subject: subject.to_string(),
+            body: body.map(str::to_string),
+        });
+    }
+    commits
+}
+
 async fn compare(
     repo: &Repo<'_>,
     op: &str,
@@ -720,11 +782,11 @@ async fn compare(
 ) -> Result<VcsDiffDocument, FleetError> {
     let (from, to) = endpoints;
     let mut args = vec!["diff", "--git"];
-    let (old, new, live) = if let Some(rev) = rev {
+    let (old, new, live, commit_revset) = if let Some(rev) = rev {
         args.extend(["-r", rev]);
         let old = unique(repo, op, &format!("parents(roots({rev}))")).await?;
         let new = unique(repo, op, &format!("heads({rev})")).await?;
-        (old, new, (rev == "@").then_some(VcsDiffSide::New))
+        (old, new, (rev == "@").then_some(VcsDiffSide::New), rev.to_string())
     } else {
         args.extend(["--from", from, "--to", to]);
         let live = match (from, to) {
@@ -733,7 +795,12 @@ async fn compare(
             (_, "@") => Some(VcsDiffSide::New),
             _ => None,
         };
-        (unique(repo, op, from).await?, unique(repo, op, to).await?, live)
+        (
+            unique(repo, op, from).await?,
+            unique(repo, op, to).await?,
+            live,
+            format!("({from})..({to})"),
+        )
     };
     let mut pin = VcsSnapshot {
         resolved_from_commit: old,
@@ -752,8 +819,11 @@ async fn compare(
         {
             if let Ok(dir) = repo.jj(Some(op), &["git", "root"]).await {
                 pin.live_side = Some(side);
-                return crate::git::local_live(repo, Path::new(dir.trim_end()), pin, label, paths)
-                    .await;
+                let mut doc =
+                    crate::git::local_live(repo, Path::new(dir.trim_end()), pin, label, paths)
+                        .await?;
+                doc.commits = list_commits(repo, op, &commit_revset).await;
+                return Ok(doc);
             }
         }
     }
@@ -771,6 +841,7 @@ async fn compare(
     let mut doc = parse_git_unified_diff(label, &raw);
     doc.snapshot = pin;
     doc.snapshot_only = snapshot_only;
+    doc.commits = list_commits(repo, op, &commit_revset).await;
     Ok(doc)
 }
 
