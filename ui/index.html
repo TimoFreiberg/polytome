@@ -13,12 +13,47 @@
         background: #181818;
       }
       @media (prefers-color-scheme: light) {
-        html,
-        body {
+        html:not([data-variant="dark"]),
+        html:not([data-variant="dark"]) body {
           background: #ffffff;
         }
       }
+      html[data-variant="light"],
+      html[data-variant="light"] body {
+        background: #ffffff;
+      }
+      html[data-variant="dark"],
+      html[data-variant="dark"] body {
+        background: #181818;
+      }
     </style>
+    <script>
+      (function () {
+        var variant = "";
+        try {
+          var raw = localStorage.getItem("pt:theme-variant");
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (typeof parsed === "string") {
+              var lower = parsed.toLowerCase();
+              if (lower === "light" || lower === "dark") variant = lower;
+            }
+          }
+        } catch (e) {}
+        if (!variant) {
+          try {
+            variant =
+              window.matchMedia &&
+              window.matchMedia("(prefers-color-scheme: light)").matches
+                ? "light"
+                : "dark";
+          } catch (e) {
+            variant = "dark";
+          }
+        }
+        document.documentElement.dataset.variant = variant;
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

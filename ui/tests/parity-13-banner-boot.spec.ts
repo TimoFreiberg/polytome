@@ -151,10 +151,23 @@ test.describe("Parity Check #13: connection banner placement & light-mode boot s
     expect(tabbarBox!.y).toBe(0);
     expect(tabbarBox!.height).toBe(42);
 
-    // Open floating composer: .connection-banner must be hidden inside .workbench-main.floating.
+    // In full mode, the single connection banner renders below .rs-tabbar (not inside .workbench-main).
+    await expect(banner).toHaveCount(1);
+    await expect(banner).toBeVisible();
+    const fullBannerBox = await banner.boundingBox();
+    expect(fullBannerBox).not.toBeNull();
+    expect(fullBannerBox!.y).toBeGreaterThanOrEqual(
+      tabbarBox!.y + tabbarBox!.height,
+    );
+
+    // Open floating composer: .connection-banner must stay out of .workbench-main.floating.
     await page.locator("[data-floating-composer-toggle]").click();
     await expect(page.locator(".workbench-main.floating")).toBeVisible();
-    await expect(banner).toBeHidden();
+    await expect(
+      page.locator(".workbench-main.floating [data-connection-banner]"),
+    ).toHaveCount(0);
+    await expect(banner).toHaveCount(1);
+    await expect(banner).toBeVisible();
   });
 
   test("0-session fallback offsets connection banner below 42px titlebar at <=730px viewport and collapsed sidebar", async ({

@@ -574,11 +574,11 @@ export function Shell(p: {
       c.configuredTheme?.().id ??
       "default",
   );
+  const configuredThemeVariant = createMemo<ThemeVariantPref>(
+    () => c.configuredTheme?.().variant ?? "auto",
+  );
   const themeVariantPref = createMemo<ThemeVariantPref>(
-    () =>
-      sessionVariantOverride() ??
-      c.configuredTheme?.().variant ??
-      "auto",
+    () => sessionVariantOverride() ?? configuredThemeVariant(),
   );
   const resolvedVariant = createMemo<"dark" | "light">(() => {
     const pref = themeVariantPref();
@@ -586,7 +586,12 @@ export function Shell(p: {
     return systemLight() ? "light" : "dark";
   });
   createEffect(() => {
-    persist("theme-variant", themeVariantPref());
+    persist("theme-variant", configuredThemeVariant());
+  });
+  createEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.variant = resolvedVariant();
+    }
   });
   const [modal, setModal] = createSignal(""),
     [paletteInitialQuery, setPaletteInitialQuery] = createSignal(""),

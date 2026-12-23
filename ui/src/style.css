@@ -21,10 +21,18 @@ body {
   overflow-x: hidden;
 }
 @media (prefers-color-scheme: light) {
-  body {
+  html:not([data-variant="dark"]) body {
     color: #1e1e1e;
     background: #ffffff;
   }
+}
+html[data-variant="light"] body {
+  color: #1e1e1e;
+  background: #ffffff;
+}
+html[data-variant="dark"] body {
+  color: #dcdcdc;
+  background: #181818;
 }
 .shell {
   --bg: #181818;
@@ -8674,6 +8682,9 @@ button.danger-ghost:hover:not(:disabled) {
 }
 .workbench-main > .connection-banner {
   margin: 8px auto 0;
+}
+.right-sidebar > .connection-banner {
+  margin: 8px auto;
 }
 .connection-banner-icon,
 .stopped-banner-icon {

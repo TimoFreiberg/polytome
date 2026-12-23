@@ -10,7 +10,8 @@ import { live } from "./live";
 import { SessionPane } from "./Session";
 
 function initialBootVariant(): "dark" | "light" {
-  const pref = local<string>("theme-variant", "auto").toLowerCase();
+  const raw = local<unknown>("theme-variant", "auto");
+  const pref = typeof raw === "string" ? raw.toLowerCase() : "auto";
   if (pref === "light" || pref === "dark") return pref;
   if (
     typeof window !== "undefined" &&

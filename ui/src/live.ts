@@ -929,6 +929,7 @@ export async function live(): Promise<Live> {
   function triggerLagRecovery() {
     clearTimeout(lagRetryTimer);
     lagRetryTimer = undefined;
+    setReadySubscription(null);
     if (lagRecoveryInFlight) {
       lagNeedsRerun = true;
       return;
@@ -942,6 +943,7 @@ export async function live(): Promise<Live> {
     try {
       do {
         lagNeedsRerun = false;
+        setReadySubscription(null);
         const fleetStart = fleetEventEpoch;
         const hostsStart = hostsEventEpoch;
         const configWatcherStart = configWatcherEventEpoch;
@@ -995,6 +997,7 @@ export async function live(): Promise<Live> {
           // Session switched mid-recovery: verify the newly active session also has an up-to-date snapshot.
           const switched = active();
           const switchedGen = generation;
+          setReadySubscription(null);
           await subscribeWithEventReplay(
             switched,
             () => active() === switched && generation === switchedGen && !lagNeedsRerun,
@@ -1085,6 +1088,9 @@ export async function live(): Promise<Live> {
     createSignal<BridgeConnectionState>("connected");
   const call = await connect(events, setTransportFailure, {
     onConnectionState: (state) => {
+      if (state !== "connected") {
+        setReadySubscription(null);
+      }
       setBridgeState(state);
     },
     onReconnected: () => {
@@ -1093,6 +1099,7 @@ export async function live(): Promise<Live> {
     },
   });
   function reconnectNow() {
+    setReadySubscription(null);
     if (bridgeState() !== "connected") {
       reconnectBridgeNow();
       return;
@@ -1131,6 +1138,7 @@ export async function live(): Promise<Live> {
     const cur = active();
     if (cur && !cur.startsWith("new:") && cur.startsWith(hostId + ":")) {
       const curGen = generation;
+      setReadySubscription(null);
       await subscribeWithEventReplay(
         cur,
         () => cur === active() && curGen === generation,
@@ -1777,6 +1785,7 @@ export async function live(): Promise<Live> {
     },
     isSubscriptionReady: (id) => {
       if (!id || id.startsWith("new:")) return false;
+      if (bridgeState() !== "connected") return false;
       const ready = readySubscription();
       return (
         ready !== null &&

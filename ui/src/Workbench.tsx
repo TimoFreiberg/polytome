@@ -1429,7 +1429,7 @@ export function Workbench(p: {
             </Show>
           </div>
         </div>
-        {p.banner}
+        <Show when={!isFull()}>{p.banner}</Show>
         {untrack(() => p.renderPane(conversation))}
       </section>
       <Show when={effectiveLayout() === "split"}>
@@ -1469,6 +1469,7 @@ export function Workbench(p: {
           pulsedTabId={pulsedTabId()}
           layout={effectiveLayout()}
           narrow={narrow()}
+          banner={p.banner}
           availablePanes={availablePanes()}
           isTabDirty={(tabId) => isTabDirty(sessionId, tabId)}
           pendingCloseTab={pendingCloseTab()}

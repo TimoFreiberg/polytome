@@ -194,6 +194,7 @@ export function RightSidebar(p: {
   pulsedTabId?: string | null;
   layout: WorkbenchLayout;
   narrow?: boolean;
+  banner?: JSX.Element;
   availablePanes: Pane[];
   isTabDirty?: (tabId: string) => boolean;
   pendingCloseTab?: WorkbenchTabState | null;
@@ -768,6 +769,7 @@ export function RightSidebar(p: {
           <PanelRightClose />
         </button>
       </div>
+      <Show when={p.layout === "full"}>{p.banner}</Show>
       <Show when={p.pendingCloseTab}>
         {(tab) => (
           <div
