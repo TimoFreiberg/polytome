@@ -3094,6 +3094,7 @@ async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
             .filter_map(|subagent| subagent.get("name").and_then(Value::as_str))
             .map(ToOwned::to_owned)
             .collect(),
+        compaction_observation: None,
         config_precedence_warnings: Vec::new(),
         context_clear_disabled: false,
         context_usage: st.context_usage.clone(),
@@ -3123,6 +3124,7 @@ async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
         plugin_config: json!({}),
         project_cwd: Some(st.project_cwd.clone()),
         provider_notices: Vec::new(),
+        runtime_acquisition: None,
         served_model: None,
         session_starred: st.session_starred,
         session_title: st.session_title.clone(),
@@ -3705,8 +3707,10 @@ async fn post_prompt(
             );
             queued_item = Some(PendingTurnInputItem {
                 id: item_id,
+                admission_prompt_id: prompt_id.clone(),
                 content: request.content.clone(),
-                image_count,
+                images: request.images.clone(),
+                unknown_fields: BTreeMap::new(),
             });
         } else {
             let first_idx = push_history_item_locked(
@@ -4328,6 +4332,7 @@ async fn post_compact(State(shared): State<Arc<SimShared>>) -> Response {
         &shared.live_tx,
         DaemonEvent::CompactionStarted(CompactionStartedDaemonEvent {
             compaction_id: compaction_id.clone(),
+            compaction_revision: None,
             estimate_fired: Some(false),
             provider_fired: Some(true),
             reason: "manual".to_string(),
@@ -4893,7 +4898,6 @@ async fn delete_turn_input_newest(
                     "admission_prompt_id": item.queue_item_id,
                     "content": content,
                     "images": images,
-                    "image_count": item.image_count,
                 })
             }),
             "resulting_cursor": cursor,

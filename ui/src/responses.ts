@@ -372,7 +372,11 @@ export interface BridgeResponseMap {
   toggle_star: { starred: boolean };
   set_session_unread: { applied: true; unread: boolean };
   clear_context: AckResponse;
-  compact_context: { compaction_id?: string | null };
+  compact_context: {
+    compaction_id?: string | null;
+    queued?: boolean;
+    queued_compaction_id?: string | null;
+  };
   cancel_compact: AckResponse;
   rewind_session: SessionViewSnapshot;
   lsp_status: LspStatusBridgeResponse;

@@ -1,6 +1,6 @@
 # Polytome · UX & Product Decisions
 
-Personal macOS desktop client using **Tauri v2, Solid, and Rust**. Target the current Polytoken release (`v0.10.4`+). No runtime version gate or compatibility layer. Show unknown messages as inspectable errors. Cover all current tools and protocol messages. Keep client validation minimal.
+Personal macOS desktop client using **Tauri v2, Solid, and Rust**. Target the current Polytoken release (`v0.10.5`+). No runtime version gate or compatibility layer. Show unknown messages as inspectable errors. Cover all current tools and protocol messages. Keep client validation minimal.
 
 Use Codex desktop styling with the active Polytoken palette from `pt-core/src/themes.rs`. As a deliberate exception for the built-in `Polytoken Default` dark theme, lift its pure-black surfaces and muted chrome to a softer dark grey ramp (`--bg: #181818`, `--rail: #212121`, `--box: #2d2d2d`, `--status-bg: #303030`) while keeping its accents, semantic, diff, syntax, and light-theme tokens intact and allowing a user's `themes/default.yaml` to override it. Use the system sans-serif for UI and prose, and monospace for code. Keep the sidebar lightly tinted, headers open, and dividers subtle. Use neutral fills for active sessions and tabs. Reserve Polytoken’s selection colors for selected text and preserve its semantic colors for activity, references, syntax, and diffs.
 

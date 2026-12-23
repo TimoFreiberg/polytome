@@ -14,7 +14,7 @@ use pt_bridge::{
     ArchiveStopOutcome, ArchivedSessionEntry, ArtifactEntry, ArtifactSandboxTicket,
     ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
     BridgeRequest, CheckLocalPathResponse, ClearSessionNotificationsResponse,
-    CompactContextResponse, ConfigureSshHostsResponse,
+    ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
     ExportSessionHtmlResponse, FsTarget, GoalControlAction,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
@@ -4823,9 +4823,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .await
                 .map_err(client_error_to_rpc)?;
             invalidate_local_search_index(inner, &session_key).await;
-            encode(CompactContextResponse {
-                compaction_id: response.compaction_id,
-            })
+            encode(response)
         }
         BridgeRequest::CancelCompact {
             session_key,

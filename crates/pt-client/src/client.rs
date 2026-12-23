@@ -1358,11 +1358,30 @@ impl DaemonClient {
             None => json!({}),
         };
         let value = self.post_value("/compact", Some(&body)).await?;
-        let compaction_id = value
-            .get("compaction_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        Ok(CompactContextResponse { compaction_id })
+        if value.get("compaction_id").is_some() {
+            let accepted: pt_wire::CompactAccepted = serde_json::from_value(value).map_err(
+                |err| ClientError::Decode(format!("invalid CompactAccepted response: {err}")),
+            )?;
+            return Ok(CompactContextResponse {
+                compaction_id: Some(accepted.compaction_id),
+                queued: false,
+                queued_compaction_id: None,
+            });
+        }
+        if value.get("queued").is_some() {
+            let queued: pt_wire::CompactQueued = serde_json::from_value(value)
+                .map_err(|err| ClientError::Decode(format!("invalid CompactQueued response: {err}")))?;
+            return Ok(CompactContextResponse {
+                compaction_id: None,
+                queued: queued.queued,
+                queued_compaction_id: queued.queued_compaction_id,
+            });
+        }
+        Ok(CompactContextResponse {
+            compaction_id: None,
+            queued: false,
+            queued_compaction_id: None,
+        })
     }
 
     pub async fn cancel_compact(&self, compaction_id: &str) -> Result<Value, ClientError> {

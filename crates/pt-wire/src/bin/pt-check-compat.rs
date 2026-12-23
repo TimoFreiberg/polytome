@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use pt_wire::compat::{check_compatibility, LoadedSchemas};
 
-/// Standalone Polytoken 0.10.4 wire parity verifier for `pt-wire`.
+/// Standalone Polytoken 0.10.5 wire parity verifier for `pt-wire`.
 #[derive(Debug, Parser)]
 #[command(name = "pt-check-compat", version)]
 struct Cli {

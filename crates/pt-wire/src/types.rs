@@ -2101,6 +2101,139 @@ impl WireStrict for GoalDriverLimitsSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionObservationIdleV1 {
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_manual: Option<String>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionObservationActiveV1 {
+    pub compaction_id: String,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_manual: Option<String>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CompactionObservationUnknownV1 {
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+/// Authoritative compaction ownership sampled for `GET /state` consumers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompactionObservationV1 {
+    Idle(CompactionObservationIdleV1),
+    Active(CompactionObservationActiveV1),
+    UnknownState(CompactionObservationUnknownV1),
+    Unknown(UnknownVariant),
+}
+
+impl CompactionObservationV1 {
+    pub fn wire_type(&self) -> Option<&str> {
+        match self {
+            Self::Idle(_) => Some("idle"),
+            Self::Active(_) => Some("active"),
+            Self::UnknownState(_) => Some("unknown"),
+            Self::Unknown(u) => u.wire_type(),
+        }
+    }
+}
+
+impl WireStrict for CompactionObservationV1 {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        if prefix.is_empty() && collector.primary_wire_type.is_none() {
+            collector.primary_wire_type = self.wire_type().map(ToOwned::to_owned);
+        }
+        match self {
+            Self::Idle(v) => collector.record_unknown_fields(prefix, &v.unknown_fields),
+            Self::Active(v) => collector.record_unknown_fields(prefix, &v.unknown_fields),
+            Self::UnknownState(v) => collector.record_unknown_fields(prefix, &v.unknown_fields),
+            Self::Unknown(u) => collector.record_unknown_variant(u),
+        }
+    }
+}
+
+impl Serialize for CompactionObservationV1 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Idle(v) => serialize_tagged("idle", v, serializer),
+            Self::Active(v) => serialize_tagged("active", v, serializer),
+            Self::UnknownState(v) => serialize_tagged("unknown", v, serializer),
+            Self::Unknown(u) => u.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionObservationV1 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let tag = raw.get("type").and_then(Value::as_str);
+        match tag {
+            Some("idle") => deserialize_variant_body(raw)
+                .map(Self::Idle)
+                .map_err(serde::de::Error::custom),
+            Some("active") => deserialize_variant_body(raw)
+                .map(Self::Active)
+                .map_err(serde::de::Error::custom),
+            Some("unknown") => deserialize_variant_body(raw)
+                .map(Self::UnknownState)
+                .map_err(serde::de::Error::custom),
+            other => Ok(Self::Unknown(UnknownVariant::from_value(
+                WireStreamKind::HttpResponse,
+                other.map(ToOwned::to_owned),
+                None,
+                raw,
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcquisitionIdV1 {
+    pub instance: u64,
+    pub attempt: u64,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl WireStrict for AcquisitionIdV1 {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        collector.record_unknown_fields(prefix, &self.unknown_fields);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeAcquisitionV1 {
+    pub id: AcquisitionIdV1,
+    pub runtime: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl WireStrict for RuntimeAcquisitionV1 {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        collector.record_unknown_fields(prefix, &self.unknown_fields);
+        self.id
+            .collect_issues(&join_field_path(prefix, "id"), collector);
+    }
+}
+
 /// Complete `GET /state` snapshot body (`SessionStateSnapshot`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionStateSnapshot {
@@ -2129,6 +2262,8 @@ pub struct SessionStateSnapshot {
     pub available_skills: Vec<String>,
     #[serde(default)]
     pub available_subagents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_observation: Option<CompactionObservationV1>,
     #[serde(default)]
     pub config_precedence_warnings: Vec<Value>,
     #[serde(default)]
@@ -2172,6 +2307,8 @@ pub struct SessionStateSnapshot {
     #[serde(default)]
     pub provider_notices: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_acquisition: Option<RuntimeAcquisitionV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_model: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<String>,
@@ -2206,6 +2343,10 @@ impl WireStrict for SessionStateSnapshot {
             .collect_issues(&join_field_path(prefix, "todos"), collector);
         self.flags
             .collect_issues(&join_field_path(prefix, "flags"), collector);
+        self.compaction_observation.collect_issues(
+            &join_field_path(prefix, "compaction_observation"),
+            collector,
+        );
         self.context_usage
             .collect_issues(&join_field_path(prefix, "context_usage"), collector);
         self.conversation_updates
@@ -2218,6 +2359,10 @@ impl WireStrict for SessionStateSnapshot {
             .collect_issues(&join_field_path(prefix, "mcp_servers"), collector);
         self.pending_interrogatives.collect_issues(
             &join_field_path(prefix, "pending_interrogatives"),
+            collector,
+        );
+        self.runtime_acquisition.collect_issues(
+            &join_field_path(prefix, "runtime_acquisition"),
             collector,
         );
         self.source_control
@@ -2473,12 +2618,53 @@ pub struct PromptRequest {
     pub operation_context: Option<ClientOperationContextV1>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingTurnInputItem {
     pub id: String,
+    pub admission_prompt_id: String,
     pub content: String,
-    #[serde(default)]
-    pub image_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<PromptImagePart>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl WireStrict for PendingTurnInputItem {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        collector.record_unknown_fields(prefix, &self.unknown_fields);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactAccepted {
+    pub compaction_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resulting_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<String>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl WireStrict for CompactAccepted {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        collector.record_unknown_fields(prefix, &self.unknown_fields);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactQueued {
+    pub queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_compaction_id: Option<String>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown_fields: BTreeMap<String, Value>,
+}
+
+impl WireStrict for CompactQueued {
+    fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        collector.record_unknown_fields(prefix, &self.unknown_fields);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

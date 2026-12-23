@@ -21,7 +21,7 @@ mod tests {
     use crate::compat::{check_compatibility, DriftKind, LoadedSchemas};
 
     #[test]
-    fn inventory_counts_match_polytoken_0_10_4() {
+    fn inventory_counts_match_polytoken_0_10_5() {
         assert_eq!(DAEMON_OPENAPI_ROUTES.len(), 68);
         assert_eq!(OUTPOST_OPENAPI_ROUTES.len(), 26);
         assert_eq!(SYNC_RECORD_SCHEMAS.len(), 39);
@@ -263,13 +263,13 @@ mod tests {
     }
 
     #[test]
-    fn check_compat_passes_live_0_10_4_and_fails_on_synthetic_mutations() {
+    fn check_compat_passes_live_0_10_5_and_fails_on_synthetic_mutations() {
         let bin = discover_polytoken_bin();
         let live = LoadedSchemas::from_polytoken_bin(&bin).expect("loads live polytoken schemas");
         let report = check_compatibility(&live).expect("evaluates compatibility");
         assert!(
             report.is_compatible(),
-            "expected 0 drifts on Polytoken 0.10.4, got:\n{}",
+            "expected 0 drifts on Polytoken 0.10.5, got:\n{}",
             report.format_human()
         );
 
@@ -316,5 +316,93 @@ mod tests {
                 && d.kind == DriftKind::Added
                 && d.item == "brand_new_event_v9"
         }));
+    }
+
+    #[test]
+    fn state_snapshot_and_compact_types_match_polytoken_0_10_5_strictly() {
+        let state_raw = json!({
+            "todos": [],
+            "flags": [],
+            "env": {},
+            "active_facet": "default",
+            "plugin_config": {},
+            "compaction_observation": {
+                "type": "active",
+                "compaction_id": "11111111-1111-1111-1111-111111111111",
+                "revision": 7,
+                "queued_manual": "22222222-2222-2222-2222-222222222222"
+            },
+            "runtime_acquisition": {
+                "id": { "instance": 1, "attempt": 2 },
+                "runtime": "copilot",
+                "phase": "started",
+                "detail": "acquiring token"
+            }
+        })
+        .to_string();
+        let decoded = decode_strict::<SessionStateSnapshot>(WireStreamKind::HttpResponse, &state_raw)
+            .expect("decodes SessionStateSnapshot");
+        assert!(
+            decoded.diagnostics.is_empty(),
+            "expected 0 diagnostics, got: {:?}",
+            decoded.diagnostics
+        );
+        assert!(matches!(
+            decoded.value.compaction_observation,
+            Some(CompactionObservationV1::Active(ref active))
+                if active.compaction_id == "11111111-1111-1111-1111-111111111111"
+                    && active.revision == 7
+                    && active.queued_manual.as_deref() == Some("22222222-2222-2222-2222-222222222222")
+        ));
+        assert!(matches!(
+            decoded.value.runtime_acquisition,
+            Some(ref ra)
+                if ra.id.instance == 1
+                    && ra.id.attempt == 2
+                    && ra.runtime == "copilot"
+                    && ra.phase == "started"
+                    && ra.detail.as_deref() == Some("acquiring token")
+        ));
+
+        // `"type": "unknown"` is a known 0.10.5 variant and emits 0 diagnostics.
+        let unknown_state_raw = json!({ "type": "unknown" }).to_string();
+        let unknown_state =
+            decode_strict::<CompactionObservationV1>(WireStreamKind::HttpResponse, &unknown_state_raw)
+                .expect("decodes unknown observation");
+        assert!(unknown_state.diagnostics.is_empty());
+        assert!(matches!(
+            unknown_state.value,
+            CompactionObservationV1::UnknownState(_)
+        ));
+
+        // PendingTurnInputItem with admission_prompt_id and images decodes strictly.
+        let pending_raw = json!({
+            "id": "pending-1",
+            "admission_prompt_id": "prompt-1",
+            "content": "hello",
+            "images": [{ "media_type": "image/png", "data": "AAAA" }]
+        })
+        .to_string();
+        let pending =
+            decode_strict::<PendingTurnInputItem>(WireStreamKind::HttpResponse, &pending_raw)
+                .expect("decodes PendingTurnInputItem");
+        assert!(pending.diagnostics.is_empty());
+        assert_eq!(pending.value.admission_prompt_id, "prompt-1");
+        assert_eq!(pending.value.images.len(), 1);
+
+        // CompactQueued & CompactAccepted decode strictly.
+        let queued_raw = json!({
+            "queued": true,
+            "queued_compaction_id": "33333333-3333-3333-3333-333333333333"
+        })
+        .to_string();
+        let queued = decode_strict::<CompactQueued>(WireStreamKind::HttpResponse, &queued_raw)
+            .expect("decodes CompactQueued");
+        assert!(queued.diagnostics.is_empty());
+        assert!(queued.value.queued);
+        assert_eq!(
+            queued.value.queued_compaction_id.as_deref(),
+            Some("33333333-3333-3333-3333-333333333333")
+        );
     }
 }

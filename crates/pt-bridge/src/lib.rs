@@ -2236,6 +2236,10 @@ pub struct ToggleStarResponse {
 pub struct CompactContextResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_id: Option<String>,
+    #[serde(default)]
+    pub queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_compaction_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
