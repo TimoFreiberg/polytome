@@ -332,6 +332,45 @@ export function recordRejectedFirstPrompt(
   }
 }
 
+export function restoreRecoveredPrompt(
+  sessionKey: string,
+  restored: DraftBasePayload,
+  writeStore: DraftStoreWriter,
+  notice?: string,
+): void {
+  const restoredCopy = cloneDraftBasePayload(restored);
+  const existing = local<DraftPayload | null>("draft:" + sessionKey, null);
+  const currentStash = existing?.recall_stash
+    ? cloneDraftBasePayload(existing.recall_stash)
+    : null;
+  let nextStash: DraftBasePayload | null = currentStash;
+  if (!nextStash && isBaseDraftPayloadNonEmpty(existing)) {
+    nextStash = cloneDraftBasePayload(existing!);
+  } else if (nextStash && isBaseDraftPayloadNonEmpty(existing)) {
+    // User typed during a second recall while a stash already existed; keep their typed text instead of dropping it.
+    const extra = cloneDraftBasePayload(existing!);
+    if (extra.parts.length) {
+      if (restoredCopy.parts.length) restoredCopy.parts.push("\n");
+      restoredCopy.parts.push(...extra.parts);
+    }
+    if (extra.images.length) {
+      restoredCopy.images.push(...extra.images);
+    }
+  }
+  const next: DraftPayload = {
+    ...restoredCopy,
+    recall_stash: nextStash,
+    ...(existing?.failed_prompt ? { failed_prompt: existing.failed_prompt } : {}),
+  };
+  recordDraftEdit(sessionKey, next, writeStore);
+  const state = stateFor(sessionKey);
+  if (state.restoreMounted) {
+    state.restoreMounted(next, notice ? { notice } : undefined);
+  } else if (notice) {
+    state.pendingNotice = notice;
+  }
+}
+
 export function recordDraftEdit(
   sessionKey: string,
   value: DraftPayload,

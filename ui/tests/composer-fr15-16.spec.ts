@@ -259,7 +259,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(projectBox.y + projectBox.height).toBeLessThanOrEqual(composeBox.y + 2);
   });
 
-  test("model picker opens Thinking effort flyout submenu and selects model + effort", async ({
+  test("model picker shows inline Thinking effort pills without legacy flyout and selects model + effort", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -277,19 +277,27 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelPop = page.locator('[data-session-popup="model"]');
     await expect(modelPop).toBeVisible();
 
-    // Active model's Thinking effort flyout opens with active checkmark on "medium".
-    const flyout = page.locator("[data-effort-flyout]");
-    await expect(flyout).toBeVisible();
-    await expect(flyout).toContainText("Thinking effort");
-    await expect(flyout.locator('[aria-checked="true"]')).toHaveText("medium");
+    // Legacy portal side-flyout is completely gone.
+    await expect(page.locator("[data-effort-flyout]")).toHaveCount(0);
 
-    // Hovering openai/gpt-5.4 updates the flyout to gpt-5.4's effort levels (including "max").
+    // Inline Thinking effort pills render inside the Model popover with active "medium".
+    const effortSection = modelPop.locator("[data-effort-section]");
+    await expect(effortSection).toBeVisible();
+    await expect(effortSection).toContainText("Thinking effort");
+    await expect(effortSection.locator('[aria-checked="true"]')).toHaveText("medium");
+
+    // Hovering openai/gpt-5.4 updates the inline effort pills to gpt-5.4's effort levels (including "max").
     await modelPop.locator(".pop-item", { hasText: "openai/gpt-5.4" }).hover();
-    await expect(flyout).toHaveAttribute("data-effort-model", "openai/gpt-5.4");
-    await expect(flyout.locator('[data-effort-option="max"]')).toBeVisible();
+    await expect(effortSection).toHaveAttribute("data-effort-model", "openai/gpt-5.4");
+    await expect(effortSection.locator('[data-effort-option="max"]')).toBeVisible();
 
-    // Clicking "high" in the flyout sends set_model with openai/gpt-5.4 + high and closes the picker.
-    await flyout.locator('[data-effort-option="high"]').click();
+    // Hovering a model with no reasoning efforts hides the inline effort section.
+    await modelPop.locator(".pop-item", { hasText: "google/gemini-flash" }).hover();
+    await expect(effortSection).toHaveCount(0);
+
+    // Hovering back to openai/gpt-5.4 and clicking "high" sends set_model with openai/gpt-5.4 + high.
+    await modelPop.locator(".pop-item", { hasText: "openai/gpt-5.4" }).hover();
+    await effortSection.locator('[data-effort-option="high"]').click();
     await expect(modelPop).toHaveCount(0);
 
     const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
@@ -337,7 +345,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(metrics.threadScrollHeight).toBeGreaterThan(metrics.threadClientHeight);
   });
 
-  test("floating composer with empty editor does not clip model popup or effort flyout", async ({
+  test("floating composer with empty editor does not clip model popup or inline effort pills", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -364,9 +372,10 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     // Open the model popup from the embedded compose bar inside the floating composer.
     await floating.locator('[data-popup-trigger="model"]').click();
     const modelPop = floating.locator('[data-session-popup="model"]');
-    const flyout = page.locator("[data-effort-flyout]");
+    const effortSection = modelPop.locator("[data-effort-section]");
     await expect(modelPop).toBeVisible();
-    await expect(flyout).toBeVisible();
+    await expect(effortSection).toBeVisible();
+    await expect(page.locator("[data-effort-flyout]")).toHaveCount(0);
 
     const geom = await page.evaluate(() => {
       const fl = document.querySelector<HTMLElement>(
@@ -375,10 +384,10 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
       const pop = fl.querySelector<HTMLElement>(
         '[data-session-popup="model"]',
       )!;
-      const fo = document.querySelector<HTMLElement>("[data-effort-flyout]")!;
+      const eff = pop.querySelector<HTMLElement>("[data-effort-section]")!;
       const flRect = fl.getBoundingClientRect();
       const popRect = pop.getBoundingClientRect();
-      const foRect = fo.getBoundingClientRect();
+      const effRect = eff.getBoundingClientRect();
       const topProbe = document.elementFromPoint(
         popRect.left + popRect.width / 2,
         popRect.top + 12,
@@ -388,8 +397,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
         flTop: flRect.top,
         popTop: popRect.top,
         popHeight: popRect.height,
-        foTop: foRect.top,
-        foHeight: foRect.height,
+        effHeight: effRect.height,
         topProbeInsidePopup: !!topProbe && pop.contains(topProbe),
       };
     });
@@ -398,7 +406,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     // Popup extends above the compact floating composer and is actually hit-testable (not clipped).
     expect(geom.popTop).toBeLessThan(geom.flTop);
     expect(geom.popHeight).toBeGreaterThan(100);
-    expect(geom.foHeight).toBeGreaterThan(60);
+    expect(geom.effHeight).toBeGreaterThan(36);
     expect(geom.topProbeInsidePopup).toBe(true);
   });
 
@@ -462,7 +470,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(metrics.barBottom).toBeLessThanOrEqual(metrics.flBottom + 1);
   });
 
-  test("keyboard ArrowRight -> Tab -> Enter selects the focused effort option and narrow viewport clamps flyout", async ({
+  test("keyboard ArrowRight -> ArrowRight -> Enter selects the focused inline effort pill and compose-bar stays single-row in narrow panes", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
@@ -475,17 +483,17 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const modelBtn = page.locator('[data-popup-trigger="model"]');
     await modelBtn.click();
     const modelPop = page.locator('[data-session-popup="model"]');
-    const flyout = page.locator("[data-effort-flyout]");
+    const effortSection = modelPop.locator("[data-effort-section]");
     await expect(modelPop).toBeVisible();
-    await expect(flyout).toBeVisible();
+    await expect(effortSection).toBeVisible();
 
     // Active model is anthropic/claude-4 with effort "medium".
-    // ArrowRight focuses "medium", Tab advances focus to "high", Enter submits "high".
+    // ArrowRight focuses "medium", ArrowRight advances focus to "high", Enter submits "high".
     await page.keyboard.press("ArrowRight");
-    await expect(flyout.locator('[data-effort-option="medium"]')).toBeFocused();
+    await expect(effortSection.locator('[data-effort-option="medium"]')).toBeFocused();
 
-    await page.keyboard.press("Tab");
-    await expect(flyout.locator('[data-effort-option="high"]')).toBeFocused();
+    await page.keyboard.press("ArrowRight");
+    await expect(effortSection.locator('[data-effort-option="high"]')).toBeFocused();
 
     await page.keyboard.press("Enter");
     await expect(modelPop).toHaveCount(0);
@@ -495,231 +503,33 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(setModelCall?.reasoning_effort).toBe("high");
     await expect(modelBtn).toContainText("high");
 
-    // Narrow 500px viewport: collapse left sidebar so main pane is 500px wide, then open model popup.
-    // Effort flyout must clamp horizontally inside [8, innerWidth - 8].
+    // Narrow 420px viewport (split-pane width): compose-bar stays strictly single-row via @container queries.
     await page.getByRole("button", { name: "Hide sidebar" }).click();
-    await page.setViewportSize({ width: 500, height: 700 });
+    await page.setViewportSize({ width: 420, height: 700 });
+
+    const barMetrics = await page.evaluate(() => {
+      const bar = document.querySelector<HTMLElement>(".foot.compose-bar")!;
+      const attach = bar.querySelector<HTMLElement>("[data-composer-attach]")!;
+      const send = bar.querySelector<HTMLElement>("button.compose-send")!;
+      const barRect = bar.getBoundingClientRect();
+      const attachRect = attach.getBoundingClientRect();
+      const sendRect = send.getBoundingClientRect();
+      return {
+        barHeight: barRect.height,
+        attachY: attachRect.top + attachRect.height / 2,
+        sendY: sendRect.top + sendRect.height / 2,
+      };
+    });
+    expect(barMetrics.barHeight).toBeLessThanOrEqual(44);
+    expect(Math.abs(barMetrics.attachY - barMetrics.sendY)).toBeLessThanOrEqual(4);
+
+    // Inline effort pills remain fully inside the model popover at narrow width.
     await modelBtn.click();
     await expect(modelPop).toBeVisible();
-    await expect(flyout).toBeVisible();
-
-    const narrowBox = await flyout.boundingBox();
-    expect(narrowBox).not.toBeNull();
-    expect(narrowBox!.x).toBeGreaterThanOrEqual(7);
-    expect(narrowBox!.x + narrowBox!.width).toBeLessThanOrEqual(500 - 7);
-  });
-
-  test("effort flyout repositions live on viewport resize near all edges and cleans up listeners on close", async ({
-    page,
-  }) => {
-    page.on("pageerror", (err) => {
-      throw err;
-    });
-    await page.addInitScript(() => {
-      let activeResizeListeners = 0;
-      const origAdd = window.addEventListener.bind(window);
-      const origRemove = window.removeEventListener.bind(window);
-      const tracked = new Set<EventListenerOrEventListenerObject>();
-      window.addEventListener = function (
-        type: string,
-        listener: EventListenerOrEventListenerObject | null,
-        options?: boolean | AddEventListenerOptions,
-      ) {
-        if (type === "resize" && listener && !tracked.has(listener)) {
-          tracked.add(listener);
-          activeResizeListeners += 1;
-        }
-        return origAdd(type, listener as EventListenerOrEventListenerObject, options);
-      } as typeof window.addEventListener;
-      window.removeEventListener = function (
-        type: string,
-        listener: EventListenerOrEventListenerObject | null,
-        options?: boolean | EventListenerOptions,
-      ) {
-        if (type === "resize" && listener && tracked.has(listener)) {
-          tracked.delete(listener);
-          activeResizeListeners -= 1;
-        }
-        return origRemove(type, listener as EventListenerOrEventListenerObject, options);
-      } as typeof window.removeEventListener;
-      (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount =
-        () => activeResizeListeners;
-    });
-
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await setupComposerMock(page);
-    await page.goto("/?pt_token=test");
-    await page.getByRole("button", { name: "Hide sidebar" }).click();
-
-    const beforeCount = await page.evaluate(() =>
-      (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount(),
-    );
-
-    const modelBtn = page.locator('[data-popup-trigger="model"]');
-    const modelPop = page.locator('[data-session-popup="model"]');
-    const flyout = page.locator("[data-effort-flyout]");
-
-    await modelBtn.click();
-    await expect(modelPop).toBeVisible();
-    await expect(flyout).toBeVisible();
-    await expect(flyout).toHaveAttribute("data-side", "right");
-
-    const openCount = await page.evaluate(() =>
-      (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount(),
-    );
-    expect(openCount).toBeGreaterThan(beforeCount);
-
-    // Shrink width while open -> flyout clamps horizontally within [7, 460 - 7].
-    await page.setViewportSize({ width: 460, height: 800 });
-    await expect
-      .poll(async () => {
-        const box = await flyout.boundingBox();
-        return box ? box.x >= 7 && box.x + box.width <= 460 - 7 : false;
-      })
-      .toBe(true);
-
-    // Shrink height while open -> flyout clamps vertically within viewport.
-    await page.setViewportSize({ width: 460, height: 340 });
-    await expect
-      .poll(async () => {
-        const box = await flyout.boundingBox();
-        return box ? box.y >= 7 && box.y + box.height <= 340 - 6 : false;
-      })
-      .toBe(true);
-
-    // Expand back -> flyout restores to right side without reopening.
-    await page.setViewportSize({ width: 1280, height: 800 });
-    await expect(flyout).toHaveAttribute("data-side", "right");
-
-    // Close during resize: close popup inside a resize burst, verify zero errors and listener cleanup.
-    await page.evaluate(() => {
-      window.dispatchEvent(new Event("resize"));
-      document.querySelector<HTMLButtonElement>('[data-session-popup="model"] button[title="Close"]')?.click();
-      window.dispatchEvent(new Event("resize"));
-    });
-    await expect(modelPop).toHaveCount(0);
-    await expect(flyout).toHaveCount(0);
-
-    const afterCloseCount = await page.evaluate(() =>
-      (window as unknown as { __resizeListenerCount: () => number }).__resizeListenerCount(),
-    );
-    expect(afterCloseCount).toBe(beforeCount);
-  });
-
-  test("effort flyout stays above open sidebar and clickable after shrinking from 1340x870 to 760x520", async ({
-    page,
-  }) => {
-    page.on("pageerror", (err) => {
-      throw err;
-    });
-    await page.setViewportSize({ width: 1340, height: 870 });
-    const { rpcCalls } = await setupComposerMock(page);
-    await page.goto("/?pt_token=test");
-
-    // Keep the left sidebar open.
-    await expect(page.getByRole("button", { name: "Hide sidebar" })).toBeVisible();
-
-    const modelBtn = page.locator('[data-popup-trigger="model"]');
-    const modelPop = page.locator('[data-session-popup="model"]');
-    const flyout = page.locator("[data-effort-flyout]");
-
-    await modelBtn.click();
-    await expect(modelPop).toBeVisible();
-    await expect(flyout).toBeVisible();
-
-    const checkFlyoutThemeStyles = async () => {
-      return await page.evaluate(() => {
-        const pop = document.querySelector<HTMLElement>(
-          '[data-session-popup="model"]',
-        );
-        const fo = document.querySelector<HTMLElement>("[data-effort-flyout]");
-        if (!pop || !fo) return { ok: false, reason: "missing" };
-        const popStyle = getComputedStyle(pop);
-        const foStyle = getComputedStyle(fo);
-        const inShell = !!fo.closest(".shell");
-        const bgOpaque =
-          foStyle.backgroundColor !== "rgba(0, 0, 0, 0)" &&
-          foStyle.backgroundColor !== "transparent" &&
-          foStyle.backgroundColor === popStyle.backgroundColor;
-        const hasShadow =
-          foStyle.boxShadow !== "none" && foStyle.boxShadow.length > 0;
-        const hasBorder =
-          parseFloat(foStyle.borderTopWidth) > 0 &&
-          foStyle.borderTopStyle !== "none";
-        const colorMatches = foStyle.color === popStyle.color;
-        return {
-          ok: inShell && bgOpaque && hasShadow && hasBorder && colorMatches,
-          inShell,
-          bgOpaque,
-          hasShadow,
-          hasBorder,
-          colorMatches,
-          foBg: foStyle.backgroundColor,
-          popBg: popStyle.backgroundColor,
-          foColor: foStyle.color,
-          popColor: popStyle.color,
-          foShadow: foStyle.boxShadow,
-        };
-      });
-    };
-
-    // Verify theme styling at wide viewport (1340x870).
-    const wideStyles = await checkFlyoutThemeStyles();
-    expect(wideStyles.ok, JSON.stringify(wideStyles)).toBe(true);
-
-    // Shrink viewport while sidebar and model popup + effort flyout remain open.
-    await page.setViewportSize({ width: 760, height: 520 });
-
-    await expect
-      .poll(async () => {
-        return await page.evaluate(() => {
-          const fo = document.querySelector<HTMLElement>("[data-effort-flyout]");
-          if (!fo) return { ok: false, reason: "missing" };
-          const opts = Array.from(
-            fo.querySelectorAll<HTMLButtonElement>("[data-effort-option]"),
-          );
-          if (opts.length === 0) return { ok: false, reason: "no-options" };
-          const foRect = fo.getBoundingClientRect();
-          if (
-            foRect.left < 7 ||
-            foRect.top < 7 ||
-            foRect.right > 760 - 7 ||
-            foRect.bottom > 520 - 7
-          ) {
-            return { ok: false, reason: "out-of-bounds", foRect };
-          }
-          for (const opt of opts) {
-            const r = opt.getBoundingClientRect();
-            const cx = r.left + r.width / 2;
-            const cy = r.top + r.height / 2;
-            const hit = document.elementFromPoint(cx, cy);
-            if (!hit || !opt.contains(hit)) {
-              return {
-                ok: false,
-                reason: "obscured",
-                option: opt.dataset.effortOption,
-                hitTag: hit?.tagName ?? null,
-                hitClass: hit?.className ?? null,
-              };
-            }
-          }
-          return { ok: true, count: opts.length };
-        });
-      })
-      .toEqual({ ok: true, count: 4 });
-
-    // Verify theme styling remains opaque and themed after resize to 760x520.
-    const narrowStyles = await checkFlyoutThemeStyles();
-    expect(narrowStyles.ok, JSON.stringify(narrowStyles)).toBe(true);
-
-    // Clicking an effort option in the portaled flyout must select it cleanly (not dismiss as outside click).
-    await flyout.locator('[data-effort-option="high"]').click();
-    await expect(modelPop).toHaveCount(0);
-    await expect(flyout).toHaveCount(0);
-
-    const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
-    expect(setModelCall?.model).toBe("anthropic/claude-4");
-    expect(setModelCall?.reasoning_effort).toBe("high");
-    await expect(modelBtn).toContainText("high");
+    await expect(effortSection).toBeVisible();
+    const popBox = (await modelPop.boundingBox())!;
+    const effBox = (await effortSection.boundingBox())!;
+    expect(effBox.x).toBeGreaterThanOrEqual(popBox.x);
+    expect(effBox.x + effBox.width).toBeLessThanOrEqual(popBox.x + popBox.width + 1);
   });
 });

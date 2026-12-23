@@ -1164,7 +1164,7 @@ test("long shell summary clamps to one line with full hover tooltip, chip previe
 
   await p.locator('[data-popup-trigger="model"]').click();
   await p
-    .locator('[data-effort-flyout] [data-effort-option="high"]')
+    .locator('[data-session-popup="model"] [data-effort-option="high"]')
     .click();
   await expect(p.locator('[data-popup-trigger="model"]')).toContainText("high");
   await p.locator('[data-popup-trigger="model"]').click();
@@ -4018,14 +4018,16 @@ test("REQ-012: delayed first-send ack, explicit effort/title on create, and send
   await titleInput.fill("Explicit Draft Title");
   await titleInput.press("Enter");
 
-  // Pick explicit model and reasoning effort via model + Thinking effort flyout
+  // Pick explicit model and reasoning effort via model + inline Thinking effort pills
   await p.locator('[data-popup-trigger="model"]').click();
   await p
     .locator('[data-session-popup="model"] .pop-item', {
       hasText: "openai/gpt-5.4",
     })
     .hover();
-  await p.locator('[data-effort-flyout] [data-effort-option="high"]').click();
+  await p
+    .locator('[data-session-popup="model"] [data-effort-option="high"]')
+    .click();
 
   // Send first prompt (delayed ack), then type a second draft on promoted real-1!
   await composer.click();
@@ -5015,13 +5017,12 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
   });
   expect(anchorsAfterRevChange).toEqual([null, null]);
 
-  // 5. Model picker exposes reasoning effort cleanly via flyout; both Enter and click preserve compatible effort and clear incompatible effort!
+  // 5. Model picker exposes reasoning effort cleanly via inline pills; both Enter and click preserve compatible effort and clear incompatible effort!
   await p.locator('[data-popup-trigger="model"]').click();
-  await expect(p.locator("[data-effort-flyout]")).toBeVisible();
+  await expect(p.locator("[data-effort-section]")).toBeVisible();
   await expect(
-    p.locator('[data-effort-flyout] [aria-checked="true"]'),
+    p.locator('[data-effort-section] [aria-checked="true"]'),
   ).toHaveText("medium");
-  await expect(p.locator("[data-model-effort-hint]")).toHaveCount(3);
   // Filter "claude-4" and press Enter -> preserves compatible "medium" effort!
   const modelFilter = p.locator('input[aria-label="Filter models"]');
   await modelFilter.fill("claude-4");

@@ -58,6 +58,7 @@ import {
   recordDraftSubmission,
   registerMountedDraftEditor,
   removeQueuedItemPayload,
+  restoreRecoveredPrompt,
   saveQueuedItemPayload,
   type DraftBasePayload,
   type DraftImage,
@@ -367,6 +368,13 @@ export function Composer(p: {
   };
   const hasDraft = () => content().trim().length > 0 || images().length > 0;
   const showStop = () => !hasDraft() && !!cancellableTurn();
+  const willQueueSubmission = () => {
+    if (!activeTurn() || p.client.isDraft(id)) return false;
+    const text = content().trim();
+    if (text.startsWith("/") || text.startsWith("!")) return false;
+    return true;
+  };
+  const submitLabel = () => (willQueueSubmission() ? "Queue" : "Send");
   type SendTarget = NonNullable<ReturnType<typeof cancellableTurn>>;
   function cancelTarget(target: SendTarget) {
     return call({
@@ -1762,43 +1770,13 @@ export function Composer(p: {
     const activeIds = p.view.queued_inputs.map((q) => q.id);
     pruneQueuedItemPayloads(id, activeIds, writeDraftStore);
   });
-  function restoreQueuedPrompt(restored: DraftBasePayload) {
-    const latestExisting: DraftPayload = isMounted
-      ? syncContent()
-      : (local<DraftPayload | null>(key, null) ?? {
-          parts: [],
-          images: [],
-          recall_stash: stashedForRecall(),
-        });
-    const currentStash =
-      stashedForRecall() ?? latestExisting.recall_stash ?? null;
-    let nextStash: DraftBasePayload | null = currentStash
-      ? cloneDraftBasePayload(currentStash)
-      : null;
-    if (!nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
-      nextStash = cloneDraftBasePayload(latestExisting);
-    } else if (nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
-      // User typed during a second recall while a stash already existed; keep their typed text instead of dropping it.
-      const extra = cloneDraftBasePayload(latestExisting);
-      if (extra.parts.length) {
-        if (restored.parts.length) restored.parts.push("\n");
-        restored.parts.push(...extra.parts);
-      }
-      if (extra.images.length) {
-        restored.images.push(...extra.images);
-      }
-    }
+  function restoreQueuedPrompt(restored: DraftBasePayload, notice?: string) {
     if (isMounted) {
-      setStashedForRecall(nextStash);
-      applyDraftToDom(restored, false);
       save();
+    }
+    restoreRecoveredPrompt(id, restored, writeDraftStore, notice);
+    if (isMounted) {
       el.focus();
-    } else {
-      recordDraftEdit(
-        id,
-        { ...restored, recall_stash: nextStash },
-        writeDraftStore,
-      );
     }
   }
 
@@ -1913,8 +1891,10 @@ export function Composer(p: {
           info("The session is still busy. Your prompt was queued again.");
         }
       } catch (err) {
-        restoreQueuedPrompt(payload);
-        if (isMounted) info("Prompt restored to the composer. " + String(err));
+        restoreQueuedPrompt(
+          payload,
+          "Prompt restored to the composer. " + String(err),
+        );
       }
     } catch (err) {
       if (isMounted) info("Could not withdraw queued prompt. " + String(err));
@@ -3154,6 +3134,91 @@ export function Composer(p: {
           </button>
         </div>
       </Show>
+      <Show when={p.view.queued_inputs.length}>
+        <div
+          class="queued-tray prompt-queue"
+          data-queued-tray
+          role="list"
+          aria-label="Queued prompts"
+        >
+          <div class="queued-tray-head">
+            <span class="queued-tray-label">Queued</span>
+            <Show when={p.view.queued_inputs.length > 1}>
+              <span class="queued-tray-count muted">
+                {p.view.queued_inputs.length}
+              </span>
+            </Show>
+          </div>
+          <For each={p.view.queued_inputs}>
+            {(item, i) => (
+              <div class="row" role="listitem" data-queued-row>
+                <span class="fill truncate" title={item.preview}>
+                  {item.preview}
+                </span>
+                <Show when={(item.image_count ?? 0) > 0}>
+                  <span
+                    class="queued-image-badge"
+                    data-queued-image-badge
+                    title={`${item.image_count} attached image${item.image_count === 1 ? "" : "s"}`}
+                  >
+                    {item.image_count} image{item.image_count === 1 ? "" : "s"}
+                  </span>
+                </Show>
+                <Show
+                  when={i() === p.view.queued_inputs.length - 1}
+                  fallback={
+                    <span
+                      class="queued-row-status muted"
+                      title="Only the newest prompt can be edited or deleted"
+                    >
+                      Queued
+                    </span>
+                  }
+                >
+                  <Show when={cancellableTurn()}>
+                    {(target) => (
+                      <button
+                        type="button"
+                        disabled={queueBusy() || i() !== 0}
+                        title={
+                          i() === 0
+                            ? "Stop the current turn and send this prompt"
+                            : "Send now requires a single queued prompt"
+                        }
+                        onClick={() =>
+                          confirmSend({ item: { ...item }, target: target() })
+                        }
+                      >
+                        Send now
+                      </button>
+                    )}
+                  </Show>
+                  <button
+                    type="button"
+                    data-recall-queued
+                    title="Withdraw and edit in the composer"
+                    aria-label="Edit queued prompt"
+                    disabled={queueBusy()}
+                    onClick={() => void changeQueue(item, "edit")}
+                  >
+                    <Pencil size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    data-withdraw-queued
+                    title="Delete queued prompt"
+                    aria-label="Delete queued prompt"
+                    disabled={queueBusy()}
+                    onClick={() => void changeQueue(item, "delete")}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </Show>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
       <div
         ref={composeEl}
         class="compose"
@@ -3357,67 +3422,6 @@ export function Composer(p: {
           >
             Restore draft
           </button>
-        </div>
-      </Show>
-      <Show when={p.view.queued_inputs.length}>
-        <div class="prompt-queue" role="list" aria-label="Queued prompts">
-          <For each={p.view.queued_inputs}>
-            {(item, i) => (
-              <div class="row" role="listitem" data-queued-row>
-                <span class="fill truncate" title={item.preview}>
-                  {item.preview}
-                  {item.image_count ? `${item.preview ? " · " : ""}${item.image_count} image${item.image_count === 1 ? "" : "s"}` : ""}
-                </span>
-                <Show
-                  when={i() === p.view.queued_inputs.length - 1}
-                  fallback={
-                    <span title="Only the newest prompt can be edited or deleted">
-                      Queued
-                    </span>
-                  }
-                >
-                  <Show when={cancellableTurn()}>
-                    {(target) => (
-                      <button
-                        type="button"
-                        disabled={queueBusy() || i() !== 0}
-                        title={
-                          i() === 0
-                            ? "Stop the current turn and send this prompt"
-                            : "Send now requires a single queued prompt"
-                        }
-                        onClick={() =>
-                          confirmSend({ item: { ...item }, target: target() })
-                        }
-                      >
-                        Send now
-                      </button>
-                    )}
-                  </Show>
-                  <button
-                    type="button"
-                    data-recall-queued
-                    title="Withdraw and edit in the composer"
-                    aria-label="Edit queued prompt"
-                    disabled={queueBusy()}
-                    onClick={() => void changeQueue(item, "edit")}
-                  >
-                    <Pencil size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    data-withdraw-queued
-                    title="Delete queued prompt"
-                    aria-label="Delete queued prompt"
-                    disabled={queueBusy()}
-                    onClick={() => void changeQueue(item, "delete")}
-                  >
-                    <Trash2 size={15} />
-                  </button>
-                </Show>
-              </div>
-            )}
-          </For>
         </div>
       </Show>
       <Show when={sendConfirmation()}>
@@ -4030,17 +4034,33 @@ export function Composer(p: {
           <Show
             when={showStop()}
             fallback={
-              <button
-                type="button"
-                class="primary compose-send"
-                data-composer-send
-                disabled={sending() || recallingQueue()}
-                title={activeTurn() ? "Queue" : "Send"}
-                aria-label={activeTurn() ? "Queue" : "Send"}
-                onClick={send}
-              >
-                <ArrowUp />
-              </button>
+              <>
+                <Show when={cancellableTurn()}>
+                  <button
+                    type="button"
+                    class="compose-stop-compact"
+                    data-composer-stop
+                    data-composer-stop-compact
+                    disabled={cancelling() || recallingQueue()}
+                    title="Stop (Esc)"
+                    aria-label="Stop"
+                    onClick={() => void cancelActiveTurn()}
+                  >
+                    <Square />
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  class="primary compose-send"
+                  data-composer-send
+                  disabled={!hasDraft() || sending() || recallingQueue()}
+                  title={submitLabel()}
+                  aria-label={submitLabel()}
+                  onClick={send}
+                >
+                  <ArrowUp />
+                </button>
+              </>
             }
           >
             <button
