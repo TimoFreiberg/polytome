@@ -37,10 +37,17 @@ export interface ReferenceItem {
   updatedAt: number;
 }
 
-export type NewReferenceInput = Omit<
+type ReferenceBaseInput = Omit<
   ReferenceItem,
-  "uid" | "sessionKey" | "createdAt" | "updatedAt"
+  "uid" | "sessionKey" | "source" | "diff" | "createdAt" | "updatedAt"
 > & { uid?: string };
+
+export type NewReferenceInput =
+  | (ReferenceBaseInput & { source: "diff"; diff: DiffAnchor })
+  | (ReferenceBaseInput & {
+      source: Exclude<ReferenceSourceKind, "diff">;
+      diff?: undefined;
+    });
 
 export type ReferencePatch = Partial<
   Pick<ReferenceItem, "note" | "title" | "text" | "anchor" | "diff" | "stale">
@@ -66,25 +73,33 @@ function normalizeLegacyOrStoredItem(
   if (typeof obj.uid !== "string" || !obj.uid) return null;
   if (typeof obj.title !== "string") return null;
   const now = Date.now();
+  const normalizedDiff =
+    obj.diff && typeof obj.diff === "object" ? { ...obj.diff } : undefined;
+  const inferredSource: ReferenceSourceKind =
+    obj.source === "diff"
+      ? normalizedDiff
+        ? "diff"
+        : typeof obj.pane === "string" && obj.pane.startsWith("file:")
+          ? "file"
+          : "transcript"
+      : obj.source === "file" ||
+          obj.source === "artifact" ||
+          obj.source === "transcript"
+        ? obj.source
+        : normalizedDiff
+          ? "diff"
+          : obj.selector
+            ? "artifact"
+            : typeof obj.pane === "string" && obj.pane.startsWith("file:")
+              ? "file"
+              : "transcript";
   return {
     uid: obj.uid,
     sessionKey:
       typeof obj.sessionKey === "string" && obj.sessionKey
         ? obj.sessionKey
         : sessionKey,
-    source:
-      obj.source === "diff" ||
-      obj.source === "file" ||
-      obj.source === "artifact" ||
-      obj.source === "transcript"
-        ? obj.source
-        : obj.diff
-          ? "diff"
-          : obj.selector
-            ? "artifact"
-            : typeof obj.pane === "string" && obj.pane.startsWith("file:")
-              ? "file"
-              : "transcript",
+    source: inferredSource,
     title: obj.title,
     text: typeof obj.text === "string" ? obj.text : "",
     note: typeof obj.note === "string" ? obj.note : "",
@@ -94,7 +109,7 @@ function normalizeLegacyOrStoredItem(
     subpath: Array.isArray(obj.subpath) ? obj.subpath : undefined,
     inActivity: typeof obj.inActivity === "boolean" ? obj.inActivity : undefined,
     selector: typeof obj.selector === "string" ? obj.selector : undefined,
-    diff: obj.diff && typeof obj.diff === "object" ? { ...obj.diff } : undefined,
+    diff: inferredSource === "diff" ? normalizedDiff : undefined,
     stale: typeof obj.stale === "boolean" ? obj.stale : undefined,
     createdAt: typeof obj.createdAt === "number" ? obj.createdAt : now,
     updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : now,
@@ -156,6 +171,9 @@ export function addReference(
   sessionKey: string,
   input: NewReferenceInput,
 ): ReferenceItem {
+  if (input.source === "diff" && !input.diff) {
+    throw new Error("Diff references require a structured DiffAnchor");
+  }
   const existing = ensureHydrated(sessionKey);
   const now = Date.now();
   const uid = input.uid || crypto.randomUUID();
@@ -314,28 +332,84 @@ interface CandidateLine {
   text: string;
 }
 
-function collectSideLines(
+type DiffLineInput = VcsDiffDocument["files"][number]["hunks"][number]["lines"][number];
+
+function extractSideLine(
+  line: DiffLineInput,
+  side: "old" | "new" | "ctx",
+  isDeletedFile: boolean,
+): CandidateLine | null {
+  if (side === "old") {
+    return line.old_line != null ? { num: line.old_line, text: line.text } : null;
+  }
+  if (side === "new") {
+    return line.new_line != null ? { num: line.new_line, text: line.text } : null;
+  }
+  if (isDeletedFile) {
+    return line.old_line != null ? { num: line.old_line, text: line.text } : null;
+  }
+  if (line.new_line != null) {
+    return { num: line.new_line, text: line.text };
+  }
+  return line.old_line != null ? { num: line.old_line, text: line.text } : null;
+}
+
+function collectSideRuns(
   file: VcsDiffDocument["files"][number],
   side: "old" | "new" | "ctx",
-): CandidateLine[] {
-  const out: CandidateLine[] = [];
-  for (const hunk of file.hunks) {
-    for (const line of hunk.lines) {
-      if (side === "old") {
-        if (line.old_line != null) {
-          out.push({ num: line.old_line, text: line.text });
-        }
-      } else if (side === "new") {
-        if (line.new_line != null) {
-          out.push({ num: line.new_line, text: line.text });
-        }
+  extraLines?: DiffLineInput[],
+): CandidateLine[][] {
+  const isDeletedFile = file.status === "deleted";
+  const byNum = new Map<number, CandidateLine>();
+  const unnumberedRuns: CandidateLine[][] = [];
+
+  // Insert expanded lines first so hunk lines take precedence on any overlap.
+  if (extraLines && extraLines.length > 0) {
+    for (const line of extraLines) {
+      const cand = extractSideLine(line, side, isDeletedFile);
+      if (!cand) continue;
+      if (cand.num != null) {
+        byNum.set(cand.num, cand);
       } else {
-        const num = line.new_line ?? line.old_line;
-        out.push({ num, text: line.text });
+        unnumberedRuns.push([cand]);
       }
     }
   }
-  return out;
+
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      const cand = extractSideLine(line, side, isDeletedFile);
+      if (!cand) continue;
+      if (cand.num != null) {
+        byNum.set(cand.num, cand);
+      } else {
+        unnumberedRuns.push([cand]);
+      }
+    }
+  }
+
+  const sorted = Array.from(byNum.values()).sort(
+    (a, b) => (a.num as number) - (b.num as number),
+  );
+  const runs: CandidateLine[][] = [];
+  let currentRun: CandidateLine[] = [];
+  for (const entry of sorted) {
+    if (
+      currentRun.length > 0 &&
+      (entry.num as number) !== (currentRun[currentRun.length - 1]!.num as number) + 1
+    ) {
+      runs.push(currentRun);
+      currentRun = [];
+    }
+    currentRun.push(entry);
+  }
+  if (currentRun.length > 0) {
+    runs.push(currentRun);
+  }
+  for (const r of unnumberedRuns) {
+    runs.push(r);
+  }
+  return runs;
 }
 
 function normalizeLineText(text: string): string {
@@ -345,6 +419,7 @@ function normalizeLineText(text: string): string {
 export function reanchorDiffAnchor(
   anchor: DiffAnchor,
   doc: VcsDiffDocument,
+  extraLinesByFile?: Record<string, DiffLineInput[]>,
 ): ReanchorResult {
   const file =
     doc.files.find((f) => f.path === anchor.filePath) ??
@@ -359,10 +434,13 @@ export function reanchorDiffAnchor(
     };
   }
 
-  const lines = collectSideLines(file, anchor.side);
+  const extraLines =
+    extraLinesByFile?.[file.path] ??
+    (file.old_path ? extraLinesByFile?.[file.old_path] : undefined);
+  const runs = collectSideRuns(file, anchor.side, extraLines);
   const quoteLines = anchor.quote.split("\n");
   const windowLen = quoteLines.length;
-  if (windowLen === 0 || lines.length < windowLen) {
+  if (windowLen === 0 || runs.length === 0) {
     return {
       matched: false,
       stale: true,
@@ -375,37 +453,40 @@ export function reanchorDiffAnchor(
   const targetStart = anchor.startLine;
   const targetEnd = anchor.endLine ?? anchor.startLine;
 
-  // 1. Exact position + quote check
+  // 1. Exact position + quote check within contiguous runs only
   if (targetStart != null) {
-    for (let i = 0; i <= lines.length - windowLen; i += 1) {
-      const first = lines[i]!;
-      const last = lines[i + windowLen - 1]!;
-      if (first.num === targetStart && last.num === targetEnd) {
-        let exact = true;
-        for (let j = 0; j < windowLen; j += 1) {
-          if (
-            lines[i + j]!.text !== quoteLines[j]! &&
-            normalizeLineText(lines[i + j]!.text) !==
-              normalizeLineText(quoteLines[j]!)
-          ) {
-            exact = false;
-            break;
+    for (const run of runs) {
+      if (run.length < windowLen) continue;
+      for (let i = 0; i <= run.length - windowLen; i += 1) {
+        const first = run[i]!;
+        const last = run[i + windowLen - 1]!;
+        if (first.num === targetStart && last.num === targetEnd) {
+          let exact = true;
+          for (let j = 0; j < windowLen; j += 1) {
+            if (
+              run[i + j]!.text !== quoteLines[j]! &&
+              normalizeLineText(run[i + j]!.text) !==
+                normalizeLineText(quoteLines[j]!)
+            ) {
+              exact = false;
+              break;
+            }
           }
-        }
-        if (exact) {
-          return {
-            matched: true,
-            stale: false,
-            filePath: file.path,
-            startLine: first.num,
-            endLine: last.num,
-          };
+          if (exact) {
+            return {
+              matched: true,
+              stale: false,
+              filePath: file.path,
+              startLine: first.num,
+              endLine: last.num,
+            };
+          }
         }
       }
     }
   }
 
-  // 2. Fuzzy re-anchor using quote + beforeText/afterText
+  // 2. Fuzzy re-anchor using quote + beforeText/afterText within contiguous runs only
   const wantBefore =
     anchor.beforeText !== undefined ? normalizeLineText(anchor.beforeText) : "";
   const wantAfter =
@@ -415,39 +496,42 @@ export function reanchorDiffAnchor(
   let bestStart: number | null = null;
   let bestEnd: number | null = null;
 
-  for (let i = 0; i <= lines.length - windowLen; i += 1) {
-    let allMatch = true;
-    let allExact = true;
-    for (let j = 0; j < windowLen; j += 1) {
-      const cand = lines[i + j]!.text;
-      const want = quoteLines[j]!;
-      if (cand !== want) {
-        allExact = false;
-        if (normalizeLineText(cand) !== normalizeLineText(want)) {
-          allMatch = false;
-          break;
+  for (const run of runs) {
+    if (run.length < windowLen) continue;
+    for (let i = 0; i <= run.length - windowLen; i += 1) {
+      let allMatch = true;
+      let allExact = true;
+      for (let j = 0; j < windowLen; j += 1) {
+        const cand = run[i + j]!.text;
+        const want = quoteLines[j]!;
+        if (cand !== want) {
+          allExact = false;
+          if (normalizeLineText(cand) !== normalizeLineText(want)) {
+            allMatch = false;
+            break;
+          }
         }
       }
-    }
-    if (!allMatch) continue;
+      if (!allMatch) continue;
 
-    let score = allExact ? 10 : 5;
-    if (wantBefore && i > 0) {
-      const prevText = normalizeLineText(lines[i - 1]!.text);
-      if (prevText === wantBefore) score += 20;
-    }
-    if (wantAfter && i + windowLen < lines.length) {
-      const nextText = normalizeLineText(lines[i + windowLen]!.text);
-      if (nextText === wantAfter) score += 20;
-    }
-    const candStart = lines[i]!.num;
-    if (targetStart != null && candStart != null) {
-      score -= Math.abs(candStart - targetStart) * 0.001;
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = candStart;
-      bestEnd = lines[i + windowLen - 1]!.num;
+      let score = allExact ? 10 : 5;
+      if (wantBefore && i > 0) {
+        const prevText = normalizeLineText(run[i - 1]!.text);
+        if (prevText === wantBefore) score += 20;
+      }
+      if (wantAfter && i + windowLen < run.length) {
+        const nextText = normalizeLineText(run[i + windowLen]!.text);
+        if (nextText === wantAfter) score += 20;
+      }
+      const candStart = run[i]!.num;
+      if (targetStart != null && candStart != null) {
+        score -= Math.abs(candStart - targetStart) * 0.001;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestStart = candStart;
+        bestEnd = run[i + windowLen - 1]!.num;
+      }
     }
   }
 
@@ -474,6 +558,7 @@ export function reanchorDiffReferences(
   sessionKey: string,
   doc: VcsDiffDocument,
   workspace: string | null,
+  extraLinesByFile?: Record<string, DiffLineInput[]>,
 ): void {
   const existing = ensureHydrated(sessionKey);
   if (existing.length === 0) return;
@@ -483,7 +568,7 @@ export function reanchorDiffReferences(
     if (item.source !== "diff" || !item.diff) return item;
     if ((item.diff.workspace ?? null) !== (workspace ?? null)) return item;
 
-    const result = reanchorDiffAnchor(item.diff, doc);
+    const result = reanchorDiffAnchor(item.diff, doc, extraLinesByFile);
     const nextFrom = doc.resolved_from_commit ?? item.diff.resolvedFromCommit ?? null;
     const nextTo = doc.resolved_to_commit ?? item.diff.resolvedToCommit ?? null;
     const nextRevLabel = doc.spec_label || item.diff.revLabel;

@@ -555,6 +555,7 @@ export function Composer(p: {
   };
   const pastes = new Map<string, PasteBlock>();
   let syncingFromStore = false;
+  let draftHydrated = false;
   function jump(r: ReferenceItem) {
     p.api().open({ id: r.pane, title: r.title, kind: "details" });
     if (r.source === "diff" && r.diff) {
@@ -1811,8 +1812,10 @@ export function Composer(p: {
     range = r.cloneRange();
     el.scrollTop = prevScrollTop;
   }
-  createEffect(() => {
-    const storeRefs = getSessionReferences(id);
+  function reconcileDomWithStoreRefs(
+    storeRefs: ReferenceItem[],
+    shouldSave: boolean,
+  ) {
     if (!isMounted || !el || applyingHistory || historyIdx >= 0) return;
     syncingFromStore = true;
     let changed = false;
@@ -1848,8 +1851,17 @@ export function Composer(p: {
       syncingFromStore = false;
     }
     if (changed) {
-      save();
+      if (shouldSave) {
+        save();
+      } else {
+        syncContent();
+      }
     }
+  }
+  createEffect(() => {
+    const storeRefs = getSessionReferences(id);
+    if (!draftHydrated) return;
+    reconcileDomWithStoreRefs(storeRefs, true);
   });
   onMount(() => {
     const restoreMounted = (
@@ -1916,27 +1928,12 @@ export function Composer(p: {
     }
     appendDraftPartsToDom(current.parts ?? []);
     syncContent();
-    // Ensure any persisted references in the unified store not yet in draft DOM are attached.
-    const persistedRefs = untrack(() => getSessionReferences(id));
-    if (persistedRefs.length > 0) {
-      syncingFromStore = true;
-      try {
-        const present = new Set<string>();
-        el.querySelectorAll<HTMLElement>(".chip[data-uid]").forEach((n) => {
-          if (n.dataset.uid) present.add(n.dataset.uid);
-        });
-        let added = false;
-        for (const item of persistedRefs) {
-          if (!present.has(item.uid)) {
-            insertReferenceChipIntoDom(item);
-            added = true;
-          }
-        }
-        if (added) syncContent();
-      } finally {
-        syncingFromStore = false;
-      }
-    }
+    // Reconcile persisted references once after draft restoration without saving during init.
+    reconcileDomWithStoreRefs(
+      untrack(() => getSessionReferences(id)),
+      false,
+    );
+    draftHydrated = true;
     const unregister = registerMountedDraftEditor(
       id,
       clearMounted,
@@ -1945,6 +1942,7 @@ export function Composer(p: {
     );
     p.onRegisterDropHandler?.(handleDrop);
     onCleanup(() => {
+      draftHydrated = false;
       isMounted = false;
       p.onRegisterDropHandler?.(null);
       unregister();
@@ -3252,9 +3250,7 @@ export function Composer(p: {
         fileEntries: null,
       };
       if (parsedAt.mode === "file_only") {
-        if (!prevFileItems.length) {
-          updateSuggestions([], { preserveSelection: false });
-        }
+        updateSuggestions(prevFileItems, { preserveSelection: false });
       } else {
         const retained = prevFileItems.length
           ? [

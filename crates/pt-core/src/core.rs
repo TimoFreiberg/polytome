@@ -1958,6 +1958,7 @@ async fn poll_single_unsubscribed_session(
                     if kind == "failed" || kind == "error" {
                         tracker.last_turn_error = Some(format!("Turn {}", outcome.outcome));
                         tracker.unread_error = true;
+                        tracker.acknowledged_error = None;
                     } else if kind == "completed" {
                         tracker.unread_completion = true;
                         tracker.last_turn_error = None;
@@ -3592,14 +3593,21 @@ async fn update_runtime_summary(
         runtime.summary.last_active_at_ms,
         summary.last_active_at_ms,
     );
+    let was_turn_in_flight = runtime.summary.activity.turn_in_flight;
     if summary.activity.turn_in_flight {
         summary.activity.unread_completion = false;
         summary.activity.unread_error = false;
+        runtime.acknowledged_error = None;
     } else {
         summary.activity.unread_completion |= runtime.summary.activity.unread_completion;
+        let prev_error = if was_turn_in_flight {
+            None
+        } else {
+            runtime.summary.activity.discreet_error.as_deref()
+        };
         summary.activity.unread_error = reconcile_unread_error(
             false,
-            runtime.summary.activity.discreet_error.as_deref(),
+            prev_error,
             runtime.summary.activity.unread_error,
             &mut runtime.acknowledged_error,
             summary.activity.discreet_error.as_deref(),
@@ -8181,6 +8189,48 @@ mod tests {
         assert!(!update_runtime_summary(&core.inner, "local:err-1", summary.clone()).await);
         assert_eq!(core.current_attention_badge_count(), 0);
 
+        // Starting a new turn and failing again with the exact same "Turn failed" text
+        // must NOT be suppressed by the previous acknowledgement and must bump badge to 1.
+        let mut running = summary.clone();
+        running.activity.turn_in_flight = true;
+        assert!(update_runtime_summary(&core.inner, "local:err-1", running).await);
+        assert_eq!(core.current_attention_badge_count(), 0);
+
+        let mut second_failure = summary.clone();
+        second_failure.activity.turn_in_flight = false;
+        second_failure.activity.discreet_error = Some("Turn failed".to_string());
+        second_failure.last_active_at_ms = Some(1_797_761_000_000);
+        assert!(update_runtime_summary(&core.inner, "local:err-1", second_failure).await);
+        core.inner.emit_sessions_updated().await;
+        assert_eq!(core.current_attention_badge_count(), 1);
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get("local:err-1").expect("runtime");
+            assert!(rt.summary.activity.unread_error);
+            assert_eq!(rt.acknowledged_error, None);
+        }
+
+        // Background tracker: acknowledging a failed turn and then observing a genuinely new
+        // failed turn with the same "Turn failed" text must clear acknowledgement and set unread_error.
+        let mut tracker = BackgroundTracker {
+            last_turn_error: Some("Turn failed".to_string()),
+            unread_error: false,
+            acknowledged_error: Some("Turn failed".to_string()),
+            ..BackgroundTracker::default()
+        };
+        // Simulate receiving a new TurnOutcomeV1 { outcome: "failed" }
+        tracker.last_turn_error = Some("Turn failed".to_string());
+        tracker.unread_error = true;
+        tracker.acknowledged_error = None;
+        let bg_unread = reconcile_unread_error(
+            false,
+            Some("Turn failed"),
+            tracker.unread_error,
+            &mut tracker.acknowledged_error,
+            tracker.last_turn_error.as_deref(),
+        );
+        assert!(bg_unread);
+
         // Older last_active_at_ms does not regress the stored max timestamp.
         let mut older = summary;
         older.last_active_at_ms = Some(1_797_760_100_000);
@@ -8188,7 +8238,7 @@ mod tests {
         {
             let fleet = core.inner.fleet.lock().await;
             let rt = fleet.sessions.get("local:err-1").expect("runtime");
-            assert_eq!(rt.summary.last_active_at_ms, Some(1_797_760_900_000));
+            assert_eq!(rt.summary.last_active_at_ms, Some(1_797_761_000_000));
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

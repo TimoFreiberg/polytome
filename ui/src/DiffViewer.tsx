@@ -237,6 +237,7 @@ type DiffSelectionDraft = {
 
 type DiffDragState = {
   filePath: string;
+  blockId: string;
   revLabel: string;
   side: "old" | "new" | "ctx";
   hunkLines: DiffLineEntry[];
@@ -709,7 +710,13 @@ export function DiffViewer(p: DocumentProps) {
   const [editingTrayUid, setEditingTrayUid] = createSignal<string | null>(null);
   const [editingTrayNote, setEditingTrayNote] = createSignal("");
   const [copiedFilePath, setCopiedFilePath] = createSignal<string | null>(null);
+  const [jumpNotice, setJumpNotice] = createSignal<string | null>(null);
+  const [pendingJumpRef, setPendingJumpRef] = createSignal<{
+    uid: string;
+    workspace: string | null;
+  } | null>(null);
   let copyFileTimer: number | undefined;
+  let jumpNoticeTimer: number | undefined;
   let lastPointerFinalizeMs = 0;
 
   const sessionRefs = createMemo(() =>
@@ -1734,11 +1741,113 @@ export function DiffViewer(p: DocumentProps) {
     jumpToFile(list[nextIdx]!.path);
   }
 
+  function showJumpNotice(msg: string) {
+    setJumpNotice(msg);
+    if (jumpNoticeTimer !== undefined) window.clearTimeout(jumpNoticeTimer);
+    jumpNoticeTimer = window.setTimeout(() => {
+      setJumpNotice((cur) => (cur === msg ? null : cur));
+    }, 4500);
+  }
+
+  function queryTargetLineEl(
+    fileEl: HTMLElement,
+    diff: DiffAnchor,
+  ): HTMLElement | null {
+    const targetLine = diff.startLine;
+    if (targetLine == null) return null;
+    if (effectiveMode() === "split") {
+      const sideSel = diff.side === "old" ? "old" : "new";
+      return (
+        fileEl.querySelector<HTMLElement>(
+          `.diff-split-cell[data-diff-side="${sideSel}"][data-diff-line="${targetLine}"]`,
+        ) ??
+        fileEl.querySelector<HTMLElement>(
+          `.diff-split-cell[data-diff-line="${targetLine}"]`,
+        )
+      );
+    }
+    return (
+      fileEl.querySelector<HTMLElement>(
+        `.diff-line[data-diff-side="${diff.side}"][data-diff-line="${targetLine}"]`,
+      ) ??
+      fileEl.querySelector<HTMLElement>(
+        `.diff-line[data-diff-line="${targetLine}"]`,
+      )
+    );
+  }
+
+  function findVirtualizedTargetRow(
+    file: DiffFileEntry,
+    diff: DiffAnchor,
+  ): { hunkIdx: number; rowIdx: number } | null {
+    const targetLine = diff.startLine;
+    if (targetLine == null) return null;
+    const isSplit = effectiveMode() === "split";
+    const wantSide = diff.side;
+    for (let hi = 0; hi < file.hunks.length; hi += 1) {
+      const hunk = file.hunks[hi]!;
+      if (isSplit) {
+        const rows = buildSplitRows(hunk.lines);
+        for (let ri = 0; ri < rows.length; ri += 1) {
+          const row = rows[ri]!;
+          if (wantSide === "old") {
+            if (row.left?.old_line === targetLine) return { hunkIdx: hi, rowIdx: ri };
+          } else {
+            if (row.right?.new_line === targetLine) return { hunkIdx: hi, rowIdx: ri };
+          }
+        }
+      } else {
+        for (let li = 0; li < hunk.lines.length; li += 1) {
+          const l = hunk.lines[li]!;
+          const num =
+            wantSide === "old"
+              ? l.old_line
+              : wantSide === "new"
+                ? l.new_line
+                : (l.new_line ?? l.old_line);
+          if (num === targetLine) {
+            return { hunkIdx: hi, rowIdx: li };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   function jumpToDiffReference(item: ReferenceItem) {
     const diff = item.diff;
     if (!diff) return;
+    if (item.stale) {
+      showJumpNotice(
+        "This comment is stale because its lines no longer match the current diff.",
+      );
+      return;
+    }
+    const targetWs = diff.workspace ?? null;
+    const currentWs = loadedWorkspace() ?? null;
+    if (targetWs !== currentWs) {
+      const targetWsValue = targetWs ?? "";
+      if (targetWs && !workspaces().includes(targetWs)) {
+        showJumpNotice(
+          `Workspace "${workspaceLabel(targetWs)}" is not available in this session.`,
+        );
+        return;
+      }
+      setPendingJumpRef({ uid: item.uid, workspace: targetWs });
+      selectWorkspace(targetWsValue);
+      showJumpNotice(
+        targetWs
+          ? `Switching to workspace ${workspaceLabel(targetWs)}…`
+          : "Switching to default workspace…",
+      );
+      return;
+    }
     const fileIndex = files().findIndex((f) => f.path === diff.filePath);
-    if (fileIndex < 0) return;
+    if (fileIndex < 0) {
+      showJumpNotice(`"${diff.filePath}" is not in the current diff view.`);
+      return;
+    }
+    const targetFile = files()[fileIndex]!;
     if (fileIndex >= visibleFileLimit()) {
       setVisibleFileLimit(fileIndex + 1);
     }
@@ -1747,50 +1856,68 @@ export function DiffViewer(p: DocumentProps) {
     }
     setActiveFilePath(diff.filePath);
 
+    const applyHighlight = (elToScroll: HTMLElement, hasLine: boolean) => {
+      scrollTargetIntoView(elToScroll, hasLine ? "hunk" : "file");
+      elToScroll.classList.add("target");
+      window.setTimeout(() => elToScroll.classList.remove("target"), 1600);
+    };
+
     const highlightTarget = () => {
       const fileEl = fileEls.get(diff.filePath);
       if (!fileEl) return;
-      const targetLine = diff.startLine;
-      let targetEl: HTMLElement | null = null;
-      if (targetLine != null) {
-        if (effectiveMode() === "split") {
-          const sideSel = diff.side === "old" ? "old" : "new";
-          targetEl =
-            fileEl.querySelector<HTMLElement>(
-              `.diff-split-cell[data-diff-side="${sideSel}"][data-diff-line="${targetLine}"]`,
-            ) ??
-            fileEl.querySelector<HTMLElement>(
-              `.diff-split-cell[data-diff-line="${targetLine}"]`,
-            );
-        } else {
-          targetEl =
-            fileEl.querySelector<HTMLElement>(
-              `.diff-line[data-diff-side="${diff.side}"][data-diff-line="${targetLine}"]`,
-            ) ??
-            fileEl.querySelector<HTMLElement>(
-              `.diff-line[data-diff-line="${targetLine}"]`,
-            );
+      const directEl = queryTargetLineEl(fileEl, diff);
+      if (directEl) {
+        applyHighlight(directEl, true);
+        return;
+      }
+      // If the row is virtualized out of the DOM, scroll the hunk into the rendered window first.
+      const located = findVirtualizedTargetRow(targetFile, diff);
+      if (located && scroller) {
+        const hunkEl = hunkEls.get(`${fileIndex}:${located.hunkIdx}`);
+        const blockEl = hunkEl?.querySelector<HTMLElement>(".diff-lines-block");
+        if (blockEl) {
+          clearPaneScrollLock(scrollKey());
+          const scrollerRect = scroller.getBoundingClientRect();
+          const blockRect = blockEl.getBoundingClientRect();
+          const blockTopInScroller =
+            scroller.scrollTop + (blockRect.top - scrollerRect.top);
+          const targetScrollTop = Math.max(
+            0,
+            blockTopInScroller +
+              located.rowIdx * ESTIMATED_ROW_HEIGHT_PX -
+              scroller.clientHeight / 3,
+          );
+          scroller.scrollTop = targetScrollTop;
+          setScrollTop(scroller.scrollTop);
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              const latestFileEl = fileEls.get(diff.filePath);
+              if (!latestFileEl) return;
+              const renderedEl = queryTargetLineEl(latestFileEl, diff);
+              applyHighlight(renderedEl ?? latestFileEl, !!renderedEl);
+            });
+          });
+          return;
         }
       }
-      const elToScroll = targetEl ?? fileEl;
-      scrollTargetIntoView(elToScroll, targetEl ? "hunk" : "file");
-      elToScroll.classList.add("target");
-      window.setTimeout(() => elToScroll.classList.remove("target"), 1600);
+      applyHighlight(fileEl, false);
     };
     requestAnimationFrame(() => requestAnimationFrame(highlightTarget));
   }
 
   async function copyFilePath(path: string) {
-    try {
-      await writeClipboard(path);
-      setCopiedFilePath(path);
+    const ok = await writeClipboard(path);
+    if (!ok) {
       if (copyFileTimer !== undefined) window.clearTimeout(copyFileTimer);
-      copyFileTimer = window.setTimeout(() => {
-        setCopiedFilePath((cur) => (cur === path ? null : cur));
-      }, 1500);
-    } catch {
-      // Ignore clipboard write errors.
+      setCopiedFilePath((cur) => (cur === path ? null : cur));
+      showJumpNotice("Clipboard copy failed.");
+      return;
     }
+    setCopiedFilePath(path);
+    if (copyFileTimer !== undefined) window.clearTimeout(copyFileTimer);
+    copyFileTimer = window.setTimeout(() => {
+      setCopiedFilePath((cur) => (cur === path ? null : cur));
+    }, 1500);
   }
 
   function isDiffNavScoped(): boolean {
@@ -1864,7 +1991,35 @@ export function DiffViewer(p: DocumentProps) {
   createEffect(() => {
     const doc = diffDoc();
     if (!doc || isStale()) return;
-    reanchorDiffReferences(p.view.session_key, doc, loadedWorkspace());
+    const gaps = expandedGaps();
+    const extraByFile: Record<string, DiffLineEntry[]> = {};
+    for (const [gapKey, state] of Object.entries(gaps)) {
+      if (!state.lines.length) continue;
+      const sepIdx = gapKey.lastIndexOf(":");
+      if (sepIdx <= 0) continue;
+      const filePath = gapKey.slice(0, sepIdx);
+      (extraByFile[filePath] ??= []).push(...state.lines);
+    }
+    reanchorDiffReferences(
+      p.view.session_key,
+      doc,
+      loadedWorkspace(),
+      extraByFile,
+    );
+  });
+
+  createEffect(() => {
+    const pending = pendingJumpRef();
+    const doc = diffDoc();
+    if (!pending || !doc || isStale()) return;
+    if ((loadedWorkspace() ?? null) !== pending.workspace) return;
+    setPendingJumpRef(null);
+    const found = getSessionReferences(p.view.session_key).find(
+      (r) => r.uid === pending.uid,
+    );
+    if (found) {
+      jumpToDiffReference(found);
+    }
   });
 
   onMount(() => {
@@ -1883,6 +2038,7 @@ export function DiffViewer(p: DocumentProps) {
     onCleanup(() => {
       window.removeEventListener("resize", onResize);
       if (copyFileTimer !== undefined) window.clearTimeout(copyFileTimer);
+      if (jumpNoticeTimer !== undefined) window.clearTimeout(jumpNoticeTimer);
       if (commentScrollRaf) {
         cancelAnimationFrame(commentScrollRaf);
         commentScrollRaf = 0;
@@ -1992,6 +2148,15 @@ export function DiffViewer(p: DocumentProps) {
     return line.new_line ?? line.old_line;
   }
 
+  function lineBelongsToSide(
+    line: DiffLineEntry,
+    side: "old" | "new" | "ctx",
+  ): boolean {
+    if (side === "old") return line.old_line != null;
+    if (side === "new") return line.new_line != null;
+    return line.kind === "context";
+  }
+
   function buildSelectionDraftFromRange(
     filePath: string,
     revLabel: string,
@@ -2001,35 +2166,47 @@ export function DiffViewer(p: DocumentProps) {
     hi: number,
     splitCol?: "left" | "right",
   ): DiffSelectionDraft | null {
-    const picked: Array<{ num: number | null; text: string; line: DiffLineEntry }> =
-      [];
+    const rawSlice: DiffLineEntry[] = [];
     for (let i = lo; i <= hi; i += 1) {
       const l = hunkLines[i];
-      if (!l) continue;
-      if (splitCol === "left") {
-        if (l.kind === "add") continue;
-        picked.push({ num: l.old_line, text: l.text, line: l });
-      } else if (splitCol === "right") {
-        if (l.kind === "del") continue;
-        picked.push({ num: l.new_line, text: l.text, line: l });
-      } else {
-        picked.push({ num: lineNumForSide(l, side), text: l.text, line: l });
-      }
+      if (l) rawSlice.push(l);
     }
-    if (picked.length === 0) return null;
-    const first = picked[0]!;
-    const last = picked[picked.length - 1]!;
+    if (rawSlice.length === 0) return null;
+
+    // Choose effectiveSide FIRST so quote, endpoints, and context come exclusively from that side.
     const effectiveSide: "old" | "new" | "ctx" = splitCol
       ? splitCol === "left"
         ? "old"
         : "new"
-      : picked.length === 1
+      : rawSlice.length === 1
         ? side
-        : picked.every((p) => p.line.kind === "del")
+        : rawSlice.every((l) => l.kind === "del")
           ? "old"
-          : picked.some((p) => p.line.kind === "add")
+          : rawSlice.some((l) => l.kind === "add")
             ? "new"
-            : "ctx";
+            : rawSlice.some((l) => l.kind === "del")
+              ? "old"
+              : "ctx";
+
+    const picked: Array<{
+      num: number | null;
+      text: string;
+      line: DiffLineEntry;
+      idx: number;
+    }> = [];
+    for (let i = lo; i <= hi; i += 1) {
+      const l = hunkLines[i];
+      if (!l || !lineBelongsToSide(l, effectiveSide)) continue;
+      picked.push({
+        num: lineNumForSide(l, effectiveSide),
+        text: l.text,
+        line: l,
+        idx: i,
+      });
+    }
+    if (picked.length === 0) return null;
+    const first = picked[0]!;
+    const last = picked[picked.length - 1]!;
     const startLine = first.num;
     const endLine = last.num;
     const keySide: "old" | "new" =
@@ -2041,11 +2218,26 @@ export function DiffViewer(p: DocumentProps) {
     const endKey = commentLineKey(
       filePath,
       keySide,
-      keySide === "old" ? last.line.old_line : (last.line.new_line ?? last.line.old_line),
+      keySide === "old"
+        ? last.line.old_line
+        : (last.line.new_line ?? last.line.old_line),
     );
-    const beforeText = lo > 0 ? hunkLines[lo - 1]?.text : undefined;
-    const afterText =
-      hi + 1 < hunkLines.length ? hunkLines[hi + 1]?.text : undefined;
+    let beforeText: string | undefined;
+    for (let i = first.idx - 1; i >= 0; i -= 1) {
+      const cand = hunkLines[i];
+      if (cand && lineBelongsToSide(cand, effectiveSide)) {
+        beforeText = cand.text;
+        break;
+      }
+    }
+    let afterText: string | undefined;
+    for (let i = last.idx + 1; i < hunkLines.length; i += 1) {
+      const cand = hunkLines[i];
+      if (cand && lineBelongsToSide(cand, effectiveSide)) {
+        afterText = cand.text;
+        break;
+      }
+    }
     return {
       key: endKey,
       filePath,
@@ -2062,6 +2254,7 @@ export function DiffViewer(p: DocumentProps) {
   function startLineDrag(
     ev: PointerEvent,
     filePath: string,
+    blockId: string,
     revLabel: string,
     side: "old" | "new" | "ctx",
     hunkLines: DiffLineEntry[],
@@ -2073,6 +2266,7 @@ export function DiffViewer(p: DocumentProps) {
     ev.stopPropagation();
     setDragState({
       filePath,
+      blockId,
       revLabel,
       side,
       hunkLines,
@@ -2085,12 +2279,13 @@ export function DiffViewer(p: DocumentProps) {
 
   function extendLineDrag(
     filePath: string,
+    blockId: string,
     idx: number,
     splitCol?: "left" | "right",
   ) {
     const d = dragState();
     if (!d) return;
-    if (d.filePath !== filePath) return;
+    if (d.filePath !== filePath || d.blockId !== blockId) return;
     if (d.splitCol && splitCol && d.splitCol !== splitCol) return;
     if (d.currentIdx === idx) return;
     setDragState({ ...d, currentIdx: idx, moved: true });
@@ -2145,13 +2340,14 @@ export function DiffViewer(p: DocumentProps) {
 
   function isLineInActiveRange(
     filePath: string,
+    blockId: string,
     idx: number,
     lineNum: number | null,
     side: "old" | "new" | "ctx",
     splitCol?: "left" | "right",
   ): boolean {
     const d = dragState();
-    if (d && d.filePath === filePath) {
+    if (d && d.filePath === filePath && d.blockId === blockId) {
       if (d.splitCol && splitCol && d.splitCol !== splitCol) return false;
       const lo = Math.min(d.anchorIdx, d.currentIdx);
       const hi = Math.max(d.anchorIdx, d.currentIdx);
@@ -2318,6 +2514,7 @@ export function DiffViewer(p: DocumentProps) {
     allLines: DiffLineEntry[],
     spans: RenderedSpan[],
     filePath: string,
+    blockId: string,
     revLabel: string,
   ) {
     const side: "old" | "new" = col === "left" ? "old" : "new";
@@ -2345,7 +2542,7 @@ export function DiffViewer(p: DocumentProps) {
     const selected = () =>
       line != null &&
       lineIdx >= 0 &&
-      isLineInActiveRange(filePath, lineIdx, lineNum, side, col);
+      isLineInActiveRange(filePath, blockId, lineIdx, lineNum, side, col);
     return (
       <div
         class={`diff-split-cell ${col} ${cls}`}
@@ -2355,7 +2552,7 @@ export function DiffViewer(p: DocumentProps) {
         data-diff-line={line ? (lineNum ?? "") : undefined}
         data-diff-selected={selected() ? "true" : undefined}
         onPointerEnter={() => {
-          if (line && lineIdx >= 0) extendLineDrag(filePath, lineIdx, col);
+          if (line && lineIdx >= 0) extendLineDrag(filePath, blockId, lineIdx, col);
         }}
       >
         <Show when={line}>
@@ -2373,6 +2570,7 @@ export function DiffViewer(p: DocumentProps) {
                     startLineDrag(
                       ev,
                       filePath,
+                      blockId,
                       revLabel,
                       side,
                       allLines,
@@ -2407,6 +2605,7 @@ export function DiffViewer(p: DocumentProps) {
                     startLineDrag(
                       ev,
                       filePath,
+                      blockId,
                       revLabel,
                       side,
                       allLines,
@@ -2432,6 +2631,7 @@ export function DiffViewer(p: DocumentProps) {
   function renderDiffLines(
     lines: () => DiffLineEntry[],
     filePath: string,
+    blockId: string,
     revLabel: string,
   ) {
     let blockEl: HTMLDivElement | undefined;
@@ -2552,7 +2752,7 @@ export function DiffViewer(p: DocumentProps) {
                   return null;
                 };
                 const selected = () =>
-                  isLineInActiveRange(filePath, entry.idx, lineNum, side);
+                  isLineInActiveRange(filePath, blockId, entry.idx, lineNum, side);
                 const spans = () => highlighted()[entry.idx] ?? [];
                 return (
                   <>
@@ -2563,7 +2763,7 @@ export function DiffViewer(p: DocumentProps) {
                       data-diff-side={side}
                       data-diff-line={lineNum ?? ""}
                       data-diff-selected={selected() ? "true" : undefined}
-                      onPointerEnter={() => extendLineDrag(filePath, entry.idx)}
+                      onPointerEnter={() => extendLineDrag(filePath, blockId, entry.idx)}
                     >
                       <button
                         type="button"
@@ -2576,6 +2776,7 @@ export function DiffViewer(p: DocumentProps) {
                           startLineDrag(
                             ev,
                             filePath,
+                            blockId,
                             revLabel,
                             side,
                             lines(),
@@ -2605,6 +2806,7 @@ export function DiffViewer(p: DocumentProps) {
                           startLineDrag(
                             ev,
                             filePath,
+                            blockId,
                             revLabel,
                             side,
                             lines(),
@@ -2621,6 +2823,7 @@ export function DiffViewer(p: DocumentProps) {
                           startLineDrag(
                             ev,
                             filePath,
+                            blockId,
                             revLabel,
                             side,
                             lines(),
@@ -2684,6 +2887,7 @@ export function DiffViewer(p: DocumentProps) {
                         lines(),
                         leftSpans(),
                         filePath,
+                        blockId,
                         revLabel,
                       )}
                       {renderSplitCell(
@@ -2693,6 +2897,7 @@ export function DiffViewer(p: DocumentProps) {
                         lines(),
                         rightSpans(),
                         filePath,
+                        blockId,
                         revLabel,
                       )}
                     </div>
@@ -2928,9 +3133,31 @@ export function DiffViewer(p: DocumentProps) {
       data-diff-sidebar-open={sidebarOpen() ? "true" : "false"}
       data-diff-loading={isStale() ? "true" : "false"}
       data-diff-loaded-workspace={loadedWorkspace() ?? ""}
+      data-diff-rev-label={diffDoc()?.spec_label ?? ""}
+      data-diff-from-commit={diffDoc()?.resolved_from_commit ?? ""}
+      data-diff-to-commit={diffDoc()?.resolved_to_commit ?? ""}
       style={{ "--diff-sidebar-width": `${sidebarWidth()}px` }}
     >
       <div class="diff-top-chrome">
+        <Show when={jumpNotice()}>
+          {(msg) => (
+            <div
+              class="diff-jump-notice"
+              data-diff-jump-notice
+              role="status"
+            >
+              <span>{msg()}</span>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="Dismiss notice"
+                onClick={() => setJumpNotice(null)}
+              >
+                <X />
+              </button>
+            </div>
+          )}
+        </Show>
         <form
           class="diff-compare-bar diff-rev-form"
           data-diff-compare-bar
@@ -3838,6 +4065,7 @@ export function DiffViewer(p: DocumentProps) {
                                                 {renderDiffLines(
                                                   () => state.lines,
                                                   f.path,
+                                                  `gap:${f.path}:${hi()}`,
                                                   d().spec_label,
                                                 )}
                                               </pre>
@@ -3895,6 +4123,7 @@ export function DiffViewer(p: DocumentProps) {
                                                 {renderDiffLines(
                                                   () => h.lines,
                                                   f.path,
+                                                  `hunk:${f.path}:${hi()}`,
                                                   d().spec_label,
                                                 )}
                                               </pre>
@@ -3914,6 +4143,7 @@ export function DiffViewer(p: DocumentProps) {
                                           {renderDiffLines(
                                             () => eofState()?.lines ?? [],
                                             f.path,
+                                            `eof:${f.path}`,
                                             d().spec_label,
                                           )}
                                         </pre>

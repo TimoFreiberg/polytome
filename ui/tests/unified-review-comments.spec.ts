@@ -447,4 +447,324 @@ test.describe("P1: Unified Review Comments & DiffViewer Clean-Sweep", () => {
     await expect(emptyState).toBeVisible({ timeout: 10_000 });
     await expect(emptyState).toContainText("No differences");
   });
+
+  test("draft hydration preserves saved prose and does not duplicate persisted reference chips", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    const refUid = "ref-hydrate-1";
+    const refItem = {
+      uid: refUid,
+      sessionKey: "local:urev",
+      source: "diff",
+      title: "src/alpha.ts (new L2 · @)",
+      text: "export function compute(x: number) {",
+      note: "Check edge cases",
+      pane: "jj",
+      anchor: "@ · src/alpha.ts new L2",
+      diff: {
+        filePath: "src/alpha.ts",
+        side: "new",
+        startLine: 2,
+        endLine: 2,
+        revLabel: "@",
+        workspace: null,
+        resolvedFromCommit: "aaa111",
+        resolvedToCommit: "bbb222",
+        quote: "export function compute(x: number) {",
+        beforeText: "export const header = true;",
+        afterText: "  const doubled = x * 2;",
+      },
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    };
+
+    await page.addInitScript(
+      ({ item }) => {
+        localStorage.setItem(
+          "pt:references:local:urev",
+          JSON.stringify([item]),
+        );
+        localStorage.setItem(
+          "pt:draft:local:urev",
+          JSON.stringify({
+            parts: ["Keep this prose intact ", item],
+            images: [],
+          }),
+        );
+      },
+      { item: refItem },
+    );
+
+    const currentDiff: Record<string, unknown> = makeDiffDocV1();
+    await setupMock(page, () => currentDiff);
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto("/");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+    await expect(composer).toContainText("Keep this prose intact");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+
+    const storedDraft = await page.evaluate(() =>
+      localStorage.getItem("pt:draft:local:urev"),
+    );
+    expect(storedDraft).toContain("Keep this prose intact");
+  });
+
+  test("mixed deletion/addition selection derives exclusively from effective side and does not go stale", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    const mixedDoc = {
+      spec_label: "@",
+      resolved_from_commit: "aaa111",
+      resolved_to_commit: "bbb222",
+      files: [
+        {
+          path: "src/mixed.ts",
+          status: "modified",
+          mode_changed: false,
+          additions: 2,
+          deletions: 1,
+          hunks: [
+            {
+              header: "@@ -1,3 +1,4 @@",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, text: "const start = 0;" },
+                { kind: "del", old_line: 2, new_line: null, text: "const oldVal = 1;" },
+                { kind: "add", old_line: null, new_line: 2, text: "const newVal = 2;" },
+                { kind: "add", old_line: null, new_line: 3, text: "const extraVal = 3;" },
+                { kind: "context", old_line: 3, new_line: 4, text: "const end = 9;" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    await setupMock(page, () => mixedDoc);
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto("/");
+
+    const diffPane = await openDiffPane(page);
+    const mixedFile = diffPane.locator('[data-diff-file="src/mixed.ts"]');
+    await expect(mixedFile).toBeVisible();
+
+    const delLineNum = mixedFile
+      .locator('.diff-line.del[data-diff-line="2"] .ln-old')
+      .first();
+    const addLine3Num = mixedFile
+      .locator('.diff-line.add[data-diff-line="3"] .ln-new')
+      .first();
+    const boxDel = await delLineNum.boundingBox();
+    const boxAdd = await addLine3Num.boundingBox();
+    if (!boxDel || !boxAdd) throw new Error("Missing mixed line boxes");
+
+    await page.mouse.move(boxDel.x + boxDel.width / 2, boxDel.y + boxDel.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(boxAdd.x + boxAdd.width / 2, boxAdd.y + boxAdd.height / 2, {
+      steps: 5,
+    });
+    await page.mouse.up();
+
+    const form = mixedFile.locator("[data-diff-comment-form]");
+    await expect(form).toBeVisible();
+    await expect(form.locator("[data-diff-range-badge]")).toContainText("new L2–L3");
+    await expect(form.locator("[data-diff-range-badge]")).toContainText("2 lines");
+
+    await form.locator("input").fill("Verify new values");
+    await form.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(form).toHaveCount(0);
+
+    // Re-run diff fetch to trigger reanchorDiffReferences.
+    await diffPane.locator("[data-diff-compare-bar]").evaluate((f) => {
+      (f as HTMLFormElement).requestSubmit();
+    });
+
+    const tray = diffPane.locator("[data-diff-review-tray]");
+    const item = tray.locator("[data-review-tray-item]").first();
+    await expect(item).toBeVisible();
+    await expect(item.locator("[data-review-tray-location]")).toContainText(
+      "src/mixed.ts · new L2–L3",
+    );
+    await expect(item.locator("[data-diff-ref-stale]")).toHaveCount(0);
+
+    const storedRefs = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("pt:references:local:urev") || "[]"),
+    );
+    expect(storedRefs).toHaveLength(1);
+    expect(storedRefs[0].diff.quote).toBe("const newVal = 2;\nconst extraVal = 3;");
+    expect(storedRefs[0].diff.quote).not.toContain("oldVal");
+    expect(storedRefs[0].stale).toBeFalsy();
+  });
+
+  test("cross-hunk drag stays constrained to starting hunk and contiguous-only re-anchoring rejects cross-gap quotes", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    const twoHunkDoc = {
+      spec_label: "@",
+      resolved_from_commit: "aaa111",
+      resolved_to_commit: "bbb222",
+      files: [
+        {
+          path: "src/gapped.ts",
+          status: "modified",
+          mode_changed: false,
+          additions: 2,
+          deletions: 0,
+          hunks: [
+            {
+              header: "@@ -1,2 +1,3 @@",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, text: "const h1a = 1;" },
+                { kind: "add", old_line: null, new_line: 2, text: "const h1b = 2;" },
+                { kind: "context", old_line: 2, new_line: 3, text: "const h1End = 3;" },
+              ],
+            },
+            {
+              header: "@@ -50,2 +51,3 @@",
+              lines: [
+                { kind: "context", old_line: 50, new_line: 51, text: "const h2Start = 51;" },
+                { kind: "add", old_line: null, new_line: 52, text: "const h2b = 52;" },
+                { kind: "context", old_line: 51, new_line: 53, text: "const h2c = 53;" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    // Seed a reference whose quote spans across the omitted gap between hunk 0 L3 and hunk 1 L51.
+    await page.addInitScript(() => {
+      localStorage.setItem(
+        "pt:references:local:urev",
+        JSON.stringify([
+          {
+            uid: "ref-cross-gap",
+            sessionKey: "local:urev",
+            source: "diff",
+            title: "src/gapped.ts (new L3–L51 · @)",
+            text: "const h1End = 3;\nconst h2Start = 51;",
+            note: "Should be stale across gap",
+            pane: "jj",
+            anchor: "@ · src/gapped.ts new L3–L51",
+            diff: {
+              filePath: "src/gapped.ts",
+              side: "new",
+              startLine: 3,
+              endLine: 51,
+              revLabel: "@",
+              workspace: null,
+              resolvedFromCommit: "aaa111",
+              resolvedToCommit: "bbb222",
+              quote: "const h1End = 3;\nconst h2Start = 51;",
+            },
+            createdAt: 1700000000000,
+            updatedAt: 1700000000000,
+          },
+        ]),
+      );
+    });
+
+    await setupMock(page, () => twoHunkDoc);
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto("/");
+
+    const diffPane = await openDiffPane(page);
+    const gappedFile = diffPane.locator('[data-diff-file="src/gapped.ts"]');
+    await expect(gappedFile).toBeVisible();
+
+    // Contiguous-only re-anchoring must mark the cross-gap quote Stale.
+    const tray = diffPane.locator("[data-diff-review-tray]");
+    await expect(
+      tray.locator("[data-review-tray-item]").first().locator("[data-diff-ref-stale]"),
+    ).toBeVisible();
+
+    // Drag from hunk 0 L2 down to hunk 1 L51 (idx 0 in hunk 1).
+    const h0Line2 = gappedFile.locator('.diff-line[data-diff-line="2"] .ln-new').first();
+    const h1Line51 = gappedFile.locator('.diff-line[data-diff-line="51"] .ln-new').first();
+    const b0 = await h0Line2.boundingBox();
+    const b1 = await h1Line51.boundingBox();
+    if (!b0 || !b1) throw new Error("Missing hunk line boxes");
+
+    await page.mouse.move(b0.x + b0.width / 2, b0.y + b0.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(b1.x + b1.width / 2, b1.y + b1.height / 2, { steps: 6 });
+    await page.mouse.up();
+
+    const form = gappedFile.locator("[data-diff-comment-form]");
+    await expect(form).toBeVisible();
+    // Should NOT have jumped to hunk 0 idx 0 (L1..L2); stays constrained to L2..L3 (or L2).
+    await form.locator("[data-diff-quote-btn]").click();
+    await expect(form).toHaveCount(0);
+
+    const refs = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("pt:references:local:urev") || "[]"),
+    );
+    const added = refs.find((r: { uid: string }) => r.uid !== "ref-cross-gap");
+    expect(added).toBeTruthy();
+    // Line 1 (h1a) must NOT be quoted when dragging downward from L2 into hunk 1.
+    expect(added.diff.quote).not.toContain("h1a");
+    expect(added.diff.quote).not.toContain("h2Start");
+  });
+
+  test("point-and-comment inside DiffViewer produces structured DiffAnchor integrated with Review Tray", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    const currentDiff: Record<string, unknown> = makeDiffDocV1();
+    await setupMock(page, () => currentDiff);
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto("/");
+
+    const diffPane = await openDiffPane(page);
+    const alphaFile = diffPane.locator('[data-diff-file="src/alpha.ts"]');
+    await expect(alphaFile).toBeVisible();
+
+    // Activate point-and-comment mode and click line 2 in src/alpha.ts.
+    await page.evaluate(() => window.dispatchEvent(new Event("pt-point")));
+    const line2Text = alphaFile.locator('.diff-line[data-diff-line="2"] .diff-text').first();
+    await line2Text.click();
+
+    const pin = page.locator(".pin.pin-editing");
+    await expect(pin).toBeVisible();
+    await pin.getByLabel("Reference comment").fill("Pointed diff comment");
+    await pin.getByRole("button", { name: "Add to draft" }).click();
+    await expect(pin).toHaveCount(0);
+
+    // Must appear in Review Tray with structured location and in localStorage with DiffAnchor.
+    const tray = diffPane.locator("[data-diff-review-tray]");
+    await expect(tray).toBeVisible();
+    await expect(tray.locator("[data-review-tray-item]")).toHaveCount(1);
+    await expect(tray.locator("[data-review-tray-location]").first()).toContainText(
+      "src/alpha.ts · new L2",
+    );
+
+    const refs = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("pt:references:local:urev") || "[]"),
+    );
+    expect(refs).toHaveLength(1);
+    expect(refs[0].source).toBe("diff");
+    expect(refs[0].diff).toMatchObject({
+      filePath: "src/alpha.ts",
+      side: "new",
+      startLine: 2,
+      endLine: 2,
+      revLabel: "@",
+    });
+  });
 });

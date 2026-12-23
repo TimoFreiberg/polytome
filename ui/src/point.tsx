@@ -13,6 +13,8 @@ import {
 import type { Live } from "./live";
 import {
   addReference,
+  buildDiffReferenceLabels,
+  type DiffAnchor,
   type NewReferenceInput,
   type ReferenceSourceKind,
 } from "./references";
@@ -90,8 +92,10 @@ export function Point(p: { client: Live; sessionKey: string }) {
     path.reverse();
     return path.length ? path : undefined;
   }
-  function inferSource(el: HTMLElement, pane: string): ReferenceSourceKind {
-    if (el.closest("[data-diff-viewer]")) return "diff";
+  function inferNonDiffSource(
+    el: HTMLElement,
+    pane: string,
+  ): Exclude<ReferenceSourceKind, "diff"> {
     if (
       pane.startsWith("file:") ||
       el.closest("[data-code-editor], .cm-editor")
@@ -100,12 +104,171 @@ export function Point(p: { client: Live; sessionKey: string }) {
     if (el.tagName === "IFRAME") return "artifact";
     return "transcript";
   }
-  function inspect(el: HTMLElement, text?: string): NewReferenceInput {
-    const parent = el.closest<HTMLElement>("[data-origin]"),
-      pane = el.closest<HTMLElement>("[data-pane]")?.dataset.pane || "chat";
+  function parseDiffLineNum(raw: string | undefined): number | null {
+    if (!raw) return null;
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) ? n : null;
+  }
+  function parseDiffSide(
+    raw: string | undefined,
+  ): "old" | "new" | "ctx" | null {
+    if (raw === "old" || raw === "new" || raw === "ctx") return raw;
+    return null;
+  }
+  function rowMatchesEffectiveSide(
+    row: HTMLElement,
+    effectiveSide: "old" | "new" | "ctx",
+  ): boolean {
+    const rowSide = parseDiffSide(row.dataset.diffSide);
+    if (!rowSide) return false;
+    if (effectiveSide === "old") return rowSide !== "new";
+    if (effectiveSide === "new") return rowSide !== "old";
+    return rowSide === "ctx";
+  }
+  function diffRowText(row: HTMLElement): string {
+    const textEl = row.querySelector<HTMLElement>(".diff-text");
+    return (textEl?.textContent ?? "").replace(/\r?\n$/, "");
+  }
+  function buildDiffReferenceFromDom(
+    el: HTMLElement,
+    pane: string,
+    selectedText?: string,
+    sel?: Selection | null,
+  ): NewReferenceInput | null {
+    const viewer = el.closest<HTMLElement>("[data-diff-viewer]");
+    const fileEl = el.closest<HTMLElement>("[data-diff-file]");
+    if (!viewer || !fileEl) return null;
+    const filePath = fileEl.dataset.diffFile;
+    if (!filePath) return null;
+
+    const revLabel = viewer.dataset.diffRevLabel || "@";
+    const workspace = viewer.dataset.diffLoadedWorkspace || null;
+    const resolvedFromCommit = viewer.dataset.diffFromCommit || null;
+    const resolvedToCommit = viewer.dataset.diffToCommit || null;
+
+    const rowSelector = ".diff-line[data-diff-side], .diff-split-cell[data-diff-side]";
+    let rawRows: HTMLElement[] = [];
+    if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      const allRows = Array.from(fileEl.querySelectorAll<HTMLElement>(rowSelector));
+      rawRows = allRows.filter((row) => {
+        try {
+          return range.intersectsNode(row);
+        } catch {
+          return false;
+        }
+      });
+    }
+    if (rawRows.length === 0) {
+      const direct =
+        el.closest<HTMLElement>(rowSelector) ??
+        el.querySelector<HTMLElement>(rowSelector);
+      if (direct) rawRows = [direct];
+    }
+
+    let effectiveSide: "old" | "new" | "ctx" = "ctx";
+    let matchedRows: HTMLElement[] = [];
+    if (rawRows.length > 0) {
+      const firstIsSplit = rawRows[0]!.classList.contains("diff-split-cell");
+      const rawSides = rawRows
+        .map((r) => parseDiffSide(r.dataset.diffSide))
+        .filter((s): s is "old" | "new" | "ctx" => s !== null);
+      if (firstIsSplit) {
+        effectiveSide = rawSides[0] === "old" ? "old" : "new";
+      } else if (rawSides.length === 1) {
+        effectiveSide = rawSides[0]!;
+      } else if (rawSides.every((s) => s === "old")) {
+        effectiveSide = "old";
+      } else if (rawSides.some((s) => s === "new")) {
+        effectiveSide = "new";
+      } else if (rawSides.some((s) => s === "old")) {
+        effectiveSide = "old";
+      } else {
+        effectiveSide = "ctx";
+      }
+      matchedRows = rawRows.filter((r) =>
+        rowMatchesEffectiveSide(r, effectiveSide),
+      );
+      if (matchedRows.length === 0) matchedRows = [rawRows[0]!];
+    }
+
+    const firstRow = matchedRows[0];
+    const lastRow = matchedRows[matchedRows.length - 1];
+    const startLine = firstRow ? parseDiffLineNum(firstRow.dataset.diffLine) : null;
+    const endLine = lastRow ? parseDiffLineNum(lastRow.dataset.diffLine) : startLine;
+
+    let beforeText: string | undefined;
+    let afterText: string | undefined;
+    if (firstRow && lastRow) {
+      const block = firstRow.closest<HTMLElement>(".diff-lines-block");
+      if (block) {
+        const blockRows = Array.from(
+          block.querySelectorAll<HTMLElement>(rowSelector),
+        );
+        const firstIdx = blockRows.indexOf(firstRow);
+        const lastIdx = blockRows.indexOf(lastRow);
+        if (firstIdx > 0) {
+          for (let i = firstIdx - 1; i >= 0; i -= 1) {
+            if (rowMatchesEffectiveSide(blockRows[i]!, effectiveSide)) {
+              beforeText = diffRowText(blockRows[i]!);
+              break;
+            }
+          }
+        }
+        if (lastIdx >= 0 && lastIdx + 1 < blockRows.length) {
+          for (let i = lastIdx + 1; i < blockRows.length; i += 1) {
+            if (rowMatchesEffectiveSide(blockRows[i]!, effectiveSide)) {
+              afterText = diffRowText(blockRows[i]!);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const lineQuote =
+      matchedRows.length > 0
+        ? matchedRows.map(diffRowText).join("\n")
+        : (selectedText || el.innerText || el.title || "").trim();
+    const diff: DiffAnchor = {
+      filePath,
+      side: effectiveSide,
+      startLine,
+      endLine,
+      revLabel,
+      workspace,
+      resolvedFromCommit,
+      resolvedToCommit,
+      quote: lineQuote,
+      beforeText,
+      afterText,
+    };
+    const { origin, shortLabel } = buildDiffReferenceLabels(diff);
     return {
       uid: crypto.randomUUID(),
-      source: inferSource(el, pane),
+      source: "diff",
+      title: shortLabel,
+      text: selectedText?.trim() ? selectedText : lineQuote,
+      pane,
+      anchor: origin,
+      diff,
+      note: "",
+    };
+  }
+  function inspect(
+    el: HTMLElement,
+    text?: string,
+    sel?: Selection | null,
+  ): NewReferenceInput {
+    const parent = el.closest<HTMLElement>("[data-origin]"),
+      pane = el.closest<HTMLElement>("[data-pane]")?.dataset.pane || "chat";
+    if (el.closest("[data-diff-viewer]")) {
+      const diffRef = buildDiffReferenceFromDom(el, pane, text, sel);
+      if (diffRef) return diffRef;
+    }
+    return {
+      uid: crypto.randomUUID(),
+      source: inferNonDiffSource(el, pane),
       title: parent?.dataset.origin || el.title || el.tagName.toLowerCase(),
       text: text || el.innerText || el.title,
       pane,
@@ -262,7 +425,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
       if (!text.trim()) return;
       const el = element(target);
       if (!el || !el.closest(".pane")) return;
-      pop(inspect(el, text), clientX, clientY, false);
+      pop(inspect(el, text, sel), clientX, clientY, false);
     }, 0);
   }
   function referSelection(): boolean {
@@ -270,7 +433,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
       const sel = getSelection(),
         el = element(sel?.anchorNode?.parentElement || null);
       if (el && sel?.toString())
-        pop(inspect(el, sel.toString()), 20, 20, false);
+        pop(inspect(el, sel.toString(), sel), 20, 20, false);
     }
     if (hit()) {
       add();
@@ -325,9 +488,16 @@ export function Point(p: { client: Live; sessionKey: string }) {
     const pointing = data.kind === "pt_sandbox_point";
     if (hit() || pointing !== enabled()) return;
     const b = frame.getBoundingClientRect();
+    const base = inspect(frame);
     pop(
       {
-        ...inspect(frame),
+        uid: base.uid,
+        pane: base.pane,
+        turn: base.turn,
+        anchor: base.anchor,
+        subpath: base.subpath,
+        inActivity: base.inActivity,
+        note: "",
         source: "artifact",
         title: frame.title,
         text: String(data.text_quote ?? "").slice(0, 20000),
