@@ -678,7 +678,7 @@ test("permission request formats tool call and candidate rule and maps scope lab
 
   // Split/popover selector maps wire values to human labels and submits exact wire value.
   await overlay.locator("[data-permission-scope-toggle]").click();
-  const menu = overlay.locator("[data-permission-scope-menu]");
+  const menu = page.locator("[data-permission-scope-menu]");
   await expect(menu).toBeVisible();
   await expect(menu.locator('[data-permission-scope="project_local"]')).toContainText("Project (local)");
   await expect(menu.locator('[data-permission-scope="user_local"]')).toContainText("User (local)");
@@ -696,4 +696,297 @@ test("permission request formats tool call and candidate rule and maps scope lab
     granted: true,
     persistence_target: "project_local",
   });
+});
+
+test("review submission validates all answers and jumps to first unanswered question", async ({
+  page,
+}) => {
+  const submitted: unknown[] = [];
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary()],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:iv",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [INTERROGATIVE],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:iv", entries: [] };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "respond_interrogative") {
+        submitted.push(req.response);
+        data = { applied: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await page.goto("/");
+
+  const overlay = page.locator(".interview.interview-overlay");
+  await expect(overlay).toBeVisible();
+  await expect(overlay).toContainText("Question 1 of 2");
+
+  // Use ArrowRight to reach Review without answering either question.
+  await page.keyboard.press("ArrowRight");
+  await expect(overlay).toContainText("Question 2 of 2");
+  await page.keyboard.press("ArrowRight");
+  await expect(overlay.locator("h2")).toHaveText("Review answers");
+
+  // Attempting to submit from Review is blocked and jumps to Q1 with validation error + focus.
+  await overlay.getByRole("button", { name: /Submit answers/ }).click();
+  await expect(overlay).toContainText("Question 1 of 2");
+  await expect(overlay.locator(".error")).toHaveText(
+    "Answer question 1 of 2 before submitting.",
+  );
+  await expect(
+    overlay.locator("button.option", { hasText: "Canary rollout" }),
+  ).toBeFocused();
+  expect(submitted).toHaveLength(0);
+
+  // Answer Q1, skip Q2 via ArrowRight to Review, and try submitting again.
+  await overlay.locator("button.option", { hasText: "Canary rollout" }).click();
+  await page.keyboard.press("ArrowRight");
+  await expect(overlay).toContainText("Question 2 of 2");
+  await page.keyboard.press("ArrowRight");
+  await expect(overlay.locator("h2")).toHaveText("Review answers");
+
+  await overlay.getByRole("button", { name: /Submit answers/ }).click();
+  await expect(overlay).toContainText("Question 2 of 2");
+  await expect(overlay.locator(".error")).toHaveText(
+    "Answer question 2 of 2 before submitting.",
+  );
+  await expect(overlay.getByLabel("Your answer")).toBeFocused();
+  expect(submitted).toHaveLength(0);
+
+  // Answer Q2, proceed to Review, and submit the complete batch.
+  await overlay.getByLabel("Your answer").fill("Deploy during off-peak hours");
+  await overlay.getByRole("button", { name: /Review answers/ }).click();
+  await expect(overlay.locator("h2")).toHaveText("Review answers");
+  await overlay.getByRole("button", { name: /Submit answers/ }).click();
+
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toEqual({
+    kind: "ask_user_question_answers",
+    answers: [
+      {
+        question_id: "q1",
+        selected_option_ids: ["opt-canary"],
+        free_text: null,
+      },
+      {
+        question_id: "q2",
+        selected_option_ids: [],
+        free_text: "Deploy during off-peak hours",
+      },
+    ],
+  });
+});
+
+test("permission request with empty keep_targets shows Once only without scope selector", async ({
+  page,
+}) => {
+  const submitted: unknown[] = [];
+  const onceOnlyInterrogative = {
+    id: "req-perm-once",
+    kind: "permission",
+    question: "Allow running one-off command?",
+    payload: {
+      title: "Permission required",
+      question: "Allow running one-off command?",
+      permission_candidate_rule: {
+        candidate_rule_raw: "Bash(rm -rf /tmp/demo)",
+        keep_targets: [],
+      },
+    },
+  };
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary()],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:iv",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [onceOnlyInterrogative],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:iv", entries: [] };
+      } else if (req.type === "respond_interrogative") {
+        submitted.push(req.response);
+        data = { applied: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await page.goto("/");
+
+  const overlay = page.locator(".interview.interview-overlay");
+  await expect(overlay).toBeVisible();
+
+  const allowBtn = overlay.locator("[data-permission-allow]");
+  await expect(allowBtn).toHaveText("Allow");
+  await expect(overlay.locator("[data-permission-scope-toggle]")).toHaveCount(0);
+  await expect(page.locator("[data-permission-scope-menu]")).toHaveCount(0);
+
+  await allowBtn.click();
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toEqual({
+    kind: "permission_answer",
+    granted: true,
+    persistence_target: null,
+  });
+});
+
+test("permission scope menu renders in shell portal unclipped on short prompts and closes on Esc or outside click", async ({
+  page,
+}) => {
+  const shortPermInterrogative = {
+    id: "req-perm-short",
+    kind: "permission",
+    question: "Allow tool?",
+    payload: {
+      title: "Permission required",
+      question: "Allow tool?",
+    },
+  };
+
+  await setupMock(page, shortPermInterrogative);
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await page.goto("/");
+
+  const overlay = page.locator(".interview.interview-overlay");
+  await expect(overlay).toBeVisible();
+
+  await overlay.locator("[data-permission-scope-toggle]").click();
+
+  // Menu is portaled into .shell, outside the clipped .interview-body container.
+  await expect(overlay.locator("[data-permission-scope-menu]")).toHaveCount(0);
+  const menu = page.locator(".shell [data-permission-scope-menu]");
+  await expect(menu).toBeVisible();
+
+  const bodyBox = await overlay.locator(".interview-body").boundingBox();
+  const menuBox = await menu.boundingBox();
+  const onceOption = menu.locator('[data-permission-scope="once"]');
+  const userOption = menu.locator('[data-permission-scope="user"]');
+  const onceBox = await onceOption.boundingBox();
+  const userBox = await userOption.boundingBox();
+
+  expect(bodyBox).not.toBeNull();
+  expect(menuBox).not.toBeNull();
+  expect(onceBox).not.toBeNull();
+  expect(userBox).not.toBeNull();
+
+  // Menu extends above the short interview body without clipping and stays within viewport bounds.
+  expect(menuBox!.y).toBeLessThan(bodyBox!.y);
+  expect(menuBox!.y).toBeGreaterThanOrEqual(0);
+  expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(760);
+  expect(onceBox!.y).toBeGreaterThanOrEqual(menuBox!.y);
+  expect(userBox!.y + userBox!.height).toBeLessThanOrEqual(
+    menuBox!.y + menuBox!.height + 1,
+  );
+
+  // Top scope choice is genuinely hit-testable (not clipped by .interview-body).
+  const hitTop = await page.evaluate(
+    ({ x, y }) => {
+      const el = document.elementFromPoint(x, y);
+      return Boolean(el?.closest('[data-permission-scope="once"]'));
+    },
+    { x: onceBox!.x + onceBox!.width / 2, y: onceBox!.y + onceBox!.height / 2 },
+  );
+  expect(hitTop).toBe(true);
+
+  // Escape closes the scope menu without collapsing the interview overlay.
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(overlay).toBeVisible();
+
+  // Reopen and close via outside click.
+  await overlay.locator("[data-permission-scope-toggle]").click();
+  await expect(menu).toBeVisible();
+  await page.mouse.click(20, 20);
+  await expect(menu).toHaveCount(0);
+
+  // Reopen and close via scroll on the interview body.
+  await overlay.locator("[data-permission-scope-toggle]").click();
+  await expect(menu).toBeVisible();
+  await overlay.locator(".interview-body").evaluate((el) => {
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect(menu).toHaveCount(0);
 });

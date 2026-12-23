@@ -1419,11 +1419,10 @@ pre {
   padding: 6px 8px;
 }
 .permission-scope-popover {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 6px);
-  z-index: 20;
+  position: fixed;
+  z-index: 60;
   min-width: 240px;
+  max-width: calc(100vw - 16px);
   padding: 5px;
   background: var(--popup);
   border: 1px solid var(--divider);
@@ -1432,6 +1431,8 @@ pre {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .permission-scope-option {
   width: 100%;

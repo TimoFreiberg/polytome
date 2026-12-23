@@ -6,6 +6,7 @@ import {
   For,
   Show,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { Check, ChevronDown, ChevronUp } from "lucide-solid";
@@ -201,6 +202,8 @@ export function Interview(p: Props) {
   let mirror: number | undefined;
   let rootEl: HTMLDivElement | undefined;
   let scopeWrapEl: HTMLDivElement | undefined;
+  let scopeMenuEl: HTMLDivElement | undefined;
+  let scopeToggleEl: HTMLButtonElement | undefined;
   let answerTextarea: HTMLTextAreaElement | undefined;
   let feedbackTextarea: HTMLTextAreaElement | undefined;
 
@@ -222,8 +225,9 @@ export function Interview(p: Props) {
     return data.proposed_summary || data.question || p.request.question || data.text || "";
   }
   function permissionScopeTargets(): string[] {
-    const raw = data.permission_candidate_rule?.keep_targets?.length
-      ? data.permission_candidate_rule.keep_targets
+    const keepTargets = data.permission_candidate_rule?.keep_targets;
+    const raw = Array.isArray(keepTargets)
+      ? keepTargets
       : [...DEFAULT_PERMISSION_TARGETS];
     const seen = new Set<string>([""]);
     const out = [""];
@@ -235,6 +239,7 @@ export function Interview(p: Props) {
     }
     return out;
   }
+  const hasPersistenceScopes = () => permissionScopeTargets().length > 1;
   function planLabel(
     decision: "implement_new_context" | "implement_current_context",
   ) {
@@ -255,6 +260,11 @@ export function Interview(p: Props) {
     [pending, wait] = createSignal(false),
     [scope, setScope] = createSignal(""),
     [scopeOpen, setScopeOpen] = createSignal(false),
+    [scopePos, setScopePos] = createSignal({
+      top: 8,
+      left: 8,
+      maxHeight: 320,
+    }),
     [feedback, edit] = createSignal(""),
     [collapsed, setCollapsed] = createSignal(false);
 
@@ -262,11 +272,58 @@ export function Interview(p: Props) {
     q = () => list[i()],
     a = () => draft().answers[i()];
 
-  const answeredCount = () =>
-    draft().answers.filter(
-      (ans) =>
-        ans.selected_option_ids.length > 0 || Boolean(ans.free_text?.trim()),
-    ).length;
+  function isAnswered(ans: Answer | undefined): boolean {
+    return Boolean(
+      ans && (ans.selected_option_ids.length > 0 || ans.free_text?.trim()),
+    );
+  }
+
+  function firstUnansweredIndex(): number {
+    const answers = draft().answers;
+    for (let idx = 0; idx < list.length; idx++) {
+      if (!isAnswered(answers[idx])) return idx;
+    }
+    return -1;
+  }
+
+  const answeredCount = () => draft().answers.filter(isAnswered).length;
+
+  function positionScopeMenu() {
+    if (!scopeWrapEl) return;
+    const anchor = scopeWrapEl.getBoundingClientRect();
+    const gap = 6;
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const menuWidth = Math.min(
+      Math.max(240, scopeMenuEl?.offsetWidth ?? 240),
+      Math.max(120, vw - margin * 2),
+    );
+    const menuHeight = scopeMenuEl?.scrollHeight ?? 260;
+    const left = Math.max(
+      margin,
+      Math.min(anchor.right - menuWidth, vw - menuWidth - margin),
+    );
+    const spaceAbove = Math.max(0, anchor.top - gap - margin);
+    const spaceBelow = Math.max(0, vh - anchor.bottom - gap - margin);
+    const openDown = spaceAbove < menuHeight && spaceBelow > spaceAbove;
+    const available = Math.max(
+      80,
+      Math.min(openDown ? spaceBelow : spaceAbove, vh - margin * 2),
+    );
+    const renderedHeight = Math.min(menuHeight, available);
+    const top = openDown
+      ? Math.max(
+          margin,
+          Math.min(anchor.bottom + gap, vh - margin - renderedHeight),
+        )
+      : Math.max(margin, anchor.top - gap - renderedHeight);
+    setScopePos({
+      top: Math.round(top),
+      left: Math.round(left),
+      maxHeight: Math.round(available),
+    });
+  }
 
   function headerLabel() {
     if (list.length) {
@@ -325,12 +382,29 @@ export function Interview(p: Props) {
   }
   function next() {
     if (pending()) return;
-    if (!q())
+    if (!q()) {
+      const missing = firstUnansweredIndex();
+      if (missing !== -1) {
+        step(missing);
+        fail(
+          `Answer question ${missing + 1} of ${list.length} before submitting.`,
+        );
+        queueMicrotask(() => {
+          if (collapsed()) return;
+          rootEl
+            ?.querySelector<HTMLElement>(
+              "button.option, .option-other textarea",
+            )
+            ?.focus();
+        });
+        return;
+      }
       return void submit({
         kind: "ask_user_question_answers",
         answers: draft().answers,
       });
-    if (!(a().free_text?.trim() || a().selected_option_ids.length))
+    }
+    if (!isAnswered(a()))
       return fail("Choose an option or enter an answer.");
     step(i() + 1);
   }
@@ -350,6 +424,7 @@ export function Interview(p: Props) {
       if (scopeOpen()) {
         e.preventDefault();
         setScopeOpen(false);
+        scopeToggleEl?.focus();
         return;
       }
       if (document.querySelector(".overview-popover, .foot-pop")) return;
@@ -456,19 +531,55 @@ export function Interview(p: Props) {
     });
   });
 
+  createEffect(() => {
+    if (collapsed() && scopeOpen()) setScopeOpen(false);
+  });
+
+  createEffect(() => {
+    if (!scopeOpen()) return;
+    positionScopeMenu();
+    const rafId = requestAnimationFrame(() => {
+      if (scopeOpen()) positionScopeMenu();
+    });
+    function onDocMouseDown(e: MouseEvent) {
+      if (e.button !== 0) return;
+      const path = e.composedPath();
+      if (
+        (scopeWrapEl && path.includes(scopeWrapEl)) ||
+        (scopeMenuEl && path.includes(scopeMenuEl))
+      ) {
+        return;
+      }
+      setScopeOpen(false);
+    }
+    function onScroll(e: Event) {
+      const target = e.target;
+      if (target instanceof Node && scopeMenuEl?.contains(target)) return;
+      setScopeOpen(false);
+    }
+    document.addEventListener("mousedown", onDocMouseDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", positionScopeMenu);
+    onCleanup(() => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener("mousedown", onDocMouseDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", positionScopeMenu);
+    });
+  });
+
   onMount(() => {
     window.addEventListener("keydown", keypress);
     const chatEl = rootEl?.closest<HTMLElement>(".chat");
     function onChatMouseDown(e: MouseEvent) {
       if (collapsed() || !rootEl) return;
       if (e.button !== 0) return;
-      if (scopeOpen() && scopeWrapEl && !e.composedPath().includes(scopeWrapEl)) {
-        setScopeOpen(false);
-      }
-      if (e.composedPath().includes(rootEl)) return;
+      const path = e.composedPath();
+      if (scopeMenuEl && path.includes(scopeMenuEl)) return;
+      if (path.includes(rootEl)) return;
       if (
         (e.target as Element | null)?.closest?.(
-          ".overview-popover, .pin, .overlay, .foot",
+          ".overview-popover, .pin, .overlay, .foot, .permission-scope-popover",
         )
       )
         return;
@@ -785,78 +896,114 @@ export function Interview(p: Props) {
                       >
                         Deny
                       </button>
-                      <div class="permission-split" ref={scopeWrapEl}>
-                        <button
-                          type="button"
-                          class="primary permission-split-main"
-                          data-permission-allow
-                          disabled={pending()}
-                          onClick={() =>
-                            submit({
-                              kind: "permission_answer",
-                              granted: true,
-                              persistence_target: scope() || null,
-                            })
-                          }
-                        >
-                          {scope()
-                            ? `Allow · ${permissionScopeInfo(scope()).label}`
-                            : "Allow"}
-                        </button>
-                        <button
-                          type="button"
-                          class="primary permission-split-caret"
-                          data-permission-scope-toggle
-                          aria-label="Permission scope"
-                          aria-haspopup="listbox"
-                          aria-expanded={scopeOpen()}
-                          disabled={pending()}
-                          onClick={() => setScopeOpen((prev) => !prev)}
-                        >
-                          <ChevronDown />
-                        </button>
-                        <Show when={scopeOpen()}>
-                          <div
-                            class="permission-scope-popover"
-                            role="listbox"
-                            aria-label="Permission scope"
-                            data-permission-scope-menu
+                      <Show
+                        when={hasPersistenceScopes()}
+                        fallback={
+                          <button
+                            type="button"
+                            class="primary"
+                            data-permission-allow
+                            disabled={pending()}
+                            onClick={() =>
+                              submit({
+                                kind: "permission_answer",
+                                granted: true,
+                                persistence_target: null,
+                              })
+                            }
                           >
-                            <For each={permissionScopeTargets()}>
-                              {(target) => {
-                                const info = permissionScopeInfo(target);
-                                const active = () => scope() === target;
-                                return (
-                                  <button
-                                    type="button"
-                                    role="option"
-                                    class="permission-scope-option"
-                                    classList={{ chosen: active() }}
-                                    aria-selected={active()}
-                                    data-permission-scope={target || "once"}
-                                    onClick={() => {
-                                      setScope(target);
-                                      setScopeOpen(false);
-                                    }}
-                                  >
-                                    <span class="permission-scope-option-body">
-                                      <span class="permission-scope-option-label">
-                                        {info.label}
-                                      </span>
-                                      <small class="permission-scope-option-desc">
-                                        {info.desc}
-                                      </small>
-                                    </span>
-                                    <Show when={active()}>
-                                      <Check class="permission-scope-check" />
-                                    </Show>
-                                  </button>
-                                );
-                              }}
-                            </For>
-                          </div>
-                        </Show>
-                      </div>
+                            Allow
+                          </button>
+                        }
+                      >
+                        <div class="permission-split" ref={scopeWrapEl}>
+                          <button
+                            type="button"
+                            class="primary permission-split-main"
+                            data-permission-allow
+                            disabled={pending()}
+                            onClick={() =>
+                              submit({
+                                kind: "permission_answer",
+                                granted: true,
+                                persistence_target: scope() || null,
+                              })
+                            }
+                          >
+                            {scope()
+                              ? `Allow · ${permissionScopeInfo(scope()).label}`
+                              : "Allow"}
+                          </button>
+                          <button
+                            type="button"
+                            class="primary permission-split-caret"
+                            ref={scopeToggleEl}
+                            data-permission-scope-toggle
+                            aria-label="Permission scope"
+                            aria-haspopup="listbox"
+                            aria-expanded={scopeOpen()}
+                            disabled={pending()}
+                            onClick={() => setScopeOpen((prev) => !prev)}
+                          >
+                            <ChevronDown />
+                          </button>
+                          <Show when={scopeOpen()}>
+                            <Portal
+                              mount={
+                                rootEl?.closest(".shell") ??
+                                document.querySelector(".shell") ??
+                                document.body
+                              }
+                            >
+                              <div
+                                class="permission-scope-popover"
+                                ref={scopeMenuEl}
+                                role="listbox"
+                                aria-label="Permission scope"
+                                data-permission-scope-menu
+                                style={{
+                                  top: `${scopePos().top}px`,
+                                  left: `${scopePos().left}px`,
+                                  "max-height": `${scopePos().maxHeight}px`,
+                                }}
+                              >
+                                <For each={permissionScopeTargets()}>
+                                  {(target) => {
+                                    const info = permissionScopeInfo(target);
+                                    const active = () => scope() === target;
+                                    return (
+                                      <button
+                                        type="button"
+                                        role="option"
+                                        class="permission-scope-option"
+                                        classList={{ chosen: active() }}
+                                        aria-selected={active()}
+                                        data-permission-scope={target || "once"}
+                                        onClick={() => {
+                                          setScope(target);
+                                          setScopeOpen(false);
+                                        }}
+                                      >
+                                        <span class="permission-scope-option-body">
+                                          <span class="permission-scope-option-label">
+                                            {info.label}
+                                          </span>
+                                          <small class="permission-scope-option-desc">
+                                            {info.desc}
+                                          </small>
+                                        </span>
+                                        <Show when={active()}>
+                                          <Check class="permission-scope-check" />
+                                        </Show>
+                                      </button>
+                                    );
+                                  }}
+                                </For>
+                              </div>
+                            </Portal>
+                          </Show>
+                        </div>
+                      </Show>
                     </div>
                   </Show>
                   <Show when={p.request.kind === "goal_proposal"}>
@@ -1132,7 +1279,9 @@ export function Interview(p: Props) {
               </div>
             </Show>
             <Show when={error()}>
-              <div class="error">{error()}</div>
+              <div class="error" role="alert">
+                {error()}
+              </div>
             </Show>
             <div class="interview-footer">
               <button
