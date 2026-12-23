@@ -363,16 +363,16 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
     await p.setViewportSize({ width: 1340, height: 870 });
   }
 
-  // 3. Escape closes popover and returns focus to trigger; Alt+O reopens; outside click in composer keeps it open (non-modal); Alt+O closes it.
+  // 3. Escape closes popover and returns focus to trigger; Cmd+Shift+O reopens; outside click in composer keeps it open (non-modal); Cmd+Shift+O closes it.
   await p.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
   await expect(trigger).toBeFocused();
 
-  await p.keyboard.press("Alt+KeyO");
+  await p.keyboard.press("Meta+Shift+KeyO");
   await expect(popover).toBeVisible();
   await p.locator("[data-composer]").click();
   await expect(popover).toBeVisible();
-  await p.keyboard.press("Alt+KeyO");
+  await p.keyboard.press("Meta+Shift+KeyO");
   await expect(popover).toHaveCount(0);
 
   // 4. Clicking an item in OverviewPopover opens its right-sidebar tab and closes the popover.
@@ -1582,13 +1582,13 @@ test("Overview auto-expands on first subagent, sticks closed after Esc/dismiss, 
   await p.locator(".session", { hasText: "Auto Overview A" }).click();
   await expect(popover).toBeVisible();
 
-  // Explicit close via ×, ⌥O, and clicking Overview trigger all close and record pref=false.
+  // Explicit close via ×, ⌘⇧O, and clicking Overview trigger all close and record pref=false.
   await popover.locator("[data-overview-close]").click();
   await expect(popover).toHaveCount(0);
 
-  await p.keyboard.press("Alt+KeyO");
+  await p.keyboard.press("Meta+Shift+KeyO");
   await expect(popover).toBeVisible();
-  await p.keyboard.press("Alt+KeyO");
+  await p.keyboard.press("Meta+Shift+KeyO");
   await expect(popover).toHaveCount(0);
 
   await trigger.click();

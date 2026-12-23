@@ -1947,6 +1947,9 @@ pub enum BridgeEvent {
     NotificationActivated {
         session_key: SessionKey,
     },
+    MenuAction {
+        action: String,
+    },
     ConfigWatcherStatus {
         active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

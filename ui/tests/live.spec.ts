@@ -7432,10 +7432,9 @@ test("A2 Back/Forward & popup hotkeys: empty-session built-in shortcuts preventD
 
       const builtinPrevented: Record<string, boolean> = {};
       for (const cmd of sessionDependent) {
-        builtinPrevented[cmd.id] = dispatchChord(
-          document.body,
-          cmd.defaultKeys[0],
-        );
+        const chord = cmd.defaultKeys[0];
+        if (!chord) continue;
+        builtinPrevented[cmd.id] = dispatchChord(document.body, chord);
       }
 
       const dynamicPrevented = dispatchChord(document.body, "Alt+Shift+KeyJ");

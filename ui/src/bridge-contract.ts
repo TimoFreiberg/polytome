@@ -1170,6 +1170,10 @@ export type BridgeEvent =
       session_key: SessionKey;
     }
   | {
+      type: "menu_action";
+      action: string;
+    }
+  | {
       type: "config_watcher_status";
       active: boolean;
       config_path?: string | null;

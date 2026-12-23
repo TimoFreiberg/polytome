@@ -2662,25 +2662,50 @@ article img {
 }
 .chat-drop-overlay {
   position: absolute;
-  inset: 0;
+  inset: 10px;
   z-index: 20;
   pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: color-mix(in srgb, var(--bg) 72%, transparent);
-  backdrop-filter: blur(2px);
-  border: 2px dashed var(--gold);
-  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--bg) 76%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 2px dashed color-mix(in srgb, var(--gold) 70%, transparent);
+  border-radius: 14px;
 }
 .chat-drop-card {
-  padding: 10px 16px;
-  border-radius: 8px;
-  background: var(--box);
-  border: 1px solid var(--gold);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 18px 24px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--box) 92%, transparent);
+  border: 1px solid color-mix(in srgb, var(--gold) 45%, var(--line));
   color: var(--fg);
+  text-align: center;
+  box-shadow: 0 12px 32px #0006;
+}
+.chat-drop-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--gold) 16%, transparent);
+  color: var(--gold);
+  margin-bottom: 2px;
+}
+.chat-drop-title {
   font-weight: 600;
-  box-shadow: 0 10px 30px #0005;
+  font-size: calc(13.5px * var(--pt-font-scale, 1));
+  color: var(--fg);
+}
+.chat-drop-subtitle {
+  font-size: calc(12px * var(--pt-font-scale, 1));
+  color: var(--muted);
 }
 .font-size-bar {
   align-items: center;

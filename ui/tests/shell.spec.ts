@@ -74,6 +74,11 @@ test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", 
 test("active archive rejects rapid repeat, allows deliberate confirmation and undo", async ({
   page: p,
 }) => {
+  await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    keys.rebind("archive", "Alt+KeyA");
+  });
   await p.getByText("Preview server").click();
   const press = () => p.keyboard.press("Alt+KeyA");
   await press();

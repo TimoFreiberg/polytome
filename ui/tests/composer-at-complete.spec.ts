@@ -1069,9 +1069,9 @@ test("§1: include-ignored toggle, Shift+Tab shortcut, defaults off on reopen, c
   await expect(listbox).toBeVisible();
   await expect(toggle).toHaveCount(0);
 
-  // 2. Local draft session (Alt+N): uses search_project_files with include_ignored: false -> true.
+  // 2. Local draft session (Cmd+N): uses search_project_files with include_ignored: false -> true.
   await composer.fill("");
-  await page.keyboard.press("Alt+KeyN");
+  await page.keyboard.press("Meta+KeyN");
   await expect(page.locator("[data-composer-project]")).toHaveText("polytome");
   await composer.click();
   await page.keyboard.insertText("@");
@@ -1147,7 +1147,7 @@ test("§1: remote draft disables include-ignored toggle and never searches local
 
   // Open a draft and switch destination to remote ssh:devbox project.
   await composer.click();
-  await page.keyboard.press("Alt+KeyN");
+  await page.keyboard.press("Meta+KeyN");
   await page.keyboard.press("Meta+KeyP");
   const pickerInput = page.getByLabel("Search projects or enter path");
   await expect(pickerInput).toBeVisible();

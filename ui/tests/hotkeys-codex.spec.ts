@@ -422,3 +422,85 @@ test("Mac keeps Meta+KeyJ as toggleTerminal default unchanged", async ({
 
   await ctx.close();
 });
+
+test("no bare Alt+Key defaults remain, zoom chords include Shift+Equal and Numpad, and legacy Alt+KeyN migrates", async ({
+  page: p,
+}) => {
+  const { keyMod } = await platformMod(p);
+
+  // Seed legacy full-keymap snapshot containing old Alt+Key* defaults.
+  await p.evaluate(() => {
+    localStorage.setItem(
+      "keys.bindings.v1",
+      JSON.stringify({
+        newSession: "Alt+KeyN",
+        overview: "Alt+KeyO",
+        composer: "Alt+KeyM",
+        archive: "Alt+KeyA",
+        nextWaiting: "Alt+KeyW",
+        nextUnread: "Alt+KeyU",
+        zoom: "Alt+KeyZ",
+        refer: "Alt+KeyR",
+      }),
+    );
+  });
+  await p.reload();
+  await expect(p.locator(".operator")).toContainText("startup");
+
+  const audit = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    const bareAltLetterDefaults = keys.BUILTIN_COMMANDS.flatMap((cmd) =>
+      cmd.defaultKeys
+        .filter((chord) => /^Alt\+Key[A-Z]$/.test(chord))
+        .map((chord) => `${cmd.id}:${chord}`),
+    );
+    return {
+      bareAltLetterDefaults,
+      newSession: keys.binding("newSession"),
+      composer: keys.binding("composer"),
+      overview: keys.binding("overview"),
+      search: keys.binding("search"),
+      toggleSidebar: keys.binding("toggleSidebar"),
+      zoomIn: keys.activeKeysFor("zoomIn"),
+      zoomOut: keys.activeKeysFor("zoomOut"),
+      zoomReset: keys.activeKeysFor("zoomReset"),
+      unsetBindings: {
+        archive: keys.binding("archive"),
+        nextWaiting: keys.binding("nextWaiting"),
+        nextUnread: keys.binding("nextUnread"),
+        zoom: keys.binding("zoom"),
+        refer: keys.binding("refer"),
+      },
+      stored: localStorage.getItem("keys.bindings.v1"),
+    };
+  });
+
+  expect(audit.bareAltLetterDefaults).toEqual([]);
+  expect(audit.newSession).toBe(`${keyMod}+KeyN`);
+  expect(audit.composer).toBe(`${keyMod}+KeyL`);
+  expect(audit.overview).toBe(`${keyMod}+Shift+KeyO`);
+  expect(audit.search).toBe(`${keyMod}+KeyK`);
+  expect(audit.toggleSidebar).toBe(`${keyMod}+KeyB`);
+  expect(audit.zoomIn).toEqual([
+    `${keyMod}+Equal`,
+    `${keyMod}+Shift+Equal`,
+    `${keyMod}+NumpadAdd`,
+  ]);
+  expect(audit.zoomOut).toEqual([
+    `${keyMod}+Minus`,
+    `${keyMod}+NumpadSubtract`,
+  ]);
+  expect(audit.zoomReset).toEqual([
+    `${keyMod}+Digit0`,
+    `${keyMod}+Numpad0`,
+  ]);
+  expect(audit.unsetBindings).toEqual({
+    archive: "",
+    nextWaiting: "",
+    nextUnread: "",
+    zoom: "",
+    refer: "",
+  });
+  expect(audit.stored).toBeNull();
+});

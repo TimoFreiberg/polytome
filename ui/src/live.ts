@@ -477,6 +477,7 @@ export async function live(): Promise<Live> {
     ssh_hosts: [],
   });
   let notificationFocusCb: ((sessionId: string) => void) | undefined;
+  let menuActionCb: ((action: string) => void) | undefined;
   const MAX_NOTIFIED_TAGS = 1000;
   const notifiedTags = new Set<string>();
   const prevSessionActivity = new Map<
@@ -1027,6 +1028,10 @@ export async function live(): Promise<Live> {
       notificationFocusCb?.(e.session_key);
       return;
     }
+    if (e.type === "menu_action") {
+      menuActionCb?.(e.action);
+      return;
+    }
     if (e.type === "prompt_acknowledged") {
       if (e.disposition === "accepted" || e.disposition === "queued")
         reconcileAcceptedDraft(
@@ -1339,6 +1344,9 @@ export async function live(): Promise<Live> {
     },
     onNotificationFocus: (cb) => {
       notificationFocusCb = cb;
+    },
+    onMenuAction: (cb) => {
+      menuActionCb = cb;
     },
     onArchiveSettled: (cb) => {
       archiveSettledCb = cb;

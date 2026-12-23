@@ -111,6 +111,7 @@ export interface Client {
   checkLocalPath?: (path: string) => Promise<boolean>;
   revealInFinder?: (path: string) => Promise<void>;
   onNotificationFocus?: (cb: (sessionId: string) => void) => void;
+  onMenuAction?: (cb: (action: string) => void) => void;
   history?: (query: string) => Promise<HistoricalSessionEntry[]>;
   fsCatalog?: (
     session: Session,

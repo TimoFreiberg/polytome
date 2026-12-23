@@ -39,6 +39,7 @@ import type { StripActions } from "./Workbench";
 import { Point, type Reference, serialize } from "./point";
 import {
   SAFE_IMAGE_ACCEPT,
+  hasDraggedFiles,
   isImageCandidateFile,
   normalizeSafeImageMime,
   prepareImageAttachment,
@@ -3244,9 +3245,9 @@ export function Composer(p: {
         class="compose"
         classList={{ "drop-target": dropping() }}
       onDragOver={(e) => {
-        if (e.dataTransfer) {
+        if (hasDraggedFiles(e.dataTransfer)) {
           e.preventDefault();
-          e.dataTransfer.dropEffect = "copy";
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
           setDropping(true);
         }
       }}

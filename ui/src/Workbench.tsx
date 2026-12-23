@@ -24,7 +24,7 @@ import type {
   WorkbenchLayout,
   WorkbenchTabState,
 } from "./bridge-contract";
-import type { Action } from "./keys";
+import { binding, pretty, type Action } from "./keys";
 import {
   conversation,
   local,
@@ -1351,7 +1351,11 @@ export function Workbench(p: {
               class="wb-overview-trigger"
               data-overview-trigger
               data-overview-attention={overviewAttention() ? "true" : undefined}
-              title="Session overview (⌥O)"
+              title={
+                binding("overview")
+                  ? `Session overview (${pretty(binding("overview"))})`
+                  : "Session overview"
+              }
               aria-label="Overview"
               aria-haspopup="dialog"
               aria-expanded={overviewOpen()}

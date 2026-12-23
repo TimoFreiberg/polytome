@@ -59,9 +59,9 @@ const canArchiveFromKeyboard: CommandWhen = (ctx) =>
   (!ctx.inEditable || !ctx.event || ctx.event.metaKey || ctx.event.ctrlKey);
 
 export const BUILTIN_COMMANDS = [
-  { id: "search", title: "Search sessions", category: "Navigation", defaultKeys: ["Meta+KeyK"] },
-  { id: "projectPicker", title: "Open project", category: "Navigation", defaultKeys: ["Meta+KeyP"] },
-  { id: "newSession", title: "New session", category: "Session", defaultKeys: ["Alt+KeyN"] },
+  { id: "search", title: "Search sessions", category: "Navigation", defaultKeys: [`${primaryMod}+KeyK`] },
+  { id: "projectPicker", title: "Open project", category: "Navigation", defaultKeys: [`${primaryMod}+KeyP`] },
+  { id: "newSession", title: "New session", category: "Session", defaultKeys: [`${primaryMod}+KeyN`] },
   {
     id: "closeTab",
     title: "Close tab or transcript",
@@ -69,39 +69,39 @@ export const BUILTIN_COMMANDS = [
     defaultKeys: [`${primaryMod}+KeyW`],
     when: requiresSession,
   },
-  { id: "archive", title: "Stop & archive session", category: "Session", defaultKeys: ["Alt+KeyA"], when: canArchiveFromKeyboard },
-  { id: "restoreArchived", title: "Reopen closed tab or archived session", category: "Session", defaultKeys: ["Meta+Shift+KeyT"] },
+  { id: "archive", title: "Stop & archive session", category: "Session", defaultKeys: [], when: canArchiveFromKeyboard },
+  { id: "restoreArchived", title: "Reopen closed tab or archived session", category: "Session", defaultKeys: [`${primaryMod}+Shift+KeyT`] },
   { id: "toggleUnread", title: "Mark session read/unread", category: "Session", keywords: "unread read notification badge dot", defaultKeys: [`${primaryMod}+Shift+KeyU`], when: requiresSession },
   { id: "togglePin", title: "Pin or unpin session", category: "Session", keywords: "pin unpin star favorite", defaultKeys: [`${primaryMod}+Alt+KeyP`], when: requiresSession },
   { id: "renameSession", title: "Rename session", category: "Session", keywords: "rename title", defaultKeys: [`${primaryMod}+Alt+KeyR`], when: requiresSession },
   { id: "toggleActivityView", title: "Toggle activity view", category: "Navigation", keywords: "activity unread waiting priority filter", defaultKeys: [`${primaryMod}+Alt+KeyU`] },
-  { id: "nextWaiting", title: "Next waiting session", category: "Navigation", defaultKeys: ["Alt+KeyW"], when: requiresSession },
-  { id: "nextUnread", title: "Next unread session", category: "Navigation", defaultKeys: ["Alt+KeyU"], when: requiresSession },
-  { id: "back", title: "Navigate back", category: "Navigation", defaultKeys: ["Meta+BracketLeft"], when: requiresSession },
-  { id: "forward", title: "Navigate forward", category: "Navigation", defaultKeys: ["Meta+BracketRight"], when: requiresSession },
-  { id: "prevSession", title: "Previous session", category: "Navigation", defaultKeys: ["Meta+Shift+BracketLeft"], when: requiresSession },
-  { id: "nextSession", title: "Next session", category: "Navigation", defaultKeys: ["Meta+Shift+BracketRight"], when: requiresSession },
-  { id: "overview", title: "Toggle pane overview", category: "Workspace", defaultKeys: ["Alt+KeyO"], when: requiresSession },
-  { id: "zoom", title: "Maximize or restore pane", category: "Workspace", defaultKeys: ["Alt+KeyZ"], when: requiresSession },
-  { id: "nextPane", title: "Next pane", category: "Workspace", defaultKeys: ["Meta+Alt+ArrowRight"], when: requiresSession },
-  { id: "prevPane", title: "Previous pane", category: "Workspace", defaultKeys: ["Meta+Alt+ArrowLeft"], when: requiresSession },
+  { id: "nextWaiting", title: "Next waiting session", category: "Navigation", defaultKeys: [], when: requiresSession },
+  { id: "nextUnread", title: "Next unread session", category: "Navigation", defaultKeys: [], when: requiresSession },
+  { id: "back", title: "Navigate back", category: "Navigation", defaultKeys: [`${primaryMod}+BracketLeft`], when: requiresSession },
+  { id: "forward", title: "Navigate forward", category: "Navigation", defaultKeys: [`${primaryMod}+BracketRight`], when: requiresSession },
+  { id: "prevSession", title: "Previous session", category: "Navigation", defaultKeys: [`${primaryMod}+Shift+BracketLeft`], when: requiresSession },
+  { id: "nextSession", title: "Next session", category: "Navigation", defaultKeys: [`${primaryMod}+Shift+BracketRight`], when: requiresSession },
+  { id: "overview", title: "Toggle pane overview", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+KeyO`], when: requiresSession },
+  { id: "zoom", title: "Maximize or restore pane", category: "Workspace", defaultKeys: [], when: requiresSession },
+  { id: "nextPane", title: "Next pane", category: "Workspace", defaultKeys: [`${primaryMod}+Alt+ArrowRight`], when: requiresSession },
+  { id: "prevPane", title: "Previous pane", category: "Workspace", defaultKeys: [`${primaryMod}+Alt+ArrowLeft`], when: requiresSession },
   { id: "toggleSidebar", title: "Toggle sidebar", category: "Workspace", defaultKeys: [`${primaryMod}+KeyB`, `${primaryMod}+Backslash`] },
   { id: "toggleDrawer", title: "Toggle drawer", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+KeyB`], when: requiresSession },
   { id: "openFiles", title: "Open files", category: "Workspace", keywords: "files tree explorer browse", defaultKeys: [`${primaryMod}+Shift+KeyE`], when: requiresSession },
   { id: "openReview", title: "Open review", category: "Workspace", keywords: "review diff changes jj git", defaultKeys: [`${primaryMod}+Alt+KeyB`], when: requiresSession },
   { id: "toggleTerminal", title: "Toggle terminal", category: "Workspace", defaultKeys: [`${primaryMod}+KeyJ`, "Ctrl+Backquote"], when: requiresSession },
-  { id: "annotate", title: "Toggle pointing mode", category: "Annotations", defaultKeys: ["Meta+Shift+KeyA"], when: requiresSession },
-  { id: "refer", title: "Add selection reference", category: "Annotations", defaultKeys: ["Alt+KeyR"], when: requiresSession },
-  { id: "composer", title: "Focus composer", category: "Workspace", defaultKeys: ["Alt+KeyM"], when: requiresSession },
+  { id: "annotate", title: "Toggle pointing mode", category: "Annotations", defaultKeys: [`${primaryMod}+Shift+KeyA`], when: requiresSession },
+  { id: "refer", title: "Add selection reference", category: "Annotations", defaultKeys: [], when: requiresSession },
+  { id: "composer", title: "Focus composer", category: "Workspace", defaultKeys: [`${primaryMod}+KeyL`], when: requiresSession },
   { id: "attachImage", title: "Attach image", category: "Controls", keywords: "upload image picture file", defaultKeys: [`${primaryMod}+KeyU`], when: requiresSession },
-  { id: "facetMenu", title: "Switch facet", category: "Controls", defaultKeys: ["Meta+Shift+KeyF"], when: requiresSession },
-  { id: "modelMenu", title: "Switch model & effort", category: "Controls", defaultKeys: ["Meta+Shift+KeyM"], when: requiresSession },
-  { id: "mcpMenu", title: "Session settings", category: "Controls", defaultKeys: ["Meta+Shift+KeyS"], when: requiresSession },
+  { id: "facetMenu", title: "Switch facet", category: "Controls", defaultKeys: [`${primaryMod}+Shift+KeyF`], when: requiresSession },
+  { id: "modelMenu", title: "Switch model & effort", category: "Controls", defaultKeys: [`${primaryMod}+Shift+KeyM`], when: requiresSession },
+  { id: "mcpMenu", title: "Session settings", category: "Controls", defaultKeys: [`${primaryMod}+Shift+KeyS`], when: requiresSession },
   { id: "openAppearance", title: "Appearance & theme", category: "General", keywords: "preferences settings colors dark light", defaultKeys: [`${primaryMod}+Comma`] },
-  { id: "shortcuts", title: "Keyboard shortcuts", category: "General", defaultKeys: ["Meta+Slash"] },
-  { id: "zoomIn", title: "Increase font size", category: "General", defaultKeys: ["Meta+Equal"] },
-  { id: "zoomOut", title: "Decrease font size", category: "General", defaultKeys: ["Meta+Minus"] },
-  { id: "zoomReset", title: "Reset font size", category: "General", defaultKeys: ["Meta+Digit0"] },
+  { id: "shortcuts", title: "Keyboard shortcuts", category: "General", defaultKeys: [`${primaryMod}+Slash`] },
+  { id: "zoomIn", title: "Increase font size", category: "General", defaultKeys: [`${primaryMod}+Equal`, `${primaryMod}+Shift+Equal`, `${primaryMod}+NumpadAdd`] },
+  { id: "zoomOut", title: "Decrease font size", category: "General", defaultKeys: [`${primaryMod}+Minus`, `${primaryMod}+NumpadSubtract`] },
+  { id: "zoomReset", title: "Reset font size", category: "General", defaultKeys: [`${primaryMod}+Digit0`, `${primaryMod}+Numpad0`] },
 ] as const satisfies readonly CommandSpec[];
 
 export type Action = (typeof BUILTIN_COMMANDS)[number]["id"];
@@ -115,7 +115,7 @@ interface ParsedChord {
 }
 
 export const defaults = Object.fromEntries(
-  BUILTIN_COMMANDS.map((cmd) => [cmd.id, cmd.defaultKeys[0]]),
+  BUILTIN_COMMANDS.map((cmd) => [cmd.id, cmd.defaultKeys[0] ?? ""]),
 ) as { readonly [K in Action]: string };
 
 const POINTING_RESERVED_CHORDS = [
@@ -468,11 +468,40 @@ function readStoredKeys(): string | null {
 }
 
 const LEGACY_PREVIOUS_DEFAULTS: Partial<Record<Action, readonly string[]>> = {
+  newSession: ["Alt+KeyN"],
+  archive: ["Alt+KeyA"],
+  nextWaiting: ["Alt+KeyW"],
+  nextUnread: ["Alt+KeyU"],
+  overview: ["Alt+KeyO"],
+  zoom: ["Alt+KeyZ"],
+  refer: ["Alt+KeyR"],
+  composer: ["Alt+KeyM"],
   nextPane: ["Alt+ArrowRight"],
   prevPane: ["Alt+ArrowLeft"],
   toggleDrawer: ["Meta+Shift+KeyD", "Ctrl+Shift+KeyD"],
   toggleSidebar: ["Meta+Backslash", "Ctrl+Backslash"],
-  ...(!isMacPlatform ? { toggleTerminal: ["Meta+KeyJ"] } : {}),
+  ...(!isMacPlatform
+    ? {
+        search: ["Meta+KeyK"],
+        projectPicker: ["Meta+KeyP"],
+        restoreArchived: ["Meta+Shift+KeyT"],
+        back: ["Meta+BracketLeft"],
+        forward: ["Meta+BracketRight"],
+        prevSession: ["Meta+Shift+BracketLeft"],
+        nextSession: ["Meta+Shift+BracketRight"],
+        nextPane: ["Alt+ArrowRight", "Meta+Alt+ArrowRight"],
+        prevPane: ["Alt+ArrowLeft", "Meta+Alt+ArrowLeft"],
+        toggleTerminal: ["Meta+KeyJ"],
+        annotate: ["Meta+Shift+KeyA"],
+        facetMenu: ["Meta+Shift+KeyF"],
+        modelMenu: ["Meta+Shift+KeyM"],
+        mcpMenu: ["Meta+Shift+KeyS"],
+        shortcuts: ["Meta+Slash"],
+        zoomIn: ["Meta+Equal"],
+        zoomOut: ["Meta+Minus"],
+        zoomReset: ["Meta+Digit0"],
+      }
+    : {}),
 };
 
 const [extraCommands, setExtraCommands] = createSignal<readonly CommandSpec[]>(
@@ -535,7 +564,9 @@ function resolveKeyMap(overrides: Record<string, string[]> | undefined): {
     if (Array.isArray(raw) && raw.length === 0) {
       next[action] = "";
       assigned.add(action);
-      normalizedOverrides[action] = [];
+      if (defaults[action] !== "") {
+        normalizedOverrides[action] = [];
+      }
       continue;
     }
     const chord = Array.isArray(raw) ? raw[0] : undefined;
@@ -560,7 +591,7 @@ function resolveKeyMap(overrides: Record<string, string[]> | undefined): {
   for (const action of ACTIONS) {
     if (assigned.has(action)) continue;
     const def = defaults[action];
-    if (!used.has(def) && !extraChords.has(def)) {
+    if (def && !used.has(def) && !extraChords.has(def)) {
       next[action] = def;
       used.add(def);
     } else {

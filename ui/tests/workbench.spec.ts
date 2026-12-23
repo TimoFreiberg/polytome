@@ -509,9 +509,9 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
 
     // Blur composer so shortcuts are tested cleanly from window scope too.
     await page.locator('[data-tab-id="jj"] .rs-tab-btn').click();
-    await page.keyboard.press("Alt+KeyZ");
+    await page.locator("[data-right-sidebar-zoom]").click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "full");
-    await page.keyboard.press("Alt+KeyZ");
+    await page.locator("[data-right-sidebar-zoom]").click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
 
     await page.keyboard.press("Meta+Shift+KeyB");
@@ -584,8 +584,8 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await expect(wb).toHaveAttribute("data-workbench-layout", "full");
     await expect(page.locator("[data-floating-composer-toggle]")).toBeVisible();
 
-    // Summon floating composer via Alt+KeyM shortcut.
-    await page.keyboard.press("Alt+KeyM");
+    // Summon floating composer via Cmd+L shortcut.
+    await page.keyboard.press("Meta+KeyL");
     const floatingMain = page.locator('[data-floating-composer="true"]');
     await expect(floatingMain).toBeVisible();
     const floatingComposer = floatingMain.locator("[data-composer]");

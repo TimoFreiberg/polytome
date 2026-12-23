@@ -264,6 +264,7 @@ fn event_session_key(event: &BridgeEvent) -> Option<&str> {
         BridgeEvent::HostsUpdated { .. }
         | BridgeEvent::SessionsUpdated { .. }
         | BridgeEvent::NotificationActivated { .. }
+        | BridgeEvent::MenuAction { .. }
         | BridgeEvent::ConfigWatcherStatus { .. }
         | BridgeEvent::BridgeLagged => None,
     }
@@ -686,6 +687,13 @@ impl Core {
     pub fn activate_notification(&self, session_key: impl Into<String>) {
         self.inner.emit_event(BridgeEvent::NotificationActivated {
             session_key: session_key.into(),
+        });
+    }
+
+    /// Routes a native desktop menu bar action back to the UI.
+    pub fn trigger_menu_action(&self, action: impl Into<String>) {
+        self.inner.emit_event(BridgeEvent::MenuAction {
+            action: action.into(),
         });
     }
 

@@ -2550,6 +2550,9 @@ export function Shell(p: {
       }
       go(targetId);
     });
+    c.onMenuAction?.((action) => {
+      executeCommand(action, commandContext());
+    });
     c.onArchiveSettled?.((event) => {
       if (event.status === "stopped") {
         asyncArchiveFailures.delete(event.id);
@@ -3425,7 +3428,8 @@ export function Shell(p: {
             <Show when={confirm()}>
               {(x) => (
                 <button class="danger" onClick={() => archive(x())}>
-                  Stop &amp; archive　{pretty(binding("archive"))}
+                  Stop &amp; archive
+                  {binding("archive") ? `　${pretty(binding("archive"))}` : ""}
                 </button>
               )}
             </Show>
@@ -3740,7 +3744,9 @@ export function Shell(p: {
                       <kbd>
                         {record() === cmd.id
                           ? "Press shortcut…"
-                          : pretty(cmd.keys[0] ?? "")}
+                          : cmd.keys[0]
+                            ? pretty(cmd.keys[0])
+                            : "Unbound"}
                       </kbd>
                     </button>
                   );

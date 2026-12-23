@@ -6,12 +6,14 @@ import {
   Show,
   ErrorBoundary,
 } from "solid-js";
+import { Upload } from "lucide-solid";
 import type { EvidenceEntry } from "./bridge-contract";
 import type { Live } from "./live";
 import type { StripActions } from "./Workbench";
 import type { Pane } from "./model";
 import type { Rpc } from "./transport";
 import { registerCommandHandlers } from "./keys";
+import { hasDraggedFiles } from "./imageAttachments";
 import { Composer } from "./Composer";
 import { SessionFooter } from "./Controls";
 import { Transcript } from "./Transcript";
@@ -40,16 +42,6 @@ function setOverviewPref(sessionKey: string, value: boolean | undefined) {
     if (prev[sessionKey] === value) return prev;
     return { ...prev, [sessionKey]: value };
   });
-}
-
-function hasDraggedFiles(dt: DataTransfer | null | undefined): boolean {
-  if (!dt) return false;
-  if (dt.files && dt.files.length > 0) return true;
-  if (dt.types && Array.from(dt.types).includes("Files")) return true;
-  if (dt.items && Array.from(dt.items).some((item) => item.kind === "file")) {
-    return true;
-  }
-  return false;
 }
 export function SessionPane(p: {
   client: Live;
@@ -443,7 +435,15 @@ export function SessionPane(p: {
                   }}
                   aria-hidden="true"
                 >
-                  <div class="chat-drop-card">Drop files or images to attach</div>
+                  <div class="chat-drop-card">
+                    <div class="chat-drop-icon">
+                      <Upload size={22} />
+                    </div>
+                    <div class="chat-drop-title">Drop files or images to attach</div>
+                    <div class="chat-drop-subtitle">
+                      Images and text files will be added to your prompt
+                    </div>
+                  </div>
                 </div>
               </Show>
               <div class="chat-stage">

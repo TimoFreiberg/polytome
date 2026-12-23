@@ -16,6 +16,16 @@ export type SafeImageMimeType = (typeof SAFE_IMAGE_MIME_TYPES)[number];
 
 export const SAFE_IMAGE_ACCEPT = SAFE_IMAGE_MIME_TYPES.join(",");
 
+export function hasDraggedFiles(dt: DataTransfer | null | undefined): boolean {
+  if (!dt) return false;
+  if (dt.files && dt.files.length > 0) return true;
+  if (dt.types && Array.from(dt.types).includes("Files")) return true;
+  if (dt.items && Array.from(dt.items).some((item) => item.kind === "file")) {
+    return true;
+  }
+  return false;
+}
+
 const IMAGE_MIME_ALIASES: ReadonlyMap<string, SafeImageMimeType> = new Map([
   ["image/png", "image/png"],
   ["image/x-png", "image/png"],

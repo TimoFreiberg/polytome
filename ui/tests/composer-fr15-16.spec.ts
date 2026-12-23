@@ -249,9 +249,9 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     // Project selector is absent on an active session.
     await expect(page.locator("[data-composer-project]")).toHaveCount(0);
 
-    // Open a new-session draft (Alt+N): project selector renders ABOVE .compose!
+    // Open a new-session draft (Cmd+N): project selector renders ABOVE .compose!
     await editor.click();
-    await page.keyboard.press("Alt+KeyN");
+    await page.keyboard.press("Meta+KeyN");
     const projectBtn = page.locator("[data-composer-project]");
     await expect(projectBtn).toBeVisible();
     const projectBox = (await projectBtn.boundingBox())!;

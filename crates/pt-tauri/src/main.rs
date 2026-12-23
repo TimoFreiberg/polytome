@@ -10,7 +10,7 @@ use std::sync::{OnceLock, Weak};
 use std::sync::Arc;
 use tauri::{
     ipc::Channel,
-    menu::{Menu, PredefinedMenuItem, Submenu},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     Emitter, Manager, State,
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -47,15 +47,32 @@ async fn pt_stream_unsubscribe(
     Ok(())
 }
 
+fn menu_action_for_id(id: &str) -> Option<&'static str> {
+    match id {
+        "openAppearance" => Some("openAppearance"),
+        "newSession" => Some("newSession"),
+        "projectPicker" => Some("projectPicker"),
+        "closeTab" => Some("closeTab"),
+        "toggleSidebar" => Some("toggleSidebar"),
+        "zoomIn" => Some("zoomIn"),
+        "zoomOut" => Some("zoomOut"),
+        "zoomReset" => Some("zoomReset"),
+        _ => None,
+    }
+}
+
 fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
     // Explicit macOS application menu omitting File -> Print (Cmd+P) and Window -> Close (Cmd+W)
     // so Cmd+P stays free for Project Picker and Cmd+W closes the active tab or transcript.
+    let settings = MenuItem::with_id(app, "openAppearance", "Settings…", true, Some("CmdOrCtrl+,"))?;
     let app_menu = Submenu::with_items(
         app,
         "Polytome",
         true,
         &[
             &PredefinedMenuItem::about(app, Some("About Polytome"), None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &settings,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::services(app, None)?,
             &PredefinedMenuItem::separator(app)?,
@@ -64,6 +81,21 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::show_all(app, None)?,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+    let new_session = MenuItem::with_id(app, "newSession", "New Session", true, Some("CmdOrCtrl+N"))?;
+    let open_project =
+        MenuItem::with_id(app, "projectPicker", "Open Project", true, Some("CmdOrCtrl+O"))?;
+    let close_tab = MenuItem::with_id(app, "closeTab", "Close Tab", true, Some("CmdOrCtrl+W"))?;
+    let file_menu = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[
+            &new_session,
+            &open_project,
+            &PredefinedMenuItem::separator(app)?,
+            &close_tab,
         ],
     )?;
     let edit_menu = Submenu::with_items(
@@ -80,6 +112,30 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::select_all(app, None)?,
         ],
     )?;
+    let toggle_sidebar = MenuItem::with_id(
+        app,
+        "toggleSidebar",
+        "Toggle Sidebar",
+        true,
+        Some("CmdOrCtrl+B"),
+    )?;
+    let zoom_in = MenuItem::with_id(app, "zoomIn", "Zoom In", true, Some("CmdOrCtrl+Plus"))?;
+    let zoom_out = MenuItem::with_id(app, "zoomOut", "Zoom Out", true, Some("CmdOrCtrl+-"))?;
+    let zoom_reset = MenuItem::with_id(app, "zoomReset", "Reset Zoom", true, Some("CmdOrCtrl+0"))?;
+    let view_menu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[
+            &toggle_sidebar,
+            &PredefinedMenuItem::separator(app)?,
+            &zoom_in,
+            &zoom_out,
+            &zoom_reset,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+        ],
+    )?;
     let window_menu = Submenu::with_items(
         app,
         "Window",
@@ -89,7 +145,10 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::maximize(app, None)?,
         ],
     )?;
-    Menu::with_items(app, &[&app_menu, &edit_menu, &window_menu])
+    Menu::with_items(
+        app,
+        &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu],
+    )
 }
 
 fn is_allowed_main_navigation(url: &tauri::Url, dev_origin: Option<&tauri::Url>) -> bool {
@@ -186,6 +245,13 @@ fn main() {
     }
     tauri::Builder::default()
         .menu(build_app_menu)
+        .on_menu_event(|app, event| {
+            if let Some(action) = menu_action_for_id(event.id().as_ref()) {
+                if let Some(core) = app.try_state::<Arc<Core>>() {
+                    core.trigger_menu_action(action);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             pt_rpc,
             pt_stream_subscribe,
@@ -550,6 +616,54 @@ mod tests {
             parsed,
             pt_core::BridgeEvent::NotificationActivated {
                 session_key: "local:session-99".to_string()
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn native_menu_actions_route_through_core_as_bridge_events() {
+        for expected in [
+            "openAppearance",
+            "newSession",
+            "projectPicker",
+            "closeTab",
+            "toggleSidebar",
+            "zoomIn",
+            "zoomOut",
+            "zoomReset",
+        ] {
+            assert_eq!(super::menu_action_for_id(expected), Some(expected));
+        }
+        assert_eq!(super::menu_action_for_id("unknown_item"), None);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-menu-action-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let options = pt_core::CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        };
+        let core = pt_core::Core::with_options(options).await.expect("core init");
+        let mut rx = core.subscribe();
+
+        core.trigger_menu_action("openAppearance");
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("menu_action event within timeout")
+            .expect("event payload");
+        let parsed: pt_core::BridgeEvent =
+            serde_json::from_value(raw).expect("valid BridgeEvent");
+        assert_eq!(
+            parsed,
+            pt_core::BridgeEvent::MenuAction {
+                action: "openAppearance".to_string(),
             }
         );
 
