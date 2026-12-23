@@ -2,8 +2,53 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Git's well-known empty tree SHA-1, used when JJ's virtual root commit (`0000...`) is the diff base.
-const GIT_EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// Git's well-known empty tree OIDs, used when JJ's virtual root commit (`0000...`),
+/// a Git root commit, or an unborn HEAD is the diff base.
+const GIT_EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const GIT_EMPTY_TREE_SHA256: &str =
+    "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+/// Git routing and configuration environment variables that could redirect reads/writes
+/// outside the target repository or isolated temporary object store.
+pub(crate) const GIT_ENV_OVERRIDES: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_NAMESPACE",
+    "GIT_SUPER_PREFIX",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+];
+
+pub(crate) const REMOTE_GIT_ENV_UNSET: &str = "unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS; ";
+
+pub(crate) fn clear_inherited_git_env(cmd: &mut tokio::process::Command) {
+    for var in GIT_ENV_OVERRIDES {
+        cmd.env_remove(var);
+    }
+}
+
+fn empty_tree_oid(object_format: &str) -> Result<&'static str, FleetError> {
+    match object_format {
+        "sha1" => Ok(GIT_EMPTY_TREE_SHA1),
+        "sha256" => Ok(GIT_EMPTY_TREE_SHA256),
+        other => Err(FleetError::InvalidArgument(format!(
+            "Unsupported Git object format: {other}"
+        ))),
+    }
+}
 
 const MAX_TEMP_DIFF_DIR_ATTEMPTS: usize = 64;
 
@@ -91,6 +136,7 @@ async fn resolve_effective_excludes_file(
 ) -> Option<PathBuf> {
     let mut cmd = tokio::process::Command::new(git_bin);
     apply_augmented_path(&mut cmd);
+    clear_inherited_git_env(&mut cmd);
     let configured = cmd
         .arg("--git-dir")
         .arg(real_git_dir)
@@ -137,6 +183,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
     git_bin: &Path,
     repo_path: &Path,
     real_git_dir: &Path,
+    object_format: &str,
     base_oid: &str,
     wc_snapshot_oid: &str,
     reverse: bool,
@@ -163,11 +210,17 @@ async fn run_isolated_working_copy_git_diff_with_bin(
 
     std::fs::write(temp_git_dir.join("HEAD"), "ref: refs/heads/main\n")
         .map_err(|err| FleetError::Spawn(format!("write temp git HEAD: {err}")))?;
-    std::fs::write(
-        temp_git_dir.join("config"),
-        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n",
-    )
-    .map_err(|err| FleetError::Spawn(format!("write temp git config: {err}")))?;
+    let temp_config = match object_format {
+        "sha1" => "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n",
+        "sha256" => "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n[extensions]\n\tobjectformat = sha256\n",
+        other => {
+            return Err(FleetError::InvalidArgument(format!(
+                "Unsupported Git object format: {other}"
+            )));
+        }
+    };
+    std::fs::write(temp_git_dir.join("config"), temp_config)
+        .map_err(|err| FleetError::Spawn(format!("write temp git config: {err}")))?;
 
     let raw_alt_objects = real_git_dir.join("objects");
     let alt_objects = std::fs::canonicalize(&raw_alt_objects).unwrap_or(raw_alt_objects);
@@ -209,6 +262,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
     let build_git_cmd = |git_args: &[&str]| {
         let mut cmd = tokio::process::Command::new(git_bin);
         apply_augmented_path(&mut cmd);
+        clear_inherited_git_env(&mut cmd);
         cmd.arg("-c")
             .arg("core.hooksPath=/dev/null")
             .arg("-c")
@@ -414,6 +468,49 @@ struct LiveTree {
 // refresh, never silently read from a newer working copy.
 static TREES: Mutex<VecDeque<LiveTree>> = Mutex::new(VecDeque::new());
 
+async fn detect_object_format(repo: &Repo<'_>, git_dir: Option<&Path>) -> Result<String, FleetError> {
+    let mut rev_parse_args: Vec<&str> = Vec::new();
+    let dir_str = git_dir.and_then(|p| p.to_str());
+    if let Some(dir) = dir_str {
+        rev_parse_args.extend(["--git-dir", dir]);
+    }
+    rev_parse_args.extend(["rev-parse", "--show-object-format"]);
+    if let Ok(out) = repo.git(&rev_parse_args).await {
+        let fmt = out.trim();
+        if !fmt.is_empty() {
+            return Ok(fmt.to_string());
+        }
+    }
+    let mut cfg_args: Vec<&str> = Vec::new();
+    if let Some(dir) = dir_str {
+        cfg_args.extend(["--git-dir", dir]);
+    }
+    cfg_args.extend(["config", "--get", "extensions.objectFormat"]);
+    if let Ok(out) = repo.git(&cfg_args).await {
+        let fmt = out.trim();
+        if !fmt.is_empty() {
+            return Ok(fmt.to_string());
+        }
+    }
+    Ok("sha1".to_string())
+}
+
+async fn ensure_not_sparse_checkout(repo: &Repo<'_>, git_dir: Option<&Path>) -> Result<(), FleetError> {
+    let mut args: Vec<&str> = Vec::new();
+    if let Some(dir) = git_dir.and_then(|p| p.to_str()) {
+        args.extend(["--git-dir", dir]);
+    }
+    args.extend(["config", "--bool", "--get", "core.sparseCheckout"]);
+    if let Ok(out) = repo.git(&args).await {
+        if out.trim() == "true" {
+            return Err(FleetError::InvalidArgument(
+                "Live working-copy diff is not supported for Git sparse checkouts. Compare committed revisions instead.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn local_live(
     repo: &Repo<'_>,
     dir: &Path,
@@ -421,6 +518,9 @@ pub(crate) async fn local_live(
     label: String,
     paths: Option<&[String]>,
 ) -> Result<VcsDiffDocument, FleetError> {
+    ensure_not_sparse_checkout(repo, Some(dir)).await?;
+    let object_format = detect_object_format(repo, Some(dir)).await?;
+    let empty_tree = empty_tree_oid(&object_format)?;
     let reverse = pin.live_side == Some(VcsDiffSide::Old);
     let mut base = pin.resolved_from_commit.as_deref().unwrap();
     let mut seed = pin.resolved_to_commit.as_deref().unwrap();
@@ -428,20 +528,21 @@ pub(crate) async fn local_live(
         std::mem::swap(&mut base, &mut seed);
     }
     if base.bytes().all(|b| b == b'0') {
-        base = GIT_EMPTY_TREE_OID;
+        base = empty_tree;
     }
     let bin = resolve_executable(Path::new("git"), "git");
     let (raw, tree, temp) = run_isolated_working_copy_git_diff_with_bin(
         &bin,
         &repo.path,
         dir,
+        &object_format,
         base,
         seed,
         reverse,
         paths,
     )
     .await?;
-    let mut doc = crate::jj::parse_preview(label, &raw);
+    let mut doc = crate::jj::parse_git_unified_diff(label, &raw);
     pin.live_tree = Some(tree.clone());
     doc.snapshot = pin;
     let dir = Arc::new(temp);
@@ -534,6 +635,8 @@ pub(crate) async fn diff(
     spec: &VcsDiffSpec,
     paths: Option<&[String]>,
 ) -> Result<VcsDiffDocument, FleetError> {
+    let object_format = detect_object_format(repo, None).await?;
+    let empty_tree = empty_tree_oid(&object_format)?;
     let (label, from, to, merge_base) = match spec {
         VcsDiffSpec::WorkingCopy => ("Working copy".into(), "HEAD", "@", false),
         VcsDiffSpec::Branch => ("Branch since merge base".into(), "", "@", true),
@@ -551,7 +654,7 @@ pub(crate) async fn diff(
                 let parent = parents
                     .split_whitespace()
                     .nth(1)
-                    .unwrap_or(GIT_EMPTY_TREE_OID);
+                    .unwrap_or(empty_tree);
                 return compare(repo, rev.clone(), parent.into(), id, None, paths).await;
             }
         }
@@ -569,7 +672,7 @@ pub(crate) async fn diff(
                 if matches!(spec, VcsDiffSpec::WorkingCopy)
                     && repo.git(&["symbolic-ref", "HEAD"]).await.is_ok() =>
             {
-                GIT_EMPTY_TREE_OID.into()
+                empty_tree.into()
             }
             Err(err) => return Err(err),
         }
@@ -613,6 +716,7 @@ async fn compare(
         ..Default::default()
     };
     let raw = if let Some(side) = live {
+        ensure_not_sparse_checkout(repo, None).await?;
         if repo.remote.is_none() {
             let common = repo
                 .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -650,14 +754,25 @@ async fn compare(
         args.extend(paths.unwrap_or_default().iter().map(String::as_str));
         repo.git(&args).await?
     };
-    let mut doc = crate::jj::parse_preview(label, &normalize_git_hunk_headers(&raw));
+    let mut doc = crate::jj::parse_git_unified_diff(label, &normalize_git_hunk_headers(&raw));
     doc.snapshot = pin;
     Ok(doc)
 }
 
 const REMOTE_LIVE: &str = r#"
 set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
+    GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM \
+    GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX \
+    GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS
+if [ "$(git config --bool --get core.sparseCheckout 2>/dev/null || true)" = "true" ]; then
+    echo 'Live working-copy diff is not supported for Git sparse checkouts. Compare committed revisions instead.' >&2
+    exit 1
+fi
 common=$(git rev-parse --path-format=absolute --git-common-dir)
+objfmt=$(git rev-parse --show-object-format 2>/dev/null || git config --get extensions.objectFormat 2>/dev/null || echo sha1)
 exclude=$(git config --path --get core.excludesFile || true)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -665,12 +780,36 @@ export GIT_DIR="$tmp/repo" GIT_WORK_TREE="$PWD" GIT_INDEX_FILE="$tmp/index"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$GIT_DIR/objects/info" "$GIT_DIR/refs" "$GIT_DIR/info"
 echo 'ref: refs/heads/main' > "$GIT_DIR/HEAD"
+if [ "$objfmt" = "sha256" ]; then
+    printf '[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tquotePath = false\n[extensions]\n\tobjectformat = sha256\n' > "$GIT_DIR/config"
+else
+    printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tquotePath = false\n' > "$GIT_DIR/config"
+fi
 printf '%s\n' "$common/objects" > "$GIT_DIR/objects/info/alternates"
 echo '* -filter !diff -text' > "$GIT_DIR/info/attributes"
 if test -f "$common/info/exclude"; then cp "$common/info/exclude" "$GIT_DIR/info/exclude"; fi
 if test -n "$exclude"; then git config core.excludesFile "$exclude"; fi
 git read-tree "$1"
-git add -A -- .
+stage_live() {
+    set -- add -A -- .
+    if ! git check-ignore -q -- .jj; then
+        set -- "$@" ':(top,literal,exclude).jj'
+    fi
+    while IFS= read -r entry; do
+        rel=${entry#./}
+        rel=${rel%/.jj}
+        if [ -n "$rel" ] && ! git check-ignore -q -- "$rel"; then
+            set -- "$@" ":(top,literal,exclude)$rel"
+        fi
+    done <<EOF
+$(find . \
+    \( -name .git -o -path './.jj' \) -prune -o \
+    \( -type d \( -name node_modules -o -name target \) -exec git check-ignore -q -- {} \; -prune \) -o \
+    \( -name .jj -print -prune \) 2>/dev/null || true)
+EOF
+    git "$@"
+}
+stage_live
 tree=$(git write-tree)
 if test -n "$2"; then
     test "$tree" = "$2" || { echo 'Working tree changed. Refresh the diff.' >&2; exit 1; }
@@ -680,7 +819,11 @@ else
     a=$3 b=$tree
     if test "$4" = reverse; then a=$tree b=$3; fi
     shift 4
-    git diff --no-ext-diff --no-textconv -M -C --find-copies-harder "$a" "$b" -- "$@"
+    if [ "$#" -gt 0 ]; then
+        git diff --no-ext-diff --no-textconv -M -C --find-copies-harder "$a" "$b" -- "$@"
+    else
+        git diff --no-ext-diff --no-textconv -M -C --find-copies-harder "$a" "$b" -- . ':(exclude).jj'
+    fi
 fi
 "#;
 
@@ -715,7 +858,7 @@ mod tests {
                    exit 42\n\
                  fi\n\
                  if [ \"$subcmd\" = \"write-tree\" ]; then\n\
-                   echo \"{GIT_EMPTY_TREE_OID}\"\n\
+                   echo \"{GIT_EMPTY_TREE_SHA1}\"\n\
                  fi\n\
                  exit 0\n"
             );
@@ -742,8 +885,9 @@ mod tests {
                 &stub,
                 &repo,
                 &real_git_dir,
-                GIT_EMPTY_TREE_OID,
-                GIT_EMPTY_TREE_OID,
+                "sha1",
+                GIT_EMPTY_TREE_SHA1,
+                GIT_EMPTY_TREE_SHA1,
                 reverse,
                 None,
             )
@@ -827,6 +971,100 @@ mod tests {
             std::fs::read_to_string(&sentinel).expect("read sentinel"),
             "do-not-touch",
             "sentinel file inside pre-existing directory must remain untouched"
+        );
+    }
+
+    #[test]
+    fn clear_inherited_git_env_removes_all_routing_and_config_overrides() {
+        let mut cmd = tokio::process::Command::new("git");
+        clear_inherited_git_env(&mut cmd);
+        let removed: std::collections::HashSet<&std::ffi::OsStr> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        for required in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ] {
+            assert!(
+                removed.contains(std::ffi::OsStr::new(required)),
+                "expected {required} to be explicitly removed"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_live_clears_inherited_git_routing_env_vars() {
+        let temp = TempDiffDir::new().expect("temp dir");
+        let repo = temp.path().join("repo");
+        let poison_obj = temp.path().join("poison-objects");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        std::fs::create_dir_all(&poison_obj).expect("poison objects dir");
+
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "base\n").expect("write base");
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "base"]);
+        let head = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_string();
+        std::fs::write(repo.join("a.txt"), "changed\n").expect("write changed");
+
+        let out = tokio::process::Command::new("sh")
+            .current_dir(&repo)
+            .env("GIT_COMMON_DIR", temp.path().join("poison-common"))
+            .env("GIT_OBJECT_DIRECTORY", &poison_obj)
+            .env("GIT_DIR", temp.path().join("poison-gitdir"))
+            .env("GIT_WORK_TREE", temp.path().join("poison-worktree"))
+            .env("GIT_INDEX_FILE", temp.path().join("poison-index"))
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &poison_obj)
+            .env("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/nonexistent'")
+            .env("GIT_CONFIG_COUNT", "1")
+            .args(["-c", REMOTE_LIVE, "pt-vcs", &head, "", &head, "forward"])
+            .output()
+            .await
+            .expect("run REMOTE_LIVE");
+        assert!(
+            out.status.success(),
+            "REMOTE_LIVE failed under poisoned git env: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("+changed"), "expected diff output, got: {stdout}");
+        assert!(
+            std::fs::read_dir(&poison_obj).expect("read poison").next().is_none(),
+            "REMOTE_LIVE must not write objects into inherited GIT_OBJECT_DIRECTORY"
         );
     }
 }

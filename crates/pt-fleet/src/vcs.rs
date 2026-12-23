@@ -125,7 +125,12 @@ impl<'a> Repo<'a> {
     async fn run(&self,bin:&str,args:&[&str],diff:bool)->Result<String,FleetError> {
         let (status,stdout,stderr)=if let Some((runner,alias))=self.remote {
             let path=validate_operand(&self.path.to_string_lossy(),"repository path")?;
-            let mut command=format!("{REMOTE_PATH_EXPORT_PREFIX}cd -P -- {} && {bin}",shell_quote(&path));
+            let env_prefix = if bin == "git" {
+                git::REMOTE_GIT_ENV_UNSET
+            } else {
+                ""
+            };
+            let mut command=format!("{REMOTE_PATH_EXPORT_PREFIX}{env_prefix}cd -P -- {} && {bin}",shell_quote(&path));
             for arg in args {
                 command.push(' ');
                 command.push_str(&shell_quote(arg));
@@ -135,6 +140,9 @@ impl<'a> Repo<'a> {
         } else {
             let mut cmd=tokio::process::Command::new(bin);
             apply_augmented_path(&mut cmd);
+            if bin == "git" {
+                git::clear_inherited_git_env(&mut cmd);
+            }
             cmd.current_dir(&self.path).args(args).kill_on_drop(true);
             let out=if diff {jj::run_diff(&mut cmd).await?} else {cmd.output().await?};
             (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(),String::from_utf8_lossy(&out.stderr).into_owned())
@@ -167,13 +175,16 @@ impl<'a> Repo<'a> {
     async fn detect(mut self)->Result<(Self,bool),FleetError>{
         let (root,is_jj)=match self.jj(None,&["root"]).await {
             Ok(root)=>(root,true),
-            Err(_)=>(self.git(&["rev-parse","--show-toplevel"]).await?,false),
+            Err(err) if should_fallback_to_git(&err, self.remote.is_some()) => {
+                (self.git(&["rev-parse","--show-toplevel"]).await?,false)
+            }
+            Err(err) => return Err(err),
         };
         self.path=root.trim_end_matches(['\n','\r']).into();
         Ok((self,is_jj))
     }
 
-    async fn registered(self)->Result<Vec<(String,PathBuf)>,FleetError> {
+    async fn registered(self)->Result<(Self,bool,Vec<(String,PathBuf)>),FleetError> {
         let (repo,is_jj)=self.detect().await?;
         let raw=if is_jj {repo.jj(None,&["workspace","list","-T",r#"root ++ "\0""#]).await?}
             else {repo.git(&["worktree","list","--porcelain","-z"]).await?};
@@ -190,25 +201,45 @@ impl<'a> Repo<'a> {
             entries.push((key,path.to_owned()));
         }
         entries.sort();
-        Ok(entries)
+        Ok((repo,is_jj,entries))
     }
 
     pub async fn workspaces(self)->Result<Vec<String>,FleetError>{
-        Ok(self.registered().await?.into_iter().map(|(key,_)|key).collect())
+        Ok(self.registered().await?.2.into_iter().map(|(key,_)|key).collect())
     }
 
     pub async fn select(self,workspace:Option<&str>)->Result<Self,FleetError>{
         let Some(key)=workspace else {return Ok(self)};
         let remote=self.remote;
-        let (_,path)=self.registered().await?.into_iter().find(|(k,_)|k==key)
+        let (origin,is_jj,entries)=self.registered().await?;
+        let (_,path)=entries.into_iter().find(|(k,_)|k==key)
             .ok_or_else(||FleetError::InvalidArgument(format!("Unknown workspace: {key}")))?;
-        if path.to_string_lossy()!=key && remote.is_none(){
-            jj::resolve_local_jj_workspace(path.parent().unwrap().parent().unwrap(),Some(key))?;
+        if remote.is_none() {
+            if path.to_string_lossy()!=key {
+                jj::resolve_local_jj_workspace(&origin.path,Some(key))?;
+            }
+            let canonical = std::fs::canonicalize(&path).map_err(|_| {
+                FleetError::InvalidArgument(format!("Workspace path does not exist: {key}"))
+            })?;
+            if !canonical.is_dir() {
+                return Err(FleetError::InvalidArgument(format!(
+                    "Workspace is not a directory: {key}"
+                )));
+            }
+            if canonical != path {
+                return Err(FleetError::InvalidArgument(format!(
+                    "Workspace path redirected: {key}"
+                )));
+            }
+            let repo = Self { path: canonical, remote: None };
+            verify_local_workspace_belongs_to_origin(&origin, &repo, is_jj, key).await?;
+            return Ok(repo);
         }
         let repo=Self{path,remote};
-        if remote.is_some() && repo.shell("pwd -P",&[],false).await?.trim_end()!=repo.path.to_string_lossy() {
+        if repo.shell("pwd -P",&[],false).await?.trim_end()!=repo.path.to_string_lossy() {
             return Err(FleetError::InvalidArgument("Workspace path changed".into()));
         }
+        verify_remote_workspace_belongs_to_origin(&origin, &repo, is_jj, key).await?;
         Ok(repo)
     }
 
@@ -245,6 +276,178 @@ impl<'a> Repo<'a> {
     }
 }
 
+fn should_fallback_to_git(err: &FleetError, is_remote: bool) -> bool {
+    match err {
+        FleetError::Io(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
+        FleetError::CommandFailed { status, stderr, .. } => {
+            (is_remote && *status == Some(127)) || stderr.contains("There is no jj repo in")
+        }
+        _ => false,
+    }
+}
+
+fn resolve_jj_repo_store(ws_root: &Path) -> Result<PathBuf, FleetError> {
+    let dot_jj = ws_root.join(".jj");
+    let repo_entry = dot_jj.join("repo");
+    let meta = std::fs::symlink_metadata(&repo_entry).map_err(|_| {
+        FleetError::InvalidArgument(format!(
+            "Workspace is missing .jj/repo: {}",
+            ws_root.display()
+        ))
+    })?;
+    if meta.file_type().is_dir() {
+        return std::fs::canonicalize(&repo_entry).map_err(|_| {
+            FleetError::InvalidArgument(format!(
+                "Workspace .jj/repo could not be resolved: {}",
+                ws_root.display()
+            ))
+        });
+    }
+    if meta.file_type().is_file() {
+        let raw = std::fs::read_to_string(&repo_entry).map_err(|_| {
+            FleetError::InvalidArgument(format!(
+                "Workspace .jj/repo pointer could not be read: {}",
+                ws_root.display()
+            ))
+        })?;
+        let target = raw.trim_end_matches(['\r', '\n']);
+        let target_path = Path::new(target);
+        let resolved = if target_path.is_absolute() {
+            target_path.to_path_buf()
+        } else {
+            dot_jj.join(target_path)
+        };
+        return std::fs::canonicalize(&resolved).map_err(|_| {
+            FleetError::InvalidArgument(format!(
+                "Workspace .jj/repo pointer is invalid: {}",
+                ws_root.display()
+            ))
+        });
+    }
+    Err(FleetError::InvalidArgument(format!(
+        "Workspace .jj/repo has unexpected file type: {}",
+        ws_root.display()
+    )))
+}
+
+async fn verify_local_workspace_belongs_to_origin(
+    origin: &Repo<'_>,
+    candidate: &Repo<'_>,
+    is_jj: bool,
+    key: &str,
+) -> Result<(), FleetError> {
+    if is_jj {
+        let origin_store = resolve_jj_repo_store(&origin.path)?;
+        let candidate_store = resolve_jj_repo_store(&candidate.path)?;
+        if origin_store != candidate_store {
+            return Err(FleetError::InvalidArgument(format!(
+                "Workspace does not belong to repository: {key}"
+            )));
+        }
+        let candidate_root = candidate.jj(None, &["root"]).await?;
+        let canonical_root = std::fs::canonicalize(candidate_root.trim_end_matches(['\r', '\n']))
+            .map_err(|_| {
+                FleetError::InvalidArgument(format!(
+                    "Workspace root could not be resolved: {key}"
+                ))
+            })?;
+        if canonical_root != candidate.path {
+            return Err(FleetError::InvalidArgument(format!(
+                "Workspace root does not match selection: {key}"
+            )));
+        }
+    } else {
+        let origin_common = origin
+            .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .await?;
+        let candidate_common = candidate
+            .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .await?;
+        let origin_common =
+            std::fs::canonicalize(origin_common.trim_end_matches(['\r', '\n'])).map_err(|_| {
+                FleetError::InvalidArgument("Origin repository git common dir invalid".into())
+            })?;
+        let candidate_common =
+            std::fs::canonicalize(candidate_common.trim_end_matches(['\r', '\n'])).map_err(
+                |_| {
+                    FleetError::InvalidArgument(format!(
+                        "Workspace does not belong to repository: {key}"
+                    ))
+                },
+            )?;
+        if origin_common != candidate_common {
+            return Err(FleetError::InvalidArgument(format!(
+                "Workspace does not belong to repository: {key}"
+            )));
+        }
+        let candidate_top = candidate
+            .git(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
+            .await?;
+        let candidate_top =
+            std::fs::canonicalize(candidate_top.trim_end_matches(['\r', '\n'])).map_err(|_| {
+                FleetError::InvalidArgument(format!(
+                    "Workspace root could not be resolved: {key}"
+                ))
+            })?;
+        if candidate_top != candidate.path {
+            return Err(FleetError::InvalidArgument(format!(
+                "Workspace root does not match selection: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_remote_workspace_belongs_to_origin(
+    origin: &Repo<'_>,
+    candidate: &Repo<'_>,
+    is_jj: bool,
+    key: &str,
+) -> Result<(), FleetError> {
+    if is_jj {
+        let candidate_root = candidate.jj(None, &["root"]).await?;
+        if candidate_root.trim_end_matches(['\r', '\n']) != candidate.path.to_string_lossy() {
+            return Err(FleetError::InvalidArgument(format!(
+                "Workspace root does not match selection: {key}"
+            )));
+        }
+        let ws_list = candidate
+            .jj(None, &["workspace", "list", "-T", r#"root ++ "\0""#])
+            .await?;
+        if !ws_list
+            .split('\0')
+            .any(|root| root == origin.path.to_string_lossy())
+        {
+            return Err(FleetError::InvalidArgument(format!(
+                "Workspace does not belong to repository: {key}"
+            )));
+        }
+    } else {
+        let origin_common = origin
+            .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .await?;
+        let candidate_common = candidate
+            .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .await?;
+        if origin_common.trim_end_matches(['\r', '\n'])
+            != candidate_common.trim_end_matches(['\r', '\n'])
+        {
+            return Err(FleetError::InvalidArgument(format!(
+                "Workspace does not belong to repository: {key}"
+            )));
+        }
+        let candidate_top = candidate
+            .git(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
+            .await?;
+        if candidate_top.trim_end_matches(['\r', '\n']) != candidate.path.to_string_lossy() {
+            return Err(FleetError::InvalidArgument(format!(
+                "Workspace root does not match selection: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_id(id:&str)->Result<(),FleetError>{
     if !matches!(id.len(),40|64|128) || !id.bytes().all(|b|b.is_ascii_hexdigit()) {
         return Err(FleetError::InvalidArgument("Invalid snapshot ID".into()));
@@ -263,4 +466,49 @@ pub async fn get_vcs_diff(path:impl AsRef<Path>,spec:&VcsDiffSpec,paths:Option<&
 }
 pub async fn vcs_file_lines(repo:impl AsRef<Path>,snapshot:&VcsSnapshot,side:VcsDiffSide,path:&str,start:u32,end:u32)->Result<VcsFileLinesResponse,FleetError>{
     Repo::local(repo).lines(snapshot,side,path,start..=end).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_fallback_to_git_only_for_missing_jj_or_non_jj_repo() {
+        let not_found = FleetError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "jj not found",
+        ));
+        assert!(should_fallback_to_git(&not_found, false));
+        assert!(should_fallback_to_git(&not_found, true));
+
+        let perm_denied = FleetError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert!(!should_fallback_to_git(&perm_denied, false));
+
+        let no_jj_repo = FleetError::CommandFailed {
+            command: "jj root".into(),
+            status: Some(1),
+            stderr: "Error: There is no jj repo in \".\"".into(),
+        };
+        assert!(should_fallback_to_git(&no_jj_repo, false));
+        assert!(should_fallback_to_git(&no_jj_repo, true));
+
+        let remote_missing = FleetError::CommandFailed {
+            command: "jj root".into(),
+            status: Some(127),
+            stderr: "sh: jj: command not found".into(),
+        };
+        assert!(!should_fallback_to_git(&remote_missing, false));
+        assert!(should_fallback_to_git(&remote_missing, true));
+
+        let config_error = FleetError::CommandFailed {
+            command: "jj root".into(),
+            status: Some(1),
+            stderr: "Config error: Failed to parse TOML".into(),
+        };
+        assert!(!should_fallback_to_git(&config_error, false));
+        assert!(!should_fallback_to_git(&config_error, true));
+    }
 }

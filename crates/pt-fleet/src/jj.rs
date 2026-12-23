@@ -307,9 +307,17 @@ pub(crate) fn parse_preview(spec_label:String, raw_diff:&str)->VcsDiffDocument {
     let mut files: Vec<VcsDiffFile> = Vec::new();
     let mut current_file: Option<FileBuilder> = None;
     let mut current_hunk: Option<HunkBuilder> = None;
+    let mut doc_truncated_reason: Option<String> = None;
 
     for raw_line in raw_diff.lines() {
         let line = raw_line.trim_end_matches('\r');
+        if let Some(reason) = line.strip_prefix("pt-doc-truncated ") {
+            doc_truncated_reason = Some(reason.into());
+            if let Some(file) = current_file.as_mut() {
+                file.truncated_reason.get_or_insert_with(|| reason.into());
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(file) = current_file.as_mut() {
                 flush_hunk(file, &mut current_hunk);
@@ -464,13 +472,16 @@ pub(crate) fn parse_preview(spec_label:String, raw_diff:&str)->VcsDiffDocument {
         spec_label,
         snapshot: VcsSnapshot::default(),
         snapshot_only: false,
+        truncated_reason: doc_truncated_reason,
         files,
     }
 }
 
 const MAX_DIFF_STDERR_BYTES:usize=256*1024;
+const MAX_DIFF_TOTAL_BYTES:usize=4*1024*1024;
 const MAX_FILE_BYTES:usize=256*1024;
 const MAX_FILE_LINES:usize=5000;
+const DOC_TRUNCATED_MARKER: &[u8] = b"pt-doc-truncated Preview limited to 4 MiB total.\n";
 
 /// Drain the process even after truncation. Retain at most one bounded
 /// partial line while looking for the next file header.
@@ -481,16 +492,41 @@ struct Preview {
     bytes:usize,
     lines:usize,
     truncated:bool,
+    doc_truncated:bool,
 }
 impl Preview {
     fn push(&mut self,chunk:&[u8]) {
+        if self.doc_truncated {
+            return;
+        }
         for part in chunk.split_inclusive(|&c|c==b'\n') {
+            if self.doc_truncated {
+                break;
+            }
             let remaining=(MAX_FILE_BYTES+1).saturating_sub(self.line.len());
             self.line.extend_from_slice(&part[..remaining.min(part.len())]);
             if part.ends_with(b"\n") { self.flush(); }
         }
     }
+    fn append_bounded(&mut self, slice: &[u8]) {
+        if self.output.len().saturating_add(slice.len()) > MAX_DIFF_TOTAL_BYTES {
+            self.doc_truncated = true;
+            self.output.extend_from_slice(DOC_TRUNCATED_MARKER);
+        } else {
+            self.output.extend_from_slice(slice);
+        }
+    }
     fn flush(&mut self) {
+        if self.doc_truncated {
+            self.line.clear();
+            return;
+        }
+        if self.line.starts_with(b"pt-doc-truncated ") {
+            self.doc_truncated = true;
+            self.output.extend_from_slice(&self.line);
+            self.line.clear();
+            return;
+        }
         if self.line.starts_with(b"diff --git ") {
             self.bytes=0;
             self.lines=0;
@@ -502,9 +538,12 @@ impl Preview {
             if self.bytes>MAX_FILE_BYTES || self.lines>MAX_FILE_LINES {
                 self.truncated=true;
                 let limit=if self.bytes>MAX_FILE_BYTES {"256 KiB"} else {"5,000 lines"};
-                self.output.extend_from_slice(format!("pt-truncated Preview limited to {limit} per file.\n").as_bytes());
+                let msg = format!("pt-truncated Preview limited to {limit} per file.\n");
+                self.append_bounded(msg.as_bytes());
             } else {
-                self.output.extend_from_slice(&self.line);
+                let line = std::mem::take(&mut self.line);
+                self.append_bounded(&line);
+                return;
             }
         }
         self.line.clear();
@@ -729,7 +768,7 @@ async fn compare(
     } else {
         label
     };
-    let mut doc = parse_preview(label, &raw);
+    let mut doc = parse_git_unified_diff(label, &raw);
     doc.snapshot = pin;
     doc.snapshot_only = snapshot_only;
     Ok(doc)

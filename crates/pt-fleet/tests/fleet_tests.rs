@@ -2719,3 +2719,252 @@ fn diff_preview_preserves_metadata_and_recovers_after_each_limit(){
     assert!(many.additions<=5000);
     assert_eq!(find_file(&doc,"ok").additions,1);
 }
+
+#[test]
+fn diff_preview_enforces_aggregate_4mib_budget_across_many_small_files() {
+    let mut raw = String::new();
+    let payload = "+".to_string() + &"a".repeat(200) + "\n";
+    let hunk_body = payload.repeat(12); // ~2.4 KiB per file, well under 256 KiB and 5,000 lines
+    for i in 0..2500 {
+        raw.push_str(&format!(
+            "diff --git a/file_{i:04}.txt b/file_{i:04}.txt\n\
+             new file mode 100644\n\
+             --- /dev/null\n\
+             +++ b/file_{i:04}.txt\n\
+             @@ -0,0 +1,12 @@\n\
+             {hunk_body}"
+        ));
+    }
+    assert!(raw.len() > 5 * 1024 * 1024);
+    let doc = pt_fleet::parse_git_unified_diff("many-small", &raw);
+    let reason = doc
+        .truncated_reason
+        .as_deref()
+        .expect("aggregate 4 MiB truncation must set document truncated_reason");
+    assert!(reason.contains("4 MiB"), "unexpected reason: {reason}");
+    assert!(
+        doc.files.len() > 100 && doc.files.len() < 2500,
+        "expected partial file list bounded by 4 MiB, got {} files",
+        doc.files.len()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resolve_vcs_workspace_rejects_symlinked_and_unrelated_worktrees() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new("worktree-symlink-reject");
+    let repo = temp.path().join("repo");
+    let other_repo = temp.path().join("other-repo");
+    let wt = temp.path().join("wt");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&other_repo).unwrap();
+
+    git_fixture(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "origin\n").unwrap();
+    git_fixture(&repo, &["add", "."]);
+    git_fixture(&repo, &["commit", "-m", "base"]);
+    git_fixture(&repo, &["worktree", "add", "-b", "topic", wt.to_str().unwrap()]);
+    let wt_key = wt.canonicalize().unwrap().to_string_lossy().to_string();
+
+    git_fixture(&other_repo, &["init", "-b", "main"]);
+    std::fs::write(other_repo.join("secret.txt"), "unrelated\n").unwrap();
+    git_fixture(&other_repo, &["add", "."]);
+    git_fixture(&other_repo, &["commit", "-m", "other"]);
+
+    // Replace registered worktree with a symlink to an unrelated repository.
+    std::fs::remove_dir_all(&wt).unwrap();
+    symlink(&other_repo, &wt).unwrap();
+
+    let err = pt_fleet::resolve_vcs_workspace(&repo, Some(&wt_key))
+        .await
+        .expect_err("symlinked worktree must be rejected locally");
+    assert!(matches!(err, pt_fleet::FleetError::InvalidArgument(_)), "unexpected error: {err:?}");
+
+    let remote = loopback_provider();
+    let remote_err = remote
+        .vcs_diff(repo.to_str().unwrap(), Some(&wt_key), &VcsDiffSpec::WorkingCopy, None)
+        .await
+        .expect_err("symlinked worktree must be rejected over SSH");
+    assert!(
+        matches!(remote_err, pt_fleet::FleetError::InvalidArgument(_)),
+        "unexpected remote error: {remote_err:?}"
+    );
+
+    // Replace registered worktree with a real directory hosting an unrelated Git repo.
+    std::fs::remove_file(&wt).unwrap();
+    std::fs::create_dir(&wt).unwrap();
+    git_fixture(&wt, &["init", "-b", "main"]);
+    std::fs::write(wt.join("secret.txt"), "unrelated-dir\n").unwrap();
+    git_fixture(&wt, &["add", "."]);
+    git_fixture(&wt, &["commit", "-m", "unrelated"]);
+
+    let unrelated_err = pt_fleet::resolve_vcs_workspace(&repo, Some(&wt_key))
+        .await
+        .expect_err("unrelated repo at registered worktree path must be rejected");
+    assert!(
+        matches!(unrelated_err, pt_fleet::FleetError::InvalidArgument(_)),
+        "unexpected error: {unrelated_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn remote_git_live_snapshot_excludes_jj_and_nested_workspaces_with_gitignore_negation() {
+    let temp = TempDir::new("remote-git-nested-jj");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/base.txt"), "hello\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "!nested-ws/empty/\n").unwrap();
+
+    git_fixture(&repo, &["init", "-b", "main"]);
+    git_fixture(&repo, &["add", "."]);
+    git_fixture(&repo, &["commit", "-m", "base"]);
+
+    // Create a nested jj workspace directory and an ordinary sibling file.
+    std::fs::create_dir_all(repo.join("nested-ws/empty/.jj/repo")).unwrap();
+    std::fs::write(repo.join("nested-ws/empty/.jj/repo/store"), "meta\n").unwrap();
+    std::fs::write(repo.join("nested-ws/empty/nested.txt"), "should not appear\n").unwrap();
+    std::fs::write(repo.join("nested-ws/notes.txt"), "keep me\n").unwrap();
+
+    let remote = loopback_provider();
+    let doc = remote
+        .vcs_diff(repo.to_str().unwrap(), None, &VcsDiffSpec::WorkingCopy, None)
+        .await
+        .expect("remote git live diff");
+    let paths: Vec<&str> = doc.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["nested-ws/notes.txt"]);
+}
+
+#[tokio::test]
+async fn git_sparse_checkout_declines_live_review_locally_and_over_ssh_but_allows_commit_diff() {
+    let temp = TempDir::new("git-sparse-checkout");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("a")).unwrap();
+    std::fs::create_dir_all(repo.join("b")).unwrap();
+    std::fs::write(repo.join("a/in_cone.txt"), "in\n").unwrap();
+    std::fs::write(repo.join("b/out_of_cone.txt"), "out\n").unwrap();
+
+    git_fixture(&repo, &["init", "-b", "main"]);
+    git_fixture(&repo, &["add", "."]);
+    git_fixture(&repo, &["commit", "-m", "base"]);
+    git_fixture(&repo, &["sparse-checkout", "set", "a"]);
+    assert!(!repo.join("b/out_of_cone.txt").exists());
+
+    let local_err = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
+        .await
+        .expect_err("sparse checkout live diff must be declined locally");
+    assert!(
+        local_err.to_string().to_lowercase().contains("sparse"),
+        "expected sparse checkout error, got: {local_err}"
+    );
+
+    let remote = loopback_provider();
+    let remote_err = remote
+        .vcs_diff(repo.to_str().unwrap(), None, &VcsDiffSpec::WorkingCopy, None)
+        .await
+        .expect_err("sparse checkout live diff must be declined over SSH");
+    assert!(
+        remote_err.to_string().to_lowercase().contains("sparse"),
+        "expected sparse checkout error over SSH, got: {remote_err}"
+    );
+
+    // Non-live revision diff must still succeed.
+    let commit_doc = get_vcs_diff(
+        &repo,
+        &VcsDiffSpec::Revision { rev: "HEAD".into() },
+        None,
+    )
+    .await
+    .expect("committed revision diff in sparse checkout");
+    assert_eq!(commit_doc.files.len(), 2);
+}
+
+#[tokio::test]
+async fn broken_colocated_jj_repo_propagates_error_instead_of_falling_back_to_git() {
+    let temp = TempDir::new("broken-jj-colocated");
+    let repo = temp.path();
+    run_jj(repo, &["git", "init", "--colocate"]).await;
+    std::fs::write(repo.join("file.txt"), "base\n").unwrap();
+    run_jj(repo, &["commit", "-m", "base"]).await;
+
+    // Corrupt jj repo config so `jj root` fails with a config error (not "no jj repo").
+    std::fs::write(repo.join(".jj/repo/config.toml"), "[[[not valid toml\n").unwrap();
+
+    let err = get_vcs_diff(repo, &VcsDiffSpec::WorkingCopy, None)
+        .await
+        .expect_err("broken colocated jj repo must propagate jj error");
+    match err {
+        pt_fleet::FleetError::CommandFailed { command, .. } => {
+            assert!(
+                command.starts_with("jj "),
+                "expected jj command failure, got: {command}"
+            );
+        }
+        other => panic!("expected FleetError::CommandFailed from jj, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn git_sha256_repo_supports_unborn_root_live_and_remote_diffs() {
+    const SHA256_EMPTY_TREE: &str =
+        "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+    let temp = TempDir::new("git-sha256");
+    let repo = temp.path();
+    git_fixture(repo, &["init", "--object-format=sha256", "-b", "main"]);
+
+    // Unborn HEAD working-copy diff.
+    std::fs::write(repo.join("a.txt"), "first\n").unwrap();
+    let unborn = get_vcs_diff(repo, &VcsDiffSpec::WorkingCopy, None)
+        .await
+        .expect("unborn SHA-256 working copy diff");
+    assert_eq!(
+        unborn.snapshot.resolved_from_commit.as_deref(),
+        Some(SHA256_EMPTY_TREE)
+    );
+    assert_eq!(find_file(&unborn, "a.txt").status, DiffFileStatus::Added);
+
+    git_fixture(repo, &["add", "a.txt"]);
+    git_fixture(repo, &["commit", "-m", "root"]);
+
+    // Root commit diff.
+    let root = get_vcs_diff(
+        repo,
+        &VcsDiffSpec::Revision { rev: "HEAD".into() },
+        None,
+    )
+    .await
+    .expect("root commit SHA-256 diff");
+    assert_eq!(
+        root.snapshot.resolved_from_commit.as_deref(),
+        Some(SHA256_EMPTY_TREE)
+    );
+    assert_eq!(find_file(&root, "a.txt").status, DiffFileStatus::Added);
+
+    // Live local and remote working-copy diff + vcs_file_lines.
+    std::fs::write(repo.join("a.txt"), "first\nsecond\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "added\n").unwrap();
+    let local = get_vcs_diff(repo, &VcsDiffSpec::WorkingCopy, None)
+        .await
+        .expect("local SHA-256 live diff");
+    assert_eq!(local.files.len(), 2);
+    assert_eq!(
+        local.snapshot.live_tree.as_deref().map(str::len),
+        Some(64),
+        "expected 64-char SHA-256 live_tree"
+    );
+
+    let remote = loopback_provider();
+    let ssh = remote
+        .vcs_diff(repo.to_str().unwrap(), None, &VcsDiffSpec::WorkingCopy, None)
+        .await
+        .expect("remote SHA-256 live diff");
+    assert_eq!(local.files, ssh.files);
+    assert_eq!(ssh.snapshot.live_tree, local.snapshot.live_tree);
+
+    let lines = vcs_file_lines(repo, &local.snapshot, VcsDiffSide::New, "a.txt", 2, 2)
+        .await
+        .expect("SHA-256 live file lines");
+    assert_eq!(lines.lines, ["second"]);
+}

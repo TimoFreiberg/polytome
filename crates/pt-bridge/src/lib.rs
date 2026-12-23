@@ -1026,6 +1026,8 @@ pub struct VcsDiffDocument {
     pub snapshot: VcsSnapshot,
     #[serde(default)]
     pub snapshot_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
     pub files: Vec<VcsDiffFile>,
 }
 
