@@ -1,17 +1,16 @@
+import { SandboxFrame } from "./SandboxFrame";
 import {
   For,
   Show,
   createSignal,
   createMemo,
   createEffect,
-  createResource,
   onCleanup,
   onMount,
   type JSX,
 } from "solid-js";
 import { render } from "solid-js/web";
 import {
-  AlertCircle,
   ArrowDown,
   Check,
   ChevronDown,
@@ -45,7 +44,7 @@ import {
   type LightboxImage,
 } from "./ImageLightbox";
 import { openExternalUrl } from "./transport";
-import { linkifyTranscriptElement } from "./links";
+import { fileUriCandidate, linkifyTranscriptElement } from "./links";
 import { writeClipboard } from "./model";
 export { writeClipboard };
 
@@ -221,16 +220,10 @@ const MARKDOWN_SANITIZE_CONFIG = {
   ],
   ALLOWED_ATTR: ["href", "title", "start", "class"],
   ALLOW_DATA_ATTR: false,
-  ALLOWED_URI_REGEXP: /^https?:\/\//i,
+  ALLOWED_URI_REGEXP: /^(?:https?|file):\/\//i,
 };
 
 const TAIL_HIGHLIGHT_MIN_INTERVAL_MS = 120;
-const EMBED_NARROW_QUERY = "(max-width: 900px)";
-const EMBED_MAX_HEIGHT_NARROW = 450;
-const EMBED_MAX_HEIGHT_WIDE = 800;
-const EMBED_MIN_HEIGHT = 32;
-const EMBED_INITIAL_HEIGHT = 120;
-
 export type OpenArtifactTicketFn = (
   path: string,
 ) => Promise<ArtifactSandboxTicket>;
@@ -239,8 +232,8 @@ type MarkdownBlock =
   | { kind: "html"; html: string }
   | { kind: "embed"; src: string; title?: string };
 
-const AGENT_EMBED_RE =
-  /<agent-embed\b([^>]*?)(?:\/>|>(?:(?:(?!<agent-embed\b)[\s\S])*?<\/agent-embed>)?)/gi;
+const EMBED_SCAN_RE =
+  /<!--[\s\S]*?-->|<pre\b[^>]*>[\s\S]*?<\/pre>|<code\b[^>]*>[\s\S]*?<\/code>|<agent-embed\b((?:[^>"']|"[^"]*"|'[^']*')*?)(?:\/>|>(?:(?:(?!<agent-embed\b)[\s\S])*?<\/agent-embed>)?)/gi;
 const HTML_ATTR_RE =
   /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
 
@@ -278,7 +271,7 @@ function parseEmbedAttributes(attrSource: string): {
 function validateEmbedSrc(src: string): string | null {
   const trimmed = src.trim();
   if (!trimmed) return "Missing embed source path";
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+  if (!trimmed.startsWith("file:///") && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
     return "Only local workspace or scratch artifact paths are supported";
   }
   return null;
@@ -288,7 +281,16 @@ function sanitizeMarkdownHtml(rawHtml: string): string {
   return DOMPurify.sanitize(rawHtml, MARKDOWN_SANITIZE_CONFIG);
 }
 
-function lexMarkdownBlocks(text: string): MarkdownBlock[] {
+function lexMarkdownBlocks(
+  text: string,
+  streaming = false,
+  allowEmbeds = false,
+): MarkdownBlock[] {
+  if (allowEmbeds && streaming)
+    text = text.replace(
+      /<agent-embed\b(?:[^>"']|"[^"]*"|'[^']*')*(?:"[^"]*|'[^']*)?$/i,
+      "",
+    );
   if (!text) return [];
   const tokens = marked.lexer(text);
   const links = tokens.links;
@@ -298,20 +300,21 @@ function lexMarkdownBlocks(text: string): MarkdownBlock[] {
     const single = Object.assign([tok], { links }) as typeof tokens;
     const rawHtml = marked.parser(single);
     if (!rawHtml) continue;
-    if (!/<agent-embed\b/i.test(rawHtml)) {
+    if (!allowEmbeds || !/<agent-embed\b/i.test(rawHtml)) {
       const clean = sanitizeMarkdownHtml(rawHtml);
       if (clean.trim()) out.push({ kind: "html", html: clean });
       continue;
     }
-    AGENT_EMBED_RE.lastIndex = 0;
+    EMBED_SCAN_RE.lastIndex = 0;
     let lastIndex = 0;
     let match: RegExpExecArray | null;
-    while ((match = AGENT_EMBED_RE.exec(rawHtml)) !== null) {
+    while ((match = EMBED_SCAN_RE.exec(rawHtml)) !== null) {
+      if (match[1] === undefined) continue;
       if (match.index > lastIndex) {
         const before = sanitizeMarkdownHtml(rawHtml.slice(lastIndex, match.index));
         if (before.trim()) out.push({ kind: "html", html: before });
       }
-      const parsed = parseEmbedAttributes(match[1] ?? "");
+      const parsed = parseEmbedAttributes(match[1]);
       out.push({ kind: "embed", src: parsed.src, title: parsed.title });
       lastIndex = match.index + match[0].length;
     }
@@ -324,44 +327,14 @@ function lexMarkdownBlocks(text: string): MarkdownBlock[] {
 }
 
 function AgentEmbed(p: {
+  sessionKey?: string;
+  onOpenFileLink?: (candidate: string) => void;
   src: string;
   title?: string;
   openArtifactTicket?: OpenArtifactTicketFn;
+  revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenInSidebar?: (src: string) => void;
 }) {
-  let frameEl: HTMLIFrameElement | undefined;
-  const [reloadSeq, setReloadSeq] = createSignal(0);
-  const [rawHeight, setRawHeight] = createSignal<number | null>(null);
-  const [isNarrow, setIsNarrow] = createSignal(
-    typeof window !== "undefined" &&
-      (window.innerWidth <= 900 || !!window.matchMedia?.(EMBED_NARROW_QUERY).matches),
-  );
-
-  onMount(() => {
-    const syncNarrow = () => {
-      setIsNarrow(
-        window.innerWidth <= 900 ||
-          !!window.matchMedia?.(EMBED_NARROW_QUERY).matches,
-      );
-    };
-    const mql = window.matchMedia?.(EMBED_NARROW_QUERY);
-    mql?.addEventListener?.("change", syncNarrow);
-    window.addEventListener("resize", syncNarrow, { passive: true });
-    onCleanup(() => {
-      mql?.removeEventListener?.("change", syncNarrow);
-      window.removeEventListener("resize", syncNarrow);
-    });
-  });
-
-  const maxHeight = () =>
-    isNarrow() ? EMBED_MAX_HEIGHT_NARROW : EMBED_MAX_HEIGHT_WIDE;
-
-  const frameHeight = () => {
-    const h = rawHeight();
-    if (h === null) return Math.min(EMBED_INITIAL_HEIGHT, maxHeight());
-    return Math.max(EMBED_MIN_HEIGHT, Math.min(h, maxHeight()));
-  };
-
   const displayLabel = () => {
     if (p.title) return p.title;
     const trimmed = p.src.trim();
@@ -369,62 +342,12 @@ function AgentEmbed(p: {
     return trimmed.split("/").at(-1) || trimmed;
   };
 
-  const [ticket] = createResource(
-    () => ({ src: p.src.trim(), seq: reloadSeq() }),
-    async ({ src }) => {
-      const validationError = validateEmbedSrc(src);
-      if (validationError) {
-        throw new Error(validationError);
-      }
-      if (!p.openArtifactTicket) {
-        throw new Error("Artifact embeds are unavailable in this view");
-      }
-      const t = await p.openArtifactTicket(src);
-      const u = new URL(t.sandbox_url);
-      if (
-        u.origin === location.origin ||
-        !(
-          (u.protocol === "http:" && u.hostname === "127.0.0.1") ||
-          (u.protocol === "pt-sandbox:" && u.hostname === "localhost")
-        )
-      ) {
-        throw new Error("Unisolated artifact refused");
-      }
-      return t;
-    },
-  );
-
-  onMount(() => {
-    const onMessage = (e: MessageEvent) => {
-      if (!frameEl || e.source !== frameEl.contentWindow) return;
-      const curTicket = ticket();
-      if (!curTicket) return;
-      const d = e.data;
-      if (
-        !d ||
-        typeof d !== "object" ||
-        d.kind !== "pt_sandbox_resize" ||
-        typeof d.frame_nonce !== "string" ||
-        d.frame_nonce !== curTicket.frame_nonce
-      ) {
-        return;
-      }
-      const nextHeight = Number(d.height);
-      if (!Number.isFinite(nextHeight) || nextHeight < 0) return;
-      setRawHeight(Math.ceil(nextHeight));
-    };
-    window.addEventListener("message", onMessage);
-    onCleanup(() => window.removeEventListener("message", onMessage));
-  });
-
-  const errorMessage = () => {
-    const err = ticket.error;
-    if (!err) return "";
-    if (err instanceof Error) return err.message;
-    return String(err);
-  };
-
-  const canRetry = () => !validateEmbedSrc(p.src) && !!p.openArtifactTicket;
+  async function openTicket() {
+    const error = validateEmbedSrc(p.src);
+    if (error) throw Error(error);
+    if (!p.openArtifactTicket) throw Error("Artifact embeds are unavailable in this view");
+    return p.openArtifactTicket(p.src.trim());
+  }
 
   return (
     <div
@@ -442,88 +365,29 @@ function AgentEmbed(p: {
             type="button"
             class="agent-embed-expand"
             data-embed-open-sidebar
-            title="Open in sidebar"
-            aria-label="Open in sidebar"
+            title="Open in pane"
+            aria-label="Open in pane"
             onClick={(ev) => {
               ev.preventDefault();
               ev.stopPropagation();
-              p.onOpenInSidebar?.(p.src.trim());
+              p.onOpenInSidebar?.(fileUriCandidate(p.src.trim()) ?? p.src.trim());
             }}
           >
             <PanelRightOpen />
-            <span>Open in sidebar</span>
+            <span>Open in pane</span>
           </button>
         </Show>
       </div>
       <div class="agent-embed-body">
-        <Show
-          when={!ticket.error}
-          fallback={
-            <div
-              class="agent-embed-error"
-              data-agent-embed-error
-              role="alert"
-            >
-              <AlertCircle class="agent-embed-error-icon" />
-              <div class="agent-embed-error-copy">
-                <div class="agent-embed-error-title">
-                  Couldn&apos;t load embedded widget
-                </div>
-                <div class="agent-embed-error-detail">{errorMessage()}</div>
-              </div>
-              <Show when={canRetry()}>
-                <button
-                  type="button"
-                  class="agent-embed-retry"
-                  data-embed-retry
-                  onClick={() => {
-                    setRawHeight(null);
-                    setReloadSeq((n) => n + 1);
-                  }}
-                >
-                  Retry
-                </button>
-              </Show>
-            </div>
-          }
-        >
-          <Show
-            when={ticket()}
-            fallback={
-              <div class="agent-embed-loading" data-agent-embed-loading>
-                <LoaderCircle class="spin" />
-                <span>Loading widget…</span>
-              </div>
-            }
-          >
-            {(t) => (
-              <iframe
-                ref={frameEl}
-                class="agent-embed-frame"
-                title={displayLabel()}
-                sandbox="allow-scripts"
-                referrerpolicy="no-referrer"
-                data-agent-embed-frame
-                data-nonce={t().frame_nonce}
-                data-embed-height={String(frameHeight())}
-                style={{ height: `${frameHeight()}px` }}
-                src={t().sandbox_url}
-                onLoad={() => {
-                  if (document.body.classList.contains("pointing")) {
-                    frameEl?.contentWindow?.postMessage(
-                      {
-                        kind: "pt_point_mode",
-                        enabled: true,
-                        frame_nonce: t().frame_nonce,
-                      },
-                      "*",
-                    );
-                  }
-                }}
-              />
-            )}
-          </Show>
-        </Show>
+        <SandboxFrame
+          inline
+          path={p.src}
+          title={displayLabel()}
+          sessionKey={p.sessionKey ?? ""}
+          openTicket={openTicket}
+          revokeTicket={p.revokeArtifactTicket}
+          onOpenFile={p.onOpenFileLink}
+        />
       </div>
     </div>
   );
@@ -622,10 +486,12 @@ function highlightBlockCodeElements(blockEl: HTMLElement) {
 }
 
 export function Markdown(p: {
+  sessionKey?: string;
   text: string;
   streaming?: boolean;
   onOpenFileLink?: (candidate: string) => void;
   openArtifactTicket?: OpenArtifactTicketFn;
+  revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenEmbedInSidebar?: (src: string) => void;
 }) {
   let root!: HTMLDivElement;
@@ -646,7 +512,9 @@ export function Markdown(p: {
   const blocks: RenderedBlock[] = [];
   let lastTailHighlightAt = 0;
   let tailHighlightTimer: number | undefined;
-  const parsedBlocks = createMemo(() => lexMarkdownBlocks(p.text));
+  const parsedBlocks = createMemo(() =>
+    lexMarkdownBlocks(p.text, p.streaming, Boolean(p.openArtifactTicket)),
+  );
 
   function clearTailHighlightTimer() {
     if (tailHighlightTimer !== undefined) {
@@ -823,9 +691,12 @@ export function Markdown(p: {
         const dispose = render(
           () => (
             <AgentEmbed
+              sessionKey={p.sessionKey}
+              onOpenFileLink={p.onOpenFileLink}
               src={next.src}
               title={next.title}
               openArtifactTicket={p.openArtifactTicket}
+              revokeArtifactTicket={p.revokeArtifactTicket}
               onOpenInSidebar={p.onOpenEmbedInSidebar}
             />
           ),
@@ -969,11 +840,13 @@ function isDocumentHidden(): boolean {
 }
 
 function SmoothMarkdown(p: {
+  sessionKey?: string;
   text: () => string;
   live: () => boolean;
   animateInitial?: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
   openArtifactTicket?: OpenArtifactTicketFn;
+  revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenEmbedInSidebar?: (src: string) => void;
 }) {
   const initial = p.text();
@@ -1094,8 +967,10 @@ function SmoothMarkdown(p: {
     <Markdown
       text={displayed()}
       streaming={p.live()}
+      sessionKey={p.sessionKey}
       onOpenFileLink={p.onOpenFileLink}
       openArtifactTicket={p.openArtifactTicket}
+      revokeArtifactTicket={p.revokeArtifactTicket}
       onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
     />
   );
@@ -1909,6 +1784,7 @@ function TurnView(p: {
   animateLiveMounts: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
   openArtifactTicket?: OpenArtifactTicketFn;
+  revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenEmbedInSidebar?: (src: string) => void;
   onViewWorkingCopyDiff?: (req: {
     paths: string[];
@@ -2234,8 +2110,10 @@ function TurnView(p: {
                   text={
                     p.t().pre_answer_prose[Number(itemKey.slice(6))] || ""
                   }
+                  sessionKey={p.sessionKey}
                   onOpenFileLink={p.onOpenFileLink}
                   openArtifactTicket={p.openArtifactTicket}
+                  revokeArtifactTicket={p.revokeArtifactTicket}
                   onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                 />
               ) : (
@@ -2284,8 +2162,10 @@ function TurnView(p: {
                   text={() => p.t().pre_answer_prose[idx] || ""}
                   live={inProg}
                   animateInitial={p.animateLiveMounts}
+                  sessionKey={p.sessionKey}
                   onOpenFileLink={p.onOpenFileLink}
                   openArtifactTicket={p.openArtifactTicket}
+                  revokeArtifactTicket={p.revokeArtifactTicket}
                   onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                 />
               )}
@@ -2301,8 +2181,10 @@ function TurnView(p: {
                 text={text}
                 live={inProg}
                 animateInitial={p.animateLiveMounts}
+                sessionKey={p.sessionKey}
                 onOpenFileLink={p.onOpenFileLink}
                 openArtifactTicket={p.openArtifactTicket}
+                revokeArtifactTicket={p.revokeArtifactTicket}
                 onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
               />
             </div>
@@ -2424,6 +2306,7 @@ export function Transcript(p: {
     promptId?: string;
   }) => Promise<void> | void;
   openArtifactTicket?: OpenArtifactTicketFn;
+  revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenEmbedInSidebar?: (src: string) => void;
   onViewWorkingCopyDiff?: (req: {
     paths: string[];
@@ -3486,6 +3369,7 @@ export function Transcript(p: {
                         }
                         onViewWorkingCopyDiff={p.onViewWorkingCopyDiff}
                         openArtifactTicket={p.openArtifactTicket}
+                        revokeArtifactTicket={p.revokeArtifactTicket}
                         onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                         rewind={p.rewind}
                       />

@@ -135,7 +135,7 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
 <html lang="en">
 <head><meta charset="utf-8" /><title>Tall Widget</title></head>
 <body>
-  <div id="tall-box" style="height: 1200px; color: #ddd;">Tall content</div>
+  <div id="tall-box" style="height: 2800px; color: #ddd;">Tall content</div>
 </body>
 </html>
 `,
@@ -185,6 +185,10 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
       "",
       '<agent-embed src="widget.html" title="Live Metrics" onclick="window.__ptEmbedXss = \'attr\'"><script>window.__ptEmbedXss = "inner";</script></agent-embed>',
       "",
+      '<!-- <agent-embed src="widget.html" /> -->',
+      "",
+      '<pre><code><agent-embed src="widget.html" /></code></pre>',
+      "",
       "Inline code `<agent-embed src=\"widget.html\" />` stays text.",
       "",
       "```html",
@@ -215,7 +219,7 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
     // Sandboxed cross-origin iframe loaded via open_artifact_ticket
     const embedIframe = embeds.first().locator("iframe[data-agent-embed-frame]");
     await expect(embedIframe).toBeVisible({ timeout: 15_000 });
-    await expect(embedIframe).toHaveAttribute("sandbox", "allow-scripts");
+    await expect(embedIframe).toHaveAttribute("sandbox", "allow-scripts allow-forms");
     await expect(embedIframe).toHaveAttribute("referrerpolicy", "no-referrer");
     const embedSrc = await embedIframe.getAttribute("src");
     expect(embedSrc).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/sandbox\/[^/]+\/index\.html$/);
@@ -244,6 +248,8 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
       .toBeGreaterThanOrEqual(210);
     const initialHeight = Number(await embedIframe.getAttribute("data-embed-height"));
     expect(initialHeight).toBeLessThanOrEqual(250);
+
+    await expect(frame.locator("html")).toHaveCSS("overflow", "hidden");
 
     // Dynamic expansion triggers ResizeObserver -> ~420px
     await frame.locator("#grow-btn").click();
@@ -302,12 +308,14 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
     const tallIframe = tallEmbed.locator("iframe[data-agent-embed-frame]");
     await expect(tallIframe).toBeVisible({ timeout: 20_000 });
 
-    // Wide viewport (1340px) caps tall widget at 800px
+    // Wide viewport (1340px) caps tall widget (2800px) at 2400px with internal scroll
     await expect
       .poll(async () => Number(await tallIframe.getAttribute("data-embed-height")), {
         timeout: 10_000,
       })
-      .toBe(800);
+      .toBe(2400);
+
+    await expect(tallEmbed.frameLocator("iframe").locator("html")).toHaveCSS("overflow", "auto");
 
     // Missing file and path traversal show clean error fallbacks
     const missingEmbed = page.locator(
@@ -338,13 +346,13 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
       timeout: 15_000,
     });
 
-    // Narrow viewport (760x520) caps tall widget at 450px
+    // Narrow viewport (760x520) keeps tall widget capped at 2400px with internal scroll
     await page.setViewportSize({ width: 760, height: 520 });
     await expect
       .poll(async () => Number(await tallIframe.getAttribute("data-embed-height")), {
         timeout: 10_000,
       })
-      .toBe(450);
+      .toBe(2400);
 
     expect(pageErrors).toEqual([]);
   } finally {

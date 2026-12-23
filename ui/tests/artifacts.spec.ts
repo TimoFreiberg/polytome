@@ -116,7 +116,8 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
     fixture.stdin!.write(
       JSON.stringify({
         cmd: "enqueue_prose_turn",
-        prose: "Built the interactive preview in `artifact.html` for review.",
+        prose: "Built the interactive preview in `artifact.html` for review. " +
+          `[Source](file://${repo.files.multiHunk}#L2-L4)`,
       }) + "\n",
     );
     await composer.click();
@@ -125,6 +126,9 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
 
     const htmlLink = page.locator('[data-file-link="artifact.html"]').first();
     await expect(htmlLink).toBeVisible({ timeout: 20_000 });
+
+    await page.locator('[data-file-link$="/src/multi_hunk.ts:2"]').click();
+    await expect(page.locator('[data-file-line="2"]')).toHaveAttribute("data-file-line-active", "true");
 
     // Preserve an unsent draft across artifact inspection
     const draftText = "Follow-up notes on artifact";
@@ -140,7 +144,7 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
 
     const iframeEl = page.locator("iframe[data-artifact-frame]");
     await expect(iframeEl).toBeVisible({ timeout: 15_000 });
-    await expect(iframeEl).toHaveAttribute("sandbox", "allow-scripts");
+    await expect(iframeEl).toHaveAttribute("sandbox", "allow-scripts allow-forms");
     await expect(iframeEl).toHaveAttribute("referrerpolicy", "no-referrer");
     const sandboxSrc = await iframeEl.getAttribute("src");
     expect(sandboxSrc).toBeTruthy();
@@ -157,6 +161,23 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
     await expect(frame.locator("#status")).toHaveText("Count: 0");
     await frame.locator("#action-btn").click();
     await expect(frame.locator("#status")).toHaveText("Count: 1");
+
+    // A disk update should rotate the ticket and restore the old document's scroll.
+    await frame.locator("body").evaluate(body => {
+      body.style.height = "3000px";
+      window.scrollTo(0, 420);
+    });
+    await writeFile(repo.files.artifactHtml, `<!doctype html><!-- <head> -->
+      <html><head data-label="a > b"><meta http-equiv="refresh" content="0;url=about:blank"></head>
+      <body style="height:3000px;background:white">
+      <a style="display:block;margin-top:450px" href="file://${repo.files.multiHunk}#L8-L10">Source lines</a>
+      </body></html>`);
+    await expect(frame.locator("a")).toHaveText("Source lines", { timeout: 15000 });
+    await expect.poll(() => frame.locator("body").evaluate(() => window.scrollY)).toBe(420);
+    await expect(frame.locator("body")).toHaveCSS("color", "rgb(0, 0, 0)");
+    await frame.locator("a").click();
+    await expect(page.locator('[data-file-line="8"]')).toHaveAttribute("data-file-line-active", "true");
+    await htmlLink.click();
 
     // 3. Edit artifact.html on disk + add inline isolation probe -> click Refresh -> updated HTML renders
     const updatedHtml = `<!doctype html>
@@ -397,7 +418,7 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
       const iframe = document.querySelector<HTMLIFrameElement>("iframe[data-artifact-frame]");
       iframe?.contentWindow?.postMessage(
         {
-          kind: "pt_theme",
+          kind: "pt_theme_sync",
           frame_nonce: "forged-wrong-nonce",
           variant: "light",
           vars: { "--background": "#ff0000" },
@@ -440,6 +461,27 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
     expect(Number(await frame.locator("#theme-events").textContent())).toBeGreaterThan(
       eventsAfterLight,
     );
+
+    // A replacement without our bridge gets no credentials, even when it
+    // sends a forged readiness message with its own MessagePort.
+    await page.route("**/sandbox/*/index.html", route => route.fulfill({
+      contentType: "text/html",
+      body: `<body>Waiting<script>
+        const channel = new MessageChannel();
+        channel.port1.onmessage = window.onmessage = e => {
+          if (e.data.frame_nonce) document.body.textContent = "Leaked";
+        };
+        parent.postMessage({kind:"pt_sandbox_ready",frame_nonce:"wrong"},"*",[channel.port2]);
+        window.onload = () => setTimeout(() => {
+          if (!document.body.textContent.startsWith("Leaked")) document.body.textContent = "No nonce";
+        }, 300);
+      </script></body>`,
+    }));
+    await page.locator("[data-artifact-refresh]").click();
+    await expect(frame.locator("body")).toHaveText("No nonce");
+    await frame.locator("body").evaluate(() => location.replace("about:blank"));
+    await expect(page.locator("[data-artifact-viewer]")).toContainText("navigation_blocked");
+    await expect(page.locator("iframe[data-artifact-frame]")).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   } finally {

@@ -1691,6 +1691,9 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inline_embed: Option<bool>,
     },
+    RevokeArtifactTicket {
+        sandbox_url: String,
+    },
     GetJjDiff {
         session_key: SessionKey,
         spec: JjDiffSpec,

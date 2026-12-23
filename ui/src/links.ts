@@ -124,8 +124,20 @@ function trimUrlTrailing(raw: string): { url: string; trailing: string } {
   return { url: raw.slice(0, end), trailing: raw.slice(end) };
 }
 
+// Convert only local URIs. The Rust resolver canonicalizes against the project root.
+export function fileUriCandidate(href: unknown): string | undefined {
+  if (typeof href !== "string") return;
+  const match = /^file:\/\/(\/[^?#]+)(?:#L([1-9]\d*)(?:-L?[1-9]\d*)?)?$/i.exec(href);
+  if (!match) return;
+  try {
+    const path = decodeURIComponent(match[1]);
+    if (path.includes("\0") || path.split("/").includes("..")) return;
+    return match[2] ? path + ":" + match[2] : path;
+  } catch { return; }
+}
+
 const TOKEN_RE =
-  /(https?:\/\/[^\s<>"'`]+)|((?:\/|\.{1,2}\/)?[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*(?::[1-9]\d*(?::[1-9]\d*)?)?)/g;
+  /((?:https?|file):\/\/[^\s<>"'`]+)|((?:\/|\.{1,2}\/)?[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*(?::[1-9]\d*(?::[1-9]\d*)?)?)/g;
 
 function isLeftBoundary(text: string, index: number): boolean {
   if (index === 0) return true;
@@ -158,7 +170,10 @@ function linkifyTextNode(node: Text): boolean {
       if (url.length > 8) {
         if (!frag) frag = document.createDocumentFragment();
         if (start > last) frag.append(document.createTextNode(text.slice(last, start)));
-        frag.append(makeExternalLinkElement(url, url));
+        const file = fileUriCandidate(url);
+        if (file) frag.append(makeFileLinkElement(file, url));
+        else if (url.startsWith("file:")) frag.append(document.createTextNode(url));
+        else frag.append(makeExternalLinkElement(url, url));
         if (trailing) frag.append(document.createTextNode(trailing));
         last = start + full.length;
         changed = true;
@@ -203,7 +218,12 @@ export function linkifyTranscriptElement(root: HTMLElement): void {
   for (const a of Array.from(root.querySelectorAll<HTMLAnchorElement>("a[href]"))) {
     if (a.closest("pre, .code-block, [data-ui-control]")) continue;
     const href = a.getAttribute("href") ?? "";
-    if (/^https?:\/\//i.test(href)) {
+    const file = fileUriCandidate(href);
+    if (file) {
+      a.dataset.fileLink = file;
+      a.classList.add("file-link");
+      a.href = "#";
+    } else if (/^https?:\/\//i.test(href)) {
       a.setAttribute("data-external-url", "true");
       a.classList.add("external-link");
       a.rel = "noopener noreferrer";

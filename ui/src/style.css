@@ -5099,3 +5099,11 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .queued-tray button:hover:not(:disabled) {
   color: var(--fg);
 }
+
+@media (hover: hover) {
+  .agent-embed:not(:hover):not(:focus-within) .agent-embed-expand { opacity: 0; }
+}
+.agent-embed-loading {
+  box-sizing: border-box;
+  background: linear-gradient(110deg, transparent, var(--hover), transparent);
+}

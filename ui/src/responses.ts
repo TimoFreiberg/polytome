@@ -395,6 +395,7 @@ export interface BridgeResponseMap {
   read_local_image: ReadLocalImageResponse;
   read_attachment: ReadAttachmentResponse;
   open_artifact_ticket: ArtifactSandboxTicket;
+  revoke_artifact_ticket: AckResponse;
   get_jj_diff: JjDiffDocument;
   get_jj_file_lines: JjFileLinesResponse;
   list_feedback_artifacts: FeedbackArtifactListResponse;

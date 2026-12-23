@@ -598,7 +598,6 @@ impl Core {
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
             sandbox::SandboxContext {
-                port: inner.sandbox.port(),
                 tickets: inner.sandbox.tickets(),
                 core: Arc::downgrade(&inner),
             },
@@ -4951,6 +4950,10 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             .await?;
             encode(ticket)
         }
+        BridgeRequest::RevokeArtifactTicket { sandbox_url } => {
+            inner.sandbox.revoke_by_url(&sandbox_url);
+            encode(AckResponse::default())
+        }
         BridgeRequest::GetJjDiff {
             session_key,
             spec,
@@ -6238,7 +6241,17 @@ fn resolve_local_artifact(
     data_dir: &Path,
     raw: &str,
 ) -> Result<ResolvedLocalArtifact, RpcError> {
-    let trimmed = raw.trim();
+    let raw = raw.trim();
+    let decoded;
+    let trimmed = if let Some(uri) = raw.strip_prefix("file://") {
+        let path = uri.strip_prefix("localhost/").map_or_else(|| uri.strip_prefix('/'), Some)
+            .ok_or_else(|| artifact_error("invalid_artifact_path", "expected a local file URI"))?;
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        decoded = format!("/{}", sandbox::percent_decode(&path.replace('+', "%2B")));
+        decoded.as_str()
+    } else {
+        raw
+    };
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(artifact_error(
             "invalid_artifact_path",
@@ -6295,10 +6308,13 @@ fn resolve_local_artifact(
     let candidates: Vec<PathBuf> = if raw_path.is_absolute() {
         vec![raw_path.to_path_buf()]
     } else {
-        let mut paths: Vec<_> = root_paths.iter().map(|root| root.join(raw_path)).collect();
+        let mut paths = Vec::new();
         if let (Some(scratch), Ok(relative)) = (&scratch_root, raw_path.strip_prefix("scratch")) {
-            paths.push(scratch.join(relative));
+            if !relative.as_os_str().is_empty() {
+                paths.push(scratch.join(relative));
+            }
         }
+        paths.extend(root_paths.iter().map(|root| root.join(raw_path)));
         paths
     };
     let mut last_error: Option<String> = None;
@@ -6348,6 +6364,84 @@ fn resolve_local_artifact(
     ))
 }
 
+fn shell_path_expr(path: &str) -> String {
+    if path == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", shell_quote(rest))
+    } else {
+        shell_quote(path)
+    }
+}
+
+fn build_remote_artifact_command(
+    sessions_root: &str,
+    session_id: &str,
+    remote_project: &str,
+    candidates: &[String],
+) -> String {
+    let mut script = String::from(
+        "resolve_dir() { (cd -P -- \"$1\" 2>/dev/null && pwd -P); }; \
+         resolve_file() { \
+           if command -v realpath >/dev/null 2>&1; then realpath -- \"$1\" 2>/dev/null && return 0; fi; \
+           if command -v readlink >/dev/null 2>&1; then readlink -f -- \"$1\" 2>/dev/null && return 0; fi; \
+           if command -v python3 >/dev/null 2>&1; then python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' \"$1\" 2>/dev/null && return 0; fi; \
+           return 1; \
+         }; ",
+    );
+    script.push_str(&format!(
+        "sessions_root=$(resolve_dir {}); ",
+        shell_path_expr(sessions_root)
+    ));
+    script.push_str(&format!(
+        "scratch_root=''; \
+         if [ -n \"$sessions_root\" ]; then \
+           expected_scratch=\"$sessions_root\"/{}/scratch; \
+           actual_scratch=$(resolve_dir \"$expected_scratch\"); \
+           if [ -n \"$actual_scratch\" ] && [ \"$actual_scratch\" = \"$expected_scratch\" ] && [ -d \"$actual_scratch\" ]; then \
+             scratch_root=\"$actual_scratch\"; \
+           fi; \
+         fi; ",
+        shell_quote(session_id)
+    ));
+    if remote_project.is_empty() {
+        script.push_str("project_root=''; ");
+    } else {
+        script.push_str(&format!(
+            "project_root=$(resolve_dir {}); ",
+            shell_path_expr(remote_project)
+        ));
+    }
+    script.push_str(
+        "try_candidate() { \
+           cand=\"$1\"; \
+           [ -e \"$cand\" ] || [ -L \"$cand\" ] || return 2; \
+           canon=$(resolve_file \"$cand\") || return 3; \
+           [ -f \"$canon\" ] || return 2; \
+           lower=$(printf '%s\\n' \"$canon\" | tr '[:upper:]' '[:lower:]'); \
+           case \"$lower\" in */credential.json|*/credential.json/*) return 3 ;; esac; \
+           in_scratch=0; in_project=0; \
+           if [ -n \"$scratch_root\" ]; then case \"$canon\" in \"$scratch_root\"/*) in_scratch=1 ;; esac; fi; \
+           if [ -n \"$project_root\" ]; then case \"$canon\" in \"$project_root\"/*) in_project=1 ;; esac; fi; \
+           if [ \"$in_scratch\" -eq 0 ] && [ \"$in_project\" -eq 0 ]; then return 3; fi; \
+           if [ \"$in_scratch\" -eq 0 ] && [ -n \"$sessions_root\" ]; then \
+             case \"$canon\" in \"$sessions_root\"|\"$sessions_root\"/*) return 3 ;; esac; \
+           fi; \
+           cat -- \"$canon\" && exit 0; \
+           return 4; \
+         }; \
+         denied=0; ",
+    );
+    for candidate in candidates {
+        script.push_str(&format!(
+            "try_candidate {}; rc=$?; if [ \"$rc\" -eq 3 ]; then exit 3; fi; ",
+            shell_path_expr(candidate)
+        ));
+    }
+    script.push_str("exit 2");
+    script
+}
+
 async fn read_remote_artifact(
     inner: &Arc<Inner>,
     runtime: &SessionRuntime,
@@ -6357,7 +6451,19 @@ async fn read_remote_artifact(
         .ssh_alias
         .as_ref()
         .ok_or_else(|| rpc_error("invalid_host", "session is not remote"))?;
-    let trimmed = raw.trim();
+    let raw = raw.trim();
+    let decoded;
+    let trimmed = if let Some(uri) = raw.strip_prefix("file://") {
+        let path = uri
+            .strip_prefix("localhost/")
+            .map_or_else(|| uri.strip_prefix('/'), Some)
+            .ok_or_else(|| artifact_error("invalid_artifact_path", "expected a local file URI"))?;
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        decoded = format!("/{}", sandbox::percent_decode(&path.replace('+', "%2B")));
+        decoded.as_str()
+    } else {
+        raw
+    };
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(artifact_error(
             "invalid_artifact_path",
@@ -6372,6 +6478,17 @@ async fn read_remote_artifact(
                 "path traversal is not allowed",
             ));
         }
+        if let Component::Normal(name) = component {
+            if name
+                .to_string_lossy()
+                .eq_ignore_ascii_case("credential.json")
+            {
+                return Err(artifact_error(
+                    "artifact_access_denied",
+                    "credential files are not accessible",
+                ));
+            }
+        }
     }
     let config = ssh_config(inner, alias).await?;
     let data_path = config
@@ -6385,65 +6502,49 @@ async fn read_remote_artifact(
         .project_path
         .trim_end_matches('/')
         .to_string();
-    let allowed_prefixes: Vec<String> = [remote_scratch.clone(), remote_project.clone()]
-        .into_iter()
-        .filter(|prefix| !prefix.is_empty())
-        .collect();
-    let candidates: Vec<String> = if trimmed.starts_with('/') {
-        vec![trimmed.to_string()]
-    } else {
-        let mut candidates = Vec::new();
-        if !remote_scratch.is_empty() {
-            candidates.push(format!("{remote_scratch}/{trimmed}"));
-        }
-        if !remote_project.is_empty() {
-            candidates.push(format!("{remote_project}/{trimmed}"));
-        }
-        candidates
-    };
-    for candidate in candidates {
-        if candidate
-            .split('/')
-            .any(|segment| segment.eq_ignore_ascii_case("credential.json"))
-        {
-            return Err(artifact_error(
-                "artifact_access_denied",
-                "credential files are not accessible",
-            ));
-        }
-        let allowed = allowed_prefixes
-            .iter()
-            .any(|prefix| candidate == *prefix || candidate.starts_with(&format!("{prefix}/")));
-        if !allowed {
-            return Err(artifact_error(
-                "artifact_access_denied",
-                "artifact path is outside allowed roots",
-            ));
-        }
-        let in_scratch =
-            candidate == remote_scratch || candidate.starts_with(&format!("{remote_scratch}/"));
-        if !in_scratch
-            && (candidate == sessions_root || candidate.starts_with(&format!("{sessions_root}/")))
-        {
-            return Err(artifact_error(
-                "artifact_access_denied",
-                "session metadata is not accessible",
-            ));
-        }
-        let command = format!("cat -- {}", shell_quote(&candidate));
-        let output = inner
-            .ssh_runner
-            .run_command(alias, &command)
-            .await
-            .map_err(fleet_error_to_rpc)?;
-        if output.status == Some(0) {
-            return Ok(output.stdout.into_bytes());
-        }
+    let candidates: Vec<String> =
+        if trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/") {
+            vec![trimmed.to_string()]
+        } else {
+            let mut candidates = Vec::new();
+            if let Ok(relative) = raw_path.strip_prefix("scratch") {
+                if !relative.as_os_str().is_empty() {
+                    candidates.push(format!(
+                        "{remote_scratch}/{}",
+                        relative.to_string_lossy()
+                    ));
+                }
+            }
+            if !remote_scratch.is_empty() {
+                candidates.push(format!("{remote_scratch}/{trimmed}"));
+            }
+            if !remote_project.is_empty() {
+                candidates.push(format!("{remote_project}/{trimmed}"));
+            }
+            candidates
+        };
+    let command = build_remote_artifact_command(
+        &sessions_root,
+        &runtime.summary.session_id,
+        &remote_project,
+        &candidates,
+    );
+    let output = inner
+        .ssh_runner
+        .run_command(alias, &command)
+        .await
+        .map_err(fleet_error_to_rpc)?;
+    match output.status {
+        Some(0) => Ok(output.stdout.into_bytes()),
+        Some(3) => Err(artifact_error(
+            "artifact_access_denied",
+            "artifact path is outside allowed roots",
+        )),
+        _ => Err(artifact_error(
+            "artifact_not_found",
+            "remote artifact file not found",
+        )),
     }
-    Err(artifact_error(
-        "artifact_not_found",
-        "remote artifact file not found",
-    ))
 }
 
 fn normalize_surface_http_path(raw: &str) -> Result<String, RpcError> {
@@ -8306,5 +8407,126 @@ mod tests {
         assert_eq!(shell_rpc.code, "shell_env_error");
         assert!(shell_rpc.message.contains("timed out"));
         assert_eq!(shell_rpc.raw, None);
+    }
+
+    #[test]
+    fn resolve_local_artifact_prioritizes_stripped_scratch_before_nested_and_project() {
+        let base = std::env::temp_dir().join(format!("pt-local-art-{}", uuid::Uuid::new_v4()));
+        let state_dir = base.join("state");
+        let data_dir = base.join("data");
+        let session_dir = data_dir.join("sessions-v1/sid-1");
+        let scratch_dir = session_dir.join("scratch");
+        let nested_scratch = scratch_dir.join("scratch");
+        let project_dir = base.join("project");
+        let project_scratch = project_dir.join("scratch");
+        for dir in [&state_dir, &nested_scratch, &project_scratch] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(scratch_dir.join("report.html"), "session-scratch").unwrap();
+        std::fs::write(nested_scratch.join("report.html"), "nested-scratch").unwrap();
+        std::fs::write(project_scratch.join("report.html"), "project-scratch").unwrap();
+
+        let runtime = SessionRuntime {
+            summary: SessionSummary {
+                session_key: "local:sid-1".to_string(),
+                host_id: "local".to_string(),
+                remote_host_label: None,
+                session_id: "sid-1".to_string(),
+                project_path: project_dir.to_string_lossy().into_owned(),
+                project_name: "project".to_string(),
+                title: "Test".to_string(),
+                starred: false,
+                started_at: None,
+                latest_fyi: None,
+                lifecycle: SessionLifecycleState::Live,
+                activity: empty_activity(),
+                warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+                archive_risk: empty_risk(),
+            },
+            session_dir: Some(session_dir),
+            record: None,
+            token: None,
+            ssh_alias: None,
+            artifacts: Vec::new(),
+        };
+
+        let resolved =
+            resolve_local_artifact(&runtime, &state_dir, &data_dir, "scratch/report.html")
+                .expect("should resolve scratch/report.html");
+        assert_eq!(resolved.bytes, b"session-scratch");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_artifact_command_enforces_canonical_symlinks_tilde_and_all_scratch_forms() {
+        use std::os::unix::fs::symlink;
+
+        let fake_home =
+            std::env::temp_dir().join(format!("pt-remote-art-{}", uuid::Uuid::new_v4()));
+        let scratch = fake_home.join(".local/share/polytoken/sessions-v1/sid-1/scratch");
+        let nested_scratch = scratch.join("scratch");
+        let project = fake_home.join("work/project");
+        let outside = fake_home.join("outside");
+        for dir in [&nested_scratch, &project, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(scratch.join("report.html"), "scratch-ok").unwrap();
+        std::fs::write(nested_scratch.join("report.html"), "nested-wrong").unwrap();
+        std::fs::write(project.join("app.html"), "project-ok").unwrap();
+        std::fs::write(outside.join("secret.html"), "TOP-SECRET").unwrap();
+        std::fs::write(project.join("credential.json"), "{}").unwrap();
+        symlink(outside.join("secret.html"), project.join("escape.html")).unwrap();
+
+        let run_sh = |candidates: Vec<String>| {
+            let cmd = build_remote_artifact_command(
+                "~/.local/share/polytoken/sessions-v1",
+                "sid-1",
+                "~/work/project",
+                &candidates,
+            );
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("HOME", &fake_home)
+                .output()
+                .expect("run sh")
+        };
+
+        // Form 1: stripped scratch/report.html wins over nested scratch/scratch/report.html
+        let out = run_sh(vec![
+            "~/.local/share/polytoken/sessions-v1/sid-1/scratch/report.html".into(),
+            "~/.local/share/polytoken/sessions-v1/sid-1/scratch/scratch/report.html".into(),
+            "~/work/project/scratch/report.html".into(),
+        ]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, b"scratch-ok");
+
+        // Form 2: bare relative in project
+        let out = run_sh(vec![
+            "~/.local/share/polytoken/sessions-v1/sid-1/scratch/app.html".into(),
+            "~/work/project/app.html".into(),
+        ]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, b"project-ok");
+
+        // Form 3: absolute canonical path inside scratch
+        let abs_scratch = std::fs::canonicalize(scratch.join("report.html"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let out = run_sh(vec![abs_scratch]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, b"scratch-ok");
+
+        // Symlink escaping project root is denied (exit 3)
+        let out = run_sh(vec!["~/work/project/escape.html".into()]);
+        assert_eq!(out.status.code(), Some(3));
+
+        // credential.json is denied (exit 3)
+        let out = run_sh(vec!["~/work/project/credential.json".into()]);
+        assert_eq!(out.status.code(), Some(3));
+
+        let _ = std::fs::remove_dir_all(&fake_home);
     }
 }

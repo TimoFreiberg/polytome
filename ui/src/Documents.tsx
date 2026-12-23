@@ -1,3 +1,5 @@
+import { fileUriCandidate } from "./links";
+import { SandboxFrame } from "./SandboxFrame";
 import {
   batch,
   createEffect,
@@ -1072,119 +1074,9 @@ function Job(p: DocumentProps) {
   );
 }
 
-type SandboxThemePayload = {
-  variant: "dark" | "light";
-  vars: Record<string, string>;
-};
-
-function readCssVar(styles: CSSStyleDeclaration, ...names: string[]): string {
-  for (const name of names) {
-    const val = styles.getPropertyValue(name).trim();
-    if (val) return val;
-  }
-  return "";
-}
-
-function themeRootOf(anchor: HTMLElement | null | undefined): HTMLElement {
-  return (
-    anchor?.closest<HTMLElement>(".shell") ??
-    document.querySelector<HTMLElement>(".shell") ??
-    anchor ??
-    document.documentElement
-  );
-}
-
-export function readSandboxTheme(
-  anchor: HTMLElement | null | undefined,
-): SandboxThemePayload {
-  const root = themeRootOf(anchor);
-  const s = getComputedStyle(root);
-  const variant: "dark" | "light" =
-    root.dataset.variant === "light" ? "light" : "dark";
-  const light = variant === "light";
-
-  const bg = readCssVar(s, "--bg") || (light ? "#ffffff" : "#0e0f12");
-  const rail = readCssVar(s, "--rail") || (light ? "#f5f5f7" : "#141519");
-  const box = readCssVar(s, "--box") || (light ? "#eeeeee" : "#1b1c21");
-  const statusBg =
-    readCssVar(s, "--status-bg") || (light ? "#e1e1e5" : "#26282f");
-  const fg = readCssVar(s, "--fg") || (light ? "#1e1e1e" : "#dcdcdc");
-  const mut = readCssVar(s, "--mut") || (light ? "#6e6e73" : "#969696");
-  const dim = readCssVar(s, "--dim") || (light ? "#787878" : "#7c7c82");
-  const line = readCssVar(s, "--line") || (light ? "#d0d0d6" : "#34363d");
-  const accent =
-    readCssVar(s, "--accent", "--gold") || (light ? "#0064dc" : "#78c8ff");
-  const link =
-    readCssVar(s, "--link", "--info") || (light ? "#0050c8" : "#64b4ff");
-  const codeFg =
-    readCssVar(s, "--code-inline") || (light ? "#820050" : "#ff8cb4");
-  const success =
-    readCssVar(s, "--success", "--ok") || (light ? "#008200" : "#50dc50");
-  const warning =
-    readCssVar(s, "--warning") || (light ? "#b45a00" : "#ffb432");
-  const error = readCssVar(s, "--error") || (light ? "#b40000" : "#ff6464");
-  const chart4 =
-    readCssVar(s, "--goal-accent", "--syn-number") ||
-    (light ? "#8246c8" : "#c8a0ff");
-  const chart5 =
-    readCssVar(s, "--syn-type", "--monitor-bp") ||
-    (light ? "#0082b4" : "#50c8dc");
-  const chart6 =
-    readCssVar(s, "--code-inline", "--ask-chrome") ||
-    (light ? "#820050" : "#ff8cb4");
-
-  return {
-    variant,
-    vars: {
-      "--background": bg,
-      "--content": bg,
-      "--card": box,
-      "--sidebar": rail,
-      "--card-border": line,
-      "--border": line,
-      "--foreground": fg,
-      "--muted-foreground": mut,
-      "--placeholder": dim,
-      "--code-foreground": codeFg,
-      "--primary": accent,
-      "--primary-foreground": light ? "#ffffff" : bg,
-      "--secondary": statusBg,
-      "--secondary-foreground": fg,
-      "--accent": accent,
-      "--link": link,
-      "--success": success,
-      "--warning": warning,
-      "--error": error,
-      "--chart-1": accent,
-      "--chart-2": success,
-      "--chart-3": warning,
-      "--chart-4": chart4,
-      "--chart-5": chart5,
-      "--chart-6": chart6,
-    },
-  };
-}
-
 function Artifact(
   p: DocumentProps & { relPath?: string; onViewSource?: () => void },
 ) {
-  let viewerEl: HTMLDivElement | undefined;
-  let frameEl: HTMLIFrameElement | undefined;
-  const pushTheme = (explicitNonce?: string) => {
-    const win = frameEl?.contentWindow;
-    const nonce = explicitNonce ?? frameEl?.dataset.nonce;
-    if (!win || !nonce) return;
-    const theme = readSandboxTheme(viewerEl ?? frameEl);
-    win.postMessage(
-      {
-        kind: "pt_theme",
-        frame_nonce: nonce,
-        variant: theme.variant,
-        vars: theme.vars,
-      },
-      "*",
-    );
-  };
   const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
   const attachedFile = () =>
     p.view.attached.artifacts.find((x) => "file:" + x.artifact_key === p.pane.id);
@@ -1194,8 +1086,7 @@ function Artifact(
     );
   const artifactPath = () => p.relPath ?? attachedFile()?.path ?? "";
   const sourceRelPath = () => {
-    if (p.relPath) return p.relPath;
-    const raw = attachedFile()?.path;
+    const raw = fileUriCandidate(artifactPath()) ?? artifactPath();
     if (!raw || !isHtmlRelPath(raw)) return null;
     const projectPath = (
       p.view.header.project_cwd ||
@@ -1215,7 +1106,9 @@ function Artifact(
     const path = artifactPath();
     return path ? `file:${path}` : null;
   };
-  const [ticket, { refetch }] = createResource(targetKey, async () => {
+  const [refresh, setRefresh] = createSignal(0);
+  const refetch = () => setRefresh(n => n + 1);
+  async function openTicket() {
     const s = attachedSurface();
     const path = artifactPath();
     if (!s && !path) throw Error("Artifact unavailable");
@@ -1227,61 +1120,39 @@ function Artifact(
           http_path: s.http_path,
         }
       : { kind: "file" as const, path };
-    const t = await p.client.call({
+    return p.client.call({
       type: "open_artifact_ticket",
       session_key: p.view.session_key,
       target,
       enable_pointing_overlay: true,
     });
-    const u = new URL(t.sandbox_url);
-    if (
-      u.origin === location.origin ||
-      !(
-        (u.protocol === "http:" && u.hostname === "127.0.0.1") ||
-        (u.protocol === "pt-sandbox:" && u.hostname === "localhost")
-      )
-    )
-      throw Error("Unisolated artifact refused");
-    return t;
-  });
-  onMount(() => {
-    const onMessage = (e: MessageEvent) => {
-      if (!frameEl || e.source !== frameEl.contentWindow) return;
-      if (
-        !frameEl.dataset.nonce ||
-        e.data?.frame_nonce !== frameEl.dataset.nonce
-      ) {
-        return;
-      }
-      if (e.data?.kind === "pt_sandbox_ready") {
-        pushTheme(frameEl.dataset.nonce);
-        return;
-      }
-      if (e.data?.kind === "pt_sandbox_scroll") {
-        const key = scrollKey();
-        const top = Number(e.data.top) || 0;
-        savedPaneScroll.set(key, {
-          top,
-          follow: !!e.data.follow,
-        });
-        notifyPaneScroll(key, top);
-      }
-    };
-    window.addEventListener("message", onMessage);
-    let mo: MutationObserver | undefined;
-    if (typeof MutationObserver !== "undefined") {
-      mo = new MutationObserver(() => {
-        pushTheme();
-      });
-      mo.observe(themeRootOf(viewerEl), {
-        attributes: true,
-        attributeFilter: ["style", "data-variant", "data-theme"],
-      });
-    }
-    onCleanup(() => {
-      window.removeEventListener("message", onMessage);
-      mo?.disconnect();
+  }
+  async function openFile(candidate: string) {
+    const res = await p.client.call({
+      type: "resolve_transcript_paths", ...fsTarget(p.client, p.view), candidates: [candidate],
     });
+    if (p.api && res.matches[0]?.best) openResolvedFileLink(res.matches[0], p.api().openFile);
+  }
+  createEffect(() => {
+    const path = sourceRelPath();
+    if (!path) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void p.client.call({ type: "fs_watch_start", ...fsTarget(p.client, p.view), paths: [path] })
+      .then(({ watch_id, stream_name }) => {
+        const close = () => void p.client.call({ type: "fs_watch_stop", watch_id }).catch(() => {});
+        if (disposed) return close();
+        const sub = subscribeStream(stream_name, frame => {
+          const ev = frame.kind === "json" ? frame.data as FsWatchEvent : null;
+          if (frame.kind === "overflow" || ev?.kind === "rescan" || ev?.paths?.includes(path)) {
+            clearTimeout(timer);
+            timer = setTimeout(refetch, 200);
+          }
+        });
+        stop = () => { sub.unsubscribe(); close(); };
+      }).catch(() => {}); // Manual refresh remains available on unsupported hosts.
+    onCleanup(() => { disposed = true; clearTimeout(timer); stop?.(); });
   });
   const canViewSource = () =>
     !!p.onViewSource || (!!sourceRelPath() && !!p.api);
@@ -1298,7 +1169,6 @@ function Artifact(
   return (
     <div
       class="artifact-viewer"
-      ref={viewerEl}
       data-artifact-viewer
       data-artifact-path={artifactPath() || undefined}
     >
@@ -1336,49 +1206,24 @@ function Artifact(
           </button>
         </div>
       </div>
-      <Show
-        when={!ticket.error}
-        fallback={<p class="error fs-notice">{String(ticket.error)}</p>}
-      >
-        <Show when={ticket()}>
-          {(t) => (
-            <iframe
-              ref={frameEl}
-              title={p.pane.title}
-              sandbox="allow-scripts"
-              referrerpolicy="no-referrer"
-              class="fill"
-              data-artifact-frame
-              data-nonce={t().frame_nonce}
-              src={t().sandbox_url}
-              onLoad={() => {
-                pushTheme(t().frame_nonce);
-                const saved = savedPaneScroll.get(scrollKey());
-                if (saved && saved.top > 0) {
-                  frameEl?.contentWindow?.postMessage(
-                    {
-                      kind: "pt_restore_scroll",
-                      frame_nonce: t().frame_nonce,
-                      top: saved.top,
-                    },
-                    "*",
-                  );
-                }
-                if (document.body.classList.contains("pointing")) {
-                  frameEl?.contentWindow?.postMessage(
-                    {
-                      kind: "pt_point_mode",
-                      enabled: true,
-                      frame_nonce: t().frame_nonce,
-                    },
-                    "*",
-                  );
-                }
-              }}
-            />
-          )}
-        </Show>
-      </Show>
+      <SandboxFrame
+        sessionKey={p.view.session_key}
+        path={targetKey() ?? ""}
+        title={p.pane.title}
+        refresh={refresh()}
+        openTicket={openTicket}
+        revokeTicket={(sandbox_url) =>
+          void p.client
+            .call({ type: "revoke_artifact_ticket", sandbox_url })
+            .catch(() => {})
+        }
+        scrollTop={savedPaneScroll.get(scrollKey())?.top}
+        onScroll={(top, follow) => {
+          savedPaneScroll.set(scrollKey(), { top, follow });
+          notifyPaneScroll(scrollKey(), top);
+        }}
+        onOpenFile={candidate => void openFile(candidate).catch(console.warn)}
+      />
     </div>
   );
 }

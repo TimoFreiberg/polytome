@@ -63,14 +63,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     enable(on);
     document.body.classList.toggle("pointing", on);
     hovered?.classList.remove("target");
-    document
-      .querySelectorAll<HTMLIFrameElement>("iframe[data-nonce]")
-      .forEach((f) =>
-        f.contentWindow?.postMessage(
-          { kind: "pt_point_mode", enabled: on, frame_nonce: f.dataset.nonce },
-          "*",
-        ),
-      );
+    window.dispatchEvent(new Event("pt-frame-mode"));
   }
   function element(t: EventTarget | null, allowInteractive = false) {
     if (!(t instanceof HTMLElement || t instanceof SVGElement)) return;
@@ -325,19 +318,11 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       }
     }
   }
-  function msg(e: MessageEvent) {
-    if (!enabled() || e.data?.kind !== "pt_sandbox_point" || hit()) return;
-    const frame = Array.from(
-      document.querySelectorAll<HTMLIFrameElement>("iframe[data-nonce]"),
-    ).find(
-      (f) =>
-        f.contentWindow === e.source &&
-        f.dataset.nonce &&
-        f.dataset.nonce === e.data.frame_nonce,
-    );
-    if (!frame) return;
-    const b = frame.getBoundingClientRect(),
-      data = e.data;
+  function msg(e: Event) {
+    const { frame, data } = (e as CustomEvent).detail;
+    const pointing = data.kind === "pt_sandbox_point";
+    if (hit() || pointing !== enabled()) return;
+    const b = frame.getBoundingClientRect();
     pop(
       {
         ...inspect(frame),
@@ -347,7 +332,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       },
       b.x + (Number(data.rect?.x) || 0),
       b.y + (Number(data.rect?.y) || 0),
-      true,
+      pointing,
     );
   }
   const toggle = () => mode(!enabled());
@@ -356,7 +341,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       refer: () => referSelection(),
     });
     window.addEventListener("keydown", key, true);
-    window.addEventListener("message", msg);
+    window.addEventListener("pt-frame-reference", msg);
     window.addEventListener("pointerdown", blockPointerWhilePointing, true);
     window.addEventListener("mousedown", blockPointerWhilePointing, true);
     window.addEventListener("mousedown", dismissOnOutsideMouseDown, true);
@@ -370,7 +355,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       disposeRefer();
       mode(false);
       window.removeEventListener("keydown", key, true);
-      window.removeEventListener("message", msg);
+      window.removeEventListener("pt-frame-reference", msg);
       window.removeEventListener("pointerdown", blockPointerWhilePointing, true);
       window.removeEventListener("mousedown", blockPointerWhilePointing, true);
       window.removeEventListener("mousedown", dismissOnOutsideMouseDown, true);

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock, Weak};
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
@@ -16,17 +17,23 @@ use pt_bridge::SandboxContentKind;
 
 use crate::core::Inner;
 
-const FILE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'";
+const FILE_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'";
 const PLUGIN_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'";
 
 const BASE_STYLE: &str = "html,body{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:system-ui,-apple-system,sans-serif;line-height:1.5}a{color:var(--link)}pre{white-space:pre-wrap;word-break:break-word;margin:0;padding:12px;background:var(--card);border:1px solid var(--card-border);border-radius:8px;color:var(--foreground);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}h1,h2,h3{line-height:1.25;color:var(--foreground)}code{background:var(--card);color:var(--code-foreground);padding:1px 4px;border-radius:4px}pre code{background:transparent;color:inherit;padding:0;border-radius:0}hr{border:0;border-top:1px solid var(--border)}.image-wrap{display:flex;justify-content:center}img{max-width:100%;height:auto}";
 const EMBED_FLUSH_STYLE: &str = "html,body{margin:0;padding:0;background:transparent;}";
 const EMBED_WRAPPER_STYLE: &str = "html,body{margin:0;padding:0;background:transparent;color:var(--foreground);font-family:system-ui,-apple-system,sans-serif;line-height:1.5}a{color:var(--link)}pre{white-space:pre-wrap;word-break:break-word;margin:0;padding:12px;background:var(--card);border:1px solid var(--card-border);border-radius:8px;color:var(--foreground);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}h1,h2,h3{line-height:1.25;color:var(--foreground)}code{background:var(--card);color:var(--code-foreground);padding:1px 4px;border-radius:4px}pre code{background:transparent;color:inherit;padding:0;border-radius:0}hr{border:0;border-top:1px solid var(--border)}.image-wrap{display:flex;justify-content:center}img{max-width:100%;height:auto}";
 
-const THEME_VARS_STYLE: &str = ":root{color-scheme:dark;--background:#0e0f12;--content:#0e0f12;--card:#1b1c21;--sidebar:#141519;--card-border:#34363d;--border:#34363d;--foreground:#dcdcdc;--muted-foreground:#969696;--placeholder:#7c7c82;--code-foreground:#ff8cb4;--primary:#78c8ff;--primary-foreground:#0e0f12;--secondary:#26282f;--secondary-foreground:#dcdcdc;--accent:#78c8ff;--link:#64b4ff;--success:#50dc50;--warning:#ffb432;--error:#ff6464;--chart-1:#78c8ff;--chart-2:#50dc50;--chart-3:#ffb432;--chart-4:#c8a0ff;--chart-5:#50c8dc;--chart-6:#ff8cb4}:root.light{color-scheme:light;--background:#ffffff;--content:#ffffff;--card:#eeeeee;--sidebar:#f5f5f7;--card-border:#d0d0d6;--border:#d0d0d6;--foreground:#1e1e1e;--muted-foreground:#6e6e73;--placeholder:#787878;--code-foreground:#820050;--primary:#0064dc;--primary-foreground:#ffffff;--secondary:#e1e1e5;--secondary-foreground:#1e1e1e;--accent:#0064dc;--link:#0050c8;--success:#008200;--warning:#b45a00;--error:#b40000;--chart-1:#0064dc;--chart-2:#008200;--chart-3:#b45a00;--chart-4:#8246c8;--chart-5:#0082b4;--chart-6:#820050}";
+const THEME_VARS_STYLE: &str = ":root{--background:#0e0f12;--content:#0e0f12;--card:#1b1c21;--sidebar:#141519;--card-border:#34363d;--border:#34363d;--foreground:#dcdcdc;--muted-foreground:#969696;--placeholder:#7c7c82;--code-foreground:#ff8cb4;--primary:#78c8ff;--primary-foreground:#0e0f12;--secondary:#26282f;--secondary-foreground:#dcdcdc;--accent:#78c8ff;--link:#64b4ff;--success:#50dc50;--warning:#ffb432;--error:#ff6464;--chart-1:#78c8ff;--chart-2:#50dc50;--chart-3:#ffb432;--chart-4:#c8a0ff;--chart-5:#50c8dc;--chart-6:#ff8cb4}:root.light{--background:#ffffff;--content:#ffffff;--card:#eeeeee;--sidebar:#f5f5f7;--card-border:#d0d0d6;--border:#d0d0d6;--foreground:#1e1e1e;--muted-foreground:#6e6e73;--placeholder:#787878;--code-foreground:#820050;--primary:#0064dc;--primary-foreground:#ffffff;--secondary:#e1e1e5;--secondary-foreground:#1e1e1e;--accent:#0064dc;--link:#0050c8;--success:#008200;--warning:#b45a00;--error:#b40000;--chart-1:#0064dc;--chart-2:#008200;--chart-3:#b45a00;--chart-4:#8246c8;--chart-5:#0082b4;--chart-6:#820050}";
 
-const THEME_BRIDGE_SCRIPT_TEMPLATE: &str = r##"(function(){
+const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
   var nonce=__NONCE__;
+  const inline=__INLINE__, overlay=__OVERLAY__;
+  const channel=new MessageChannel();
+  const send=(kind,data={})=>parent.postMessage({kind,frame_nonce:nonce,...data},"*");
+  for (const key of ["open","write","writeln"]) {
+    Object.defineProperty(document,key,{value:()=>{},writable:false,configurable:false});
+  }
   var lastSig=null;
   var root=document.documentElement;
   function applyTheme(variant,vars){
@@ -44,7 +51,8 @@ const THEME_BRIDGE_SCRIPT_TEMPLATE: &str = r##"(function(){
       }
     }
     root.classList.toggle("light",isLight);
-    root.style.colorScheme=isLight?"light":"dark";
+    root.classList.toggle("dark",!isLight);
+    if(root.hasAttribute("data-pt-theme")) root.style.colorScheme=isLight?"light":"dark";
     var sig=JSON.stringify({v:isLight?"light":"dark",vars:applied});
     if (sig!==lastSig) {
       lastSig=sig;
@@ -54,20 +62,69 @@ const THEME_BRIDGE_SCRIPT_TEMPLATE: &str = r##"(function(){
       } catch (e) {}
     }
   }
-  window.addEventListener("message",function(ev){
-    var d=ev.data;
-    if (!d || typeof d!=="object" || d.frame_nonce!==nonce) return;
-    if (d.kind==="pt_theme") {
-      applyTheme(d.variant,d.vars);
+  // The transferred port belongs to this document, unlike a navigable WindowProxy.
+  channel.port1.onmessage=({data:d})=>{
+    if (!d || d.frame_nonce!==nonce) return;
+    if (d.kind==="pt_theme_sync") applyTheme(d.variant,d.vars);
+    if (d.kind==="pt_sandbox_cap" && inline) root.style.overflow=d.capped?"auto":"hidden";
+    if (d.kind==="pt_point_mode" && overlay) {
+      enabled=!!d.enabled;
+      if (!enabled) clearHover();
+      root.style.cursor=enabled?"crosshair":"";
     }
+    if (d.kind==="pt_restore_scroll") {
+      const restore=()=>window.scrollTo(0,Number(d.top)||0);
+      if(document.readyState==="complete") requestAnimationFrame(restore);
+      else window.addEventListener("load",()=>requestAnimationFrame(restore),{once:true});
+    }
+  };
+  parent.postMessage({kind:"pt_sandbox_ready",frame_nonce:nonce},"*",[channel.port2]);
+  window.addEventListener("pagehide",()=>{send("pt_sandbox_leaving"); channel.port1.close();});
+  const reportError=error=>send("pt_sandbox_error",{message:String(error).slice(0,1000)});
+  window.addEventListener("error",e=>reportError(e.message));
+  window.addEventListener("unhandledrejection",e=>reportError(e.reason));
+  // connect-src stays closed. Retain the original Blob until its URL is revoked.
+  const blobs=new Map();
+  const createURL=URL.createObjectURL.bind(URL), revokeURL=URL.revokeObjectURL.bind(URL);
+  URL.createObjectURL=value=>{
+    const url=createURL(value);
+    if(value instanceof Blob) blobs.set(url,value);
+    return url;
+  };
+  URL.revokeObjectURL=url=>{blobs.delete(url); revokeURL(url);};
+  document.addEventListener("click",e=>{
+    if(enabled) return;
+    const a=e.composedPath().find(node=>node instanceof HTMLAnchorElement);
+    if(!a) return;
+    const href=a.getAttribute("href")||"";
+    if(href.startsWith("#")) return;
+    e.preventDefault();
+    if(a.hasAttribute("download")) {
+      if(!navigator.userActivation?.isActive || !/^(data:|blob:)/i.test(href)) return;
+      try {
+        let blob=blobs.get(href);
+        if(/^data:/i.test(href) && href.length<=24000000) {
+          const comma=href.indexOf(",");
+          if(comma<0) return;
+          const body=decodeURIComponent(href.slice(comma+1));
+          const bytes=/;base64$/i.test(href.slice(0,comma)) ? Uint8Array.from(atob(body),c=>c.charCodeAt(0)) : body;
+          blob=new Blob([bytes]);
+        }
+        if(blob && blob.size<=16777216) send("pt_sandbox_download",{name:a.download,blob});
+      } catch(err) { reportError(err); }
+    } else if(!e.isTrusted) return;
+    else if(/^file:\/\/\//i.test(href)) send("pt_sandbox_open_file",{href});
+    else if(/^https?:\/\//i.test(href)) send("pt_sandbox_open_url",{href});
+  },true);
+  document.addEventListener("mouseup",e=>{
+    if(enabled || !overlay || !e.isTrusted) return;
+    const sel=getSelection();
+    if(!sel || sel.isCollapsed || !sel.rangeCount) return;
+    const r=sel.getRangeAt(0).getBoundingClientRect();
+    send("pt_sandbox_selection",{text_quote:String(sel).slice(0,20000),selector:pick(e.target),rect:{x:r.x,y:r.y}});
   });
-  try {
-    window.parent.postMessage({kind:"pt_sandbox_ready",frame_nonce:nonce},"*");
-  } catch (e) {}
-})();"##;
-
-const EMBED_RESIZE_SCRIPT_TEMPLATE: &str = r##"(function(){
-  var nonce=__NONCE__;
+  if(inline) {
+  root.style.overflow="hidden";
   var lastHeight=-1;
   var rafId=0;
   function measure(){
@@ -87,34 +144,38 @@ const EMBED_RESIZE_SCRIPT_TEMPLATE: &str = r##"(function(){
     }
     return Math.max(0, h);
   }
+  const samples=[];
+  let cooling=false;
   function report(){
     rafId=0;
     var h=measure();
-    if (h===lastHeight) return;
+    if (h===lastHeight || cooling) return;
+    const now=performance.now();
+    samples.push({h,now});
+    while(samples.length>40 || samples[0].now<now-2000) samples.shift();
+    if(samples.length===40 && new Set(samples.map(s=>s.h)).size<=8) {
+      var stable=Math.max.apply(null,samples.map(s=>s.h));
+      cooling=true;
+      samples.length=0;
+      if(stable!==lastHeight) {
+        lastHeight=stable;
+        send("pt_sandbox_resize",{height:stable});
+      }
+      setTimeout(()=>{cooling=false;schedule();},2000);
+      return;
+    }
     lastHeight=h;
-    try {
-      window.parent.postMessage({kind:"pt_sandbox_resize",frame_nonce:nonce,height:h},"*");
-    } catch (e) {}
+    send("pt_sandbox_resize",{height:h});
   }
   function schedule(){
     if (!rafId) rafId=requestAnimationFrame(report);
   }
-  if (typeof ResizeObserver==="function") {
-    var ro=new ResizeObserver(schedule);
-    if (document.body) ro.observe(document.body);
-    if (document.documentElement) ro.observe(document.documentElement);
-  }
+  const ro=new ResizeObserver(schedule);
+  ro.observe(root);
+  document.addEventListener("DOMContentLoaded",()=>{if(document.body) ro.observe(document.body);});
   window.addEventListener("resize", schedule, {passive:true});
   window.addEventListener("load", schedule);
-  if (document.readyState==="complete" || document.readyState==="interactive") {
-    schedule();
-  } else {
-    document.addEventListener("DOMContentLoaded", schedule);
   }
-})();"##;
-
-const POINT_SCRIPT_TEMPLATE: &str = r##"(function(){
-  var nonce=__NONCE__;
   var enabled=false;
   var hovered=null;
   var style=document.createElement("style");
@@ -133,19 +194,6 @@ const POINT_SCRIPT_TEMPLATE: &str = r##"(function(){
     }
     return parts.join(" > ");
   }
-  window.addEventListener("message", function(ev){
-    var d=ev.data;
-    if (!d || d.frame_nonce!==nonce) return;
-    if (d.kind==="pt_point_mode") {
-      enabled=!!d.enabled;
-      if (!enabled) clearHover();
-      document.documentElement.style.cursor=enabled?"crosshair":"";
-    } else if (d.kind==="pt_restore_scroll") {
-      var y=Number(d.top)||0;
-      window.scrollTo(0,y);
-      requestAnimationFrame(function(){ window.scrollTo(0,y); });
-    }
-  });
   window.addEventListener("scroll", function(){
     var sc=document.scrollingElement||document.documentElement||document.body;
     if (!sc) return;
@@ -155,6 +203,7 @@ const POINT_SCRIPT_TEMPLATE: &str = r##"(function(){
       window.parent.postMessage({kind:"pt_sandbox_scroll",frame_nonce:nonce,top:top,follow:follow},"*");
     } catch (e) {}
   }, {passive:true});
+  if(!overlay) return;
   document.addEventListener("pointerover", function(ev){
     if (!enabled) return;
     var el=ev.target && ev.target.nodeType===1 ? ev.target : null;
@@ -229,9 +278,18 @@ pub(crate) enum FileLayout {
     Image { mime: &'static str },
 }
 
+const TICKET_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_TICKETS: usize = 512;
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredTicket {
+    pub state: TicketState,
+    pub last_accessed: Instant,
+}
+
 pub(crate) struct SandboxState {
     port: u16,
-    tickets: Arc<StdRwLock<HashMap<String, TicketState>>>,
+    tickets: Arc<StdRwLock<HashMap<String, StoredTicket>>>,
 }
 
 impl SandboxState {
@@ -246,21 +304,64 @@ impl SandboxState {
         self.port
     }
 
-    pub(crate) fn tickets(&self) -> Arc<StdRwLock<HashMap<String, TicketState>>> {
+    pub(crate) fn tickets(&self) -> Arc<StdRwLock<HashMap<String, StoredTicket>>> {
         self.tickets.clone()
     }
 
     pub(crate) fn insert(&self, ticket: String, state: TicketState) {
+        self.insert_at(ticket, state, Instant::now());
+    }
+
+    fn insert_at(&self, ticket: String, state: TicketState, now: Instant) {
         if let Ok(mut map) = self.tickets.write() {
-            map.insert(ticket, state);
+            map.retain(|_, entry| now.saturating_duration_since(entry.last_accessed) < TICKET_TTL);
+            while map.len() >= MAX_TICKETS {
+                let oldest = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_accessed)
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(key) => {
+                        map.remove(&key);
+                    }
+                    None => break,
+                }
+            }
+            map.insert(
+                ticket,
+                StoredTicket {
+                    state,
+                    last_accessed: now,
+                },
+            );
         }
     }
+
+    pub(crate) fn revoke(&self, ticket: &str) -> bool {
+        self.tickets
+            .write()
+            .ok()
+            .and_then(|mut map| map.remove(ticket))
+            .is_some()
+    }
+
+    pub(crate) fn revoke_by_url(&self, sandbox_url: &str) -> bool {
+        let Some(ticket) = ticket_id_from_url(sandbox_url) else {
+            return false;
+        };
+        self.revoke(ticket)
+    }
+}
+
+fn ticket_id_from_url(sandbox_url: &str) -> Option<&str> {
+    let (_, after_prefix) = sandbox_url.split_once("/sandbox/")?;
+    let id = after_prefix.split(['/', '?', '#']).next()?;
+    (!id.is_empty()).then_some(id)
 }
 
 #[derive(Clone)]
 pub(crate) struct SandboxContext {
-    pub port: u16,
-    pub tickets: Arc<StdRwLock<HashMap<String, TicketState>>>,
+    pub tickets: Arc<StdRwLock<HashMap<String, StoredTicket>>>,
     pub core: Weak<Inner>,
 }
 
@@ -302,11 +403,19 @@ async fn serve_ticket(
     subpath: String,
     req: Request,
 ) -> Response {
-    let ticket_state = ctx
-        .tickets
-        .read()
-        .ok()
-        .and_then(|map| map.get(&ticket).cloned());
+    let now = Instant::now();
+    let ticket_state = ctx.tickets.write().ok().and_then(|mut map| {
+        let expired = map
+            .get(&ticket)
+            .is_some_and(|entry| now.saturating_duration_since(entry.last_accessed) >= TICKET_TTL);
+        if expired {
+            map.remove(&ticket);
+            return None;
+        }
+        let entry = map.get_mut(&ticket)?;
+        entry.last_accessed = now;
+        Some(entry.state.clone())
+    });
     let Some(ticket_state) = ticket_state else {
         return text_response(StatusCode::NOT_FOUND, "Unknown sandbox ticket", FILE_CSP);
     };
@@ -332,7 +441,6 @@ async fn serve_ticket(
                 *layout,
                 normalized,
                 method == Method::HEAD,
-                ctx.port,
             )
             .await
         }
@@ -353,6 +461,11 @@ fn runtime_response(script: &'static [u8]) -> Response {
 
 fn runtime_path(src: &str) -> Option<&'static str> {
     let url = src.trim().split(['?', '#']).next()?;
+    if let Some(path) = url.strip_prefix("https://www.gstatic.com/antigravity/") {
+        let dir = path.strip_suffix("/tailwindcss.min.js")?;
+        return dir.split('/').all(|segment| !matches!(segment, "" | "." | "..")
+            && segment.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))).then_some(PLAY_PATH);
+    }
     if url == "https://cdn.tailwindcss.com" || url == "https://cdn.tailwindcss.com/" {
         return Some(PLAY_PATH);
     }
@@ -377,48 +490,9 @@ fn matches_version(version: &str, major: &str) -> bool {
         && parts.all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
 }
 
-// Parse only file HTML. Plugin responses and the original source stay untouched.
-fn artifact_html(state: &TicketState, html: &str, head: bool, port: u16) -> Response {
-    use lol_html::{element, rewrite_str, RewriteStrSettings};
-
-    let mut sources = Vec::new();
-    let rewritten = rewrite_str(
-        html,
-        RewriteStrSettings {
-            element_content_handlers: vec![element!("script[src]", |el| {
-                if let Some(path) = el.get_attribute("src").as_deref().and_then(runtime_path) {
-                    el.set_attribute("src", path)?;
-                    // The sandboxed document has an opaque origin.
-                    el.remove_attribute("crossorigin");
-                    if !sources.contains(&path) {
-                        sources.push(path);
-                    }
-                }
-                Ok(())
-            })],
-            ..RewriteStrSettings::default()
-        },
-    );
-    let body = decorate_html(
-        rewritten.as_deref().unwrap_or(html),
-        state.enable_pointing_overlay,
-        state.inline_embed,
-        &state.frame_nonce,
-    );
-    let mut response = html_response(StatusCode::OK, body, head, FILE_CSP);
-    if rewritten.is_ok() && !sources.is_empty() {
-        // Restrict script loading to exact bundled paths on the bound port.
-        let mut scripts = String::from("script-src");
-        for path in sources {
-            scripts.push_str(&format!(" http://127.0.0.1:{port}{path}"));
-        }
-        let csp = FILE_CSP.replace("script-src", &scripts);
-        response.headers_mut().insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&csp).expect("static runtime paths"),
-        );
-    }
-    response
+fn artifact_html(state: &TicketState, html: &str, head: bool) -> Response {
+    let body = decorate_html(html, state.enable_pointing_overlay, state.inline_embed, &state.frame_nonce);
+    html_response(StatusCode::OK, body, head, FILE_CSP)
 }
 
 async fn serve_file(
@@ -427,7 +501,6 @@ async fn serve_file(
     layout: FileLayout,
     subpath: &str,
     head: bool,
-    port: u16,
 ) -> Response {
     if subpath.is_empty() || subpath == "index.html" {
         let bytes = match read_payload(payload).await {
@@ -436,7 +509,7 @@ async fn serve_file(
         };
         let body = match layout {
             FileLayout::Html => {
-                return artifact_html(state, &String::from_utf8_lossy(&bytes), head, port);
+                return artifact_html(state, &String::from_utf8_lossy(&bytes), head);
             }
             FileLayout::Markdown | FileLayout::Text | FileLayout::Image { .. } => {
                 render_wrapper_html(
@@ -470,7 +543,7 @@ async fn serve_file(
             };
             let mime = mime_for_path(&resolved);
             if mime.starts_with("text/html") {
-                return artifact_html(state, &String::from_utf8_lossy(&bytes), head, port);
+                return artifact_html(state, &String::from_utf8_lossy(&bytes), head);
             }
             let content_type = if mime.starts_with("text/")
                 || mime == "application/javascript"
@@ -797,115 +870,60 @@ fn render_wrapper_html(
         BASE_STYLE
     };
     let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{style}</style></head><body>{body}</body></html>"
+        "<!doctype html><html data-pt-theme><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{style}</style></head><body>{body}</body></html>"
     );
     decorate_html(&html, overlay, inline_embed, nonce)
 }
 
 fn decorate_html(html: &str, overlay: bool, inline_embed: bool, nonce: &str) -> String {
-    let mut out = inject_theme_bridge(html, nonce);
+    use lol_html::{element, html_content::ContentType::Html, rewrite_str, RewriteStrSettings};
+    let script = SANDBOX_BRIDGE_SCRIPT
+        .replace("__INLINE__", &inline_embed.to_string())
+        .replace("__OVERLAY__", &overlay.to_string())
+        .replace("__NONCE__", &serde_json::to_string(nonce).unwrap());
+    let mut payload = format!(r#"<style id="__pt_theme_vars">{THEME_VARS_STYLE}</style><script id="__pt_theme_bridge">{script}</script>"#);
     if inline_embed {
-        out = inject_embed_flush_style(&out);
+        payload.push_str(&format!("<style data-pt-embed-reset>{EMBED_FLUSH_STYLE}</style>"));
     }
-    if overlay {
-        out = inject_pointing_script(&out, nonce);
-    }
-    if inline_embed {
-        out = inject_embed_resize_script(&out, nonce);
-    }
-    out
-}
-
-fn find_open_tag_end(lower: &str, tag: &str) -> Option<usize> {
-    let needle = format!("<{tag}");
-    let bytes = lower.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = lower[offset..].find(&needle) {
-        let start = offset + rel;
-        let after = start + needle.len();
-        let boundary_ok = bytes
-            .get(after)
-            .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace());
-        if boundary_ok {
-            if let Some(close_rel) = lower[after..].find('>') {
-                return Some(after + close_rel + 1);
+    let mut injected = false;
+    let result = rewrite_str(html, RewriteStrSettings {
+        element_content_handlers: vec![element!("*", |el| {
+            let tag = el.tag_name();
+            // The first real element after <html> can also start an implicit head.
+            if !injected && tag != "html" {
+                if tag == "head" {
+                    el.prepend(&payload, Html);
+                } else {
+                    el.before(&payload, Html);
+                }
+                injected = true;
             }
-            return None;
-        }
-        offset = after;
+            if tag == "meta" && el.get_attribute("http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh")) {
+                el.set_attribute("http-equiv", "blocked")?;
+            }
+            if el.get_attribute("shadowrootmode").is_some_and(|v| v.eq_ignore_ascii_case("closed")) {
+                el.set_attribute("shadowrootmode", "open")?;
+            }
+            if tag == "script" {
+                if let Some(path) = el.get_attribute("src").as_deref().and_then(runtime_path) {
+                    el.set_attribute("src", path)?;
+                    for attr in ["crossorigin", "integrity", "async", "defer"] {
+                        el.remove_attribute(attr);
+                    }
+                    if path == PLAY_PATH {
+                        el.after("<script>tailwind.config = { darkMode: 'class' };</script>", Html);
+                    }
+                }
+            }
+            Ok(())
+        })],
+        ..RewriteStrSettings::default()
+    });
+    match result {
+        Ok(out) if injected => out,
+        Ok(out) => format!("{payload}{out}"),
+        Err(_) => format!("{payload}<p>Unable to parse artifact HTML.</p>"),
     }
-    None
-}
-
-fn inject_theme_bridge(html: &str, nonce: &str) -> String {
-    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
-    let head_payload = format!(
-        "<style id=\"__pt_theme_vars\">{THEME_VARS_STYLE}</style><script id=\"__pt_theme_bridge\">{}</script>",
-        THEME_BRIDGE_SCRIPT_TEMPLATE.replace("__NONCE__", &nonce_json)
-    );
-    let lower = html.to_ascii_lowercase();
-    if let Some(index) = find_open_tag_end(&lower, "head") {
-        let mut out = String::with_capacity(html.len() + head_payload.len());
-        out.push_str(&html[..index]);
-        out.push_str(&head_payload);
-        out.push_str(&html[index..]);
-        return out;
-    }
-    let wrapped = format!("<head>{head_payload}</head>");
-    if let Some(index) = find_open_tag_end(&lower, "html") {
-        let mut out = String::with_capacity(html.len() + wrapped.len());
-        out.push_str(&html[..index]);
-        out.push_str(&wrapped);
-        out.push_str(&html[index..]);
-        return out;
-    }
-    if let Some(index) = find_open_tag_end(&lower, "!doctype") {
-        let mut out = String::with_capacity(html.len() + head_payload.len());
-        out.push_str(&html[..index]);
-        out.push_str(&head_payload);
-        out.push_str(&html[index..]);
-        return out;
-    }
-    format!("{head_payload}{html}")
-}
-
-fn inject_embed_flush_style(html: &str) -> String {
-    let style_tag = format!("<style data-pt-embed-reset>{EMBED_FLUSH_STYLE}</style>");
-    let lower = html.to_ascii_lowercase();
-    if let Some(insert_at) = find_open_tag_end(&lower, "head") {
-        let mut out = String::with_capacity(html.len() + style_tag.len());
-        out.push_str(&html[..insert_at]);
-        out.push_str(&style_tag);
-        out.push_str(&html[insert_at..]);
-        return out;
-    }
-    format!("{style_tag}{html}")
-}
-
-fn inject_script_before_body_end(html: &str, script_body: &str) -> String {
-    let script = format!("<script>{script_body}</script>");
-    let lower = html.to_ascii_lowercase();
-    if let Some(index) = lower.rfind("</body>") {
-        let mut out = String::with_capacity(html.len() + script.len());
-        out.push_str(&html[..index]);
-        out.push_str(&script);
-        out.push_str(&html[index..]);
-        out
-    } else {
-        format!("{html}{script}")
-    }
-}
-
-fn inject_pointing_script(html: &str, nonce: &str) -> String {
-    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
-    let script_body = POINT_SCRIPT_TEMPLATE.replace("__NONCE__", &nonce_json);
-    inject_script_before_body_end(html, &script_body)
-}
-
-fn inject_embed_resize_script(html: &str, nonce: &str) -> String {
-    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
-    let script_body = EMBED_RESIZE_SCRIPT_TEMPLATE.replace("__NONCE__", &nonce_json);
-    inject_script_before_body_end(html, &script_body)
 }
 
 fn escape_html(text: &str) -> String {
@@ -1147,7 +1165,7 @@ fn parse_query(raw: Option<&str>) -> Vec<(String, String)> {
     .unwrap_or_default()
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -1214,7 +1232,6 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let state = SandboxState::new(port);
         let ctx = SandboxContext {
-            port,
             tickets: state.tickets(),
             core: Weak::new(),
         };
@@ -1291,10 +1308,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_security_headers(response.headers());
-            assert_eq!(
-                response.headers()[header::CONTENT_SECURITY_POLICY],
-                FILE_CSP.replace("script-src", &format!("script-src {base}{path}"))
-            );
+            assert_eq!(response.headers()[header::CONTENT_SECURITY_POLICY], FILE_CSP);
             let body = response.text().await.unwrap();
             assert!(!body.contains(src));
             assert!(body.contains(path));
@@ -1399,7 +1413,7 @@ mod tests {
         assert_eq!(sc_res.status(), StatusCode::OK);
         assert_security_headers(sc_res.headers());
         let sc_body = sc_res.text().await.unwrap();
-        assert!(sc_body.contains("Scratch") && !sc_body.contains("pt_sandbox_point"));
+        assert!(sc_body.contains("Scratch") && sc_body.contains("overlay=false"));
 
         handle.abort();
     }
@@ -1541,9 +1555,27 @@ mod tests {
     }
 
     #[test]
-    fn inject_theme_bridge_places_vars_and_nonce_script_across_html_shapes() {
+    fn bridge_ignores_comments_and_quoted_tag_delimiters() {
+        for prefix in [r#"<!-- <head> --><head>"#, r#"<head data-label="a > b">"#] {
+            let out = decorate_html(&format!("{prefix}</head>"), false, false, "n");
+            assert!(out.starts_with(&format!("{prefix}<style")));
+            assert!(!out.contains("color-scheme:dark"));
+        }
+    }
+
+    #[test]
+    fn hardens_markup_and_rewrites_only_known_tailwind_urls() {
+        let out = decorate_html(r#"<meta http-equiv="Refresh"><template shadowrootmode="closed"></template><script src="https://www.gstatic.com/antigravity/v1/tailwindcss.min.js"></script>"#, false, false, "n");
+        assert!(out.contains("http-equiv=\"blocked\""));
+        assert!(out.contains("shadowrootmode=\"open\""));
+        assert!(out.contains(PLAY_PATH) && out.contains("darkMode: 'class'"));
+        assert_eq!(runtime_path("https://www.gstatic.com.evil/antigravity/v1/tailwindcss.min.js"), None);
+    }
+
+    #[test]
+    fn bridge_places_vars_and_nonce_script_across_html_shapes() {
         let with_head = "<!doctype html><html><head><style>body{background:var(--background)}</style></head><body><header>Hi</header></body></html>";
-        let out = inject_theme_bridge(with_head, "nonce-123");
+        let out = decorate_html(with_head, false, false, "nonce-123");
         let style_pos = out.find("id=\"__pt_theme_vars\"").expect("theme vars style");
         let script_pos = out.find("id=\"__pt_theme_bridge\"").expect("theme bridge script");
         let author_style_pos = out.find("body{background:var(--background)}").expect("author style");
@@ -1556,13 +1588,13 @@ mod tests {
 
         // Must not mistake <header> for <head>
         let with_header_only = "<html><body><header>Banner</header><p>Body</p></body></html>";
-        let out_header = inject_theme_bridge(with_header_only, "n2");
-        assert!(out_header.starts_with("<html><head><style id=\"__pt_theme_vars\""));
+        let out_header = decorate_html(with_header_only, false, false, "n2");
+        assert!(out_header.starts_with("<html><style id=\"__pt_theme_vars\""));
         assert!(out_header.contains("<header>Banner</header>"));
 
         // Bare fragment without <html> or <head>
         let fragment = "<div>Fragment</div>";
-        let out_frag = inject_theme_bridge(fragment, "n3");
+        let out_frag = decorate_html(fragment, false, false, "n3");
         assert!(out_frag.starts_with("<style id=\"__pt_theme_vars\""));
         assert!(out_frag.ends_with("<div>Fragment</div>"));
     }
@@ -1580,7 +1612,7 @@ mod tests {
         assert!(html.contains("id=\"__pt_theme_bridge\""));
         assert!(html.contains("var(--background)"));
         assert!(html.contains("<h1>Title</h1>"));
-        assert!(!html.contains("pt_sandbox_point"));
+        assert!(html.contains("overlay=false"));
     }
 
     #[tokio::test]
@@ -1648,7 +1680,58 @@ mod tests {
             .await
             .unwrap();
         assert!(!normal_body.contains("data-pt-embed-reset"));
-        assert!(!normal_body.contains("pt_sandbox_resize"));
+        assert!(normal_body.contains("inline=false"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tickets_revoke_expire_and_stay_bounded() {
+        let (base, state, handle) = spawn_test_sandbox().await;
+        let mk = |html: &str| TicketState {
+            frame_nonce: "n".into(),
+            enable_pointing_overlay: false,
+            inline_embed: false,
+            target: TicketTarget::File {
+                payload: FilePayload::InMemory {
+                    bytes: html.as_bytes().to_vec(),
+                },
+                layout: FileLayout::Html,
+            },
+        };
+
+        // Revocation by URL removes ticket immediately
+        state.insert("t-revoke".into(), mk("<p>live</p>"));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{base}/sandbox/t-revoke/index.html");
+        assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::OK);
+        assert!(state.revoke_by_url(&url));
+        assert!(!state.revoke_by_url(&url));
+        assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        // Abandoned tickets expire after TICKET_TTL
+        let stale = Instant::now() - TICKET_TTL - Duration::from_secs(1);
+        state.insert_at("t-expired".into(), mk("<p>old</p>"), stale);
+        let exp_url = format!("{base}/sandbox/t-expired/index.html");
+        assert_eq!(
+            client.get(&exp_url).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Hard cap evicts oldest entries so ticket map stays bounded
+        let base_time = Instant::now();
+        for i in 0..(MAX_TICKETS + 5) {
+            state.insert_at(
+                format!("t-{i}"),
+                mk("<p>bounded</p>"),
+                base_time + Duration::from_millis(i as u64),
+            );
+        }
+        let tickets = state.tickets();
+        let map = tickets.read().unwrap();
+        assert_eq!(map.len(), MAX_TICKETS);
+        assert!(!map.contains_key("t-0"));
+        assert!(map.contains_key(&format!("t-{}", MAX_TICKETS + 4)));
 
         handle.abort();
     }

@@ -566,6 +566,11 @@ export function SessionPane(p: {
                     inline_embed: true,
                   })
                 }
+                revokeArtifactTicket={(sandbox_url) =>
+                  void c
+                    .call({ type: "revoke_artifact_ticket", sandbox_url })
+                    .catch(() => {})
+                }
                 onOpenEmbedInSidebar={(src) => {
                   p.api().openFile(src);
                 }}

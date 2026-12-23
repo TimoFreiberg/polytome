@@ -483,7 +483,7 @@ async fn artifact_ticket_isolation_security_and_plugin_proxy() {
             .expect("ascii"),
         "no-store"
     );
-    let strict_csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'";
+    let strict_csp = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'";
     assert_eq!(
         response
             .headers()
@@ -550,7 +550,7 @@ async fn artifact_ticket_isolation_security_and_plugin_proxy() {
     assert!(notes_body.contains("Notes"));
     assert!(notes_body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!notes_body.contains("<script>alert(1)</script>"));
-    assert!(!notes_body.contains("pt_sandbox_point"));
+    assert!(notes_body.contains("overlay=false"));
 
     // Mermaid wrapper with pointing overlay enabled.
     let mermaid_ticket = expect_ok(

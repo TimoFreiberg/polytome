@@ -930,6 +930,10 @@ export type BridgeRequest =
       inline_embed?: boolean;
     }
   | {
+      type: "revoke_artifact_ticket";
+      sandbox_url: string;
+    }
+  | {
       type: "get_jj_diff";
       session_key: SessionKey;
       spec: JjDiffSpec;
