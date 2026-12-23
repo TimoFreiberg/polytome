@@ -1358,30 +1358,7 @@ impl DaemonClient {
             None => json!({}),
         };
         let value = self.post_value("/compact", Some(&body)).await?;
-        if value.get("compaction_id").is_some() {
-            let accepted: pt_wire::CompactAccepted = serde_json::from_value(value).map_err(
-                |err| ClientError::Decode(format!("invalid CompactAccepted response: {err}")),
-            )?;
-            return Ok(CompactContextResponse {
-                compaction_id: Some(accepted.compaction_id),
-                queued: false,
-                queued_compaction_id: None,
-            });
-        }
-        if value.get("queued").is_some() {
-            let queued: pt_wire::CompactQueued = serde_json::from_value(value)
-                .map_err(|err| ClientError::Decode(format!("invalid CompactQueued response: {err}")))?;
-            return Ok(CompactContextResponse {
-                compaction_id: None,
-                queued: queued.queued,
-                queued_compaction_id: queued.queued_compaction_id,
-            });
-        }
-        Ok(CompactContextResponse {
-            compaction_id: None,
-            queued: false,
-            queued_compaction_id: None,
-        })
+        decode_compact_context_response(value)
     }
 
     pub async fn cancel_compact(&self, compaction_id: &str) -> Result<Value, ClientError> {
@@ -1774,4 +1751,165 @@ pub(crate) fn permission_monitor_label(monitor: &Value) -> String {
         .or_else(|| monitor.get("mode").and_then(Value::as_str))
         .unwrap_or("unknown")
         .to_string()
+}
+
+fn format_wire_diagnostics(variant: &str, diagnostics: &[pt_wire::UnknownWireDiagnostic]) -> String {
+    let details = diagnostics
+        .iter()
+        .map(|diag| {
+            if !diag.unhandled_field_paths.is_empty() {
+                format!(
+                    "{}: {}",
+                    diag.reason.as_str(),
+                    diag.unhandled_field_paths.join(", ")
+                )
+            } else {
+                diag.reason.as_str().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("strict wire violation in {variant} response: {details}")
+}
+
+fn decode_compact_context_response(value: Value) -> Result<CompactContextResponse, ClientError> {
+    let Some(map) = value.as_object() else {
+        return Err(ClientError::Decode(
+            "invalid /compact response: expected JSON object".to_string(),
+        ));
+    };
+    let has_compaction_id = map.contains_key("compaction_id");
+    let has_queued = map.contains_key("queued");
+    match (has_compaction_id, has_queued) {
+        (true, true) => Err(ClientError::Decode(
+            "ambiguous /compact response: contains both 'compaction_id' and 'queued'".to_string(),
+        )),
+        (true, false) => {
+            let accepted: pt_wire::CompactAccepted =
+                serde_json::from_value(value).map_err(|err| {
+                    ClientError::Decode(format!("invalid CompactAccepted response: {err}"))
+                })?;
+            let diagnostics =
+                accepted.collect_wire_diagnostics(pt_wire::WireStreamKind::HttpResponse, "", None);
+            if !diagnostics.is_empty() {
+                return Err(ClientError::Decode(format_wire_diagnostics(
+                    "CompactAccepted",
+                    &diagnostics,
+                )));
+            }
+            Ok(CompactContextResponse {
+                compaction_id: Some(accepted.compaction_id),
+                queued: false,
+                queued_compaction_id: None,
+            })
+        }
+        (false, true) => {
+            let queued: pt_wire::CompactQueued =
+                serde_json::from_value(value).map_err(|err| {
+                    ClientError::Decode(format!("invalid CompactQueued response: {err}"))
+                })?;
+            let diagnostics =
+                queued.collect_wire_diagnostics(pt_wire::WireStreamKind::HttpResponse, "", None);
+            if !diagnostics.is_empty() {
+                return Err(ClientError::Decode(format_wire_diagnostics(
+                    "CompactQueued",
+                    &diagnostics,
+                )));
+            }
+            Ok(CompactContextResponse {
+                compaction_id: None,
+                queued: queued.queued,
+                queued_compaction_id: queued.queued_compaction_id,
+            })
+        }
+        (false, false) => {
+            let keys = map.keys().cloned().collect::<Vec<_>>().join(", ");
+            Err(ClientError::Decode(format!(
+                "unrecognized /compact response: expected CompactAccepted or CompactQueued (keys: [{keys}])"
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_compact_context_accepts_strict_accepted_variant() {
+        let res = decode_compact_context_response(json!({
+            "compaction_id": "cmp-123",
+            "resulting_cursor": "cur-9",
+            "target_revision": "rev-4",
+        }))
+        .expect("valid CompactAccepted should decode");
+        assert_eq!(res.compaction_id.as_deref(), Some("cmp-123"));
+        assert!(!res.queued);
+        assert_eq!(res.queued_compaction_id, None);
+    }
+
+    #[test]
+    fn decode_compact_context_accepts_strict_queued_variant() {
+        let res = decode_compact_context_response(json!({
+            "queued": true,
+            "queued_compaction_id": "qcmp-456",
+        }))
+        .expect("valid CompactQueued should decode");
+        assert_eq!(res.compaction_id, None);
+        assert!(res.queued);
+        assert_eq!(res.queued_compaction_id.as_deref(), Some("qcmp-456"));
+    }
+
+    #[test]
+    fn decode_compact_context_rejects_unknown_fields_on_both_variants() {
+        let err_accepted = decode_compact_context_response(json!({
+            "compaction_id": "cmp-123",
+            "unexpected_extra": 42,
+        }))
+        .expect_err("unknown fields on CompactAccepted must fail");
+        assert!(
+            matches!(err_accepted, ClientError::Decode(ref msg) if msg.contains("unexpected_extra")),
+            "expected decode error mentioning unexpected_extra, got: {err_accepted:?}"
+        );
+
+        let err_queued = decode_compact_context_response(json!({
+            "queued": true,
+            "future_flag": "yes",
+        }))
+        .expect_err("unknown fields on CompactQueued must fail");
+        assert!(
+            matches!(err_queued, ClientError::Decode(ref msg) if msg.contains("future_flag")),
+            "expected decode error mentioning future_flag, got: {err_queued:?}"
+        );
+    }
+
+    #[test]
+    fn decode_compact_context_rejects_ambiguous_payload() {
+        let err = decode_compact_context_response(json!({
+            "compaction_id": "cmp-123",
+            "queued": true,
+        }))
+        .expect_err("ambiguous payload must fail");
+        assert!(
+            matches!(err, ClientError::Decode(ref msg) if msg.contains("ambiguous")),
+            "expected ambiguous decode error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_compact_context_rejects_unrecognized_payloads() {
+        for payload in [
+            json!({}),
+            json!({ "status": "ok" }),
+            json!(null),
+            json!(["unexpected"]),
+        ] {
+            let err = decode_compact_context_response(payload.clone())
+                .expect_err("unrecognized payload must fail");
+            assert!(
+                matches!(err, ClientError::Decode(_)),
+                "expected ClientError::Decode for {payload}, got: {err:?}"
+            );
+        }
+    }
 }

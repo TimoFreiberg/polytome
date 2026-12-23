@@ -88,31 +88,45 @@ async function startSandboxFixtureServer(nonce: string) {
       try { port.postMessage(Object.assign({ kind: kind, frame_nonce: nonce }, data || {})); } catch(e) {}
     };
     parent.postMessage({ kind: "pt_sandbox_ready", frame_nonce: nonce }, "*", [channel.port2]);
-    var primaryOnlyCodes = new Set(["KeyK","KeyW","KeyN","KeyL","KeyP","KeyB","Backslash","KeyJ","Comma","Slash","BracketLeft","BracketRight","Equal","Minus","Digit0","Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9"]);
-    var primaryShiftCodes = new Set(["KeyO","KeyB","KeyE","KeyT","KeyA","BracketLeft","BracketRight"]);
-    var primaryAltCodes = new Set(["KeyB"]);
-    function isAllowedShortcut(e){
-      if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) return true;
-      if (e.ctrlKey && !e.metaKey && !e.altKey && e.code === "Tab") return true;
+    var primaryOnlyActions = {
+      KeyK: "commandPalette",
+      KeyW: "closeTab",
+      KeyL: "focusComposer",
+      KeyP: "projectPicker",
+      KeyB: "toggleSidebar",
+      Backslash: "toggleSidebar",
+      Comma: "openAppearance",
+      Slash: "shortcuts",
+      BracketLeft: "back",
+      BracketRight: "forward",
+      Equal: "zoomIn",
+      Minus: "zoomOut",
+      Digit0: "zoomReset"
+    };
+    var primaryShiftActions = {
+      KeyO: "toggleOverview",
+      KeyB: "toggleDrawer",
+      KeyE: "openFiles",
+      BracketLeft: "prevSession",
+      BracketRight: "nextSession"
+    };
+    var primaryAltActions = { KeyB: "openReview" };
+    function sandboxActionFor(e){
+      if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) return "escape";
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.code === "Tab") return e.shiftKey ? "prevPane" : "nextPane";
       var primary = (e.metaKey ? 1 : 0) + (e.ctrlKey ? 1 : 0) === 1;
-      if (!primary) return false;
-      if (!e.altKey && !e.shiftKey && primaryOnlyCodes.has(e.code)) return true;
-      if (!e.altKey && e.shiftKey && primaryShiftCodes.has(e.code)) return true;
-      if (e.altKey && !e.shiftKey && primaryAltCodes.has(e.code)) return true;
-      return false;
+      if (!primary) return null;
+      if (!e.altKey && !e.shiftKey) return primaryOnlyActions[e.code] || null;
+      if (!e.altKey && e.shiftKey) return primaryShiftActions[e.code] || null;
+      if (e.altKey && !e.shiftKey) return primaryAltActions[e.code] || null;
+      return null;
     }
     window.addEventListener("keydown", function(e){
       if (!e.isTrusted || e.repeat || e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
-      if (!isAllowedShortcut(e)) return;
-      if (e.key !== "Escape") e.preventDefault();
-      send("pt_sandbox_keydown", {
-        key: e.key,
-        code: e.code,
-        metaKey: !!e.metaKey,
-        ctrlKey: !!e.ctrlKey,
-        altKey: !!e.altKey,
-        shiftKey: !!e.shiftKey
-      });
+      var action = sandboxActionFor(e);
+      if (!action) return;
+      if (action !== "escape") e.preventDefault();
+      send("pt_sandbox_action", { action: action });
     });
   })();
   </script>

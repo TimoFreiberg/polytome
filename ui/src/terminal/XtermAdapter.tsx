@@ -4,7 +4,7 @@ import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
-import { activeKeysFor } from "../keys";
+import { activeKeysFor, isImeEvent } from "../keys";
 import { writeClipboard } from "../model";
 import { openExternalUrl } from "../transport";
 
@@ -228,6 +228,7 @@ export function createTerminalHandle(): TerminalHandle {
 
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== "keydown") return true;
+    if (isImeEvent(ev)) return true;
     if (ev.defaultPrevented) return false;
     const isCopyShortcut =
       (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.code === "KeyC") ||

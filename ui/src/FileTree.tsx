@@ -321,6 +321,7 @@ export function FileTree(p: {
   const [filterResults, setFilterResults] = createSignal<FilterSearchEntry[] | null>(null);
   const [filterCollapsed, setFilterCollapsed] = createSignal<Record<string, boolean>>({});
   const [filterRetrySeq, setFilterRetrySeq] = createSignal(0);
+  const [filterRefreshSeq, setFilterRefreshSeq] = createSignal(0);
   const [vcsStatusByPath, setVcsStatusByPath] = createSignal<Record<string, VcsBadgeCode>>(
     vcsStatusCache.get(initialSig) ?? {},
   );
@@ -521,6 +522,12 @@ export function FileTree(p: {
     }, delayMs);
   }
 
+  function scheduleFilterRefresh() {
+    if (!untrack(() => filterQuery().trim())) return;
+    if (untrack(() => remoteUnsupported()) || !untrack(() => targetSig().projectRoot)) return;
+    setFilterRefreshSeq((n) => n + 1);
+  }
+
   async function loadRoot(preserveExpanded = false) {
     const seq = ++loadSeq;
     const sig = targetSig().sig;
@@ -546,6 +553,8 @@ export function FileTree(p: {
       setVcsStatusByPath(cachedVcs ? { ...cachedVcs } : {});
       pendingRestoreScrollTop = saved?.scrollTop ?? 0;
       setScrollTop(saved?.scrollTop ?? 0);
+    } else {
+      scheduleFilterRefresh();
     }
     runCoalescedVcsRefresh();
     const rootEntries = await fetchDir("", seq);
@@ -611,13 +620,16 @@ export function FileTree(p: {
     });
   });
 
+  let lastFilterQuerySig = "";
   createEffect(() => {
     const q = filterQuery().trim();
     const info = targetSig();
     const unsupported = remoteUnsupported();
-    filterRetrySeq();
+    const retrySeq = filterRetrySeq();
+    filterRefreshSeq();
 
     if (!q) {
+      lastFilterQuerySig = "";
       filterSeq += 1;
       setFilterStatus("idle");
       setFilterError("");
@@ -627,6 +639,7 @@ export function FileTree(p: {
     }
 
     if (unsupported || !info.projectRoot) {
+      lastFilterQuerySig = "";
       filterSeq += 1;
       setFilterStatus("ready");
       setFilterError("");
@@ -634,11 +647,17 @@ export function FileTree(p: {
       return;
     }
 
+    const querySig = `${info.sig}\0${q}\0${retrySeq}`;
+    const isFreshQuery = querySig !== lastFilterQuerySig;
+    lastFilterQuerySig = querySig;
+
     const seq = ++filterSeq;
-    setFilterStatus("searching");
     setFilterError("");
-    setFilterResults(null);
-    setFilterCollapsed({});
+    if (isFreshQuery || untrack(() => filterResults()) === null) {
+      setFilterStatus("searching");
+      setFilterResults(null);
+      if (isFreshQuery) setFilterCollapsed({});
+    }
 
     const timer = setTimeout(() => {
       const req = p.client.isDraft(p.view.session_key)
@@ -726,6 +745,13 @@ export function FileTree(p: {
           }
           for (const dir of dirs) void refreshWatchedDir(dir);
           if (dirs.size > 0 || ev.paths.length > 0) scheduleVcsStatusRefresh();
+          if (
+            ev.paths.some(
+              (rel) => !rel.split("/").some((s) => HIDDEN_VCS_DIRS.has(s)),
+            )
+          ) {
+            scheduleFilterRefresh();
+          }
         });
       })
       .catch((err) => {

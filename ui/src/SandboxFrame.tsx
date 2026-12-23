@@ -1,5 +1,7 @@
 import { Show, createEffect, createSignal, onCleanup, untrack } from "solid-js";
 import type { ArtifactSandboxTicket } from "./bridge-contract";
+import { executeCommand, type Action, type CommandContext } from "./keys";
+import { hasOpenModal } from "./Modal";
 import { readSandboxTheme, themeRootOf } from "./themeVars";
 import { openExternalUrl } from "./transport";
 import { fileUriCandidate } from "./links";
@@ -7,67 +9,70 @@ import { fileUriCandidate } from "./links";
 const heights = new Map<string, number>();
 const MAX_EMBED_HEIGHT = 2400;
 
-const SANDBOX_PRIMARY_ONLY_CODES = new Set([
-  "KeyK",
-  "KeyW",
-  "KeyN",
-  "KeyL",
-  "KeyP",
-  "KeyB",
-  "Backslash",
-  "KeyJ",
-  "Comma",
-  "Slash",
-  "BracketLeft",
-  "BracketRight",
-  "Equal",
-  "Minus",
-  "Digit0",
-  "Digit1",
-  "Digit2",
-  "Digit3",
-  "Digit4",
-  "Digit5",
-  "Digit6",
-  "Digit7",
-  "Digit8",
-  "Digit9",
+// Hardcoded allowlist of safe read/navigation actions that a focused sandbox
+// frame may request. Never dispatch synthetic KeyboardEvents through the
+// rebindable global command registry.
+const SANDBOX_ACTION_TO_COMMAND: ReadonlyMap<string, Action> = new Map([
+  ["commandPalette", "search"],
+  ["projectPicker", "projectPicker"],
+  ["closeTab", "closeTab"],
+  ["focusComposer", "composer"],
+  ["toggleOverview", "overview"],
+  ["toggleSidebar", "toggleSidebar"],
+  ["toggleDrawer", "toggleDrawer"],
+  ["openFiles", "openFiles"],
+  ["openReview", "openReview"],
+  ["nextPane", "nextPane"],
+  ["prevPane", "prevPane"],
+  ["back", "back"],
+  ["forward", "forward"],
+  ["prevSession", "prevSession"],
+  ["nextSession", "nextSession"],
+  ["openAppearance", "openAppearance"],
+  ["shortcuts", "shortcuts"],
+  ["zoomIn", "zoomIn"],
+  ["zoomOut", "zoomOut"],
+  ["zoomReset", "zoomReset"],
 ]);
-const SANDBOX_PRIMARY_SHIFT_CODES = new Set([
-  "KeyO",
-  "KeyB",
-  "KeyE",
-  "KeyT",
-  "KeyA",
-  "BracketLeft",
-  "BracketRight",
-]);
-const SANDBOX_PRIMARY_ALT_CODES = new Set(["KeyB"]);
 
-function isAllowedSandboxShortcut(d: Record<string, unknown>): boolean {
-  if (typeof d.key !== "string" || typeof d.code !== "string") return false;
-  const metaKey = d.metaKey === true;
-  const ctrlKey = d.ctrlKey === true;
-  const altKey = d.altKey === true;
-  const shiftKey = d.shiftKey === true;
-  if (d.key === "Escape" && !metaKey && !ctrlKey && !altKey && !shiftKey) {
-    return true;
+function dispatchSandboxAction(
+  action: unknown,
+  frame: HTMLIFrameElement,
+  sessionKey: string,
+): void {
+  if (typeof action !== "string") return;
+  if (document.activeElement !== frame) return;
+  if (hasOpenModal()) return;
+
+  const ctx: CommandContext = {
+    hasSession: Boolean(sessionKey),
+    inEditable: false,
+    modalOpen: false,
+  };
+
+  if (action === "escape") {
+    frame.blur();
+    if (document.body.classList.contains("pointing")) {
+      executeCommand("annotate", ctx);
+      return;
+    }
+    const closeFloatingBtn = document.querySelector<HTMLButtonElement>(
+      "[data-floating-composer-close]",
+    );
+    if (closeFloatingBtn) {
+      closeFloatingBtn.click();
+      return;
+    }
+    if (document.querySelector('[data-workbench-layout="full"]')) {
+      executeCommand("zoom", ctx);
+    }
+    return;
   }
-  if (ctrlKey && !metaKey && !altKey && d.code === "Tab") {
-    return true;
-  }
-  const primary = (metaKey ? 1 : 0) + (ctrlKey ? 1 : 0) === 1;
-  if (!primary) return false;
-  if (!altKey && !shiftKey && SANDBOX_PRIMARY_ONLY_CODES.has(d.code)) {
-    return true;
-  }
-  if (!altKey && shiftKey && SANDBOX_PRIMARY_SHIFT_CODES.has(d.code)) {
-    return true;
-  }
-  if (altKey && !shiftKey && SANDBOX_PRIMARY_ALT_CODES.has(d.code)) {
-    return true;
-  }
-  return false;
+
+  const commandId = SANDBOX_ACTION_TO_COMMAND.get(action);
+  if (!commandId) return;
+  frame.blur();
+  executeCommand(commandId, ctx);
 }
 
 function externalLink(href: unknown) {
@@ -231,24 +236,8 @@ export function SandboxFrame(p: {
             }),
           );
           break;
-        case "pt_sandbox_keydown":
-          if (isAllowedSandboxShortcut(d)) {
-            if (document.activeElement === frame) {
-              frame.blur();
-            }
-            window.dispatchEvent(
-              new KeyboardEvent("keydown", {
-                key: d.key,
-                code: d.code,
-                metaKey: d.metaKey === true,
-                ctrlKey: d.ctrlKey === true,
-                altKey: d.altKey === true,
-                shiftKey: d.shiftKey === true,
-                bubbles: true,
-                cancelable: true,
-              }),
-            );
-          }
+        case "pt_sandbox_action":
+          dispatchSandboxAction(d.action, frame, p.sessionKey);
           break;
       }
     };

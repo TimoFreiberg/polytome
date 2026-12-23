@@ -185,23 +185,59 @@ async fn resolve_effective_excludes_file(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_isolated_working_copy_git_diff_with_bin(
+struct IsolatedLiveTree {
+    temp: TempDiffDir,
+    temp_git_dir: PathBuf,
+    tmp_index: PathBuf,
+    attr_config: std::ffi::OsString,
+    excludes_config: Option<std::ffi::OsString>,
+    wc_live_tree: String,
+}
+
+impl IsolatedLiveTree {
+    fn build_git_cmd(
+        &self,
+        git_bin: &Path,
+        repo_path: &Path,
+        git_args: &[&str],
+    ) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(git_bin);
+        apply_augmented_path(&mut cmd);
+        clear_inherited_git_env(&mut cmd);
+        cmd.arg("-c")
+            .arg("core.hooksPath=/dev/null")
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .arg("-c")
+            .arg("core.quotePath=false")
+            .arg("-c")
+            .arg(&self.attr_config);
+        if let Some(excludes) = self.excludes_config.as_ref() {
+            cmd.arg("-c").arg(excludes);
+        }
+        cmd.args(git_args)
+            .env("GIT_DIR", &self.temp_git_dir)
+            .env("GIT_WORK_TREE", repo_path)
+            .env("GIT_INDEX_FILE", &self.tmp_index)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(repo_path);
+        cmd
+    }
+}
+
+async fn prepare_isolated_live_tree(
     git_bin: &Path,
     repo_path: &Path,
     real_git_dir: &Path,
     object_format: &str,
-    base_oid: &str,
     wc_snapshot_oid: &str,
-    reverse: bool,
-    paths: Option<&[String]>,
-
-) -> Result<(String,String,TempDiffDir), FleetError> {
-    // Diff `base_oid` against the live working tree (seeded from `wc_snapshot_oid`, i.e. `@`,
-    // NOT `base_oid`) using a fully isolated temp GIT_DIR (empty config, alternates pointing
-    // read-only at real objects, info/attributes disabling filters/diff drivers/textconv) so
-    // neither `.jj`, `.git`, repo `.git/config`, hooks, nor clean/smudge/diff filters can ever
-    // execute or be mutated, and ignored files removed since `base_oid` are never re-tracked.
+) -> Result<IsolatedLiveTree, FleetError> {
+    // Materialize a temporary tree object for the live working tree (seeded from
+    // `wc_snapshot_oid`, i.e. `@`, NOT `base_oid`) using a fully isolated temp GIT_DIR
+    // (empty config, alternates pointing read-only at real objects, info/attributes disabling
+    // filters/diff drivers/textconv) so neither `.jj`, `.git`, repo `.git/config`, hooks, nor
+    // clean/smudge/diff filters can ever execute or be mutated.
     let temp = TempDiffDir::new()?;
     let temp_git_dir = temp.path().join("gitdir");
     let temp_objects_info = temp_git_dir.join("objects").join("info");
@@ -266,32 +302,16 @@ async fn run_isolated_working_copy_git_diff_with_bin(
 
     let mut attr_config = std::ffi::OsString::from("core.attributesFile=");
     attr_config.push(temp_attributes.as_os_str());
-    let build_git_cmd = |git_args: &[&str]| {
-        let mut cmd = tokio::process::Command::new(git_bin);
-        apply_augmented_path(&mut cmd);
-        clear_inherited_git_env(&mut cmd);
-        cmd.arg("-c")
-            .arg("core.hooksPath=/dev/null")
-            .arg("-c")
-            .arg("core.fsmonitor=false")
-            .arg("-c")
-            .arg("core.quotePath=false")
-            .arg("-c")
-            .arg(&attr_config);
-        if let Some(excludes) = excludes_config.as_ref() {
-            cmd.arg("-c").arg(excludes);
-        }
-        cmd.args(git_args)
-            .env("GIT_DIR", &temp_git_dir)
-            .env("GIT_WORK_TREE", repo_path)
-            .env("GIT_INDEX_FILE", &tmp_index)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .current_dir(repo_path);
-        cmd
+    let mut isolated = IsolatedLiveTree {
+        temp,
+        temp_git_dir,
+        tmp_index,
+        attr_config,
+        excludes_config,
+        wc_live_tree: String::new(),
     };
-    let run_git = |git_args: &[&str]| {
-        let mut cmd = build_git_cmd(git_args);
+    let run_git = |isolated: &IsolatedLiveTree, git_args: &[&str]| {
+        let mut cmd = isolated.build_git_cmd(git_bin, repo_path, git_args);
         async move { cmd.output().await }
     };
 
@@ -335,7 +355,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
                 continue;
             }
             if matches!(name, "node_modules" | "target") {
-                let ignored = run_git(&["check-ignore", "-q", "--", &child_rel])
+                let ignored = run_git(&isolated, &["check-ignore", "-q", "--", &child_rel])
                     .await
                     .map(|out| out.status.success())
                     .unwrap_or(false);
@@ -350,7 +370,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
 
     // Seed the temp index from the current workspace snapshot (`@`), never from `base_oid`.
     let read_tree_args = ["read-tree", wc_snapshot_oid];
-    let read_tree = run_git(&read_tree_args)
+    let read_tree = run_git(&isolated, &read_tree_args)
         .await
         .map_err(|err| FleetError::Spawn(format!("git: {err}")))?;
     if !read_tree.status.success() {
@@ -362,7 +382,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
     // Only pass `:(top,literal,exclude)<path>` for paths not already ignored by Git, because
     // `git add` exits 1 if an explicit pathspec matches an ignored path.
     let mut exclude_specs = Vec::new();
-    let jj_ignored = run_git(&["check-ignore", "-q", "--", ".jj"])
+    let jj_ignored = run_git(&isolated, &["check-ignore", "-q", "--", ".jj"])
         .await
         .map(|out| out.status.success())
         .unwrap_or(false);
@@ -370,7 +390,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
         exclude_specs.push(":(top,literal,exclude).jj".to_string());
     }
     for rel in &nested_workspaces {
-        let ignored = run_git(&["check-ignore", "-q", "--", rel])
+        let ignored = run_git(&isolated, &["check-ignore", "-q", "--", rel])
             .await
             .map(|out| out.status.success())
             .unwrap_or(false);
@@ -382,14 +402,14 @@ async fn run_isolated_working_copy_git_diff_with_bin(
     for spec in &exclude_specs {
         add_args.push(spec.as_str());
     }
-    let add_all = run_git(&add_args)
+    let add_all = run_git(&isolated, &add_args)
         .await
         .map_err(|err| FleetError::Spawn(format!("git: {err}")))?;
     if !add_all.status.success() {
         return Err(git_command_failed(&add_args, &add_all));
     }
     let write_tree_args = ["write-tree"];
-    let write_tree = run_git(&write_tree_args)
+    let write_tree = run_git(&isolated, &write_tree_args)
         .await
         .map_err(|err| FleetError::Spawn(format!("git: {err}")))?;
     if !write_tree.status.success() {
@@ -405,14 +425,38 @@ async fn run_isolated_working_copy_git_diff_with_bin(
             stderr: "git write-tree produced empty tree OID".to_string(),
         });
     }
+    isolated.wc_live_tree = wc_live_tree;
+    Ok(isolated)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_isolated_working_copy_git_diff_with_bin(
+    git_bin: &Path,
+    repo_path: &Path,
+    real_git_dir: &Path,
+    object_format: &str,
+    base_oid: &str,
+    wc_snapshot_oid: &str,
+    reverse: bool,
+    paths: Option<&[String]>,
+
+) -> Result<(String,String,TempDiffDir), FleetError> {
+    let isolated = prepare_isolated_live_tree(
+        git_bin,
+        repo_path,
+        real_git_dir,
+        object_format,
+        wc_snapshot_oid,
+    )
+    .await?;
 
     let mut diff_args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv", "-M","-C","--find-copies-harder"];
     if reverse {
-        diff_args.push(wc_live_tree.as_str());
+        diff_args.push(isolated.wc_live_tree.as_str());
         diff_args.push(base_oid);
     } else {
         diff_args.push(base_oid);
-        diff_args.push(wc_live_tree.as_str());
+        diff_args.push(isolated.wc_live_tree.as_str());
     }
     diff_args.push("--");
     if let Some(filter_paths) = paths.filter(|p| !p.is_empty()) {
@@ -424,13 +468,102 @@ async fn run_isolated_working_copy_git_diff_with_bin(
         diff_args.push(":(exclude).jj");
     }
 
-    let mut diff_cmd = build_git_cmd(&diff_args);
+    let mut diff_cmd = isolated.build_git_cmd(git_bin, repo_path, &diff_args);
     let diff_out = crate::jj::run_diff(&mut diff_cmd).await?;
     if !diff_out.status.success() {
         return Err(git_command_failed(&diff_args, &diff_out));
     }
     let raw = String::from_utf8_lossy(&diff_out.stdout);
-    Ok((normalize_git_hunk_headers(&raw),wc_live_tree,temp))
+    Ok((normalize_git_hunk_headers(&raw), isolated.wc_live_tree, isolated.temp))
+}
+
+pub(crate) fn parse_git_name_status_z(raw: &str) -> Vec<VcsStatusEntry> {
+    let mut entries = Vec::new();
+    let mut parts = raw.split('\0');
+    while let Some(code) = parts.next() {
+        if code.is_empty() {
+            continue;
+        }
+        let first = code.as_bytes()[0] as char;
+        let (status, path) = match first {
+            'R' => {
+                let _old = parts.next();
+                let Some(new_path) = parts.next() else {
+                    break;
+                };
+                (VcsFileStatus::Renamed, new_path)
+            }
+            'C' => {
+                let _old = parts.next();
+                let Some(new_path) = parts.next() else {
+                    break;
+                };
+                (VcsFileStatus::Copied, new_path)
+            }
+            'A' => {
+                let Some(p) = parts.next() else { break };
+                (VcsFileStatus::Added, p)
+            }
+            'D' => {
+                let Some(p) = parts.next() else { break };
+                (VcsFileStatus::Deleted, p)
+            }
+            _ => {
+                let Some(p) = parts.next() else { break };
+                (VcsFileStatus::Modified, p)
+            }
+        };
+        if path.is_empty() || path == ".jj" || path.starts_with(".jj/") {
+            continue;
+        }
+        entries.push(VcsStatusEntry {
+            path: path.to_string(),
+            status,
+        });
+    }
+    entries
+}
+
+pub(crate) async fn local_live_status(
+    repo: &Repo<'_>,
+    dir: &Path,
+    base_oid: &str,
+    wc_snapshot_oid: &str,
+) -> Result<Vec<VcsStatusEntry>, FleetError> {
+    let object_format = detect_object_format(repo, Some(dir)).await?;
+    let empty_tree = empty_tree_oid(&object_format)?;
+    let base = if base_oid.bytes().all(|b| b == b'0') {
+        empty_tree
+    } else {
+        base_oid
+    };
+    let bin = resolve_executable(Path::new("git"), "git");
+    let isolated =
+        prepare_isolated_live_tree(&bin, &repo.path, dir, &object_format, wc_snapshot_oid).await?;
+    let diff_args = [
+        "diff",
+        "--name-status",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        base,
+        isolated.wc_live_tree.as_str(),
+        "--",
+        ".",
+        ":(exclude).jj",
+    ];
+    let mut cmd = isolated.build_git_cmd(&bin, &repo.path, &diff_args);
+    let out = cmd
+        .output()
+        .await
+        .map_err(|err| FleetError::Spawn(format!("git: {err}")))?;
+    if !out.status.success() {
+        return Err(git_command_failed(&diff_args, &out));
+    }
+    Ok(parse_git_name_status_z(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
 }
 fn normalize_git_hunk_headers(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());

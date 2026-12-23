@@ -719,6 +719,32 @@ pub(crate) fn parse_jj_status_json(raw: &str) -> Vec<VcsStatusEntry> {
 }
 
 pub(crate) async fn status(repo: &Repo<'_>) -> Result<VcsStatusResponse, FleetError> {
+    if repo.remote.is_none() {
+        if let Ok(operation) = repo
+            .jj(None, &["op", "log", "--no-graph", "--limit", "1", "-T", "id"])
+            .await
+        {
+            let op = operation.trim();
+            let is_non_sparse = repo
+                .jj(Some(op), &["sparse", "list"])
+                .await
+                .is_ok_and(|s| s.trim_end_matches(['\r', '\n']) == ".");
+            if is_non_sparse {
+                if let (Ok(Some(old)), Ok(Some(new)), Ok(dir)) = (
+                    unique(repo, op, "parents(@)").await,
+                    unique(repo, op, "@").await,
+                    repo.jj(Some(op), &["git", "root"]).await,
+                ) {
+                    if let Ok(files) =
+                        crate::git::local_live_status(repo, Path::new(dir.trim_end()), &old, &new)
+                            .await
+                    {
+                        return Ok(VcsStatusResponse { files });
+                    }
+                }
+            }
+        }
+    }
     const TEMPLATE: &str = r#"diff.files().map(|e| "{\"status\":" ++ json(e.status()) ++ ",\"path\":" ++ json(e.path().display()) ++ "}\n").join("")"#;
     let raw = repo
         .jj(None, &["log", "--no-graph", "-r", "@", "-T", TEMPLATE])
@@ -1119,6 +1145,94 @@ index 4444444..5555555
                     status: VcsFileStatus::Copied,
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn jj_status_reflects_live_filesystem_edits_read_only_without_mutating_jj() {
+        let base = std::env::temp_dir().join(format!(
+            "pt-jj-live-status-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(base.join("src")).expect("create temp jj repo dir");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+
+        let run_jj = |args: &[&str]| {
+            let out = std::process::Command::new("jj")
+                .current_dir(&base)
+                .env("JJ_USER", "Test User")
+                .env("JJ_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("spawn jj");
+            assert!(
+                out.status.success(),
+                "jj {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        run_jj(&["git", "init", "--colocate"]);
+        std::fs::write(base.join("src/kept.rs"), "v1\n").expect("write kept");
+        std::fs::write(base.join("src/gone.rs"), "bye\n").expect("write gone");
+        std::fs::write(base.join(".gitignore"), "ignored.log\n").expect("write gitignore");
+        run_jj(&["commit", "-m", "initial"]);
+
+        // Capture the operation ID before live edits and status query.
+        let op_before = run_jj(&[
+            "--no-pager",
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--no-graph",
+            "--limit",
+            "1",
+            "-T",
+            "id",
+        ]);
+
+        // Make live filesystem edits WITHOUT running `jj` so `@` snapshot stays stale.
+        std::fs::write(base.join("src/kept.rs"), "v2-live\n").expect("modify kept");
+        std::fs::remove_file(base.join("src/gone.rs")).expect("delete gone");
+        std::fs::write(base.join("src/fresh.rs"), "brand new\n").expect("add fresh");
+        std::fs::write(base.join("ignored.log"), "noise\n").expect("write ignored");
+
+        let res = crate::get_vcs_status(&base).await.expect("get_vcs_status");
+        let by_path: std::collections::BTreeMap<_, _> = res
+            .files
+            .into_iter()
+            .map(|e| (e.path, e.status))
+            .collect();
+        assert_eq!(by_path.get("src/kept.rs"), Some(&VcsFileStatus::Modified));
+        assert_eq!(by_path.get("src/gone.rs"), Some(&VcsFileStatus::Deleted));
+        assert_eq!(by_path.get("src/fresh.rs"), Some(&VcsFileStatus::Added));
+        assert!(
+            !by_path.contains_key("ignored.log"),
+            "ignored files must not be reported: {by_path:?}"
+        );
+
+        let op_after = run_jj(&[
+            "--no-pager",
+            "--ignore-working-copy",
+            "op",
+            "log",
+            "--no-graph",
+            "--limit",
+            "1",
+            "-T",
+            "id",
+        ]);
+        assert_eq!(
+            op_before.trim(),
+            op_after.trim(),
+            "get_vcs_status must remain 100% read-only and never advance the JJ op log"
         );
     }
 }
