@@ -27,6 +27,7 @@ function makeSessionSummary(activity: "idle" | "running" = "idle") {
 type DeferredSearch = {
   query: string;
   resolve: (entries: Array<{ path: string; kind: string }>) => void;
+  reject: (message: string) => void;
 };
 
 async function setupR3Mock(
@@ -198,6 +199,13 @@ async function setupR3Mock(
           pendingSearches.push({
             query: q,
             resolve: (custom) => reply({ entries: custom }),
+            reject: (message) =>
+              ws.send(
+                JSON.stringify({
+                  id,
+                  res: { ok: false, error: { code: "internal", message } },
+                }),
+              ),
           });
           return;
         }
@@ -320,24 +328,68 @@ test("stale @ file suggestions stay dimmed with inline spinner while pending, hi
   await expect(page.locator("[data-suggestions-spinner]")).toBeVisible();
   await expect(rows).toHaveCount(2);
 
+  // Stale file rows are non-selectable (aria-disabled="true") and ignored by Tab/Enter/click.
+  await expect(rows.first()).toHaveAttribute("aria-disabled", "true");
+  await expect(rows.first()).toHaveAttribute("aria-selected", "false");
+  await page.keyboard.press("Tab");
+  await expect(composer).toHaveText("@m");
+  await page.keyboard.press("Enter");
+  await expect(composer).toHaveText("@m");
+  await rows.first().click({ force: true });
+  await expect(composer).toHaveText("@m");
+
   // Resolving updates rows and clears stale state + spinner, with <mark> highlights.
   pendingSearches[1].resolve([{ path: "src/main.rs", kind: "file" }]);
   await expect(rows).toHaveCount(1);
   await expect(listbox).not.toHaveAttribute("data-suggestions-stale", "true");
+  await expect(rows.first()).not.toHaveAttribute("aria-disabled", "true");
   await expect(page.locator("[data-suggestions-spinner]")).toHaveCount(0);
   await expect(rows.first().locator("mark.suggestion-match").first()).toHaveText("m");
+
+  // Search failure clears retained stale file rows instead of leaving them selectable.
+  await page.keyboard.type("z");
+  await expect.poll(() => pendingSearches.length).toBe(3);
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toHaveAttribute("aria-disabled", "true");
+  pendingSearches[2].reject("Search backend unavailable");
+  await expect(rows).toHaveCount(0);
+  await expect(page.locator(".compose .notice")).toContainText("Search backend unavailable");
 
   // Completing .env shows secret notice with AlertTriangle SVG icon.
   await composer.fill("");
   await page.keyboard.type("@.env");
-  await expect.poll(() => pendingSearches.length).toBe(3);
-  pendingSearches[2].resolve([{ path: ".env", kind: "file" }]);
+  await expect.poll(() => pendingSearches.length).toBe(4);
+  pendingSearches[3].resolve([{ path: ".env", kind: "file" }]);
   await expect(rows).toHaveCount(1);
   await page.keyboard.press("Tab");
   const secretNotice = page.locator("[data-secret-notice]");
   await expect(secretNotice).toBeVisible();
   await expect(secretNotice).toContainText("May contain secrets");
   await expect(secretNotice.locator("svg")).toHaveCount(1);
+});
+
+test("IME compositionstart/compositionend with unchanged @ token restarts pending file search", async ({
+  page,
+}) => {
+  const { composer, pendingSearches } = await setupR3Mock(page, {
+    deferFileSearch: true,
+  });
+  const rows = page.locator(".suggestions .suggestion-row");
+
+  await composer.click();
+  await page.keyboard.type("@m");
+  await expect.poll(() => pendingSearches.length).toBe(1);
+
+  // Starting IME composition cancels the pending search; ending composition with @m unchanged must redispatch.
+  await composer.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "" }));
+  });
+
+  await expect.poll(() => pendingSearches.length).toBe(2);
+  pendingSearches[1].resolve([{ path: "src/main.rs", kind: "file" }]);
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).not.toHaveAttribute("aria-disabled", "true");
 });
 
 test("Up/Down history walks merged sharedHistory + promptHistory and Ctrl+R highlights matches", async ({
@@ -427,6 +479,22 @@ test("pasteUndoStack Cmd+Z does not wipe subsequent user edits, Unfold expands p
   await langInput.press("Control+Enter");
   await expect.poll(() => sentPrompts.length).toBe(1);
   expect(sentPrompts[0]).toBe("```rs\nfn hi() {}\n```");
+
+  // Pasting an unrelated external file whose basename matches a project file must NOT rewrite to @src/main.rs.
+  await composer.fill("");
+  await composer.evaluate((el) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(["fn external_only() {}"], "main.rs", { type: "text/plain" }));
+    el.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await expect(composer).toContainText("fn external_only()");
+  await expect(composer).not.toContainText("@src/main.rs");
 
   // Pasting an unsupported non-image file from Finder surfaces the notice.
   await composer.evaluate((el) => {

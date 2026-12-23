@@ -458,6 +458,30 @@ test("Lezer syntax highlight + Word Wrap, Mermaid diagram + error fallback, loca
   // Rendered Mermaid SVG must not include foreignObject, <style>, or active/external elements.
   expect(await diagramWrap.locator("foreignObject, style, script, iframe, object, embed, link").count()).toBe(0);
 
+  // Scoped Polytome styles give Mermaid labels crisp foreground fill and visible connector strokes.
+  const mermaidStyles = await diagramWrap.evaluate((el) => {
+    const svg = el.querySelector("svg")!;
+    const shell = document.querySelector(".shell")!;
+    const fg = getComputedStyle(shell).color;
+    const textEl = svg.querySelector("text, tspan") as SVGElement | null;
+    const edgeEl = svg.querySelector(".flowchart-link, .edgePath .path, .edgePaths path") as SVGElement | null;
+    const nodeRect = svg.querySelector(".node rect, .node polygon, .basic.label-container") as SVGElement | null;
+    return {
+      fg,
+      textFill: textEl ? getComputedStyle(textEl).fill : null,
+      edgeFill: edgeEl ? getComputedStyle(edgeEl).fill : null,
+      edgeStroke: edgeEl ? getComputedStyle(edgeEl).stroke : null,
+      nodeFill: nodeRect ? getComputedStyle(nodeRect).fill : null,
+    };
+  });
+  expect(mermaidStyles.textFill).toBe(mermaidStyles.fg);
+  expect(mermaidStyles.textFill).not.toBe("rgb(0, 0, 0)");
+  expect(mermaidStyles.nodeFill).not.toBe(mermaidStyles.textFill);
+  expect(mermaidStyles.edgeFill).toBe("none");
+  expect(mermaidStyles.edgeStroke).toBeTruthy();
+  expect(mermaidStyles.edgeStroke).not.toBe("none");
+  expect(mermaidStyles.edgeStroke).not.toBe("rgba(0, 0, 0, 0)");
+
   // Toggle to Source: diagram must be hidden and source visible.
   await toggleBtn.click();
   await expect(diagramWrap).toBeHidden();

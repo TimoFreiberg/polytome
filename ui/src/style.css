@@ -986,6 +986,71 @@ details.unknown-wire-card > pre {
 .mermaid-diagram svg {
   max-width: 100%;
   height: auto;
+  font-family: var(--sans);
+  color: var(--fg);
+}
+.mermaid-diagram svg text,
+.mermaid-diagram svg tspan,
+.mermaid-diagram svg .nodeLabel,
+.mermaid-diagram svg .label,
+.mermaid-diagram svg .edgeLabel {
+  fill: var(--fg);
+  color: var(--fg);
+  font-family: var(--sans);
+}
+.mermaid-diagram svg .node rect,
+.mermaid-diagram svg .node circle,
+.mermaid-diagram svg .node ellipse,
+.mermaid-diagram svg .node polygon,
+.mermaid-diagram svg .node path,
+.mermaid-diagram svg .basic.label-container,
+.mermaid-diagram svg g.stateGroup rect,
+.mermaid-diagram svg .statediagram-state rect,
+.mermaid-diagram svg .classGroup rect {
+  fill: var(--box);
+  stroke: var(--accent);
+  stroke-width: 1.5px;
+}
+.mermaid-diagram svg .actor,
+.mermaid-diagram svg .labelBox,
+.mermaid-diagram svg .note {
+  fill: var(--box);
+  stroke: var(--line);
+  stroke-width: 1.25px;
+}
+.mermaid-diagram svg .cluster rect {
+  fill: color-mix(in srgb, var(--box) 55%, var(--bg));
+  stroke: var(--line);
+  stroke-width: 1px;
+}
+.mermaid-diagram svg .edgePath .path,
+.mermaid-diagram svg .edgePaths path,
+.mermaid-diagram svg .flowchart-link,
+.mermaid-diagram svg .edge-pattern-solid,
+.mermaid-diagram svg .edge-pattern-dotted,
+.mermaid-diagram svg .edge-pattern-dashed,
+.mermaid-diagram svg path.transition,
+.mermaid-diagram svg .relation,
+.mermaid-diagram svg .messageLine0,
+.mermaid-diagram svg .messageLine1,
+.mermaid-diagram svg .actor-line,
+.mermaid-diagram svg .loopLine,
+.mermaid-diagram svg .divider {
+  fill: none;
+  stroke: color-mix(in srgb, var(--fg) 55%, var(--line));
+  stroke-width: 1.5px;
+}
+.mermaid-diagram svg .marker,
+.mermaid-diagram svg .arrowheadPath,
+.mermaid-diagram svg marker path {
+  fill: color-mix(in srgb, var(--fg) 55%, var(--line));
+  stroke: color-mix(in srgb, var(--fg) 55%, var(--line));
+}
+.mermaid-diagram svg .edgeLabel rect,
+.mermaid-diagram svg .labelBkg {
+  fill: var(--bg);
+  stroke: none;
+  opacity: 0.92;
 }
 .mermaid-error {
   padding: 6px 14px;
@@ -2674,6 +2739,7 @@ article img {
 }
 .suggestions.is-stale button.suggestion-row.is-stale-file {
   opacity: 0.55;
+  cursor: default;
 }
 .suggestion-main {
   display: flex;

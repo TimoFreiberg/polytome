@@ -50,6 +50,7 @@ import {
   type HighlightSpan,
 } from "./at-complete";
 import { SessionFooter } from "./Controls";
+import { fileUriPath } from "./links";
 import { local, persist } from "./model";
 import { binding, isImeEvent, pretty, registerCommandHandlers } from "./keys";
 import type { StripActions } from "./Workbench";
@@ -2159,18 +2160,23 @@ export function Composer(p: {
       sel?.addRange(range);
     }
   }
-  async function resolveDroppedProjectRef(f: File): Promise<string | null> {
+  async function resolveDroppedProjectRef(
+    f: File,
+    source: "drop" | "paste",
+  ): Promise<string | null> {
     const nativePath = (f as File & { path?: string }).path?.trim();
     const pm = projectMeta();
     if (nativePath) {
       const rootPrefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
-      const rel =
-        rootPrefix && nativePath.startsWith(rootPrefix)
-          ? nativePath.slice(rootPrefix.length)
-          : nativePath;
-      return rel;
+      if (rootPrefix && nativePath.startsWith(rootPrefix)) {
+        return nativePath.slice(rootPrefix.length);
+      }
+      if (source === "paste") {
+        return null;
+      }
+      return nativePath;
     }
-    if (!f.name) return null;
+    if (source === "paste" || !f.name) return null;
     try {
       const res = p.client.isDraft(id)
         ? await call({
@@ -2206,7 +2212,7 @@ export function Composer(p: {
     const otherFiles = files.filter((f) => !imageFiles.includes(f));
     const unsupported: string[] = [];
     for (const f of otherFiles) {
-      const matchedPath = await resolveDroppedProjectRef(f);
+      const matchedPath = await resolveDroppedProjectRef(f, source);
       if (matchedPath) {
         const tok = "@" + matchedPath;
         if (!content().split(/\s+/).includes(tok)) {
@@ -2253,14 +2259,27 @@ export function Composer(p: {
     const files = Array.from(dt.files || []);
     if (!files.length) {
       const uriList = dt.getData("text/uri-list")?.trim();
-      if (uriList && uriList.startsWith("file://")) {
-        const decoded = decodeURIComponent(uriList.replace(/^file:\/\//, "").split(/\r?\n/)[0]);
-        const pm = projectMeta();
-        const prefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
-        const rel = prefix && decoded.startsWith(prefix) ? decoded.slice(prefix.length) : decoded;
-        const tok = "@" + rel;
-        if (!content().split(/\s+/).includes(tok)) insert(tok + " ");
-        return;
+      if (uriList) {
+        const firstUri = uriList
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line.length > 0 && !line.startsWith("#"));
+        if (firstUri && /^file:/i.test(firstUri)) {
+          const decoded = fileUriPath(firstUri);
+          if (!decoded) {
+            info("Unsupported dropped file URI.");
+            return;
+          }
+          const pm = projectMeta();
+          const prefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
+          const rel =
+            prefix && decoded.startsWith(prefix)
+              ? decoded.slice(prefix.length)
+              : decoded;
+          const tok = "@" + rel;
+          if (!content().split(/\s+/).includes(tok)) insert(tok + " ");
+          return;
+        }
       }
       const plain = dt.getData("text/plain");
       if (plain) insertPastedText(plain);
@@ -3015,6 +3034,20 @@ export function Composer(p: {
         .catch((e) => {
           if (seq !== searchSeq || !isMounted) return;
           setFileSearchPending(false);
+          if (
+            activeCompletionCtx &&
+            matchesOccurrence(activeCompletionCtx, sessionKey, tok) &&
+            activeCompletionCtx.mode === parsedAt.mode
+          ) {
+            if (parsedAt.mode === "mixed") {
+              updateSuggestions(
+                matchCatalogSuggestions(p.view.catalog, parsedAt, 12),
+                { preserveSelection: true },
+              );
+            } else {
+              updateSuggestions([], { preserveSelection: false });
+            }
+          }
           info(String(e));
         });
     };
@@ -3067,6 +3100,7 @@ export function Composer(p: {
     caretTick();
     if (composing()) {
       invalidatePendingSearch();
+      activeCompletionCtx = null;
       return;
     }
     if (suppressSuggest()) {
@@ -3917,23 +3951,29 @@ export function Composer(p: {
                     }
                     return fuzzyMatchSpans(q, s.label);
                   };
+                  const stale = () => fileSearchPending() && s.badge === "file";
+                  const active = () => !stale() && i() === sugIdx();
                   return (
                     <button
                       role="option"
                       class="suggestion-row"
                       classList={{
-                        active: i() === sugIdx(),
-                        "is-stale-file":
-                          fileSearchPending() && s.badge === "file",
+                        active: active(),
+                        "is-stale-file": stale(),
                       }}
-                      aria-selected={i() === sugIdx()}
+                      aria-selected={active()}
+                      aria-disabled={stale() ? "true" : undefined}
                       data-suggestion-category={s.badge}
                       onMouseEnter={() => {
+                        if (stale()) return;
                         setSugIdx(i());
                         setSugMoved(true);
                       }}
                       onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => complete(s.value, s.badge)}
+                      onClick={() => {
+                        if (stale()) return;
+                        complete(s.value, s.badge);
+                      }}
                     >
                       <span class="suggestion-main">
                         <span class="suggestion-icon" aria-hidden="true">
@@ -4646,21 +4686,54 @@ export function Composer(p: {
             !e.altKey &&
             !e.shiftKey
           ) {
+            const isStaleItem = (item: SuggestionItem) =>
+              fileSearchPending() && item.badge === "file";
+            const selectableIndices = sugs
+              .map((item, idx) => (isStaleItem(item) ? -1 : idx))
+              .filter((idx) => idx >= 0);
             if (e.key === "ArrowDown" || e.key === "ArrowUp") {
               e.preventDefault();
-              const delta = e.key === "ArrowDown" ? 1 : -1;
-              setSugIdx((idx) => (idx + delta + sugs.length) % sugs.length);
-              setSugMoved(true);
+              if (selectableIndices.length > 0) {
+                const delta = e.key === "ArrowDown" ? 1 : -1;
+                const curPos = selectableIndices.indexOf(sugIdx());
+                const nextPos =
+                  curPos >= 0
+                    ? (curPos + delta + selectableIndices.length) %
+                      selectableIndices.length
+                    : delta > 0
+                      ? 0
+                      : selectableIndices.length - 1;
+                setSugIdx(selectableIndices[nextPos]);
+                setSugMoved(true);
+              }
               return;
             }
             if (e.key === "Tab") {
               e.preventDefault();
-              const chosen = sugs[sugIdx()] ?? sugs[0];
-              complete(chosen.value, chosen.badge);
+              const cur = sugs[sugIdx()];
+              const chosen =
+                cur && !isStaleItem(cur)
+                  ? cur
+                  : selectableIndices.length > 0
+                    ? sugs[selectableIndices[0]]
+                    : undefined;
+              if (chosen) {
+                complete(chosen.value, chosen.badge);
+              }
               return;
             }
             if (e.key === "Enter" && e.target === el) {
-              const chosen = sugs[sugIdx()] ?? sugs[0];
+              const cur = sugs[sugIdx()];
+              const chosen =
+                cur && !isStaleItem(cur)
+                  ? cur
+                  : selectableIndices.length > 0
+                    ? sugs[selectableIndices[0]]
+                    : undefined;
+              if (!chosen) {
+                e.preventDefault();
+                return;
+              }
               const picked = chosen.value;
               const trimmed = content().trim();
               const isExactSlash =

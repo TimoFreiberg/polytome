@@ -714,10 +714,11 @@ async fn list_commits(repo: &Repo<'_>, old: &str, new: &str) -> Vec<VcsCommitSum
     let Ok(raw) = repo
         .git(&[
             "log",
+            "-z",
             "--reverse",
             "-n",
             "50",
-            "--format=%H%x1f%h%x1f%an%x1f%s%x1f%b%x1e",
+            "--format=%H%x00%h%x00%an%x00%s%x00%b",
             &range,
         ])
         .await
@@ -727,32 +728,58 @@ async fn list_commits(repo: &Repo<'_>, old: &str, new: &str) -> Vec<VcsCommitSum
     parse_git_commits(&raw)
 }
 
+fn is_valid_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn short_commit_id(s: &str) -> String {
+    s.chars().take(8).collect()
+}
+
 fn parse_git_commits(raw: &str) -> Vec<VcsCommitSummary> {
     let mut commits = Vec::new();
-    for record in raw.split('\x1e') {
-        let record = record.trim_start_matches(['\r', '\n']);
-        if record.is_empty() {
+    let mut fields = raw.split('\0');
+    while let Some(commit_id_raw) = fields.next() {
+        let Some(short_raw) = fields.next() else {
+            break;
+        };
+        let Some(author_raw) = fields.next() else {
+            break;
+        };
+        let Some(subject_raw) = fields.next() else {
+            break;
+        };
+        let Some(body_raw) = fields.next() else {
+            break;
+        };
+        let commit_id = commit_id_raw.trim();
+        if !is_valid_commit_id(commit_id) {
             continue;
         }
-        let mut parts = record.splitn(5, '\x1f');
-        let Some(commit_id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
+        let short_id = {
+            let trimmed = short_raw.trim();
+            if trimmed.is_empty() {
+                short_commit_id(commit_id)
+            } else {
+                trimmed.to_string()
+            }
         };
-        let short_id = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&commit_id[..commit_id.len().min(8)]);
-        let author = parts.next().map(str::trim).filter(|s| !s.is_empty());
-        let subject = parts.next().unwrap_or("").trim();
-        let body = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        let author = {
+            let trimmed = author_raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let subject = subject_raw.trim().to_string();
+        let body = {
+            let trimmed = body_raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
         commits.push(VcsCommitSummary {
             commit_id: commit_id.to_string(),
             change_id: None,
-            short_id: short_id.to_string(),
-            author: author.map(str::to_string),
-            subject: subject.to_string(),
-            body: body.map(str::to_string),
+            short_id,
+            author,
+            subject,
+            body,
         });
     }
     commits
@@ -1155,5 +1182,32 @@ mod tests {
             std::fs::read_dir(&poison_obj).expect("read poison").next().is_none(),
             "REMOTE_LIVE must not write objects into inherited GIT_OBJECT_DIRECTORY"
         );
+    }
+
+    #[test]
+    fn parse_git_commits_preserves_record_separator_and_handles_multibyte_utf8() {
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let raw = format!(
+            "{sha1}\0\0山田太郎\0Subject with \x1e and 日本語\0Body with \x1e fabricated\x1frecord\0\
+             not-a-valid-commit-id-日本語🚀\0\0Bad\0Ignored\0Body\0\
+             {sha256}\0fedcba98\0Alice\0Second commit\0\0"
+        );
+        let commits = parse_git_commits(&raw);
+        assert_eq!(commits.len(), 2, "must not fabricate extra commits from \\x1e or accept invalid IDs");
+        assert_eq!(commits[0].commit_id, sha1);
+        assert_eq!(commits[0].short_id, "01234567");
+        assert_eq!(commits[0].author.as_deref(), Some("山田太郎"));
+        assert_eq!(commits[0].subject, "Subject with \x1e and 日本語");
+        assert_eq!(
+            commits[0].body.as_deref(),
+            Some("Body with \x1e fabricated\x1frecord")
+        );
+        assert_eq!(commits[1].commit_id, sha256);
+        assert_eq!(commits[1].short_id, "fedcba98");
+        assert_eq!(commits[1].body, None);
+
+        // short_commit_id must never panic on multibyte UTF-8 boundaries.
+        assert_eq!(short_commit_id("日本語テスト🚀a余"), "日本語テスト🚀a");
     }
 }

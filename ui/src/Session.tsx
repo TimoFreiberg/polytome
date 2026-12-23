@@ -19,7 +19,7 @@ import { SessionFooter } from "./Controls";
 import { Transcript } from "./Transcript";
 import { openResolvedFileLink } from "./Documents";
 import { fsTarget } from "./FileTree";
-import { fileUriCandidate } from "./links";
+import { fileUriPath } from "./links";
 import { normalizeRepoPath } from "./MarkdownView";
 import { Interview } from "./Interview";
 import { Document } from "./Documents";
@@ -590,7 +590,13 @@ export function SessionPane(p: {
                     c.summary(session_key)?.project_path ||
                     ""
                   ).replace(/\/+$/, "");
-                  let clean = fileUriCandidate(rawSrc) ?? rawSrc.trim();
+                  const trimmed = rawSrc.trim();
+                  let clean = trimmed;
+                  if (/^file:/i.test(trimmed)) {
+                    const parsed = fileUriPath(trimmed);
+                    if (!parsed) return null;
+                    clean = parsed;
+                  }
                   if (projectRoot && clean.startsWith(`${projectRoot}/`)) {
                     clean = clean.slice(projectRoot.length + 1);
                   }

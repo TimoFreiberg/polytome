@@ -1244,20 +1244,33 @@ function Job(p: DocumentProps) {
     if (copyTimer) clearTimeout(copyTimer);
   });
 
+  const canCopyJobText = () => {
+    if (p.pane.kind !== "job") return true;
+    if (data.loading || data.error) return false;
+    const cur = data();
+    return !!cur && cur.kind === "job" && cur.stream === stream();
+  };
+
   async function copyJobText() {
+    if (!canCopyJobText()) return;
     const cur = data();
     const text =
-      cur && cur.kind === "job"
-        ? cur.content
+      p.pane.kind === "job"
+        ? cur && cur.kind === "job" && cur.stream === stream()
+          ? cur.content
+          : null
         : job()?.command_or_model || titleText();
-    try {
-      await writeClipboard(text);
-      setCopied(true);
-      if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard unavailable.
+    if (text === null) return;
+    const ok = await writeClipboard(text);
+    if (!ok) {
+      setCopied(false);
+      fail("Clipboard copy failed.");
+      return;
     }
+    fail("");
+    setCopied(true);
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => setCopied(false), 1500);
   }
 
   return (
@@ -1328,6 +1341,7 @@ function Job(p: DocumentProps) {
               type="button"
               class="file-icon-btn"
               data-job-copy
+              disabled={!canCopyJobText()}
               title={
                 copied()
                   ? "Copied"
@@ -1398,7 +1412,7 @@ function Job(p: DocumentProps) {
           )}
         </Show>
         <Show when={error()}>
-          <div class="job-head-error error">{error()}</div>
+          <div class="job-head-error error" data-job-error>{error()}</div>
         </Show>
       </div>
       <Show
@@ -1508,8 +1522,10 @@ function Artifact(
   };
   const [resolvedTicket, setResolvedTicket] =
     createSignal<ArtifactSandboxTicket | null>(null);
+  let ticketGen = 0;
   createEffect(() => {
     targetKey();
+    ticketGen += 1;
     setResolvedTicket(null);
   });
   const watchRelPath = createMemo(() => {
@@ -1525,8 +1541,16 @@ function Artifact(
     return ticket.project_rel_path ?? null;
   });
   const [refresh, setRefresh] = createSignal(0);
-  const refetch = () => setRefresh(n => n + 1);
+  const refetch = () => {
+    ticketGen += 1;
+    setRefresh((n) => n + 1);
+  };
+  onCleanup(() => {
+    ticketGen += 1;
+  });
   async function openTicket() {
+    const reqGen = ++ticketGen;
+    const expectedKey = targetKey();
     const s = attachedSurface();
     const path = artifactPath();
     if (!s && !path) throw Error("Artifact unavailable");
@@ -1544,7 +1568,9 @@ function Artifact(
       target,
       enable_pointing_overlay: true,
     });
-    setResolvedTicket(ticket);
+    if (reqGen === ticketGen && targetKey() === expectedKey) {
+      setResolvedTicket(ticket);
+    }
     return ticket;
   }
   async function openFile(candidate: string) {
@@ -1655,6 +1681,7 @@ function Artifact(
 function PlanDoc(p: DocumentProps) {
   let scroller: HTMLDivElement | undefined;
   const [copied, setCopied] = createSignal(false);
+  const [copyError, setCopyError] = createSignal("");
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => {
     if (copyTimer) clearTimeout(copyTimer);
@@ -1673,14 +1700,16 @@ function PlanDoc(p: DocumentProps) {
 
   async function copyMarkdown() {
     if (!hasContent()) return;
-    try {
-      await writeClipboard(planContent());
-      setCopied(true);
-      if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard unavailable.
+    const ok = await writeClipboard(planContent());
+    if (!ok) {
+      setCopied(false);
+      setCopyError("Clipboard copy failed.");
+      return;
     }
+    setCopyError("");
+    setCopied(true);
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => setCopied(false), 1500);
   }
 
   return (
@@ -1712,6 +1741,11 @@ function PlanDoc(p: DocumentProps) {
             </button>
           </div>
         </div>
+        <Show when={copyError()}>
+          <div class="job-head-error error" data-plan-copy-error>
+            {copyError()}
+          </div>
+        </Show>
       </div>
       <div
         class="scroll document plan-scroll"

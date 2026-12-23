@@ -53,6 +53,21 @@ async function installClipboardSpy(page: Page) {
   });
 }
 
+async function installFailingClipboard(page: Page) {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async () => {
+          throw new Error("clipboard denied");
+        },
+        readText: async () => "",
+      },
+    });
+    document.execCommand = () => false;
+  });
+}
+
 async function setupMock(
   page: Page,
   opts: {
@@ -60,6 +75,7 @@ async function setupMock(
     tabs: Array<{ id: string; kind: string; title: string; scroll_top?: number }>;
     jobs?: unknown[];
     jobOutputs?: Record<string, { stdout: string; stderr: string }>;
+    deferStderr?: boolean;
     todos?: unknown[];
     activePlan?: { path?: string; content: string } | null;
     turns?: unknown[];
@@ -67,6 +83,7 @@ async function setupMock(
   },
 ) {
   const calls: Array<{ type: string; [k: string]: unknown }> = [];
+  let releaseStderr: (() => void) | null = null;
   await page.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((raw) => {
       const { id, req } = JSON.parse(String(raw));
@@ -139,6 +156,11 @@ async function setupMock(
           stream,
           content: stream === "stderr" ? out.stderr : out.stdout,
         };
+        if (stream === "stderr" && opts.deferStderr) {
+          releaseStderr = () =>
+            ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+          return;
+        }
       } else if (req.type === "cancel_job") {
         data = { cancelled: true };
       } else if (req.type === "session_evidence") {
@@ -152,7 +174,7 @@ async function setupMock(
 
   await page.goto("/?live");
   await page.locator(".session", { hasText: "Jobs Plan Todos Audit" }).click();
-  return { calls };
+  return { calls, releaseStderr: () => releaseStderr?.() };
 }
 
 test("Job header, segmented stdout/stderr, Copy, and 3s/Esc Stop confirmation", async ({
@@ -426,6 +448,64 @@ test("PlanDoc renders clean empty state when no active plan is present", async (
 
   await expect(page.locator("[data-plan-empty]")).toBeVisible();
   await expect(page.locator("[data-plan-copy]")).toBeDisabled();
+});
+
+test("Job Copy disables during stream switch and Job/Plan surface clipboard failures without showing Copied", async ({
+  page,
+}) => {
+  await installFailingClipboard(page);
+  const { releaseStderr } = await setupMock(page, {
+    activeTabId: "job:build-2",
+    tabs: [
+      { id: "job:build-2", kind: "job", title: "Cargo build" },
+      { id: "plan", kind: "plan", title: "Plan" },
+    ],
+    jobs: [
+      {
+        handle: "build-2",
+        job_kind: "shell",
+        status: "completed",
+        label: "Cargo build",
+        command_or_model: "cargo build",
+        duration_ms: 1200,
+      },
+    ],
+    jobOutputs: {
+      "build-2": {
+        stdout: "stdout payload",
+        stderr: "stderr payload",
+      },
+    },
+    deferStderr: true,
+    activePlan: {
+      path: "docs/plan.md",
+      content: "# Plan\n\nStep 1\n",
+    },
+  });
+
+  const jobCopyBtn = page.locator("[data-job-copy]");
+  await expect(page.locator("[data-job-scroller='stdout']")).toContainText("stdout payload");
+  await expect(jobCopyBtn).toBeEnabled();
+
+  // Switching to stderr disables Copy until stderr finishes loading.
+  await page.locator("[data-job-stream='stderr']").click();
+  await expect(jobCopyBtn).toBeDisabled();
+  releaseStderr();
+  await expect(page.locator("[data-job-scroller='stderr']")).toContainText("stderr payload");
+  await expect(jobCopyBtn).toBeEnabled();
+
+  // Failing clipboard on Job must NOT show "Copied" and must surface an error.
+  await jobCopyBtn.click();
+  await expect(jobCopyBtn).not.toHaveAttribute("title", "Copied");
+  await expect(page.locator("[data-job-error]")).toContainText("Clipboard copy failed.");
+
+  // Failing clipboard on Plan must NOT show "Copied" and must surface an error.
+  await page.locator('[data-tab-id="plan"]').click();
+  const planCopyBtn = page.locator("[data-plan-copy]");
+  await expect(planCopyBtn).toBeEnabled();
+  await planCopyBtn.click();
+  await expect(planCopyBtn).not.toContainText("Copied");
+  await expect(page.locator("[data-plan-copy-error]")).toContainText("Clipboard copy failed.");
 });
 
 test("RetainedDiffPreviewView shows line numbers and readable foreground over add/delete backgrounds", async ({

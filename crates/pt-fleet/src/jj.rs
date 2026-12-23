@@ -711,8 +711,7 @@ pub(crate) async fn diff(
 }
 
 async fn list_commits(repo: &Repo<'_>, op: &str, revset: &str) -> Vec<VcsCommitSummary> {
-    const TEMPLATE: &str =
-        r#"commit_id ++ "\x1f" ++ change_id.short(8) ++ "\x1f" ++ commit_id.short(8) ++ "\x1f" ++ author.name() ++ "\x1f" ++ description.first_line() ++ "\x1f" ++ description ++ "\x1e""#;
+    const TEMPLATE: &str = r#""{\"commit_id\":" ++ json(commit_id) ++ ",\"change_id\":" ++ json(change_id.short(8)) ++ ",\"short_id\":" ++ json(commit_id.short(8)) ++ ",\"author\":" ++ json(author.name()) ++ ",\"subject\":" ++ json(description.first_line()) ++ ",\"description\":" ++ json(description) ++ "}\n""#;
     let Ok(raw) = repo
         .jj(
             Some(op),
@@ -735,37 +734,73 @@ async fn list_commits(repo: &Repo<'_>, op: &str, revset: &str) -> Vec<VcsCommitS
     parse_jj_commits(&raw)
 }
 
+#[derive(serde::Deserialize)]
+struct JjCommitRecord {
+    commit_id: String,
+    #[serde(default)]
+    change_id: String,
+    #[serde(default)]
+    short_id: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    description: String,
+}
+
+fn is_valid_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn short_commit_id(s: &str) -> String {
+    s.chars().take(8).collect()
+}
+
 fn parse_jj_commits(raw: &str) -> Vec<VcsCommitSummary> {
     let mut commits = Vec::new();
-    for record in raw.split('\x1e') {
-        let record = record.trim_start_matches(['\r', '\n']);
-        if record.is_empty() {
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
             continue;
         }
-        let mut parts = record.splitn(6, '\x1f');
-        let Some(commit_id) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Ok(rec) = serde_json::from_str::<JjCommitRecord>(line) else {
             continue;
         };
-        let change_id = parts.next().map(str::trim).filter(|s| !s.is_empty());
-        let short_id = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&commit_id[..commit_id.len().min(8)]);
-        let author = parts.next().map(str::trim).filter(|s| !s.is_empty());
-        let subject = parts.next().unwrap_or("").trim();
-        let full_desc = parts.next().unwrap_or("");
-        let body = full_desc
+        let commit_id = rec.commit_id.trim();
+        if !is_valid_commit_id(commit_id) {
+            continue;
+        }
+        let change_id = {
+            let trimmed = rec.change_id.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let short_id = {
+            let trimmed = rec.short_id.trim();
+            if trimmed.is_empty() {
+                short_commit_id(commit_id)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let author = {
+            let trimmed = rec.author.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let subject = rec.subject.trim().to_string();
+        let body = rec
+            .description
             .split_once('\n')
             .map(|(_, rest)| rest.trim())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         commits.push(VcsCommitSummary {
             commit_id: commit_id.to_string(),
-            change_id: change_id.map(str::to_string),
-            short_id: short_id.to_string(),
-            author: author.map(str::to_string),
-            subject: subject.to_string(),
-            body: body.map(str::to_string),
+            change_id,
+            short_id,
+            author,
+            subject,
+            body,
         });
     }
     commits
@@ -962,5 +997,44 @@ index 4444444..5555555
         assert!(!text.is_binary, "text diff must have is_binary=false");
         assert_eq!(text.additions, 1);
         assert_eq!(text.deletions, 1);
+    }
+
+    #[test]
+    fn parse_jj_commits_preserves_record_separator_and_handles_multibyte_utf8() {
+        let sha1 = "abcdef0123456789abcdef0123456789abcdef01";
+        let valid_line = serde_json::json!({
+            "commit_id": sha1,
+            "change_id": "xspxpmrl",
+            "short_id": "",
+            "author": "佐藤花子",
+            "subject": "Fix \x1e framing",
+            "description": "Fix \x1e framing\n\nBody containing \x1e and \x1f and 日本語🚀"
+        })
+        .to_string();
+        let invalid_line = serde_json::json!({
+            "commit_id": "日本語テスト🚀invalid",
+            "change_id": "zzzzzzzz",
+            "short_id": "",
+            "author": "Bad",
+            "subject": "Should be ignored",
+            "description": "Should be ignored"
+        })
+        .to_string();
+        let raw = format!("{valid_line}\n{invalid_line}\nnot-json-at-all\n");
+
+        let commits = parse_jj_commits(&raw);
+        assert_eq!(commits.len(), 1, "must parse only valid structured JSON commit records");
+        assert_eq!(commits[0].commit_id, sha1);
+        assert_eq!(commits[0].change_id.as_deref(), Some("xspxpmrl"));
+        assert_eq!(commits[0].short_id, "abcdef01");
+        assert_eq!(commits[0].author.as_deref(), Some("佐藤花子"));
+        assert_eq!(commits[0].subject, "Fix \x1e framing");
+        assert_eq!(
+            commits[0].body.as_deref(),
+            Some("Body containing \x1e and \x1f and 日本語🚀")
+        );
+
+        // short_commit_id must never panic on multibyte UTF-8 boundaries.
+        assert_eq!(short_commit_id("日本語テスト🚀a余"), "日本語テスト🚀a");
     }
 }
