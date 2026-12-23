@@ -942,6 +942,7 @@ export function FileTree(p: {
               x={menu().x}
               y={menu().y}
               items={items()}
+              invoker={treeEl}
               ariaLabel="File actions"
               attrs={{ "data-ft-context-menu": "" }}
               onClose={() => setCtxMenu(null)}

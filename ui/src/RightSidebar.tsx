@@ -188,6 +188,120 @@ export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
   };
 }
 
+export interface CloseWorkbenchTabsInput {
+  tabs: readonly WorkbenchTabState[];
+  closedTabs?: readonly WorkbenchTabState[];
+  activeTabId: string | null;
+  layout: WorkbenchLayout;
+  targetIds: readonly string[];
+  preferredActiveId?: string | null;
+  getScrollTop?: (tab: WorkbenchTabState) => number;
+}
+
+export interface CloseWorkbenchTabsResult {
+  changed: boolean;
+  closedIds: string[];
+  tabs: WorkbenchTabState[];
+  closedTabs: WorkbenchTabState[];
+  activeTabId: string | null;
+  layout: WorkbenchLayout;
+}
+
+export function closeWorkbenchTabs(
+  input: CloseWorkbenchTabsInput,
+): CloseWorkbenchTabsResult {
+  const {
+    tabs,
+    activeTabId,
+    layout,
+    targetIds,
+    preferredActiveId,
+    getScrollTop,
+  } = input;
+  const baseClosedTabs = [...(input.closedTabs ?? [])];
+  if (targetIds.length === 0 || tabs.length === 0) {
+    return {
+      changed: false,
+      closedIds: [],
+      tabs: [...tabs],
+      closedTabs: baseClosedTabs,
+      activeTabId,
+      layout,
+    };
+  }
+
+  const targetSet = new Set(targetIds);
+  // Process targets in reverse visual order so pushing onto the closedTabs
+  // LIFO stack restores original visual tab order when reopened via Shift+Cmd+T.
+  const closingIndices: number[] = [];
+  for (let i = tabs.length - 1; i >= 0; i -= 1) {
+    if (targetSet.has(tabs[i]!.id)) {
+      closingIndices.push(i);
+    }
+  }
+
+  if (closingIndices.length === 0) {
+    return {
+      changed: false,
+      closedIds: [],
+      tabs: [...tabs],
+      closedTabs: baseClosedTabs,
+      activeTabId,
+      layout,
+    };
+  }
+
+  const closedSet = new Set<string>();
+  const closedIds: string[] = [];
+  const newlyClosed: WorkbenchTabState[] = [];
+  for (const idx of closingIndices) {
+    const closing = tabs[idx]!;
+    closedSet.add(closing.id);
+    closedIds.push(closing.id);
+    const rawScroll = getScrollTop ? getScrollTop(closing) : closing.scroll_top;
+    newlyClosed.push({
+      id: closing.id,
+      kind: closing.kind,
+      title: closing.title,
+      scroll_top: Number.isFinite(rawScroll) && rawScroll > 0 ? rawScroll : 0,
+      closed_index: idx,
+    });
+  }
+
+  const nextClosedTabs = [
+    ...baseClosedTabs.filter((t) => !closedSet.has(t.id)),
+    ...newlyClosed,
+  ].slice(-MAX_CLOSED_TABS);
+
+  const nextTabs = tabs.filter((t) => !closedSet.has(t.id));
+
+  let nextActiveTabId = activeTabId;
+  let nextLayout = layout;
+  if (nextTabs.length === 0) {
+    nextActiveTabId = null;
+    nextLayout = "hidden";
+  } else if (
+    !nextActiveTabId ||
+    !nextTabs.some((t) => t.id === nextActiveTabId)
+  ) {
+    const firstClosedIdx = closingIndices[closingIndices.length - 1]!;
+    const fallback =
+      (preferredActiveId && nextTabs.find((t) => t.id === preferredActiveId)) ||
+      nextTabs[Math.max(0, firstClosedIdx - 1)] ||
+      nextTabs[0];
+    nextActiveTabId = fallback?.id ?? null;
+  }
+
+  return {
+    changed: true,
+    closedIds,
+    tabs: nextTabs,
+    closedTabs: nextClosedTabs,
+    activeTabId: nextActiveTabId,
+    layout: nextLayout,
+  };
+}
+
 export function RightSidebar(p: {
   tabs: WorkbenchTabState[];
   activeTabId: string | null;
@@ -367,6 +481,7 @@ export function RightSidebar(p: {
     tabId: string;
     x: number;
     y: number;
+    invoker?: HTMLElement | null;
   } | null>(null);
 
   const ctxMenuTab = createMemo(() => {
@@ -638,10 +753,14 @@ export function RightSidebar(p: {
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    const tabBtn =
+                      e.currentTarget.querySelector<HTMLElement>('[role="tab"]') ??
+                      (e.currentTarget as HTMLElement);
                     setTabCtxMenu({
                       tabId: tab.id,
                       x: e.clientX,
                       y: e.clientY,
+                      invoker: tabBtn,
                     });
                   }}
                 >
@@ -1032,6 +1151,7 @@ export function RightSidebar(p: {
               x={menu().x}
               y={menu().y}
               items={items()}
+              invoker={tabCtxMenu()?.invoker}
               ariaLabel={`Tab actions for ${entry().tab.title}`}
               attrs={{
                 "data-rs-tab-context-menu": "",

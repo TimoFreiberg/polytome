@@ -1,6 +1,13 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
-import { getTopModalId, registerModalPopover, useModalId } from "./Modal";
+import { isImeEvent } from "./keys";
+import {
+  getTabbableElements,
+  getTopModalId,
+  isElementFocusable,
+  registerModalPopover,
+  useModalId,
+} from "./Modal";
 
 export type ContextMenuItem =
   | {
@@ -24,6 +31,7 @@ export interface ContextMenuProps {
   y: number;
   items: readonly ContextMenuItem[];
   onClose: () => void;
+  invoker?: HTMLElement | null;
   ariaLabel?: string;
   mount?: Element | null;
   ownerModalId?: string | null;
@@ -37,8 +45,83 @@ export function ContextMenu(p: ContextMenuProps) {
   let menuEl: HTMLDivElement | undefined;
   const [pos, setPos] = createSignal({ x: p.x, y: p.y });
   const modalId = useModalId();
+  const capturedInvoker =
+    document.activeElement instanceof HTMLElement &&
+    document.activeElement !== document.body &&
+    document.activeElement !== document.documentElement
+      ? document.activeElement
+      : null;
+
+  function resolveInvoker(): HTMLElement | null {
+    const candidates = [p.invoker ?? null, capturedInvoker];
+    for (const candidate of candidates) {
+      if (!candidate || !candidate.isConnected) continue;
+      if (menuEl && menuEl.contains(candidate)) continue;
+      if (isElementFocusable(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  function moveFocusFromInvoker(invoker: HTMLElement | null, backwards: boolean) {
+    const root = document.body;
+    if (!(root instanceof HTMLElement)) return;
+    const tabbables = getTabbableElements(root).filter(
+      (el) => !menuEl || !menuEl.contains(el),
+    );
+    if (tabbables.length === 0) {
+      if (invoker && isElementFocusable(invoker)) {
+        invoker.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (invoker) {
+      const idx = tabbables.indexOf(invoker);
+      if (idx >= 0) {
+        const nextIdx = backwards
+          ? (idx - 1 + tabbables.length) % tabbables.length
+          : (idx + 1) % tabbables.length;
+        tabbables[nextIdx]?.focus({ preventScroll: true });
+        return;
+      }
+      if (backwards) {
+        for (let i = tabbables.length - 1; i >= 0; i -= 1) {
+          const candidate = tabbables[i]!;
+          if (
+            invoker.compareDocumentPosition(candidate) &
+            Node.DOCUMENT_POSITION_PRECEDING
+          ) {
+            candidate.focus({ preventScroll: true });
+            return;
+          }
+        }
+        tabbables[tabbables.length - 1]?.focus({ preventScroll: true });
+        return;
+      }
+      for (let i = 0; i < tabbables.length; i += 1) {
+        const candidate = tabbables[i]!;
+        if (
+          invoker.compareDocumentPosition(candidate) &
+          Node.DOCUMENT_POSITION_FOLLOWING
+        ) {
+          candidate.focus({ preventScroll: true });
+          return;
+        }
+      }
+      tabbables[0]?.focus({ preventScroll: true });
+      return;
+    }
+    const fallback = backwards ? tabbables[tabbables.length - 1] : tabbables[0];
+    fallback?.focus({ preventScroll: true });
+  }
+
   const ownerModalId = () =>
-    p.ownerModalId !== undefined ? p.ownerModalId : modalId;
+    p.ownerModalId !== undefined
+      ? p.ownerModalId
+      : (modalId ??
+        resolveInvoker()
+          ?.closest("[data-pt-modal-id]")
+          ?.getAttribute("data-pt-modal-id") ??
+        null);
 
   const normalizedItems = createMemo(() => {
     const out: ContextMenuItem[] = [];
@@ -90,7 +173,10 @@ export function ContextMenu(p: ContextMenuProps) {
     const rafId = requestAnimationFrame(() => {
       clampPosition(rawX, rawY);
       const first = getEnabledItems()[0];
-      first?.focus({ preventScroll: true });
+      if (first) {
+        first.focus({ preventScroll: true });
+        first.scrollIntoView({ block: "nearest" });
+      }
     });
 
     const onPointerDown = (ev: PointerEvent) => {
@@ -101,19 +187,28 @@ export function ContextMenu(p: ContextMenuProps) {
     };
 
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeEvent(ev)) {
+        return;
+      }
       if (getTopModalId() !== ownerModalId()) {
         return;
       }
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
+        const invoker = resolveInvoker();
         p.onClose();
+        if (invoker && invoker.isConnected) {
+          invoker.focus({ preventScroll: true });
+        }
         return;
       }
       if (ev.key === "Tab") {
         ev.preventDefault();
         ev.stopPropagation();
+        const invoker = resolveInvoker();
         p.onClose();
+        moveFocusFromInvoker(invoker, ev.shiftKey);
         return;
       }
       if (
@@ -137,7 +232,11 @@ export function ContextMenu(p: ContextMenuProps) {
         } else {
           nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
         }
-        items[nextIdx]?.focus({ preventScroll: true });
+        const nextItem = items[nextIdx];
+        if (nextItem) {
+          nextItem.focus({ preventScroll: true });
+          nextItem.scrollIntoView({ block: "nearest" });
+        }
       }
     };
 
@@ -155,6 +254,7 @@ export function ContextMenu(p: ContextMenuProps) {
     const unregisterPopover = ownerId
       ? registerModalPopover(ownerId, {
           close: () => p.onClose(),
+          getAnchor: () => resolveInvoker(),
         })
       : undefined;
 

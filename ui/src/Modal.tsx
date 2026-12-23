@@ -40,7 +40,7 @@ function isElementVisible(el: HTMLElement): boolean {
   return true;
 }
 
-function isElementFocusable(el: HTMLElement): boolean {
+export function isElementFocusable(el: HTMLElement): boolean {
   if (!isElementVisible(el)) return false;
   if (
     (el instanceof HTMLButtonElement ||
@@ -54,7 +54,7 @@ function isElementFocusable(el: HTMLElement): boolean {
   return el.matches(FOCUSABLE_SELECTOR) || el.tabIndex >= 0;
 }
 
-function getTabbableElements(root: HTMLElement): HTMLElement[] {
+export function getTabbableElements(root: HTMLElement): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
     (el) => el.tabIndex >= 0 && isElementFocusable(el),
   );

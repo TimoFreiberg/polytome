@@ -628,6 +628,7 @@ export function Shell(p: {
       x: number;
       y: number;
       ids: string[];
+      invoker?: HTMLElement | null;
     } | null>(null),
     [projMenu, setProjMenu] = createSignal<{
       x: number;
@@ -635,6 +636,7 @@ export function Shell(p: {
       path: string;
       groupKey: string;
       canReveal: boolean;
+      invoker?: HTMLElement | null;
     } | null>(null),
     [activityFilter, setActivityFilter] = createSignal<ActivityFilter>("all"),
     [activityViewActive, setActivityViewActive] = createSignal(false),
@@ -1843,6 +1845,7 @@ export function Shell(p: {
       x: e.clientX,
       y: e.clientY,
       ids: targetIds,
+      invoker: e.currentTarget instanceof HTMLElement ? e.currentTarget : null,
     });
   }
   function go(next: string, opts?: { autoResume?: boolean }) {
@@ -3302,10 +3305,18 @@ export function Shell(p: {
     const hostId = hostIdOfSession(first);
     const actualPath = first.projectPath || first.project;
     if (!actualPath) return;
-    const anchor = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const x = e.clientX || anchor.left;
-    const y = e.clientY || anchor.bottom;
-    setProjMenu({ x, y, path: actualPath, groupKey, canReveal: false });
+    const anchorEl = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
+    const anchor = anchorEl?.getBoundingClientRect();
+    const x = e.clientX || anchor?.left || 0;
+    const y = e.clientY || anchor?.bottom || 0;
+    setProjMenu({
+      x,
+      y,
+      path: actualPath,
+      groupKey,
+      canReveal: false,
+      invoker: anchorEl,
+    });
     if (hostId === "local") {
       if (c.checkLocalPath) {
         void c
@@ -5794,6 +5805,7 @@ export function Shell(p: {
               x={menu().x}
               y={menu().y}
               items={items()}
+              invoker={menu().invoker}
               mount={shellEl}
               ariaLabel="Session actions"
               attrs={{ "data-session-context-menu": "" }}
@@ -5870,6 +5882,7 @@ export function Shell(p: {
               x={menu().x}
               y={menu().y}
               items={items()}
+              invoker={menu().invoker}
               mount={shellEl}
               ariaLabel="Project actions"
               attrs={{ "data-project-context-menu": "" }}

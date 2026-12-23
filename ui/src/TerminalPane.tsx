@@ -23,9 +23,10 @@ import type {
   StreamFrame,
   WorkbenchLayout,
 } from "./bridge-contract";
+import { isImeEvent } from "./keys";
 import type { Live } from "./live";
 import { local, persist, type Pane } from "./model";
-import { MAX_CLOSED_TABS, normalizeWorkbenchState } from "./RightSidebar";
+import { closeWorkbenchTabs, normalizeWorkbenchState } from "./RightSidebar";
 import {
   RpcCallError,
   decodeStreamBytes,
@@ -111,41 +112,29 @@ function removeTerminalTabFromPersistedWorkbench(
   const raw = local<unknown>(storageKey, null);
   if (!raw) return;
   const state = normalizeWorkbenchState(raw);
-  const idx = state.tabs.findIndex(
-    (t) => t.id === "terminal" || t.kind === "terminal",
-  );
-  if (idx < 0) return;
-  const closing = state.tabs[idx]!;
-  const nextTabs = state.tabs.filter((_, i) => i !== idx);
-  const nextClosed = [
-    ...(state.closed_tabs ?? []).filter((t) => t.id !== closing.id),
-    {
-      id: closing.id,
-      kind: closing.kind,
-      title: closing.title,
-      scroll_top: closing.scroll_top ?? 0,
-      closed_index: idx,
-    },
-  ].slice(-MAX_CLOSED_TABS);
-  let nextActive = state.active_tab_id;
-  let nextLayout: WorkbenchLayout =
+  const terminalIds = state.tabs
+    .filter((t) => t.id === "terminal" || t.kind === "terminal")
+    .map((t) => t.id);
+  if (terminalIds.length === 0) return;
+  const currentLayout: WorkbenchLayout =
     state.layout ?? (state.open ? "split" : "hidden");
-  if (nextTabs.length === 0) {
-    nextActive = null;
-    nextLayout = "hidden";
-  } else if (nextActive === closing.id) {
-    const fallback = nextTabs[Math.max(0, idx - 1)] ?? nextTabs[0];
-    nextActive = fallback?.id ?? null;
-  }
+  const next = closeWorkbenchTabs({
+    tabs: state.tabs,
+    closedTabs: state.closed_tabs,
+    activeTabId: state.active_tab_id ?? null,
+    layout: currentLayout,
+    targetIds: terminalIds,
+  });
+  if (!next.changed) return;
   const nextSnap: SessionWorkbenchState = {
-    open: nextLayout !== "hidden",
-    layout: nextLayout,
-    active_tab_id: nextActive,
+    open: next.layout !== "hidden",
+    layout: next.layout,
+    active_tab_id: next.activeTabId,
     ...(state.split_width !== undefined
       ? { split_width: state.split_width }
       : {}),
-    tabs: nextTabs,
-    closed_tabs: nextClosed,
+    tabs: next.tabs,
+    ...(next.closedTabs.length > 0 ? { closed_tabs: next.closedTabs } : {}),
   };
   persist(storageKey, nextSnap);
   void client?.putStore?.("workbench_tabs", sessionKey, nextSnap).catch(() => {});
@@ -733,7 +722,7 @@ export function TerminalPane(p: {
       setFindCount(res.resultCount);
     });
     const onPaneKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented) return;
+      if (e.defaultPrevented || isImeEvent(e)) return;
       const isMac = isMacPlatform();
       const isFindShortcut = isMac
         ? e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyF"
@@ -941,6 +930,7 @@ export function TerminalPane(p: {
               runSearch(q, "next", true);
             }}
             onKeyDown={(e) => {
+              if (e.defaultPrevented || isImeEvent(e)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
                 runSearch(findQuery(), e.shiftKey ? "prev" : "next", false);

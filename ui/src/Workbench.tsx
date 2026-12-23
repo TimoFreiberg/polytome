@@ -24,7 +24,7 @@ import type {
   WorkbenchLayout,
   WorkbenchTabState,
 } from "./bridge-contract";
-import { binding, pretty, type Action } from "./keys";
+import { binding, isImeEvent, pretty, type Action } from "./keys";
 import {
   conversation,
   local,
@@ -46,8 +46,8 @@ import {
 } from "./Documents";
 import { setDiffFilterRequest } from "./DiffViewer";
 import {
-  MAX_CLOSED_TABS,
   RightSidebar,
+  closeWorkbenchTabs,
   normalizeWorkbenchState,
   paneKindToTabKind,
   tabKindToPaneKind,
@@ -577,34 +577,37 @@ export function Workbench(p: {
     flushPersistNow();
   }
 
-  function forceCloseTab(tabId: string) {
-    const cur = tabs();
-    const idx = cur.findIndex((t) => t.id === tabId);
-    if (idx < 0) return;
-    const closing = cur[idx];
-    const closedEntry: WorkbenchTabState = {
-      id: closing.id,
-      kind: closing.kind,
-      title: closing.title,
-      scroll_top: scrollTops.get(closing.id) ?? closing.scroll_top ?? 0,
-      closed_index: idx,
-    };
-    const nextClosed = [
-      ...closedTabs().filter((t) => t.id !== closing.id),
-      closedEntry,
-    ].slice(-MAX_CLOSED_TABS);
-    setClosedTabs(nextClosed);
-    const next = cur.filter((t) => t.id !== tabId);
-    setTabs(next);
-    if (next.length === 0) {
-      setActiveTabId(null);
-      setLayout("hidden");
+  function applyCloseTabs(
+    targetIds: string[],
+    preferredActiveId?: string,
+  ): boolean {
+    const next = closeWorkbenchTabs({
+      tabs: tabs(),
+      closedTabs: closedTabs(),
+      activeTabId: activeTabId(),
+      layout: layout(),
+      targetIds,
+      preferredActiveId,
+      getScrollTop: (tab) => scrollTops.get(tab.id) ?? tab.scroll_top ?? 0,
+    });
+    if (!next.changed) return false;
+    setClosedTabs(next.closedTabs);
+    setTabs(next.tabs);
+    setActiveTabId(next.activeTabId);
+    setLayout(next.layout);
+    if (next.tabs.length === 0) {
       setFloatingComposer(false);
-    } else if (activeTabId() === tabId) {
-      const fallback = next[Math.max(0, idx - 1)] ?? next[0];
-      setActiveTabId(fallback?.id ?? null);
+    }
+    const closedSet = new Set(next.closedIds);
+    if (pendingCloseTab() && closedSet.has(pendingCloseTab()!.id)) {
+      setPendingCloseTab(null);
     }
     flushPersistNow();
+    return true;
+  }
+
+  function forceCloseTab(tabId: string) {
+    applyCloseTabs([tabId]);
   }
 
   let pendingCloseQueue: string[] = [];
@@ -657,53 +660,21 @@ export function Workbench(p: {
     if (targetIds.length === 0) return;
     const targetSet = new Set(targetIds);
     const cur = tabs();
-    const cleanIds = new Set<string>();
+    const cleanIds: string[] = [];
     const dirtyTabs: WorkbenchTabState[] = [];
-    const newlyClosed: WorkbenchTabState[] = [];
 
-    cur.forEach((tab, idx) => {
-      if (!targetSet.has(tab.id)) return;
+    for (const tab of cur) {
+      if (!targetSet.has(tab.id)) continue;
       if (isTabDirty(sessionId, tab.id)) {
         dirtyTabs.push(tab);
-        return;
+        continue;
       }
-      cleanIds.add(tab.id);
+      cleanIds.push(tab.id);
       clearFileBuffer(sessionId, tab.id);
-      newlyClosed.push({
-        id: tab.id,
-        kind: tab.kind,
-        title: tab.title,
-        scroll_top: scrollTops.get(tab.id) ?? tab.scroll_top ?? 0,
-        closed_index: idx,
-      });
-    });
+    }
 
-    if (cleanIds.size > 0) {
-      if (newlyClosed.length > 0) {
-        const closedIds = new Set(newlyClosed.map((t) => t.id));
-        setClosedTabs(
-          [
-            ...closedTabs().filter((t) => !closedIds.has(t.id)),
-            ...newlyClosed,
-          ].slice(-MAX_CLOSED_TABS),
-        );
-      }
-      const next = cur.filter((t) => !cleanIds.has(t.id));
-      setTabs(next);
-      if (pendingCloseTab() && cleanIds.has(pendingCloseTab()!.id)) {
-        setPendingCloseTab(null);
-      }
-      if (next.length === 0) {
-        setActiveTabId(null);
-        setLayout("hidden");
-        setFloatingComposer(false);
-      } else if (!activeTabId() || !next.some((t) => t.id === activeTabId())) {
-        const fallback =
-          (preferredActiveId && next.find((t) => t.id === preferredActiveId)) ||
-          next[0];
-        setActiveTabId(fallback?.id ?? null);
-      }
-      flushPersistNow();
+    if (cleanIds.length > 0) {
+      applyCloseTabs(cleanIds, preferredActiveId);
     }
 
     if (dirtyTabs.length > 0) {
@@ -1113,11 +1084,11 @@ export function Workbench(p: {
       });
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (hasOpenModal()) return;
+      if (ev.defaultPrevented || isImeEvent(ev) || hasOpenModal()) return;
       if (ev.key === "Escape" && pendingCloseTab() && !closeSaveBusy()) {
         ev.preventDefault();
         ev.stopPropagation();
-        setPendingCloseTab(null);
+        cancelPendingClose();
       }
     };
     const onResizeEnd = () => {
