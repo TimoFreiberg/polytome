@@ -295,7 +295,14 @@ export async function live(): Promise<Live> {
   const [readySubscription, setReadySubscription] = createSignal<{
     id: string;
     gen: number;
+    epoch: number;
   } | null>(null);
+  let recoveryEpoch = 0;
+  function invalidateReadiness(): number {
+    recoveryEpoch += 1;
+    setReadySubscription(null);
+    return recoveryEpoch;
+  }
   const failure = () =>
     recoveryFailure() || historyFailure() || transportFailure();
   const [views, set] = createStore<Record<string, SessionViewSnapshot>>({});
@@ -887,6 +894,7 @@ export async function live(): Promise<Live> {
     targetGen: number,
   ): Promise<void> {
     if (!rpcRef || !targetId || targetId.startsWith("new:")) return;
+    const startEpoch = recoveryEpoch;
     const buffer: BridgeEvent[] = [];
     let setForId = inFlightSnapshotBuffers.get(targetId);
     if (!setForId) {
@@ -899,7 +907,13 @@ export async function live(): Promise<Live> {
         type: "subscribe_session",
         session_key: targetId,
       });
-      if (!shouldApply() || snap?.session_key !== targetId) return;
+      if (
+        !shouldApply() ||
+        startEpoch !== recoveryEpoch ||
+        snap?.session_key !== targetId
+      ) {
+        return;
+      }
       batch(() => {
         replace(targetId, snap);
         for (const ev of buffer) {
@@ -907,9 +921,9 @@ export async function live(): Promise<Live> {
             applySessionEvent(targetId, ev, true);
           }
         }
-        setReadySubscription({ id: targetId, gen: targetGen });
+        setReadySubscription({ id: targetId, gen: targetGen, epoch: startEpoch });
       });
-      if (!lagRecoveryInFlight) {
+      if (!lagRecoveryInFlight && lagRetryTimer === undefined) {
         setRecoveryFailure("");
         setHistoryFailure("");
       }
@@ -926,10 +940,21 @@ export async function live(): Promise<Live> {
   let lagRetryTimer: number | undefined;
   let lagRetryDelayMs = 200;
 
+  function scheduleRecoveryRetry(message: string) {
+    setRecoveryFailure(message);
+    const delay = lagRetryDelayMs;
+    lagRetryDelayMs = Math.min(4000, lagRetryDelayMs * 2);
+    clearTimeout(lagRetryTimer);
+    lagRetryTimer = window.setTimeout(() => {
+      lagRetryTimer = undefined;
+      triggerLagRecovery();
+    }, delay);
+  }
+
   function triggerLagRecovery() {
     clearTimeout(lagRetryTimer);
     lagRetryTimer = undefined;
-    setReadySubscription(null);
+    invalidateReadiness();
     if (lagRecoveryInFlight) {
       lagNeedsRerun = true;
       return;
@@ -943,7 +968,7 @@ export async function live(): Promise<Live> {
     try {
       do {
         lagNeedsRerun = false;
-        setReadySubscription(null);
+        invalidateReadiness();
         const fleetStart = fleetEventEpoch;
         const hostsStart = hostsEventEpoch;
         const configWatcherStart = configWatcherEventEpoch;
@@ -997,26 +1022,21 @@ export async function live(): Promise<Live> {
           // Session switched mid-recovery: verify the newly active session also has an up-to-date snapshot.
           const switched = active();
           const switchedGen = generation;
-          setReadySubscription(null);
+          invalidateReadiness();
           await subscribeWithEventReplay(
             switched,
             () => active() === switched && generation === switchedGen && !lagNeedsRerun,
             switchedGen,
           );
         }
-        lagRetryDelayMs = 200;
-        setRecoveryFailure("");
-        setHistoryFailure("");
+        if (!lagNeedsRerun) {
+          lagRetryDelayMs = 200;
+          setRecoveryFailure("");
+          setHistoryFailure("");
+        }
       } while (lagNeedsRerun);
     } catch (err) {
-      setRecoveryFailure("Bridge lagged; retrying sync… " + String(err));
-      const delay = lagRetryDelayMs;
-      lagRetryDelayMs = Math.min(4000, lagRetryDelayMs * 2);
-      clearTimeout(lagRetryTimer);
-      lagRetryTimer = window.setTimeout(() => {
-        lagRetryTimer = undefined;
-        triggerLagRecovery();
-      }, delay);
+      scheduleRecoveryRetry("Bridge lagged; retrying sync… " + String(err));
     } finally {
       lagRecoveryInFlight = false;
     }
@@ -1089,7 +1109,7 @@ export async function live(): Promise<Live> {
   const call = await connect(events, setTransportFailure, {
     onConnectionState: (state) => {
       if (state !== "connected") {
-        setReadySubscription(null);
+        invalidateReadiness();
       }
       setBridgeState(state);
     },
@@ -1099,7 +1119,7 @@ export async function live(): Promise<Live> {
     },
   });
   function reconnectNow() {
-    setReadySubscription(null);
+    invalidateReadiness();
     if (bridgeState() !== "connected") {
       reconnectBridgeNow();
       return;
@@ -1138,12 +1158,24 @@ export async function live(): Promise<Live> {
     const cur = active();
     if (cur && !cur.startsWith("new:") && cur.startsWith(hostId + ":")) {
       const curGen = generation;
-      setReadySubscription(null);
-      await subscribeWithEventReplay(
-        cur,
-        () => cur === active() && curGen === generation,
-        curGen,
-      );
+      const curEpoch = invalidateReadiness();
+      try {
+        await subscribeWithEventReplay(
+          cur,
+          () => cur === active() && curGen === generation,
+          curGen,
+        );
+      } catch (err) {
+        if (
+          cur === active() &&
+          curGen === generation &&
+          curEpoch === recoveryEpoch
+        ) {
+          scheduleRecoveryRetry(
+            "Session sync failed after host reconnect; retrying… " + String(err),
+          );
+        }
+      }
     }
   }
   rpcRef = call;
@@ -1791,6 +1823,7 @@ export async function live(): Promise<Live> {
         ready !== null &&
         ready.id === id &&
         ready.gen === generation &&
+        ready.epoch === recoveryEpoch &&
         active() === id &&
         !!views[id]
       );
@@ -1866,6 +1899,7 @@ export async function live(): Promise<Live> {
         };
       }
       const rev = ++generation;
+      const subEpoch = recoveryEpoch;
       setReadySubscription(null);
       select(id);
       void subscribeWithEventReplay(
@@ -1873,7 +1907,9 @@ export async function live(): Promise<Live> {
         () => rev === generation && active() === id,
         rev,
       ).catch((e) => {
-        if (rev === generation) setRecoveryFailure(String(e));
+        if (rev === generation && subEpoch === recoveryEpoch) {
+          setRecoveryFailure(String(e));
+        }
       });
       return () => {
         const cleanupGen = ++generation;
