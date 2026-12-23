@@ -630,4 +630,89 @@ test.describe("N4 sidebar pinning and activity filters", () => {
       Math.abs(narrowInfo.menuTop - (narrowInfo.triggerBottom + 6)),
     ).toBeLessThanOrEqual(2);
   });
+
+  test("auto-expands collapsed projects while filtered without mutating fold, shows dismissible chip + Mark all read, pin badges/dividers, and session snooze", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    // 1. Pin project + session -> shows pin badge & dividers.
+    await p
+      .locator('[data-project-group="ssh:mini:rex"] [aria-haspopup="menu"]')
+      .click();
+    await p.locator("[data-toggle-pin-project]").click();
+    await expect(
+      p.locator('[data-project-group="ssh:mini:rex"] [data-project-pin-badge]'),
+    ).toBeVisible();
+    await expect(p.locator("[data-project-pin-divider]")).toHaveCount(1);
+
+    await p.locator('[data-session-pin="d"]').click();
+    await expect(p.locator("[data-session-pin-divider]")).toHaveCount(1);
+
+    // Unpin to keep subsequent assertions clean.
+    await p
+      .locator('[data-project-group="ssh:mini:rex"] [aria-haspopup="menu"]')
+      .click();
+    await p.locator("[data-toggle-pin-project]").click();
+    await p.locator('[data-session-pin="d"]').click();
+
+    // 2. Collapse "atlas", activate "Waiting" filter -> auto-expands "atlas" without mutating fold.
+    const atlasBtn = p.locator('[data-project-group="local:atlas"] button.project');
+    await atlasBtn.click();
+    await expect(atlasBtn).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator('[data-session-id="c"]')).toHaveCount(0);
+
+    await p.locator("[data-sidebar-filter-trigger]").click();
+    await p.locator('[data-filter-option="waiting"]').click();
+    await expect(p.locator("[data-sidebar-active-filter]")).toBeVisible();
+    await expect(p.locator("[data-sidebar-mark-all-read]")).toBeVisible();
+    await expect(p.locator('[data-session-id="c"]')).toBeVisible();
+
+    const storedFoldDuringFilter = await p.evaluate(() =>
+      localStorage.getItem("pt:fold"),
+    );
+    expect(storedFoldDuringFilter).toContain("atlas");
+
+    // Direct "Mark all read" clears unread sessions.
+    await p.locator("[data-sidebar-mark-all-read]").click();
+    await expect(p.locator("[data-sidebar-mark-all-read]")).toHaveCount(0);
+
+    // Dismiss active filter chip -> "atlas" returns to its collapsed state.
+    await p.locator("[data-sidebar-active-filter-dismiss]").click();
+    await expect(p.locator("[data-sidebar-active-filter]")).toHaveCount(0);
+    await expect(atlasBtn).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator('[data-session-id="c"]')).toHaveCount(0);
+
+    // Re-expand "atlas".
+    await atlasBtn.click();
+    await expect(p.locator('[data-session-id="b"]')).toBeVisible();
+
+    // 3. Session snooze: snooze "b" for 1h -> moves into Snoozed section with badge, persists across reload, unsnoozes cleanly.
+    await p.locator('[data-session-id="b"]').click({ button: "right" });
+    await expect(p.locator("[data-ctx-snooze-1h]")).toBeVisible();
+    await expect(p.locator("[data-ctx-snooze-tomorrow]")).toBeVisible();
+    await expect(p.locator("[data-ctx-snooze-reply]")).toBeVisible();
+    await p.locator("[data-ctx-snooze-1h]").click();
+
+    const snoozedSection = p.locator("[data-snoozed-section]");
+    await expect(snoozedSection).toBeVisible();
+    await expect(snoozedSection.locator("[data-snoozed-count]")).toHaveText("1");
+    const snoozedRow = snoozedSection.locator('[data-session-id="b"]');
+    await expect(snoozedRow).toBeVisible();
+    await expect(snoozedRow.locator("[data-snooze-badge]")).toContainText("1h");
+
+    // Persists across reload.
+    await p.reload();
+    await expect(p.locator("[data-snoozed-section] [data-session-id='b']")).toBeVisible();
+
+    // Unsnooze restores row to normal project list and removes Snoozed section.
+    await p.locator('[data-session-unsnooze="b"]').click({ force: true });
+    await expect(p.locator("[data-snoozed-section]")).toHaveCount(0);
+    await expect(p.locator('[data-session-id="b"]')).toBeVisible();
+  });
 });

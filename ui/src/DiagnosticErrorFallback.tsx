@@ -1,4 +1,5 @@
-import { createSignal, onCleanup } from "solid-js";
+import { createMemo, createSignal, onCleanup, Show } from "solid-js";
+import { Check, ChevronRight, CircleAlert, Copy } from "lucide-solid";
 import { writeClipboard } from "./model";
 import { RpcCallError } from "./transport";
 
@@ -96,10 +97,12 @@ export function DiagnosticErrorFallback(p: {
 
   const message = () =>
     p.error instanceof Error ? p.error.message || p.error.name : String(p.error);
+  const diagnosticsJson = createMemo(() =>
+    JSON.stringify(buildDiagnostics(p.error, p.context), null, 2),
+  );
 
   async function copyDiagnostics() {
-    const payload = buildDiagnostics(p.error, p.context);
-    const ok = await writeClipboard(JSON.stringify(payload, null, 2));
+    const ok = await writeClipboard(diagnosticsJson());
     if (ok) {
       setCopied(true);
       clearTimeout(copyTimer);
@@ -115,8 +118,22 @@ export function DiagnosticErrorFallback(p: {
       data-error-boundary={p.context.scope}
     >
       <div class="diagnostic-error-card">
-        <h2>Something went wrong</h2>
+        <div class="diagnostic-error-head">
+          <span class="diagnostic-error-icon" aria-hidden="true">
+            <CircleAlert />
+          </span>
+          <h2>Something went wrong</h2>
+        </div>
         <p class="diagnostic-error-message">{message()}</p>
+        <details class="diagnostic-error-details" data-error-details>
+          <summary>
+            <ChevronRight class="diagnostic-error-chevron" aria-hidden="true" />
+            <span>Diagnostic details</span>
+          </summary>
+          <pre class="diagnostic-error-json" data-error-json>
+            {diagnosticsJson()}
+          </pre>
+        </details>
         <div class="diagnostic-error-actions">
           <button
             type="button"
@@ -138,7 +155,18 @@ export function DiagnosticErrorFallback(p: {
             data-error-copy
             onClick={() => void copyDiagnostics()}
           >
-            {copied() ? "Copied" : "Copy diagnostics"}
+            <Show
+              when={copied()}
+              fallback={
+                <>
+                  <Copy />
+                  <span>Copy diagnostics</span>
+                </>
+              }
+            >
+              <Check />
+              <span>Copied</span>
+            </Show>
           </button>
         </div>
       </div>

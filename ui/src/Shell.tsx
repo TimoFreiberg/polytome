@@ -39,13 +39,20 @@ import {
   SlidersHorizontal,
   ListFilter,
   Bell,
+  BellOff,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FileText,
+  FoldVertical,
   Palette,
   Keyboard,
   Server,
   History,
   Mail,
   MailOpen,
+  UnfoldVertical,
 } from "lucide-solid";
 import type {
   HistoricalSessionEntry,
@@ -53,6 +60,7 @@ import type {
   NotificationSound,
   NotificationTurnMode,
   ProjectCandidateEntry,
+  SessionViewSnapshot,
   SessionWorkbenchState,
   WorkbenchLayout,
 } from "./bridge-contract";
@@ -119,6 +127,128 @@ function clampFontSizePx(value: unknown): number {
 
 type ThemeVariantPref = "auto" | "dark" | "light";
 type ActivityFilter = "all" | "waiting" | "running" | "unread" | "failed";
+type SnoozeEntry =
+  | { kind: "until"; untilMs: number; label: string }
+  | {
+      kind: "until_reply";
+      armedAtMs: number;
+      hadInFlight: boolean;
+      prevLastActiveAtMs?: number;
+    };
+const SNOOZED_STORAGE_KEY = "snoozed-sessions";
+
+function extractFencedCodeBlocks(markdown: string): string[] {
+  const blocks: string[] = [];
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const open = lines[i]!.match(/^[ \t]*(`{3,}|~{3,})([^\n]*)$/);
+    if (open) {
+      const fence = open[1]!;
+      const fenceChar = fence[0]!;
+      const fenceLen = fence.length;
+      const closeRe = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
+      let j = i + 1;
+      while (j < lines.length && !closeRe.test(lines[j]!)) {
+        j += 1;
+      }
+      if (j < lines.length) {
+        blocks.push(lines.slice(i + 1, j).join("\n"));
+        i = j + 1;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return blocks;
+}
+
+function formatConversationMarkdown(
+  session: Session,
+  view?: SessionViewSnapshot,
+): { markdown: string; hasOlderUnloaded: boolean } {
+  const sections: string[] = [];
+  let hasOlderUnloaded = false;
+  if (view) {
+    hasOlderUnloaded = Boolean(view.has_older_history && view.oldest_history_token);
+    for (const item of view.transcript) {
+      if (item.kind !== "turn") continue;
+      const prompt = item.user_prompt?.text?.trim();
+      if (prompt) {
+        sections.push(`## User\n\n${prompt}`);
+      }
+      const answer = item.final_answer_markdown?.trim();
+      if (answer) {
+        sections.push(`## Assistant\n\n${answer}`);
+      }
+    }
+  } else {
+    const prompt = session.prompt?.trim();
+    if (prompt) sections.push(`## User\n\n${prompt}`);
+    const answer = session.answer?.trim();
+    if (answer) sections.push(`## Assistant\n\n${answer}`);
+  }
+  if (sections.length === 0) {
+    return { markdown: "", hasOlderUnloaded };
+  }
+  const title = (view?.header.title || session.title || "Conversation").trim();
+  const prefix = hasOlderUnloaded
+    ? `# ${title}\n\n<!-- Older history not loaded -->\n\n`
+    : `# ${title}\n\n`;
+  return {
+    markdown: prefix + sections.join("\n\n"),
+    hasOlderUnloaded,
+  };
+}
+
+function extractLastCodeBlock(
+  session: Session,
+  view?: SessionViewSnapshot,
+  chatRoot?: ParentNode | null,
+): string | null {
+  if (view) {
+    for (let i = view.transcript.length - 1; i >= 0; i -= 1) {
+      const item = view.transcript[i];
+      if (!item || item.kind !== "turn") continue;
+      if (item.final_answer_markdown) {
+        const blocks = extractFencedCodeBlocks(item.final_answer_markdown);
+        if (blocks.length > 0) return blocks[blocks.length - 1]!;
+      }
+      for (let j = item.pre_answer_prose.length - 1; j >= 0; j -= 1) {
+        const blocks = extractFencedCodeBlocks(item.pre_answer_prose[j]!);
+        if (blocks.length > 0) return blocks[blocks.length - 1]!;
+      }
+    }
+  } else {
+    for (const text of [session.answer, session.prompt]) {
+      if (!text) continue;
+      const blocks = extractFencedCodeBlocks(text);
+      if (blocks.length > 0) return blocks[blocks.length - 1]!;
+    }
+  }
+  if (chatRoot) {
+    const codeNodes = chatRoot.querySelectorAll<HTMLElement>(
+      '[data-pane="chat"] pre code',
+    );
+    for (let i = codeNodes.length - 1; i >= 0; i -= 1) {
+      const txt = codeNodes[i]?.textContent ?? "";
+      if (txt.trim().length > 0) return txt.replace(/\n$/, "");
+    }
+  }
+  return null;
+}
+
+function formatSnoozeBadge(entry: SnoozeEntry, nowMs: number): string {
+  if (entry.kind === "until_reply") return "Until reply";
+  const rem = Math.max(0, entry.untilMs - nowMs);
+  if (rem < 3_600_000) {
+    return `${Math.max(1, Math.ceil(rem / 60_000))}m`;
+  }
+  if (rem < 24 * 3_600_000 && entry.label === "1h") {
+    return `${Math.max(1, Math.round(rem / 3_600_000))}h`;
+  }
+  return entry.label || "Snoozed";
+}
 const ACTIVITY_FILTERS: ReadonlyArray<{ id: ActivityFilter; label: string }> = [
   { id: "all", label: "All" },
   { id: "waiting", label: "Waiting" },
@@ -494,6 +624,11 @@ export function Shell(p: {
     } | null>(null),
     [activityFilter, setActivityFilter] = createSignal<ActivityFilter>("all"),
     [activityViewActive, setActivityViewActive] = createSignal(false),
+    [snoozedMap, setSnoozedMap] = createSignal<Record<string, SnoozeEntry>>(
+      local<Record<string, SnoozeEntry>>(SNOOZED_STORAGE_KEY, {}),
+    ),
+    [snoozedCollapsed, setSnoozedCollapsed] = createSignal(false),
+    [reconnectingBanner, setReconnectingBanner] = createSignal(false),
     [filterMenu, setFilterMenu] = createSignal<{
       x: number;
       y: number;
@@ -617,12 +752,109 @@ export function Shell(p: {
       note("Could not pin session. " + String(err));
     });
   }
+  function isSessionSnoozed(x: Session, now = relativeTimeNow()): boolean {
+    const entry = snoozedMap()[x.id];
+    if (!entry) return false;
+    if (entry.kind === "until") {
+      return now < entry.untilMs;
+    }
+    return true;
+  }
+  function snoozeSession(
+    x: Session,
+    preset: "1h" | "tomorrow" | "until_reply",
+  ) {
+    if (x.isDraft) return;
+    const now = Date.now();
+    let entry: SnoozeEntry;
+    let labelText: string;
+    if (preset === "1h") {
+      entry = { kind: "until", untilMs: now + 3_600_000, label: "1h" };
+      labelText = "for 1 hour";
+    } else if (preset === "tomorrow") {
+      const nextDay = new Date(now);
+      nextDay.setDate(nextDay.getDate() + 1);
+      nextDay.setHours(9, 0, 0, 0);
+      entry = { kind: "until", untilMs: nextDay.getTime(), label: "Tomorrow" };
+      labelText = "until tomorrow";
+    } else {
+      entry = {
+        kind: "until_reply",
+        armedAtMs: now,
+        hadInFlight: !!(x.turnInFlight ?? x.busy),
+        prevLastActiveAtMs: x.lastActiveAtMs,
+      };
+      labelText = "until reply";
+    }
+    const next = { ...snoozedMap(), [x.id]: entry };
+    setRelativeTimeNow(now);
+    setSnoozedMap(next);
+    persist(SNOOZED_STORAGE_KEY, next);
+    setSnoozedCollapsed(false);
+    note(`Snoozed “${x.title}” ${labelText}`);
+  }
+  function unsnoozeSession(sessionId: string) {
+    const cur = snoozedMap();
+    if (!(sessionId in cur)) return;
+    const next = { ...cur };
+    delete next[sessionId];
+    setSnoozedMap(next);
+    persist(SNOOZED_STORAGE_KEY, next);
+  }
+  createEffect(() => {
+    const sessions = c.sessions();
+    const now = relativeTimeNow();
+    const cur = snoozedMap();
+    const keys = Object.keys(cur);
+    if (keys.length === 0) return;
+    const byId = new Map(sessions.map((s) => [s.id, s]));
+    let changed = false;
+    const next: Record<string, SnoozeEntry> = { ...cur };
+    for (const sid of keys) {
+      const entry = cur[sid]!;
+      const sess = byId.get(sid);
+      if (!sess) {
+        delete next[sid];
+        changed = true;
+        continue;
+      }
+      if (entry.kind === "until") {
+        if (now >= entry.untilMs) {
+          delete next[sid];
+          changed = true;
+        }
+      } else {
+        const inFlight = !!(sess.turnInFlight ?? sess.busy);
+        const replyArrived =
+          !!sess.waiting ||
+          !!sess.unread ||
+          !!sess.error ||
+          (entry.hadInFlight && !inFlight) ||
+          (typeof sess.lastActiveAtMs === "number" &&
+            typeof entry.prevLastActiveAtMs === "number" &&
+            sess.lastActiveAtMs > entry.prevLastActiveAtMs);
+        if (replyArrived) {
+          delete next[sid];
+          changed = true;
+        } else if (!entry.hadInFlight && inFlight) {
+          next[sid] = { ...entry, hadInFlight: true };
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      setSnoozedMap(next);
+      persist(SNOOZED_STORAGE_KEY, next);
+    }
+  });
   function orderedGroupSessions(
     g: string,
     filter: ActivityFilter = activityFilter(),
     activityOnly: boolean = activityViewActive(),
   ): Session[] {
-    const inGroup = c.sessions().filter((x) => groupKeyOf(x) === g);
+    const inGroup = c
+      .sessions()
+      .filter((x) => groupKeyOf(x) === g && !isSessionSnoozed(x));
     const ordered = [
       ...inGroup.filter((x) => !!x.starred),
       ...inGroup.filter((x) => !x.starred),
@@ -634,11 +866,25 @@ export function Shell(p: {
       ? ordered
       : ordered.filter((x) => matchesActivityFilter(x, filter));
   }
+  const isFilterActive = createMemo(
+    () => activityViewActive() || activityFilter() !== "all",
+  );
+  const snoozedSessions = createMemo(() => {
+    const list = c.sessions().filter((x) => isSessionSnoozed(x));
+    if (activityViewActive()) return list.filter((x) => matchesActivityView(x));
+    const f = activityFilter();
+    return f === "all" ? list : list.filter((x) => matchesActivityFilter(x, f));
+  });
   const current = createMemo(
       () => c.sessions().find((x) => x.id === id()) ?? c.sessions()[0],
     ),
     rawGroups = createMemo(() => [
-      ...new Set(c.sessions().map((x) => groupKeyOf(x))),
+      ...new Set(
+        c
+          .sessions()
+          .filter((x) => !isSessionSnoozed(x))
+          .map((x) => groupKeyOf(x)),
+      ),
     ]),
     groups = createMemo(() => {
       const all = rawGroups();
@@ -656,13 +902,14 @@ export function Shell(p: {
       if (!activityOnly && f === "all") return gs;
       return gs.filter((g) => orderedGroupSessions(g, f, activityOnly).length > 0);
     }),
-    visibleSessions = createMemo(() =>
-      filteredGroups()
-        .filter((g) => !fold().includes(g))
+    visibleSessions = createMemo(() => [
+      ...filteredGroups()
+        .filter((g) => isFilterActive() || !fold().includes(g))
         .flatMap((g) =>
           orderedGroupSessions(g, activityFilter(), activityViewActive()),
         ),
-    ),
+      ...(!snoozedCollapsed() ? snoozedSessions() : []),
+    ]),
     themes = createMemo<ThemeOption[]>(() => {
       const list = c.themes?.() ?? [];
       return list.length
@@ -2162,7 +2409,110 @@ export function Shell(p: {
       return;
     }
     if (isEditableEditingKey(e)) return;
-    dispatchCommandKey(e, commandContext(e));
+    if (dispatchCommandKey(e, commandContext(e))) return;
+    const composer = shouldTypeAnywhereToComposer(e);
+    if (composer) {
+      e.preventDefault();
+      insertCharIntoComposer(composer, e.key);
+    }
+  }
+  function shouldTypeAnywhereToComposer(e: KeyboardEvent): HTMLElement | null {
+    if (e.defaultPrevented || isImeEvent(e) || e.isComposing) return null;
+    if (e.metaKey || e.ctrlKey || e.altKey) return null;
+    if (e.key.length !== 1 || e.key === " ") return null;
+    if (
+      modal() ||
+      hasOpenModal() ||
+      filterMenu() ||
+      ctxMenu() ||
+      projMenu() ||
+      renamingId()
+    ) {
+      return null;
+    }
+    if (document.body.classList.contains("pointing")) return null;
+    if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) {
+      return null;
+    }
+    const blockedSelector =
+      '[role="menu"], [role="listbox"], [role="dialog"], .context-menu, .pt-select-menu, .foot-pop, .overview-popover, .pin, .interview, [data-interview-expanded], [data-interview-collapsed], .xterm, .terminal-pane, .cm-editor, .cm-content, .diff-viewer';
+    const targetEl = e.target instanceof Element ? e.target : null;
+    const activeEl =
+      document.activeElement instanceof Element ? document.activeElement : null;
+    if (
+      targetEl?.closest(blockedSelector) ||
+      activeEl?.closest(blockedSelector)
+    ) {
+      return null;
+    }
+    if (shellEl?.querySelector(".interview-overlay, [data-interview-expanded]")) {
+      return null;
+    }
+    const composer = activeComposer();
+    if (!composer || !composer.isConnected || composer.closest("[hidden]")) {
+      return null;
+    }
+    if (
+      (composer instanceof HTMLTextAreaElement ||
+        composer instanceof HTMLInputElement) &&
+      composer.disabled
+    ) {
+      return null;
+    }
+    if (composer.offsetParent === null) return null;
+    const rect = composer.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return composer;
+  }
+  function insertCharIntoComposer(composer: HTMLElement, ch: string) {
+    composer.focus();
+    if (
+      composer instanceof HTMLTextAreaElement ||
+      composer instanceof HTMLInputElement
+    ) {
+      const start = composer.selectionStart ?? composer.value.length;
+      const end = composer.selectionEnd ?? start;
+      composer.value =
+        composer.value.slice(0, start) + ch + composer.value.slice(end);
+      const nextPos = start + ch.length;
+      composer.setSelectionRange(nextPos, nextPos);
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+      return;
+    }
+    if (composer.isContentEditable) {
+      const sel = getSelection();
+      if (
+        !sel ||
+        sel.rangeCount === 0 ||
+        !composer.contains(sel.getRangeAt(0).startContainer)
+      ) {
+        const r = document.createRange();
+        r.selectNodeContents(composer);
+        r.collapse(false);
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+      }
+      const inserted =
+        typeof document.execCommand === "function" &&
+        document.execCommand("insertText", false, ch);
+      if (!inserted && sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        r.deleteContents();
+        const textNode = document.createTextNode(ch);
+        r.insertNode(textNode);
+        r.setStartAfter(textNode);
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        composer.dispatchEvent(
+          new InputEvent("input", {
+            bubbles: true,
+            inputType: "insertText",
+            data: ch,
+          }),
+        );
+      }
+    }
   }
   const isWindowActive = () =>
     typeof document === "undefined"
@@ -2317,6 +2667,114 @@ export function Shell(p: {
     if (ok) note(`Copied session ID: ${sid}`);
     else note("Could not copy session ID.");
   }
+  async function copyConversationAsMarkdown(x?: Session) {
+    if (!x) return;
+    let view = c.view?.(x.id);
+    if (view?.has_older_history && view.oldest_history_token && c.loadOlder) {
+      for (let page = 0; page < 5; page += 1) {
+        view = c.view?.(x.id);
+        if (!view?.has_older_history || !view.oldest_history_token) break;
+        try {
+          await c.loadOlder(x.id);
+        } catch {
+          break;
+        }
+      }
+      view = c.view?.(x.id);
+    }
+    const { markdown, hasOlderUnloaded } = formatConversationMarkdown(x, view);
+    if (!markdown) {
+      note("Nothing to copy yet.");
+      return;
+    }
+    const ok = await writeClipboard(markdown);
+    if (ok) {
+      note(
+        hasOlderUnloaded
+          ? "Copied conversation as Markdown (older history not loaded)"
+          : "Copied conversation as Markdown",
+      );
+    } else {
+      note("Could not copy conversation.");
+    }
+  }
+  async function copyLastCodeBlock(x?: Session) {
+    if (!x) return;
+    const view = c.view?.(x.id);
+    const code = extractLastCodeBlock(x, view, shellEl);
+    if (code === null) {
+      note("No code block found in this conversation");
+      return;
+    }
+    const ok = await writeClipboard(code);
+    if (ok) note("Copied last code block");
+    else note("Could not copy code block.");
+  }
+  function collapseAllProjects() {
+    const activeGroup = current() ? groupKeyOf(current()!) : "";
+    const next = groups().filter((g) => g !== activeGroup);
+    setFold(next);
+    persist("fold", next);
+  }
+  function expandAllProjects() {
+    setFold([]);
+    persist("fold", []);
+  }
+  async function triggerHostReconnect(hostId: string) {
+    if (c.reconnectHost) {
+      await c.reconnectHost(hostId);
+    } else {
+      c.reconnectNow?.();
+    }
+  }
+  const connectionBanner = createMemo(() => {
+    const bState = c.bridgeState?.();
+    if (bState === "reconnecting" || bState === "disconnected") {
+      return {
+        kind: "bridge" as const,
+        hostId: undefined as string | undefined,
+        reconnecting: bState === "reconnecting",
+        text:
+          bState === "reconnecting"
+            ? "Connection lost · Reconnecting…"
+            : "Connection lost · Disconnected",
+      };
+    }
+    const failMsg = c.failure?.();
+    if (failMsg) {
+      return {
+        kind: "bridge" as const,
+        hostId: undefined as string | undefined,
+        reconnecting: false,
+        text: failMsg,
+      };
+    }
+    const cur = current();
+    const hostId = cur ? hostIdOfSession(cur) : "local";
+    if (hostId !== "local") {
+      const host = c.hosts?.().find((h) => h.host_id === hostId);
+      const hState = host?.connection_state as string | undefined;
+      if (
+        hState === "reconnecting" ||
+        hState === "error" ||
+        hState === "disconnected"
+      ) {
+        const label = host?.label || hostLabelOf(hostId, cur?.host);
+        return {
+          kind: "host" as const,
+          hostId,
+          reconnecting: hState === "reconnecting",
+          text:
+            hState === "error"
+              ? host?.last_error
+                ? `Connection error · ${label} · ${host.last_error}`
+                : `Connection error · ${label}`
+              : `Reconnecting to ${label}…`,
+        };
+      }
+    }
+    return null;
+  });
 
   const unreadCount = createMemo(
     () => c.sessions().filter((s) => s.unread && !s.isDraft).length,
@@ -2333,6 +2791,24 @@ export function Shell(p: {
       },
     ];
     const cur = current();
+    if (cur) {
+      actions.push(
+        {
+          id: "copyConversationMarkdown",
+          title: "Copy conversation as Markdown",
+          category: "Session",
+          keywords: "copy export markdown transcript conversation md",
+          onSelect: () => void copyConversationAsMarkdown(cur),
+        },
+        {
+          id: "copyLastCodeBlock",
+          title: "Copy last code block",
+          category: "Session",
+          keywords: "copy code snippet block fenced last",
+          onSelect: () => void copyLastCodeBlock(cur),
+        },
+      );
+    }
     const curSid = rawSessionIdOf(cur);
     if (cur && curSid) {
       actions.push({
@@ -2342,6 +2818,24 @@ export function Shell(p: {
         keywords: `copy session id uuid ${curSid}`,
         onSelect: () => void copySessionId(cur),
       });
+    }
+    if (groups().length > 0) {
+      actions.push(
+        {
+          id: "collapseAllProjects",
+          title: "Collapse all projects",
+          category: "Workspace",
+          keywords: "fold collapse sidebar projects groups",
+          onSelect: () => collapseAllProjects(),
+        },
+        {
+          id: "expandAllProjects",
+          title: "Expand all projects",
+          category: "Workspace",
+          keywords: "unfold expand sidebar projects groups",
+          onSelect: () => expandAllProjects(),
+        },
+      );
     }
     if (unreadCount() > 0 && c.setUnread) {
       actions.push({
@@ -2716,9 +3210,15 @@ export function Shell(p: {
       }
     }
   }
+  let lastScrolledActiveId = "";
   createEffect(() => {
     const activeId = current()?.id;
-    if (!activeId || !side()) return;
+    if (!activeId || !side()) {
+      if (!side()) lastScrolledActiveId = "";
+      return;
+    }
+    if (activeId === lastScrolledActiveId) return;
+    lastScrolledActiveId = activeId;
     const raf = window.requestAnimationFrame(() => {
       const el = document.querySelector<HTMLElement>(
         `aside.sidebar .session.row[data-session-id="${CSS.escape(activeId)}"]`,
@@ -3299,13 +3799,44 @@ export function Shell(p: {
               </Show>
             </div>
           </div>
+          <Show when={isFilterActive()}>
+            <div class="sidebar-active-filter" data-sidebar-active-filter>
+              <span class="sidebar-active-filter-chip">
+                <span class="truncate">
+                  {activityViewActive()
+                    ? "Activity"
+                    : ACTIVITY_FILTERS.find((f) => f.id === activityFilter())
+                        ?.label}
+                </span>
+                <button
+                  type="button"
+                  class="sidebar-active-filter-dismiss"
+                  data-sidebar-active-filter-dismiss
+                  aria-label="Clear filter"
+                  title="Clear filter"
+                  onClick={() => {
+                    setActivityViewActive(false);
+                    setActivityFilter("all");
+                  }}
+                >
+                  <X />
+                </button>
+              </span>
+              <Show when={unreadCount() > 0 && c.setUnread}>
+                <button
+                  type="button"
+                  class="sidebar-mark-all-read"
+                  data-sidebar-mark-all-read
+                  onClick={() => void clearAllUnreads()}
+                >
+                  Mark all read
+                </button>
+              </Show>
+            </div>
+          </Show>
           <div class="fill scroll" onScroll={() => dismissHoverPreview()}>
             <Show
-              when={
-                c.sessions().length === 0 &&
-                !activityViewActive() &&
-                activityFilter() === "all"
-              }
+              when={c.sessions().length === 0 && !isFilterActive()}
             >
               <p class="sidebar-empty muted" data-sidebar-empty>
                 No sessions yet
@@ -3313,8 +3844,9 @@ export function Shell(p: {
             </Show>
             <Show
               when={
-                (activityViewActive() || activityFilter() !== "all") &&
-                filteredGroups().length === 0
+                isFilterActive() &&
+                filteredGroups().length === 0 &&
+                snoozedSessions().length === 0
               }
             >
               <div class="sidebar-filter-empty" data-sidebar-filter-empty>
@@ -3336,12 +3868,17 @@ export function Shell(p: {
               </div>
             </Show>
             <For each={filteredGroups()}>
-              {(g) => {
-                const closed = () => fold().includes(g);
+              {(g, groupIdx) => {
+                const closed = () => !isFilterActive() && fold().includes(g);
                 const groupSessions = () => orderedGroupSessions(g);
                 const firstSession = () => groupSessions()[0];
                 const projPinId = () => projectPinIdOf(g);
                 const pinned = () => isProjectPinned(g);
+                const showProjectPinDivider = () => {
+                  if (!pinned()) return false;
+                  const nextGroup = filteredGroups()[groupIdx() + 1];
+                  return !!nextGroup && !isProjectPinned(nextGroup);
+                };
                 const projName = () =>
                   firstSession()?.project ||
                   g.split("\0")[1]?.split("/").filter(Boolean).at(-1) ||
@@ -3377,6 +3914,7 @@ export function Shell(p: {
                         style={{ "--folder-tint": remote() ? hostTint(hostId()) : undefined }}
                         title={`${hostId() === "local" ? "Local" : "SSH · " + hostBadge()} · ${firstSession()?.projectPath || projName()}`}
                         onClick={() => {
+                          if (isFilterActive()) return;
                           let f = closed()
                             ? fold().filter((x) => x !== g)
                             : [...fold(), g];
@@ -3386,6 +3924,13 @@ export function Shell(p: {
                       >
                         {closed() ? <Folder /> : <FolderOpen />}
                         <span class="fill truncate">{projName()}</span>
+                        <Show when={pinned()}>
+                          <Pin
+                            class="project-pin-badge"
+                            data-project-pin-badge
+                            aria-hidden="true"
+                          />
+                        </Show>
                       </button>
                       <Show when={remote()}>
                         <button
@@ -3395,7 +3940,7 @@ export function Shell(p: {
                           title={detail() + (failed() ? " · Reconnect" : "")}
                           aria-label={detail() + (failed() ? " · Reconnect" : "")}
                           disabled={!failed()}
-                          onClick={() => c.reconnectNow?.()}
+                          onClick={() => void triggerHostReconnect(hostId())}
                         >
                           {failed() ? (
                             <WifiOff />
@@ -3435,177 +3980,291 @@ export function Shell(p: {
                     </div>
                     <Show when={!closed()}>
                       <For each={groupSessions()}>
-                        {(x) => (
-                          <div
-                            class="session row"
-                            data-session-id={x.id}
-                            data-session-pinned={x.starred ? "true" : undefined}
-                            classList={{
-                              chosen: current()?.id === x.id,
-                              selected: selected().includes(x.id),
-                              pinned: !!x.starred,
-                            }}
-                            onMouseOver={(e) => {
-                              if ((e.target as Element).closest(".session-pin, .archive, .session-cache")) {
-                                scheduleHoverPreviewDismiss();
-                              } else if (!hoverPreviewTimer) {
-                                scheduleHoverPreview(x.id, e.currentTarget);
-                              }
-                            }}
-                            onMouseLeave={(e) => {
-                              const next = e.relatedTarget as Node | null;
-                              if (
-                                next &&
-                                hoverPreviewCardEl()?.contains(next)
-                              ) {
-                                cancelHoverPreviewClose();
-                                return;
-                              }
-                              scheduleHoverPreviewDismiss();
-                            }}
-                            onPointerDown={() => dismissHoverPreview()}
-                            onContextMenu={(e) => {
-                              dismissHoverPreview();
-                              onSessionContextMenu(e, x);
-                            }}
-                          >
-                            <Show
-                              when={renamingId() === x.id}
-                              fallback={
-                                <button
-                                  class="fill"
-                                  onClick={(e) => onSessionClick(e, x)}
-                                  onDblClick={(e) => {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    beginRenameSession(x);
-                                  }}
-                                >
-                                  <span class="state" role="img"
-                                    aria-label={offline() ? detail() : sessionStatusBadge(x).label}>
-                                    {offline() || x.disconnected ? (
-                                      <WifiOff />
-                                    ) : x.error ? (
-                                      <CircleAlert class="error" />
-                                    ) : x.waiting ? (
-                                      <CircleHelp class="gold" />
-                                    ) : x.busy ? (
-                                      <LoaderCircle class="spin" />
-                                    ) : x.unread ? (
-                                      <i />
-                                    ) : null}
-                                  </span>
-                                  <span class="fill truncate session-title">
-                                    {x.title}
-                                  </span>
-                                  <Show
-                                    when={x.isDraft || hasUnsentDraft(x.id)}
-                                  >
-                                    <span
-                                      class="draft-badge"
-                                      data-draft-indicator
-                                      role="img"
-                                      title="Unsent draft"
-                                      aria-label="Unsent draft"
-                                    >
-                                      <Pencil />
-                                    </span>
-                                  </Show>
-                                  <Show
-                                    when={
-                                      !x.isDraft &&
-                                      !x.busy &&
-                                      !x.turnInFlight &&
-                                      !x.waiting &&
-                                      !x.error &&
-                                      !x.disconnected &&
-                                      !offline() &&
-                                      x.lastActiveAtMs
-                                    }
-                                  >
-                                    {(ts) => (
-                                      <span
-                                        class="session-time"
-                                        data-session-time
-                                        title={`Last active ${formatExactTime(ts())}`}
-                                      >
-                                        {formatRelativeTime(
-                                          ts(),
-                                          relativeTimeNow(),
-                                        )}
-                                      </span>
-                                    )}
-                                  </Show>
-                                </button>
-                              }
-                            >
-                              <input
-                                class="rename-input fill"
-                                data-rename-session
-                                aria-label="Rename session"
-                                value={renameDraft()}
-                                onInput={(e) =>
-                                  setRenameDraft(e.currentTarget.value)
-                                }
-                                onClick={(e) => e.stopPropagation()}
-                                onKeyDown={(e) => {
-                                  if (e.defaultPrevented || isImeEvent(e)) return;
-                                  if (e.key === "Enter") {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    void commitRename(x);
-                                  } else if (e.key === "Escape") {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    setRenamingId("");
+                        {(x, sessionIdx) => {
+                          const showSessionPinDivider = () => {
+                            if (!x.starred) return false;
+                            const nextSess = groupSessions()[sessionIdx() + 1];
+                            return !!nextSess && !nextSess.starred;
+                          };
+                          return (
+                            <>
+                              <div
+                                class="session row"
+                                data-session-id={x.id}
+                                data-session-pinned={x.starred ? "true" : undefined}
+                                classList={{
+                                  chosen: current()?.id === x.id,
+                                  selected: selected().includes(x.id),
+                                  pinned: !!x.starred,
+                                }}
+                                onMouseOver={(e) => {
+                                  if ((e.target as Element).closest(".session-pin, .archive, .session-cache")) {
+                                    scheduleHoverPreviewDismiss();
+                                  } else if (!hoverPreviewTimer) {
+                                    scheduleHoverPreview(x.id, e.currentTarget);
                                   }
                                 }}
-                                onBlur={() => {
-                                  if (renamingId() === x.id) setRenamingId("");
+                                onMouseLeave={(e) => {
+                                  const next = e.relatedTarget as Node | null;
+                                  if (
+                                    next &&
+                                    hoverPreviewCardEl()?.contains(next)
+                                  ) {
+                                    cancelHoverPreviewClose();
+                                    return;
+                                  }
+                                  scheduleHoverPreviewDismiss();
                                 }}
-                              />
-                            </Show>
-                            <Show when={!x.isDraft && c.toggleStar}>
-                              <button
-                                type="button"
-                                class="session-pin"
-                                classList={{ pinned: !!x.starred }}
-                                data-session-pin={x.id}
-                                aria-pressed={!!x.starred}
-                                title={
-                                  x.starred
-                                    ? "Unpin " + x.title
-                                    : "Pin " + x.title
-                                }
-                                aria-label={
-                                  x.starred
-                                    ? "Unpin " + x.title
-                                    : "Pin " + x.title
-                                }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  togglePinSession(x);
+                                onPointerDown={() => dismissHoverPreview()}
+                                onContextMenu={(e) => {
+                                  dismissHoverPreview();
+                                  onSessionContextMenu(e, x);
                                 }}
                               >
-                                <Pin />
-                              </button>
-                            </Show>
-                            <button
-                              class="archive"
-                              disabled={!!pending()}
-                              title={"Archive " + x.title}
-                              onClick={() => archive(x)}
-                            >
-                              <Archive />
-                            </button>
-                          </div>
-                        )}
+                                <Show
+                                  when={renamingId() === x.id}
+                                  fallback={
+                                    <button
+                                      class="fill"
+                                      onClick={(e) => onSessionClick(e, x)}
+                                      onDblClick={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        beginRenameSession(x);
+                                      }}
+                                    >
+                                      <span class="state" role="img"
+                                        aria-label={offline() ? detail() : sessionStatusBadge(x).label}>
+                                        {offline() || x.disconnected ? (
+                                          <WifiOff />
+                                        ) : x.error ? (
+                                          <CircleAlert class="error" />
+                                        ) : x.waiting ? (
+                                          <CircleHelp class="gold" />
+                                        ) : x.busy ? (
+                                          <LoaderCircle class="spin" />
+                                        ) : x.unread ? (
+                                          <i />
+                                        ) : null}
+                                      </span>
+                                      <span class="fill truncate session-title">
+                                        {x.title}
+                                      </span>
+                                      <Show
+                                        when={x.isDraft || hasUnsentDraft(x.id)}
+                                      >
+                                        <span
+                                          class="draft-badge"
+                                          data-draft-indicator
+                                          role="img"
+                                          title="Unsent draft"
+                                          aria-label="Unsent draft"
+                                        >
+                                          <Pencil />
+                                        </span>
+                                      </Show>
+                                      <Show
+                                        when={
+                                          !x.isDraft &&
+                                          !x.busy &&
+                                          !x.turnInFlight &&
+                                          !x.waiting &&
+                                          !x.error &&
+                                          !x.disconnected &&
+                                          !offline() &&
+                                          x.lastActiveAtMs
+                                        }
+                                      >
+                                        {(ts) => (
+                                          <span
+                                            class="session-time"
+                                            data-session-time
+                                            title={`Last active ${formatExactTime(ts())}`}
+                                          >
+                                            {formatRelativeTime(
+                                              ts(),
+                                              relativeTimeNow(),
+                                            )}
+                                          </span>
+                                        )}
+                                      </Show>
+                                    </button>
+                                  }
+                                >
+                                  <input
+                                    class="rename-input fill"
+                                    data-rename-session
+                                    aria-label="Rename session"
+                                    value={renameDraft()}
+                                    onInput={(e) =>
+                                      setRenameDraft(e.currentTarget.value)
+                                    }
+                                    onClick={(e) => e.stopPropagation()}
+                                    onKeyDown={(e) => {
+                                      if (e.defaultPrevented || isImeEvent(e)) return;
+                                      if (e.key === "Enter") {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        void commitRename(x);
+                                      } else if (e.key === "Escape") {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        setRenamingId("");
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      if (renamingId() === x.id) setRenamingId("");
+                                    }}
+                                  />
+                                </Show>
+                                <Show when={!x.isDraft && c.toggleStar}>
+                                  <button
+                                    type="button"
+                                    class="session-pin"
+                                    classList={{ pinned: !!x.starred }}
+                                    data-session-pin={x.id}
+                                    aria-pressed={!!x.starred}
+                                    title={
+                                      x.starred
+                                        ? "Unpin " + x.title
+                                        : "Pin " + x.title
+                                    }
+                                    aria-label={
+                                      x.starred
+                                        ? "Unpin " + x.title
+                                        : "Pin " + x.title
+                                    }
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      togglePinSession(x);
+                                    }}
+                                  >
+                                    <Pin />
+                                  </button>
+                                </Show>
+                                <button
+                                  class="archive"
+                                  disabled={!!pending()}
+                                  title={"Archive " + x.title}
+                                  onClick={() => archive(x)}
+                                >
+                                  <Archive />
+                                </button>
+                              </div>
+                              <Show when={showSessionPinDivider()}>
+                                <div
+                                  class="sidebar-pin-divider session-pin-divider"
+                                  data-session-pin-divider
+                                  role="separator"
+                                />
+                              </Show>
+                            </>
+                          );
+                        }}
                       </For>
+                    </Show>
+                    <Show when={showProjectPinDivider()}>
+                      <div
+                        class="sidebar-pin-divider"
+                        data-project-pin-divider
+                        role="separator"
+                      />
                     </Show>
                   </>
                 );
               }}
             </For>
+            <Show when={snoozedSessions().length > 0}>
+              <div class="sidebar-snoozed-section" data-snoozed-section>
+                <button
+                  type="button"
+                  class="sidebar-snoozed-head"
+                  data-snoozed-toggle
+                  aria-expanded={!snoozedCollapsed()}
+                  onClick={() => setSnoozedCollapsed((v) => !v)}
+                >
+                  {snoozedCollapsed() ? <ChevronRight /> : <ChevronDown />}
+                  <BellOff class="sidebar-snoozed-icon" aria-hidden="true" />
+                  <span class="fill truncate">Snoozed</span>
+                  <span class="sidebar-snoozed-count" data-snoozed-count>
+                    {snoozedSessions().length}
+                  </span>
+                </button>
+                <Show when={!snoozedCollapsed()}>
+                  <For each={snoozedSessions()}>
+                    {(x) => {
+                      const entry = () => snoozedMap()[x.id];
+                      return (
+                        <div
+                          class="session row is-snoozed"
+                          data-session-id={x.id}
+                          data-session-snoozed="true"
+                          classList={{
+                            chosen: current()?.id === x.id,
+                            selected: selected().includes(x.id),
+                          }}
+                          onMouseOver={(e) => {
+                            if ((e.target as Element).closest(".session-unsnooze, .archive")) {
+                              scheduleHoverPreviewDismiss();
+                            } else if (!hoverPreviewTimer) {
+                              scheduleHoverPreview(x.id, e.currentTarget);
+                            }
+                          }}
+                          onMouseLeave={(e) => {
+                            const next = e.relatedTarget as Node | null;
+                            if (next && hoverPreviewCardEl()?.contains(next)) {
+                              cancelHoverPreviewClose();
+                              return;
+                            }
+                            scheduleHoverPreviewDismiss();
+                          }}
+                          onPointerDown={() => dismissHoverPreview()}
+                          onContextMenu={(e) => {
+                            dismissHoverPreview();
+                            onSessionContextMenu(e, x);
+                          }}
+                        >
+                          <button
+                            class="fill"
+                            onClick={(e) => onSessionClick(e, x)}
+                          >
+                            <span class="state" aria-hidden="true">
+                              <Clock />
+                            </span>
+                            <span class="fill truncate session-title">
+                              {x.title}
+                            </span>
+                            <Show when={entry()}>
+                              {(en) => (
+                                <span
+                                  class="snooze-badge"
+                                  data-snooze-badge
+                                >
+                                  {formatSnoozeBadge(en(), relativeTimeNow())}
+                                </span>
+                              )}
+                            </Show>
+                          </button>
+                          <button
+                            type="button"
+                            class="session-unsnooze"
+                            data-session-unsnooze={x.id}
+                            title={`Unsnooze ${x.title}`}
+                            aria-label={`Unsnooze ${x.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              unsnoozeSession(x.id);
+                            }}
+                          >
+                            <Bell />
+                          </button>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </Show>
+              </div>
+            </Show>
           </div>
           <Show when={visibleWatcherError()}>
             {(err) => (
@@ -3686,50 +4345,127 @@ export function Shell(p: {
           }}
         />
       </Show>
-      <Show
-        when={current()?.id}
-        keyed
-        fallback={
-          <div class="empty session-empty">
-            <div>
-              <button onClick={() => act("newSession")}>
-                <SquarePen /> New session <kbd>{pretty(binding("newSession"))}</kbd>
-              </button>
-              <button onClick={() => act("projectPicker")}>
-                <FolderOpen /> Open project <kbd>{pretty(binding("projectPicker"))}</kbd>
+      <div class="shell-main">
+        <Show when={connectionBanner()}>
+          {(banner) => (
+            <div
+              class="connection-banner"
+              data-connection-banner
+              data-connection-kind={banner().kind}
+              role="status"
+              aria-live="polite"
+            >
+              <Show
+                when={banner().reconnecting || reconnectingBanner()}
+                fallback={
+                  <WifiOff class="connection-banner-icon" aria-hidden="true" />
+                }
+              >
+                <LoaderCircle
+                  class="spin connection-banner-icon"
+                  aria-hidden="true"
+                />
+              </Show>
+              <span class="connection-banner-text">{banner().text}</span>
+              <button
+                type="button"
+                class="connection-banner-btn"
+                data-connection-reconnect
+                disabled={reconnectingBanner()}
+                onClick={() => {
+                  const b = banner();
+                  if (b.kind === "host" && b.hostId) {
+                    setReconnectingBanner(true);
+                    void triggerHostReconnect(b.hostId)
+                      .catch((err) => note(String(err)))
+                      .finally(() => setReconnectingBanner(false));
+                  } else {
+                    c.reconnectNow?.();
+                  }
+                }}
+              >
+                {reconnectingBanner() ? "Reconnecting…" : "Reconnect"}
               </button>
             </div>
-          </div>
-        }
-      >
-        {(sid) => (
-          <Workbench
-            session={c.sessions().find((x) => x.id === sid)!}
-            client={c}
-            register={(a) => (api = a)}
-            renderPane={(pane, opts) =>
-              p.render(current()!, pane, () => api, {
-                ...opts,
-                autoResumeSeq: () => {
-                  const intent = autoResumeIntent();
-                  return intent && intent.id === sid ? intent.seq : 0;
-                },
-              })
-            }
-            onLayoutChange={setWorkbenchLayout}
-            onOpenSearch={(initialQuery) => {
-              setPaletteInitialQuery(initialQuery?.trim() ?? "");
-              dialog("Search sessions");
-            }}
-            onRecentFile={(relPath) =>
-              recordRecentFile(
-                c.sessions().find((x) => x.id === sid),
-                relPath,
-              )
-            }
-          />
-        )}
-      </Show>
+          )}
+        </Show>
+        <Show
+          when={current()?.id}
+          keyed
+          fallback={
+            <div class="empty session-empty" data-session-empty>
+              <div class="session-empty-card">
+                <h2 class="session-empty-title">No open sessions</h2>
+                <p class="session-empty-sub muted">
+                  Start a new conversation, open a project, or resume an archived session.
+                </p>
+                <div class="session-empty-actions">
+                  <button
+                    type="button"
+                    class="primary"
+                    data-empty-new-session
+                    onClick={() => act("newSession")}
+                  >
+                    <SquarePen />
+                    <span>New session</span>
+                    <kbd>{pretty(binding("newSession"))}</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    data-empty-open-project
+                    onClick={() => act("projectPicker")}
+                  >
+                    <FolderOpen />
+                    <span>Open project</span>
+                    <kbd>{pretty(binding("projectPicker"))}</kbd>
+                  </button>
+                  <button
+                    type="button"
+                    data-empty-archived-sessions
+                    onClick={() => dialog("Archive")}
+                  >
+                    <Archive />
+                    <span>Archived sessions</span>
+                    <Show when={c.archived().length > 0}>
+                      <span class="session-empty-count">
+                        {c.archived().length}
+                      </span>
+                    </Show>
+                  </button>
+                </div>
+              </div>
+            </div>
+          }
+        >
+          {(sid) => (
+            <Workbench
+              session={c.sessions().find((x) => x.id === sid)!}
+              client={c}
+              register={(a) => (api = a)}
+              renderPane={(pane, opts) =>
+                p.render(current()!, pane, () => api, {
+                  ...opts,
+                  autoResumeSeq: () => {
+                    const intent = autoResumeIntent();
+                    return intent && intent.id === sid ? intent.seq : 0;
+                  },
+                })
+              }
+              onLayoutChange={setWorkbenchLayout}
+              onOpenSearch={(initialQuery) => {
+                setPaletteInitialQuery(initialQuery?.trim() ?? "");
+                dialog("Search sessions");
+              }}
+              onRecentFile={(relPath) =>
+                recordRecentFile(
+                  c.sessions().find((x) => x.id === sid),
+                  relPath,
+                )
+              }
+            />
+          )}
+        </Show>
+      </div>
       <Show when={alert()}>
         <div role="status" class="toast">
           {alert()}
@@ -4237,7 +4973,7 @@ export function Shell(p: {
                                         data-host-reconnect={alias()}
                                         title={`Reconnect ${h.label}`}
                                         disabled={savingHosts()}
-                                        onClick={() => c.reconnectNow?.()}
+                                        onClick={() => void triggerHostReconnect(h.host_id)}
                                       >
                                         <RotateCw />
                                         Reconnect
@@ -4383,7 +5119,7 @@ export function Shell(p: {
                   <button
                     type="button"
                     class="picker-error-action"
-                    onClick={() => c.reconnectNow?.()}
+                    onClick={() => void triggerHostReconnect(pickerHost())}
                   >
                     <RotateCw />
                     Reconnect
@@ -4694,10 +5430,27 @@ export function Shell(p: {
           const previewPos = () => hoverPreviewPos();
           const sess = () => hoveredPreviewSession()!;
           const badge = () => sessionStatusBadge(sess());
+          const snoozeEntry = () => snoozedMap()[sess().id];
           const projectLabel = () =>
             sess().host && sess().host !== "local"
               ? `${sess().project} · ${sess().host}`
               : sess().project;
+          const previewSnippet = () => {
+            const s = sess();
+            const v = c.view?.(s.id);
+            if (v) {
+              for (let i = v.transcript.length - 1; i >= 0; i -= 1) {
+                const item = v.transcript[i];
+                if (item?.kind !== "turn") continue;
+                const txt =
+                  item.final_answer_markdown?.trim() ||
+                  item.user_prompt?.text?.trim();
+                if (txt) return txt.replace(/\s+/g, " ").slice(0, 180);
+              }
+            }
+            const fallback = (s.answer || s.prompt || "").trim();
+            return fallback ? fallback.replace(/\s+/g, " ").slice(0, 180) : "";
+          };
           return (
             <Portal mount={shellEl}>
               <div
@@ -4729,24 +5482,60 @@ export function Shell(p: {
                   scheduleHoverPreviewDismiss();
                 }}
               >
-                <div
-                  class="session-preview-title"
-                  data-session-preview-title
-                >
-                  {sess().title}
+                <div class="session-preview-head">
+                  <div
+                    class="session-preview-title"
+                    data-session-preview-title
+                  >
+                    {sess().title}
+                  </div>
+                  <Show when={sess().starred}>
+                    <Pin
+                      class="session-preview-pin"
+                      aria-label="Pinned"
+                    />
+                  </Show>
                 </div>
                 <div class="session-preview-meta" data-session-preview-meta>
                   <span class="session-preview-project truncate">
                     {projectLabel()}
                   </span>
-                  <span
-                    class="session-preview-status"
-                    data-tone={badge().tone}
-                    data-session-preview-status
-                  >
-                    {badge().label}
-                  </span>
+                  <div class="session-preview-badges">
+                    <Show when={snoozeEntry()}>
+                      {(en) => (
+                        <span
+                          class="session-preview-status"
+                          data-tone="snoozed"
+                        >
+                          Snoozed · {formatSnoozeBadge(en(), relativeTimeNow())}
+                        </span>
+                      )}
+                    </Show>
+                    <Show when={sess().isDraft || hasUnsentDraft(sess().id)}>
+                      <span class="session-preview-status" data-tone="draft">
+                        Draft
+                      </span>
+                    </Show>
+                    <span
+                      class="session-preview-status"
+                      data-tone={badge().tone}
+                      data-session-preview-status
+                    >
+                      {badge().label}
+                    </span>
+                  </div>
                 </div>
+                <Show when={sess().lastActiveAtMs}>
+                  {(ts) => (
+                    <div
+                      class="session-preview-time"
+                      data-session-preview-time
+                    >
+                      Active {formatRelativeTime(ts(), relativeTimeNow())} ·{" "}
+                      {formatExactTime(ts())}
+                    </div>
+                  )}
+                </Show>
                 <Show when={sess().latestFyi}>
                   {(fyi) => (
                     <div
@@ -4756,6 +5545,16 @@ export function Shell(p: {
                       <span class="session-preview-fyi-label">FYI</span>
                       <p class="session-preview-fyi-text">{fyi()}</p>
                     </div>
+                  )}
+                </Show>
+                <Show when={previewSnippet()}>
+                  {(snippet) => (
+                    <p
+                      class="session-preview-snippet"
+                      data-session-preview-snippet
+                    >
+                      {snippet()}
+                    </p>
                   )}
                 </Show>
               </div>
@@ -4804,6 +5603,51 @@ export function Shell(p: {
                 attrs: { "data-ctx-toggle-unread": "" },
                 onSelect: () => void setSessionUnreadState(target.id, !target.unread),
               });
+            }
+            if (single && !single.isDraft) {
+              const target = single;
+              if (isSessionSnoozed(target)) {
+                list.push({
+                  label: "Unsnooze",
+                  icon: () => <Bell />,
+                  attrs: { "data-ctx-unsnooze": "" },
+                  onSelect: () => unsnoozeSession(target.id),
+                });
+              } else {
+                list.push(
+                  { kind: "separator" },
+                  {
+                    label: "Snooze 1 hour",
+                    icon: () => <Clock />,
+                    attrs: { "data-ctx-snooze-1h": "" },
+                    onSelect: () => snoozeSession(target, "1h"),
+                  },
+                  {
+                    label: "Snooze until tomorrow",
+                    icon: () => <BellOff />,
+                    attrs: { "data-ctx-snooze-tomorrow": "" },
+                    onSelect: () => snoozeSession(target, "tomorrow"),
+                  },
+                  {
+                    label: "Snooze until reply",
+                    icon: () => <Clock />,
+                    attrs: { "data-ctx-snooze-reply": "" },
+                    onSelect: () => snoozeSession(target, "until_reply"),
+                  },
+                );
+              }
+            }
+            if (single) {
+              const target = single;
+              list.push(
+                { kind: "separator" },
+                {
+                  label: "Copy as Markdown",
+                  icon: () => <FileText />,
+                  attrs: { "data-ctx-copy-markdown": "" },
+                  onSelect: () => void copyConversationAsMarkdown(target),
+                },
+              );
             }
             if (rawSessionIdOf(single)) {
               const target = single;
@@ -4879,10 +5723,25 @@ export function Shell(p: {
                 {
                   label: "Reconnect",
                   icon: () => <RotateCw />,
-                  onSelect: () => c.reconnectNow?.(),
+                  onSelect: () => void triggerHostReconnect(gk.split("\0")[0]!),
                 },
               );
             }
+            list.push(
+              { kind: "separator" },
+              {
+                label: "Collapse all projects",
+                icon: () => <FoldVertical />,
+                attrs: { "data-collapse-all-projects": "" },
+                onSelect: () => collapseAllProjects(),
+              },
+              {
+                label: "Expand all projects",
+                icon: () => <UnfoldVertical />,
+                attrs: { "data-expand-all-projects": "" },
+                onSelect: () => expandAllProjects(),
+              },
+            );
             list.push({ kind: "separator" });
             if (menu().canReveal && c.revealInFinder) {
               list.push({

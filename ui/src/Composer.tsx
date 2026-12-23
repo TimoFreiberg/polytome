@@ -11,6 +11,7 @@ import {
   AlertTriangle,
   ArrowUp,
   Bot,
+  ChevronDown,
   Cpu,
   File,
   FileCode,
@@ -3728,6 +3729,7 @@ export function Composer(p: {
               {projectMeta().name}
               {projectMeta().hostLabel ? " · " + projectMeta().hostLabel : ""}
             </span>
+            <ChevronDown class="composer-project-chevron" aria-hidden="true" />
           </button>
         </div>
       </Show>

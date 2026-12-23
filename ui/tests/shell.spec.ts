@@ -1262,3 +1262,182 @@ test("Round-3: 2-column Settings (swatches, pill Switch, Shortcuts search/unbind
   );
   await p.keyboard.press("Escape");
 });
+
+test("empty-session landing centers composer and type-anywhere focuses composer without stealing Space or shortcuts", async ({
+  page: p,
+}) => {
+  // Active demo session "a" has messages -> not empty landing.
+  await expect(p.locator("[data-empty-session-landing]")).toHaveCount(0);
+
+  // Create a new session -> empty-session landing header is centered above composer.
+  await p.locator("aside.sidebar button", { hasText: "New session" }).click();
+  await expect(p.locator("[data-empty-session='true']")).toBeVisible();
+  await expect(p.locator("[data-empty-session-landing]")).toBeVisible();
+  await expect(p.locator("[data-empty-session-landing]")).toContainText("atlas");
+
+  // Type-anywhere: blur composer, then type a printable character -> focuses composer & inserts key.
+  const composer = p.locator("[data-composer]");
+  await p.locator(".workbench-bar").click();
+  await expect(composer).not.toBeFocused();
+  await p.keyboard.press(" ");
+  await expect(composer).not.toBeFocused();
+  await p.keyboard.press("h");
+  await expect(composer).toBeFocused();
+  await expect(composer).toHaveValue("h");
+
+  // Switching back to session "a" removes empty-session landing.
+  await p.locator('aside.sidebar .session.row[data-session-id="a"]').click();
+  await expect(p.locator("[data-empty-session-landing]")).toHaveCount(0);
+});
+
+test("boot skeleton, session skeleton, upgraded 0-session fallback, and single host connection banner", async ({
+  page: p,
+}) => {
+  let resolveBootstrap!: () => void;
+  let resolveSubscribe!: () => void;
+  let emitEvent = (_event: unknown) => {};
+  const configureCalls: Array<{ hosts: Array<{ alias: string }> }> = [];
+  let bootReqId: string | null = null;
+  let subReqId: string | null = null;
+  const sessions = [
+    {
+      session_key: "ssh:mini:s1",
+      session_id: "s1",
+      host_id: "ssh:mini",
+      remote_host_label: "mini",
+      title: "Remote build",
+      project_name: "rex",
+      project_path: "/srv/rex",
+      activity: {},
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+      warm_cache: { state: "unknown_or_cold" },
+      lifecycle: "live",
+    },
+  ];
+  const hosts = [
+    {
+      host_id: "ssh:mini",
+      label: "mini",
+      is_local: false,
+      ssh_target: "mini",
+      connection_state: "error",
+      last_error: "ssh timeout",
+    },
+  ];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    emitEvent = (event) => ws.send(JSON.stringify({ event }));
+    resolveBootstrap = () => {
+      ws.send(
+        JSON.stringify({
+          id: bootReqId,
+          res: {
+            ok: true,
+            data: {
+              sessions,
+              archived_recent: [],
+              slash_commands: [],
+              hosts,
+            },
+          },
+        }),
+      );
+    };
+    resolveSubscribe = () => {
+      ws.send(
+        JSON.stringify({
+          id: subReqId,
+          res: {
+            ok: true,
+            data: {
+              session_key: "ssh:mini:s1",
+              header: {
+                title: "Remote build",
+                active_model: "Model",
+                permission_monitor: "ask",
+                active_facet: "execute",
+                cwd: "/srv/rex",
+                project_cwd: "/srv/rex",
+              },
+              catalog: { models: [], facets: [], mcp_servers: [] },
+              transcript: [],
+              interrogatives: [],
+              attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+              queued_inputs: [],
+              fyi_updates: [],
+            },
+          },
+        }),
+      );
+    };
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (req.type === "get_bootstrap") {
+        bootReqId = id;
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        subReqId = id;
+        return;
+      }
+      if (req.type === "configure_ssh_hosts") {
+        configureCalls.push({ hosts: req.hosts });
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: true,
+              data: {
+                hosts: hosts.map((h) => ({
+                  ...h,
+                  connection_state: "connected",
+                  last_error: null,
+                })),
+              },
+            },
+          }),
+        );
+        return;
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data: { applied: true } } }));
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  // 1. Boot skeleton appears while get_bootstrap is pending.
+  await expect(p.locator("[data-boot-skeleton]")).toBeVisible();
+  await expect.poll(() => bootReqId).not.toBeNull();
+  resolveBootstrap();
+  await expect(p.locator("[data-boot-skeleton]")).toHaveCount(0);
+
+  // 2. Session skeleton appears while subscribe_session is pending.
+  await expect(p.locator("[data-session-skeleton]")).toBeVisible();
+  await expect.poll(() => subReqId).not.toBeNull();
+  resolveSubscribe();
+  await expect(p.locator("[data-session-skeleton]")).toHaveCount(0);
+
+  // 3. Single hoisted connection banner for SSH host error (zero parallel .toast.error).
+  const banner = p.locator("[data-connection-banner]");
+  await expect(banner).toHaveCount(1);
+  await expect(banner).toHaveAttribute("data-connection-kind", "host");
+  await expect(banner).toContainText("ssh timeout");
+  await expect(p.locator(".toast.error")).toHaveCount(0);
+
+  // Clicking Reconnect targets the SSH host via configure_ssh_hosts.
+  await banner.locator("[data-connection-reconnect]").click();
+  await expect.poll(() => configureCalls.length).toBeGreaterThan(0);
+  expect(configureCalls[0]!.hosts.some((h) => h.alias === "mini")).toBe(true);
+  await expect(banner).toHaveCount(0);
+
+  // 4. 0-session fallback shows New session, Open project, and Archived sessions.
+  emitEvent({
+    type: "sessions_updated",
+    sessions: [],
+    archived_recent: [],
+  });
+  const emptyFallback = p.locator("[data-session-empty]");
+  await expect(emptyFallback).toBeVisible();
+  await expect(emptyFallback.locator("[data-empty-new-session]")).toBeVisible();
+  await expect(emptyFallback.locator("[data-empty-open-project]")).toBeVisible();
+  await expect(emptyFallback.locator("[data-empty-archived-sessions]")).toBeVisible();
+});

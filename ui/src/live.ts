@@ -1086,6 +1086,44 @@ export async function live(): Promise<Live> {
     }
     void triggerLagRecovery();
   }
+  async function reconnectHost(hostId: string) {
+    if (bridgeState() !== "connected") {
+      reconnectBridgeNow();
+      return;
+    }
+    if (!hostId || hostId === "local") {
+      void triggerLagRecovery();
+      return;
+    }
+    const targetAlias = hostId.replace(/^ssh:/, "");
+    const configs = new Map<string, SshHostInput>();
+    for (const cfg of preferences().ssh_hosts ?? []) {
+      configs.set(cfg.alias, cfg);
+    }
+    for (const h of rows.hosts) {
+      if (h.is_local) continue;
+      const alias = h.ssh_target || h.host_id.replace(/^ssh:/, "");
+      if (!configs.has(alias)) configs.set(alias, { alias });
+    }
+    if (targetAlias && !configs.has(targetAlias)) {
+      configs.set(targetAlias, { alias: targetAlias });
+    }
+    const list = [...configs.values()];
+    if (list.length === 0) {
+      void triggerLagRecovery();
+      return;
+    }
+    const res = await call({ type: "configure_ssh_hosts", hosts: list });
+    update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+    const cur = active();
+    if (cur && !cur.startsWith("new:") && cur.startsWith(hostId + ":")) {
+      const curGen = generation;
+      await subscribeWithEventReplay(
+        cur,
+        () => cur === active() && curGen === generation,
+      );
+    }
+  }
   rpcRef = call;
   setExternalOpener(async (url) => {
     await call({ type: "open_external_url", url });
@@ -1351,6 +1389,7 @@ export async function live(): Promise<Live> {
     failure,
     bridgeState,
     reconnectNow,
+    reconnectHost,
     putStore,
     savePrefs,
     preferences,
@@ -1752,6 +1791,21 @@ export async function live(): Promise<Live> {
       } catch (e) {
         fail(String(e));
       }
+    },
+    async loadOlder(id) {
+      if (id.startsWith("new:")) return;
+      const v = views[id],
+        before_token = v?.oldest_history_token;
+      if (!before_token) return;
+      const res = await call({
+        type: "load_older_history",
+        session_key: id,
+        before_token,
+      });
+      if (views[id]?.oldest_history_token !== before_token) return;
+      set(id, "transcript", (t) => [...res.prepended_items, ...t]);
+      set(id, "has_older_history", res.has_older_history);
+      set(id, "oldest_history_token", res.oldest_history_token);
     },
     subscribe(id) {
       if (id.startsWith("new:")) {

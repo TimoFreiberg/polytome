@@ -6,7 +6,13 @@ import {
   Show,
   ErrorBoundary,
 } from "solid-js";
-import { Upload } from "lucide-solid";
+import {
+  CircleAlert,
+  Folder,
+  LoaderCircle,
+  PowerOff,
+  Upload,
+} from "lucide-solid";
 import type { EvidenceEntry } from "./bridge-contract";
 import type { Live } from "./live";
 import type { StripActions } from "./Workbench";
@@ -42,6 +48,26 @@ function setOverviewPref(sessionKey: string, value: boolean | undefined) {
     if (prev[sessionKey] === value) return prev;
     return { ...prev, [sessionKey]: value };
   });
+}
+function SessionSkeleton() {
+  return (
+    <div
+      class="session-skeleton"
+      data-session-skeleton
+      role="status"
+      aria-label="Loading session"
+    >
+      <div class="session-skeleton-thread" aria-hidden="true">
+        <div class="pt-skeleton pt-skeleton-card is-user" />
+        <div class="pt-skeleton pt-skeleton-line" />
+        <div class="pt-skeleton pt-skeleton-line is-medium" />
+        <div class="pt-skeleton pt-skeleton-line is-short" />
+      </div>
+      <div class="session-skeleton-composer" aria-hidden="true">
+        <div class="pt-skeleton pt-skeleton-compose-box" />
+      </div>
+    </div>
+  );
 }
 export function SessionPane(p: {
   client: Live;
@@ -409,9 +435,33 @@ export function SessionPane(p: {
     >
       <Show
         when={c.view(session_key)}
-        fallback={<div class="document">Loading session…</div>}
+        fallback={<SessionSkeleton />}
       >
-        {(v) => (
+        {(v) => {
+          const isEmptySession = () =>
+            v().transcript.length === 0 &&
+            !v().has_older_history &&
+            !v().interrogatives[0];
+          const landingMeta = () => {
+            const sum = c.summary(session_key);
+            const path =
+              sum?.project_path ||
+              v().header.project_cwd ||
+              v().header.cwd ||
+              "";
+            const name =
+              sum?.project_name ||
+              path.split("/").filter(Boolean).at(-1) ||
+              path ||
+              "Project";
+            const hostId = sum?.host_id || "local";
+            const hostLabel =
+              hostId === "local"
+                ? "Local"
+                : `SSH · ${sum?.remote_host_label || hostId.replace(/^ssh:/, "")}`;
+            return { path, name, hostLabel, isRemote: hostId !== "local" };
+          };
+          return (
           <Show
             when={p.pane.kind === "conversation"}
             fallback={
@@ -424,7 +474,12 @@ export function SessionPane(p: {
               />
             }
           >
-            <div class="chat" ref={bindChatDropZone}>
+            <div
+              class="chat"
+              classList={{ "is-empty-session": isEmptySession() }}
+              data-empty-session={isEmptySession() ? "true" : undefined}
+              ref={bindChatDropZone}
+            >
               <Show when={dropOverlay()}>
                 <div
                   class="chat-drop-overlay"
@@ -525,8 +580,30 @@ export function SessionPane(p: {
                 <div class="stopped-banner">
                   <Show
                     when={!resuming()}
-                    fallback={<span>Starting session…</span>}
+                    fallback={
+                      <>
+                        <LoaderCircle
+                          class="spin stopped-banner-icon"
+                          aria-hidden="true"
+                        />
+                        <span>Starting session…</span>
+                      </>
+                    }
                   >
+                    <Show
+                      when={resumeError()}
+                      fallback={
+                        <PowerOff
+                          class="stopped-banner-icon"
+                          aria-hidden="true"
+                        />
+                      }
+                    >
+                      <CircleAlert
+                        class="stopped-banner-icon error"
+                        aria-hidden="true"
+                      />
+                    </Show>
                     <span>Session stopped</span>
                     <Show when={resumeError()}>
                       <small class="error">{resumeError()}</small>
@@ -673,65 +750,29 @@ export function SessionPane(p: {
                   )
                 }
               />
-              <Show
-                when={(() => {
-                  const bState = c.bridgeState();
-                  if (bState === "reconnecting" || bState === "disconnected") {
-                    return {
-                      kind: "bridge" as const,
-                      text:
-                        bState === "reconnecting"
-                          ? "Connection lost · Reconnecting…"
-                          : "Connection lost · Disconnected",
-                    };
-                  }
-                  const sum = c.summary(session_key);
-                  const hostId = sum?.host_id ?? "local";
-                  const host = c.hosts?.().find((h) => h.host_id === hostId);
-                  const hState = host?.connection_state as string | undefined;
-                  if (
-                    hState === "reconnecting" ||
-                    hState === "error" ||
-                    hState === "disconnected"
-                  ) {
-                    const label =
-                      host?.label ||
-                      sum?.remote_host_label ||
-                      hostId.replace(/^ssh:/, "");
-                    return {
-                      kind: "host" as const,
-                      text:
-                        hState === "error"
-                          ? host?.last_error
-                            ? `Connection error · ${label} · ${host.last_error}`
-                            : `Connection error · ${label}`
-                          : `Reconnecting to ${label}…`,
-                    };
-                  }
-                  return null;
-                })()}
-              >
-                {(banner) => (
-                  <div
-                    class="connection-banner"
-                    data-connection-banner
-                    data-connection-kind={banner().kind}
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <span class="connection-banner-text">
-                      {banner().text}
+              <Show when={isEmptySession()}>
+                <div
+                  class="empty-session-landing"
+                  data-empty-session-landing
+                >
+                  <div class="empty-session-badge">
+                    <Folder aria-hidden="true" />
+                    <span class="empty-session-project">
+                      {landingMeta().name}
                     </span>
-                    <button
-                      type="button"
-                      class="connection-banner-btn"
-                      data-connection-reconnect
-                      onClick={() => c.reconnectNow()}
+                    <span
+                      class="empty-session-host"
+                      data-remote={landingMeta().isRemote ? "true" : undefined}
                     >
-                      Reconnect
-                    </button>
+                      {landingMeta().hostLabel}
+                    </span>
                   </div>
-                )}
+                  <Show when={landingMeta().path}>
+                    <div class="empty-session-path truncate" title={landingMeta().path}>
+                      {landingMeta().path}
+                    </div>
+                  </Show>
+                </div>
               </Show>
               <Show when={!v().interrogatives[0]}>
                 <Composer
@@ -792,7 +833,8 @@ export function SessionPane(p: {
               </Show>
             </div>
           </Show>
-        )}
+          );
+        }}
       </Show>
     </ErrorBoundary>
   );

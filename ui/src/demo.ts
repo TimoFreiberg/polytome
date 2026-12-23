@@ -63,7 +63,14 @@ export function demo(): Client {
       waiting: true,
       warmUntil: Date.now() + 240000,
     },
-    { ...base, id: "d", title: "Preview server", busy: true },
+    {
+      ...base,
+      id: "d",
+      title: "Preview server",
+      busy: true,
+      prompt: "Show the preview server start command.",
+      answer: "Run the dev server with:\n\n```bash\npnpm --dir ui dev --port 5173\n```",
+    },
     {
       ...base,
       id: "e",
@@ -102,6 +109,12 @@ export function demo(): Client {
       setAliases(hosts.map(host => host.alias));
     },
     reconnectNow: () => setAliases([...new Set([...aliases(), "mini"])]),
+    reconnectHost: async (hostId) => {
+      const alias = hostId.replace(/^ssh:/, "");
+      if (alias && alias !== "local") {
+        setAliases([...new Set([...aliases(), alias])]);
+      }
+    },
     sessions: () =>
       rows()
         .filter((x) => !hidden().includes(x.id))

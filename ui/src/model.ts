@@ -6,8 +6,10 @@ import type {
   NotificationSound,
   ProjectCandidateEntry,
   SessionReloadStatus,
+  SessionViewSnapshot,
   ThemeCatalogEntry,
 } from "./bridge-contract";
+import type { BridgeConnectionState } from "./transport";
 import type {
   FsCatalogResponse,
   SearchConversationsResponse,
@@ -129,7 +131,12 @@ export interface Client {
   ) => Promise<SearchConversationsResponse>;
   resume?: (host_id: string, session_id: string) => Promise<string>;
   hosts?: () => HostSummary[];
+  bridgeState?: () => BridgeConnectionState;
+  failure?: () => string;
   reconnectNow?: () => void;
+  reconnectHost?: (hostId: string) => Promise<void>;
+  view?: (id: string) => SessionViewSnapshot | undefined;
+  loadOlder?: (id: string) => Promise<void>;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
   configure?: (hosts: SshHostInput[]) => Promise<void>;
   themes?: () => ThemeCatalogEntry[];

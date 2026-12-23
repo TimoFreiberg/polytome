@@ -2809,3 +2809,83 @@ test("Command Palette polish: leading icons, match highlights across all section
   );
   await expect(palette.locator("[data-palette-searching]")).toHaveCount(0);
 });
+
+test("Copy conversation as Markdown, Copy last code block, and Collapse/Expand all projects via Cmd+K and context menus", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.addInitScript(() => {
+    const writes: string[] = [];
+    (window as unknown as { __copiedTexts?: string[] }).__copiedTexts = writes;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          writes.push(text);
+        },
+      },
+    });
+  });
+  await p.goto("/?demo");
+  await expect(p.locator(".operator")).toContainText("startup");
+
+  // 1. Switch to session "d" (Preview server, which has a fenced bash code block) and run Copy last code block via Cmd+K.
+  await p.locator('[data-session-id="d"]').click();
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+  const input = palette.getByRole("combobox", { name: "Search" });
+  await input.fill("Copy last code block");
+  await p.keyboard.press("Enter");
+  await expect(p.getByRole("status")).toContainText("Copied last code block");
+
+  const afterCode = await p.evaluate(
+    () => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.at(-1) ?? "",
+  );
+  expect(afterCode).toBe("pnpm --dir ui dev --port 5173");
+
+  // 2. Run Copy conversation as Markdown via Cmd+K.
+  await p.keyboard.press("Meta+KeyK");
+  await input.fill("Copy conversation as Markdown");
+  await p.keyboard.press("Enter");
+  await expect(p.getByRole("status")).toContainText("Copied conversation as Markdown");
+
+  const afterMd = await p.evaluate(
+    () => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.at(-1) ?? "",
+  );
+  expect(afterMd).toContain("# Preview server");
+  expect(afterMd).toContain("## User");
+  expect(afterMd).toContain("## Assistant");
+
+  // 3. Copy as Markdown from session context menu on session "a".
+  await p.locator('[data-session-id="a"]').click({ button: "right" });
+  await p.locator("[data-ctx-copy-markdown]").click();
+  const afterCtxMd = await p.evaluate(
+    () => (window as unknown as { __copiedTexts?: string[] }).__copiedTexts?.at(-1) ?? "",
+  );
+  expect(afterCtxMd).toContain("# Cold start regression");
+
+  // 4. Collapse all projects via Cmd+K keeps active session's project ("atlas") open and collapses "rex".
+  await p.keyboard.press("Meta+KeyK");
+  await input.fill("Collapse all projects");
+  await p.keyboard.press("Enter");
+  await expect(
+    p.locator('[data-project-group="local:atlas"] button.project'),
+  ).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    p.locator('[data-project-group="ssh:mini:rex"] button.project'),
+  ).toHaveAttribute("aria-expanded", "false");
+
+  // 5. Expand all projects via project context menu restores "rex".
+  await p
+    .locator('[data-project-group="local:atlas"] [aria-haspopup="menu"]')
+    .click();
+  await expect(p.locator("[data-collapse-all-projects]")).toBeVisible();
+  await p.locator("[data-expand-all-projects]").click();
+  await expect(
+    p.locator('[data-project-group="ssh:mini:rex"] button.project'),
+  ).toHaveAttribute("aria-expanded", "true");
+});
