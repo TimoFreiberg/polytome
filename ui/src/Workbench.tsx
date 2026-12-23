@@ -357,6 +357,42 @@ export function Workbench(p: {
     }
   });
 
+  createEffect(() => {
+    if (!isFull() || !floatingComposer()) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target || mainEl?.contains(target)) return;
+      if (
+        target instanceof Element &&
+        target.closest(
+          '.foot-pop, .context-menu, .overlay, [data-modal], [role="dialog"], [role="menu"], [role="listbox"], [data-floating-composer-toggle]',
+        )
+      ) {
+        return;
+      }
+      setFloatingComposer(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || hasOpenModal()) return;
+      if (
+        document.querySelector(
+          ".pin, .foot-pop, .diff-comment-form, .context-menu",
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      setFloatingComposer(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown);
+    });
+  });
+
   function resolvePane(tab: WorkbenchTabState): Pane {
     const live = availablePanes().find((x) => x.id === tab.id);
     if (live) return live;
@@ -588,6 +624,96 @@ export function Workbench(p: {
     if (!id || !tabs().some((t) => t.id === id)) return false;
     closeTab(id);
     return true;
+  }
+
+  function closeTabsBulk(targetIds: string[], preferredActiveId?: string) {
+    if (targetIds.length === 0) return;
+    const targetSet = new Set(targetIds);
+    const cur = tabs();
+    const cleanIds = new Set<string>();
+    const dirtyTabs: WorkbenchTabState[] = [];
+    const newlyClosed: WorkbenchTabState[] = [];
+
+    cur.forEach((tab, idx) => {
+      if (!targetSet.has(tab.id)) return;
+      if (isTabDirty(sessionId, tab.id)) {
+        dirtyTabs.push(tab);
+        return;
+      }
+      cleanIds.add(tab.id);
+      clearFileBuffer(sessionId, tab.id);
+      if (!tab.preview) {
+        newlyClosed.push({
+          id: tab.id,
+          kind: tab.kind,
+          title: tab.title,
+          scroll_top: scrollTops.get(tab.id) ?? tab.scroll_top ?? 0,
+          closed_index: idx,
+        });
+      }
+    });
+
+    if (cleanIds.size > 0) {
+      if (newlyClosed.length > 0) {
+        const closedIds = new Set(newlyClosed.map((t) => t.id));
+        setClosedTabs(
+          [
+            ...closedTabs().filter((t) => !closedIds.has(t.id)),
+            ...newlyClosed,
+          ].slice(-MAX_CLOSED_TABS),
+        );
+      }
+      const next = cur.filter((t) => !cleanIds.has(t.id));
+      setTabs(next);
+      if (pendingCloseTab() && cleanIds.has(pendingCloseTab()!.id)) {
+        setPendingCloseTab(null);
+      }
+      if (next.length === 0) {
+        setActiveTabId(null);
+        setLayout("hidden");
+        setFloatingComposer(false);
+      } else if (!activeTabId() || !next.some((t) => t.id === activeTabId())) {
+        const fallback =
+          (preferredActiveId && next.find((t) => t.id === preferredActiveId)) ||
+          next[0];
+        setActiveTabId(fallback?.id ?? null);
+      }
+      flushPersistNow();
+    }
+
+    if (dirtyTabs.length > 0) {
+      setActiveTabId(dirtyTabs[0].id);
+      setPendingCloseTab(dirtyTabs[0]);
+      flushPersistNow();
+    }
+  }
+
+  function closeOtherTabs(keepTabId: string) {
+    const targetIds = tabs()
+      .filter((t) => t.id !== keepTabId)
+      .map((t) => t.id);
+    closeTabsBulk(targetIds, keepTabId);
+  }
+
+  function closeTabsToRight(tabId: string) {
+    const cur = tabs();
+    const idx = cur.findIndex((t) => t.id === tabId);
+    if (idx < 0 || idx >= cur.length - 1) return;
+    const targetIds = cur.slice(idx + 1).map((t) => t.id);
+    closeTabsBulk(targetIds, tabId);
+  }
+
+  function reorderTab(fromId: string, toIndex: number) {
+    const cur = tabs();
+    const fromIdx = cur.findIndex((t) => t.id === fromId);
+    if (fromIdx < 0) return;
+    const clamped = Math.max(0, Math.min(cur.length - 1, toIndex));
+    if (fromIdx === clamped) return;
+    const next = [...cur];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(clamped, 0, moved);
+    setTabs(next);
+    flushPersistNow();
   }
 
   async function confirmSaveClose(tabId: string) {
@@ -825,6 +951,34 @@ export function Workbench(p: {
     e.preventDefault();
   }
 
+  function onResizeKeyDown(e: KeyboardEvent) {
+    if (effectiveLayout() !== "split" || !workbenchEl) return;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const sidebarEl = workbenchEl.querySelector<HTMLElement>(
+      "[data-right-sidebar]",
+    );
+    const cw = workbenchEl.clientWidth || containerWidth();
+    const maxRight = Math.max(MIN_SIDEBAR_WIDTH, cw - MIN_MAIN_WIDTH);
+    const minRight = Math.min(MIN_SIDEBAR_WIDTH, maxRight);
+    const currentWidth =
+      effectiveSplitWidth() ??
+      Math.round(
+        sidebarEl?.getBoundingClientRect().width ?? cw * 0.46,
+      );
+    const step = e.shiftKey ? 48 : 20;
+    const delta = e.key === "ArrowLeft" ? step : -step;
+    const nextWidth = Math.round(
+      Math.max(minRight, Math.min(maxRight, currentWidth + delta)),
+    );
+    setSplitWidth(nextWidth);
+    workbenchEl.dataset.hasSplitWidth = "true";
+    workbenchEl.style.setProperty("--right-sidebar-width", `${nextWidth}px`);
+    flushPersistNow();
+    window.dispatchEvent(new CustomEvent("pt-resize-end"));
+  }
+
   function cycleTab(delta: 1 | -1) {
     const list = tabs();
     if (list.length === 0) return;
@@ -1053,6 +1207,15 @@ export function Workbench(p: {
           <div class="floating-head">
             <MessageSquare />
             <strong class="truncate">{p.session.title}</strong>
+            <Show when={p.session.waiting}>
+              <span
+                class="float-waiting-badge"
+                data-floating-waiting-badge
+              >
+                <span class="float-waiting-dot" aria-hidden="true" />
+                <span>Waiting for input</span>
+              </span>
+            </Show>
             <span class="fill" />
             <button
               type="button"
@@ -1229,11 +1392,19 @@ export function Workbench(p: {
         <div
           class="wb-resize"
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
           aria-label="Resize right sidebar"
+          aria-valuemin={MIN_SIDEBAR_WIDTH}
+          aria-valuemax={Math.max(
+            MIN_SIDEBAR_WIDTH,
+            containerWidth() - MIN_MAIN_WIDTH,
+          )}
+          aria-valuenow={effectiveSplitWidth()}
           data-workbench-resizer
           classList={{ dragging: draggingResize() }}
           onPointerDown={startResize}
+          onKeyDown={onResizeKeyDown}
           onDblClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -1262,6 +1433,9 @@ export function Workbench(p: {
           onSelectTab={selectTab}
           onPinTab={pinTab}
           onCloseTab={closeTab}
+          onCloseOtherTabs={closeOtherTabs}
+          onCloseTabsToRight={closeTabsToRight}
+          onReorderTab={reorderTab}
           onConfirmSaveClose={(tabId) => void confirmSaveClose(tabId)}
           onConfirmDiscardClose={confirmDiscardClose}
           onCancelClose={() => setPendingCloseTab(null)}
@@ -1275,9 +1449,13 @@ export function Workbench(p: {
         <button
           type="button"
           class="float-button"
+          classList={{ "is-waiting": !!p.session.waiting }}
           data-floating-composer-toggle
-          title="Compose"
-          aria-label="Compose"
+          data-waiting={p.session.waiting ? "true" : undefined}
+          title={p.session.waiting ? "Compose · waiting for input" : "Compose"}
+          aria-label={
+            p.session.waiting ? "Compose, waiting for input" : "Compose"
+          }
           onClick={() => {
             setFloatingComposer(true);
             focusChatComposer();
@@ -1285,6 +1463,16 @@ export function Workbench(p: {
         >
           <MessageSquare />
           <span>Compose</span>
+          <Show when={p.session.waiting}>
+            <span
+              class="float-waiting-badge"
+              data-floating-waiting-badge
+              aria-hidden="true"
+            >
+              <span class="float-waiting-dot" />
+              <span>Waiting</span>
+            </span>
+          </Show>
         </button>
       </Show>
     </div>

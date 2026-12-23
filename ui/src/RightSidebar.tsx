@@ -9,6 +9,7 @@ import {
   untrack,
   type JSX,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 import {
   Bot,
   FileCode2,
@@ -202,6 +203,9 @@ export function RightSidebar(p: {
   onSelectTab: (tabId: string) => void;
   onPinTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  onCloseOtherTabs?: (tabId: string) => void;
+  onCloseTabsToRight?: (tabId: string) => void;
+  onReorderTab?: (fromId: string, toIndex: number) => void;
   onConfirmSaveClose?: (tabId: string) => void;
   onConfirmDiscardClose?: (tabId: string) => void;
   onCancelClose?: () => void;
@@ -340,7 +344,211 @@ export function RightSidebar(p: {
   });
   let tabsEl: HTMLDivElement | undefined;
   let tabbarDblClickArmed = false;
+  let stopTabDrag: (() => void) | undefined;
+  let suppressTabClick = false;
   const mountedAt = performance.now();
+
+  const [draggingTabId, setDraggingTabId] = createSignal<string | null>(null);
+  const [dropIndicator, setDropIndicator] = createSignal<{
+    tabId: string;
+    side: "before" | "after";
+  } | null>(null);
+  const [tabCtxMenu, setTabCtxMenu] = createSignal<{
+    tabId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  let tabCtxMenuEl: HTMLDivElement | undefined;
+
+  const ctxMenuTab = createMemo(() => {
+    const menu = tabCtxMenu();
+    if (!menu) return null;
+    const idx = p.tabs.findIndex((t) => t.id === menu.tabId);
+    if (idx < 0) return null;
+    return { tab: p.tabs[idx], index: idx };
+  });
+
+  createEffect(() => {
+    const menu = tabCtxMenu();
+    if (!menu) return;
+    if (!p.tabs.some((t) => t.id === menu.tabId)) {
+      setTabCtxMenu(null);
+      return;
+    }
+    const rafId = requestAnimationFrame(() => {
+      if (!tabCtxMenuEl) return;
+      const rect = tabCtxMenuEl.getBoundingClientRect();
+      const pad = 8;
+      const nextX = Math.max(
+        pad,
+        Math.min(menu.x, window.innerWidth - rect.width - pad),
+      );
+      const nextY = Math.max(
+        pad,
+        Math.min(menu.y, window.innerHeight - rect.height - pad),
+      );
+      if (nextX !== menu.x || nextY !== menu.y) {
+        setTabCtxMenu((prev) =>
+          prev && prev.tabId === menu.tabId
+            ? { ...prev, x: nextX, y: nextY }
+            : prev,
+        );
+      }
+      const firstBtn = tabCtxMenuEl.querySelector<HTMLButtonElement>(
+        "button:not([disabled])",
+      );
+      firstBtn?.focus();
+    });
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && tabCtxMenuEl?.contains(target)) return;
+      setTabCtxMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setTabCtxMenu(null);
+        return;
+      }
+      if (
+        (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+        tabCtxMenuEl
+      ) {
+        const items = Array.from(
+          tabCtxMenuEl.querySelectorAll<HTMLButtonElement>(
+            "button:not([disabled])",
+          ),
+        );
+        if (items.length === 0) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(
+          document.activeElement as HTMLButtonElement,
+        );
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx =
+          curIdx < 0
+            ? 0
+            : (curIdx + delta + items.length) % items.length;
+        items[nextIdx]?.focus();
+      }
+    };
+    const closeMenu = () => setTabCtxMenu(null);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", closeMenu);
+    window.addEventListener("resize", closeMenu);
+    onCleanup(() => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", closeMenu);
+      window.removeEventListener("resize", closeMenu);
+    });
+  });
+
+  function startTabReorder(e: PointerEvent, tabId: string) {
+    if (e.button !== 0 || p.tabs.length <= 1 || !tabsEl) return;
+    if (
+      e.target instanceof Element &&
+      e.target.closest(".rs-tab-close")
+    ) {
+      return;
+    }
+    stopTabDrag?.();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+    let pendingTargetIndex: number | null = null;
+
+    const computeDrop = (clientX: number) => {
+      if (!tabsEl) return;
+      const tabEls = Array.from(
+        tabsEl.querySelectorAll<HTMLElement>("[data-tab-id]"),
+      );
+      const fromIdx = p.tabs.findIndex((t) => t.id === tabId);
+      if (fromIdx < 0 || tabEls.length === 0) return;
+
+      let slotIdx = tabEls.length;
+      for (let i = 0; i < tabEls.length; i++) {
+        const rect = tabEls[i].getBoundingClientRect();
+        if (clientX < rect.left + rect.width / 2) {
+          slotIdx = i;
+          break;
+        }
+      }
+      const targetIdx = slotIdx > fromIdx ? slotIdx - 1 : slotIdx;
+      pendingTargetIndex = targetIdx;
+      if (targetIdx === fromIdx) {
+        setDropIndicator(null);
+      } else if (slotIdx < tabEls.length) {
+        setDropIndicator({
+          tabId: tabEls[slotIdx].dataset.tabId || "",
+          side: "before",
+        });
+      } else {
+        setDropIndicator({
+          tabId: tabEls[tabEls.length - 1].dataset.tabId || "",
+          side: "after",
+        });
+      }
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.isTrusted && ev.buttons === 0) {
+        finish(false);
+        return;
+      }
+      if (!started) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) {
+          return;
+        }
+        started = true;
+        setTabCtxMenu(null);
+        setDraggingTabId(tabId);
+      }
+      ev.preventDefault();
+      computeDrop(ev.clientX);
+    };
+
+    const finish = (commit: boolean) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+      stopTabDrag = undefined;
+      if (started) {
+        const fromIdx = p.tabs.findIndex((t) => t.id === tabId);
+        if (
+          commit &&
+          pendingTargetIndex !== null &&
+          fromIdx >= 0 &&
+          pendingTargetIndex !== fromIdx
+        ) {
+          p.onReorderTab?.(tabId, pendingTargetIndex);
+        }
+        suppressTabClick = true;
+        window.setTimeout(() => {
+          suppressTabClick = false;
+        }, 0);
+      }
+      setDraggingTabId(null);
+      setDropIndicator(null);
+    };
+
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+
+    stopTabDrag = () => finish(false);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
+  }
+
+  onCleanup(() => {
+    stopTabDrag?.();
+  });
 
   const scrollActiveTabIntoView = (activeId: string | null) => {
     const container = tabsEl;
@@ -403,12 +611,21 @@ export function RightSidebar(p: {
           p.onToggleZoom();
         }}
       >
-        <div class="rs-tabs" ref={tabsEl}>
+        <div
+          class="rs-tabs"
+          classList={{ "is-reordering": draggingTabId() !== null }}
+          ref={tabsEl}
+        >
           <For each={p.tabs}>
             {(tab) => {
               const Icon = iconForTabKind(tab.kind, tab.id);
               const isActive = () => p.activeTabId === tab.id;
               const isDirty = () => !!p.isTabDirty?.(tab.id);
+              const isDragging = () => draggingTabId() === tab.id;
+              const dropSide = () => {
+                const ind = dropIndicator();
+                return ind && ind.tabId === tab.id ? ind.side : undefined;
+              };
               return (
                 <div
                   class="rs-tab"
@@ -416,11 +633,33 @@ export function RightSidebar(p: {
                     active: isActive(),
                     "rs-tab-preview": !!tab.preview,
                     "rs-tab-dirty": isDirty(),
+                    dragging: isDragging(),
                   }}
                   data-tab-id={tab.id}
                   data-tab-kind={tab.kind}
                   data-preview={tab.preview ? "true" : undefined}
                   data-dirty={isDirty() ? "true" : undefined}
+                  data-drop-side={dropSide()}
+                  onPointerDown={(e) => startTabReorder(e, tab.id)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button !== 1) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTabCtxMenu(null);
+                    p.onCloseTab(tab.id);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTabCtxMenu({
+                      tabId: tab.id,
+                      x: e.clientX,
+                      y: e.clientY,
+                    });
+                  }}
                 >
                   <button
                     type="button"
@@ -434,7 +673,10 @@ export function RightSidebar(p: {
                           ? `${tab.title} (preview — double-click to pin)`
                           : tab.title
                     }
-                    onClick={() => p.onSelectTab(tab.id)}
+                    onClick={() => {
+                      if (suppressTabClick) return;
+                      p.onSelectTab(tab.id);
+                    }}
                     onDblClick={(e) => {
                       e.stopPropagation();
                       if (tab.preview) p.onPinTab(tab.id);
@@ -717,6 +959,86 @@ export function RightSidebar(p: {
           }}
         </For>
       </div>
+      <Show when={tabCtxMenu() && ctxMenuTab()}>
+        {(entry) => {
+          const menu = () => tabCtxMenu()!;
+          const isPreview = () => !!entry().tab.preview;
+          const canCloseOthers = () => p.tabs.length > 1;
+          const canCloseRight = () =>
+            entry().index >= 0 && entry().index < p.tabs.length - 1;
+          return (
+            <Portal
+              mount={document.querySelector(".shell") ?? document.body}
+            >
+              <div
+                ref={tabCtxMenuEl}
+                class="context-menu rs-tab-context-menu"
+                data-rs-tab-context-menu
+                data-tab-id={entry().tab.id}
+                role="menu"
+                aria-label={`Tab actions for ${entry().tab.title}`}
+                style={{
+                  left: `${menu().x}px`,
+                  top: `${menu().y}px`,
+                }}
+              >
+                <Show when={isPreview()}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-rs-tab-menu-keep-open
+                    onClick={() => {
+                      const id = entry().tab.id;
+                      setTabCtxMenu(null);
+                      p.onPinTab(id);
+                    }}
+                  >
+                    Keep Open
+                  </button>
+                </Show>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-rs-tab-menu-close
+                  onClick={() => {
+                    const id = entry().tab.id;
+                    setTabCtxMenu(null);
+                    p.onCloseTab(id);
+                  }}
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-rs-tab-menu-close-others
+                  disabled={!canCloseOthers()}
+                  onClick={() => {
+                    const id = entry().tab.id;
+                    setTabCtxMenu(null);
+                    p.onCloseOtherTabs?.(id);
+                  }}
+                >
+                  Close Other Tabs
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-rs-tab-menu-close-right
+                  disabled={!canCloseRight()}
+                  onClick={() => {
+                    const id = entry().tab.id;
+                    setTabCtxMenu(null);
+                    p.onCloseTabsToRight?.(id);
+                  }}
+                >
+                  Close Tabs to the Right
+                </button>
+              </div>
+            </Portal>
+          );
+        }}
+      </Show>
     </aside>
   );
 }
