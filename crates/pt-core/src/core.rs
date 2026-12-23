@@ -4939,9 +4939,16 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             session_key,
             target,
             enable_pointing_overlay,
+            inline_embed,
         } => {
-            let ticket =
-                open_artifact_ticket(inner, session_key, target, enable_pointing_overlay).await?;
+            let ticket = open_artifact_ticket(
+                inner,
+                session_key,
+                target,
+                enable_pointing_overlay,
+                inline_embed,
+            )
+            .await?;
             encode(ticket)
         }
         BridgeRequest::GetJjDiff {
@@ -6101,9 +6108,11 @@ async fn open_artifact_ticket(
     session_key: String,
     target: ArtifactTicketTarget,
     enable_pointing_overlay: Option<bool>,
+    inline_embed: Option<bool>,
 ) -> Result<ArtifactSandboxTicket, RpcError> {
     let runtime = current_runtime(inner, &session_key).await?;
     let overlay = enable_pointing_overlay.unwrap_or(false);
+    let is_inline_embed = inline_embed.unwrap_or(false);
     let frame_nonce = uuid::Uuid::new_v4().to_string();
     let ticket = uuid::Uuid::new_v4().to_string();
     let port = inner.sandbox.port();
@@ -6142,6 +6151,7 @@ async fn open_artifact_ticket(
                 TicketState {
                     frame_nonce: frame_nonce.clone(),
                     enable_pointing_overlay: overlay,
+                    inline_embed: is_inline_embed,
                     target: TicketTarget::File { payload, layout },
                 },
             );
@@ -6171,6 +6181,7 @@ async fn open_artifact_ticket(
                 TicketState {
                     frame_nonce: frame_nonce.clone(),
                     enable_pointing_overlay: overlay,
+                    inline_embed: is_inline_embed,
                     target: TicketTarget::PluginSurface {
                         session_key,
                         plugin,

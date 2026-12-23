@@ -927,6 +927,7 @@ export type BridgeRequest =
             http_path: string;
           };
       enable_pointing_overlay?: boolean;
+      inline_embed?: boolean;
     }
   | {
       type: "get_jj_diff";

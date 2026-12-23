@@ -4,11 +4,14 @@ import {
   createSignal,
   createMemo,
   createEffect,
+  createResource,
   onCleanup,
   onMount,
   type JSX,
 } from "solid-js";
+import { render } from "solid-js/web";
 import {
+  AlertCircle,
   ArrowDown,
   Check,
   ChevronDown,
@@ -16,12 +19,14 @@ import {
   ChevronUp,
   Copy,
   LoaderCircle,
+  PanelRightOpen,
   RotateCcw,
   X,
 } from "lucide-solid";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import type {
+  ArtifactSandboxTicket,
   DiffPreviewSummary,
   EvidenceEntry,
   TranscriptItem,
@@ -220,23 +225,308 @@ const MARKDOWN_SANITIZE_CONFIG = {
 };
 
 const TAIL_HIGHLIGHT_MIN_INTERVAL_MS = 120;
+const EMBED_NARROW_QUERY = "(max-width: 900px)";
+const EMBED_MAX_HEIGHT_NARROW = 450;
+const EMBED_MAX_HEIGHT_WIDE = 800;
+const EMBED_MIN_HEIGHT = 32;
+const EMBED_INITIAL_HEIGHT = 120;
+
+export type OpenArtifactTicketFn = (
+  path: string,
+) => Promise<ArtifactSandboxTicket>;
+
+type MarkdownBlock =
+  | { kind: "html"; html: string }
+  | { kind: "embed"; src: string; title?: string };
+
+const AGENT_EMBED_RE =
+  /<agent-embed\b([^>]*?)(?:\/>|>(?:(?:(?!<agent-embed\b)[\s\S])*?<\/agent-embed>)?)/gi;
+const HTML_ATTR_RE =
+  /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+
+function decodeBasicHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseEmbedAttributes(attrSource: string): {
+  src: string;
+  title?: string;
+} {
+  let src = "";
+  let title: string | undefined;
+  HTML_ATTR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = HTML_ATTR_RE.exec(attrSource)) !== null) {
+    const name = match[1].toLowerCase();
+    const value = decodeBasicHtmlEntities(
+      match[2] ?? match[3] ?? match[4] ?? "",
+    ).trim();
+    if (name === "src") {
+      src = value;
+    } else if (name === "title" && value) {
+      title = value;
+    }
+  }
+  return title ? { src, title } : { src };
+}
+
+function validateEmbedSrc(src: string): string | null {
+  const trimmed = src.trim();
+  if (!trimmed) return "Missing embed source path";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return "Only local workspace or scratch artifact paths are supported";
+  }
+  return null;
+}
 
 function sanitizeMarkdownHtml(rawHtml: string): string {
   return DOMPurify.sanitize(rawHtml, MARKDOWN_SANITIZE_CONFIG);
 }
 
-function lexMarkdownBlocks(text: string): string[] {
+function lexMarkdownBlocks(text: string): MarkdownBlock[] {
   if (!text) return [];
   const tokens = marked.lexer(text);
   const links = tokens.links;
-  const out: string[] = [];
+  const out: MarkdownBlock[] = [];
   for (const tok of tokens) {
     if (tok.type === "space" || tok.type === "def") continue;
     const single = Object.assign([tok], { links }) as typeof tokens;
-    const clean = sanitizeMarkdownHtml(marked.parser(single));
-    if (clean) out.push(clean);
+    const rawHtml = marked.parser(single);
+    if (!rawHtml) continue;
+    if (!/<agent-embed\b/i.test(rawHtml)) {
+      const clean = sanitizeMarkdownHtml(rawHtml);
+      if (clean.trim()) out.push({ kind: "html", html: clean });
+      continue;
+    }
+    AGENT_EMBED_RE.lastIndex = 0;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = AGENT_EMBED_RE.exec(rawHtml)) !== null) {
+      if (match.index > lastIndex) {
+        const before = sanitizeMarkdownHtml(rawHtml.slice(lastIndex, match.index));
+        if (before.trim()) out.push({ kind: "html", html: before });
+      }
+      const parsed = parseEmbedAttributes(match[1] ?? "");
+      out.push({ kind: "embed", src: parsed.src, title: parsed.title });
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < rawHtml.length) {
+      const after = sanitizeMarkdownHtml(rawHtml.slice(lastIndex));
+      if (after.trim()) out.push({ kind: "html", html: after });
+    }
   }
   return out;
+}
+
+function AgentEmbed(p: {
+  src: string;
+  title?: string;
+  openArtifactTicket?: OpenArtifactTicketFn;
+  onOpenInSidebar?: (src: string) => void;
+}) {
+  let frameEl: HTMLIFrameElement | undefined;
+  const [reloadSeq, setReloadSeq] = createSignal(0);
+  const [rawHeight, setRawHeight] = createSignal<number | null>(null);
+  const [isNarrow, setIsNarrow] = createSignal(
+    typeof window !== "undefined" &&
+      (window.innerWidth <= 900 || !!window.matchMedia?.(EMBED_NARROW_QUERY).matches),
+  );
+
+  onMount(() => {
+    const syncNarrow = () => {
+      setIsNarrow(
+        window.innerWidth <= 900 ||
+          !!window.matchMedia?.(EMBED_NARROW_QUERY).matches,
+      );
+    };
+    const mql = window.matchMedia?.(EMBED_NARROW_QUERY);
+    mql?.addEventListener?.("change", syncNarrow);
+    window.addEventListener("resize", syncNarrow, { passive: true });
+    onCleanup(() => {
+      mql?.removeEventListener?.("change", syncNarrow);
+      window.removeEventListener("resize", syncNarrow);
+    });
+  });
+
+  const maxHeight = () =>
+    isNarrow() ? EMBED_MAX_HEIGHT_NARROW : EMBED_MAX_HEIGHT_WIDE;
+
+  const frameHeight = () => {
+    const h = rawHeight();
+    if (h === null) return Math.min(EMBED_INITIAL_HEIGHT, maxHeight());
+    return Math.max(EMBED_MIN_HEIGHT, Math.min(h, maxHeight()));
+  };
+
+  const displayLabel = () => {
+    if (p.title) return p.title;
+    const trimmed = p.src.trim();
+    if (!trimmed) return "Embedded widget";
+    return trimmed.split("/").at(-1) || trimmed;
+  };
+
+  const [ticket] = createResource(
+    () => ({ src: p.src.trim(), seq: reloadSeq() }),
+    async ({ src }) => {
+      const validationError = validateEmbedSrc(src);
+      if (validationError) {
+        throw new Error(validationError);
+      }
+      if (!p.openArtifactTicket) {
+        throw new Error("Artifact embeds are unavailable in this view");
+      }
+      const t = await p.openArtifactTicket(src);
+      const u = new URL(t.sandbox_url);
+      if (
+        u.origin === location.origin ||
+        !(
+          (u.protocol === "http:" && u.hostname === "127.0.0.1") ||
+          (u.protocol === "pt-sandbox:" && u.hostname === "localhost")
+        )
+      ) {
+        throw new Error("Unisolated artifact refused");
+      }
+      return t;
+    },
+  );
+
+  onMount(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (!frameEl || e.source !== frameEl.contentWindow) return;
+      const curTicket = ticket();
+      if (!curTicket) return;
+      const d = e.data;
+      if (
+        !d ||
+        typeof d !== "object" ||
+        d.kind !== "pt_sandbox_resize" ||
+        typeof d.frame_nonce !== "string" ||
+        d.frame_nonce !== curTicket.frame_nonce
+      ) {
+        return;
+      }
+      const nextHeight = Number(d.height);
+      if (!Number.isFinite(nextHeight) || nextHeight < 0) return;
+      setRawHeight(Math.ceil(nextHeight));
+    };
+    window.addEventListener("message", onMessage);
+    onCleanup(() => window.removeEventListener("message", onMessage));
+  });
+
+  const errorMessage = () => {
+    const err = ticket.error;
+    if (!err) return "";
+    if (err instanceof Error) return err.message;
+    return String(err);
+  };
+
+  const canRetry = () => !validateEmbedSrc(p.src) && !!p.openArtifactTicket;
+
+  return (
+    <div
+      class="agent-embed"
+      data-agent-embed
+      data-embed-src={p.src}
+      data-ui-control="true"
+    >
+      <div class="agent-embed-bar">
+        <span class="agent-embed-title mono truncate" title={p.src || displayLabel()}>
+          {displayLabel()}
+        </span>
+        <Show when={p.src.trim() && p.onOpenInSidebar}>
+          <button
+            type="button"
+            class="agent-embed-expand"
+            data-embed-open-sidebar
+            title="Open in sidebar"
+            aria-label="Open in sidebar"
+            onClick={(ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              p.onOpenInSidebar?.(p.src.trim());
+            }}
+          >
+            <PanelRightOpen />
+            <span>Open in sidebar</span>
+          </button>
+        </Show>
+      </div>
+      <div class="agent-embed-body">
+        <Show
+          when={!ticket.error}
+          fallback={
+            <div
+              class="agent-embed-error"
+              data-agent-embed-error
+              role="alert"
+            >
+              <AlertCircle class="agent-embed-error-icon" />
+              <div class="agent-embed-error-copy">
+                <div class="agent-embed-error-title">
+                  Couldn&apos;t load embedded widget
+                </div>
+                <div class="agent-embed-error-detail">{errorMessage()}</div>
+              </div>
+              <Show when={canRetry()}>
+                <button
+                  type="button"
+                  class="agent-embed-retry"
+                  data-embed-retry
+                  onClick={() => {
+                    setRawHeight(null);
+                    setReloadSeq((n) => n + 1);
+                  }}
+                >
+                  Retry
+                </button>
+              </Show>
+            </div>
+          }
+        >
+          <Show
+            when={ticket()}
+            fallback={
+              <div class="agent-embed-loading" data-agent-embed-loading>
+                <LoaderCircle class="spin" />
+                <span>Loading widget…</span>
+              </div>
+            }
+          >
+            {(t) => (
+              <iframe
+                ref={frameEl}
+                class="agent-embed-frame"
+                title={displayLabel()}
+                sandbox="allow-scripts"
+                referrerpolicy="no-referrer"
+                data-agent-embed-frame
+                data-nonce={t().frame_nonce}
+                data-embed-height={String(frameHeight())}
+                style={{ height: `${frameHeight()}px` }}
+                src={t().sandbox_url}
+                onLoad={() => {
+                  if (document.body.classList.contains("pointing")) {
+                    frameEl?.contentWindow?.postMessage(
+                      {
+                        kind: "pt_point_mode",
+                        enabled: true,
+                        frame_nonce: t().frame_nonce,
+                      },
+                      "*",
+                    );
+                  }
+                }}
+              />
+            )}
+          </Show>
+        </Show>
+      </div>
+    </div>
+  );
 }
 
 function makeMarkdownTextWalker(container: Node): TreeWalker {
@@ -335,16 +625,28 @@ export function Markdown(p: {
   text: string;
   streaming?: boolean;
   onOpenFileLink?: (candidate: string) => void;
+  openArtifactTicket?: OpenArtifactTicketFn;
+  onOpenEmbedInSidebar?: (src: string) => void;
 }) {
   let root!: HTMLDivElement;
-  const blocks: Array<{
-    html: string;
-    el: HTMLDivElement;
-    needsHighlight: boolean;
-  }> = [];
+  type RenderedBlock =
+    | {
+        kind: "html";
+        html: string;
+        el: HTMLDivElement;
+        needsHighlight: boolean;
+      }
+    | {
+        kind: "embed";
+        src: string;
+        title?: string;
+        el: HTMLDivElement;
+        dispose: () => void;
+      };
+  const blocks: RenderedBlock[] = [];
   let lastTailHighlightAt = 0;
   let tailHighlightTimer: number | undefined;
-  const blockHtmls = createMemo(() => lexMarkdownBlocks(p.text));
+  const parsedBlocks = createMemo(() => lexMarkdownBlocks(p.text));
 
   function clearTailHighlightTimer() {
     if (tailHighlightTimer !== undefined) {
@@ -436,7 +738,7 @@ export function Markdown(p: {
       tailHighlightTimer = undefined;
       if (!root) return;
       const tail = blocks[blocks.length - 1];
-      if (!tail || !tail.needsHighlight) return;
+      if (!tail || tail.kind !== "html" || !tail.needsHighlight) return;
       const saved = selectionIntersects([tail.el]) ? captureTextSelection() : null;
       highlightBlockCodeElements(tail.el);
       tail.needsHighlight = false;
@@ -446,27 +748,36 @@ export function Markdown(p: {
   }
 
   createEffect(() => {
-    const nextHtmls = blockHtmls();
+    const nextBlocks = parsedBlocks();
     const isStreaming = !!p.streaming;
     if (!root) return;
 
     const dirtyNodes: HTMLElement[] = [];
-    for (let i = nextHtmls.length; i < blocks.length; i += 1) {
+    for (let i = nextBlocks.length; i < blocks.length; i += 1) {
       dirtyNodes.push(blocks[i].el);
     }
-    for (let i = 0; i < nextHtmls.length; i += 1) {
+    for (let i = 0; i < nextBlocks.length; i += 1) {
       const existing = blocks[i];
+      const next = nextBlocks[i];
       if (!existing) continue;
-      if (existing.html !== nextHtmls[i]) {
+      if (existing.kind !== next.kind) {
         dirtyNodes.push(existing.el);
-      } else if (
-        existing.needsHighlight &&
-        (!isStreaming || i < nextHtmls.length - 1)
-      ) {
-        dirtyNodes.push(existing.el);
+      } else if (existing.kind === "html" && next.kind === "html") {
+        if (existing.html !== next.html) {
+          dirtyNodes.push(existing.el);
+        } else if (
+          existing.needsHighlight &&
+          (!isStreaming || i < nextBlocks.length - 1)
+        ) {
+          dirtyNodes.push(existing.el);
+        }
+      } else if (existing.kind === "embed" && next.kind === "embed") {
+        if (existing.src !== next.src || existing.title !== next.title) {
+          dirtyNodes.push(existing.el);
+        }
       }
     }
-    const willAppend = nextHtmls.length > blocks.length;
+    const willAppend = nextBlocks.length > blocks.length;
     if (!dirtyNodes.length && !willAppend) {
       if (!isStreaming) clearTailHighlightTimer();
       return;
@@ -476,19 +787,66 @@ export function Markdown(p: {
       ? captureTextSelection()
       : null;
 
-    if (blocks.length > nextHtmls.length) {
-      for (let i = nextHtmls.length; i < blocks.length; i += 1) {
-        blocks[i].el.remove();
+    if (blocks.length > nextBlocks.length) {
+      for (let i = nextBlocks.length; i < blocks.length; i += 1) {
+        const removed = blocks[i];
+        if (removed.kind === "embed") removed.dispose();
+        removed.el.remove();
       }
-      blocks.length = nextHtmls.length;
+      blocks.length = nextBlocks.length;
     }
 
-    for (let i = 0; i < nextHtmls.length; i += 1) {
-      const nextHtml = nextHtmls[i];
-      const isTail = i === nextHtmls.length - 1;
+    for (let i = 0; i < nextBlocks.length; i += 1) {
+      const next = nextBlocks[i];
+      const isTail = i === nextBlocks.length - 1;
       const existing = blocks[i];
 
-      if (existing && existing.html === nextHtml) {
+      if (next.kind === "embed") {
+        if (
+          existing &&
+          existing.kind === "embed" &&
+          existing.src === next.src &&
+          existing.title === next.title
+        ) {
+          continue;
+        }
+        let blockEl: HTMLDivElement;
+        if (existing) {
+          if (existing.kind === "embed") existing.dispose();
+          blockEl = existing.el;
+          blockEl.textContent = "";
+        } else {
+          blockEl = document.createElement("div");
+          root.append(blockEl);
+        }
+        blockEl.className = "md-block md-embed-block";
+        const dispose = render(
+          () => (
+            <AgentEmbed
+              src={next.src}
+              title={next.title}
+              openArtifactTicket={p.openArtifactTicket}
+              onOpenInSidebar={p.onOpenEmbedInSidebar}
+            />
+          ),
+          blockEl,
+        );
+        const entry: RenderedBlock = {
+          kind: "embed",
+          src: next.src,
+          title: next.title,
+          el: blockEl,
+          dispose,
+        };
+        if (existing) {
+          blocks[i] = entry;
+        } else {
+          blocks.push(entry);
+        }
+        continue;
+      }
+
+      if (existing && existing.kind === "html" && existing.html === next.html) {
         if (existing.needsHighlight && (!isStreaming || !isTail)) {
           highlightBlockCodeElements(existing.el);
           existing.needsHighlight = false;
@@ -499,14 +857,14 @@ export function Markdown(p: {
 
       let blockEl: HTMLDivElement;
       if (existing) {
+        if (existing.kind === "embed") existing.dispose();
         blockEl = existing.el;
       } else {
         blockEl = document.createElement("div");
-        blockEl.className = "md-block";
         root.append(blockEl);
       }
-
-      blockEl.innerHTML = nextHtml;
+      blockEl.className = "md-block";
+      blockEl.innerHTML = next.html;
       let highlightNow = true;
       let delayMs = 0;
       if (isStreaming && isTail) {
@@ -525,11 +883,16 @@ export function Markdown(p: {
         highlightNow,
         !!p.onOpenFileLink,
       );
+      const entry: RenderedBlock = {
+        kind: "html",
+        html: next.html,
+        el: blockEl,
+        needsHighlight,
+      };
       if (existing) {
-        existing.html = nextHtml;
-        existing.needsHighlight = needsHighlight;
+        blocks[i] = entry;
       } else {
-        blocks.push({ html: nextHtml, el: blockEl, needsHighlight });
+        blocks.push(entry);
       }
       if (needsHighlight && isStreaming && isTail) {
         scheduleTailHighlight(delayMs);
@@ -542,7 +905,13 @@ export function Markdown(p: {
     if (savedSel) restoreTextSelection(savedSel);
   });
 
-  onCleanup(clearTailHighlightTimer);
+  onCleanup(() => {
+    clearTailHighlightTimer();
+    for (const block of blocks) {
+      if (block.kind === "embed") block.dispose();
+    }
+    blocks.length = 0;
+  });
   return (
     <div
       class="markdown"
@@ -604,6 +973,8 @@ function SmoothMarkdown(p: {
   live: () => boolean;
   animateInitial?: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
+  openArtifactTicket?: OpenArtifactTicketFn;
+  onOpenEmbedInSidebar?: (src: string) => void;
 }) {
   const initial = p.text();
   const canAnimateMount =
@@ -724,6 +1095,8 @@ function SmoothMarkdown(p: {
       text={displayed()}
       streaming={p.live()}
       onOpenFileLink={p.onOpenFileLink}
+      openArtifactTicket={p.openArtifactTicket}
+      onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
     />
   );
 }
@@ -1535,6 +1908,8 @@ function TurnView(p: {
   searchHighlighted?: () => boolean;
   animateLiveMounts: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
+  openArtifactTicket?: OpenArtifactTicketFn;
+  onOpenEmbedInSidebar?: (src: string) => void;
   onViewWorkingCopyDiff?: (req: {
     paths: string[];
     workspace: string | null;
@@ -1860,6 +2235,8 @@ function TurnView(p: {
                     p.t().pre_answer_prose[Number(itemKey.slice(6))] || ""
                   }
                   onOpenFileLink={p.onOpenFileLink}
+                  openArtifactTicket={p.openArtifactTicket}
+                  onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                 />
               ) : (
                 <Group
@@ -1908,6 +2285,8 @@ function TurnView(p: {
                   live={inProg}
                   animateInitial={p.animateLiveMounts}
                   onOpenFileLink={p.onOpenFileLink}
+                  openArtifactTicket={p.openArtifactTicket}
+                  onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                 />
               )}
             </For>
@@ -1923,6 +2302,8 @@ function TurnView(p: {
                 live={inProg}
                 animateInitial={p.animateLiveMounts}
                 onOpenFileLink={p.onOpenFileLink}
+                openArtifactTicket={p.openArtifactTicket}
+                onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
               />
             </div>
             <div class="msg-meta answer-meta" data-ui-control>
@@ -2042,6 +2423,8 @@ export function Transcript(p: {
     turnIndex?: number;
     promptId?: string;
   }) => Promise<void> | void;
+  openArtifactTicket?: OpenArtifactTicketFn;
+  onOpenEmbedInSidebar?: (src: string) => void;
   onViewWorkingCopyDiff?: (req: {
     paths: string[];
     workspace: string | null;
@@ -3102,6 +3485,8 @@ export function Transcript(p: {
                             : undefined
                         }
                         onViewWorkingCopyDiff={p.onViewWorkingCopyDiff}
+                        openArtifactTicket={p.openArtifactTicket}
+                        onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                         rewind={p.rewind}
                       />
                     ) : e().kind === "context_only" ? (

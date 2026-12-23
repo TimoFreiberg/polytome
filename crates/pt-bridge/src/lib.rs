@@ -1688,6 +1688,8 @@ pub enum BridgeRequest {
         target: ArtifactTicketTarget,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enable_pointing_overlay: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_embed: Option<bool>,
     },
     GetJjDiff {
         session_key: SessionKey,

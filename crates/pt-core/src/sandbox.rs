@@ -20,6 +20,8 @@ const FILE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-sr
 const PLUGIN_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'";
 
 const BASE_STYLE: &str = "html,body{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:system-ui,-apple-system,sans-serif;line-height:1.5}a{color:var(--link)}pre{white-space:pre-wrap;word-break:break-word;margin:0;padding:12px;background:var(--card);border:1px solid var(--card-border);border-radius:8px;color:var(--foreground);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}h1,h2,h3{line-height:1.25;color:var(--foreground)}code{background:var(--card);color:var(--code-foreground);padding:1px 4px;border-radius:4px}pre code{background:transparent;color:inherit;padding:0;border-radius:0}hr{border:0;border-top:1px solid var(--border)}.image-wrap{display:flex;justify-content:center}img{max-width:100%;height:auto}";
+const EMBED_FLUSH_STYLE: &str = "html,body{margin:0;padding:0;background:transparent;}";
+const EMBED_WRAPPER_STYLE: &str = "html,body{margin:0;padding:0;background:transparent;color:var(--foreground);font-family:system-ui,-apple-system,sans-serif;line-height:1.5}a{color:var(--link)}pre{white-space:pre-wrap;word-break:break-word;margin:0;padding:12px;background:var(--card);border:1px solid var(--card-border);border-radius:8px;color:var(--foreground);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}h1,h2,h3{line-height:1.25;color:var(--foreground)}code{background:var(--card);color:var(--code-foreground);padding:1px 4px;border-radius:4px}pre code{background:transparent;color:inherit;padding:0;border-radius:0}hr{border:0;border-top:1px solid var(--border)}.image-wrap{display:flex;justify-content:center}img{max-width:100%;height:auto}";
 
 const THEME_VARS_STYLE: &str = ":root{color-scheme:dark;--background:#0e0f12;--content:#0e0f12;--card:#1b1c21;--sidebar:#141519;--card-border:#34363d;--border:#34363d;--foreground:#dcdcdc;--muted-foreground:#969696;--placeholder:#7c7c82;--code-foreground:#ff8cb4;--primary:#78c8ff;--primary-foreground:#0e0f12;--secondary:#26282f;--secondary-foreground:#dcdcdc;--accent:#78c8ff;--link:#64b4ff;--success:#50dc50;--warning:#ffb432;--error:#ff6464;--chart-1:#78c8ff;--chart-2:#50dc50;--chart-3:#ffb432;--chart-4:#c8a0ff;--chart-5:#50c8dc;--chart-6:#ff8cb4}:root.light{color-scheme:light;--background:#ffffff;--content:#ffffff;--card:#eeeeee;--sidebar:#f5f5f7;--card-border:#d0d0d6;--border:#d0d0d6;--foreground:#1e1e1e;--muted-foreground:#6e6e73;--placeholder:#787878;--code-foreground:#820050;--primary:#0064dc;--primary-foreground:#ffffff;--secondary:#e1e1e5;--secondary-foreground:#1e1e1e;--accent:#0064dc;--link:#0050c8;--success:#008200;--warning:#b45a00;--error:#b40000;--chart-1:#0064dc;--chart-2:#008200;--chart-3:#b45a00;--chart-4:#8246c8;--chart-5:#0082b4;--chart-6:#820050}";
 
@@ -62,6 +64,53 @@ const THEME_BRIDGE_SCRIPT_TEMPLATE: &str = r##"(function(){
   try {
     window.parent.postMessage({kind:"pt_sandbox_ready",frame_nonce:nonce},"*");
   } catch (e) {}
+})();"##;
+
+const EMBED_RESIZE_SCRIPT_TEMPLATE: &str = r##"(function(){
+  var nonce=__NONCE__;
+  var lastHeight=-1;
+  var rafId=0;
+  function measure(){
+    var b=document.body;
+    var d=document.documentElement;
+    if (!b || !d) return 0;
+    var bodyRect=b.getBoundingClientRect();
+    var h=Math.ceil(Math.max(b.scrollHeight, bodyRect.height));
+    var children=b.children;
+    var top=bodyRect.top;
+    for (var i=0; i<children.length; i++) {
+      var c=children[i];
+      if (c.tagName==="SCRIPT" || c.tagName==="STYLE") continue;
+      var cr=c.getBoundingClientRect();
+      var bottom=Math.ceil(cr.bottom - top);
+      if (bottom > h) h=bottom;
+    }
+    return Math.max(0, h);
+  }
+  function report(){
+    rafId=0;
+    var h=measure();
+    if (h===lastHeight) return;
+    lastHeight=h;
+    try {
+      window.parent.postMessage({kind:"pt_sandbox_resize",frame_nonce:nonce,height:h},"*");
+    } catch (e) {}
+  }
+  function schedule(){
+    if (!rafId) rafId=requestAnimationFrame(report);
+  }
+  if (typeof ResizeObserver==="function") {
+    var ro=new ResizeObserver(schedule);
+    if (document.body) ro.observe(document.body);
+    if (document.documentElement) ro.observe(document.documentElement);
+  }
+  window.addEventListener("resize", schedule, {passive:true});
+  window.addEventListener("load", schedule);
+  if (document.readyState==="complete" || document.readyState==="interactive") {
+    schedule();
+  } else {
+    document.addEventListener("DOMContentLoaded", schedule);
+  }
 })();"##;
 
 const POINT_SCRIPT_TEMPLATE: &str = r##"(function(){
@@ -141,6 +190,7 @@ const POINT_SCRIPT_TEMPLATE: &str = r##"(function(){
 pub(crate) struct TicketState {
     pub frame_nonce: String,
     pub enable_pointing_overlay: bool,
+    pub inline_embed: bool,
     pub target: TicketTarget,
 }
 
@@ -352,6 +402,7 @@ fn artifact_html(state: &TicketState, html: &str, head: bool, port: u16) -> Resp
     let body = decorate_html(
         rewritten.as_deref().unwrap_or(html),
         state.enable_pointing_overlay,
+        state.inline_embed,
         &state.frame_nonce,
     );
     let mut response = html_response(StatusCode::OK, body, head, FILE_CSP);
@@ -392,6 +443,7 @@ async fn serve_file(
                     layout,
                     &bytes,
                     state.enable_pointing_overlay,
+                    state.inline_embed,
                     &state.frame_nonce,
                 )
             }
@@ -578,7 +630,12 @@ async fn serve_plugin(
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             if content_type.to_ascii_lowercase().starts_with("text/html") {
                 let html = String::from_utf8_lossy(&response.body).into_owned();
-                let html = decorate_html(&html, state.enable_pointing_overlay, &state.frame_nonce);
+                let html = decorate_html(
+                    &html,
+                    state.enable_pointing_overlay,
+                    false,
+                    &state.frame_nonce,
+                );
                 html_response(status, html, false, PLUGIN_CSP)
             } else {
                 build_response(status, &content_type, response.body, PLUGIN_CSP)
@@ -710,7 +767,13 @@ pub(crate) fn classify_file(
     }
 }
 
-fn render_wrapper_html(layout: FileLayout, bytes: &[u8], overlay: bool, nonce: &str) -> String {
+fn render_wrapper_html(
+    layout: FileLayout,
+    bytes: &[u8],
+    overlay: bool,
+    inline_embed: bool,
+    nonce: &str,
+) -> String {
     let body = match layout {
         FileLayout::Markdown => {
             let text = String::from_utf8_lossy(bytes);
@@ -728,19 +791,29 @@ fn render_wrapper_html(layout: FileLayout, bytes: &[u8], overlay: bool, nonce: &
         }
         FileLayout::Html => String::from_utf8_lossy(bytes).into_owned(),
     };
+    let style = if inline_embed {
+        EMBED_WRAPPER_STYLE
+    } else {
+        BASE_STYLE
+    };
     let html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{BASE_STYLE}</style></head><body>{body}</body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{style}</style></head><body>{body}</body></html>"
     );
-    decorate_html(&html, overlay, nonce)
+    decorate_html(&html, overlay, inline_embed, nonce)
 }
 
-fn decorate_html(html: &str, overlay: bool, nonce: &str) -> String {
-    let themed = inject_theme_bridge(html, nonce);
-    if overlay {
-        inject_pointing_script(&themed, nonce)
-    } else {
-        themed
+fn decorate_html(html: &str, overlay: bool, inline_embed: bool, nonce: &str) -> String {
+    let mut out = inject_theme_bridge(html, nonce);
+    if inline_embed {
+        out = inject_embed_flush_style(&out);
     }
+    if overlay {
+        out = inject_pointing_script(&out, nonce);
+    }
+    if inline_embed {
+        out = inject_embed_resize_script(&out, nonce);
+    }
+    out
 }
 
 fn find_open_tag_end(lower: &str, tag: &str) -> Option<usize> {
@@ -796,12 +869,21 @@ fn inject_theme_bridge(html: &str, nonce: &str) -> String {
     format!("{head_payload}{html}")
 }
 
-fn inject_pointing_script(html: &str, nonce: &str) -> String {
-    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
-    let script = format!(
-        "<script>{}</script>",
-        POINT_SCRIPT_TEMPLATE.replace("__NONCE__", &nonce_json)
-    );
+fn inject_embed_flush_style(html: &str) -> String {
+    let style_tag = format!("<style data-pt-embed-reset>{EMBED_FLUSH_STYLE}</style>");
+    let lower = html.to_ascii_lowercase();
+    if let Some(insert_at) = find_open_tag_end(&lower, "head") {
+        let mut out = String::with_capacity(html.len() + style_tag.len());
+        out.push_str(&html[..insert_at]);
+        out.push_str(&style_tag);
+        out.push_str(&html[insert_at..]);
+        return out;
+    }
+    format!("{style_tag}{html}")
+}
+
+fn inject_script_before_body_end(html: &str, script_body: &str) -> String {
+    let script = format!("<script>{script_body}</script>");
     let lower = html.to_ascii_lowercase();
     if let Some(index) = lower.rfind("</body>") {
         let mut out = String::with_capacity(html.len() + script.len());
@@ -812,6 +894,18 @@ fn inject_pointing_script(html: &str, nonce: &str) -> String {
     } else {
         format!("{html}{script}")
     }
+}
+
+fn inject_pointing_script(html: &str, nonce: &str) -> String {
+    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
+    let script_body = POINT_SCRIPT_TEMPLATE.replace("__NONCE__", &nonce_json);
+    inject_script_before_body_end(html, &script_body)
+}
+
+fn inject_embed_resize_script(html: &str, nonce: &str) -> String {
+    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
+    let script_body = EMBED_RESIZE_SCRIPT_TEMPLATE.replace("__NONCE__", &nonce_json);
+    inject_script_before_body_end(html, &script_body)
 }
 
 fn escape_html(text: &str) -> String {
@@ -1132,6 +1226,7 @@ mod tests {
         TicketState {
             frame_nonce: "nonce-test".to_string(),
             enable_pointing_overlay: overlay,
+            inline_embed: false,
             target: TicketTarget::File {
                 payload: FilePayload::Local(policy),
                 layout: FileLayout::Html,
@@ -1181,6 +1276,7 @@ mod tests {
                 TicketState {
                     frame_nonce: "nonce".into(),
                     enable_pointing_overlay: true,
+                    inline_embed: false,
                     target: TicketTarget::File {
                         payload: FilePayload::InMemory {
                             bytes: html.into_bytes(),
@@ -1397,7 +1493,6 @@ mod tests {
 
         handle.abort();
     }
-
     #[test]
     fn base_style_is_theme_aware_and_theme_vars_cover_generative_ui_tokens() {
         assert!(!BASE_STYLE.contains("#fcfaf5"));
@@ -1474,11 +1569,87 @@ mod tests {
 
     #[test]
     fn wrapper_html_includes_theme_bridge_and_theme_aware_base_style() {
-        let html = render_wrapper_html(FileLayout::Markdown, b"# Title\n\nSome `code`.", false, "n-md");
+        let html = render_wrapper_html(
+            FileLayout::Markdown,
+            b"# Title\n\nSome `code`.",
+            false,
+            false,
+            "n-md",
+        );
         assert!(html.contains("id=\"__pt_theme_vars\""));
         assert!(html.contains("id=\"__pt_theme_bridge\""));
         assert!(html.contains("var(--background)"));
         assert!(html.contains("<h1>Title</h1>"));
         assert!(!html.contains("pt_sandbox_point"));
+    }
+
+    #[tokio::test]
+    async fn inline_embed_injects_flush_transparent_style_and_nonce_resize_observer() {
+        let tmp = TestDir::new();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let widget_html = project.join("widget.html");
+        std::fs::write(
+            &widget_html,
+            "<!doctype html><html><head><style>.card{padding:8px}</style></head><body><div class=\"card\">Hi</div></body></html>",
+        )
+        .unwrap();
+
+        let c_project = std::fs::canonicalize(&project).unwrap();
+        let policy = LocalFilePolicy {
+            path: widget_html,
+            main_roots: vec![c_project.clone()],
+            subasset_roots: vec![c_project],
+            deny_prefixes: Vec::new(),
+            scratch_root: None,
+        };
+
+        let (base, state, handle) = spawn_test_sandbox().await;
+        state.insert(
+            "t-embed".into(),
+            TicketState {
+                frame_nonce: "nonce-embed-42".to_string(),
+                enable_pointing_overlay: true,
+                inline_embed: true,
+                target: TicketTarget::File {
+                    payload: FilePayload::Local(policy.clone()),
+                    layout: FileLayout::Html,
+                },
+            },
+        );
+        state.insert("t-normal".into(), html_ticket(policy, true));
+
+        let client = reqwest::Client::new();
+        let res = client
+            .get(format!("{base}/sandbox/t-embed/index.html"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_security_headers(res.headers());
+        let body = res.text().await.unwrap();
+        let reset_idx = body.find("data-pt-embed-reset").expect("flush reset style");
+        let author_idx = body.find(".card{padding:8px}").expect("author style");
+        assert!(
+            reset_idx < author_idx,
+            "flush reset style must precede author styles"
+        );
+        assert!(body.contains("background:transparent"));
+        assert!(body.contains("pt_sandbox_resize"));
+        assert!(body.contains("ResizeObserver"));
+        assert!(body.contains("\"nonce-embed-42\""));
+
+        let normal_body = client
+            .get(format!("{base}/sandbox/t-normal/index.html"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!normal_body.contains("data-pt-embed-reset"));
+        assert!(!normal_body.contains("pt_sandbox_resize"));
+
+        handle.abort();
     }
 }

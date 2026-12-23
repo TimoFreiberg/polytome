@@ -523,6 +523,18 @@ export function SessionPane(p: {
                   });
                 }}
                 onResolveFileLink={(req) => resolveAndOpenFileLink(req)}
+                openArtifactTicket={(path) =>
+                  c.call({
+                    type: "open_artifact_ticket",
+                    session_key,
+                    target: { kind: "file", path },
+                    enable_pointing_overlay: true,
+                    inline_embed: true,
+                  })
+                }
+                onOpenEmbedInSidebar={(src) => {
+                  p.api().openFile(src);
+                }}
                 rewind={async (target_id) => {
                   await c.call({
                     type: "rewind_session",
