@@ -25,6 +25,7 @@ export type BridgeConnectionState = "connected" | "reconnecting" | "disconnected
 export interface ConnectOptions {
   onConnectionState?: (state: BridgeConnectionState) => void;
   onReconnected?: () => void;
+  onDisposed?: () => void;
 }
 let activeStreamConnector: StreamConnector | null = null;
 let activeReconnectNow: (() => void) | null = null;
@@ -196,6 +197,11 @@ export async function connect(
       }
       if (activeDispose === dispose) {
         activeDispose = null;
+      }
+      try {
+        options?.onDisposed?.();
+      } catch {
+        // Isolate disposal listener errors.
       }
     };
     activeStreamConnector = streamConnector;
@@ -489,6 +495,11 @@ export async function connect(
       } catch {
         // Ignore close errors during disposal.
       }
+    }
+    try {
+      options?.onDisposed?.();
+    } catch {
+      // Isolate disposal listener errors.
     }
     for (const r of Array.from(pending.values())) {
       try {

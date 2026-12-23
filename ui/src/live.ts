@@ -151,6 +151,7 @@ export interface Live extends Client {
   failure: () => string;
   bridgeState: () => BridgeConnectionState;
   reconnectNow: () => void;
+  dispose: () => void;
   putStore: (
     namespace: ClientStoreNamespace,
     key: string,
@@ -895,7 +896,7 @@ export async function live(): Promise<Live> {
     shouldApply: () => boolean,
     targetGen: number,
   ): Promise<void> {
-    if (!rpcRef || !targetId || targetId.startsWith("new:")) return;
+    if (disposed || !rpcRef || !targetId || targetId.startsWith("new:")) return;
     const startEpoch = recoveryEpoch;
     const buffer: BridgeEvent[] = [];
     let setForId = inFlightSnapshotBuffers.get(targetId);
@@ -910,6 +911,7 @@ export async function live(): Promise<Live> {
         session_key: targetId,
       });
       if (
+        disposed ||
         !shouldApply() ||
         startEpoch !== recoveryEpoch ||
         snap?.session_key !== targetId
@@ -937,6 +939,8 @@ export async function live(): Promise<Live> {
     }
   }
 
+  let disposed = false;
+
   let bootstrapNeededEpoch = 0;
   let bootstrapSyncedEpoch = 0;
   let bootstrapRefreshInFlight = false;
@@ -944,6 +948,7 @@ export async function live(): Promise<Live> {
   let bootstrapRetryDelayMs = 200;
 
   function scheduleBootstrapRetry(message: string) {
+    if (disposed) return;
     setBootstrapFailure(message);
     const delay = bootstrapRetryDelayMs;
     bootstrapRetryDelayMs = Math.min(4000, bootstrapRetryDelayMs * 2);
@@ -951,6 +956,7 @@ export async function live(): Promise<Live> {
     bootstrapRetryTimer = window.setTimeout(() => {
       bootstrapRetryTimer = undefined;
       if (
+        !disposed &&
         bootstrapSyncedEpoch < bootstrapNeededEpoch &&
         !bootstrapRefreshInFlight
       ) {
@@ -960,6 +966,7 @@ export async function live(): Promise<Live> {
   }
 
   function requestBootstrapRefresh() {
+    if (disposed) return;
     bootstrapNeededEpoch += 1;
     clearTimeout(bootstrapRetryTimer);
     bootstrapRetryTimer = undefined;
@@ -970,16 +977,19 @@ export async function live(): Promise<Live> {
   }
 
   async function runBootstrapRefreshLoop() {
-    if (!rpcRef) return;
+    if (disposed || !rpcRef) return;
     bootstrapRefreshInFlight = true;
     try {
-      while (bootstrapSyncedEpoch < bootstrapNeededEpoch) {
+      while (!disposed && bootstrapSyncedEpoch < bootstrapNeededEpoch) {
         const targetEpoch = bootstrapNeededEpoch;
         const fleetStart = fleetEventEpoch;
         const hostsStart = hostsEventEpoch;
         const configWatcherStart = configWatcherEventEpoch;
         try {
           const res = await rpcRef({ type: "get_bootstrap" });
+          if (disposed) {
+            break;
+          }
           if (targetEpoch < bootstrapNeededEpoch) {
             continue;
           }
@@ -1016,6 +1026,9 @@ export async function live(): Promise<Live> {
             setBootstrapFailure("");
           }
         } catch (err) {
+          if (disposed) {
+            break;
+          }
           if (targetEpoch < bootstrapNeededEpoch) {
             continue;
           }
@@ -1035,27 +1048,44 @@ export async function live(): Promise<Live> {
   let lagRetryTimer: number | undefined;
   let lagRetryDelayMs = 200;
 
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(lagRetryTimer);
+    lagRetryTimer = undefined;
+    clearTimeout(bootstrapRetryTimer);
+    bootstrapRetryTimer = undefined;
+    inFlightSnapshotBuffers.clear();
+  }
+
   function hasPendingLagRerun(): boolean {
     return (
       lagRerunRequestedEpoch > 0 && lagRerunRequestedEpoch >= recoveryEpoch
     );
   }
 
-  function scheduleRecoveryRetry(message: string) {
+  function scheduleRecoveryRetry(
+    message: string,
+    scheduledEpoch = recoveryEpoch,
+  ) {
+    if (disposed || scheduledEpoch !== recoveryEpoch) return;
     setRecoveryFailure(message);
     const delay = lagRetryDelayMs;
     lagRetryDelayMs = Math.min(4000, lagRetryDelayMs * 2);
     clearTimeout(lagRetryTimer);
     lagRetryTimer = window.setTimeout(() => {
       lagRetryTimer = undefined;
-      triggerLagRecovery();
+      if (disposed || scheduledEpoch !== recoveryEpoch) {
+        return;
+      }
+      triggerSessionRecovery();
     }, delay);
   }
 
-  function triggerLagRecovery() {
+  function triggerSessionRecovery() {
+    if (disposed) return;
     clearTimeout(lagRetryTimer);
     lagRetryTimer = undefined;
-    requestBootstrapRefresh();
     const reqEpoch = invalidateReadiness();
     if (lagRecoveryInFlight) {
       lagRerunRequestedEpoch = reqEpoch;
@@ -1064,11 +1094,18 @@ export async function live(): Promise<Live> {
     void runLagRecoveryLoop();
   }
 
+  function triggerLagRecovery() {
+    if (disposed) return;
+    requestBootstrapRefresh();
+    triggerSessionRecovery();
+  }
+
   async function runLagRecoveryLoop() {
-    if (!rpcRef) return;
+    if (disposed || !rpcRef) return;
     lagRecoveryInFlight = true;
     try {
       do {
+        if (disposed) break;
         lagRerunRequestedEpoch = 0;
         let iterEpoch = invalidateReadiness();
         const target = active();
@@ -1085,6 +1122,7 @@ export async function live(): Promise<Live> {
               targetGen,
             );
           }
+          if (disposed) break;
           if (
             !hasPendingLagRerun() &&
             iterEpoch === recoveryEpoch &&
@@ -1105,6 +1143,7 @@ export async function live(): Promise<Live> {
               switchedGen,
             );
           }
+          if (disposed) break;
           if (
             !hasPendingLagRerun() &&
             iterEpoch === recoveryEpoch &&
@@ -1115,15 +1154,21 @@ export async function live(): Promise<Live> {
             setHistoryFailure("");
           }
         } catch (err) {
+          if (disposed) {
+            break;
+          }
           if (hasPendingLagRerun()) {
             continue;
           }
           if (iterEpoch === recoveryEpoch) {
-            scheduleRecoveryRetry("Bridge lagged; retrying sync… " + String(err));
+            scheduleRecoveryRetry(
+              "Bridge lagged; retrying sync… " + String(err),
+              iterEpoch,
+            );
           }
           break;
         }
-      } while (hasPendingLagRerun());
+      } while (!disposed && hasPendingLagRerun());
     } finally {
       lagRerunRequestedEpoch = 0;
       lagRecoveryInFlight = false;
@@ -1131,6 +1176,7 @@ export async function live(): Promise<Live> {
   }
 
   const events = (e: BridgeEvent) => {
+    if (disposed) return;
     if (e.type === "bridge_lagged") {
       triggerLagRecovery();
       return;
@@ -1202,9 +1248,11 @@ export async function live(): Promise<Live> {
       setBridgeState(state);
     },
     onReconnected: () => {
+      if (disposed) return;
       void triggerLagRecovery();
       void reconcileTerminalsOnReconnect(call);
     },
+    onDisposed: dispose,
   });
   function reconnectNow() {
     invalidateReadiness();
@@ -1273,6 +1321,7 @@ export async function live(): Promise<Live> {
         ) {
           scheduleRecoveryRetry(
             "Session sync failed after host reconnect; retrying… " + String(err),
+            curEpoch,
           );
         }
       }
@@ -1544,6 +1593,10 @@ export async function live(): Promise<Live> {
     bridgeState,
     reconnectNow,
     reconnectHost,
+    dispose: () => {
+      dispose();
+      call.dispose();
+    },
     putStore,
     savePrefs,
     preferences,
@@ -2109,6 +2162,7 @@ export async function live(): Promise<Live> {
     },
     configure: async (hosts: SshHostInput[]) => {
       const res = await call({ type: "configure_ssh_hosts", hosts });
+      hostsEventEpoch += 1;
       setPreferencesSignal((prev) => ({ ...prev, ssh_hosts: hosts }));
       update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
     },
