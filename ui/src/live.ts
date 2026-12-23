@@ -288,7 +288,11 @@ function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
   }
 }
 export async function live(): Promise<Live> {
-  const [failure, fail] = createSignal("");
+  const [transportFailure, setTransportFailure] = createSignal("");
+  const [recoveryFailure, setRecoveryFailure] = createSignal("");
+  const [historyFailure, setHistoryFailure] = createSignal("");
+  const failure = () =>
+    recoveryFailure() || historyFailure() || transportFailure();
   const [views, set] = createStore<Record<string, SessionViewSnapshot>>({});
   const [rows, update] = createStore<{
     sessions: SessionSummary[];
@@ -898,6 +902,10 @@ export async function live(): Promise<Live> {
           }
         }
       });
+      if (!lagRecoveryInFlight) {
+        setRecoveryFailure("");
+        setHistoryFailure("");
+      }
     } finally {
       setForId.delete(buffer);
       if (setForId.size === 0) {
@@ -985,12 +993,11 @@ export async function live(): Promise<Live> {
           );
         }
         lagRetryDelayMs = 200;
-        if (failure().startsWith("Bridge lagged")) {
-          fail("");
-        }
+        setRecoveryFailure("");
+        setHistoryFailure("");
       } while (lagNeedsRerun);
     } catch (err) {
-      fail("Bridge lagged; retrying sync… " + String(err));
+      setRecoveryFailure("Bridge lagged; retrying sync… " + String(err));
       const delay = lagRetryDelayMs;
       lagRetryDelayMs = Math.min(4000, lagRetryDelayMs * 2);
       clearTimeout(lagRetryTimer);
@@ -1067,12 +1074,9 @@ export async function live(): Promise<Live> {
   };
   const [bridgeState, setBridgeState] =
     createSignal<BridgeConnectionState>("connected");
-  const call = await connect(events, fail, {
+  const call = await connect(events, setTransportFailure, {
     onConnectionState: (state) => {
       setBridgeState(state);
-      if (state === "connected" && failure().startsWith("Bridge disconnected")) {
-        fail("");
-      }
     },
     onReconnected: () => {
       void triggerLagRecovery();
@@ -1644,7 +1648,7 @@ export async function live(): Promise<Live> {
             () => active() === realKey && generation === curGen,
           );
         } catch (subErr) {
-          fail(String(subErr));
+          setRecoveryFailure(String(subErr));
         }
       }
       return {
@@ -1788,8 +1792,17 @@ export async function live(): Promise<Live> {
         set(id, "transcript", (t) => [...res.prepended_items, ...t]);
         set(id, "has_older_history", res.has_older_history);
         set(id, "oldest_history_token", res.oldest_history_token);
+        setHistoryFailure("");
       } catch (e) {
-        fail(String(e));
+        const msg = String(e);
+        if (
+          bridgeState() !== "connected" ||
+          msg.includes("Bridge disconnected")
+        ) {
+          setRecoveryFailure(msg);
+        } else {
+          setHistoryFailure(msg);
+        }
       }
     },
     async loadOlder(id) {
@@ -1822,13 +1835,13 @@ export async function live(): Promise<Live> {
         id,
         () => rev === generation && active() === id,
       ).catch((e) => {
-        if (rev === generation) fail(String(e));
+        if (rev === generation) setRecoveryFailure(String(e));
       });
       return () => {
         ++generation;
         select("");
         void call({ type: "unsubscribe_session", session_key: id }).catch((e) =>
-          fail(String(e)),
+          setRecoveryFailure(String(e)),
         );
       };
     },

@@ -133,6 +133,9 @@ type SnoozeEntry =
       kind: "until_reply";
       armedAtMs: number;
       hadInFlight: boolean;
+      hadWaiting?: boolean;
+      hadUnread?: boolean;
+      hadError?: string;
       prevLastActiveAtMs?: number;
     };
 const SNOOZED_STORAGE_KEY = "snoozed-sessions";
@@ -782,6 +785,9 @@ export function Shell(p: {
         kind: "until_reply",
         armedAtMs: now,
         hadInFlight: !!(x.turnInFlight ?? x.busy),
+        hadWaiting: !!x.waiting,
+        hadUnread: !!x.unread,
+        hadError: x.error || (x.unreadError ? "__unread_error__" : undefined),
         prevLastActiveAtMs: x.lastActiveAtMs,
       };
       labelText = "until reply";
@@ -825,20 +831,59 @@ export function Shell(p: {
         }
       } else {
         const inFlight = !!(sess.turnInFlight ?? sess.busy);
+        const waiting = !!sess.waiting;
+        const unread = !!sess.unread;
+        const errorVal =
+          sess.error || (sess.unreadError ? "__unread_error__" : "");
+        const hadWaiting = !!entry.hadWaiting;
+        const hadUnread = !!entry.hadUnread;
+        const hadError = entry.hadError ?? "";
+        const newWaiting = waiting && !hadWaiting;
+        const newUnread = unread && !hadUnread;
+        const newError = !!errorVal && errorVal !== hadError;
+        const completedTurn = entry.hadInFlight && !inFlight;
+        const newIdleActivity =
+          !inFlight &&
+          typeof sess.lastActiveAtMs === "number" &&
+          (typeof entry.prevLastActiveAtMs === "number"
+            ? sess.lastActiveAtMs > entry.prevLastActiveAtMs
+            : sess.lastActiveAtMs > entry.armedAtMs);
         const replyArrived =
-          !!sess.waiting ||
-          !!sess.unread ||
-          !!sess.error ||
-          (entry.hadInFlight && !inFlight) ||
-          (typeof sess.lastActiveAtMs === "number" &&
-            typeof entry.prevLastActiveAtMs === "number" &&
-            sess.lastActiveAtMs > entry.prevLastActiveAtMs);
+          newWaiting ||
+          newUnread ||
+          newError ||
+          completedTurn ||
+          newIdleActivity;
         if (replyArrived) {
           delete next[sid];
           changed = true;
-        } else if (!entry.hadInFlight && inFlight) {
-          next[sid] = { ...entry, hadInFlight: true };
-          changed = true;
+        } else {
+          const nextHadInFlight = entry.hadInFlight || inFlight;
+          const nextHadWaiting = hadWaiting && waiting;
+          const nextHadUnread = hadUnread && unread;
+          const nextHadError =
+            hadError && errorVal === hadError ? hadError : undefined;
+          const nextPrevLastActiveAtMs =
+            inFlight && typeof sess.lastActiveAtMs === "number"
+              ? sess.lastActiveAtMs
+              : entry.prevLastActiveAtMs;
+          if (
+            nextHadInFlight !== entry.hadInFlight ||
+            nextHadWaiting !== hadWaiting ||
+            nextHadUnread !== hadUnread ||
+            (nextHadError ?? "") !== hadError ||
+            nextPrevLastActiveAtMs !== entry.prevLastActiveAtMs
+          ) {
+            next[sid] = {
+              ...entry,
+              hadInFlight: nextHadInFlight,
+              hadWaiting: nextHadWaiting,
+              hadUnread: nextHadUnread,
+              hadError: nextHadError,
+              prevLastActiveAtMs: nextPrevLastActiveAtMs,
+            };
+            changed = true;
+          }
         }
       }
     }
@@ -2669,6 +2714,10 @@ export function Shell(p: {
   }
   async function copyConversationAsMarkdown(x?: Session) {
     if (!x) return;
+    if (c.view && (current()?.id !== x.id || !c.view(x.id))) {
+      note("Open this session first to copy it as Markdown.");
+      return;
+    }
     let view = c.view?.(x.id);
     if (view?.has_older_history && view.oldest_history_token && c.loadOlder) {
       for (let page = 0; page < 5; page += 1) {
@@ -3127,11 +3176,15 @@ export function Shell(p: {
     if (activityFilter() !== "all" && !matchesActivityFilter(x, activityFilter())) {
       setActivityFilter("all");
     }
-    const gKey = groupKeyOf(x);
-    if (fold().includes(gKey)) {
-      const nextFold = fold().filter((g) => g !== gKey);
-      setFold(nextFold);
-      persist("fold", nextFold);
+    if (isSessionSnoozed(x)) {
+      if (snoozedCollapsed()) setSnoozedCollapsed(false);
+    } else {
+      const gKey = groupKeyOf(x);
+      if (fold().includes(gKey)) {
+        const nextFold = fold().filter((g) => g !== gKey);
+        setFold(nextFold);
+        persist("fold", nextFold);
+      }
     }
     setRenameDraft(x.title);
     setRenamingId(x.id);
@@ -3173,6 +3226,33 @@ export function Shell(p: {
       setFilterMenu(null);
     }
   };
+  function renderSessionRenameInput(x: Session) {
+    return (
+      <input
+        class="rename-input fill"
+        data-rename-session
+        aria-label="Rename session"
+        value={renameDraft()}
+        onInput={(e) => setRenameDraft(e.currentTarget.value)}
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.defaultPrevented || isImeEvent(e)) return;
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            void commitRename(x);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            setRenamingId("");
+          }
+        }}
+        onBlur={() => {
+          if (renamingId() === x.id) setRenamingId("");
+        }}
+      />
+    );
+  }
   async function commitRename(target: Session) {
     const targetId = target.id;
     const nextTitle = renameDraft().trim();
@@ -4091,31 +4171,7 @@ export function Shell(p: {
                                     </button>
                                   }
                                 >
-                                  <input
-                                    class="rename-input fill"
-                                    data-rename-session
-                                    aria-label="Rename session"
-                                    value={renameDraft()}
-                                    onInput={(e) =>
-                                      setRenameDraft(e.currentTarget.value)
-                                    }
-                                    onClick={(e) => e.stopPropagation()}
-                                    onKeyDown={(e) => {
-                                      if (e.defaultPrevented || isImeEvent(e)) return;
-                                      if (e.key === "Enter") {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        void commitRename(x);
-                                      } else if (e.key === "Escape") {
-                                        e.preventDefault();
-                                        e.stopPropagation();
-                                        setRenamingId("");
-                                      }
-                                    }}
-                                    onBlur={() => {
-                                      if (renamingId() === x.id) setRenamingId("");
-                                    }}
-                                  />
+                                  {renderSessionRenameInput(x)}
                                 </Show>
                                 <Show when={!x.isDraft && c.toggleStar}>
                                   <button
@@ -4224,27 +4280,39 @@ export function Shell(p: {
                             onSessionContextMenu(e, x);
                           }}
                         >
-                          <button
-                            class="fill"
-                            onClick={(e) => onSessionClick(e, x)}
-                          >
-                            <span class="state" aria-hidden="true">
-                              <Clock />
-                            </span>
-                            <span class="fill truncate session-title">
-                              {x.title}
-                            </span>
-                            <Show when={entry()}>
-                              {(en) => (
-                                <span
-                                  class="snooze-badge"
-                                  data-snooze-badge
-                                >
-                                  {formatSnoozeBadge(en(), relativeTimeNow())}
+                          <Show
+                            when={renamingId() === x.id}
+                            fallback={
+                              <button
+                                class="fill"
+                                onClick={(e) => onSessionClick(e, x)}
+                                onDblClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  beginRenameSession(x);
+                                }}
+                              >
+                                <span class="state" aria-hidden="true">
+                                  <Clock />
                                 </span>
-                              )}
-                            </Show>
-                          </button>
+                                <span class="fill truncate session-title">
+                                  {x.title}
+                                </span>
+                                <Show when={entry()}>
+                                  {(en) => (
+                                    <span
+                                      class="snooze-badge"
+                                      data-snooze-badge
+                                    >
+                                      {formatSnoozeBadge(en(), relativeTimeNow())}
+                                    </span>
+                                  )}
+                                </Show>
+                              </button>
+                            }
+                          >
+                            {renderSessionRenameInput(x)}
+                          </Show>
                           <button
                             type="button"
                             class="session-unsnooze"
@@ -5637,19 +5705,24 @@ export function Shell(p: {
                 );
               }
             }
-            if (single) {
-              const target = single;
-              list.push(
-                { kind: "separator" },
-                {
-                  label: "Copy as Markdown",
-                  icon: () => <FileText />,
-                  attrs: { "data-ctx-copy-markdown": "" },
-                  onSelect: () => void copyConversationAsMarkdown(target),
-                },
-              );
+            const showCopyMarkdown =
+              !!single &&
+              !single.isDraft &&
+              (!c.view || (current()?.id === single.id && !!c.view(single.id)));
+            const showCopySessionId = !!rawSessionIdOf(single);
+            if (showCopyMarkdown || showCopySessionId) {
+              list.push({ kind: "separator" });
             }
-            if (rawSessionIdOf(single)) {
+            if (showCopyMarkdown && single) {
+              const target = single;
+              list.push({
+                label: "Copy as Markdown",
+                icon: () => <FileText />,
+                attrs: { "data-ctx-copy-markdown": "" },
+                onSelect: () => void copyConversationAsMarkdown(target),
+              });
+            }
+            if (showCopySessionId && single) {
               const target = single;
               list.push({
                 label: "Copy session ID",
