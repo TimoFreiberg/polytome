@@ -909,7 +909,7 @@ details.unknown-wire-card > pre {
   border: 1px solid var(--divider);
   border-radius: var(--panel-radius);
   background: var(--surface);
-  overflow: hidden;
+  overflow: clip;
 }
 .code-head {
   position: sticky;
@@ -5738,15 +5738,15 @@ input.jj-rev-input,
 .md-body h3 { font-size: 1.1em; margin: 1em 0 0.35em; }
 .md-body hr { border: 0; border-top: 1px solid var(--line); margin: 18px 0; }
 .md-body ul, .md-body ol { padding-left: 1.5em; margin: 0 0 0.9em; }
-.md-body ul.md-task-list { list-style: none; padding-left: 0.2em; }
-.md-body li.md-task-item { display: flex; align-items: baseline; gap: 8px; margin: 4px 0; }
-.md-body input.md-task-checkbox { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--gold); opacity: 0.9; pointer-events: none; transform: translateY(2px); }
+.markdown ul.md-task-list { list-style: none; padding-left: 0.2em; }
+.markdown li.md-task-item { display: flex; align-items: baseline; gap: 8px; margin: 4px 0; }
+.markdown input.md-task-checkbox { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--gold); opacity: 0.9; pointer-events: none; transform: translateY(2px); }
 .md-body table { width: max-content; max-width: 100%; margin: 12px 0; border: 1px solid var(--line); border-radius: var(--radius); }
 .md-body thead { background: var(--rail); }
 .md-body th { font-weight: 600; text-align: left; }
-.md-body th.md-align-left, .md-body td.md-align-left { text-align: left; }
-.md-body th.md-align-center, .md-body td.md-align-center { text-align: center; }
-.md-body th.md-align-right, .md-body td.md-align-right { text-align: right; }
+.markdown th.md-align-left, .markdown td.md-align-left, .table-modal-body th.md-align-left, .table-modal-body td.md-align-left { text-align: left; }
+.markdown th.md-align-center, .markdown td.md-align-center, .table-modal-body th.md-align-center, .table-modal-body td.md-align-center { text-align: center; }
+.markdown th.md-align-right, .markdown td.md-align-right, .table-modal-body th.md-align-right, .table-modal-body td.md-align-right { text-align: right; }
 .md-body img.md-img { max-width: 100%; height: auto; display: block; margin: 12px 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--box); }
 .md-body .md-img-blocked { display: inline-block; padding: 2px 7px; border: 1px dashed var(--line); border-radius: var(--radius); font-size: 12px; }
 .md-body blockquote.md-callout { margin: 12px 0; padding: 10px 14px; border-left: 3px solid var(--info); border-radius: 0 var(--radius) var(--radius) 0; background: color-mix(in srgb, var(--info) 9%, var(--rail)); }
@@ -7716,6 +7716,30 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .ansi-bg-105 { background: color-mix(in srgb, #e5a8ff 26%, transparent); }
 .ansi-bg-106 { background: color-mix(in srgb, #86eaf5 26%, transparent); }
 .ansi-bg-107 { background: color-mix(in srgb, #ffffff 24%, transparent); }
+.shell[data-variant="light"] .ansi-fg-30 { color: #1e1e1e; }
+.shell[data-variant="light"] .ansi-fg-35 { color: #820096; }
+.shell[data-variant="light"] .ansi-fg-36 { color: #006e7a; }
+.shell[data-variant="light"] .ansi-fg-37 { color: #4a4f5a; }
+.shell[data-variant="light"] .ansi-fg-90 { color: #5c6370; }
+.shell[data-variant="light"] .ansi-fg-91 { color: #c81e1e; }
+.shell[data-variant="light"] .ansi-fg-92 { color: #157a15; }
+.shell[data-variant="light"] .ansi-fg-93 { color: #9a5800; }
+.shell[data-variant="light"] .ansi-fg-94 { color: #0055cc; }
+.shell[data-variant="light"] .ansi-fg-95 { color: #8c1ea8; }
+.shell[data-variant="light"] .ansi-fg-96 { color: #007185; }
+.shell[data-variant="light"] .ansi-fg-97 { color: #141414; }
+.shell[data-variant="light"] .ansi-bg-40 { background: color-mix(in srgb, #1e1e1e 14%, transparent); }
+.shell[data-variant="light"] .ansi-bg-45 { background: color-mix(in srgb, #820096 16%, transparent); }
+.shell[data-variant="light"] .ansi-bg-46 { background: color-mix(in srgb, #006e7a 16%, transparent); }
+.shell[data-variant="light"] .ansi-bg-47 { background: color-mix(in srgb, #4a4f5a 14%, transparent); }
+.shell[data-variant="light"] .ansi-bg-100 { background: color-mix(in srgb, #5c6370 18%, transparent); }
+.shell[data-variant="light"] .ansi-bg-101 { background: color-mix(in srgb, #c81e1e 18%, transparent); }
+.shell[data-variant="light"] .ansi-bg-102 { background: color-mix(in srgb, #157a15 18%, transparent); }
+.shell[data-variant="light"] .ansi-bg-103 { background: color-mix(in srgb, #9a5800 18%, transparent); }
+.shell[data-variant="light"] .ansi-bg-104 { background: color-mix(in srgb, #0055cc 18%, transparent); }
+.shell[data-variant="light"] .ansi-bg-105 { background: color-mix(in srgb, #8c1ea8 18%, transparent); }
+.shell[data-variant="light"] .ansi-bg-106 { background: color-mix(in srgb, #007185 18%, transparent); }
+.shell[data-variant="light"] .ansi-bg-107 { background: color-mix(in srgb, #141414 10%, transparent); }
 
 /* Plan pane */
 .plan-path {

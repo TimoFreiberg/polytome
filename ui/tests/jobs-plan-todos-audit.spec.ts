@@ -268,7 +268,7 @@ test("JobOutputScroller renders ANSI SGR safely, line numbers, inline filter, an
   page,
 }) => {
   const longLines = [
-    "\x1b[1;31mERROR\x1b[0m: \x1b[3;4;92mrecovered\x1b[0m \x1b[2mdim-note\x1b[0m \x1b[44mbg-blue\x1b[0m",
+    "\x1b[1;31mERROR\x1b[0m: \x1b[3;4;92mrecovered\x1b[0m \x1b[2mdim-note\x1b[0m \x1b[44mbg-blue\x1b[0m \x1b[97mbright-white\x1b[0m",
     "<img src=x onerror=window.__xss=1> safe literal html",
     ...Array.from(
       { length: 80 },
@@ -308,7 +308,39 @@ test("JobOutputScroller renders ANSI SGR safely, line numbers, inline filter, an
   ).toHaveText("recovered");
   await expect(line1.locator(".ansi-dim")).toHaveText("dim-note");
   await expect(line1.locator(".ansi-bg-44")).toHaveText("bg-blue");
+  await expect(line1.locator(".ansi-fg-97")).toHaveText("bright-white");
   await expect(line1).not.toContainText("\x1b[");
+
+  // Light Mode: .ansi-fg-97 uses high-contrast dark ink instead of invisible #ffffff on white canvas.
+  const lightAnsiContrast = await page.evaluate(() => {
+    const shell = document.querySelector(".shell") as HTMLElement;
+    const prevVariant = shell.getAttribute("data-variant");
+    shell.setAttribute("data-variant", "light");
+    const fg97 = document.querySelector(".ansi-fg-97") as HTMLElement;
+    const pre = document.querySelector(".job-output-pre") as HTMLElement;
+    const fgColor = getComputedStyle(fg97).color;
+    const bgColor = getComputedStyle(pre).backgroundColor;
+    if (prevVariant === null) shell.removeAttribute("data-variant");
+    else shell.setAttribute("data-variant", prevVariant);
+
+    const parseRgb = (s: string) => {
+      const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+    };
+    const relLum = ([r, g, b]: number[]) => {
+      const lin = [r, g, b].map((c) => {
+        const v = c / 255;
+        return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+    };
+    const l1 = relLum(parseRgb(fgColor));
+    const l2 = relLum(parseRgb(bgColor));
+    const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    return { fgColor, bgColor, ratio };
+  });
+  expect(lightAnsiContrast.fgColor).not.toBe("rgb(255, 255, 255)");
+  expect(lightAnsiContrast.ratio).toBeGreaterThanOrEqual(7);
 
   const line2 = scroller.locator("[data-job-line='2']");
   await expect(line2).toContainText("<img src=x onerror=window.__xss=1>");

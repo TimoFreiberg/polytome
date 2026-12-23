@@ -153,8 +153,22 @@ const MARKDOWN_SANITIZE_CONFIG = {
     "sub",
     "details",
     "summary",
+    "input",
   ],
-  ALLOWED_ATTR: ["href", "title", "start", "class", "src", "alt", "width", "height"],
+  ALLOWED_ATTR: [
+    "href",
+    "title",
+    "start",
+    "class",
+    "src",
+    "alt",
+    "width",
+    "height",
+    "type",
+    "checked",
+    "disabled",
+    "align",
+  ],
   ALLOW_DATA_ATTR: false,
   ALLOWED_URI_REGEXP:
     /^(?:https?:\/\/[^\s]+|file:\/\/[^\s]+|data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+|(?!(?:javascript|vbscript|data|file|blob|about)\s*:)(?:[^:\s]+(?::\d+(?::\d+)?)?(?:#[^\s]*)?|#[^\s]*))$/i,
@@ -233,6 +247,35 @@ function sanitizeMarkdownHtml(rawHtml: string): string {
       if (!elWithClass.className) elWithClass.removeAttribute("class");
     } else {
       elWithClass.removeAttribute("class");
+    }
+  }
+
+  // Translate GFM table column alignment to classes only on <th>/<td>.
+  for (const el of Array.from(frag.querySelectorAll("[align]"))) {
+    const align = (el.getAttribute("align") ?? "").trim().toLowerCase();
+    el.removeAttribute("align");
+    if (
+      (el.tagName === "TH" || el.tagName === "TD") &&
+      (align === "left" || align === "center" || align === "right")
+    ) {
+      el.classList.add(`md-align-${align}`);
+    }
+  }
+
+  // Lock down <input> strictly to disabled GFM task-list checkboxes.
+  for (const input of Array.from(frag.querySelectorAll("input"))) {
+    if (input.getAttribute("type")?.toLowerCase() !== "checkbox") {
+      input.remove();
+      continue;
+    }
+    input.disabled = true;
+    input.setAttribute("disabled", "");
+    input.setAttribute("aria-disabled", "true");
+    input.classList.add("md-task-checkbox");
+    const li = input.closest("li");
+    if (li) {
+      li.classList.add("md-task-item");
+      li.parentElement?.classList.add("md-task-list");
     }
   }
 
@@ -404,6 +447,7 @@ export interface ExpandedTablePayload {
   readonly table: HTMLTableElement;
   readonly markdown: string;
   readonly opener?: HTMLElement | null;
+  readonly onOpenFileLink?: (candidate: string) => void;
 }
 
 export function serializeTableToMarkdown(table: HTMLTableElement): string {
@@ -460,7 +504,15 @@ export function serializeTableToMarkdown(table: HTMLTableElement): string {
   );
   const alignments = Array.from({ length: colCount }, (_, i) => {
     const cell = headerDomCells[i] as HTMLElement | undefined;
+    const classAlign = cell?.classList.contains("md-align-center")
+      ? "center"
+      : cell?.classList.contains("md-align-right")
+        ? "right"
+        : cell?.classList.contains("md-align-left")
+          ? "left"
+          : "";
     const align = (
+      classAlign ||
       cell?.style?.textAlign ||
       cell?.getAttribute("align") ||
       ""
@@ -922,7 +974,13 @@ export function Markdown(p: {
         allowMermaid: !(isStreaming && isTail),
         enableFileLinks: !!p.onOpenFileLink,
         loadLocalImage: p.loadLocalImage,
-        onExpandTable: p.onExpandTable,
+        onExpandTable: p.onExpandTable
+          ? (payload) =>
+              p.onExpandTable?.({
+                ...payload,
+                onOpenFileLink: p.onOpenFileLink,
+              })
+          : undefined,
       });
       const entry: RenderedBlock = {
         kind: "html",
@@ -984,41 +1042,54 @@ export function Markdown(p: {
           openMarkdownImageLightbox(img);
         }
       }}
-      onClick={(e) => {
-        const img = (e.target as HTMLElement).closest<HTMLImageElement>(
-          'img.md-img[data-md-image-ready="true"]',
-        );
-        if (img && p.onOpenLightbox) {
-          e.preventDefault();
-          e.stopPropagation();
-          openMarkdownImageLightbox(img);
-          return;
-        }
-        const fileLink = (e.target as HTMLElement).closest<HTMLElement>(
-          "[data-file-link]",
-        );
-        if (fileLink) {
-          e.preventDefault();
-          e.stopPropagation();
-          const sel = typeof getSelection === "function" ? getSelection() : null;
-          if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
-            return;
-          }
-          const candidate = fileLink.dataset.fileLink;
-          if (candidate && p.onOpenFileLink) {
-            p.onOpenFileLink(candidate);
-          }
-          return;
-        }
-        const a = (e.target as HTMLElement).closest("a");
-        if (a) {
-          e.preventDefault();
-          const href = a.getAttribute("href") || a.href;
-          if (href && /^https?:\/\//i.test(href)) openExternalUrl(href);
-        }
-      }}
+      onClick={(e) =>
+        handleMarkdownClick(e, {
+          onOpenFileLink: p.onOpenFileLink,
+          onOpenImage: p.onOpenLightbox ? openMarkdownImageLightbox : undefined,
+        })
+      }
     />
   );
+}
+
+function handleMarkdownClick(
+  e: MouseEvent,
+  opts: {
+    onOpenFileLink?: (candidate: string) => void;
+    onOpenImage?: (img: HTMLImageElement) => void;
+  },
+) {
+  const img = (e.target as HTMLElement).closest<HTMLImageElement>(
+    'img.md-img[data-md-image-ready="true"]',
+  );
+  if (img && opts.onOpenImage) {
+    e.preventDefault();
+    e.stopPropagation();
+    opts.onOpenImage(img);
+    return;
+  }
+  const fileLink = (e.target as HTMLElement).closest<HTMLElement>(
+    "[data-file-link]",
+  );
+  if (fileLink) {
+    e.preventDefault();
+    e.stopPropagation();
+    const sel = typeof getSelection === "function" ? getSelection() : null;
+    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
+      return;
+    }
+    const candidate = fileLink.dataset.fileLink;
+    if (candidate && opts.onOpenFileLink) {
+      opts.onOpenFileLink(candidate);
+    }
+    return;
+  }
+  const a = (e.target as HTMLElement).closest("a");
+  if (a) {
+    e.preventDefault();
+    const href = a.getAttribute("href") || a.href;
+    if (href && /^https?:\/\//i.test(href)) openExternalUrl(href);
+  }
 }
 
 function prefersReducedMotion(): boolean {
@@ -4550,6 +4621,11 @@ export function Transcript(p: {
             <div
               class="table-modal-body"
               data-table-modal-body
+              onClick={(e) =>
+                handleMarkdownClick(e, {
+                  onOpenFileLink: et().onOpenFileLink,
+                })
+              }
               ref={(host) => {
                 host.textContent = "";
                 host.append(et().table);

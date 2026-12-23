@@ -1128,3 +1128,119 @@ test("Round-3 transcript ergonomics: prevPrompt/nextPrompt shortcuts, Markdown t
   expect(unknownStyles.borderWidth).toBeGreaterThan(0);
   expect(unknownStyles.preColor).not.toBe(unknownStyles.summaryColor);
 });
+
+test("Parity Check #2: .code-block overflow clip, GFM task-list checkboxes + non-checkbox input stripping, table column alignment + copy preservation, and expanded-table modal link handling", async ({
+  page,
+}) => {
+  const mdAnswer = [
+    "```ts",
+    ...Array.from({ length: 12 }, (_, i) => `const line_${i + 1} = ${i + 1};`),
+    "```",
+    "",
+    "- [x] Shipped feature",
+    "- [ ] Pending follow-up",
+    "",
+    '<input type="text" value="injected" /><input type="password" value="secret" />',
+    "",
+    "| Item | Status | Count |",
+    "| :--- | :---: | ---: |",
+    "| [Docs](https://example.com/docs) | ok | 42 |",
+    "| `src/lib.rs` | pending | 7 |",
+  ].join("\n");
+
+  await page.addInitScript(() => {
+    const win = window as unknown as {
+      __copiedTexts?: string[];
+      __externalUrls?: string[];
+    };
+    win.__copiedTexts = [];
+    win.__externalUrls = [];
+    window.addEventListener("pt-external-url", (ev) => {
+      win.__externalUrls!.push(
+        String((ev as CustomEvent<{ url?: string }>).detail?.url ?? ""),
+      );
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          win.__copiedTexts!.push(text);
+        },
+      },
+    });
+  });
+
+  await setupAuditMock(page, {
+    turns: [
+      {
+        kind: "turn",
+        turn_id: "t-parity-2",
+        generation: 1,
+        prompt_id: "p-parity-2",
+        user_prompt: { text: "Verify markdown parity fixes", images_count: 0 },
+        activity_groups: [],
+        pre_answer_prose: [],
+        final_answer_markdown: mdAnswer,
+        completion: { state: "completed_collapsed", duration_ms: 250 },
+        started_at_ms: Date.now() - 2000,
+        ended_at_ms: Date.now() - 1750,
+      },
+    ],
+  });
+
+  await page.goto("/?pt_token=test");
+  const turn = page.locator('[data-turn="t-parity-2"]');
+  await expect(turn).toBeVisible();
+
+  // 1. .code-block uses overflow: clip so sticky .code-head is not defeated.
+  const codeBlock = turn.locator(".code-block").first();
+  await expect(codeBlock).toHaveCSS("overflow-x", "clip");
+  await expect(codeBlock).toHaveCSS("overflow-y", "clip");
+
+  // 2. GFM task-list checkboxes render as disabled checkboxes; non-checkbox <input> elements are stripped.
+  const taskList = turn.locator(".markdown ul.md-task-list");
+  await expect(taskList).toHaveCount(1);
+  const checkboxes = turn.locator('.markdown input.md-task-checkbox[type="checkbox"]');
+  await expect(checkboxes).toHaveCount(2);
+  await expect(checkboxes.nth(0)).toBeDisabled();
+  await expect(checkboxes.nth(0)).toBeChecked();
+  await expect(checkboxes.nth(1)).toBeDisabled();
+  await expect(checkboxes.nth(1)).not.toBeChecked();
+  await expect(turn.locator('.markdown input:not([type="checkbox"])')).toHaveCount(0);
+
+  // 3. Table column alignment classes + computed text-align + serializeTableToMarkdown preservation.
+  const tableBlock = turn.locator('[data-table-block="true"]').first();
+  const headers = tableBlock.locator("thead th");
+  await expect(headers.nth(0)).toHaveClass(/md-align-left/);
+  await expect(headers.nth(1)).toHaveClass(/md-align-center/);
+  await expect(headers.nth(2)).toHaveClass(/md-align-right/);
+  await expect(headers.nth(0)).toHaveCSS("text-align", "left");
+  await expect(headers.nth(1)).toHaveCSS("text-align", "center");
+  await expect(headers.nth(2)).toHaveCSS("text-align", "right");
+
+  await tableBlock.hover();
+  await tableBlock.locator('[data-copy-table="true"]').click();
+  const copiedMd = await page.evaluate(
+    () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1) ?? "",
+  );
+  expect(copiedMd).toContain("| :--- | :---: | ---: |");
+
+  // 4. Expanded-table modal reuses Markdown click handler: external links dispatch openExternalUrl and do not navigate.
+  await tableBlock.hover();
+  await tableBlock.locator('[data-expand-table="true"]').click();
+  const modal = page.locator('[data-table-modal="true"]');
+  await expect(modal).toBeVisible();
+  const modalHeaders = modal.locator("[data-table-modal-body] thead th");
+  await expect(modalHeaders.nth(1)).toHaveCSS("text-align", "center");
+  await expect(modalHeaders.nth(2)).toHaveCSS("text-align", "right");
+
+  const urlBefore = page.url();
+  const extLink = modal.locator('[data-table-modal-body] a[href="https://example.com/docs"]');
+  await expect(extLink).toBeVisible();
+  await extLink.click();
+  expect(page.url()).toBe(urlBefore);
+  const openedUrls = await page.evaluate(
+    () => (window as unknown as { __externalUrls: string[] }).__externalUrls,
+  );
+  expect(openedUrls).toContain("https://example.com/docs");
+});
