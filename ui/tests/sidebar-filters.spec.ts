@@ -545,4 +545,89 @@ test.describe("N4 sidebar pinning and activity filters", () => {
       await rm(runtimeDir, { recursive: true, force: true });
     }
   });
+
+  test("filter menu portals into .shell outside .sidebar so it is not clipped or offset", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    // Narrow the sidebar below the filter menu's 192px min-width.
+    await p.evaluate(() => {
+      const shell = document.querySelector<HTMLElement>(".shell");
+      shell?.style.setProperty("--left-sidebar-width", "160px");
+    });
+
+    const trigger = p.locator("[data-sidebar-filter-trigger]");
+    const menu = p.locator("[data-sidebar-filter-menu]");
+    await trigger.click();
+    await expect(menu).toBeVisible();
+
+    const desktopInfo = await menu.evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((a) => a.finished));
+      const triggerEl = document.querySelector<HTMLElement>(
+        "[data-sidebar-filter-trigger]",
+      )!;
+      const sidebarEl = document.querySelector<HTMLElement>("aside.sidebar")!;
+      const menuRect = el.getBoundingClientRect();
+      const triggerRect = triggerEl.getBoundingClientRect();
+      const sidebarRect = sidebarEl.getBoundingClientRect();
+      return {
+        inShell: !!el.closest(".shell"),
+        inSidebar: !!el.closest("aside.sidebar"),
+        menuWidth: menuRect.width,
+        menuTop: menuRect.top,
+        menuRight: menuRect.right,
+        triggerBottom: triggerRect.bottom,
+        sidebarWidth: sidebarRect.width,
+      };
+    });
+
+    expect(desktopInfo.inShell).toBe(true);
+    expect(desktopInfo.inSidebar).toBe(false);
+    expect(desktopInfo.sidebarWidth).toBeLessThanOrEqual(162);
+    expect(desktopInfo.menuWidth).toBeGreaterThanOrEqual(192);
+    expect(desktopInfo.menuRight).toBeGreaterThan(desktopInfo.sidebarWidth);
+    expect(
+      Math.abs(desktopInfo.menuTop - (desktopInfo.triggerBottom + 6)),
+    ).toBeLessThanOrEqual(2);
+
+    // Dismiss via outside click and verify narrow-viewport drawer (<= 730px) alignment.
+    await p.mouse.click(900, 400);
+    await expect(menu).toHaveCount(0);
+
+    await p.setViewportSize({ width: 680, height: 800 });
+    const sidebar = p.locator("aside.sidebar");
+    if (!(await sidebar.isVisible())) {
+      await p.locator("[data-sidebar-toggle]").click();
+      await expect(sidebar).toBeVisible();
+    }
+    await trigger.click();
+    await expect(menu).toBeVisible();
+
+    const narrowInfo = await menu.evaluate(async (el) => {
+      await Promise.all(el.getAnimations().map((a) => a.finished));
+      const triggerEl = document.querySelector<HTMLElement>(
+        "[data-sidebar-filter-trigger]",
+      )!;
+      const menuRect = el.getBoundingClientRect();
+      const triggerRect = triggerEl.getBoundingClientRect();
+      return {
+        inShell: !!el.closest(".shell"),
+        inSidebar: !!el.closest("aside.sidebar"),
+        menuTop: menuRect.top,
+        triggerBottom: triggerRect.bottom,
+      };
+    });
+
+    expect(narrowInfo.inShell).toBe(true);
+    expect(narrowInfo.inSidebar).toBe(false);
+    expect(
+      Math.abs(narrowInfo.menuTop - (narrowInfo.triggerBottom + 6)),
+    ).toBeLessThanOrEqual(2);
+  });
 });

@@ -9,7 +9,7 @@ import {
   onMount,
   type JSX,
 } from "solid-js";
-import { render } from "solid-js/web";
+import { Portal, render } from "solid-js/web";
 import {
   ArrowDown,
   Check,
@@ -4515,17 +4515,25 @@ export function Transcript(p: {
       </Show>
       <Show when={summaryTip()}>
         {(tip) => (
-          <pre
-            class="summary-tooltip"
-            data-summary-tooltip
-            style={{
-              left: tip().x + "px",
-              top: tip().top,
-              bottom: tip().bottom,
-            }}
+          <Portal
+            mount={
+              wrapEl?.closest<HTMLElement>(".shell") ??
+              document.querySelector<HTMLElement>(".shell") ??
+              document.body
+            }
           >
-            {tip().text}
-          </pre>
+            <pre
+              class="summary-tooltip"
+              data-summary-tooltip
+              style={{
+                left: tip().x + "px",
+                top: tip().top,
+                bottom: tip().bottom,
+              }}
+            >
+              {tip().text}
+            </pre>
+          </Portal>
         )}
       </Show>
       <Show when={prompts().length > 1}>

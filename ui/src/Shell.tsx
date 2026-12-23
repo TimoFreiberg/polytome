@@ -2542,6 +2542,12 @@ export function Shell(p: {
       e.stopPropagation();
       setFilterMenu(null);
       filterTriggerEl?.focus();
+    } else if (e.key === "Tab") {
+      // The menu is portaled to the end of .shell, so return focus to the
+      // trigger synchronously without preventing default so the browser's
+      // native Tab/Shift+Tab moves to the adjacent focusable control.
+      filterTriggerEl?.focus({ preventScroll: true });
+      setFilterMenu(null);
     } else if (e.key === "Enter" || e.key === " ") {
       if (idx >= 0) {
         e.preventDefault();
@@ -3156,31 +3162,32 @@ export function Shell(p: {
               </button>
               <Show when={filterMenu()}>
                 {(menu) => (
-                  <div
-                    ref={(el) => {
-                      setFilterMenuEl(el);
-                      onCleanup(() =>
-                        setFilterMenuEl((cur) => (cur === el ? undefined : cur)),
-                      );
-                    }}
-                    class="context-menu sidebar-filter-menu"
-                    data-sidebar-filter-menu
-                    role="menu"
-                    aria-label="Filter sessions by activity"
-                    style={{
-                      left: menu().x + "px",
-                      top: menu().y + "px",
-                      "max-height": menu().maxHeight + "px",
-                    }}
-                    onKeyDown={onFilterMenuKeyDown}
-                    onFocusOut={onFilterFocusOut}
-                    onPointerDown={() => {
-                      filterMenuPointerDown = true;
-                      requestAnimationFrame(() => {
-                        filterMenuPointerDown = false;
-                      });
-                    }}
-                  >
+                  <Portal mount={shellEl ?? document.body}>
+                    <div
+                      ref={(el) => {
+                        setFilterMenuEl(el);
+                        onCleanup(() =>
+                          setFilterMenuEl((cur) => (cur === el ? undefined : cur)),
+                        );
+                      }}
+                      class="context-menu sidebar-filter-menu"
+                      data-sidebar-filter-menu
+                      role="menu"
+                      aria-label="Filter sessions by activity"
+                      style={{
+                        left: menu().x + "px",
+                        top: menu().y + "px",
+                        "max-height": menu().maxHeight + "px",
+                      }}
+                      onKeyDown={onFilterMenuKeyDown}
+                      onFocusOut={onFilterFocusOut}
+                      onPointerDown={() => {
+                        filterMenuPointerDown = true;
+                        requestAnimationFrame(() => {
+                          filterMenuPointerDown = false;
+                        });
+                      }}
+                    >
                     <For each={ACTIVITY_FILTERS}>
                       {(f) => {
                         const count = () =>
@@ -3287,6 +3294,7 @@ export function Shell(p: {
                       </Show>
                     </button>
                   </div>
+                  </Portal>
                 )}
               </Show>
             </div>

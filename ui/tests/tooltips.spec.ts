@@ -1083,4 +1083,147 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
       ];
     });
   });
+
+  test("summary tooltip portals into .shell outside .thread-wrap and aligns with trigger", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    const longCmd =
+      "ssh timos-mac-mini 'ls -la ~/src/polytome && echo \"--- TARGET FILE ---\" && tail -n 80 ~/src/polytome/README.md && cargo test --workspace --exclude pt-tauri'";
+    const session = {
+      session_key: "local:a",
+      session_id: "a",
+      host_id: "local",
+      title: "Portal check",
+      project_name: "atlas",
+      activity: {},
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+      warm_cache: { state: "unknown_or_cold" },
+      lifecycle: "live",
+    };
+    const shellTurn = {
+      kind: "turn",
+      turn_id: "t-shell",
+      prompt_id: "p-shell",
+      generation: 1,
+      user_prompt: { text: "Check summary tooltip portal" },
+      pre_answer_prose: [],
+      activity_groups: [
+        {
+          group_id: "g-shell",
+          kind: "shell",
+          label: longCmd,
+          in_progress: false,
+          items: [
+            {
+              tool_name: "shell_exec",
+              tool_use_id: "sh-1",
+              category: "shell",
+              input_json: { command: longCmd },
+              summary_label: longCmd,
+              status: "ok",
+              output_text: "ok",
+            },
+          ],
+        },
+      ],
+      completion: { state: "completed_collapsed", duration_ms: 4000 },
+      final_answer_markdown: "Done.",
+    };
+
+    await p.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((m) => {
+        const { req, id } = JSON.parse(String(m));
+        let data: unknown = { applied: true, saved: true };
+        if (req.type === "get_bootstrap") {
+          data = {
+            sessions: [session],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          };
+        } else if (req.type === "subscribe_session") {
+          data = {
+            session_key: "local:a",
+            header: {
+              active_model: "Model",
+              permission_monitor: "ask",
+              active_facet: "execute",
+            },
+            catalog: { models: [], facets: [], mcp_servers: [] },
+            transcript: [shellTurn],
+            interrogatives: [],
+            attached: {
+              jobs: [],
+              todos: [],
+              surfaces: [],
+              flags: [],
+              artifacts: [],
+            },
+            queued_inputs: [],
+            fyi_updates: [],
+          };
+        }
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      });
+    });
+
+    await p.setViewportSize({ width: 1280, height: 840 });
+    await p.goto("/?pt_token=test");
+
+    await p.locator(".duration").click();
+    const trigger = p.locator("details.group > summary.tool-summary");
+    await expect(trigger).toBeVisible();
+    await trigger.hover();
+
+    const tip = p.locator("[data-summary-tooltip]");
+    await expect(tip).toBeVisible({ timeout: 1000 });
+    await expect(tip).toContainText("cargo test --workspace --exclude pt-tauri");
+
+    const info = await tip.evaluate((el) => {
+      const triggerEl = document.querySelector<HTMLElement>(
+        "details.group > summary.tool-summary",
+      )!;
+      const wrapEl = document.querySelector<HTMLElement>(".thread-wrap")!;
+      const tipRect = el.getBoundingClientRect();
+      const triggerRect = triggerEl.getBoundingClientRect();
+      const wrapRect = wrapEl.getBoundingClientRect();
+      const above = triggerRect.top > 180;
+      const expectedLeft = Math.max(
+        12,
+        Math.min(triggerRect.left, window.innerWidth - 520),
+      );
+      return {
+        inShell: !!el.closest(".shell"),
+        inThreadWrap: !!el.closest(".thread-wrap"),
+        above,
+        tipLeft: tipRect.left,
+        tipTop: tipRect.top,
+        tipBottom: tipRect.bottom,
+        expectedLeft,
+        triggerTop: triggerRect.top,
+        triggerBottom: triggerRect.bottom,
+        wrapLeft: wrapRect.left,
+        wrapTop: wrapRect.top,
+      };
+    });
+
+    expect(info.inShell).toBe(true);
+    expect(info.inThreadWrap).toBe(false);
+    // Sanity check that .thread-wrap is actually offset from viewport origin.
+    expect(info.wrapLeft).toBeGreaterThan(100);
+    expect(info.wrapTop).toBeGreaterThan(20);
+    expect(Math.abs(info.tipLeft - info.expectedLeft)).toBeLessThanOrEqual(2);
+    if (info.above) {
+      expect(
+        Math.abs(info.tipBottom - (info.triggerTop - 6)),
+      ).toBeLessThanOrEqual(2);
+    } else {
+      expect(
+        Math.abs(info.tipTop - (info.triggerBottom + 6)),
+      ).toBeLessThanOrEqual(2);
+    }
+  });
 });
