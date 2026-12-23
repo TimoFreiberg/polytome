@@ -1,6 +1,21 @@
-import { onCleanup, onMount, type JSX } from "solid-js";
+import {
+  createContext,
+  createUniqueId,
+  onCleanup,
+  onMount,
+  useContext,
+  type JSX,
+} from "solid-js";
 import { Portal } from "solid-js/web";
 import { isRecordingShortcut } from "./keys";
+
+const ModalContext = createContext<string | null>(null);
+
+export function useModalId(): string | null {
+  return useContext(ModalContext);
+}
+
+const POPOVER_MENU_SELECTOR = "[data-pt-select-menu], .context-menu";
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -65,6 +80,7 @@ function findSafeFallbackFocus(
 
 interface ModalLayer {
   id: symbol;
+  modalId: string;
   getRoot: () => HTMLElement | undefined;
   onClose: () => void;
   onKeyDown?: (e: KeyboardEvent) => void;
@@ -78,6 +94,25 @@ export function hasOpenModal(): boolean {
 
 function topModal(): ModalLayer | undefined {
   return modalStack.length > 0 ? modalStack[modalStack.length - 1] : undefined;
+}
+
+export function getTopModalId(): string | null {
+  return topModal()?.modalId ?? null;
+}
+
+function isPopoverOwnedByModal(el: Element, modalId: string): boolean {
+  const menu = el.closest(POPOVER_MENU_SELECTOR);
+  return menu?.getAttribute("data-pt-owner-modal-id") === modalId;
+}
+
+function hasOpenPopoverOwnedByModal(modalId: string): boolean {
+  const menus = document.querySelectorAll(POPOVER_MENU_SELECTOR);
+  for (const menu of menus) {
+    if (menu.getAttribute("data-pt-owner-modal-id") === modalId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function focusIntoModal(
@@ -104,8 +139,8 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
   const root = top.getRoot();
   if (!root || !root.isConnected) return;
 
-  // Let an open floating select/context-menu popover handle Escape & navigation keys first.
-  if (document.querySelector("[data-pt-select-menu], .context-menu")) {
+  // Let an open floating select/context-menu popover owned by the topmost modal handle Escape & navigation keys first.
+  if (hasOpenPopoverOwnedByModal(top.modalId)) {
     return;
   }
 
@@ -176,7 +211,7 @@ function handleGlobalModalFocusIn(e: FocusEvent) {
   if (target && root.contains(target)) return;
   if (
     target instanceof Element &&
-    target.closest("[data-pt-select-menu], .context-menu")
+    isPopoverOwnedByModal(target, top.modalId)
   ) {
     return;
   }
@@ -212,6 +247,7 @@ export function Modal(p: ModalProps) {
   let backdropEl: HTMLDivElement | undefined;
   let dialogEl: HTMLDivElement | undefined;
   const layerId = Symbol("modal");
+  const modalId = createUniqueId();
 
   const getFocusRoot = () => (p.dialogClass ? dialogEl : backdropEl);
 
@@ -231,6 +267,7 @@ export function Modal(p: ModalProps) {
 
     const layer: ModalLayer = {
       id: layerId,
+      modalId,
       getRoot: getFocusRoot,
       onClose: () => p.onClose(),
       onKeyDown: (e) => p.onKeyDown?.(e),
@@ -332,6 +369,7 @@ export function Modal(p: ModalProps) {
             }}
             onMouseDown={p.onDialogMouseDown}
             class={p.dialogClass}
+            data-pt-modal-id={modalId}
             role="dialog"
             aria-modal="true"
             aria-label={p.ariaLabel}
@@ -339,7 +377,9 @@ export function Modal(p: ModalProps) {
             aria-describedby={p.ariaDescribedBy}
             tabIndex={-1}
           >
-            {p.children}
+            <ModalContext.Provider value={modalId}>
+              {p.children}
+            </ModalContext.Provider>
           </div>
         </div>
       </Portal>
@@ -357,6 +397,7 @@ export function Modal(p: ModalProps) {
         }}
         class={p.backdropClass}
         data-modal-backdrop=""
+        data-pt-modal-id={modalId}
         role="dialog"
         aria-modal="true"
         aria-label={p.ariaLabel}
@@ -366,7 +407,9 @@ export function Modal(p: ModalProps) {
         onClick={handleBackdropClick}
         onKeyDown={stopBubbleKeyDown}
       >
-        {p.children}
+        <ModalContext.Provider value={modalId}>
+          {p.children}
+        </ModalContext.Provider>
       </div>
     </Portal>
   );

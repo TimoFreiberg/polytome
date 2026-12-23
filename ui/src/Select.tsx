@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Check, ChevronDown } from "lucide-solid";
+import { getTopModalId, useModalId } from "./Modal";
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -34,6 +35,11 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
   const uid = createUniqueId();
   const listboxId = `pt-select-listbox-${uid}`;
   const optionId = (idx: number) => `pt-select-opt-${uid}-${idx}`;
+  const modalId = useModalId();
+  const ownerModalId = () =>
+    modalId ??
+    triggerEl?.closest("[data-pt-modal-id]")?.getAttribute("data-pt-modal-id") ??
+    null;
 
   const [open, setOpen] = createSignal(false);
   const [activeIdx, setActiveIdx] = createSignal(0);
@@ -129,6 +135,9 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
     };
 
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (getTopModalId() !== ownerModalId()) {
+        return;
+      }
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -216,11 +225,11 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         aria-haspopup="listbox"
         aria-expanded={open()}
         aria-controls={open() ? listboxId : undefined}
-        aria-activedescendant={
-          open() && activeIdx() >= 0 && activeIdx() < p.options.length
-            ? optionId(activeIdx())
-            : undefined
-        }
+        aria-activedescendant={(() => {
+          if (!open()) return undefined;
+          const opt = p.options[activeIdx()];
+          return opt && !opt.disabled ? optionId(activeIdx()) : undefined;
+        })()}
         aria-label={p.ariaLabel}
         data-value={p.value}
         disabled={p.disabled}
@@ -252,6 +261,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
             role="listbox"
             aria-label={p.ariaLabel}
             data-pt-select-menu
+            data-pt-owner-modal-id={ownerModalId() ?? undefined}
             style={{
               left: `${menuPos().left}px`,
               top: `${menuPos().top}px`,
@@ -272,6 +282,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
                       type="button"
                       id={optionId(i())}
                       role="option"
+                      tabIndex={-1}
                       class="pop-item pt-select-option"
                       classList={{
                         chosen: isSelected(),

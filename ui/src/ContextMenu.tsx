@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
+import { getTopModalId, useModalId } from "./Modal";
 
 export type ContextMenuItem =
   | {
@@ -25,6 +26,7 @@ export interface ContextMenuProps {
   onClose: () => void;
   ariaLabel?: string;
   mount?: Element | null;
+  ownerModalId?: string | null;
   class?: string;
   attrs?: Record<string, string | undefined>;
 }
@@ -34,6 +36,9 @@ const VIEWPORT_MARGIN = 8;
 export function ContextMenu(p: ContextMenuProps) {
   let menuEl: HTMLDivElement | undefined;
   const [pos, setPos] = createSignal({ x: p.x, y: p.y });
+  const modalId = useModalId();
+  const ownerModalId = () =>
+    p.ownerModalId !== undefined ? p.ownerModalId : modalId;
 
   const normalizedItems = createMemo(() => {
     const out: ContextMenuItem[] = [];
@@ -96,6 +101,9 @@ export function ContextMenu(p: ContextMenuProps) {
     };
 
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (getTopModalId() !== ownerModalId()) {
+        return;
+      }
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -169,6 +177,7 @@ export function ContextMenu(p: ContextMenuProps) {
         class={p.class ? `context-menu ${p.class}` : "context-menu"}
         role="menu"
         aria-label={p.ariaLabel}
+        data-pt-owner-modal-id={ownerModalId() ?? undefined}
         {...(p.attrs ?? {})}
         style={{
           left: `${pos().x}px`,

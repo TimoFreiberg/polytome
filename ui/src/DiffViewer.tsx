@@ -715,6 +715,7 @@ export function DiffViewer(p: DocumentProps) {
   const [pendingJumpRef, setPendingJumpRef] = createSignal<{
     uid: string;
     workspace: string | null;
+    sessionKey: string;
   } | null>(null);
   let copyFileTimer: number | undefined;
   let jumpNoticeTimer: number | undefined;
@@ -834,12 +835,15 @@ export function DiffViewer(p: DocumentProps) {
     if (sessionKey !== lastWorkspacesSessionKey) {
       lastWorkspacesSessionKey = sessionKey;
       setWorkspacesLoaded(false);
+      setPendingJumpRef(null);
+      setJumpNotice(null);
     }
     const req = diffFilterMap()[sessionKey];
     const reqKey = req ? `${sessionKey}:${req.seq}` : `${sessionKey}:none`;
     if (req && reqKey !== lastAppliedFilterKey) {
       lastAppliedFilterKey = reqKey;
       batch(() => {
+        setPendingJumpRef(null);
         setFilterPaths(req.paths);
         setFilterBanner(req.banner);
         setPreset("working_copy");
@@ -1778,17 +1782,33 @@ export function DiffViewer(p: DocumentProps) {
         strict =
           fileEl.querySelector<HTMLElement>(
             `.diff-split-cell.ctx[data-diff-side="new"][data-diff-line="${targetLine}"]`,
-          ) ??
-          fileEl.querySelector<HTMLElement>(
+          ) ?? null;
+        if (!strict) {
+          // Canonical ctx numbering is `new_line ?? old_line`: only match an `old`
+          // ctx cell when its row has no `new_line` (e.g. deleted file context).
+          const oldCells = fileEl.querySelectorAll<HTMLElement>(
             `.diff-split-cell.ctx[data-diff-side="old"][data-diff-line="${targetLine}"]`,
-          ) ??
-          fileEl.querySelector<HTMLElement>(
-            `.diff-split-cell[data-diff-side="new"][data-diff-line="${targetLine}"]`,
           );
+          for (const cell of oldCells) {
+            const rowEl = cell.closest(".diff-split-row");
+            const newCell = rowEl?.querySelector<HTMLElement>(
+              `.diff-split-cell[data-diff-side="new"]`,
+            );
+            if (!newCell || !newCell.getAttribute("data-diff-line")) {
+              strict = cell;
+              break;
+            }
+          }
+        }
       }
       if (strict || !allowFallback) return strict;
-      return fileEl.querySelector<HTMLElement>(
-        `.diff-split-cell[data-diff-line="${targetLine}"]`,
+      return (
+        fileEl.querySelector<HTMLElement>(
+          `.diff-split-cell[data-diff-side="new"][data-diff-line="${targetLine}"]`,
+        ) ??
+        fileEl.querySelector<HTMLElement>(
+          `.diff-split-cell[data-diff-line="${targetLine}"]`,
+        )
       );
     }
     let strict: HTMLElement | null = null;
@@ -1815,21 +1835,11 @@ export function DiffViewer(p: DocumentProps) {
           ?.closest<HTMLElement>(".diff-line") ??
         null;
     } else {
+      // Unified context rows already store canonical `new_line ?? old_line` in `data-diff-line`.
       strict =
         fileEl.querySelector<HTMLElement>(
           `.diff-line[data-diff-side="ctx"][data-diff-line="${targetLine}"]`,
-        ) ??
-        fileEl
-          .querySelector<HTMLElement>(
-            `.diff-line[data-diff-side="ctx"] .ln-new[data-diff-new-line="${targetLine}"]`,
-          )
-          ?.closest<HTMLElement>(".diff-line") ??
-        fileEl
-          .querySelector<HTMLElement>(
-            `.diff-line[data-diff-side="ctx"] .ln-old[data-diff-old-line="${targetLine}"]`,
-          )
-          ?.closest<HTMLElement>(".diff-line") ??
-        null;
+        ) ?? null;
     }
     if (strict || !allowFallback) return strict;
     return fileEl.querySelector<HTMLElement>(
@@ -1856,10 +1866,13 @@ export function DiffViewer(p: DocumentProps) {
           } else if (wantSide === "new") {
             if (row.right?.new_line === targetLine) return { hunkIdx: hi, rowIdx: ri };
           } else {
-            if (
-              (row.right?.kind === "context" && row.right.new_line === targetLine) ||
-              (row.left?.kind === "context" && row.left.old_line === targetLine)
-            ) {
+            const ctxLine =
+              row.right?.kind === "context"
+                ? row.right
+                : row.left?.kind === "context"
+                  ? row.left
+                  : null;
+            if (ctxLine && (ctxLine.new_line ?? ctxLine.old_line) === targetLine) {
               return { hunkIdx: hi, rowIdx: ri };
             }
           }
@@ -1870,7 +1883,7 @@ export function DiffViewer(p: DocumentProps) {
           if (wantSide === "ctx") {
             if (
               l.kind === "context" &&
-              (l.new_line === targetLine || l.old_line === targetLine)
+              (l.new_line ?? l.old_line) === targetLine
             ) {
               return { hunkIdx: hi, rowIdx: li };
             }
@@ -1897,7 +1910,11 @@ export function DiffViewer(p: DocumentProps) {
     }
     const targetWs = diff.workspace ?? null;
     if (targetWs && !workspacesLoaded()) {
-      setPendingJumpRef({ uid: item.uid, workspace: targetWs });
+      setPendingJumpRef({
+        uid: item.uid,
+        workspace: targetWs,
+        sessionKey: p.view.session_key,
+      });
       void refreshWorkspaces();
       showJumpNotice(`Loading workspace ${workspaceLabel(targetWs)}…`);
       return;
@@ -1911,8 +1928,12 @@ export function DiffViewer(p: DocumentProps) {
         );
         return;
       }
-      setPendingJumpRef({ uid: item.uid, workspace: targetWs });
-      selectWorkspace(targetWsValue);
+      setPendingJumpRef({
+        uid: item.uid,
+        workspace: targetWs,
+        sessionKey: p.view.session_key,
+      });
+      selectWorkspace(targetWsValue, { fromPendingJump: true });
       showJumpNotice(
         targetWs
           ? `Switching to workspace ${workspaceLabel(targetWs)}…`
@@ -1921,7 +1942,11 @@ export function DiffViewer(p: DocumentProps) {
       return;
     }
     if (!diffDoc() || isStale()) {
-      setPendingJumpRef({ uid: item.uid, workspace: targetWs });
+      setPendingJumpRef({
+        uid: item.uid,
+        workspace: targetWs,
+        sessionKey: p.view.session_key,
+      });
       return;
     }
     const fileIndex = files().findIndex((f) => f.path === diff.filePath);
@@ -2094,6 +2119,10 @@ export function DiffViewer(p: DocumentProps) {
   createEffect(() => {
     const pending = pendingJumpRef();
     if (!pending) return;
+    if (pending.sessionKey !== p.view.session_key) {
+      setPendingJumpRef(null);
+      return;
+    }
     if (pending.workspace && !workspacesLoaded()) return;
     if (pending.workspace !== (requestedWorkspace() ?? null)) {
       if (pending.workspace && !workspaces().includes(pending.workspace)) {
@@ -2103,7 +2132,7 @@ export function DiffViewer(p: DocumentProps) {
         );
         return;
       }
-      selectWorkspace(pending.workspace ?? "");
+      selectWorkspace(pending.workspace ?? "", { fromPendingJump: true });
       return;
     }
     const res = data();
@@ -3167,7 +3196,14 @@ export function DiffViewer(p: DocumentProps) {
     });
   }
 
-  function selectWorkspace(next: string) {
+  function selectWorkspace(
+    next: string,
+    opts?: { fromPendingJump?: boolean },
+  ) {
+    if (!opts?.fromPendingJump && pendingJumpRef()) {
+      setPendingJumpRef(null);
+      setJumpNotice(null);
+    }
     if (next === workspace()) return;
     const baseSpec = rangeBaseSpec();
     const hadSelectedCommit = selectedCommitId() !== null;
