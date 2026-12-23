@@ -7,6 +7,7 @@ import {
   ErrorBoundary,
 } from "solid-js";
 import {
+  ChevronDown,
   CircleAlert,
   Folder,
   LoaderCircle,
@@ -455,12 +456,25 @@ export function SessionPane(p: {
               path ||
               "Project";
             const hostId = sum?.host_id || "local";
+            const remoteHostShort =
+              sum?.remote_host_label ||
+              (hostId.startsWith("ssh:") ? hostId.slice(4) : "");
             const hostLabel =
               hostId === "local"
                 ? "Local"
-                : `SSH · ${sum?.remote_host_label || hostId.replace(/^ssh:/, "")}`;
-            return { path, name, hostLabel, isRemote: hostId !== "local" };
+                : `SSH · ${remoteHostShort}`;
+            return {
+              path,
+              name,
+              hostLabel,
+              remoteHostShort,
+              isRemote: hostId !== "local",
+            };
           };
+          const isDraftEmptyLanding = () =>
+            isEmptySession() &&
+            c.isDraft(session_key) &&
+            Boolean(landingMeta().path || landingMeta().name);
           return (
           <Show
             when={p.pane.kind === "conversation"}
@@ -755,18 +769,52 @@ export function SessionPane(p: {
                   class="empty-session-landing"
                   data-empty-session-landing
                 >
-                  <div class="empty-session-badge">
-                    <Folder aria-hidden="true" />
-                    <span class="empty-session-project">
-                      {landingMeta().name}
-                    </span>
-                    <span
-                      class="empty-session-host"
-                      data-remote={landingMeta().isRemote ? "true" : undefined}
-                    >
-                      {landingMeta().hostLabel}
-                    </span>
-                  </div>
+                  <Show
+                    when={isDraftEmptyLanding()}
+                    fallback={
+                      <div class="empty-session-badge">
+                        <Folder aria-hidden="true" />
+                        <span class="empty-session-project">
+                          {landingMeta().name}
+                        </span>
+                        <span
+                          class="empty-session-host"
+                          data-remote={landingMeta().isRemote ? "true" : undefined}
+                        >
+                          {landingMeta().hostLabel}
+                        </span>
+                      </div>
+                    }
+                  >
+                    <div class="empty-session-badge">
+                      <button
+                        type="button"
+                        class="empty-session-picker"
+                        data-composer-project
+                        aria-haspopup="dialog"
+                        title={
+                          (landingMeta().remoteHostShort
+                            ? landingMeta().remoteHostShort + ":"
+                            : "") + (landingMeta().path || landingMeta().name)
+                        }
+                        onClick={() =>
+                          window.dispatchEvent(new Event("pt-open-project-picker"))
+                        }
+                      >
+                        <Folder aria-hidden="true" />
+                        <span class="empty-session-project truncate">
+                          {landingMeta().name}
+                          {landingMeta().remoteHostShort
+                            ? " · " + landingMeta().remoteHostShort
+                            : ""}
+                        </span>
+                        <ChevronDown
+                          class="composer-project-chevron"
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+                  </Show>
                   <Show when={landingMeta().path}>
                     <div class="empty-session-path truncate" title={landingMeta().path}>
                       {landingMeta().path}
@@ -781,6 +829,7 @@ export function SessionPane(p: {
                   api={p.api}
                   footerCall={footerCall}
                   warmCache={() => c.summary(session_key)?.warm_cache}
+                  hideDraftProjectBar={isDraftEmptyLanding()}
                   onRegisterDropHandler={(handler) => {
                     composerDropHandler = handler;
                   }}

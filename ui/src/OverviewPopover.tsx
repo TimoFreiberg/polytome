@@ -320,7 +320,6 @@ export function OverviewPopover(p: {
                           data-overview-item="plan"
                           onClick={() => {
                             p.onOpenPlan();
-                            p.onClose({ restoreFocus: false });
                           }}
                         >
                           <FileText class="overview-icon" />
@@ -362,7 +361,6 @@ export function OverviewPopover(p: {
                     onClick={() => {
                       const list = reviewItems();
                       p.onOpenDiff({ paths: list.map((f) => f.relPath), workspace: chooseDiffWorkspace(list) });
-                      p.onClose({ restoreFocus: false });
                     }}
                   >
                     <FileDiff />
@@ -381,7 +379,6 @@ export function OverviewPopover(p: {
                             data-overview-item={`change:${file.relPath}`}
                             onClick={() => {
                               p.onOpenChangeFile(file);
-                              p.onClose({ restoreFocus: false });
                             }}
                           >
                             <span class={`diff-status ${badge.cls}`} title={badge.label}>{badge.code}</span>
@@ -423,7 +420,6 @@ export function OverviewPopover(p: {
                             if (item.source === "attached_artifact") p.onOpenAttachedArtifact(item.entry);
                             else if (item.source === "evidence_html" || item.source === "file") p.onOpenHtmlFile(item.relPath);
                             else p.onOpenSurface(item.entry);
-                            p.onClose({ restoreFocus: false });
                           }}
                         >
                           <Show
@@ -489,7 +485,6 @@ export function OverviewPopover(p: {
                           data-overview-item={`job:${job.handle}`}
                           onClick={() => {
                             p.onOpenJob(job);
-                            p.onClose({ restoreFocus: false });
                           }}
                         >
                           <Show when={job.job_kind === "subagent"} fallback={<Terminal class="overview-icon" />}>
@@ -530,7 +525,6 @@ export function OverviewPopover(p: {
                               attachmentIndex: upload.attachmentIndex,
                               legacy: upload.legacy,
                             });
-                            p.onClose({ restoreFocus: false });
                           }}
                         >
                           <Show when={upload.isImage} fallback={<Paperclip class="overview-icon" />}>

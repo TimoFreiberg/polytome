@@ -375,16 +375,18 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await p.keyboard.press("Meta+Shift+KeyO");
   await expect(popover).toHaveCount(0);
 
-  // 4. Clicking an item in OverviewPopover opens its right-sidebar tab and closes the popover.
+  // 4. Clicking items in OverviewPopover opens their right-sidebar tabs while keeping Overview open non-modally.
   await trigger.click();
   await popover.locator('[data-overview-item="job:sub-audit"]').click();
-  await expect(popover).toHaveCount(0);
+  await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="job:sub-audit"]')).toBeVisible();
 
-  await trigger.click();
   await popover.locator('[data-overview-item="artifact:attached:arch-html"]').click();
-  await expect(popover).toHaveCount(0);
+  await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="file:arch-html"]')).toBeVisible();
+
+  await popover.locator("[data-overview-close]").click();
+  await expect(popover).toHaveCount(0);
 
   // 5. Collapse TodoBar, then switch to empty session: TodoBar is hidden and Overview shows empty state.
   await todoBar.locator("[data-todo-bar-toggle]").click();
@@ -479,16 +481,18 @@ test("N5: real pt-sim-fixture session populates OverviewPopover groups and opens
     await expect(popover.locator('[data-overview-group="jobs"]')).toBeVisible();
     await expect(popover.locator('[data-overview-group="files"] [data-overview-item^="surface:"]')).toBeVisible();
 
-    // Clicking the scratch HTML artifact opens the isolated Artifact right-sidebar tab and closes the popover.
+    // Clicking the scratch HTML artifact opens the isolated Artifact right-sidebar tab while keeping Overview open.
     await popover.locator('[data-overview-group="files"] [data-overview-item^="artifact:"]').first().click();
-    await expect(popover).toHaveCount(0);
+    await expect(popover).toBeVisible();
     await expect(page.locator("[data-right-sidebar] iframe")).toBeVisible({ timeout: 15_000 });
 
-    // Clicking Diff action in Changes opens the filtered Diff tab.
-    await trigger.click();
+    // Clicking Diff action in Changes opens the filtered Diff tab while keeping Overview open.
     await popover.locator("[data-overview-open-diff]").click();
-    await expect(popover).toHaveCount(0);
+    await expect(popover).toBeVisible();
     await expect(page.locator('[data-pane="jj"]')).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await expect(popover).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   } finally {
@@ -808,16 +812,17 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
   await expect(relativeSiblingRow.locator("[data-overview-path]")).toHaveText("repo2/a");
   await expect(relativeSiblingRow.locator("[data-overview-mode]")).toHaveText("read");
 
-  // Open each target and verify distinct pane IDs and fs_read targets.
+  // Open each target while Overview stays open and verify distinct pane IDs and fs_read targets.
   await inRepoRow.click();
+  await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="fs:a"]')).toBeVisible();
 
-  await trigger.click();
   await popover.locator('[data-overview-item="file:flag:/repo2/a"]').click();
+  await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="fs:/repo2/a"]')).toBeVisible();
 
-  await trigger.click();
   await popover.locator('[data-overview-item="file:flag:repo2/a"]').click();
+  await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="fs:repo2/a"]')).toBeVisible();
 
   await expect.poll(() => fsReadPaths).toEqual(["a", "/repo2/a", "repo2/a"]);
@@ -955,18 +960,19 @@ test("OverviewPopover & Workbench: preserves significant leading/trailing filena
   await expect(trailingRow.locator(".overview-row-main")).toHaveText("notes.md␣");
   await expect(trailingRow.locator("[data-overview-path]")).toHaveText("notes.md␣");
 
-  // Clicking each opens a distinct pane ID, renders a distinct tab label, and requests the exact untrimmed rel_path.
+  // Clicking each opens a distinct pane ID, renders a distinct tab label, and requests the exact untrimmed rel_path while keeping Overview open.
   await leadingRow.click();
+  await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="fs: notes.md"]')).toBeVisible();
   await expect(p.locator('[data-tab-id="fs: notes.md"] .rs-tab-btn .preserve-space')).toHaveText("␣notes.md");
 
-  await trigger.click();
   await popover.locator('[data-overview-item="file:flag:notes.md"]').click();
+  await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="fs:notes.md"]')).toBeVisible();
   await expect(p.locator('[data-tab-id="fs:notes.md"] .rs-tab-btn .preserve-space')).toHaveText("notes.md");
 
-  await trigger.click();
   await popover.locator('[data-overview-item="file:flag:notes.md "]').click();
+  await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="fs:notes.md "]')).toBeVisible();
   await expect(p.locator('[data-tab-id="fs:notes.md "] .rs-tab-btn .preserve-space')).toHaveText("notes.md␣");
 
@@ -1234,7 +1240,7 @@ test("Overview exposes active_plan even when no other attachments exist and open
   await expect(planRow.locator("[data-overview-path]")).toHaveText("docs/implementation-plan.md");
 
   await planRow.click();
-  await expect(popover).toHaveCount(0);
+  await expect(popover).toBeVisible();
   const planPane = p.locator('[data-pane="plan"]');
   await expect(planPane).toBeVisible();
   await expect(planPane).toContainText("Implementation Plan");
@@ -2099,7 +2105,7 @@ test("OverviewPopover upload click unfolds long prompt and scrolls specific atta
   await expect(popover).toBeVisible();
   await popover.locator('[data-overview-item="upload:att-pdf-2"]').click();
 
-  await expect(popover).toHaveCount(0);
+  await expect(popover).toBeVisible();
   await expect(turn.locator(".operator.prompt-folded")).toHaveCount(0);
   await expect(turn.locator(".prompt-toggle")).toHaveAttribute("aria-expanded", "true");
 

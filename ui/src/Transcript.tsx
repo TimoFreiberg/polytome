@@ -18,7 +18,7 @@ import {
   ChevronUp,
   Copy,
   LoaderCircle,
-  PanelRightOpen,
+  Maximize2,
   RotateCcw,
   X,
 } from "lucide-solid";
@@ -389,28 +389,22 @@ function AgentEmbed(p: {
       data-embed-src={p.src}
       data-ui-control="true"
     >
-      <div class="agent-embed-bar">
-        <span class="agent-embed-title mono truncate" title={p.src || displayLabel()}>
-          {displayLabel()}
-        </span>
-        <Show when={p.src.trim() && p.onOpenInSidebar}>
-          <button
-            type="button"
-            class="agent-embed-expand"
-            data-embed-open-sidebar
-            title="Open in pane"
-            aria-label="Open in pane"
-            onClick={(ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-              p.onOpenInSidebar?.(fileUriPath(p.src.trim()) ?? p.src.trim());
-            }}
-          >
-            <PanelRightOpen />
-            <span>Open in pane</span>
-          </button>
-        </Show>
-      </div>
+      <Show when={p.src.trim() && p.onOpenInSidebar}>
+        <button
+          type="button"
+          class="agent-embed-expand"
+          data-embed-open-sidebar
+          title={`Open ${displayLabel()} in pane`}
+          aria-label={`Open ${displayLabel()} in pane`}
+          onClick={(ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            p.onOpenInSidebar?.(fileUriPath(p.src.trim()) ?? p.src.trim());
+          }}
+        >
+          <Maximize2 aria-hidden="true" />
+        </button>
+      </Show>
       <div class="agent-embed-body">
         <SandboxFrame
           inline

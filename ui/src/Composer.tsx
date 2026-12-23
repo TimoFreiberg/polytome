@@ -337,6 +337,7 @@ export function Composer(p: {
   api: () => StripActions;
   footerCall: (req: BridgeRequest) => Promise<unknown>;
   warmCache?: () => WarmCacheStatus | undefined;
+  hideDraftProjectBar?: boolean;
   onRegisterDropHandler?: (handler: ((e: DragEvent) => Promise<void>) | null) => void;
 }) {
   const id = p.view.session_key,
@@ -3706,6 +3707,7 @@ export function Composer(p: {
     <div class="compose-wrap">
       <Show
         when={
+          !p.hideDraftProjectBar &&
           p.client.isDraft(p.view.session_key) &&
           (projectMeta().path || projectMeta().name)
         }

@@ -1994,9 +1994,12 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
     );
     await firstArtifact.click();
 
+    await expect(overview).toBeVisible();
+    await expect(overviewBtn).toHaveAttribute("aria-expanded", "true");
+    await expect(p.locator(`[data-tab-id="file:${artifactKey}"]`)).toBeVisible();
+    await overviewBtn.click();
     await expect(overview).toHaveCount(0);
     await expect(overviewBtn).toHaveAttribute("aria-expanded", "false");
-    await expect(p.locator(`[data-tab-id="file:${artifactKey}"]`)).toBeVisible();
   }
 });
 

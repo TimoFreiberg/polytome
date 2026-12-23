@@ -172,7 +172,6 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await expect(page.locator(`[data-tab-id="${jobId}"]`)).toHaveClass(/active/);
     await page.locator(`[data-tab-id="${jobId}"] .rs-tab-btn`).dblclick();
 
-    await page.locator("[data-overview-trigger]").click();
     await expect(overview).toBeVisible();
     const artifactItem = overview
       .locator('[data-overview-item^="artifact:attached:"]')
@@ -299,7 +298,9 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     );
     await assertLaunchersUnclipped();
     // Opening an item from Overview at narrow width reopens cleanly in "full" mode with active tab visible.
-    await page.locator("[data-overview-trigger]").click();
+    if ((await overview.count()) === 0) {
+      await page.locator("[data-overview-trigger]").click();
+    }
     await page.locator(`[data-overview-popover] [data-overview-item="${jobId}"]`).click();
     await expect(page.locator("[data-workbench]")).toHaveAttribute(
       "data-workbench-layout",
@@ -835,8 +836,14 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
       timeout: 15_000,
     });
 
+    const ensureOverviewOpen = async () => {
+      if ((await page.locator("[data-overview-popover]").count()) === 0) {
+        await page.locator("[data-overview-trigger]").click();
+      }
+      await expect(page.locator("[data-overview-popover]")).toBeVisible();
+    };
     const openOverviewJob = async () => {
-      await page.locator("[data-overview-trigger]").click();
+      await ensureOverviewOpen();
       const item = page.locator('[data-overview-popover] [data-overview-item^="job:"]').first();
       await expect(item).toBeVisible({ timeout: 10_000 });
       const id = (await item.getAttribute("data-overview-item"))!;
@@ -844,7 +851,7 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
       return id;
     };
     const openOverviewArtifact = async () => {
-      await page.locator("[data-overview-trigger]").click();
+      await ensureOverviewOpen();
       const item = page
         .locator('[data-overview-popover] [data-overview-item^="artifact:attached:"]')
         .first();
@@ -894,7 +901,7 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     await expect(jobTab).toHaveAttribute("data-preview", "true");
 
     // Opening Diff via Overview replaces the preview tab (job) without replacing the pinned tab (artifact).
-    await page.locator("[data-overview-trigger]").click();
+    await ensureOverviewOpen();
     await page.locator("[data-overview-open-diff]").click();
     const diffTab = page.locator('[data-tab-id="jj"]');
     await expect(page.locator(".rs-tab")).toHaveCount(2);
@@ -907,7 +914,7 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     await openOverviewArtifact();
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     await expect(artifactTab).toHaveClass(/active/);
-    await page.locator("[data-overview-trigger]").click();
+    await ensureOverviewOpen();
     await page.locator("[data-overview-open-diff]").click();
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     await expect(diffTab).toHaveClass(/active/);
