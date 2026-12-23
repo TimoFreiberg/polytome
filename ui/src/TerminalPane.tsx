@@ -896,16 +896,18 @@ export function TerminalPane(p: {
                 <Square />
               </button>
             </Show>
-            <button
-              type="button"
-              class="term-action-btn term-restart-icon"
-              data-terminal-restart
-              title="Restart terminal"
-              aria-label="Restart terminal"
-              onClick={onRestart}
-            >
-              <RotateCw />
-            </button>
+            <Show when={entry.status() !== "exited"}>
+              <button
+                type="button"
+                class="term-action-btn term-restart-icon"
+                data-terminal-restart
+                title="Restart terminal"
+                aria-label="Restart terminal"
+                onClick={onRestart}
+              >
+                <RotateCw />
+              </button>
+            </Show>
           </div>
         </Show>
       </div>

@@ -1239,7 +1239,7 @@ export function Workbench(p: {
           </div>
         </Show>
         <div class="bar workbench-bar" data-tauri-drag-region>
-          <div class="wb-bar-head" data-tauri-drag-region>
+          <div class="wb-bar-head" data-tauri-drag-region="deep">
             <Show when={p.session.host && p.session.host !== "local"}>
               <span class="wb-host" role="img"
                 aria-label={`SSH · ${p.session.host.replace(/^ssh:/, "")}`}
@@ -1390,7 +1390,11 @@ export function Workbench(p: {
                 type="button"
                 class="wb-drawer-toggle"
                 data-toggle-drawer
-                title="Expand right sidebar"
+                title={
+                  binding("toggleDrawer")
+                    ? `Expand right sidebar (${pretty(binding("toggleDrawer"))})`
+                    : "Expand right sidebar"
+                }
                 aria-label="Expand right sidebar"
                 aria-expanded={false}
                 onClick={() => toggleSidebar()}

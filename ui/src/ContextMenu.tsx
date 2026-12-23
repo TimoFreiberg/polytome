@@ -40,6 +40,7 @@ export interface ContextMenuProps {
 }
 
 const VIEWPORT_MARGIN = 8;
+const TYPEAHEAD_RESET_MS = 500;
 
 export function ContextMenu(p: ContextMenuProps) {
   let menuEl: HTMLDivElement | undefined;
@@ -165,9 +166,39 @@ export function ContextMenu(p: ContextMenuProps) {
     );
   }
 
+  function getItemLabel(el: HTMLButtonElement): string {
+    const labelEl = el.querySelector<HTMLElement>(".context-menu-label");
+    return (labelEl?.textContent ?? el.textContent ?? "").trim().toLowerCase();
+  }
+
   createEffect(() => {
     const rawX = p.x;
     const rawY = p.y;
+    let typeaheadBuffer = "";
+    let typeaheadTimer: number | undefined;
+
+    function resetTypeahead() {
+      typeaheadBuffer = "";
+      if (typeaheadTimer !== undefined) {
+        window.clearTimeout(typeaheadTimer);
+        typeaheadTimer = undefined;
+      }
+    }
+
+    function findTypeaheadMatch(
+      items: HTMLButtonElement[],
+      prefix: string,
+      startIdx: number,
+    ): HTMLButtonElement | null {
+      for (let i = 0; i < items.length; i += 1) {
+        const candidate = items[(startIdx + i) % items.length]!;
+        if (getItemLabel(candidate).startsWith(prefix)) {
+          return candidate;
+        }
+      }
+      return null;
+    }
+
     setPos({ x: rawX, y: rawY });
     clampPosition(rawX, rawY);
     const rafId = requestAnimationFrame(() => {
@@ -194,6 +225,7 @@ export function ContextMenu(p: ContextMenuProps) {
         return;
       }
       if (ev.key === "Escape") {
+        resetTypeahead();
         ev.preventDefault();
         ev.stopPropagation();
         const invoker = resolveInvoker();
@@ -204,6 +236,7 @@ export function ContextMenu(p: ContextMenuProps) {
         return;
       }
       if (ev.key === "Tab") {
+        resetTypeahead();
         ev.preventDefault();
         ev.stopPropagation();
         const invoker = resolveInvoker();
@@ -217,6 +250,7 @@ export function ContextMenu(p: ContextMenuProps) {
         ev.key === "Home" ||
         ev.key === "End"
       ) {
+        resetTypeahead();
         const items = getEnabledItems();
         if (items.length === 0) return;
         ev.preventDefault();
@@ -236,6 +270,49 @@ export function ContextMenu(p: ContextMenuProps) {
         if (nextItem) {
           nextItem.focus({ preventScroll: true });
           nextItem.scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+      if (
+        ev.key.length === 1 &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.altKey
+      ) {
+        if (ev.key === " " && typeaheadBuffer.length === 0) {
+          return;
+        }
+        const items = getEnabledItems();
+        if (items.length === 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const ch = ev.key.toLowerCase();
+        typeaheadBuffer += ch;
+        if (typeaheadTimer !== undefined) {
+          window.clearTimeout(typeaheadTimer);
+        }
+        typeaheadTimer = window.setTimeout(() => {
+          typeaheadBuffer = "";
+          typeaheadTimer = undefined;
+        }, TYPEAHEAD_RESET_MS);
+
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        let match: HTMLButtonElement | null = null;
+        if (typeaheadBuffer.length === 1) {
+          const startIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+          match = findTypeaheadMatch(items, typeaheadBuffer, startIdx);
+        } else {
+          const startIdx = curIdx < 0 ? 0 : curIdx;
+          match = findTypeaheadMatch(items, typeaheadBuffer, startIdx);
+          if (!match && [...typeaheadBuffer].every((c) => c === ch)) {
+            typeaheadBuffer = ch;
+            const nextStart = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+            match = findTypeaheadMatch(items, ch, nextStart);
+          }
+        }
+        if (match) {
+          match.focus({ preventScroll: true });
+          match.scrollIntoView({ block: "nearest" });
         }
       }
     };
@@ -265,6 +342,7 @@ export function ContextMenu(p: ContextMenuProps) {
     window.addEventListener("blur", onBlur);
 
     onCleanup(() => {
+      resetTypeahead();
       unregisterPopover?.();
       cancelAnimationFrame(rafId);
       document.removeEventListener("pointerdown", onPointerDown, true);

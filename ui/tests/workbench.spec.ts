@@ -410,7 +410,10 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
       "aria-label",
       "Expand right sidebar",
     );
-    await expect(topbarToggle).toHaveAttribute("title", "Expand right sidebar");
+    await expect(topbarToggle).toHaveAttribute(
+      "title",
+      /^Expand right sidebar \(.+\)$/,
+    );
     await expect(page.locator('[data-pane="chat"] [data-composer]')).toContainText(
       betaDraft,
     );

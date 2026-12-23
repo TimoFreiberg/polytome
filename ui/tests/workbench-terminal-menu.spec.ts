@@ -662,4 +662,206 @@ test.describe("Workbench tab-close parity, Terminal IME, and ContextMenu focus",
     expect(afterHome.scrollTop).toBeLessThan(afterEnd.scrollTop);
     expect(afterHome.visible).toBe(true);
   });
+
+  test("Workbench marks .wb-bar-head with deep drag region and includes live shortcut in Expand right sidebar tooltip", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await setupMockBridge(p, [
+      {
+        session_key: "local:wb",
+        session_id: "wb",
+        host_id: "local",
+        title: "Deep Drag Title",
+        project_name: "atlas",
+        project_path: "/tmp/atlas",
+        activity: {},
+        archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+        warm_cache: { state: "unknown_or_cold" },
+        lifecycle: "live",
+      },
+    ]);
+
+    await p.goto("/?pt_token=test");
+    await expect(
+      p.locator(".session", { hasText: "Deep Drag Title" }),
+    ).toBeVisible();
+
+    const barHead = p.locator(".workbench-bar .wb-bar-head");
+    await expect(barHead).toBeVisible();
+    await expect(barHead).toHaveAttribute("data-tauri-drag-region", "deep");
+    await expect(barHead.locator("span.truncate")).toHaveText("Deep Drag Title");
+
+    // Interactive buttons in .wb-actions remain outside .wb-bar-head and clickable.
+    const actionsInsideHead = await barHead.locator("button").count();
+    expect(actionsInsideHead).toBe(0);
+
+    const overviewBtn = p.locator("[data-overview-trigger]");
+    await expect(overviewBtn).toBeVisible();
+    await expect(overviewBtn).toHaveAttribute(
+      "title",
+      /^Session overview \(.+\)$/,
+    );
+
+    // Ensure right sidebar is collapsed so [data-toggle-drawer] is rendered in Workbench.
+    const drawerBtn = p.locator("[data-toggle-drawer]");
+    await expect(drawerBtn).toBeVisible();
+    await expect(drawerBtn).toHaveAttribute(
+      "aria-label",
+      "Expand right sidebar",
+    );
+    await expect(drawerBtn).toHaveAttribute(
+      "title",
+      /^Expand right sidebar \(.+\)$/,
+    );
+
+    // Clicking interactive workbench bar buttons still works.
+    await overviewBtn.click();
+    await expect(overviewBtn).toHaveAttribute("aria-expanded", "true");
+    await overviewBtn.click();
+    await expect(overviewBtn).toHaveAttribute("aria-expanded", "false");
+
+    await drawerBtn.click();
+    await expect(p.locator("[data-right-sidebar]")).toBeVisible();
+  });
+
+  test("ContextMenu supports prefix-buffer typeahead navigation with 500ms reset and scroll-into-view", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await setupMockBridge(p, [
+      {
+        session_key: "local:ctx-typeahead",
+        session_id: "ctx-typeahead",
+        host_id: "local",
+        title: "Typeahead session",
+        project_name: "atlas",
+        project_path: "/tmp/atlas",
+        activity: {},
+        archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+        warm_cache: { state: "unknown_or_cold" },
+        lifecycle: "live",
+      },
+    ]);
+
+    await p.goto("/?pt_token=test");
+    await expect(
+      p.locator(".session", { hasText: "Typeahead session" }),
+    ).toBeVisible();
+
+    // Open two pinned tabs and one preview tab so right-clicking the preview tab
+    // exposes "Keep Open", "Close", and "Close Other Tabs".
+    await openFileTab(p, "local:ctx-typeahead", "one.ts", true);
+    await openFileTab(p, "local:ctx-typeahead", "two.ts", true);
+    await openFileTab(p, "local:ctx-typeahead", "three.ts", false);
+
+    const sidebar = p.locator("[data-right-sidebar]");
+    const ctxMenu = p.locator("[data-rs-tab-context-menu]");
+
+    await sidebar.locator('[data-tab-id="fs:three.ts"]').click({ button: "right" });
+    await expect(ctxMenu).toBeVisible();
+    await expect(ctxMenu.locator('[role="menuitem"]').first()).toBeFocused();
+    await expect(ctxMenu.locator('[role="menuitem"]').first()).toContainText("Keep Open");
+
+    // 1. Typing "c" jumps to "Close".
+    await p.keyboard.press("c");
+    await expect(p.locator(':focus')).toContainText(/^Close$/);
+
+    // 2. Typing "c" again within 500ms cycles to "Close Other Tabs".
+    await p.keyboard.press("c");
+    await expect(p.locator(':focus')).toContainText("Close Other Tabs");
+
+    // 3. Modifier keys (Alt/Control/Meta) do NOT trigger typeahead.
+    await p.keyboard.press("Alt+k");
+    await expect(p.locator(':focus')).toContainText("Close Other Tabs");
+
+    // 4. After >550ms reset, typing "k" jumps back to "Keep Open".
+    await p.waitForTimeout(560);
+    await p.keyboard.press("k");
+    await expect(p.locator(':focus')).toContainText("Keep Open");
+
+    // 5. Multi-character prefix ("close o") within 500ms jumps to "Close Other Tabs"
+    // and scrolls it into view in a constrained scrollable menu.
+    await ctxMenu.evaluate((el) => {
+      (el as HTMLElement).style.maxHeight = "48px";
+    });
+    await p.waitForTimeout(560);
+    for (const ch of ["c", "l", "o", "s", "e", " ", "o"]) {
+      await p.keyboard.press(ch);
+    }
+    await expect(p.locator(':focus')).toContainText("Close Other Tabs");
+
+    const scrolled = await ctxMenu.evaluate((el) => {
+      const active = document.activeElement as HTMLElement | null;
+      const menuRect = el.getBoundingClientRect();
+      const itemRect = active?.getBoundingClientRect();
+      return {
+        scrollTop: el.scrollTop,
+        inMenu: !!active && el.contains(active),
+        visible:
+          !!itemRect &&
+          itemRect.top >= menuRect.top - 1 &&
+          itemRect.bottom <= menuRect.bottom + 1,
+      };
+    });
+    expect(scrolled.inMenu).toBe(true);
+    expect(scrolled.scrollTop).toBeGreaterThan(0);
+    expect(scrolled.visible).toBe(true);
+  });
+
+  test("TerminalPane hides toolbar Restart button while exited banner Restart button is shown", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    const bridge = await setupMockBridge(p, [
+      {
+        session_key: "local:term-restart",
+        session_id: "term-restart",
+        host_id: "local",
+        title: "Terminal restart session",
+        project_name: "atlas",
+        project_path: "/tmp/atlas",
+        activity: {},
+        archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+        warm_cache: { state: "unknown_or_cold" },
+        lifecycle: "live",
+      },
+    ]);
+
+    await p.goto("/?pt_token=test");
+    await expect(
+      p.locator(".session", { hasText: "Terminal restart session" }),
+    ).toBeVisible();
+
+    await p.keyboard.press(process.platform === "darwin" ? "Meta+j" : "Control+j");
+    const pane = p.locator("[data-terminal-pane]");
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", {
+      timeout: 10_000,
+    });
+    await expect(pane.locator("[data-terminal-restart]")).toBeVisible();
+    await expect(pane.locator("[data-terminal-exited-restart]")).toHaveCount(0);
+
+    // When process exits, only the exit banner's Restart button is shown.
+    bridge.sendTerminalClosed("local:term-restart", "exit:1");
+    await expect(pane).toHaveAttribute("data-terminal-status", "exited");
+    await expect(pane.locator("[data-terminal-exited-restart]")).toBeVisible();
+    await expect(pane.locator("[data-terminal-restart]")).toHaveCount(0);
+
+    // Restarting from the exit banner restores running state and toolbar Restart button.
+    await pane.locator("[data-terminal-exited-restart]").click();
+    await expect(pane).toHaveAttribute("data-terminal-status", "running", {
+      timeout: 10_000,
+    });
+    await expect(pane.locator("[data-terminal-exited-restart]")).toHaveCount(0);
+    await expect(pane.locator("[data-terminal-restart]")).toBeVisible();
+  });
 });
