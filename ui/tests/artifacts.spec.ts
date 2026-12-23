@@ -160,10 +160,13 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
 
     // 3. Edit artifact.html on disk + add inline isolation probe -> click Refresh -> updated HTML renders
     const updatedHtml = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8" /><title>Updated Artifact</title></head>
+<html lang="en"><head><meta charset="utf-8" /><title>Updated Artifact</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>tailwind.config = { theme: { extend: { spacing: { brief: "23px" } } } };</script>
+</head>
 <body>
   <main>
-    <h1 id="headline">Updated Interactive Artifact v2</h1>
+    <h1 id="headline" class="pl-brief">Updated Interactive Artifact v2</h1>
     <button id="action-btn" type="button">Increment counter</button>
     <p id="status" data-count="0">Count: 0</p>
     <p id="isolation-result">pending</p>
@@ -194,6 +197,8 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
     await expect(frame.locator("#headline")).toHaveText("Updated Interactive Artifact v2", {
       timeout: 15_000,
     });
+
+    await expect(frame.locator("#headline")).toHaveCSS("padding-left", "23px");
 
     // 6. Strict Isolation Proof: in-iframe script sees undefined __TAURI_INTERNALS__ and SecurityError on parent.document
     await expect(frame.locator("#isolation-result")).toHaveText(
@@ -272,13 +277,14 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
 <head>
   <meta charset="utf-8" />
   <title>Theme Probe Artifact</title>
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
   <style>
     body { background: var(--background); color: var(--foreground); }
     .card { background: var(--card); border: 1px solid var(--card-border); }
   </style>
 </head>
 <body>
-  <div class="card">
+  <div class="card pr-[19px]">
     <p id="theme-state">pending</p>
     <p id="theme-events">0</p>
     <p id="theme-missing">pending</p>
@@ -373,6 +379,8 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
 
     const frame = page.frameLocator("iframe[data-artifact-frame]");
     await expect(frame.locator("#theme-missing")).toHaveText("none", { timeout: 15_000 });
+
+    await expect(frame.locator(".card")).toHaveCSS("padding-right", "19px");
 
     const readState = async () =>
       JSON.parse((await frame.locator("#theme-state").textContent()) || "{}");

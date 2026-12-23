@@ -598,6 +598,7 @@ impl Core {
         let sandbox_task = tokio::spawn(sandbox::serve(
             listener,
             sandbox::SandboxContext {
+                port: inner.sandbox.port(),
                 tickets: inner.sandbox.tickets(),
                 core: Arc::downgrade(&inner),
             },
@@ -6242,14 +6243,19 @@ fn resolve_local_artifact(
             ));
         }
     }
-    let scratch_dir = runtime.session_dir.as_ref().map(|dir| dir.join("scratch"));
-    let scratch_root = scratch_dir
-        .as_deref()
-        .and_then(|dir| std::fs::canonicalize(dir).ok());
-    let mut root_paths: Vec<PathBuf> = Vec::new();
-    if let Some(scratch) = &scratch_dir {
-        root_paths.push(scratch.clone());
-    }
+    // Only the literal scratch directory of this session may bypass the
+    // sessions-v1 deny rule. Never promote a symlink target to a trusted root.
+    let sessions_v1 = data_dir.join("sessions-v1");
+    let scratch_root = runtime.session_dir.as_ref().and_then(|dir| {
+        let expected = sessions_v1
+            .canonicalize()
+            .ok()?
+            .join(&runtime.summary.session_id)
+            .join("scratch");
+        let actual = dir.join("scratch").canonicalize().ok()?;
+        (actual == expected && actual.is_dir()).then_some(actual)
+    });
+    let mut root_paths = Vec::new();
     if !runtime.summary.project_path.trim().is_empty() {
         root_paths.push(PathBuf::from(&runtime.summary.project_path));
     }
@@ -6267,7 +6273,10 @@ fn resolve_local_artifact(
             main_roots.push(canonical);
         }
     }
-    let sessions_v1 = data_dir.join("sessions-v1");
+    if let Some(scratch) = &scratch_root {
+        main_roots.push(scratch.clone());
+        root_paths.insert(0, scratch.clone());
+    }
     let deny_prefixes = vec![
         std::fs::canonicalize(state_dir).unwrap_or_else(|_| absolute_path(state_dir)),
         std::fs::canonicalize(&sessions_v1).unwrap_or_else(|_| absolute_path(&sessions_v1)),
@@ -6275,7 +6284,11 @@ fn resolve_local_artifact(
     let candidates: Vec<PathBuf> = if raw_path.is_absolute() {
         vec![raw_path.to_path_buf()]
     } else {
-        root_paths.iter().map(|root| root.join(raw_path)).collect()
+        let mut paths: Vec<_> = root_paths.iter().map(|root| root.join(raw_path)).collect();
+        if let (Some(scratch), Ok(relative)) = (&scratch_root, raw_path.strip_prefix("scratch")) {
+            paths.push(scratch.join(relative));
+        }
+        paths
     };
     let mut last_error: Option<String> = None;
     for candidate in candidates {

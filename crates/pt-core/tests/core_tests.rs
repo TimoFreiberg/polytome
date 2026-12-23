@@ -647,6 +647,54 @@ async fn artifact_ticket_isolation_security_and_plugin_proxy() {
         );
     }
 
+    // Review briefs may be linked by absolute, scratch-relative or session-relative path.
+    let brief = scratch.join("artifacts/review-brief.html");
+    std::fs::create_dir_all(brief.parent().unwrap()).unwrap();
+    std::fs::write(&brief, "<h1>Review brief</h1>").unwrap();
+    for path in [
+        brief.to_string_lossy().into_owned(),
+        "artifacts/review-brief.html".into(),
+        "scratch/artifacts/review-brief.html".into(),
+    ] {
+        let reply = open(path, false).await;
+        let ticket = expect_ok(&reply);
+        let response = http
+            .get(ticket["sandbox_url"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response
+            .text()
+            .await
+            .unwrap()
+            .contains("<h1>Review brief</h1>"));
+    }
+    let other = sessions_v1.join("other/scratch");
+    std::fs::create_dir_all(&other).unwrap();
+    let outside = temp.path().join("outside.html");
+    let sibling = other.join("review-brief.html");
+    for path in [&outside, &sibling] {
+        std::fs::write(path, "private").unwrap();
+        expect_err(&open(path.to_string_lossy().into_owned(), false).await);
+    }
+    expect_err(
+        &open(
+            "scratch/artifacts/../artifacts/review-brief.html".into(),
+            false,
+        )
+        .await,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside, scratch.join("escape.html")).unwrap();
+        expect_err(&open("escape.html".into(), false).await);
+        std::fs::rename(&scratch, session_dir.join("saved")).unwrap();
+        symlink(&other, &scratch).unwrap();
+        expect_err(&open("review-brief.html".into(), false).await);
+    }
+
     // Plugin surface proxy injects bearer auth server-side.
     let plugin_html = "<!doctype html><html><body><h1>Metrics</h1><script>window.__plugin = true;</script></body></html>";
     handle

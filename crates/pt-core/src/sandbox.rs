@@ -9,7 +9,7 @@ use axum::{
     extract::{Path as AxumPath, Request, State},
     http::{header, HeaderValue, Method, StatusCode},
     response::Response,
-    routing::any,
+    routing::{any, get},
     Router,
 };
 use pt_bridge::SandboxContentKind;
@@ -209,12 +209,21 @@ impl SandboxState {
 
 #[derive(Clone)]
 pub(crate) struct SandboxContext {
+    pub port: u16,
     pub tickets: Arc<StdRwLock<HashMap<String, TicketState>>>,
     pub core: Weak<Inner>,
 }
 
 pub(crate) async fn serve(listener: tokio::net::TcpListener, context: SandboxContext) {
     let app = Router::new()
+        .route(
+            PLAY_PATH,
+            get(async || runtime_response(include_bytes!("../vendor/tailwind/play-3.4.17.js"))),
+        )
+        .route(
+            BROWSER_PATH,
+            get(async || runtime_response(include_bytes!("../vendor/tailwind/browser-4.3.5.js"))),
+        )
         .route("/sandbox/{ticket}", any(handle_root))
         .route("/sandbox/{ticket}/{*subpath}", any(handle_subpath))
         .with_state(context);
@@ -273,6 +282,7 @@ async fn serve_ticket(
                 *layout,
                 normalized,
                 method == Method::HEAD,
+                ctx.port,
             )
             .await
         }
@@ -284,12 +294,89 @@ async fn serve_ticket(
     }
 }
 
+const PLAY_PATH: &str = "/tailwind/play.js";
+const BROWSER_PATH: &str = "/tailwind/browser.js";
+
+fn runtime_response(script: &'static [u8]) -> Response {
+    build_response(StatusCode::OK, "application/javascript", script, FILE_CSP)
+}
+
+fn runtime_path(src: &str) -> Option<&'static str> {
+    let url = src.trim().split(['?', '#']).next()?;
+    if url == "https://cdn.tailwindcss.com" || url == "https://cdn.tailwindcss.com/" {
+        return Some(PLAY_PATH);
+    }
+    if let Some(version) = url.strip_prefix("https://cdn.tailwindcss.com/") {
+        return matches_version(version.trim_end_matches('/'), "3").then_some(PLAY_PATH);
+    }
+    let package = url
+        .strip_prefix("https://cdn.jsdelivr.net/npm/")
+        .or_else(|| url.strip_prefix("https://unpkg.com/"))?;
+    let suffix = package.strip_prefix("@tailwindcss/browser")?;
+    let version = suffix
+        .strip_suffix("/dist/index.global.js")
+        .unwrap_or(suffix)
+        .trim_end_matches('/');
+    (version.is_empty() || version == "@latest" || matches_version(version, "@4"))
+        .then_some(BROWSER_PATH)
+}
+
+fn matches_version(version: &str, major: &str) -> bool {
+    let mut parts = version.split('.');
+    parts.next() == Some(major)
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+}
+
+// Parse only file HTML. Plugin responses and the original source stay untouched.
+fn artifact_html(state: &TicketState, html: &str, head: bool, port: u16) -> Response {
+    use lol_html::{element, rewrite_str, RewriteStrSettings};
+
+    let mut sources = Vec::new();
+    let rewritten = rewrite_str(
+        html,
+        RewriteStrSettings {
+            element_content_handlers: vec![element!("script[src]", |el| {
+                if let Some(path) = el.get_attribute("src").as_deref().and_then(runtime_path) {
+                    el.set_attribute("src", path)?;
+                    // The sandboxed document has an opaque origin.
+                    el.remove_attribute("crossorigin");
+                    if !sources.contains(&path) {
+                        sources.push(path);
+                    }
+                }
+                Ok(())
+            })],
+            ..RewriteStrSettings::default()
+        },
+    );
+    let body = decorate_html(
+        rewritten.as_deref().unwrap_or(html),
+        state.enable_pointing_overlay,
+        &state.frame_nonce,
+    );
+    let mut response = html_response(StatusCode::OK, body, head, FILE_CSP);
+    if rewritten.is_ok() && !sources.is_empty() {
+        // Restrict script loading to exact bundled paths on the bound port.
+        let mut scripts = String::from("script-src");
+        for path in sources {
+            scripts.push_str(&format!(" http://127.0.0.1:{port}{path}"));
+        }
+        let csp = FILE_CSP.replace("script-src", &scripts);
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_str(&csp).expect("static runtime paths"),
+        );
+    }
+    response
+}
+
 async fn serve_file(
     state: &TicketState,
     payload: &FilePayload,
     layout: FileLayout,
     subpath: &str,
     head: bool,
+    port: u16,
 ) -> Response {
     if subpath.is_empty() || subpath == "index.html" {
         let bytes = match read_payload(payload).await {
@@ -298,8 +385,7 @@ async fn serve_file(
         };
         let body = match layout {
             FileLayout::Html => {
-                let html = String::from_utf8_lossy(&bytes).into_owned();
-                decorate_html(&html, state.enable_pointing_overlay, &state.frame_nonce)
+                return artifact_html(state, &String::from_utf8_lossy(&bytes), head, port);
             }
             FileLayout::Markdown | FileLayout::Text | FileLayout::Image { .. } => {
                 render_wrapper_html(
@@ -331,12 +417,9 @@ async fn serve_file(
                 Err(_) => return text_response(StatusCode::NOT_FOUND, "Not found", FILE_CSP),
             };
             let mime = mime_for_path(&resolved);
-            let bytes = if mime.starts_with("text/html") {
-                let html = String::from_utf8_lossy(&bytes).into_owned();
-                decorate_html(&html, state.enable_pointing_overlay, &state.frame_nonce).into_bytes()
-            } else {
-                bytes
-            };
+            if mime.starts_with("text/html") {
+                return artifact_html(state, &String::from_utf8_lossy(&bytes), head, port);
+            }
             let content_type = if mime.starts_with("text/")
                 || mime == "application/javascript"
                 || mime == "application/json"
@@ -525,10 +608,10 @@ fn valid_plugin_subpath(subpath: &str) -> bool {
 fn build_response(
     status: StatusCode,
     content_type: &str,
-    body: Vec<u8>,
+    body: impl Into<Body>,
     csp: &'static str,
 ) -> Response {
-    let mut response = Response::new(Body::from(body));
+    let mut response = Response::new(body.into());
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(
@@ -1037,6 +1120,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let state = SandboxState::new(port);
         let ctx = SandboxContext {
+            port,
             tickets: state.tickets(),
             core: Weak::new(),
         };
@@ -1072,6 +1156,75 @@ mod tests {
         assert_eq!(headers.get(header::REFERRER_POLICY).unwrap(), "no-referrer");
         assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
         assert_eq!(headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    }
+
+    #[tokio::test]
+    async fn tailwind_scripts_load_only_from_the_sandbox() {
+        let (base, state, task) = spawn_test_sandbox().await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (src, path, script) in [
+            (
+                "https://cdn.tailwindcss.com/3.4.17?plugins=forms",
+                PLAY_PATH,
+                include_str!("../vendor/tailwind/play-3.4.17.js"),
+            ),
+            (
+                "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4",
+                BROWSER_PATH,
+                include_str!("../vendor/tailwind/browser-4.3.5.js"),
+            ),
+        ] {
+            let html =
+                format!("<head><SCRIPT defer src='{src}'></SCRIPT></head><body>brief</body>");
+            state.insert(
+                "brief".into(),
+                TicketState {
+                    frame_nonce: "nonce".into(),
+                    enable_pointing_overlay: true,
+                    target: TicketTarget::File {
+                        payload: FilePayload::InMemory {
+                            bytes: html.into_bytes(),
+                        },
+                        layout: FileLayout::Html,
+                    },
+                },
+            );
+            let response = client
+                .get(format!("{base}/sandbox/brief/index.html"))
+                .send()
+                .await
+                .unwrap();
+            assert_security_headers(response.headers());
+            assert_eq!(
+                response.headers()[header::CONTENT_SECURITY_POLICY],
+                FILE_CSP.replace("script-src", &format!("script-src {base}{path}"))
+            );
+            let body = response.text().await.unwrap();
+            assert!(!body.contains(src));
+            assert!(body.contains(path));
+            assert!(body.contains("__pt_theme_bridge"));
+            assert!(body.contains("pt_sandbox_point"));
+            let runtime = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_security_headers(runtime.headers());
+            assert_eq!(
+                runtime.headers()[header::CONTENT_TYPE],
+                "application/javascript"
+            );
+            assert_eq!(runtime.text().await.unwrap(), script);
+        }
+        task.abort();
+    }
+
+    #[test]
+    fn tailwind_rewrite_requires_a_known_package_and_host() {
+        for url in [
+            "https://cdn.tailwindcss.com.evil.example",
+            "https://cdn.tailwindcss.com3",
+            "https://cdn.jsdelivr.net/npm/@tailwindcss/browser-extra",
+            "https://unpkg.com/@tailwindcss/browser@4/other.js",
+        ] {
+            assert_eq!(runtime_path(url), None);
+        }
     }
 
     #[tokio::test]
