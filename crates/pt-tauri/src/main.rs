@@ -582,8 +582,15 @@ fn main() {
                 );
                 let notification_bridge =
                     Arc::new(macos_notifications::MacosNotificationBridge::new(on_activate));
+                let deliver_bridge = Arc::clone(&notification_bridge);
                 options.on_desktop_notification =
-                    Some(Arc::new(move |req| notification_bridge.deliver(req)));
+                    Some(Arc::new(move |req| deliver_bridge.deliver(req)));
+                let clear_bridge = Arc::clone(&notification_bridge);
+                options.on_clear_session_notifications =
+                    Some(Arc::new(move |session_key| clear_bridge.clear_for_session(&session_key)));
+                let preview_bridge = Arc::clone(&notification_bridge);
+                options.on_preview_notification_sound =
+                    Some(Arc::new(move |sound| preview_bridge.preview_sound(&sound)));
             }
             let core = Arc::new(tauri::async_runtime::block_on(Core::with_options(options))?);
             #[cfg(target_os = "macos")]
@@ -911,7 +918,8 @@ mod tests {
             // In a headless/unauthorized bundled test app, native delivery must
             // cleanly fall back to `false` without panicking or hanging.
             assert!(!bridge.deliver(pt_core::DesktopNotificationRequest {
-                title: "Turn completed".to_string(),
+                title: "Build session".to_string(),
+                subtitle: Some("Completed".to_string()),
                 body: "Done".to_string(),
                 session_key: Some("local:session-99".to_string()),
                 sound: Some("none".to_string()),
@@ -923,7 +931,8 @@ mod tests {
             assert!(!is_bundled);
             assert!(!bridge.is_bundled());
             assert!(!bridge.deliver(pt_core::DesktopNotificationRequest {
-                title: "Turn completed".to_string(),
+                title: "Build session".to_string(),
+                subtitle: Some("Completed".to_string()),
                 body: "Done".to_string(),
                 session_key: Some("local:session-99".to_string()),
                 sound: Some("none".to_string()),

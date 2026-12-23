@@ -13,6 +13,7 @@ export function demo(): Client {
       ...base,
       id: "a",
       title: "Cold start regression",
+      lastActiveAtMs: Date.now() - 2 * 60_000,
       latestFyi:
         "Verified plugin manifest cache; benchmarking warm startup delta across 3 runs.",
       prompt:
@@ -70,6 +71,7 @@ export function demo(): Client {
       project: "rex",
       title: "Remote shell",
       unread: true,
+      lastActiveAtMs: Date.now() - 65 * 60_000,
     },
     {
       ...base,
@@ -78,6 +80,7 @@ export function demo(): Client {
       project: "rex",
       title: "Linux runner",
       error: "Build failed",
+      lastActiveAtMs: Date.now() - 26 * 3_600_000,
     },
   ]);
   const [hidden, hide] = createSignal(local<string[]>("demo-archive", []));

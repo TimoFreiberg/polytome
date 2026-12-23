@@ -39,7 +39,12 @@ import {
   pretty,
   type CommandContext,
 } from "./keys";
-import type { Session } from "./model";
+import {
+  formatExactTime,
+  formatRelativeTime,
+  parseTimestampMs,
+  type Session,
+} from "./model";
 
 export type PaletteSectionId = "sessions" | "actions" | "files" | "text";
 
@@ -64,6 +69,8 @@ export interface PaletteItem {
   readonly subtitle?: string;
   readonly subtitleSuffix?: string;
   readonly badges?: readonly PaletteBadge[];
+  readonly timestamp?: string;
+  readonly timestampTitle?: string;
   readonly shortcut?: string;
   readonly score: number;
   readonly commandId?: string;
@@ -800,12 +807,20 @@ export function CommandPalette(props: CommandPaletteProps) {
         ]);
         if (score === null) continue;
         added += 1;
+        const lastActiveMs = parseTimestampMs(entry.last_active_at);
+        const relTime = lastActiveMs
+          ? formatRelativeTime(lastActiveMs, Date.now())
+          : "";
         sessionItems.push({
           id: `history:${entry.host_id}:${entry.session_id}`,
           section: "sessions",
           title: entry.title,
           subtitle: entry.project_name,
           badges: [{ label: "Stopped", tone: "neutral" }],
+          timestamp: relTime || undefined,
+          timestampTitle: lastActiveMs
+            ? formatExactTime(lastActiveMs)
+            : undefined,
           score,
           sessionId: `${entry.host_id}:${entry.session_id}`,
           highlightRanges: q.trim()
@@ -1514,6 +1529,15 @@ export function CommandPalette(props: CommandPaletteProps) {
                                 </span>
                               )}
                             </For>
+                            <Show when={item.timestamp}>
+                              <span
+                                class="palette-time"
+                                data-palette-time
+                                title={item.timestampTitle}
+                              >
+                                {item.timestamp}
+                              </span>
+                            </Show>
                             <Show when={item.shortcut}>
                               <kbd class="palette-kbd">{item.shortcut}</kbd>
                             </Show>

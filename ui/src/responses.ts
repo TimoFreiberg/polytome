@@ -423,6 +423,8 @@ export interface BridgeResponseMap {
   get_prompt_history: PromptHistoryResponse;
   append_prompt_history: AppendPromptHistoryResponse;
   show_desktop_notification: { delivered_native: boolean };
+  clear_session_notifications: { cleared: boolean };
+  preview_notification_sound: { played: boolean };
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

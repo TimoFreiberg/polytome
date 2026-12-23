@@ -44,6 +44,7 @@ pub struct SessionMetadata {
     pub project_path: String,
     pub project_name: String,
     pub started_at: Option<String>,
+    pub last_active_at_ms: Option<u64>,
     pub lifecycle: SessionLifecycleState,
 }
 
@@ -65,6 +66,7 @@ impl SessionMetadata {
             project_path,
             project_name,
             started_at: None,
+            last_active_at_ms: None,
             lifecycle: SessionLifecycleState::Live,
         }
     }
@@ -3110,6 +3112,7 @@ impl SessionReducer {
             active_service_count,
             waiting_interrogative,
             unread_completion,
+            unread_error: false,
             discreet_error: self.last_error.clone(),
         }
     }
@@ -3118,6 +3121,22 @@ impl SessionReducer {
         let header = self.header();
         let activity = self.activity();
         let archive_risk = archive_risk_from_activity(&activity);
+        let latest_turn_ms = self
+            .turns
+            .values()
+            .filter_map(|t| t.ended_at_ms.or(t.last_activity_ms).or(t.started_at_ms))
+            .filter_map(|ms| u64::try_from(ms).ok())
+            .max();
+        let started_ms = self
+            .metadata
+            .started_at
+            .as_deref()
+            .and_then(parse_rfc3339_ms)
+            .and_then(|ms| u64::try_from(ms).ok());
+        let last_active_at_ms = [self.metadata.last_active_at_ms, started_ms, latest_turn_ms]
+            .into_iter()
+            .flatten()
+            .max();
         SessionSummary {
             session_key: self.metadata.session_key.clone(),
             host_id: self.metadata.host_id.clone(),
@@ -3128,6 +3147,7 @@ impl SessionReducer {
             title: header.title,
             starred: header.starred,
             started_at: self.metadata.started_at.clone(),
+            last_active_at_ms,
             latest_fyi: self.latest_fyi(),
             lifecycle: self.metadata.lifecycle,
             activity,
@@ -5431,6 +5451,7 @@ mod tests {
             project_path: "/tmp/proj".to_string(),
             project_name: "proj".to_string(),
             started_at: None,
+            last_active_at_ms: None,
             lifecycle: SessionLifecycleState::Live,
         });
         assert_eq!(reducer.summary().latest_fyi, None);

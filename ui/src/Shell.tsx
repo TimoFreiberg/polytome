@@ -29,7 +29,7 @@ import {
   CircleAlert,
   Settings,
   Plus,
-  Zap,
+  Pencil,
   X,
   ArchiveRestore,
   Copy,
@@ -82,6 +82,9 @@ import {
   persist,
   local,
   writeClipboard,
+  parseTimestampMs,
+  formatRelativeTime,
+  formatExactTime,
 } from "./model";
 import { hasUnsentDraft, type DraftPayload } from "./drafts";
 import { clearSessionFileBuffers, getDirtyFilesForSession } from "./Documents";
@@ -148,34 +151,6 @@ function hostTint(id: string) {
   return `hsl(${(Math.imul(hash, 137) >>> 0) % 360} 58% 50%)`;
 }
 
-function Cache(p: { until: number }) {
-  const [now, set] = createSignal(Date.now()),
-    left = () => Math.ceil((p.until - now()) / 1000);
-  const t = setInterval(() => set(Date.now()), 1000);
-  onCleanup(() => clearInterval(t));
-  const exactExpiry = () => {
-    try {
-      return new Date(p.until).toLocaleString(undefined, {
-        dateStyle: "medium",
-        timeStyle: "medium",
-      });
-    } catch {
-      return new Date(p.until).toISOString();
-    }
-  };
-  return (
-    <Show when={left() > 0}>
-      <small class="session-cache" title={`Estimated prompt cache warm until ${exactExpiry()}`}>
-        <Zap />
-        {left() > 599
-          ? Math.ceil(left() / 60) + "m"
-          : Math.floor(left() / 60) +
-            ":" +
-            String(left() % 60).padStart(2, "0")}
-      </small>
-    </Show>
-  );
-}
 const LEFT_SIDEBAR_MIN = 120;
 const LEFT_SIDEBAR_MAX = 420;
 const WORKBENCH_MIN_WIDTH = 280;
@@ -289,6 +264,11 @@ export function Shell(p: {
     }
   }
   onMount(() => {
+    const relativeTimeTimer = window.setInterval(
+      () => setRelativeTimeNow(Date.now()),
+      60_000,
+    );
+    onCleanup(() => window.clearInterval(relativeTimeTimer));
     applyFontSizePx(fontSizePx(), false);
     const mq = window.matchMedia?.("(prefers-color-scheme: light)");
     if (!mq) return;
@@ -383,6 +363,7 @@ export function Shell(p: {
     } | null>(null),
     [renamingId, setRenamingId] = createSignal(""),
     [renameDraft, setRenameDraft] = createSignal(""),
+    [relativeTimeNow, setRelativeTimeNow] = createSignal(Date.now()),
     [historyRows, setHistoryRows] = createSignal<HistoricalSessionEntry[]>([]),
     [historyNote, setHistoryNote] = createSignal(""),
     [hostAlias, setHostAlias] = createSignal(""),
@@ -2017,10 +1998,12 @@ export function Shell(p: {
     }
   }
 
+  let lastClearedFocusKey = "";
   createEffect(() => {
     const retrySeq = focusRetrySeq();
     const cur = current();
     const curId = cur?.id ?? "";
+    const activeWindow = windowActive();
     if (prevActiveSessionId !== curId || prevFocusRetrySeq !== retrySeq) {
       autoReadAttemptGen += 1;
       prevFocusRetrySeq = retrySeq;
@@ -2030,16 +2013,19 @@ export function Shell(p: {
       autoReadFailedKeys.delete(prevActiveSessionId);
     }
     prevActiveSessionId = curId;
+    if (!curId || !activeWindow) {
+      lastClearedFocusKey = "";
+      return;
+    }
+    if (cur?.isDraft) return;
     if (
-      curId &&
-      !cur?.isDraft &&
       cur?.unread &&
-      windowActive() &&
       !manualUnreadIds.has(curId) &&
       !autoReadFailedKeys.has(curId) &&
       !autoReadInFlight.has(curId) &&
       c.setUnread
     ) {
+      lastClearedFocusKey = curId;
       const attemptGen = autoReadAttemptGen;
       autoReadInFlight.add(curId);
       void c
@@ -2064,6 +2050,12 @@ export function Shell(p: {
             setFocusRetrySeq((n) => n + 1);
           }
         });
+    } else if (
+      c.clearSessionNotifications &&
+      (cur?.unreadError || lastClearedFocusKey !== curId)
+    ) {
+      lastClearedFocusKey = curId;
+      void c.clearSessionNotifications(curId).catch(() => {});
     }
   });
 
@@ -2380,7 +2372,7 @@ export function Shell(p: {
     setFilterMenu(null);
   }
   function beginRenameSession(x: Session) {
-    if (x.isDraft) return;
+    if (x.isDraft && x.launching) return;
     if (!side()) toggle(true);
     if (activityViewActive() && !matchesActivityView(x)) {
       setActivityViewActive(false);
@@ -2484,6 +2476,11 @@ export function Shell(p: {
   });
 
   onMount(() => {
+    const relativeTimeTimer = window.setInterval(
+      () => setRelativeTimeNow(Date.now()),
+      60_000,
+    );
+    onCleanup(() => window.clearInterval(relativeTimeTimer));
     const openPickerEvent = () => dialog("Open project");
     const onUiCommand = (ev: Event) => {
       const detail = (ev as CustomEvent<{ cmd?: string }>).detail;
@@ -2650,7 +2647,7 @@ export function Shell(p: {
       },
       renameSession: () => {
         const x = current();
-        if (!x || x.isDraft) return;
+        if (!x || (x.isDraft && x.launching)) return;
         beginRenameSession(x);
       },
       archive: () => {
@@ -3226,22 +3223,46 @@ export function Shell(p: {
                                       <i />
                                     ) : null}
                                   </span>
-                                  <Show when={x.warmUntil}>
-                                    {(t) => <Cache until={t()} />}
-                                  </Show>
                                   <span class="fill truncate session-title">
                                     {x.title}
                                   </span>
                                   <Show
                                     when={x.isDraft || hasUnsentDraft(x.id)}
                                   >
-                                    <small
+                                    <span
                                       class="draft-badge"
                                       data-draft-indicator
+                                      role="img"
                                       title="Unsent draft"
+                                      aria-label="Unsent draft"
                                     >
-                                      Draft
-                                    </small>
+                                      <Pencil />
+                                    </span>
+                                  </Show>
+                                  <Show
+                                    when={
+                                      !x.isDraft &&
+                                      !x.busy &&
+                                      !x.turnInFlight &&
+                                      !x.waiting &&
+                                      !x.error &&
+                                      !x.disconnected &&
+                                      !offline() &&
+                                      x.lastActiveAtMs
+                                    }
+                                  >
+                                    {(ts) => (
+                                      <span
+                                        class="session-time"
+                                        data-session-time
+                                        title={`Last active ${formatExactTime(ts())}`}
+                                      >
+                                        {formatRelativeTime(
+                                          ts(),
+                                          relativeTimeNow(),
+                                        )}
+                                      </span>
+                                    )}
                                   </Show>
                                 </button>
                               }
@@ -3659,12 +3680,16 @@ export function Shell(p: {
                   <select
                     data-notif-sound
                     value={notifSound()}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextSound = e.currentTarget
+                        .value as NotificationSound;
                       updatePref({
-                        notifications_sound: e.currentTarget
-                          .value as NotificationSound,
-                      })
-                    }
+                        notifications_sound: nextSound,
+                      });
+                      if (nextSound !== "none") {
+                        void c.previewNotificationSound?.(nextSound).catch(() => {});
+                      }
+                    }}
                   >
                     <For each={NOTIFICATION_SOUNDS}>
                       {(opt) => <option value={opt.value}>{opt.label}</option>}
@@ -3958,6 +3983,17 @@ export function Shell(p: {
                     >
                       <span class="fill truncate">{entry.title}</span>
                       <small>{entry.project_name}</small>
+                      <Show when={parseTimestampMs(entry.last_active_at)}>
+                        {(ts) => (
+                          <small
+                            class="history-time"
+                            data-history-time
+                            title={formatExactTime(ts())}
+                          >
+                            {formatRelativeTime(ts(), relativeTimeNow())}
+                          </small>
+                        )}
+                      </Show>
                     </button>
                   )}
                 </For>
@@ -4095,6 +4131,42 @@ export function Shell(p: {
               role="menu"
               style={{ left: menu().x + "px", top: menu().y + "px" }}
             >
+              <Show
+                when={
+                  singleSession() &&
+                  !(singleSession()!.isDraft && singleSession()!.launching) &&
+                  c.rename
+                }
+              >
+                <button
+                  role="menuitem"
+                  data-ctx-rename
+                  onClick={() => {
+                    const target = singleSession();
+                    setCtxMenu(null);
+                    if (target) beginRenameSession(target);
+                  }}
+                >
+                  <Pencil />
+                  Rename
+                </button>
+              </Show>
+              <Show
+                when={singleSession() && !singleSession()!.isDraft && c.toggleStar}
+              >
+                <button
+                  role="menuitem"
+                  data-ctx-toggle-pin
+                  onClick={() => {
+                    const target = singleSession();
+                    setCtxMenu(null);
+                    if (target) togglePinSession(target);
+                  }}
+                >
+                  <Pin />
+                  {singleSession()!.starred ? "Unpin" : "Pin"}
+                </button>
+              </Show>
               <Show when={singleSession() && !singleSession()!.isDraft && c.setUnread}>
                 <button
                   role="menuitem"

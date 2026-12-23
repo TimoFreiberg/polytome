@@ -93,6 +93,7 @@ export interface SessionSummary {
   title: string;
   starred: boolean;
   started_at?: string | null;
+  last_active_at_ms?: number | null;
   latest_fyi?: string | null;
   lifecycle: "live" | "stopping" | "stopped" | "disconnected" | "error";
   activity: {
@@ -105,6 +106,7 @@ export interface SessionSummary {
       summary?: string;
     } | null;
     unread_completion: boolean;
+    unread_error?: boolean;
     discreet_error: string | null;
   };
   warm_cache: WarmCacheStatus;
@@ -1115,10 +1117,19 @@ export type BridgeRequest =
   | {
       type: "show_desktop_notification";
       title: string;
+      subtitle?: string;
       body: string;
       session_key?: SessionKey;
       sound?: string;
       require_interaction?: boolean;
+    }
+  | {
+      type: "clear_session_notifications";
+      session_key: SessionKey;
+    }
+  | {
+      type: "preview_notification_sound";
+      sound: string;
     };
 
 export type BridgeEvent =

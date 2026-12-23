@@ -3,6 +3,7 @@ import type {
   ConfigWatcherStatus,
   HistoricalSessionEntry,
   HostSummary,
+  NotificationSound,
   ProjectCandidateEntry,
   SessionReloadStatus,
   ThemeCatalogEntry,
@@ -60,8 +61,10 @@ export type Session = {
   turnInFlight?: boolean;
   risk?: string[];
   unread?: boolean;
+  unreadError?: boolean;
   error?: string;
   warmUntil?: number;
+  lastActiveAtMs?: number;
   latestFyi?: string;
   reloadStatus?: SessionReloadStatus | null;
   attachments: Pane[];
@@ -106,6 +109,8 @@ export interface Client {
   setPinnedProjects?: (projects: string[]) => Promise<void>;
   toggleStar?: (id: string) => Promise<boolean>;
   setUnread?: (id: string, unread: boolean) => Promise<void>;
+  clearSessionNotifications?: (id: string) => Promise<void>;
+  previewNotificationSound?: (sound: NotificationSound) => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;
   reloadDaemon?: (id: string) => Promise<void>;
   checkLocalPath?: (path: string) => Promise<boolean>;
@@ -222,4 +227,40 @@ export function busy(x: Session) {
 export function needsArchiveConfirm(x: Session) {
   if (x.isDraft) return !!x.launching;
   return x.running || busy(x);
+}
+export function parseTimestampMs(iso?: string | null): number | undefined {
+  if (!iso) return undefined;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+export function formatRelativeTime(
+  ms: number | null | undefined,
+  nowMs: number,
+): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
+  const diff = Math.max(0, nowMs - ms);
+  if (diff < 60_000) return "now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
+  if (diff < 172_800_000) return "Yesterday";
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)}d`;
+  try {
+    return new Date(ms).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  } catch {
+    return "";
+  }
+}
+export function formatExactTime(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
+  try {
+    return new Date(ms).toLocaleString(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+  } catch {
+    return new Date(ms).toISOString();
+  }
 }

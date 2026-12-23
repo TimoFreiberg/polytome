@@ -2,7 +2,9 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, DefinedClass};
-use objc2_foundation::{NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    NSArray, NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString,
+};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
     UNNotificationDismissActionIdentifier, UNNotificationPresentationOptions, UNNotificationRequest,
@@ -16,6 +18,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 const SESSION_KEY_FIELD: &str = "session_key";
+const DEFAULT_PREVIEW_SOUND: &str = "Glass";
 const AUTH_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
 const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEDULE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -50,6 +53,7 @@ pub(crate) trait NotificationCenterBackend: Send + Sync {
         req: &DesktopNotificationRequest,
         custom_sound: Option<&str>,
     ) -> bool;
+    fn clear_delivered_for_session(&self, session_key: &str);
     fn play_sound(&self, sound_name: &str);
 }
 
@@ -91,11 +95,16 @@ impl NotificationCenterBackend for SystemNotificationBackend {
         let center = UNUserNotificationCenter::currentNotificationCenter();
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&req.title));
+        if let Some(subtitle) = req.subtitle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            content.setSubtitle(&NSString::from_str(subtitle));
+        }
         content.setBody(&NSString::from_str(&req.body));
 
         if let Some(session_key) = req.session_key.as_deref() {
-            if !session_key.trim().is_empty() {
-                let user_info = build_user_info(session_key.trim());
+            let trimmed = session_key.trim();
+            if !trimmed.is_empty() {
+                content.setThreadIdentifier(&NSString::from_str(trimmed));
+                let user_info = build_user_info(trimmed);
                 // SAFETY: `user_info` maps NSString keys to NSString values, which are
                 // valid property-list objects for UNNotificationContent.userInfo.
                 unsafe {
@@ -126,6 +135,36 @@ impl NotificationCenterBackend for SystemNotificationBackend {
         });
         center.addNotificationRequest_withCompletionHandler(&request, Some(&completion));
         rx.recv_timeout(SCHEDULE_TIMEOUT).unwrap_or(false)
+    }
+
+    fn clear_delivered_for_session(&self, session_key: &str) {
+        let target = session_key.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let block = RcBlock::new(move |notifications: NonNull<NSArray<UNNotification>>| {
+            // SAFETY: UserNotifications guarantees `notifications` is a valid non-null NSArray.
+            let notifications = unsafe { notifications.as_ref() };
+            let mut ids: Vec<Retained<NSString>> = Vec::new();
+            for notification in notifications.iter() {
+                let request = notification.request();
+                let content = request.content();
+                let thread_match = content.threadIdentifier().to_string() == target;
+                let user_info_match =
+                    extract_session_key_from_user_info(&content.userInfo()).as_deref()
+                        == Some(target.as_str());
+                if thread_match || user_info_match {
+                    ids.push(request.identifier());
+                }
+            }
+            if !ids.is_empty() {
+                let id_array = NSArray::from_retained_slice(&ids);
+                UNUserNotificationCenter::currentNotificationCenter()
+                    .removeDeliveredNotificationsWithIdentifiers(&id_array);
+            }
+        });
+        center.getDeliveredNotificationsWithCompletionHandler(&block);
     }
 
     fn play_sound(&self, sound_name: &str) {
@@ -303,6 +342,29 @@ impl MacosNotificationBridge {
         false
     }
 
+    pub(crate) fn clear_for_session(&self, session_key: &str) {
+        if !self.bundled || session_key.trim().is_empty() {
+            return;
+        }
+        self.backend.clear_delivered_for_session(session_key);
+    }
+
+    pub(crate) fn preview_sound(&self, sound: &str) -> bool {
+        let trimmed = sound.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return false;
+        }
+        if let Some(name) = custom_system_sound(Some(trimmed)) {
+            self.backend.play_sound(name);
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("default") {
+            self.backend.play_sound(DEFAULT_PREVIEW_SOUND);
+            return true;
+        }
+        false
+    }
+
     fn ensure_authorized(&self) -> bool {
         match self.backend.authorization_status() {
             status if status.is_allowed() => true,
@@ -356,9 +418,13 @@ fn custom_system_sound(sound: Option<&str>) -> Option<&'static str> {
 
 fn play_system_sound(sound_name: &str) {
     let sound_path = format!("/System/Library/Sounds/{sound_name}.aiff");
-    let mut cmd = std::process::Command::new("/usr/bin/afplay");
-    cmd.arg(sound_path);
-    let _ = crate::run_command_with_timeout(cmd, SOUND_PLAY_TIMEOUT);
+    let _ = std::thread::Builder::new()
+        .name("pt-afplay".to_string())
+        .spawn(move || {
+            let mut cmd = std::process::Command::new("/usr/bin/afplay");
+            cmd.arg(sound_path);
+            let _ = crate::run_command_with_timeout(cmd, SOUND_PLAY_TIMEOUT);
+        });
 }
 
 #[cfg(test)]
@@ -522,7 +588,8 @@ mod tests {
         auth_queries: AtomicUsize,
         auth_requests: AtomicUsize,
         schedule_calls: AtomicUsize,
-        sound_plays: AtomicUsize,
+        clear_calls: Mutex<Vec<String>>,
+        sound_plays: Mutex<Vec<String>>,
     }
 
     impl FakeBackend {
@@ -533,7 +600,8 @@ mod tests {
                 auth_queries: AtomicUsize::new(0),
                 auth_requests: AtomicUsize::new(0),
                 schedule_calls: AtomicUsize::new(0),
-                sound_plays: AtomicUsize::new(0),
+                clear_calls: Mutex::new(Vec::new()),
+                sound_plays: Mutex::new(Vec::new()),
             }
         }
 
@@ -563,14 +631,25 @@ mod tests {
             true
         }
 
-        fn play_sound(&self, _sound_name: &str) {
-            self.sound_plays.fetch_add(1, Ordering::SeqCst);
+        fn clear_delivered_for_session(&self, session_key: &str) {
+            self.clear_calls
+                .lock()
+                .expect("lock clear_calls")
+                .push(session_key.to_string());
+        }
+
+        fn play_sound(&self, sound_name: &str) {
+            self.sound_plays
+                .lock()
+                .expect("lock sound_plays")
+                .push(sound_name.to_string());
         }
     }
 
     fn sample_req() -> DesktopNotificationRequest {
         DesktopNotificationRequest {
-            title: "Turn completed".to_string(),
+            title: "Build session".to_string(),
+            subtitle: Some("Completed".to_string()),
             body: "Done".to_string(),
             session_key: Some("local:session-1".to_string()),
             sound: Some("none".to_string()),
@@ -649,6 +728,33 @@ mod tests {
         assert_eq!(
             activated.lock().expect("lock").as_slice(),
             &["local:session-click".to_string()]
+        );
+    }
+
+    #[test]
+    fn clear_for_session_and_preview_sound_delegate_to_backend() {
+        let backend = Arc::new(FakeBackend::new(AuthorizationStatus::Authorized));
+        let bridge = MacosNotificationBridge::with_backend_for_test(
+            Arc::new(|_| {}),
+            Arc::clone(&backend) as Arc<dyn NotificationCenterBackend>,
+        );
+
+        bridge.clear_for_session("   ");
+        assert!(backend.clear_calls.lock().expect("lock").is_empty());
+
+        bridge.clear_for_session("local:session-42");
+        assert_eq!(
+            backend.clear_calls.lock().expect("lock").as_slice(),
+            &["local:session-42".to_string()]
+        );
+
+        assert!(!bridge.preview_sound("none"));
+        assert!(!bridge.preview_sound("unknown-sound"));
+        assert!(bridge.preview_sound("Glass"));
+        assert!(bridge.preview_sound("default"));
+        assert_eq!(
+            backend.sound_plays.lock().expect("lock").as_slice(),
+            &["Glass".to_string(), DEFAULT_PREVIEW_SOUND.to_string()]
         );
     }
 }

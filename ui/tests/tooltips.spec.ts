@@ -144,7 +144,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     });
     await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
 
-    for (const selector of [".archive", ".session-pin", ".session-cache"]) {
+    for (const selector of [".archive", ".session-pin"]) {
       const action = p.locator("aside.sidebar .session " + selector).first();
       await action.hover();
       await expect(p.locator("[data-pt-tooltip]")).toBeVisible();

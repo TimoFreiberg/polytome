@@ -246,6 +246,8 @@ pub struct SessionActivitySummary {
     pub active_service_count: u32,
     pub waiting_interrogative: Option<WaitingInterrogativeSummary>,
     pub unread_completion: bool,
+    #[serde(default)]
+    pub unread_error: bool,
     pub discreet_error: Option<String>,
 }
 
@@ -261,6 +263,8 @@ pub struct SessionSummary {
     pub starred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_fyi: Option<String>,
     pub lifecycle: SessionLifecycleState,
@@ -1881,6 +1885,8 @@ pub enum BridgeRequest {
     },
     ShowDesktopNotification {
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_key: Option<SessionKey>,
@@ -1889,11 +1895,27 @@ pub enum BridgeRequest {
         #[serde(default)]
         require_interaction: bool,
     },
+    ClearSessionNotifications {
+        session_key: SessionKey,
+    },
+    PreviewNotificationSound {
+        sound: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShowDesktopNotificationResponse {
     pub delivered_native: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearSessionNotificationsResponse {
+    pub cleared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewNotificationSoundResponse {
+    pub played: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2662,6 +2684,7 @@ mod tests {
             title: "Wave 1 wire contract".to_string(),
             starred: true,
             started_at: Some("2026-12-14T10:45:00Z".to_string()),
+            last_active_at_ms: Some(1_765_709_500_000),
             latest_fyi: None,
             lifecycle: SessionLifecycleState::Live,
             activity: SessionActivitySummary {
@@ -2674,6 +2697,7 @@ mod tests {
                     summary: Some("Confirm destructive rewind".to_string()),
                 }),
                 unread_completion: false,
+                unread_error: false,
                 discreet_error: None,
             },
             warm_cache: WarmCacheStatus::Warm {
@@ -3173,6 +3197,7 @@ mod tests {
         let req_json = json!({
             "type": "show_desktop_notification",
             "title": "Build finished",
+            "subtitle": "Completed",
             "body": "Turn completed in polytoken-gui",
             "session_key": "local:abc",
             "sound": "Glass",
@@ -3182,11 +3207,41 @@ mod tests {
             serde_json::from_value(req_json.clone()).expect("decodes show_desktop_notification");
         assert_eq!(serde_json::to_value(&req).expect("encodes"), req_json);
 
+        let clear_json = json!({
+            "type": "clear_session_notifications",
+            "session_key": "local:abc"
+        });
+        let clear_req: BridgeRequest = serde_json::from_value(clear_json.clone())
+            .expect("decodes clear_session_notifications");
+        assert_eq!(serde_json::to_value(&clear_req).expect("encodes"), clear_json);
+
+        let preview_json = json!({
+            "type": "preview_notification_sound",
+            "sound": "Glass"
+        });
+        let preview_req: BridgeRequest = serde_json::from_value(preview_json.clone())
+            .expect("decodes preview_notification_sound");
+        assert_eq!(
+            serde_json::to_value(&preview_req).expect("encodes"),
+            preview_json
+        );
+
         let resp = ShowDesktopNotificationResponse {
             delivered_native: true,
         };
         let encoded = serde_json::to_value(&resp).expect("encodes response");
         assert_eq!(encoded, json!({ "delivered_native": true }));
+
+        assert_eq!(
+            serde_json::to_value(ClearSessionNotificationsResponse { cleared: true })
+                .expect("encodes clear response"),
+            json!({ "cleared": true })
+        );
+        assert_eq!(
+            serde_json::to_value(PreviewNotificationSoundResponse { played: true })
+                .expect("encodes preview response"),
+            json!({ "played": true })
+        );
 
         let prefs_json = json!({
             "notifications_turn_mode": "always",

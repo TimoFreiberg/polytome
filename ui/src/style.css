@@ -702,6 +702,25 @@ small svg.lucide {
 .session:is(:hover, :focus-within) button.fill {
   mask-image: linear-gradient(to left, transparent 53px, black 68px);
 }
+.session-time {
+  margin-left: auto;
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--mut);
+  white-space: nowrap;
+}
+.session:is(:hover, :focus-within) .session-time {
+  opacity: 0;
+}
+.history-time,
+.palette-time {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--mut);
+  white-space: nowrap;
+}
 .session-empty {
   flex: 1;
 }
@@ -3333,12 +3352,15 @@ article img {
   cursor: pointer;
 }
 .draft-badge {
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 10.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--gold);
-  background: color-mix(in srgb, var(--gold) 12%, transparent);
   flex: none;
+}
+.draft-badge svg.lucide {
+  width: 12px;
+  height: 12px;
 }
 .rename-input {
   margin: 2px 4px;

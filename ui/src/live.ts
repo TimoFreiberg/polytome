@@ -48,6 +48,7 @@ export type DesktopNotificationEvent = {
   sessionKey: string;
   kind: "interview" | "failure" | "completed";
   title: string;
+  subtitle?: string;
   body: string;
   tag: string;
   sound?: string;
@@ -213,11 +214,19 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     turnInFlight:
       !!x.activity?.turn_in_flight || (x.activity?.active_job_count ?? 0) > 0,
     unread: !!x.activity?.unread_completion,
+    unreadError: !!x.activity?.unread_error,
     error:
       x.activity?.discreet_error ||
       (x.lifecycle === "error" ? "Session error" : undefined),
     warmUntil:
       x.warm_cache?.state === "warm" ? x.warm_cache.expires_at_ms : undefined,
+    lastActiveAtMs:
+      typeof x.last_active_at_ms === "number" &&
+      Number.isFinite(x.last_active_at_ms)
+        ? x.last_active_at_ms
+        : x.started_at
+          ? Date.parse(x.started_at) || undefined
+          : undefined,
     latestFyi: v
       ? v.fyi_updates?.at(-1)?.trim() || undefined
       : x.latest_fyi?.trim() || undefined,
@@ -517,7 +526,10 @@ export async function live(): Promise<Live> {
       if (typeof Notification === "undefined") return;
       const fire = () => {
         try {
-          const n = new Notification(ev.title, {
+          const browserTitle = ev.subtitle
+            ? `${ev.title} · ${ev.subtitle}`
+            : ev.title;
+          const n = new Notification(browserTitle, {
             body: ev.body,
             tag: ev.tag,
             requireInteraction: ev.requireInteraction,
@@ -576,6 +588,7 @@ export async function live(): Promise<Live> {
       void rpcRef({
         type: "show_desktop_notification",
         title: fullEv.title,
+        ...(fullEv.subtitle ? { subtitle: fullEv.subtitle } : {}),
         body: fullEv.body,
         session_key: fullEv.sessionKey,
         sound,
@@ -644,7 +657,8 @@ export async function live(): Promise<Live> {
             emitDesktopNotification({
               sessionKey: key,
               kind: "interview",
-              title: `${label} · Input needed`,
+              title: label,
+              subtitle: "Input needed",
               body:
                 waiting?.summary ||
                 waiting?.kind.replaceAll("_", " ") ||
@@ -671,7 +685,8 @@ export async function live(): Promise<Live> {
             emitDesktopNotification({
               sessionKey: key,
               kind: "failure",
-              title: `${label} · Turn failed`,
+              title: label,
+              subtitle: "Turn failed",
               body: error,
               tag: `${key}:failure:${failureSeq}:${error}`,
             });
@@ -696,7 +711,8 @@ export async function live(): Promise<Live> {
             emitDesktopNotification({
               sessionKey: key,
               kind: "completed",
-              title: `${label} · Completed`,
+              title: label,
+              subtitle: "Completed",
               body: s.project_name
                 ? `Finished in ${s.project_name}`
                 : "Turn finished",
@@ -1656,6 +1672,15 @@ export async function live(): Promise<Live> {
         "unread_completion",
         unread,
       );
+      if (!unread) {
+        update(
+          "sessions",
+          (s) => s.session_key === id,
+          "activity",
+          "unread_error",
+          false,
+        );
+      }
       try {
         await call({ type: "set_session_unread", session_key: id, unread });
       } catch (err) {
@@ -1672,6 +1697,20 @@ export async function live(): Promise<Live> {
         );
         throw err;
       }
+    },
+    clearSessionNotifications: async (id) => {
+      if (id.startsWith("new:")) return;
+      update(
+        "sessions",
+        (s) => s.session_key === id,
+        "activity",
+        "unread_error",
+        false,
+      );
+      await call({ type: "clear_session_notifications", session_key: id });
+    },
+    previewNotificationSound: async (sound) => {
+      await call({ type: "preview_notification_sound", sound });
     },
     view: (id) => {
       if (id.startsWith("new:")) {

@@ -184,6 +184,20 @@ pub(crate) fn build_session_summary(
     let started_at = session_meta
         .and_then(|meta| meta.created_at.clone())
         .or_else(|| record.and_then(|record| record.started_at.clone()));
+    let last_active_at_ms = session_meta
+        .and_then(|meta| meta.last_activity_at.as_deref())
+        .and_then(pt_client::parse_rfc3339_ms)
+        .or_else(|| {
+            started_at
+                .as_deref()
+                .and_then(pt_client::parse_rfc3339_ms)
+        })
+        .or_else(|| {
+            record
+                .and_then(|record| record.last_heartbeat_at.as_deref())
+                .and_then(pt_client::parse_rfc3339_ms)
+        })
+        .and_then(|ms| u64::try_from(ms).ok());
     let session_key = format!("{host_id}:{session_id}");
     SessionSummary {
         session_key,
@@ -195,6 +209,7 @@ pub(crate) fn build_session_summary(
         title,
         starred,
         started_at,
+        last_active_at_ms,
         latest_fyi: None,
         lifecycle: if live {
             SessionLifecycleState::Live
@@ -207,6 +222,7 @@ pub(crate) fn build_session_summary(
             active_service_count: 0,
             waiting_interrogative: None,
             unread_completion: false,
+            unread_error: false,
             discreet_error: None,
         },
         warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },

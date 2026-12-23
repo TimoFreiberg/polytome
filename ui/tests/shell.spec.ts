@@ -858,3 +858,232 @@ test("unified topbar hides redundant search when sidebar is open and exposes Cop
   );
   expect(writes).toEqual(["a", "a"]);
 });
+
+test("sidebar shows calm idle relative timestamps without Cache countdown and exposes Rename and Pin/Unpin in context menu", async ({
+  page: p,
+}) => {
+  // No <Cache /> countdown anywhere in left sidebar rows (even though "Cache invalidation" has warmUntil).
+  await expect(p.locator("aside.sidebar .session-cache")).toHaveCount(0);
+
+  // Idle rows show tabular-nums relative timestamps; busy/waiting/errored rows do not.
+  const idleRow = p.locator('aside.sidebar .session[data-session-id="a"]');
+  const idleTime = idleRow.locator("[data-session-time]");
+  await expect(idleTime).toBeVisible();
+  await expect(idleTime).toHaveText("2m");
+
+  const unreadIdleRow = p.locator('aside.sidebar .session[data-session-id="e"]');
+  await expect(unreadIdleRow.locator("[data-session-time]")).toHaveText("1h");
+
+  // Busy ("b"), waiting ("c"), and errored ("f") rows omit the idle-only timestamp.
+  await expect(
+    p.locator('aside.sidebar .session[data-session-id="b"] [data-session-time]'),
+  ).toHaveCount(0);
+  await expect(
+    p.locator('aside.sidebar .session[data-session-id="c"] [data-session-time]'),
+  ).toHaveCount(0);
+  await expect(
+    p.locator('aside.sidebar .session[data-session-id="f"] [data-session-time]'),
+  ).toHaveCount(0);
+
+  // Single-session right-click menu exposes Rename and Pin / Unpin.
+  await idleRow.click({ button: "right" });
+  const ctxPin = p.locator("[data-ctx-toggle-pin]");
+  await expect(ctxPin).toHaveText("Pin");
+  await ctxPin.click();
+  await expect(idleRow).toHaveAttribute("data-session-pinned", "true");
+
+  await idleRow.click({ button: "right" });
+  await expect(p.locator("[data-ctx-toggle-pin]")).toHaveText("Unpin");
+  await p.locator("[data-ctx-rename]").click();
+  const renameInput = p.locator("[data-rename-session]");
+  await expect(renameInput).toBeVisible();
+  await renameInput.fill("Renamed from context menu");
+  await renameInput.press("Enter");
+  await expect(idleRow).toContainText("Renamed from context menu");
+});
+
+test("draft sessions show compact Pencil icon and support inline rename via context menu and double-click", async ({
+  page: p,
+}) => {
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { id, req } = msg;
+      const reply = (data: unknown) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      if (req.type === "get_bootstrap") {
+        reply({
+          app_mode: "headless_dev",
+          polytoken_binary_version: "0.10.4",
+          hosts: [
+            {
+              host_id: "local",
+              label: "Local",
+              is_local: true,
+              connection_state: "connected",
+            },
+          ],
+          sessions: [
+            {
+              session_key: "local:s1",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "s1",
+              project_path: "/tmp/proj",
+              project_name: "proj",
+              title: "Existing session",
+              starred: false,
+              last_active_at_ms: Date.now() - 5 * 60_000,
+              lifecycle: "live",
+              activity: {
+                turn_in_flight: false,
+                active_job_count: 0,
+                active_service_count: 0,
+                waiting_interrogative: null,
+                unread_completion: false,
+                unread_error: false,
+                discreet_error: null,
+              },
+              warm_cache: {
+                state: "warm",
+                expires_at_ms: Date.now() + 240_000,
+                last_refreshed_at_ms: Date.now(),
+                cached_tokens: 1000,
+                model: "test-model",
+              },
+              archive_risk: {
+                requires_double_confirm: false,
+                at_risk_items: [],
+              },
+            },
+          ],
+          archived_recent: [],
+          themes: [],
+          slash_commands: [],
+          tui_actions: [],
+          tools: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            preferences: {
+              keymap_overrides: {},
+              ssh_hosts: [],
+            },
+          },
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        reply({
+          session_key: req.session_key,
+          daemon_epoch: "1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Existing session",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/tmp/proj",
+            project_cwd: "/tmp/proj",
+            active_facet: "default",
+            active_model: "test-model",
+            model_options: {},
+            permission_monitor: "default",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [{ name: "default" }],
+            models: [{ locator: "test-model" }],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          fyi_updates: [],
+          queued_inputs: [],
+          interrogatives: [],
+          transcript: [],
+          attached: {
+            jobs: [],
+            flags: [],
+            artifacts: [],
+            surfaces: [],
+            todos: [],
+          },
+        });
+        return;
+      }
+      if (req.type === "list_historical_sessions") {
+        reply({
+          entries: [
+            {
+              host_id: "local",
+              session_id: "hist-1",
+              project_path: "/tmp/proj",
+              project_name: "proj",
+              title: "Old stopped run",
+              starred: false,
+              last_active_at: new Date(Date.now() - 26 * 3_600_000).toISOString(),
+              is_live: false,
+            },
+          ],
+        });
+        return;
+      }
+      if (req.type === "clear_session_notifications") {
+        reply({ cleared: true });
+        return;
+      }
+      if (req.type === "put_client_store_entry") {
+        reply({ saved: true });
+        return;
+      }
+      reply({ applied: true });
+    });
+  });
+
+  await p.goto("/?pt_token=test");
+  await expect(
+    p.locator('aside.sidebar .session[data-session-id="local:s1"] [data-session-time]'),
+  ).toHaveText("5m");
+  await expect(p.locator("aside.sidebar .session-cache")).toHaveCount(0);
+
+  // Create a draft session via New conversation button on the project header.
+  await p.locator('[data-project-group] button[title^="New conversation"]').first().click();
+  const draftRow = p.locator('aside.sidebar .session[data-session-id^="new:"]');
+  await expect(draftRow).toBeVisible();
+
+  // Draft indicator is a compact <Pencil /> icon with aria-label/title, not "Draft" text.
+  const draftBadge = draftRow.locator("[data-draft-indicator]");
+  await expect(draftBadge).toBeVisible();
+  await expect(draftBadge).toHaveAttribute("aria-label", "Unsent draft");
+  await expect(draftBadge).toHaveAttribute("title", "Unsent draft");
+  await expect(draftBadge.locator("svg")).toHaveCount(1);
+  await expect(draftBadge).toHaveText("");
+
+  // Inline rename of draft session via context menu.
+  await draftRow.click({ button: "right" });
+  await expect(p.locator("[data-ctx-rename]")).toBeVisible();
+  await p.locator("[data-ctx-rename]").click();
+  const renameInput = p.locator("[data-rename-session]");
+  await expect(renameInput).toBeVisible();
+  await renameInput.fill("Planned draft title");
+  await renameInput.press("Enter");
+  await expect(draftRow).toContainText("Planned draft title");
+
+  // Inline rename of draft session via double-click as well.
+  await draftRow.locator("button.fill").dblclick();
+  await expect(renameInput).toBeVisible();
+  await renameInput.fill("Renamed draft via dblclick");
+  await renameInput.press("Enter");
+  await expect(draftRow).toContainText("Renamed draft via dblclick");
+
+  // HistoricalSessionEntry relative timestamp in Archive modal.
+  await p.locator("[data-sidebar-filter-trigger]").click();
+  await p.locator("[data-filter-archived]").click();
+  await expect(p.locator("[data-history-time]")).toHaveText("Yesterday");
+});

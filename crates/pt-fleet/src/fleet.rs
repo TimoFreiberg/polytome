@@ -41,6 +41,7 @@ fn empty_activity() -> SessionActivitySummary {
         active_service_count: 0,
         waiting_interrogative: None,
         unread_completion: false,
+        unread_error: false,
         discreet_error: None,
     }
 }
@@ -289,6 +290,7 @@ impl FleetManager {
                     title: entry.title.clone(),
                     starred: false,
                     started_at: None,
+                    last_active_at_ms: u64::try_from(entry.archived_at_ms).ok(),
                     latest_fyi: None,
                     lifecycle: SessionLifecycleState::Stopped,
                     activity: empty_activity(),

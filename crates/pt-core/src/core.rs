@@ -13,12 +13,14 @@ use pt_bridge::{
     AckResponse, ArchiveRejectReason, ArchiveRiskSummary, ArchiveSessionResponse,
     ArchiveStopOutcome, ArchivedSessionEntry, ArtifactEntry, ArtifactSandboxTicket,
     ArtifactTicketTarget, BackgroundCurrentToolResponse, BootstrapSnapshot, BridgeEvent,
-    BridgeRequest, CheckLocalPathResponse, CompactContextResponse, ConfigureSshHostsResponse,
+    BridgeRequest, CheckLocalPathResponse, ClearSessionNotificationsResponse,
+    CompactContextResponse, ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
     ExportSessionHtmlResponse, FsTarget, GoalControlAction,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
     ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
+    PreviewNotificationSoundResponse,
     ProjectCandidateEntry, PromptDisposition, ReloadDaemonResponse, RpcEnvelopeResult, RpcError,
     SandboxContentKind, SavedAckResponse, SearchSessionFilesResponse, SendPromptResponse,
     SessionActivitySummary, SessionAttachedState, SessionCatalogState, SessionEvidenceResponse,
@@ -68,6 +70,7 @@ use crate::watcher::{FsWatcherManager, WatcherError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopNotificationRequest {
     pub title: String,
+    pub subtitle: Option<String>,
     pub body: String,
     pub session_key: Option<String>,
     pub sound: Option<String>,
@@ -76,6 +79,8 @@ pub struct DesktopNotificationRequest {
 
 pub type DesktopNotificationHandler =
     Arc<dyn Fn(DesktopNotificationRequest) -> bool + Send + Sync>;
+pub type ClearSessionNotificationsHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub type PreviewNotificationSoundHandler = Arc<dyn Fn(String) -> bool + Send + Sync>;
 pub type BadgeCountHandler = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
@@ -89,6 +94,8 @@ pub struct CoreOptions {
     pub config_watch_debounce_override: Option<Duration>,
     pub config_reload_queued_timeout_override: Option<Duration>,
     pub on_desktop_notification: Option<DesktopNotificationHandler>,
+    pub on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
+    pub on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
     pub on_badge_count_change: Option<BadgeCountHandler>,
 }
 
@@ -118,6 +125,14 @@ impl std::fmt::Debug for CoreOptions {
                 "on_desktop_notification",
                 &self.on_desktop_notification.is_some(),
             )
+            .field(
+                "on_clear_session_notifications",
+                &self.on_clear_session_notifications.is_some(),
+            )
+            .field(
+                "on_preview_notification_sound",
+                &self.on_preview_notification_sound.is_some(),
+            )
             .field("on_badge_count_change", &self.on_badge_count_change.is_some())
             .finish()
     }
@@ -134,6 +149,8 @@ impl Default for CoreOptions {
             config_watch_debounce_override: None,
             config_reload_queued_timeout_override: None,
             on_desktop_notification: None,
+            on_clear_session_notifications: None,
+            on_preview_notification_sound: None,
             on_badge_count_change: None,
         }
     }
@@ -142,7 +159,11 @@ impl Default for CoreOptions {
 pub(crate) fn compute_attention_badge_count(sessions: &[SessionSummary]) -> usize {
     sessions
         .iter()
-        .filter(|s| s.activity.waiting_interrogative.is_some() || s.activity.unread_completion)
+        .filter(|s| {
+            s.activity.waiting_interrogative.is_some()
+                || s.activity.unread_completion
+                || s.activity.unread_error
+        })
         .count()
 }
 
@@ -551,6 +572,8 @@ impl Core {
             folder_picker_override: StdMutex::new(None),
             finder_opener_override: StdMutex::new(None),
             on_desktop_notification: options.on_desktop_notification,
+            on_clear_session_notifications: options.on_clear_session_notifications,
+            on_preview_notification_sound: options.on_preview_notification_sound,
             on_badge_count_change: options.on_badge_count_change,
             current_badge_count: AtomicUsize::new(0),
             last_badge_count: StdMutex::new(None),
@@ -750,6 +773,8 @@ pub(crate) struct Inner {
     folder_picker_override: StdMutex<Option<PathBuf>>,
     finder_opener_override: StdMutex<Option<PathBuf>>,
     on_desktop_notification: Option<DesktopNotificationHandler>,
+    on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
+    on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
     on_badge_count_change: Option<BadgeCountHandler>,
     current_badge_count: AtomicUsize,
     last_badge_count: StdMutex<Option<usize>>,
@@ -967,6 +992,7 @@ struct SessionRuntime {
     token: Option<ZeroizingToken>,
     ssh_alias: Option<String>,
     artifacts: Vec<ArtifactEntry>,
+    acknowledged_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1001,6 +1027,8 @@ struct BackgroundTracker {
     last_raw_index: Option<u64>,
     was_turn_in_flight: bool,
     unread_completion: bool,
+    unread_error: bool,
+    acknowledged_error: Option<String>,
     last_turn_error: Option<String>,
     last_summary_fp: Option<SummaryFingerprint>,
 }
@@ -1444,8 +1472,41 @@ fn empty_activity() -> SessionActivitySummary {
         active_service_count: 0,
         waiting_interrogative: None,
         unread_completion: false,
+        unread_error: false,
         discreet_error: None,
     }
+}
+
+fn max_optional_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn reconcile_unread_error(
+    turn_in_flight: bool,
+    prev_error: Option<&str>,
+    prev_unread_error: bool,
+    acknowledged_error: &mut Option<String>,
+    next_error: Option<&str>,
+) -> bool {
+    if turn_in_flight {
+        return false;
+    }
+    let Some(err) = next_error else {
+        *acknowledged_error = None;
+        return false;
+    };
+    if acknowledged_error.as_deref() == Some(err) {
+        return false;
+    }
+    if prev_error != Some(err) {
+        return true;
+    }
+    prev_unread_error
 }
 
 fn empty_risk() -> ArchiveRiskSummary {
@@ -1485,6 +1546,7 @@ fn runtime_from_local(discovered: DiscoveredSession) -> SessionRuntime {
         token: discovered.token,
         ssh_alias: None,
         artifacts: discovered.artifacts,
+        acknowledged_error: None,
     }
 }
 
@@ -1502,6 +1564,7 @@ fn runtime_from_ssh(discovered: SshDiscoveredSession) -> SessionRuntime {
         token: discovered.credential,
         ssh_alias: Some(alias),
         artifacts: Vec::new(),
+        acknowledged_error: None,
     }
 }
 
@@ -1517,6 +1580,7 @@ fn runtime_from_archived(entry: &ArchivedSessionEntry) -> SessionRuntime {
             title: entry.title.clone(),
             starred: false,
             started_at: None,
+            last_active_at_ms: u64::try_from(entry.archived_at_ms).ok(),
             latest_fyi: None,
             lifecycle: SessionLifecycleState::Stopped,
             activity: empty_activity(),
@@ -1528,6 +1592,7 @@ fn runtime_from_archived(entry: &ArchivedSessionEntry) -> SessionRuntime {
         token: None,
         ssh_alias: None,
         artifacts: Vec::new(),
+        acknowledged_error: None,
     }
 }
 
@@ -1556,6 +1621,10 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             if existing.summary.started_at.is_none() {
                 existing.summary.started_at = discovered.summary.started_at;
             }
+            existing.summary.last_active_at_ms = max_optional_u64(
+                existing.summary.last_active_at_ms,
+                discovered.summary.last_active_at_ms,
+            );
             if existing.summary.latest_fyi.is_none() {
                 existing.summary.latest_fyi = discovered.summary.latest_fyi;
             }
@@ -1567,8 +1636,16 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
                 existing.summary.title = discovered.summary.title;
             }
             if discovered.summary.activity.discreet_error.is_some() {
-                existing.summary.activity.discreet_error =
-                    discovered.summary.activity.discreet_error;
+                let next_err = discovered.summary.activity.discreet_error.clone();
+                let next_unread_error = reconcile_unread_error(
+                    existing.summary.activity.turn_in_flight,
+                    existing.summary.activity.discreet_error.as_deref(),
+                    existing.summary.activity.unread_error,
+                    &mut existing.acknowledged_error,
+                    next_err.as_deref(),
+                );
+                existing.summary.activity.discreet_error = next_err;
+                existing.summary.activity.unread_error = next_unread_error;
                 existing.summary.archive_risk = discovered.summary.archive_risk;
             }
             if let WarmCacheStatus::Warm { expires_at_ms, .. } = &existing.summary.warm_cache {
@@ -1585,6 +1662,7 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             let title = existing.summary.title.clone();
             let starred = existing.summary.starred;
             let started_at = existing.summary.started_at.clone();
+            let last_active_at_ms = existing.summary.last_active_at_ms;
             let latest_fyi = existing.summary.latest_fyi.clone();
             *existing = discovered;
             if !title.is_empty() {
@@ -1592,6 +1670,8 @@ fn merge_runtime(existing: &mut SessionRuntime, discovered: SessionRuntime) {
             }
             existing.summary.starred = starred;
             existing.summary.started_at = existing.summary.started_at.clone().or(started_at);
+            existing.summary.last_active_at_ms =
+                max_optional_u64(existing.summary.last_active_at_ms, last_active_at_ms);
             existing.summary.latest_fyi = existing.summary.latest_fyi.clone().or(latest_fyi);
         }
         (false, true) => {
@@ -1649,6 +1729,7 @@ struct BackgroundPollOutcome {
     title: Option<String>,
     starred: Option<bool>,
     latest_fyi: Option<Option<String>>,
+    last_active_at_ms: Option<u64>,
     activity: SessionActivitySummary,
     archive_risk: ArchiveRiskSummary,
     tracker: BackgroundTracker,
@@ -1673,12 +1754,22 @@ async fn poll_single_unsubscribed_session(
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
             let mut activity = runtime.summary.activity.clone();
+            let prev_error = activity.discreet_error.clone();
+            activity.unread_error = reconcile_unread_error(
+                activity.turn_in_flight,
+                prev_error.as_deref(),
+                activity.unread_error,
+                &mut tracker.acknowledged_error,
+                Some(err.message.as_str()),
+            );
+            tracker.unread_error = activity.unread_error;
             activity.discreet_error = Some(err.message);
             return Some(BackgroundPollOutcome {
                 session_key,
                 title: None,
                 starred: None,
                 latest_fyi: None,
+                last_active_at_ms: runtime.summary.last_active_at_ms,
                 activity,
                 archive_risk: ArchiveRiskSummary {
                     requires_double_confirm: true,
@@ -1806,6 +1897,7 @@ async fn poll_single_unsubscribed_session(
         }
     };
 
+    let mut last_active_at_ms = runtime.summary.last_active_at_ms;
     if !tracker.initialized {
         let mut max_raw: Option<u64> = None;
         if let Ok(Ok(page)) = tokio::time::timeout(
@@ -1816,6 +1908,14 @@ async fn poll_single_unsubscribed_session(
         {
             for item in &page.value.items {
                 max_raw = Some(max_raw.map_or(item.raw_index, |cur| cur.max(item.raw_index)));
+                if let Some(ms) = item
+                    .emitted_at
+                    .as_deref()
+                    .and_then(pt_client::parse_rfc3339_ms)
+                    .and_then(|ms| u64::try_from(ms).ok())
+                {
+                    last_active_at_ms = max_optional_u64(last_active_at_ms, Some(ms));
+                }
             }
         }
         tracker.initialized = true;
@@ -1828,6 +1928,7 @@ async fn poll_single_unsubscribed_session(
     {
         let start_offset = tracker.last_raw_index.map(|idx| idx + 1);
         let mut saw_outcome = false;
+        let mut saw_emitted_at = false;
         if let Ok(Ok(page)) = tokio::time::timeout(
             Duration::from_millis(800),
             client.get_history(Some("fresh"), start_offset, Some(100)),
@@ -1842,22 +1943,40 @@ async fn poll_single_unsubscribed_session(
                     continue;
                 }
                 tracker.last_raw_index = Some(item.raw_index);
+                if let Some(ms) = item
+                    .emitted_at
+                    .as_deref()
+                    .and_then(pt_client::parse_rfc3339_ms)
+                    .and_then(|ms| u64::try_from(ms).ok())
+                {
+                    saw_emitted_at = true;
+                    last_active_at_ms = max_optional_u64(last_active_at_ms, Some(ms));
+                }
                 if let PublicHistoryBodyV1::TurnOutcomeV1(outcome) = &item.body {
                     saw_outcome = true;
                     let kind = outcome.outcome.to_ascii_lowercase();
                     if kind == "failed" || kind == "error" {
                         tracker.last_turn_error = Some(format!("Turn {}", outcome.outcome));
+                        tracker.unread_error = true;
                     } else if kind == "completed" {
                         tracker.unread_completion = true;
                         tracker.last_turn_error = None;
+                        tracker.unread_error = false;
+                        tracker.acknowledged_error = None;
                     } else if kind == "cancelled" {
                         tracker.last_turn_error = None;
+                        tracker.unread_error = false;
+                        tracker.acknowledged_error = None;
                     }
                 }
             }
         }
         if tracker.was_turn_in_flight && !turn_in_flight && !saw_outcome {
             tracker.unread_completion = true;
+            if !saw_emitted_at {
+                last_active_at_ms =
+                    max_optional_u64(last_active_at_ms, u64::try_from(now_ms()).ok());
+            }
         }
         tracker.last_cursor = sync.value.cursor.clone();
         tracker.was_turn_in_flight = turn_in_flight;
@@ -1867,6 +1986,7 @@ async fn poll_single_unsubscribed_session(
 
     if turn_in_flight {
         tracker.unread_completion = false;
+        tracker.unread_error = false;
     }
     // Only cache pre_fp when it succeeded and matches the fetched /sync + /state details.
     tracker.last_summary_fp = pre_fp.filter(|fp| {
@@ -1879,6 +1999,14 @@ async fn poll_single_unsubscribed_session(
     let discreet_error = systemic.or_else(|| tracker.last_turn_error.clone());
     let unread_completion =
         !turn_in_flight && (tracker.unread_completion || sync.value.notification_count > 0);
+    let unread_error = reconcile_unread_error(
+        turn_in_flight,
+        runtime.summary.activity.discreet_error.as_deref(),
+        tracker.unread_error || runtime.summary.activity.unread_error,
+        &mut tracker.acknowledged_error,
+        discreet_error.as_deref(),
+    );
+    tracker.unread_error = unread_error;
 
     let mut at_risk_items = Vec::new();
     if turn_in_flight {
@@ -1932,12 +2060,14 @@ async fn poll_single_unsubscribed_session(
         title,
         starred: Some(state.value.session_starred),
         latest_fyi: Some(latest_fyi),
+        last_active_at_ms,
         activity: SessionActivitySummary {
             turn_in_flight,
             active_job_count,
             active_service_count,
             waiting_interrogative,
             unread_completion,
+            unread_error,
             discreet_error,
         },
         archive_risk,
@@ -2233,6 +2363,9 @@ async fn run_polls_and_apply(
                 if let Some(latest_fyi) = outcome.latest_fyi {
                     rt.summary.latest_fyi = latest_fyi;
                 }
+                rt.summary.last_active_at_ms =
+                    max_optional_u64(rt.summary.last_active_at_ms, outcome.last_active_at_ms);
+                rt.acknowledged_error = outcome.tracker.acknowledged_error.clone();
                 // Keep the archive failure actionable until the operator retries, even when
                 // background summary polls succeed against the still-running daemon.
                 let unconfirmed_items: Vec<String> = rt
@@ -2470,6 +2603,8 @@ fn stop_subscription_returning_seed(
         last_raw_index: known.checked_sub(1).map(|n| n as u64),
         was_turn_in_flight: summary.activity.turn_in_flight,
         unread_completion: false,
+        unread_error: false,
+        acknowledged_error: None,
         last_turn_error: summary.activity.discreet_error,
         last_summary_fp: None,
     })
@@ -3453,10 +3588,22 @@ async fn update_runtime_summary(
     let Some(runtime) = fleet.sessions.get_mut(session_key) else {
         return false;
     };
+    summary.last_active_at_ms = max_optional_u64(
+        runtime.summary.last_active_at_ms,
+        summary.last_active_at_ms,
+    );
     if summary.activity.turn_in_flight {
         summary.activity.unread_completion = false;
+        summary.activity.unread_error = false;
     } else {
         summary.activity.unread_completion |= runtime.summary.activity.unread_completion;
+        summary.activity.unread_error = reconcile_unread_error(
+            false,
+            runtime.summary.activity.discreet_error.as_deref(),
+            runtime.summary.activity.unread_error,
+            &mut runtime.acknowledged_error,
+            summary.activity.discreet_error.as_deref(),
+        );
     }
     if runtime.summary == summary {
         return false;
@@ -3501,6 +3648,7 @@ async fn start_live_subscription(
         project_path: runtime.summary.project_path.clone(),
         project_name: runtime.summary.project_name.clone(),
         started_at: runtime.summary.started_at.clone(),
+        last_active_at_ms: runtime.summary.last_active_at_ms,
         lifecycle: runtime.summary.lifecycle,
     };
     let client = connection.client.clone();
@@ -4135,6 +4283,8 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let mut fleet = inner.fleet.lock().await;
                 if let Some(rt) = fleet.sessions.get(&session_key) {
                     seed.unread_completion = rt.summary.activity.unread_completion;
+                    seed.unread_error = rt.summary.activity.unread_error;
+                    seed.acknowledged_error = rt.acknowledged_error.clone();
                 }
                 fleet.bg_trackers.insert(session_key.clone(), seed);
             }
@@ -4157,13 +4307,33 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     rt.summary.activity.unread_completion = unread;
                     changed = true;
                 }
+                let ack_err = if !unread {
+                    if rt.summary.activity.unread_error {
+                        rt.summary.activity.unread_error = false;
+                        changed = true;
+                    }
+                    rt.acknowledged_error = rt.summary.activity.discreet_error.clone();
+                    Some(rt.acknowledged_error.clone())
+                } else {
+                    None
+                };
                 if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
                     tracker.unread_completion = unread;
+                    if let Some(err) = ack_err {
+                        tracker.unread_error = false;
+                        tracker.acknowledged_error = err;
+                    }
                 }
                 changed
             };
             if changed {
                 inner.emit_sessions_updated().await;
+            }
+            if !unread {
+                if let Some(handler) = inner.on_clear_session_notifications.clone() {
+                    let key = session_key.clone();
+                    let _ = tokio::task::spawn_blocking(move || handler(key)).await;
+                }
             }
             encode(json!({ "applied": true, "unread": unread }))
         }
@@ -5376,6 +5546,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         }
         BridgeRequest::ShowDesktopNotification {
             title,
+            subtitle,
             body,
             session_key,
             sound,
@@ -5384,6 +5555,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             let delivered_native = if let Some(handler) = inner.on_desktop_notification.clone() {
                 let req = DesktopNotificationRequest {
                     title,
+                    subtitle,
                     body,
                     session_key,
                     sound,
@@ -5396,6 +5568,49 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 false
             };
             encode(ShowDesktopNotificationResponse { delivered_native })
+        }
+        BridgeRequest::ClearSessionNotifications { session_key } => {
+            let changed = {
+                let mut fleet = inner.fleet.lock().await;
+                let mut changed = false;
+                let ack_err = if let Some(rt) = fleet.sessions.get_mut(&session_key) {
+                    if rt.summary.activity.unread_error {
+                        rt.summary.activity.unread_error = false;
+                        changed = true;
+                    }
+                    rt.acknowledged_error = rt.summary.activity.discreet_error.clone();
+                    Some(rt.acknowledged_error.clone())
+                } else {
+                    None
+                };
+                if let Some(err) = ack_err {
+                    if let Some(tracker) = fleet.bg_trackers.get_mut(&session_key) {
+                        tracker.unread_error = false;
+                        tracker.acknowledged_error = err;
+                    }
+                }
+                changed
+            };
+            if changed {
+                inner.emit_sessions_updated().await;
+            }
+            if let Some(handler) = inner.on_clear_session_notifications.clone() {
+                let key = session_key.clone();
+                let _ = tokio::task::spawn_blocking(move || handler(key)).await;
+            }
+            encode(ClearSessionNotificationsResponse { cleared: true })
+        }
+        BridgeRequest::PreviewNotificationSound { sound } => {
+            let played = if sound.trim().eq_ignore_ascii_case("none") {
+                false
+            } else if let Some(handler) = inner.on_preview_notification_sound.clone() {
+                tokio::task::spawn_blocking(move || handler(sound))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            encode(PreviewNotificationSoundResponse { played })
         }
     }
 }
@@ -7825,7 +8040,7 @@ mod tests {
 
     #[test]
     fn badge_count_counts_waiting_and_unread_deduplicated_per_session() {
-        let make_session = |key: &str, waiting: bool, unread: bool| SessionSummary {
+        let make_session = |key: &str, waiting: bool, unread: bool, unread_error: bool| SessionSummary {
             session_key: key.to_string(),
             host_id: "local".to_string(),
             remote_host_label: None,
@@ -7835,6 +8050,7 @@ mod tests {
             title: key.to_string(),
             starred: false,
             started_at: None,
+            last_active_at_ms: None,
             latest_fyi: None,
             lifecycle: SessionLifecycleState::Live,
             activity: SessionActivitySummary {
@@ -7847,7 +8063,8 @@ mod tests {
                     summary: None,
                 }),
                 unread_completion: unread,
-                discreet_error: None,
+                unread_error,
+                discreet_error: unread_error.then(|| "Turn failed".to_string()),
             },
             warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
             archive_risk: ArchiveRiskSummary {
@@ -7856,14 +8073,125 @@ mod tests {
             },
         };
 
+        let mut viewed_error = make_session("local:viewed-err", false, false, false);
+        viewed_error.activity.discreet_error = Some("Already viewed failure".to_string());
+
         let sessions = vec![
-            make_session("local:idle", false, false),
-            make_session("local:waiting", true, false),
-            make_session("local:unread", false, true),
-            make_session("local:both", true, true),
+            make_session("local:idle", false, false, false),
+            make_session("local:waiting", true, false, false),
+            make_session("local:unread", false, true, false),
+            make_session("local:both", true, true, false),
+            make_session("local:unviewed-err", false, false, true),
+            make_session("local:all-three", true, true, true),
+            viewed_error,
         ];
-        assert_eq!(compute_attention_badge_count(&sessions), 3);
+        assert_eq!(compute_attention_badge_count(&sessions), 5);
         assert_eq!(compute_attention_badge_count(&[]), 0);
+    }
+
+    #[tokio::test]
+    async fn clear_session_notifications_clears_unviewed_error_and_updates_badge() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-core-clear-err-badge-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+        let cleared_keys = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let cleared_cb = Arc::clone(&cleared_keys);
+        let options = CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            on_clear_session_notifications: Some(Arc::new(move |key: String| {
+                cleared_cb.lock().expect("lock").push(key);
+            })),
+            ..Default::default()
+        };
+        let core = Core::with_options(options).await.expect("core init");
+
+        let mut summary = SessionSummary {
+            session_key: "local:err-1".to_string(),
+            host_id: "local".to_string(),
+            remote_host_label: None,
+            session_id: "err-1".to_string(),
+            project_path: "/tmp/p".to_string(),
+            project_name: "p".to_string(),
+            title: "Broken build".to_string(),
+            starred: false,
+            started_at: Some("2026-12-20T10:00:00Z".to_string()),
+            last_active_at_ms: Some(1_797_760_800_000),
+            latest_fyi: None,
+            lifecycle: SessionLifecycleState::Live,
+            activity: SessionActivitySummary {
+                turn_in_flight: false,
+                active_job_count: 0,
+                active_service_count: 0,
+                waiting_interrogative: None,
+                unread_completion: false,
+                unread_error: false,
+                discreet_error: None,
+            },
+            warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
+            archive_risk: empty_risk(),
+        };
+        {
+            let mut fleet = core.inner.fleet.lock().await;
+            fleet.order.push("local:err-1".to_string());
+            fleet.sessions.insert(
+                "local:err-1".to_string(),
+                SessionRuntime {
+                    summary: summary.clone(),
+                    session_dir: None,
+                    record: None,
+                    token: None,
+                    ssh_alias: None,
+                    artifacts: Vec::new(),
+                    acknowledged_error: None,
+                },
+            );
+        }
+
+        // Transitioning into an error sets unread_error=true and bumps badge to 1.
+        summary.activity.discreet_error = Some("Turn failed".to_string());
+        summary.last_active_at_ms = Some(1_797_760_900_000);
+        assert!(update_runtime_summary(&core.inner, "local:err-1", summary.clone()).await);
+        core.inner.emit_sessions_updated().await;
+        assert_eq!(core.current_attention_badge_count(), 1);
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get("local:err-1").expect("runtime");
+            assert!(rt.summary.activity.unread_error);
+            assert_eq!(rt.summary.last_active_at_ms, Some(1_797_760_900_000));
+        }
+
+        // Focusing/clearing notifications clears unread_error and drops badge to 0.
+        let resp = core
+            .rpc(json!({
+                "type": "clear_session_notifications",
+                "session_key": "local:err-1"
+            }))
+            .await;
+        assert_eq!(resp["ok"], json!(true));
+        assert_eq!(core.current_attention_badge_count(), 0);
+        assert_eq!(
+            *cleared_keys.lock().expect("lock"),
+            vec!["local:err-1".to_string()]
+        );
+
+        // Re-reporting the same error does not re-increment the badge.
+        assert!(!update_runtime_summary(&core.inner, "local:err-1", summary.clone()).await);
+        assert_eq!(core.current_attention_badge_count(), 0);
+
+        // Older last_active_at_ms does not regress the stored max timestamp.
+        let mut older = summary;
+        older.last_active_at_ms = Some(1_797_760_100_000);
+        assert!(!update_runtime_summary(&core.inner, "local:err-1", older).await);
+        {
+            let fleet = core.inner.fleet.lock().await;
+            let rt = fleet.sessions.get("local:err-1").expect("runtime");
+            assert_eq!(rt.summary.last_active_at_ms, Some(1_797_760_900_000));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
@@ -7906,6 +8234,7 @@ mod tests {
                 title: "s1".to_string(),
                 starred: false,
                 started_at: None,
+                last_active_at_ms: None,
                 latest_fyi: None,
                 lifecycle: SessionLifecycleState::Live,
                 activity: SessionActivitySummary {
@@ -7918,6 +8247,7 @@ mod tests {
                         summary: None,
                     }),
                     unread_completion: false,
+                    unread_error: false,
                     discreet_error: None,
                 },
                 warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
@@ -7936,6 +8266,7 @@ mod tests {
                 title: "s2".to_string(),
                 starred: false,
                 started_at: None,
+                last_active_at_ms: None,
                 latest_fyi: None,
                 lifecycle: SessionLifecycleState::Live,
                 activity: SessionActivitySummary {
@@ -7944,6 +8275,7 @@ mod tests {
                     active_service_count: 0,
                     waiting_interrogative: None,
                     unread_completion: true,
+                    unread_error: false,
                     discreet_error: None,
                 },
                 warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
@@ -8538,6 +8870,7 @@ mod tests {
                 title: "Test".to_string(),
                 starred: false,
                 started_at: None,
+                last_active_at_ms: None,
                 latest_fyi: None,
                 lifecycle: SessionLifecycleState::Live,
                 activity: empty_activity(),
@@ -8549,6 +8882,7 @@ mod tests {
             token: None,
             ssh_alias: None,
             artifacts: Vec::new(),
+            acknowledged_error: None,
         };
 
         let resolved =
