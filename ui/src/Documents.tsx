@@ -340,6 +340,104 @@ export function getDirtyFilesForSession(sessionKey: string): string[] {
   return [...names];
 }
 
+export interface DirtyBufferSummary {
+  key: string;
+  sessionKey: string;
+  paneId: string;
+  relPath: string;
+  title: string;
+}
+
+export function getAllDirtyBuffers(): DirtyBufferSummary[] {
+  const seen = new Map<string, DirtyBufferSummary>();
+  for (const [key, entry] of Object.entries(fileBuffers())) {
+    if (!entry.dirty && !entry.conflict) continue;
+    const sep = key.indexOf("\0");
+    if (sep <= 0) continue;
+    const sessionKey = key.slice(0, sep);
+    const paneId = key.slice(sep + 1);
+    const relPath = entry.relPath || paneId.replace(/^fs:/, "");
+    seen.set(key, {
+      key,
+      sessionKey,
+      paneId,
+      relPath,
+      title: relPath.split("/").at(-1) || relPath,
+    });
+  }
+  for (const [key, dirty] of Object.entries(dirtyFiles())) {
+    if (!dirty || seen.has(key)) continue;
+    const sep = key.indexOf("\0");
+    const sessionKey = sep > 0 ? key.slice(0, sep) : "";
+    const paneId = sep > 0 ? key.slice(sep + 1) : key;
+    const relPath = paneId.replace(/^fs:/, "");
+    seen.set(key, {
+      key,
+      sessionKey,
+      paneId,
+      relPath,
+      title: relPath.split("/").at(-1) || relPath,
+    });
+  }
+  return [...seen.values()];
+}
+
+export function hasAnyDirtyBuffers(): boolean {
+  for (const entry of Object.values(fileBuffers())) {
+    if (entry.dirty || !!entry.conflict) return true;
+  }
+  for (const dirty of Object.values(dirtyFiles())) {
+    if (dirty) return true;
+  }
+  return false;
+}
+
+export async function saveAllDirtyBuffers(): Promise<{
+  saved: number;
+  failed: Array<{
+    sessionKey: string;
+    paneId: string;
+    title: string;
+    reason: "conflict" | "error";
+  }>;
+}> {
+  const dirty = getAllDirtyBuffers();
+  let saved = 0;
+  const failed: Array<{
+    sessionKey: string;
+    paneId: string;
+    title: string;
+    reason: "conflict" | "error";
+  }> = [];
+  for (const item of dirty) {
+    if (!item.sessionKey) {
+      setFileDirty(item.key, false);
+      saved += 1;
+      continue;
+    }
+    const outcome = await saveFileBuffer(item.sessionKey, item.paneId);
+    if (outcome === "saved") {
+      saved += 1;
+    } else {
+      failed.push({
+        sessionKey: item.sessionKey,
+        paneId: item.paneId,
+        title: item.title,
+        reason: outcome,
+      });
+    }
+  }
+  return { saved, failed };
+}
+
+export function discardAllDirtyBuffers(): void {
+  setFileBuffers({});
+  setDirtyFiles({});
+  setSavingFiles({});
+  activeSaves.clear();
+  pendingWrites.clear();
+}
+
 export function clearFileBuffer(sessionKey: string, paneId: string): void {
   const key = fileStateKey(sessionKey, paneId);
   setFileBuffers((prev) => {

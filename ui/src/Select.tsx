@@ -134,6 +134,31 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
       closeMenu(false);
     };
 
+    const TYPEAHEAD_RESET_MS = 500;
+    let typeaheadBuf = "";
+    let typeaheadTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearTypeahead = () => {
+      typeaheadBuf = "";
+      if (typeaheadTimer !== undefined) {
+        clearTimeout(typeaheadTimer);
+        typeaheadTimer = undefined;
+      }
+    };
+
+    const findTypeaheadMatch = (query: string, startFrom: number): number => {
+      const opts = p.options;
+      if (opts.length === 0) return -1;
+      for (let i = 0; i < opts.length; i += 1) {
+        const idx = (startFrom + i) % opts.length;
+        const opt = opts[idx];
+        if (!opt || opt.disabled) continue;
+        if (opt.label.trim().toLowerCase().startsWith(query)) {
+          return idx;
+        }
+      }
+      return -1;
+    };
+
     const onKeyDown = (ev: KeyboardEvent) => {
       if (getTopModalId() !== ownerModalId()) {
         return;
@@ -149,6 +174,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         return;
       }
       if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        clearTypeahead();
         ev.preventDefault();
         ev.stopPropagation();
         const dir: 1 | -1 = ev.key === "ArrowDown" ? 1 : -1;
@@ -162,6 +188,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         return;
       }
       if (ev.key === "Home" || ev.key === "End") {
+        clearTypeahead();
         ev.preventDefault();
         ev.stopPropagation();
         const next =
@@ -176,11 +203,53 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         }
         return;
       }
-      if (ev.key === "Enter" || ev.key === " ") {
+      if (ev.key === "Enter" || (ev.key === " " && typeaheadBuf === "")) {
+        clearTypeahead();
         ev.preventDefault();
         ev.stopPropagation();
         const opt = p.options[activeIdx()];
         if (opt && !opt.disabled) selectOption(opt);
+        return;
+      }
+      if (
+        ev.key.length === 1 &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.altKey
+      ) {
+        const ch = ev.key.toLowerCase();
+        if (typeaheadTimer !== undefined) clearTimeout(typeaheadTimer);
+        typeaheadTimer = setTimeout(() => {
+          typeaheadBuf = "";
+          typeaheadTimer = undefined;
+        }, TYPEAHEAD_RESET_MS);
+        const nextBuf = typeaheadBuf + ch;
+        typeaheadBuf = nextBuf;
+
+        let match = -1;
+        if (nextBuf.length === 1) {
+          match = findTypeaheadMatch(
+            nextBuf,
+            (activeIdx() + 1) % Math.max(1, p.options.length),
+          );
+        } else {
+          match = findTypeaheadMatch(nextBuf, Math.max(0, activeIdx()));
+          if (match < 0 && [...nextBuf].every((c) => c === ch)) {
+            typeaheadBuf = ch;
+            match = findTypeaheadMatch(
+              ch,
+              (activeIdx() + 1) % Math.max(1, p.options.length),
+            );
+          }
+        }
+        if (match >= 0) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setActiveIdx(match);
+          menuEl
+            ?.querySelector<HTMLElement>(`[data-select-idx="${match}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+        }
       }
     };
 
@@ -192,6 +261,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
     };
 
     const onResize = () => computePosition();
+    const onWindowBlur = () => closeMenu(false);
 
     const ownerId = ownerModalId();
     const unregisterPopover = ownerId
@@ -205,14 +275,17 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onResize);
+    window.addEventListener("blur", onWindowBlur);
 
     onCleanup(() => {
+      clearTypeahead();
       unregisterPopover?.();
       cancelAnimationFrame(rafId);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("blur", onWindowBlur);
     });
   });
 

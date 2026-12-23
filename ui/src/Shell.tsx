@@ -79,6 +79,7 @@ import {
   registerCommandHandlers,
   executeCommand,
   dispatchCommandKey,
+  dispatchMouseNav,
   isBuiltInCommand,
   isEditableEditingKey,
   isEditableTarget,
@@ -107,7 +108,14 @@ import {
   formatExactTime,
 } from "./model";
 import { hasUnsentDraft, type DraftPayload } from "./drafts";
-import { clearSessionFileBuffers, getDirtyFilesForSession } from "./Documents";
+import {
+  clearSessionFileBuffers,
+  discardAllDirtyBuffers,
+  getAllDirtyBuffers,
+  getDirtyFilesForSession,
+  hasAnyDirtyBuffers,
+  saveAllDirtyBuffers,
+} from "./Documents";
 import { Workbench, type StripActions } from "./Workbench";
 import { CommandPalette, type PaletteExtraAction } from "./CommandPalette";
 import { requestTranscriptJump } from "./Transcript";
@@ -622,6 +630,9 @@ export function Shell(p: {
       ids: string[];
       confirmIds: Set<string>;
     }>(),
+    [quitPrompt, setQuitPrompt] = createSignal(false),
+    [quitBusy, setQuitBusy] = createSignal(false),
+    [quitError, setQuitError] = createSignal(""),
     [selected, setSelected] = createSignal<string[]>([]),
     [anchor, setAnchor] = createSignal(""),
     [ctxMenu, setCtxMenu] = createSignal<{
@@ -3330,6 +3341,15 @@ export function Shell(p: {
       }
     }
   }
+  let lastReportedDirtyCount = -1;
+  let allowUnloadWithoutPrompt = false;
+  let quitSaveBtnEl: HTMLButtonElement | undefined;
+  createEffect(() => {
+    const count = getAllDirtyBuffers().length;
+    if (count === lastReportedDirtyCount) return;
+    lastReportedDirtyCount = count;
+    void c.setDirtyBufferCount?.(count).catch(() => {});
+  });
   let lastScrolledActiveId = "";
   createEffect(() => {
     const activeId = current()?.id;
@@ -3422,6 +3442,16 @@ export function Shell(p: {
       go(targetId);
     });
     c.onMenuAction?.((action) => {
+      if (action === "requestQuit") {
+        if (hasAnyDirtyBuffers()) {
+          setQuitError("");
+          setQuitPrompt(true);
+        } else {
+          allowUnloadWithoutPrompt = true;
+          void c.confirmQuit?.().catch(() => {});
+        }
+        return;
+      }
       if (
         isRecordingShortcut() ||
         hasOpenModal() ||
@@ -3606,12 +3636,49 @@ export function Shell(p: {
     const onWindowResize = () => {
       setViewportWidth(window.innerWidth);
     };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (allowUnloadWithoutPrompt || !hasAnyDirtyBuffers()) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    const onGlobalContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target;
+      const inEditable =
+        target instanceof Element &&
+        Boolean(
+          target.closest(
+            'textarea, [contenteditable]:not([contenteditable="false"]), .cm-content, input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="reset"])',
+          ),
+        );
+      const sel = window.getSelection();
+      const hasSelection = Boolean(
+        sel && !sel.isCollapsed && sel.toString().length > 0,
+      );
+      if (!inEditable && !hasSelection) {
+        e.preventDefault();
+      }
+    };
+    const onMouseNavDown = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      if (hasOpenModal() || isRecordingShortcut()) return;
+      dispatchMouseNav(e, commandContext());
+    };
+    const onMouseNavAux = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+      }
+    };
     window.addEventListener("keydown", key);
     window.addEventListener("blur", blur);
     window.addEventListener("resize", onWindowResize);
     window.addEventListener("focus", onWindowFocusOrVisible);
     document.addEventListener("visibilitychange", onWindowFocusOrVisible);
     window.addEventListener("pointerdown", closeMenu);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("contextmenu", onGlobalContextMenu);
+    window.addEventListener("mousedown", onMouseNavDown);
+    window.addEventListener("auxclick", onMouseNavAux);
     window.addEventListener("pt-open-project-picker", openPickerEvent);
     window.addEventListener("pt-ui-command", onUiCommand);
     onCleanup(() => {
@@ -3619,6 +3686,10 @@ export function Shell(p: {
       window.removeEventListener("resize", onWindowResize);
       window.removeEventListener("focus", onWindowFocusOrVisible);
       document.removeEventListener("visibilitychange", onWindowFocusOrVisible);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("contextmenu", onGlobalContextMenu);
+      window.removeEventListener("mousedown", onMouseNavDown);
+      window.removeEventListener("auxclick", onMouseNavAux);
       window.removeEventListener("pt-open-project-picker", openPickerEvent);
       window.removeEventListener("pt-ui-command", onUiCommand);
     });
@@ -5890,6 +5961,112 @@ export function Shell(p: {
             />
           );
         }}
+      </Show>
+      <Show when={quitPrompt()}>
+        {(() => {
+          const dirtyList = () => getAllDirtyBuffers();
+          const summary = () => {
+            const list = dirtyList();
+            if (list.length === 0) return "No unsaved changes remain.";
+            if (list.length === 1) {
+              return `You have unsaved changes in ${list[0].title}.`;
+            }
+            const preview = list
+              .slice(0, 3)
+              .map((item) => item.title)
+              .join(", ");
+            const more = list.length > 3 ? ` and ${list.length - 3} more` : "";
+            return `You have ${list.length} unsaved files: ${preview}${more}.`;
+          };
+          const handleSaveAllAndQuit = async () => {
+            if (quitBusy()) return;
+            setQuitBusy(true);
+            setQuitError("");
+            try {
+              const result = await saveAllDirtyBuffers();
+              if (result.failed.length > 0) {
+                const names = result.failed.map((f) => f.title).join(", ");
+                setQuitError(
+                  `Could not save ${names}. Cancel to resolve conflicts or discard changes.`,
+                );
+                return;
+              }
+              allowUnloadWithoutPrompt = true;
+              setQuitPrompt(false);
+              void c.confirmQuit?.().catch(() => {});
+            } finally {
+              setQuitBusy(false);
+            }
+          };
+          const handleDiscardAndQuit = () => {
+            if (quitBusy()) return;
+            discardAllDirtyBuffers();
+            allowUnloadWithoutPrompt = true;
+            setQuitPrompt(false);
+            void c.confirmQuit?.().catch(() => {});
+          };
+          return (
+            <Modal
+              mount={shellEl}
+              backdropClass="overlay"
+              dialogClass="modal"
+              ariaLabel="Unsaved changes"
+              initialFocus={() => quitSaveBtnEl}
+              onClose={() => {
+                if (!quitBusy()) {
+                  setQuitError("");
+                  setQuitPrompt(false);
+                }
+              }}
+            >
+              <div data-quit-confirm-modal style={{ padding: "18px 20px", "max-width": "440px" }}>
+                <h2 style={{ margin: "0 0 8px", "font-size": "15px" }}>
+                  Unsaved changes
+                </h2>
+                <p class="muted" style={{ margin: "0 0 14px", "line-height": "1.45" }}>
+                  {summary()}
+                </p>
+                <Show when={quitError()}>
+                  <p class="error" role="alert" style={{ margin: "0 0 12px" }}>
+                    {quitError()}
+                  </p>
+                </Show>
+                <div class="row" style={{ "justify-content": "flex-end", gap: "8px" }}>
+                  <button
+                    type="button"
+                    data-quit-cancel
+                    disabled={quitBusy()}
+                    onClick={() => {
+                      setQuitError("");
+                      setQuitPrompt(false);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    class="danger"
+                    data-quit-discard
+                    disabled={quitBusy()}
+                    onClick={handleDiscardAndQuit}
+                  >
+                    Discard &amp; quit
+                  </button>
+                  <button
+                    ref={quitSaveBtnEl}
+                    type="button"
+                    class="primary"
+                    data-quit-save
+                    disabled={quitBusy()}
+                    onClick={() => void handleSaveAllAndQuit()}
+                  >
+                    {quitBusy() ? "Saving…" : "Save all & quit"}
+                  </button>
+                </div>
+              </div>
+            </Modal>
+          );
+        })()}
       </Show>
       <TooltipHost mount={() => shellEl} />
     </div>

@@ -6,7 +6,6 @@ mod macos_notifications;
 use pt_core::{Core, CoreOptions, StreamFrame};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{OnceLock, Weak};
@@ -513,7 +512,6 @@ fn apply_badge_count<R: tauri::Runtime>(
     window.set_badge_count(badge).is_ok()
 }
 
-#[cfg(target_os = "macos")]
 fn focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -523,6 +521,22 @@ fn focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             let _ = win.set_focus();
         }
     });
+}
+
+fn dispatch_menu_event<F>(id: &str, core: Option<&Core>, focus_window: F)
+where
+    F: FnOnce(),
+{
+    if let Some(action) = menu_action_for_id(id) {
+        focus_window();
+        if let Some(core) = core {
+            core.trigger_menu_action(action);
+        }
+    }
+}
+
+fn should_intercept_exit_request(is_quitting: bool, dirty_buffer_count: usize) -> bool {
+    !is_quitting && dirty_buffer_count > 0
 }
 
 #[cfg(target_os = "macos")]
@@ -542,19 +556,16 @@ fn main() {
     if let Some(code) = pt_core::maybe_run_env_probe_cli() {
         std::process::exit(code);
     }
-    #[cfg(target_os = "macos")]
     let is_quitting = Arc::new(AtomicBool::new(false));
-    #[cfg(target_os = "macos")]
     let is_quitting_for_setup = Arc::clone(&is_quitting);
 
     tauri::Builder::default()
         .menu(build_app_menu)
         .on_menu_event(|app, event| {
-            if let Some(action) = menu_action_for_id(event.id().as_ref()) {
-                if let Some(core) = app.try_state::<Arc<Core>>() {
-                    core.trigger_menu_action(action);
-                }
-            }
+            let core = app.try_state::<Arc<Core>>();
+            dispatch_menu_event(event.id().as_ref(), core.as_deref().map(Arc::as_ref), || {
+                focus_main_window(app);
+            });
         })
         .invoke_handler(tauri::generate_handler![
             pt_rpc,
@@ -563,6 +574,14 @@ fn main() {
         ])
         .setup(move |app| {
             let mut options = CoreOptions::default();
+            {
+                let quit_handle = app.handle().clone();
+                let quitting_flag = Arc::clone(&is_quitting_for_setup);
+                options.on_confirm_quit = Some(Arc::new(move || {
+                    quitting_flag.store(true, Ordering::SeqCst);
+                    quit_handle.exit(0);
+                }));
+            }
             #[cfg(target_os = "macos")]
             let core_slot: Arc<OnceLock<Weak<Core>>> = Arc::new(OnceLock::new());
             #[cfg(target_os = "macos")]
@@ -685,16 +704,26 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("desktop runtime build failed")
         .run(move |app_handle, event| match event {
-            #[cfg(target_os = "macos")]
-            tauri::RunEvent::ExitRequested { .. } => {
-                is_quitting.store(true, Ordering::SeqCst);
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                let dirty_count = app_handle
+                    .try_state::<Arc<Core>>()
+                    .map(|core| core.dirty_buffer_count())
+                    .unwrap_or(0);
+                if should_intercept_exit_request(is_quitting.load(Ordering::SeqCst), dirty_count) {
+                    api.prevent_exit();
+                    focus_main_window(app_handle);
+                    if let Some(core) = app_handle.try_state::<Arc<Core>>() {
+                        core.trigger_menu_action("requestQuit");
+                    }
+                } else {
+                    is_quitting.store(true, Ordering::SeqCst);
+                }
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {
                 focus_main_window(app_handle);
             }
             tauri::RunEvent::Exit => {
-                #[cfg(target_os = "macos")]
                 is_quitting.store(true, Ordering::SeqCst);
                 if let Some(state) = app_handle.try_state::<Arc<WindowStateStore>>() {
                     if let Some(win) = app_handle.get_webview_window("main") {
@@ -1075,6 +1104,71 @@ mod tests {
             permissions.contains(&"core:window:allow-toggle-maximize"),
             "missing core:window:allow-toggle-maximize permission"
         );
+        assert!(
+            permissions.contains(&"core:window:allow-internal-toggle-maximize"),
+            "missing core:window:allow-internal-toggle-maximize permission"
+        );
+    }
+
+    #[tokio::test]
+    async fn menu_event_focuses_main_window_before_triggering_action() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-menu-focus-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let options = pt_core::CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        };
+        let core = pt_core::Core::with_options(options).await.expect("core init");
+        let mut rx = core.subscribe();
+
+        let focus_calls = Arc::new(AtomicUsize::new(0));
+        let focus_counter = Arc::clone(&focus_calls);
+        super::dispatch_menu_event("newSession", Some(&core), move || {
+            focus_counter.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(focus_calls.load(Ordering::SeqCst), 1);
+
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("menu_action event within timeout")
+            .expect("event payload");
+        let parsed: pt_core::BridgeEvent =
+            serde_json::from_value(raw).expect("valid BridgeEvent");
+        assert_eq!(
+            parsed,
+            pt_core::BridgeEvent::MenuAction {
+                action: "newSession".to_string(),
+            }
+        );
+
+        // Unknown menu IDs must neither focus nor emit.
+        let focus_counter_unknown = Arc::clone(&focus_calls);
+        super::dispatch_menu_event("unknown_item", Some(&core), move || {
+            focus_counter_unknown.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(focus_calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn exit_request_guard_only_intercepts_when_dirty_and_not_quitting() {
+        assert!(!super::should_intercept_exit_request(false, 0));
+        assert!(super::should_intercept_exit_request(false, 1));
+        assert!(super::should_intercept_exit_request(false, 3));
+        assert!(!super::should_intercept_exit_request(true, 1));
+        assert!(!super::should_intercept_exit_request(true, 0));
     }
 
     #[test]

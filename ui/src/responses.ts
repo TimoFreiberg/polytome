@@ -431,6 +431,8 @@ export interface BridgeResponseMap {
   show_desktop_notification: { delivered_native: boolean };
   clear_session_notifications: { cleared: boolean };
   preview_notification_sound: { played: boolean };
+  set_dirty_buffer_count: AckResponse;
+  confirm_quit: AckResponse;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

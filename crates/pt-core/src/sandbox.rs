@@ -82,6 +82,27 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
   };
   parent.postMessage({kind:"pt_sandbox_ready",frame_nonce:nonce},"*",[channel.port2]);
   window.addEventListener("pagehide",()=>{send("pt_sandbox_leaving"); port.close();});
+  // Forward only an explicit allowlist of trusted app navigation/workspace chords and
+  // unhandled Escape to the host SandboxFrame over the existing MessagePort.
+  const primaryOnlyCodes=new Set(["KeyK","KeyW","KeyN","KeyL","KeyP","KeyB","Backslash","KeyJ","Comma","Slash","BracketLeft","BracketRight","Equal","Minus","Digit0","Digit1","Digit2","Digit3","Digit4","Digit5","Digit6","Digit7","Digit8","Digit9"]);
+  const primaryShiftCodes=new Set(["KeyO","KeyB","KeyE","KeyT","KeyA","BracketLeft","BracketRight"]);
+  const primaryAltCodes=new Set(["KeyB"]);
+  function isAllowedShortcut(e){
+    if(e.key==="Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) return true;
+    if(e.ctrlKey && !e.metaKey && !e.altKey && e.code==="Tab") return true;
+    const primary=(e.metaKey?1:0)+(e.ctrlKey?1:0)===1;
+    if(!primary) return false;
+    if(!e.altKey && !e.shiftKey && primaryOnlyCodes.has(e.code)) return true;
+    if(!e.altKey && e.shiftKey && primaryShiftCodes.has(e.code)) return true;
+    if(e.altKey && !e.shiftKey && primaryAltCodes.has(e.code)) return true;
+    return false;
+  }
+  window.addEventListener("keydown",e=>{
+    if(!e.isTrusted || e.repeat || e.isComposing || e.keyCode===229 || e.defaultPrevented) return;
+    if(!isAllowedShortcut(e)) return;
+    if(e.key!=="Escape") e.preventDefault();
+    send("pt_sandbox_keydown",{key:e.key,code:e.code,metaKey:!!e.metaKey,ctrlKey:!!e.ctrlKey,altKey:!!e.altKey,shiftKey:!!e.shiftKey});
+  });
   const reportError=error=>send("pt_sandbox_error",{message:String(error).slice(0,1000)});
   window.addEventListener("error",e=>reportError(e.message));
   window.addEventListener("unhandledrejection",e=>reportError(e.reason));

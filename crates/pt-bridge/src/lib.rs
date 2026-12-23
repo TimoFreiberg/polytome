@@ -1928,6 +1928,10 @@ pub enum BridgeRequest {
     PreviewNotificationSound {
         sound: String,
     },
+    SetDirtyBufferCount {
+        count: usize,
+    },
+    ConfirmQuit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

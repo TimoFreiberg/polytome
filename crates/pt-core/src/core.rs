@@ -83,6 +83,7 @@ pub type DesktopNotificationHandler =
 pub type ClearSessionNotificationsHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type PreviewNotificationSoundHandler = Arc<dyn Fn(String) -> bool + Send + Sync>;
 pub type BadgeCountHandler = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+pub type ConfirmQuitHandler = Arc<dyn Fn() + Send + Sync>;
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Clone)]
@@ -98,6 +99,7 @@ pub struct CoreOptions {
     pub on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
     pub on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
     pub on_badge_count_change: Option<BadgeCountHandler>,
+    pub on_confirm_quit: Option<ConfirmQuitHandler>,
 }
 
 impl std::fmt::Debug for CoreOptions {
@@ -135,6 +137,7 @@ impl std::fmt::Debug for CoreOptions {
                 &self.on_preview_notification_sound.is_some(),
             )
             .field("on_badge_count_change", &self.on_badge_count_change.is_some())
+            .field("on_confirm_quit", &self.on_confirm_quit.is_some())
             .finish()
     }
 }
@@ -153,6 +156,7 @@ impl Default for CoreOptions {
             on_clear_session_notifications: None,
             on_preview_notification_sound: None,
             on_badge_count_change: None,
+            on_confirm_quit: None,
         }
     }
 }
@@ -576,7 +580,9 @@ impl Core {
             on_clear_session_notifications: options.on_clear_session_notifications,
             on_preview_notification_sound: options.on_preview_notification_sound,
             on_badge_count_change: options.on_badge_count_change,
+            on_confirm_quit: options.on_confirm_quit,
             current_badge_count: AtomicUsize::new(0),
+            dirty_buffer_count: AtomicUsize::new(0),
             last_badge_count: StdMutex::new(None),
             sleep_inhibitor: StdMutex::new(SleepInhibitor::new()),
             external_launcher: StdMutex::new(None),
@@ -721,6 +727,11 @@ impl Core {
         });
     }
 
+    /// Returns the number of dirty editor buffers currently reported by the UI.
+    pub fn dirty_buffer_count(&self) -> usize {
+        self.inner.dirty_buffer_count.load(AtomicOrdering::SeqCst)
+    }
+
     pub fn set_external_launcher(&self, launcher: ExternalLauncher) {
         if let Ok(mut slot) = self.inner.external_launcher.lock() {
             *slot = Some(launcher);
@@ -777,7 +788,9 @@ pub(crate) struct Inner {
     on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
     on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
     on_badge_count_change: Option<BadgeCountHandler>,
+    on_confirm_quit: Option<ConfirmQuitHandler>,
     current_badge_count: AtomicUsize,
+    dirty_buffer_count: AtomicUsize,
     last_badge_count: StdMutex<Option<usize>>,
     sleep_inhibitor: StdMutex<SleepInhibitor>,
     external_launcher: StdMutex<Option<ExternalLauncher>>,
@@ -5637,6 +5650,17 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 false
             };
             encode(PreviewNotificationSoundResponse { played })
+        }
+        BridgeRequest::SetDirtyBufferCount { count } => {
+            inner.dirty_buffer_count.store(count, AtomicOrdering::SeqCst);
+            encode(AckResponse::default())
+        }
+        BridgeRequest::ConfirmQuit => {
+            inner.dirty_buffer_count.store(0, AtomicOrdering::SeqCst);
+            if let Some(handler) = inner.on_confirm_quit.clone() {
+                let _ = tokio::task::spawn_blocking(move || handler()).await;
+            }
+            encode(AckResponse::default())
         }
     }
 }

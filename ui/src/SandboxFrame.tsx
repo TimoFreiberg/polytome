@@ -7,6 +7,69 @@ import { fileUriCandidate } from "./links";
 const heights = new Map<string, number>();
 const MAX_EMBED_HEIGHT = 2400;
 
+const SANDBOX_PRIMARY_ONLY_CODES = new Set([
+  "KeyK",
+  "KeyW",
+  "KeyN",
+  "KeyL",
+  "KeyP",
+  "KeyB",
+  "Backslash",
+  "KeyJ",
+  "Comma",
+  "Slash",
+  "BracketLeft",
+  "BracketRight",
+  "Equal",
+  "Minus",
+  "Digit0",
+  "Digit1",
+  "Digit2",
+  "Digit3",
+  "Digit4",
+  "Digit5",
+  "Digit6",
+  "Digit7",
+  "Digit8",
+  "Digit9",
+]);
+const SANDBOX_PRIMARY_SHIFT_CODES = new Set([
+  "KeyO",
+  "KeyB",
+  "KeyE",
+  "KeyT",
+  "KeyA",
+  "BracketLeft",
+  "BracketRight",
+]);
+const SANDBOX_PRIMARY_ALT_CODES = new Set(["KeyB"]);
+
+function isAllowedSandboxShortcut(d: Record<string, unknown>): boolean {
+  if (typeof d.key !== "string" || typeof d.code !== "string") return false;
+  const metaKey = d.metaKey === true;
+  const ctrlKey = d.ctrlKey === true;
+  const altKey = d.altKey === true;
+  const shiftKey = d.shiftKey === true;
+  if (d.key === "Escape" && !metaKey && !ctrlKey && !altKey && !shiftKey) {
+    return true;
+  }
+  if (ctrlKey && !metaKey && !altKey && d.code === "Tab") {
+    return true;
+  }
+  const primary = (metaKey ? 1 : 0) + (ctrlKey ? 1 : 0) === 1;
+  if (!primary) return false;
+  if (!altKey && !shiftKey && SANDBOX_PRIMARY_ONLY_CODES.has(d.code)) {
+    return true;
+  }
+  if (!altKey && shiftKey && SANDBOX_PRIMARY_SHIFT_CODES.has(d.code)) {
+    return true;
+  }
+  if (altKey && !shiftKey && SANDBOX_PRIMARY_ALT_CODES.has(d.code)) {
+    return true;
+  }
+  return false;
+}
+
 function externalLink(href: unknown) {
   if (!navigator.userActivation?.isActive || typeof href !== "string" || !URL.canParse(href)) return;
   const url = new URL(href);
@@ -167,6 +230,26 @@ export function SandboxFrame(p: {
               detail: { frame, data: d },
             }),
           );
+          break;
+        case "pt_sandbox_keydown":
+          if (isAllowedSandboxShortcut(d)) {
+            if (document.activeElement === frame) {
+              frame.blur();
+            }
+            window.dispatchEvent(
+              new KeyboardEvent("keydown", {
+                key: d.key,
+                code: d.code,
+                metaKey: d.metaKey === true,
+                ctrlKey: d.ctrlKey === true,
+                altKey: d.altKey === true,
+                shiftKey: d.shiftKey === true,
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          }
+          break;
       }
     };
     const message = (e: MessageEvent) => {

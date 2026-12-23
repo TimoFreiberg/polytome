@@ -980,6 +980,26 @@ export function keyAction(event: KeyboardEvent): Action | undefined {
   return matched.id;
 }
 
+export function mouseNavAction(
+  event: MouseEvent,
+): "back" | "forward" | undefined {
+  if (event.button === 3) return "back";
+  if (event.button === 4) return "forward";
+  return undefined;
+}
+
+export function dispatchMouseNav(
+  event: MouseEvent,
+  ctx: CommandContext,
+): boolean {
+  if (event.defaultPrevented || ctx.modalOpen) return false;
+  const action = mouseNavAction(event);
+  if (!action) return false;
+  if (!executeCommand(action, ctx)) return false;
+  event.preventDefault();
+  return true;
+}
+
 export function dispatchCommandKey(
   event: KeyboardEvent,
   ctx: CommandContext,

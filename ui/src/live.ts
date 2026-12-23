@@ -1961,6 +1961,12 @@ export async function live(): Promise<Live> {
     previewNotificationSound: async (sound) => {
       await call({ type: "preview_notification_sound", sound });
     },
+    setDirtyBufferCount: async (count) => {
+      await call({ type: "set_dirty_buffer_count", count });
+    },
+    confirmQuit: async () => {
+      await call({ type: "confirm_quit" });
+    },
     view: (id) => {
       if (id.startsWith("new:")) {
         const d = drafts().find((x) => x.id === id);

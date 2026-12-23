@@ -1152,6 +1152,13 @@ export type BridgeRequest =
   | {
       type: "preview_notification_sound";
       sound: string;
+    }
+  | {
+      type: "set_dirty_buffer_count";
+      count: number;
+    }
+  | {
+      type: "confirm_quit";
     };
 
 export type BridgeEvent =

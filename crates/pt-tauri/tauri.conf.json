@@ -28,7 +28,8 @@
           "core:event:allow-listen",
           "core:event:allow-unlisten",
           "core:window:allow-start-dragging",
-          "core:window:allow-toggle-maximize"
+          "core:window:allow-toggle-maximize",
+          "core:window:allow-internal-toggle-maximize"
         ]
       }],
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-src http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'"

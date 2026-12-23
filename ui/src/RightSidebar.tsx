@@ -467,10 +467,42 @@ export function RightSidebar(p: {
     });
   });
   let tabsEl: HTMLDivElement | undefined;
-  let tabbarDblClickArmed = false;
+  let dirtySaveBtnEl: HTMLButtonElement | undefined;
   let stopTabDrag: (() => void) | undefined;
   let suppressTabClick = false;
   const mountedAt = performance.now();
+
+  createEffect(() => {
+    const pending = p.pendingCloseTab;
+    if (!pending) return;
+    const prevFocus =
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement !== document.body
+        ? document.activeElement
+        : null;
+    queueMicrotask(() => {
+      if (p.pendingCloseTab?.id === pending.id) {
+        dirtySaveBtnEl?.focus({ preventScroll: true });
+      }
+    });
+    onCleanup(() => {
+      if (
+        prevFocus &&
+        prevFocus.isConnected &&
+        !prevFocus.closest("[hidden], [inert]")
+      ) {
+        queueMicrotask(() => {
+          if (
+            !p.pendingCloseTab &&
+            prevFocus.isConnected &&
+            !prevFocus.closest("[hidden], [inert]")
+          ) {
+            prevFocus.focus({ preventScroll: true });
+          }
+        });
+      }
+    });
+  });
 
   const [draggingTabId, setDraggingTabId] = createSignal<string | null>(null);
   const [dropIndicator, setDropIndicator] = createSignal<{
@@ -674,33 +706,10 @@ export function RightSidebar(p: {
       data-layout={p.layout}
       aria-label="Right sidebar"
     >
-      <div
-        class="rs-tabbar"
-        data-tauri-drag-region
-        onMouseDown={(e) => {
-          const onControl =
-            e.target instanceof Element &&
-            !!e.target.closest("button, input, a, select");
-          if (e.detail <= 1) {
-            tabbarDblClickArmed = !onControl;
-          }
-        }}
-        onDblClick={(e) => {
-          const armed = tabbarDblClickArmed;
-          tabbarDblClickArmed = false;
-          if (!armed || p.narrow || performance.now() - mountedAt < 600) return;
-          if (
-            e.target instanceof Element &&
-            e.target.closest("button, input, a, select")
-          ) {
-            return;
-          }
-          e.preventDefault();
-          p.onToggleZoom();
-        }}
-      >
+      <div class="rs-tabbar" data-tauri-drag-region>
         <div
           class="rs-tabs"
+          data-tauri-drag-region
           role="tablist"
           aria-label="Open tabs"
           classList={{
@@ -820,7 +829,12 @@ export function RightSidebar(p: {
                     }}
                     onDblClick={(e) => {
                       e.stopPropagation();
-                      if (tab.preview) p.onPinTab(tab.id);
+                      if (tab.preview) {
+                        p.onPinTab(tab.id);
+                      } else if (!p.narrow && performance.now() - mountedAt >= 600) {
+                        e.preventDefault();
+                        p.onToggleZoom();
+                      }
                     }}
                   >
                     <Icon />
@@ -902,6 +916,7 @@ export function RightSidebar(p: {
             </span>
             <span class="muted">·</span>
             <button
+              ref={dirtySaveBtnEl}
               type="button"
               class="file-external-btn primary"
               data-dirty-close-save

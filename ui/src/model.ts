@@ -113,6 +113,8 @@ export interface Client {
   setUnread?: (id: string, unread: boolean) => Promise<void>;
   clearSessionNotifications?: (id: string) => Promise<void>;
   previewNotificationSound?: (sound: NotificationSound) => Promise<void>;
+  setDirtyBufferCount?: (count: number) => Promise<void>;
+  confirmQuit?: () => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;
   reloadDaemon?: (id: string) => Promise<void>;
   checkLocalPath?: (path: string) => Promise<boolean>;
