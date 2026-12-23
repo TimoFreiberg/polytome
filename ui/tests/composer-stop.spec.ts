@@ -690,3 +690,65 @@ test("queue recovery reads live mounted editor when localStorage persistence fai
   await page.locator("[data-restore-stashed-draft]").click();
   await expect(page.locator("[data-composer]")).toHaveText("Unsaved live editor draft");
 });
+
+test("Escape inside right sidebar, left sidebar, CodeMirror contenteditable, diff-comment-form, rewind-confirm, or reload-status popover never aborts a running turn", async ({
+  page,
+}) => {
+  const { callsOf } = await setupStopHarness(page, {
+    initialTurnState: "in_progress",
+  });
+  await expect(page.locator("[data-composer]")).toBeVisible();
+
+  // 1. Left sidebar focus
+  const sidebarBtn = page.locator("aside.sidebar button").first();
+  await expect(sidebarBtn).toBeVisible();
+  await sidebarBtn.focus();
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(80);
+  expect(callsOf("cancel_turn")).toHaveLength(0);
+
+  // 2. Synthetic guarded surfaces (right sidebar, non-composer contenteditable / CodeMirror,
+  //    diff-comment-form, rewind-confirm, reload-status popover)
+  const guardCases = [
+    { attr: "data-right-sidebar", cls: "", ce: false },
+    { attr: "", cls: "cm-content", ce: true },
+    { attr: "", cls: "diff-comment-form", ce: false },
+    { attr: "", cls: "rewind-confirm", ce: false },
+    { attr: "data-reload-status-popover", cls: "", ce: false },
+  ];
+
+  for (const gc of guardCases) {
+    await page.evaluate(({ attr, cls, ce }) => {
+      const container = document.createElement("div");
+      container.id = "pt-escape-guard-test";
+      if (attr) container.setAttribute(attr, "");
+      if (cls) container.className = cls;
+      if (ce) {
+        container.setAttribute("contenteditable", "true");
+        container.tabIndex = 0;
+        document.body.appendChild(container);
+        container.focus();
+      } else {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "Guard Target";
+        container.appendChild(btn);
+        document.body.appendChild(container);
+        btn.focus();
+      }
+    }, gc);
+
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(50);
+    expect(callsOf("cancel_turn")).toHaveLength(0);
+
+    await page.evaluate(() => {
+      document.getElementById("pt-escape-guard-test")?.remove();
+    });
+  }
+
+  // 3. Sanity check: Escape in the composer itself DOES cancel the running turn.
+  await page.locator("[data-composer]").focus();
+  await page.keyboard.press("Escape");
+  await expect.poll(() => callsOf("cancel_turn").length).toBe(1);
+});

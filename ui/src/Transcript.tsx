@@ -2924,10 +2924,12 @@ export function Transcript(p: {
 
   const [findOpen, setFindOpen] = createSignal(false);
   const [findQuery, setFindQuery] = createSignal("");
+  const [findCaseSensitive, setFindCaseSensitive] = createSignal(false);
   const [findIdx, setFindIdx] = createSignal(0);
   const [findTotal, setFindTotal] = createSignal(0);
   let findRanges: Range[] = [];
   let lastFindQuery = "";
+  let lastFindCaseSensitive = false;
   let savedBeforeFind: {
     el: HTMLElement | null;
     range: Range | null;
@@ -3278,7 +3280,7 @@ export function Transcript(p: {
     const promptTurns = new Set<string>();
     const openIds = new Set<string>();
     if (!rawQ) return { activityTurns, promptTurns, openIds };
-    const re = new RegExp(escapeRegExp(rawQ), "i");
+    const re = new RegExp(escapeRegExp(rawQ), findCaseSensitive() ? "" : "i");
 
     const has = (val: unknown): boolean => {
       if (typeof val === "string") {
@@ -3392,15 +3394,19 @@ export function Transcript(p: {
     clearFindHighlights();
     findRanges = [];
     const rawQ = findOpen() ? findQuery().trim() : "";
+    const caseSensitive = findCaseSensitive();
     if (!rawQ || !content) {
       lastFindQuery = "";
+      lastFindCaseSensitive = caseSensitive;
       setFindTotal(0);
       setFindIdx(0);
       return;
     }
-    const queryChanged = rawQ !== lastFindQuery;
+    const queryChanged =
+      rawQ !== lastFindQuery || caseSensitive !== lastFindCaseSensitive;
     lastFindQuery = rawQ;
-    const re = new RegExp(escapeRegExp(rawQ), "gi");
+    lastFindCaseSensitive = caseSensitive;
+    const re = new RegExp(escapeRegExp(rawQ), caseSensitive ? "g" : "gi");
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const parent = node.parentElement;
@@ -3479,6 +3485,7 @@ export function Transcript(p: {
       return;
     }
     const q = findQuery();
+    const cs = findCaseSensitive();
     p.items.length;
     for (const item of p.items) {
       if (item.kind === "turn") {
@@ -3488,6 +3495,7 @@ export function Transcript(p: {
     }
     findReveals();
     void q;
+    void cs;
     queueMicrotask(() => recomputeFindMatches(false));
   });
 
@@ -3779,6 +3787,9 @@ export function Transcript(p: {
             ref={findInputEl}
             type="text"
             data-find-input
+            classList={{
+              "find-unmatched": Boolean(findQuery().trim()) && findTotal() === 0,
+            }}
             aria-label="Find in conversation"
             placeholder="Find in conversation…"
             value={findQuery()}
@@ -3794,11 +3805,32 @@ export function Transcript(p: {
               }
             }}
           />
-          <small class="muted find-count" data-find-count>
+          <small
+            class="muted find-count"
+            classList={{
+              "find-unmatched": Boolean(findQuery().trim()) && findTotal() === 0,
+            }}
+            data-find-count
+            data-find-unmatched={
+              findQuery().trim() && findTotal() === 0 ? "true" : undefined
+            }
+          >
             {findQuery().trim()
               ? `${findTotal() ? findIdx() + 1 : 0} / ${findTotal()}`
               : ""}
           </small>
+          <button
+            type="button"
+            class="find-case-btn"
+            classList={{ chosen: findCaseSensitive() }}
+            data-find-case
+            title="Match case"
+            aria-label="Match case"
+            aria-pressed={findCaseSensitive()}
+            onClick={() => setFindCaseSensitive((v) => !v)}
+          >
+            Aa
+          </button>
           <button
             type="button"
             title="Previous match"

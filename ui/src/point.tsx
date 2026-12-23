@@ -207,7 +207,9 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     hovered?.classList.add("target");
   }
   function blockPointerWhilePointing(e: Event) {
-    if (!enabled() && !hit()?.editing) return;
+    const h = hit();
+    const editingWithNote = Boolean(h?.editing && note().trim());
+    if (!enabled() && !editingWithNote) return;
     if ((e.target as Element | null)?.closest(".pin")) return;
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -215,6 +217,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   function click(e: MouseEvent) {
     if ((e.target as Element | null)?.closest(".pin")) return;
     if (hit()?.editing) {
+      if (!note().trim()) return;
       e.stopImmediatePropagation();
       e.preventDefault();
       ta?.focus();
@@ -228,10 +231,18 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       pop(inspect(el), e.clientX, e.clientY, true);
     }
   }
-  function dismissOnOutsideMouseDown(e: MouseEvent) {
+  function dismissOnOutsidePointerDown(e: Event) {
     const h = hit();
-    if (!h || h.editing || enabled()) return;
+    if (!h) return;
     if ((e.target as Element | null)?.closest(".pin")) return;
+    if (h.editing) {
+      if (note().trim()) return;
+      cancelPendingSelect();
+      set();
+      mode(false);
+      return;
+    }
+    if (enabled()) return;
     cancelPendingSelect();
     set();
   }
@@ -342,9 +353,10 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     });
     window.addEventListener("keydown", key, true);
     window.addEventListener("pt-frame-reference", msg);
+    window.addEventListener("pointerdown", dismissOnOutsidePointerDown, true);
     window.addEventListener("pointerdown", blockPointerWhilePointing, true);
     window.addEventListener("mousedown", blockPointerWhilePointing, true);
-    window.addEventListener("mousedown", dismissOnOutsideMouseDown, true);
+    window.addEventListener("mousedown", dismissOnOutsidePointerDown, true);
     window.addEventListener("click", click, true);
     window.addEventListener("pointerover", hover);
     window.addEventListener("mouseup", select);
@@ -356,9 +368,10 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       mode(false);
       window.removeEventListener("keydown", key, true);
       window.removeEventListener("pt-frame-reference", msg);
+      window.removeEventListener("pointerdown", dismissOnOutsidePointerDown, true);
       window.removeEventListener("pointerdown", blockPointerWhilePointing, true);
       window.removeEventListener("mousedown", blockPointerWhilePointing, true);
-      window.removeEventListener("mousedown", dismissOnOutsideMouseDown, true);
+      window.removeEventListener("mousedown", dismissOnOutsidePointerDown, true);
       window.removeEventListener("click", click, true);
       window.removeEventListener("pointerover", hover);
       window.removeEventListener("mouseup", select);
@@ -402,6 +415,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
           <div class="row pin-actions">
             <Show when={h().editing}>
               <button
+                type="button"
                 onClick={() => {
                   mode(false);
                   set();
@@ -413,6 +427,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
             </Show>
             <button
               ref={actionBtn}
+              type="button"
               class={h().editing ? "primary pin-submit" : "pin-comment"}
               aria-label={h().editing ? "Add to draft" : "Comment"}
               title={h().editing ? "Add to draft" : "Comment"}

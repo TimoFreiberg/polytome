@@ -934,6 +934,7 @@ test("FR #18: composer thumbnail opens fullscreen lightbox, traps focus, isolate
   const nextBtn = page.locator("[data-image-lightbox-next]");
   const zoomOutBtn = page.locator("[data-lightbox-zoom-out]");
   const zoomInBtn = page.locator("[data-lightbox-zoom-in]");
+  const actualBtn = page.locator("[data-lightbox-actual]");
   const resetBtn = page.locator("[data-lightbox-reset]");
   const checkerBtn = page.locator("[data-lightbox-checker]");
   await expect(closeBtn).toBeFocused();
@@ -948,6 +949,8 @@ test("FR #18: composer thumbnail opens fullscreen lightbox, traps focus, isolate
   await page.keyboard.press("Tab");
   await expect(zoomInBtn).toBeFocused();
   await page.keyboard.press("Tab");
+  await expect(actualBtn).toBeFocused();
+  await page.keyboard.press("Tab");
   await expect(resetBtn).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(checkerBtn).toBeFocused();
@@ -959,6 +962,8 @@ test("FR #18: composer thumbnail opens fullscreen lightbox, traps focus, isolate
   await expect(checkerBtn).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(resetBtn).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(actualBtn).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(zoomInBtn).toBeFocused();
   await page.keyboard.press("Shift+Tab");
@@ -1667,6 +1672,21 @@ test("ImageLightbox & ImageViewer: large image Fit scale derives from rendered/n
   await page.locator("[data-lightbox-zoom-out]").click();
   await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("25%");
   await expect(page.locator("[data-lightbox-zoom-out]")).toBeDisabled();
+
+  // 4. Lightbox 100% button parity & non-transformed footer (sibling of .image-lightbox-stage).
+  const footerInsideStage = await page.evaluate(() => {
+    const stage = document.querySelector(".image-lightbox-stage");
+    const footer = document.querySelector(".image-lightbox-footer");
+    return Boolean(stage && footer && stage.contains(footer));
+  });
+  expect(footerInsideStage).toBe(false);
+
+  const actualBtn = page.locator("[data-lightbox-actual]");
+  await expect(actualBtn).toBeVisible();
+  await expect(actualBtn).toHaveText("100%");
+  await actualBtn.click();
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("100%");
+  await expect(actualBtn).toHaveClass(/chosen/);
 
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-image-lightbox]")).toHaveCount(0);

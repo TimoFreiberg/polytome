@@ -292,77 +292,92 @@ export function ImageLightbox(p: {
               onPointerDown={handleImgPointerDown}
               onClick={(e) => e.stopPropagation()}
             />
+          </div>
+          <div
+            class="image-lightbox-footer"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div
-              class="image-lightbox-footer"
-              onClick={(e) => e.stopPropagation()}
+              class="image-lightbox-controls"
+              role="toolbar"
+              aria-label="Image preview zoom controls"
+              data-image-lightbox-controls
             >
-              <div
-                class="image-lightbox-controls"
-                role="toolbar"
-                aria-label="Image preview zoom controls"
-                data-image-lightbox-controls
+              <button
+                type="button"
+                data-lightbox-zoom-out
+                title="Zoom out (−)"
+                aria-label="Zoom out"
+                disabled={atMinZoom()}
+                onClick={() => stepZoom(-1)}
               >
-                <button
-                  type="button"
-                  data-lightbox-zoom-out
-                  title="Zoom out (−)"
-                  aria-label="Zoom out"
-                  disabled={atMinZoom()}
-                  onClick={() => stepZoom(-1)}
-                >
-                  −
-                </button>
-                <span class="image-lightbox-zoom-label mono" data-lightbox-zoom-label>
-                  {mode() === "fit" ? "Fit" : `${Math.round(scale() * 100)}%`}
-                </span>
-                <button
-                  type="button"
-                  data-lightbox-zoom-in
-                  title="Zoom in (+)"
-                  aria-label="Zoom in"
-                  disabled={atMaxZoom()}
-                  onClick={() => stepZoom(1)}
-                >
-                  +
-                </button>
-                <button
-                  type="button"
-                  classList={{ chosen: mode() === "fit" }}
-                  data-lightbox-reset
-                  title="Fit to screen (0)"
-                  onClick={resetToFit}
-                >
-                  Fit
-                </button>
-                <button
-                  type="button"
-                  class="img-checker-btn"
-                  classList={{ chosen: checker() }}
-                  data-lightbox-checker
-                  aria-pressed={checker()}
-                  title="Toggle transparency checkerboard"
-                  aria-label="Toggle transparency checkerboard"
-                  onClick={() => setChecker((v) => !v)}
-                >
-                  <span class="img-checker-swatch" aria-hidden="true" />
-                </button>
-              </div>
-              <Show when={hasMultiple() || img().label}>
-                <div class="image-lightbox-caption">
-                  <Show when={hasMultiple()}>
-                    <span
-                      class="image-lightbox-counter"
-                      data-image-lightbox-counter
-                    >
-                      {clampedIndex() + 1} / {p.images.length}
-                    </span>
-                  </Show>
-                  <Show when={img().label}>
-                    <span class="image-lightbox-label">{img().label}</span>
-                  </Show>
-                </div>
-              </Show>
+                −
+              </button>
+              <span class="image-lightbox-zoom-label mono" data-lightbox-zoom-label>
+                {mode() === "fit" ? "Fit" : `${Math.round(scale() * 100)}%`}
+              </span>
+              <button
+                type="button"
+                data-lightbox-zoom-in
+                title="Zoom in (+)"
+                aria-label="Zoom in"
+                disabled={atMaxZoom()}
+                onClick={() => stepZoom(1)}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                classList={{
+                  chosen: mode() === "zoom" && Math.abs(scale() - 1) < 0.001,
+                }}
+                data-lightbox-actual
+                title="Actual size (1)"
+                onClick={() => {
+                  setScale(1);
+                  setPan({ x: 0, y: 0 });
+                  setMode("zoom");
+                }}
+              >
+                100%
+              </button>
+              <button
+                type="button"
+                classList={{ chosen: mode() === "fit" }}
+                data-lightbox-reset
+                title="Fit to screen (0)"
+                onClick={resetToFit}
+              >
+                Fit
+              </button>
+              <button
+                type="button"
+                class="img-checker-btn"
+                classList={{ chosen: checker() }}
+                data-lightbox-checker
+                aria-pressed={checker()}
+                title="Toggle transparency checkerboard"
+                aria-label="Toggle transparency checkerboard"
+                onClick={() => setChecker((v) => !v)}
+              >
+                <span class="img-checker-swatch" aria-hidden="true" />
+              </button>
             </div>
+            <Show when={hasMultiple() || img().label}>
+              <div class="image-lightbox-caption">
+                <Show when={hasMultiple()}>
+                  <span
+                    class="image-lightbox-counter"
+                    data-image-lightbox-counter
+                  >
+                    {clampedIndex() + 1} / {p.images.length}
+                  </span>
+                </Show>
+                <Show when={img().label}>
+                  <span class="image-lightbox-label">{img().label}</span>
+                </Show>
+              </div>
+            </Show>
           </div>
         </Modal>
       )}

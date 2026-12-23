@@ -691,3 +691,99 @@ test("Narrow (<730px) topbar padding keeps fixed nav controls from overlapping s
   });
   expect(tabbarMetrics.tabbarPadLeft).toBeGreaterThanOrEqual(tabbarMetrics.chromeLeftW);
 });
+
+test("Global z-index scale (.overlay above .overview-popover/.find-bar) and Transcript .find-bar Aa case toggle + 0/0 error tint", async ({
+  page,
+}) => {
+  await setupAuditMock(page, {
+    turns: [
+      {
+        kind: "turn",
+        turn_id: "t-find-1",
+        generation: 1,
+        prompt_id: "p-find-1",
+        user_prompt: {
+          text: "Check CamelCase and lowercase tokens",
+          images_count: 0,
+          attachments: [],
+        },
+        activity_groups: [],
+        pre_answer_prose: [],
+        final_answer_markdown:
+          "Here is AlphaBeta once and alphabeta twice (alphabeta).",
+        completion: { state: "completed_collapsed", duration_ms: 100 },
+        started_at_ms: Date.now() - 2000,
+        ended_at_ms: Date.now() - 1900,
+      },
+    ],
+  });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator("[data-turn='t-find-1']")).toBeVisible();
+
+  // Verify global z-index scale and --mono token in computed styles.
+  const zMetrics = await page.evaluate(() => {
+    const shell = document.querySelector(".shell") as HTMLElement;
+    const mono = getComputedStyle(document.documentElement).getPropertyValue("--mono").trim();
+    const probe = (cls: string) => {
+      const el = document.createElement("div");
+      el.className = cls;
+      shell.appendChild(el);
+      const z = parseInt(getComputedStyle(el).zIndex, 10);
+      el.remove();
+      return z;
+    };
+    return {
+      mono,
+      topbar: probe("topbar-left"),
+      interview: probe("interview-overlay"),
+      findBar: probe("find-bar"),
+      overview: probe("overview-popover"),
+      pin: probe("pin"),
+      overlay: probe("overlay"),
+      toast: probe("toast"),
+      lightbox: probe("image-lightbox-backdrop"),
+      tooltip: probe("pt-tooltip"),
+    };
+  });
+  expect(zMetrics.mono).toContain("JetBrains Mono Variable");
+  expect(zMetrics.pin).toBeGreaterThan(zMetrics.topbar);
+  expect(zMetrics.pin).toBeGreaterThan(zMetrics.interview);
+  expect(zMetrics.overlay).toBeGreaterThan(zMetrics.overview);
+  expect(zMetrics.overlay).toBeGreaterThan(zMetrics.findBar);
+  expect(zMetrics.toast).toBeGreaterThan(zMetrics.overlay);
+  expect(zMetrics.lightbox).toBeGreaterThan(zMetrics.toast);
+  expect(zMetrics.tooltip).toBeGreaterThan(zMetrics.lightbox);
+
+  // Open Transcript find bar via Meta+F / Ctrl+F.
+  await page.locator(".thread").click();
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+f" : "Control+f");
+  const findBar = page.locator("[data-find-bar]");
+  await expect(findBar).toBeVisible();
+
+  const findInput = page.locator("[data-find-input]");
+  const margins = await findInput.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { top: parseFloat(cs.marginTop), bottom: parseFloat(cs.marginBottom) };
+  });
+  expect(margins.top).toBe(0);
+  expect(margins.bottom).toBe(0);
+
+  // Case-insensitive by default: matches "AlphaBeta" + 2x "alphabeta" = 3 matches.
+  await findInput.fill("AlphaBeta");
+  const countEl = page.locator("[data-find-count]");
+  await expect(countEl).toHaveText("1 / 3");
+  await expect(countEl).not.toHaveAttribute("data-find-unmatched", "true");
+
+  // Toggle Aa match-case: only 1 exact match ("AlphaBeta").
+  const caseBtn = page.locator("[data-find-case]");
+  await expect(caseBtn).toHaveAttribute("aria-pressed", "false");
+  await caseBtn.click();
+  await expect(caseBtn).toHaveAttribute("aria-pressed", "true");
+  await expect(countEl).toHaveText("1 / 1");
+
+  // Unmatched query shows 0 / 0 with var(--error) tint.
+  await findInput.fill("ALPHABETA_NO_MATCH");
+  await expect(countEl).toHaveText("0 / 0");
+  await expect(countEl).toHaveAttribute("data-find-unmatched", "true");
+  await expect(findInput).toHaveClass(/find-unmatched/);
+});

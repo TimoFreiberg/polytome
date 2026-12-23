@@ -1820,13 +1820,15 @@ export function Composer(p: {
         return;
       if (
         document.querySelector(
-          '.overlay, .toast, .pin, .context-menu, .foot-pop, [data-floating-composer="true"], [data-workbench-layout="full"]',
+          '.overlay, .toast, .pin, .context-menu, .foot-pop, [data-floating-composer="true"], [data-workbench-layout="full"], [data-reload-status-popover]',
         )
       )
         return;
       if (
         e.target instanceof HTMLElement &&
-        e.target.closest(".settings, input, textarea, select")
+        e.target.closest(
+          '.settings, input, textarea, select, [data-right-sidebar], aside.sidebar, [contenteditable="true"]:not([data-composer]), .diff-comment-form, .rewind-confirm, [data-reload-status-popover]',
+        )
       )
         return;
       if (reverseSearchOpen()) {
@@ -3953,7 +3955,7 @@ export function Composer(p: {
           <Modal
             onClose={() => confirmSend(undefined)}
             ariaLabelledBy={`${dialogIdPrefix}-send-title`}
-            backdropClass="overlay composer-dialog-backdrop"
+            backdropClass="overlay"
             dialogClass="modal composer-dialog"
             restoreFocus={() => el}
           >
@@ -4078,7 +4080,7 @@ export function Composer(p: {
             onClose={cancelActiveDialog}
             ariaLabelledBy={`${dialogIdPrefix}-title`}
             ariaDescribedBy={`${dialogIdPrefix}-desc`}
-            backdropClass="overlay composer-dialog-backdrop"
+            backdropClass="overlay"
             dialogClass="modal composer-dialog"
             closeOnBackdropClick={!dialogPending()}
             initialFocus={() =>

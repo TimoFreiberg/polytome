@@ -313,4 +313,33 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     expect(afterScrollTop).toBeGreaterThan(50);
     expect(Math.abs(afterScrollTop - prevScrollTop)).toBeLessThanOrEqual(2);
   });
+
+  test("pin in editing mode with empty note dismisses cleanly on outside pointerdown and buttons have type=button", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).click();
+    await expect(pin).toHaveClass(/pin-editing/);
+
+    const types = await pin.locator(".pin-actions button").evaluateAll((els) =>
+      els.map((el) => el.getAttribute("type")),
+    );
+    expect(types.length).toBeGreaterThanOrEqual(2);
+    for (const t of types) {
+      expect(t).toBe("button");
+    }
+
+    // Outside click while note is empty dismisses .pin cleanly without swallowing the click.
+    await page.locator("[data-composer]").click();
+    await expect(pin).toHaveCount(0);
+    await expect(page.locator("[data-composer]")).toBeFocused();
+  });
 });
