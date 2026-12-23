@@ -154,17 +154,17 @@ test.describe("R19 live preferences & bootstrap init regressions", () => {
         const { live } = (await import(/* @vite-ignore */ livePath)) as typeof import("../src/live");
         const client = await live();
 
-        // --- Case 1: Save A succeeds while Save B is pending; Save B later fails ---
+        // --- Case 1: Save A succeeds while Save B is queued; Save B later fails ---
         // Initial font_size_px is 13.
         const saveA = client.savePrefs({ font_size_px: 15 });
         await waitForSaves(1);
         const saveB = client.savePrefs({ font_size_px: 18 });
-        await waitForSaves(2);
         const optimisticDuringAB = client.preferences?.().font_size_px;
 
-        // Save A succeeds while B is still pending -> stays 18 optimistically, but committed becomes 15.
+        // Save A succeeds while B is queued -> stays 18 optimistically, committed becomes 15, then B dispatches.
         deferredPrefSaves[0]!.resolve();
         await saveA;
+        await waitForSaves(2);
         const afterASucceeded = client.preferences?.().font_size_px;
 
         // Save B fails -> must settle at A's persisted value (15), NOT pre-A value (13)!
@@ -177,41 +177,36 @@ test.describe("R19 live preferences & bootstrap init regressions", () => {
         }
         const afterBFailed = client.preferences?.().font_size_px;
 
-        // --- Case 2: 3 overlapping saves (v1, v2, v3): v3 fails while v2 still pending -> settles at v2, then v2 succeeds ---
+        // --- Case 2: 3 overlapping saves (v1, v2, v3) serialized FIFO: v1 fails, v2 succeeds, v3 fails -> settles at v2 ---
         const save1 = client.savePrefs({ theme_id: "t1" });
-        await waitForSaves(3);
         const save2 = client.savePrefs({ theme_id: "t2" });
-        await waitForSaves(4);
         const save3 = client.savePrefs({ theme_id: "t3" });
+        await waitForSaves(3);
+
+        deferredPrefSaves[2]!.reject("t1 failed");
+        await save1.catch(() => {});
+        await waitForSaves(4);
+        const themeAfter1FailedWhile2Pending = client.preferences?.().theme_id;
+
+        deferredPrefSaves[3]!.resolve();
+        await save2;
         await waitForSaves(5);
 
         deferredPrefSaves[4]!.reject("t3 failed");
         await save3.catch(() => {});
         const themeAfter3FailedWhile2Pending = client.preferences?.().theme_id;
-
-        deferredPrefSaves[2]!.reject("t1 failed");
-        await save1.catch(() => {});
-        const themeAfter1FailedWhile2Pending = client.preferences?.().theme_id;
-
-        deferredPrefSaves[3]!.resolve();
-        await save2;
         const themeAfter2Succeeded = client.preferences?.().theme_id;
 
-        // --- Case 3: Overlapping setPinnedProjects — newer succeeds before older fails ---
+        // --- Case 3: Overlapping setPinnedProjects — older fails, newer succeeds ---
         const pinA = client.setPinnedProjects!(["/repo/initial", "/repo/a"]);
-        await waitForSaves(6);
         const pinB = client.setPinnedProjects!([
           "/repo/initial",
           "/repo/a",
           "/repo/b",
         ]);
-        await waitForSaves(7);
+        await waitForSaves(6);
 
-        // Newer pinB succeeds first
-        deferredPrefSaves[6]!.resolve();
-        await pinB;
-
-        // Older pinA fails second -> must NOT restore stale pins!
+        // Older pinA fails first -> pinB still dispatches and succeeds!
         deferredPrefSaves[5]!.reject("stale pinA error");
         let pinAError: string | null = null;
         try {
@@ -219,6 +214,9 @@ test.describe("R19 live preferences & bootstrap init regressions", () => {
         } catch (err) {
           pinAError = String(err);
         }
+        await waitForSaves(7);
+        deferredPrefSaves[6]!.resolve();
+        await pinB;
         const pinsAfterNewerSucceededOlderFailed = [
           ...client.pinnedProjects!(),
         ];
@@ -226,14 +224,14 @@ test.describe("R19 live preferences & bootstrap init regressions", () => {
           ...(client.preferences?.().pinned_projects ?? []),
         ];
 
-        // --- Case 4: Overlapping setPinnedProjects — older succeeds while newer pending, then newer fails ---
+        // --- Case 4: Overlapping setPinnedProjects — older succeeds while newer queued, then newer fails ---
         const pinC = client.setPinnedProjects!(["/repo/c"]);
-        await waitForSaves(8);
         const pinD = client.setPinnedProjects!(["/repo/c", "/repo/d"]);
-        await waitForSaves(9);
+        await waitForSaves(8);
 
         deferredPrefSaves[7]!.resolve();
         await pinC;
+        await waitForSaves(9);
         deferredPrefSaves[8]!.reject("pinD failed");
         await pinD.catch(() => {});
 
@@ -277,7 +275,7 @@ test.describe("R19 live preferences & bootstrap init regressions", () => {
     expect(result.afterBFailed).toBe(15);
 
     expect(result.themeAfter3FailedWhile2Pending).toBe("t2");
-    expect(result.themeAfter1FailedWhile2Pending).toBe("t2");
+    expect(result.themeAfter1FailedWhile2Pending).toBe("t3");
     expect(result.themeAfter2Succeeded).toBe("t2");
 
     expect(result.pinAError).toContain("stale pinA error");

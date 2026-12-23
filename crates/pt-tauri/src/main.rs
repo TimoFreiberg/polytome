@@ -6,7 +6,7 @@ mod macos_notifications;
 use pt_core::{Core, CoreOptions, StreamFrame};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{OnceLock, Weak};
 use std::sync::{Arc, Mutex};
@@ -535,8 +535,6 @@ where
     }
 }
 
-const QUIT_PROBE_FAILSAFE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseRequestAction {
     AllowClose,
@@ -571,52 +569,12 @@ fn should_intercept_exit_request(
     !is_quitting && (has_live_window || dirty_buffer_count > 0)
 }
 
-fn should_force_exit_after_quit_probe(
-    is_quitting: bool,
-    current_probe_gen: u64,
-    expected_probe_gen: u64,
-    dirty_buffer_count: usize,
-    current_sync_seq: u64,
-    sync_seq_before: u64,
-) -> bool {
-    !is_quitting
-        && current_probe_gen == expected_probe_gen
-        && dirty_buffer_count == 0
-        && current_sync_seq == sync_seq_before
-}
-
 fn trigger_renderer_quit_probe<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     core: &Arc<Core>,
-    is_quitting: &Arc<AtomicBool>,
-    quit_probe_gen: &Arc<AtomicU64>,
 ) {
-    let dirty_count = core.dirty_buffer_count();
-    let sync_seq_before = core.dirty_buffer_sync_seq();
-    let probe_gen = quit_probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
     focus_main_window(app_handle);
     core.trigger_menu_action("requestQuit");
-
-    if dirty_count == 0 {
-        let app_handle = app_handle.clone();
-        let core = Arc::clone(core);
-        let is_quitting = Arc::clone(is_quitting);
-        let quit_probe_gen = Arc::clone(quit_probe_gen);
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(QUIT_PROBE_FAILSAFE_TIMEOUT).await;
-            if should_force_exit_after_quit_probe(
-                is_quitting.load(Ordering::SeqCst),
-                quit_probe_gen.load(Ordering::SeqCst),
-                probe_gen,
-                core.dirty_buffer_count(),
-                core.dirty_buffer_sync_seq(),
-                sync_seq_before,
-            ) {
-                is_quitting.store(true, Ordering::SeqCst);
-                app_handle.exit(0);
-            }
-        });
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -638,8 +596,6 @@ fn main() {
     }
     let is_quitting = Arc::new(AtomicBool::new(false));
     let is_quitting_for_setup = Arc::clone(&is_quitting);
-    let quit_probe_gen = Arc::new(AtomicU64::new(0));
-    let quit_probe_gen_for_setup = Arc::clone(&quit_probe_gen);
 
     tauri::Builder::default()
         .menu(build_app_menu)
@@ -750,7 +706,6 @@ fn main() {
                 let quitting = Arc::clone(&is_quitting_for_setup);
                 let core_for_events = Arc::clone(&core);
                 let app_handle_for_events = app.handle().clone();
-                let quit_probe_gen_for_events = Arc::clone(&quit_probe_gen_for_setup);
                 window.on_window_event(move |event| match event {
                     tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                         state_for_events.update_from_window(&win_for_events);
@@ -779,8 +734,6 @@ fn main() {
                                 trigger_renderer_quit_probe(
                                     &app_handle_for_events,
                                     &core_for_events,
-                                    &quitting,
-                                    &quit_probe_gen_for_events,
                                 );
                             }
                         }
@@ -827,12 +780,7 @@ fn main() {
                 ) {
                     api.prevent_exit();
                     if let Some(core) = core {
-                        trigger_renderer_quit_probe(
-                            app_handle,
-                            &core,
-                            &is_quitting,
-                            &quit_probe_gen,
-                        );
+                        trigger_renderer_quit_probe(app_handle, &core);
                     } else {
                         focus_main_window(app_handle);
                     }
@@ -1339,16 +1287,61 @@ mod tests {
         );
     }
 
-    #[test]
-    fn quit_probe_failsafe_respects_renderer_ack_and_dirty_state() {
-        // Unresponsive renderer with zero dirty buffers and no sync activity force-exits.
-        assert!(super::should_force_exit_after_quit_probe(false, 4, 4, 0, 10, 10));
-        // Any dirty buffer or renderer sync activity cancels failsafe force-exit.
-        assert!(!super::should_force_exit_after_quit_probe(false, 4, 4, 1, 10, 10));
-        assert!(!super::should_force_exit_after_quit_probe(false, 4, 4, 0, 11, 10));
-        // Already quitting or superseded by a newer probe cancels failsafe force-exit.
-        assert!(!super::should_force_exit_after_quit_probe(true, 4, 4, 0, 10, 10));
-        assert!(!super::should_force_exit_after_quit_probe(false, 5, 4, 0, 10, 10));
+    #[tokio::test]
+    async fn live_window_quit_requires_explicit_confirm_quit_not_silence() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-explicit-confirm-quit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let confirmed_cb = Arc::clone(&confirmed);
+        let options = pt_core::CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            on_confirm_quit: Some(Arc::new(move || {
+                confirmed_cb.store(true, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+        let core = pt_core::Core::with_options(options).await.expect("core init");
+        let mut rx = core.subscribe();
+
+        // Even when Rust still sees 0 dirty buffers, a live window must intercept exit
+        // and request renderer confirmation rather than auto-exiting on silence.
+        assert_eq!(core.dirty_buffer_count(), 0);
+        assert!(super::should_intercept_exit_request(false, true, 0));
+        core.trigger_menu_action("requestQuit");
+
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("requestQuit event within timeout")
+            .expect("event payload");
+        let parsed: pt_core::BridgeEvent =
+            serde_json::from_value(raw).expect("valid BridgeEvent");
+        assert_eq!(
+            parsed,
+            pt_core::BridgeEvent::MenuAction {
+                action: "requestQuit".to_string(),
+            }
+        );
+        assert!(!confirmed.load(Ordering::SeqCst));
+
+        // Only explicit confirm_quit allows native exit.
+        let _ = core
+            .rpc(serde_json::json!({ "type": "confirm_quit" }))
+            .await;
+        assert!(confirmed.load(Ordering::SeqCst));
+        assert!(!super::should_intercept_exit_request(true, true, 0));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

@@ -1258,6 +1258,124 @@ export async function live(): Promise<Live> {
     },
     onDisposed: dispose,
   });
+  type Prefs = ClientStoreSnapshot["preferences"];
+  type PrefKey = keyof Prefs;
+  type CommittedPrefEntry = {
+    version: number;
+    existed: boolean;
+    value: unknown;
+  };
+  type PendingPrefWrite = {
+    version: number;
+    value: unknown;
+  };
+  const committedPrefs = new Map<PrefKey, CommittedPrefEntry>();
+  const pendingPrefWrites = new Map<PrefKey, PendingPrefWrite[]>();
+  let nextPrefVersion = 0;
+  let prefWriteTail: Promise<void> = Promise.resolve();
+  function enqueuePrefWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = prefWriteTail.then(task, task);
+    prefWriteTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+  function recordCommittedPrefs(snapshot: Prefs) {
+    committedPrefs.clear();
+    pendingPrefWrites.clear();
+    for (const k of Object.keys(snapshot) as PrefKey[]) {
+      committedPrefs.set(k, {
+        version: 0,
+        existed: true,
+        value: snapshot[k],
+      });
+    }
+  }
+  function syncPrefFields(keys: PrefKey[]) {
+    setPreferencesSignal((cur) => {
+      let changed = false;
+      const next: Record<string, unknown> = { ...cur };
+      for (const k of keys) {
+        const committed = committedPrefs.get(k);
+        const committedVersion = committed?.version ?? 0;
+        const pending = pendingPrefWrites.get(k);
+        let winner: { existed: boolean; value: unknown };
+        if (
+          pending &&
+          pending.length > 0 &&
+          pending[pending.length - 1]!.version > committedVersion
+        ) {
+          winner = {
+            existed: true,
+            value: pending[pending.length - 1]!.value,
+          };
+        } else if (committed) {
+          winner = { existed: committed.existed, value: committed.value };
+        } else {
+          winner = { existed: false, value: undefined };
+        }
+        const curExisted = Object.prototype.hasOwnProperty.call(next, k);
+        if (winner.existed) {
+          if (!curExisted || !Object.is(next[k], winner.value)) {
+            next[k] = winner.value;
+            changed = true;
+          }
+        } else if (curExisted) {
+          delete next[k];
+          changed = true;
+        }
+      }
+      return changed ? (next as Prefs) : cur;
+    });
+  }
+  async function configureSshHosts(hosts: SshHostInput[]) {
+    const v = ++nextPrefVersion;
+    if (!committedPrefs.has("ssh_hosts")) {
+      const cur = preferences();
+      committedPrefs.set("ssh_hosts", {
+        version: 0,
+        existed: Object.prototype.hasOwnProperty.call(cur, "ssh_hosts"),
+        value: cur.ssh_hosts,
+      });
+    }
+    let list = pendingPrefWrites.get("ssh_hosts");
+    if (!list) {
+      list = [];
+      pendingPrefWrites.set("ssh_hosts", list);
+    }
+    list.push({ version: v, value: hosts });
+    syncPrefFields(["ssh_hosts"]);
+    const removePending = () => {
+      const pending = pendingPrefWrites.get("ssh_hosts");
+      if (!pending) return;
+      const idx = pending.findIndex((entry) => entry.version === v);
+      if (idx >= 0) pending.splice(idx, 1);
+      if (pending.length === 0) pendingPrefWrites.delete("ssh_hosts");
+    };
+    try {
+      const res = await enqueuePrefWrite(() =>
+        call({ type: "configure_ssh_hosts", hosts }),
+      );
+      removePending();
+      const committed = committedPrefs.get("ssh_hosts");
+      if (!committed || v >= committed.version) {
+        committedPrefs.set("ssh_hosts", {
+          version: v,
+          existed: true,
+          value: hosts,
+        });
+        hostsEventEpoch += 1;
+        update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+      }
+      syncPrefFields(["ssh_hosts"]);
+      return res;
+    } catch (err) {
+      removePending();
+      syncPrefFields(["ssh_hosts"]);
+      throw err;
+    }
+  }
   function reconnectNow() {
     invalidateReadiness();
     if (bridgeState() !== "connected") {
@@ -1293,9 +1411,7 @@ export async function live(): Promise<Live> {
       void triggerLagRecovery();
       return;
     }
-    const res = await call({ type: "configure_ssh_hosts", hosts: list });
-    hostsEventEpoch += 1;
-    update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+    await configureSshHosts(list);
     const cur = active();
     if (cur && !cur.startsWith("new:") && cur.startsWith(hostId + ":")) {
       const curGen = generation;
@@ -1346,68 +1462,6 @@ export async function live(): Promise<Live> {
   setExternalOpener(async (url) => {
     await call({ type: "open_external_url", url });
   });
-  type Prefs = ClientStoreSnapshot["preferences"];
-  type PrefKey = keyof Prefs;
-  type CommittedPrefEntry = {
-    version: number;
-    existed: boolean;
-    value: unknown;
-  };
-  type PendingPrefWrite = {
-    version: number;
-    value: unknown;
-  };
-  const committedPrefs = new Map<PrefKey, CommittedPrefEntry>();
-  const pendingPrefWrites = new Map<PrefKey, PendingPrefWrite[]>();
-  let nextPrefVersion = 0;
-  function recordCommittedPrefs(snapshot: Prefs) {
-    committedPrefs.clear();
-    pendingPrefWrites.clear();
-    for (const k of Object.keys(snapshot) as PrefKey[]) {
-      committedPrefs.set(k, {
-        version: 0,
-        existed: true,
-        value: snapshot[k],
-      });
-    }
-  }
-  function syncPrefFields(keys: PrefKey[]) {
-    setPreferencesSignal((cur) => {
-      let changed = false;
-      const next: Record<string, unknown> = { ...cur };
-      for (const k of keys) {
-        const committed = committedPrefs.get(k);
-        const committedVersion = committed?.version ?? 0;
-        const pending = pendingPrefWrites.get(k);
-        let winner: { existed: boolean; value: unknown };
-        if (
-          pending &&
-          pending.length > 0 &&
-          pending[pending.length - 1]!.version > committedVersion
-        ) {
-          winner = {
-            existed: true,
-            value: pending[pending.length - 1]!.value,
-          };
-        } else if (committed) {
-          winner = { existed: committed.existed, value: committed.value };
-        } else {
-          winner = { existed: false, value: undefined };
-        }
-        const curExisted = Object.prototype.hasOwnProperty.call(next, k);
-        if (winner.existed) {
-          if (!curExisted || !Object.is(next[k], winner.value)) {
-            next[k] = winner.value;
-            changed = true;
-          }
-        } else if (curExisted) {
-          delete next[k];
-          changed = true;
-        }
-      }
-      return changed ? (next as Prefs) : cur;
-    });
-  }
   if (boot.client_store?.preferences) {
     setPreferencesSignal(boot.client_store.preferences);
     recordCommittedPrefs(boot.client_store.preferences);
@@ -1442,12 +1496,6 @@ export async function live(): Promise<Live> {
   });
   hydrateClientStore(boot.client_store);
   refreshUnsentDraftFlags();
-  setKeySync((overrides) => {
-    void call({
-      type: "save_preferences",
-      preferences: { keymap_overrides: overrides },
-    }).catch(() => {});
-  });
   const putStore: Live["putStore"] = async (namespace, key, value) => {
     await call({
       type: "put_client_store_entry",
@@ -1489,7 +1537,9 @@ export async function live(): Promise<Live> {
       }
     };
     try {
-      await call({ type: "save_preferences", preferences: patch });
+      await enqueuePrefWrite(() =>
+        call({ type: "save_preferences", preferences: patch }),
+      );
       removePending();
       for (const k of keys) {
         const v = versions.get(k)!;
@@ -1509,6 +1559,9 @@ export async function live(): Promise<Live> {
       throw err;
     }
   };
+  setKeySync((overrides) => {
+    void savePrefs({ keymap_overrides: overrides }).catch(() => {});
+  });
   const pinnedProjects = () => preferences().pinned_projects ?? [];
   let promotedCb: ((draftId: string, realId: string) => void) | undefined;
   const initialDrafts = local<StoredDraftSession[]>(DRAFT_SESSIONS_KEY, []).filter(
@@ -2305,16 +2358,7 @@ export async function live(): Promise<Live> {
       return summary.session_key;
     },
     configure: async (hosts: SshHostInput[]) => {
-      const res = await call({ type: "configure_ssh_hosts", hosts });
-      hostsEventEpoch += 1;
-      const v = ++nextPrefVersion;
-      committedPrefs.set("ssh_hosts", {
-        version: v,
-        existed: true,
-        value: hosts,
-      });
-      syncPrefFields(["ssh_hosts"]);
-      update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+      await configureSshHosts(hosts);
     },
     archive: async (id, confirmed): Promise<ArchiveOutcome> => {
       if (id.startsWith("new:")) {

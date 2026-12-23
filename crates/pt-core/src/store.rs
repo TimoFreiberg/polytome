@@ -101,19 +101,19 @@ impl ClientStore {
         session_key: &str,
         entries: Vec<EvidenceEntry>,
     ) -> Result<()> {
+        let mut next = self.file.clone();
         if entries.is_empty() {
-            if self.file.session_evidence.remove(session_key).is_none() {
+            if next.session_evidence.remove(session_key).is_none() {
                 return Ok(());
             }
         } else {
-            if self.file.session_evidence.get(session_key) == Some(&entries) {
+            if next.session_evidence.get(session_key) == Some(&entries) {
                 return Ok(());
             }
-            self.file
-                .session_evidence
+            next.session_evidence
                 .insert(session_key.to_string(), entries);
         }
-        self.save()
+        self.commit_file(next)
     }
 
     /// Insert or remove a namespaced entry, then persist the store.
@@ -123,11 +123,12 @@ impl ClientStore {
         key: String,
         value: Option<Value>,
     ) -> Result<()> {
+        let mut next = self.file.clone();
         let map = match namespace {
-            ClientStoreNamespace::PromptDrafts => &mut self.file.snapshot.prompt_drafts,
-            ClientStoreNamespace::InterviewDrafts => &mut self.file.snapshot.interview_drafts,
-            ClientStoreNamespace::ViewStrips => &mut self.file.snapshot.view_strips,
-            ClientStoreNamespace::WorkbenchTabs => &mut self.file.snapshot.workbench_tabs,
+            ClientStoreNamespace::PromptDrafts => &mut next.snapshot.prompt_drafts,
+            ClientStoreNamespace::InterviewDrafts => &mut next.snapshot.interview_drafts,
+            ClientStoreNamespace::ViewStrips => &mut next.snapshot.view_strips,
+            ClientStoreNamespace::WorkbenchTabs => &mut next.snapshot.workbench_tabs,
         };
         match value {
             Some(value) => {
@@ -137,12 +138,13 @@ impl ClientStore {
                 map.remove(&key);
             }
         }
-        self.save()
+        self.commit_file(next)
     }
 
-    /// Merge partial preferences into the store, then persist it.
+    /// Merge partial preferences into the store, persisting to disk before updating memory.
     pub fn save_preferences(&mut self, partial: PartialClientPreferences) -> Result<()> {
-        let preferences = &mut self.file.snapshot.preferences;
+        let mut next = self.file.clone();
+        let preferences = &mut next.snapshot.preferences;
         if let Some(theme_id) = partial.theme_id {
             let trimmed = theme_id.trim();
             preferences.theme_id = if trimmed.is_empty() {
@@ -219,7 +221,7 @@ impl ClientStore {
         if let Some(prevent_sleep) = partial.prevent_sleep_while_running {
             preferences.prevent_sleep_while_running = Some(prevent_sleep);
         }
-        self.save()
+        self.commit_file(next)
     }
 
     pub fn record_recent_project(
@@ -229,7 +231,8 @@ impl ClientStore {
         project_name: &str,
         at_ms: i64,
     ) -> Result<()> {
-        let recents = &mut self.file.snapshot.preferences.recent_projects;
+        let mut next = self.file.clone();
+        let recents = &mut next.snapshot.preferences.recent_projects;
         recents.retain(|r| !(r.host_id == host_id && r.project_path == project_path));
         recents.insert(
             0,
@@ -243,13 +246,15 @@ impl ClientStore {
         if recents.len() > 60 {
             recents.truncate(60);
         }
-        self.save()
+        self.commit_file(next)
     }
 
-    fn save(&self) -> Result<()> {
+    fn commit_file(&mut self, next: ClientStoreFile) -> Result<()> {
         let bytes =
-            serde_json::to_vec_pretty(&self.file).context("serialize client store snapshot")?;
-        atomic_write_0600(&self.path, "client store", &bytes)
+            serde_json::to_vec_pretty(&next).context("serialize client store snapshot")?;
+        atomic_write_0600(&self.path, "client store", &bytes)?;
+        self.file = next;
+        Ok(())
     }
 }
 
@@ -653,6 +658,65 @@ mod tests {
         let reloaded2 = ClientStore::load(&dir).expect("reload cleared theme prefs");
         assert_eq!(reloaded2.snapshot().preferences.theme_id, None);
         assert_eq!(reloaded2.snapshot().preferences.theme_variant, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_preferences_leaves_in_memory_preferences_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-failed-save-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = ClientStore::load(&dir).expect("load fresh store");
+        store
+            .save_preferences(PartialClientPreferences {
+                theme_id: Some("rose-pine".to_string()),
+                font_size_px: Some(15),
+                ..PartialClientPreferences::default()
+            })
+            .expect("initial save succeeds");
+
+        // Replace target file with a directory so atomic rename fails reliably.
+        let store_path = dir.join("client-store.json");
+        std::fs::remove_file(&store_path).expect("remove initial store file");
+        std::fs::create_dir(&store_path).expect("create blocking directory at store path");
+
+        let err = store.save_preferences(PartialClientPreferences {
+            theme_id: Some("broken-theme".to_string()),
+            font_size_px: Some(22),
+            ..PartialClientPreferences::default()
+        });
+        assert!(err.is_err(), "save_preferences must fail when target is a directory");
+
+        // In-memory preferences must remain at the last persisted state.
+        let mem = store.snapshot().preferences;
+        assert_eq!(mem.theme_id.as_deref(), Some("rose-pine"));
+        assert_eq!(mem.font_size_px, Some(15));
+
+        // Remove the blocking directory and perform an unrelated store write;
+        // the failed preference mutation must NOT leak onto disk.
+        std::fs::remove_dir(&store_path).expect("remove blocking directory");
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "draft-1".to_string(),
+                Some(serde_json::json!("hello")),
+            )
+            .expect("unrelated store write succeeds");
+
+        let reloaded = ClientStore::load(&dir).expect("reload store after unrelated write");
+        assert_eq!(
+            reloaded.snapshot().preferences.theme_id.as_deref(),
+            Some("rose-pine")
+        );
+        assert_eq!(reloaded.snapshot().preferences.font_size_px, Some(15));
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts.get("draft-1"),
+            Some(&serde_json::json!("hello"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

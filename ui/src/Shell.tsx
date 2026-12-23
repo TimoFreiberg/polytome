@@ -3395,36 +3395,97 @@ export function Shell(p: {
       }
     }
   }
+  const DIRTY_SYNC_BASE_RETRY_MS = 200;
+  const DIRTY_SYNC_MAX_RETRY_MS = 3200;
   let ackedDirtyCount = -1;
   let desiredDirtyCount = 0;
   let dirtySyncInFlight = false;
   let dirtySyncForce = false;
+  let dirtySyncRetryDelayMs = DIRTY_SYNC_BASE_RETRY_MS;
+  let dirtySyncRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let shellDisposed = false;
   let allowUnloadWithoutPrompt = false;
+  let confirmQuitSeq = 0;
   let quitSaveBtnEl: HTMLButtonElement | undefined;
+  function clearDirtySyncRetryTimer() {
+    if (dirtySyncRetryTimer !== undefined) {
+      clearTimeout(dirtySyncRetryTimer);
+      dirtySyncRetryTimer = undefined;
+    }
+  }
+  function scheduleDirtySyncRetry() {
+    if (shellDisposed || !c.setDirtyBufferCount) return;
+    if (!dirtySyncForce && desiredDirtyCount === ackedDirtyCount) return;
+    if (dirtySyncRetryTimer !== undefined) return;
+    const delay = dirtySyncRetryDelayMs;
+    dirtySyncRetryDelayMs = Math.min(
+      dirtySyncRetryDelayMs * 2,
+      DIRTY_SYNC_MAX_RETRY_MS,
+    );
+    dirtySyncRetryTimer = setTimeout(() => {
+      dirtySyncRetryTimer = undefined;
+      void flushDirtyBufferCount();
+    }, delay);
+  }
   async function flushDirtyBufferCount() {
-    if (dirtySyncInFlight || !c.setDirtyBufferCount) return;
+    if (shellDisposed || dirtySyncInFlight || !c.setDirtyBufferCount) return;
+    clearDirtySyncRetryTimer();
     dirtySyncInFlight = true;
     try {
-      while (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount) {
+      while (
+        !shellDisposed &&
+        (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount)
+      ) {
         const nextCount = desiredDirtyCount;
+        const wasForced = dirtySyncForce;
         dirtySyncForce = false;
         try {
           await c.setDirtyBufferCount(nextCount);
           ackedDirtyCount = nextCount;
+          dirtySyncRetryDelayMs = DIRTY_SYNC_BASE_RETRY_MS;
         } catch {
-          // Leave ackedDirtyCount un-updated so subsequent edits or quit probes retry.
+          // Preserve forced sync across failures and retry with bounded backoff.
+          if (wasForced) dirtySyncForce = true;
+          scheduleDirtySyncRetry();
           break;
         }
       }
     } finally {
       dirtySyncInFlight = false;
+      if (
+        !shellDisposed &&
+        dirtySyncRetryTimer === undefined &&
+        (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount)
+      ) {
+        void flushDirtyBufferCount();
+      }
     }
   }
   function scheduleDirtyBufferSync(count: number, force = false) {
+    const countChanged = count !== desiredDirtyCount;
     desiredDirtyCount = count;
     if (force) dirtySyncForce = true;
     if (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount) {
+      if (dirtySyncRetryTimer !== undefined) {
+        if (!force && !countChanged) return;
+        clearDirtySyncRetryTimer();
+        dirtySyncRetryDelayMs = DIRTY_SYNC_BASE_RETRY_MS;
+      }
       void flushDirtyBufferCount();
+    }
+  }
+  async function requestConfirmQuit() {
+    if (!c.confirmQuit) return;
+    const seq = ++confirmQuitSeq;
+    allowUnloadWithoutPrompt = true;
+    try {
+      await c.confirmQuit();
+    } catch (err) {
+      if (seq === confirmQuitSeq) {
+        allowUnloadWithoutPrompt = false;
+      }
+      const detail = err instanceof Error ? err.message : String(err ?? "");
+      note(detail ? `Could not quit: ${detail}` : "Could not quit.", 8000);
     }
   }
   createEffect(() => {
@@ -3525,8 +3586,7 @@ export function Shell(p: {
           setQuitError("");
           setQuitPrompt(true);
         } else {
-          allowUnloadWithoutPrompt = true;
-          void c.confirmQuit?.().catch(() => {});
+          void requestConfirmQuit();
         }
         return;
       }
@@ -3771,6 +3831,8 @@ export function Shell(p: {
     window.addEventListener("pt-open-project-picker", openPickerEvent);
     window.addEventListener("pt-ui-command", onUiCommand);
     onCleanup(() => {
+      shellDisposed = true;
+      clearDirtySyncRetryTimer();
       disposeCommands();
       window.removeEventListener("resize", onWindowResize);
       window.removeEventListener("focus", onWindowFocusOrVisible);
@@ -6119,9 +6181,8 @@ export function Shell(p: {
                 );
                 return;
               }
-              allowUnloadWithoutPrompt = true;
               setQuitPrompt(false);
-              void c.confirmQuit?.().catch(() => {});
+              await requestConfirmQuit();
             } finally {
               setQuitBusy(false);
             }
@@ -6129,9 +6190,8 @@ export function Shell(p: {
           const handleDiscardAndQuit = () => {
             if (quitBusy()) return;
             discardAllDirtyBuffers();
-            allowUnloadWithoutPrompt = true;
             setQuitPrompt(false);
-            void c.confirmQuit?.().catch(() => {});
+            void requestConfirmQuit();
           };
           return (
             <Modal
