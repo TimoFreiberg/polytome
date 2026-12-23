@@ -158,7 +158,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await expect(composer).toContainText(alphaDraft);
 
     // 2. Open job, artifact, and Diff tabs in the right sidebar (via Overview + shortcut).
-    await expect(page.locator(".workbench-launchers [data-open-pane]")).toHaveCount(0);
+    await expect(page.locator(".wb-actions [data-open-pane]")).toHaveCount(0);
     await page.locator("[data-overview-trigger]").click();
     const overview = page.locator("[data-overview-popover]");
     await expect(overview).toBeVisible();
@@ -227,7 +227,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await expect(composer).toContainText(alphaDraft);
 
     // Topbar toggle label must match RightSidebar ("Collapse right sidebar" / "Expand right sidebar").
-    const topbarToggle = page.locator(".topbar [data-toggle-drawer]");
+    const topbarToggle = page.locator("[data-toggle-drawer]");
     await expect(topbarToggle).toHaveAttribute(
       "aria-label",
       "Collapse right sidebar",
@@ -236,7 +236,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
 
     // Verify every pane launcher is unclipped and reachable at both normal (1340x870) and narrow (760x520).
     async function assertLaunchersUnclipped() {
-      const launchersBar = page.locator(".workbench-launchers");
+      const launchersBar = page.locator(".wb-actions");
       await expect(launchersBar).toBeVisible();
       const overflow = await launchersBar.evaluate((el) => ({
         scrollWidth: el.scrollWidth,
@@ -246,7 +246,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
 
       const barRect = await page.locator(".workbench-bar").boundingBox();
       expect(barRect).not.toBeNull();
-      const buttons = launchersBar.locator(".wb-launcher");
+      const buttons = launchersBar.locator(".wb-overview-trigger");
       await expect(buttons).toHaveCount(1);
       const btn = buttons.first();
       await expect(btn).toBeVisible();
@@ -475,7 +475,6 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await expect(page.locator(".session.chosen")).toContainText("Session Alpha");
 
     const wb = page.locator("[data-workbench]");
-    const cycleBtn = page.locator("[data-layout-cycle]");
     const composer = page.locator('[data-pane="chat"] [data-composer]');
     await expect(composer).toBeVisible({ timeout: 15_000 });
 
@@ -486,17 +485,17 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
       timeout: 15_000,
     });
 
-    // 1. Cycle hidden -> split -> full -> hidden via cycle button.
+    // 1. Transition hidden -> split -> full -> hidden via drawer toggle and zoom button.
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
-    await cycleBtn.click();
+    await page.locator("[data-toggle-drawer]").click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
     await expect(page.locator("[data-right-sidebar]")).toBeVisible();
 
-    await cycleBtn.click();
+    await page.locator("[data-right-sidebar-zoom]").click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "full");
     await expect(page.locator("[data-floating-composer-toggle]")).toBeVisible();
 
-    await cycleBtn.click();
+    await page.locator("[data-toggle-drawer]").click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
     await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
 
@@ -627,7 +626,7 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await page.setViewportSize({ width: 760, height: 520 });
     await page.waitForTimeout(150);
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
-    const launchersBar = page.locator(".workbench-launchers");
+    const launchersBar = page.locator(".wb-actions");
     await expect(launchersBar).toBeVisible();
     const narrowOverflow = await launchersBar.evaluate((el) => ({
       scrollWidth: el.scrollWidth,
@@ -638,7 +637,7 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     );
 
     // Opening right sidebar on narrow viewport goes straight to full.
-    await cycleBtn.click();
+    await page.locator("[data-toggle-drawer]").click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "full");
     await expect(sidebar).toBeVisible();
     await expect(page.locator("[data-floating-composer-toggle]")).toBeVisible();
@@ -652,8 +651,8 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
       await page.screenshot({ path: join(evidenceDir, "b2-full-narrow.png") });
     }
 
-    // Cycling again on narrow viewport returns cleanly to hidden.
-    await cycleBtn.click();
+    // Toggling again on narrow viewport returns cleanly to hidden.
+    await page.locator("[data-toggle-drawer]").click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
     await expect(composer).toContainText("edited in full mode");
     await expect(composer.locator(".chip")).toHaveCount(1);

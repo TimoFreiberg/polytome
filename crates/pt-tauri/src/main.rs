@@ -240,7 +240,7 @@ fn main() {
             {
                 builder = builder
                     .accept_first_mouse(true)
-                    .traffic_light_position(tauri::LogicalPosition::new(14.0, 18.0));
+                    .traffic_light_position(tauri::LogicalPosition::new(14.0, 21.0));
             }
             let window = builder.build()?;
             #[cfg(target_os = "macos")]

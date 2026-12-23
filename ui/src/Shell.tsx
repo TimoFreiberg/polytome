@@ -19,9 +19,6 @@ import {
   Search,
   SquarePen,
   PanelLeft,
-  PanelRight,
-  Columns2,
-  Maximize2,
   ArrowLeft,
   ArrowRight,
   Ellipsis,
@@ -2069,6 +2066,18 @@ export function Shell(p: {
     }
   });
 
+  function rawSessionIdOf(x?: Session): string {
+    if (!x || x.isDraft) return "";
+    return x.sessionId || x.id.split(":").at(-1) || "";
+  }
+  async function copySessionId(x?: Session) {
+    const sid = rawSessionIdOf(x);
+    if (!sid) return;
+    const ok = await writeClipboard(sid);
+    if (ok) note(`Copied session ID: ${sid}`);
+    else note("Could not copy session ID.");
+  }
+
   const unreadCount = createMemo(
     () => c.sessions().filter((s) => s.unread && !s.isDraft).length,
   );
@@ -2083,6 +2092,17 @@ export function Shell(p: {
         onSelect: () => dialog("Archive"),
       },
     ];
+    const cur = current();
+    const curSid = rawSessionIdOf(cur);
+    if (cur && curSid) {
+      actions.push({
+        id: "copySessionId",
+        title: "Copy session ID",
+        category: "Session",
+        keywords: `copy session id uuid ${curSid}`,
+        onSelect: () => void copySessionId(cur),
+      });
+    }
     if (unreadCount() > 0 && c.setUnread) {
       actions.push({
         id: "clearAllUnreads",
@@ -2738,9 +2758,10 @@ export function Shell(p: {
       data-theme={theme()}
       data-variant={resolvedVariant()}
       data-macos-overlay={macOverlay ? "true" : undefined}
+      data-sidebar-open={side() ? "true" : "false"}
       style={shellStyle() as JSX.CSSProperties}
     >
-      <div class="topbar" data-tauri-drag-region>
+      <div class="topbar-left" data-tauri-drag-region>
         <div class="chrome">
           <button
             data-sidebar-toggle
@@ -2769,73 +2790,21 @@ export function Shell(p: {
           >
             <ArrowRight />
           </button>
-          <button
-            data-quick-nav
-            title="Quick navigate"
-            aria-label="Quick navigate"
-            onClick={() => act("search")}
-          >
-            <Search />
-          </button>
+          <Show when={!side()}>
+            <button
+              data-quick-nav
+              title="Quick navigate"
+              aria-label="Quick navigate"
+              onClick={() => act("search")}
+            >
+              <Search />
+            </button>
+          </Show>
         </div>
-        <Show when={current()}>
-          <div class="chrome chrome-right">
-            <button
-              type="button"
-              data-layout-cycle
-              data-layout-state={workbenchLayout()}
-              title={
-                workbenchLayout() === "hidden"
-                  ? "Cycle layout (Hidden)"
-                  : workbenchLayout() === "split"
-                    ? "Cycle layout (Split)"
-                    : "Cycle layout (Full)"
-              }
-              aria-label={
-                workbenchLayout() === "hidden"
-                  ? "Cycle layout (Hidden)"
-                  : workbenchLayout() === "split"
-                    ? "Cycle layout (Split)"
-                    : "Cycle layout (Full)"
-              }
-              onClick={() => api?.cycleLayout()}
-            >
-              <Show
-                when={workbenchLayout() === "full"}
-                fallback={
-                  <Show
-                    when={workbenchLayout() === "split"}
-                    fallback={<PanelRight />}
-                  >
-                    <Columns2 />
-                  </Show>
-                }
-              >
-                <Maximize2 />
-              </Show>
-            </button>
-            <button
-              data-toggle-drawer
-              title={
-                workbenchLayout() !== "hidden"
-                  ? "Collapse right sidebar"
-                  : "Expand right sidebar"
-              }
-              aria-label={
-                workbenchLayout() !== "hidden"
-                  ? "Collapse right sidebar"
-                  : "Expand right sidebar"
-              }
-              aria-expanded={workbenchLayout() !== "hidden"}
-              onClick={() => api?.action("toggleDrawer")}
-            >
-              <PanelRight />
-            </button>
-          </div>
-        </Show>
       </div>
       <Show when={side()}>
         <aside ref={sidebarEl} class="sidebar">
+          <div class="sidebar-drag" data-tauri-drag-region />
           <button onClick={() => act("newSession")}>
             <SquarePen />
             <span class="truncate">New session</span>
@@ -4123,6 +4092,20 @@ export function Shell(p: {
                   }}
                 >
                   {singleSession()!.unread ? "Mark as read" : "Mark as unread"}
+                </button>
+              </Show>
+              <Show when={rawSessionIdOf(singleSession())}>
+                <button
+                  role="menuitem"
+                  data-ctx-copy-session-id
+                  onClick={() => {
+                    const target = singleSession();
+                    setCtxMenu(null);
+                    void copySessionId(target);
+                  }}
+                >
+                  <Copy />
+                  Copy session ID
                 </button>
               </Show>
               <button

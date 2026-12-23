@@ -77,40 +77,44 @@ body {
   --panel-radius: 16px;
   font-family: var(--sans);
   --railW: 239px;
-  --chromeH: 38px;
+  --chromeH: 42px;
+  --chrome-left-w: 112px;
   display: flex;
   height: 100dvh;
-  padding-top: var(--chromeH);
   color: var(--fg);
   background: var(--bg);
   color-scheme: dark;
   overflow: hidden;
 }
-.topbar {
+.shell[data-sidebar-open="false"] {
+  --chrome-left-w: 142px;
+}
+.shell[data-macos-overlay="true"] {
+  --chrome-left-w: 178px;
+}
+.shell[data-macos-overlay="true"][data-sidebar-open="false"] {
+  --chrome-left-w: 208px;
+}
+.topbar-left {
   position: fixed;
   top: 0;
-  right: 0;
   left: 0;
-  z-index: 6;
+  z-index: 10;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   height: var(--chromeH);
   padding: 0 8px;
-  background: var(--bg);
-  overflow: hidden;
+  pointer-events: none;
 }
-@media (min-width: 731px) {
-  .shell:has(> .sidebar) .topbar {
-    background: linear-gradient(
-      to right,
-      var(--sidebar-bg) var(--left-sidebar-width, var(--railW)),
-      var(--bg) var(--left-sidebar-width, var(--railW))
-    );
-  }
+.topbar-left .chrome {
+  pointer-events: auto;
 }
-.shell[data-macos-overlay="true"] .topbar {
+.shell[data-macos-overlay="true"] .topbar-left {
   padding-left: 78px;
+}
+.sidebar-drag {
+  flex: none;
+  height: var(--chromeH);
 }
 .chrome {
   display: flex;
@@ -909,6 +913,13 @@ pre {
     z-index: 5;
     width: 235px;
     box-shadow: 0 0 32px #0006;
+  }
+  .sidebar-drag {
+    display: none;
+  }
+  .workbench-bar,
+  .workbench[data-workbench-layout="full"] .rs-tabbar {
+    padding-left: calc(var(--chrome-left-w) + 4px);
   }
   .sidebar-resize {
     display: none;
@@ -3114,14 +3125,17 @@ input.jj-rev-input,
   border: 0;
   font-size: clamp(13px, 1rem, 17px);
   width: 100%;
-  height: 44px;
-  min-height: 44px;
-  max-height: 44px;
-  padding: 0 10px;
+  height: var(--chromeH);
+  min-height: var(--chromeH);
+  max-height: var(--chromeH);
+  padding: 0 8px 0 max(12px, calc(var(--chrome-left-w) - var(--left-sidebar-width, var(--railW)) + 8px));
   flex-wrap: nowrap;
   gap: 6px;
   container-type: inline-size;
   overflow: hidden;
+}
+.shell[data-sidebar-open="false"] .workbench-bar {
+  padding-left: calc(var(--chrome-left-w) + 4px);
 }
 .wb-bar-head {
   flex: 1 1 60px;
@@ -3131,37 +3145,42 @@ input.jj-rev-input,
   gap: 4px;
   overflow: hidden;
 }
-.workbench-launchers {
+.wb-actions {
   flex: 0 1 auto;
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 2px 4px;
+  gap: 2px;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
 }
-.wb-launcher {
+.wb-overview-trigger {
   position: relative;
   flex: 0 0 auto;
   max-width: min(150px, 100%);
-  padding: 3px 6px;
-  font-size: clamp(11px, calc(11.5px * var(--pt-font-scale, 1)), 14px);
+  padding: 4px 7px;
+  font-size: clamp(11px, calc(12px * var(--pt-font-scale, 1)), 14px);
   color: var(--mut);
   border: 1px solid transparent;
   background: transparent;
-  gap: 3px;
+  gap: 4px;
   white-space: nowrap;
 }
-.wb-launcher svg.lucide {
-  width: 13px;
-  height: 13px;
+.wb-overview-trigger svg.lucide {
+  width: 13.5px;
+  height: 13.5px;
   flex: none;
 }
-.wb-launcher.chosen {
+.wb-overview-trigger.chosen {
   background: var(--active);
   color: var(--fg);
+}
+.wb-drawer-toggle {
+  flex: none;
+  padding: 5px;
+  color: var(--mut);
 }
 .wb-overview-dot {
   position: absolute;
@@ -3172,26 +3191,6 @@ input.jj-rev-input,
   border-radius: 50%;
   background: var(--gold);
   pointer-events: none;
-}
-.workbench-bar .wb-session-id {
-  position: relative;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 120px;
-  padding: 3px 6px;
-  gap: 4px;
-  font-size: 11.5px;
-  color: var(--mut);
-}
-.workbench-bar .wb-session-id svg.lucide {
-  width: 13px;
-  height: 13px;
-  flex: none;
-}
-.workbench-bar .wb-session-id code {
-  font-family: "JetBrains Mono Variable", ui-monospace, monospace;
-  font-size: 11px;
-  min-width: 0;
 }
 .wb-reload-wrap {
   flex: 0 0 auto;
@@ -3292,31 +3291,14 @@ input.jj-rev-input,
   margin-top: 2px;
 }
 @container (max-width: 720px) {
-  .workbench-launchers {
+  .wb-actions {
     gap: 2px;
   }
-  .wb-launcher {
+  .wb-overview-trigger {
     padding: 5px;
     gap: 0;
   }
-  .wb-launcher-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
-  }
-}
-@container (max-width: 420px) {
-  .workbench-bar .wb-session-id {
-    padding: 4px;
-    gap: 0;
-  }
-  .workbench-bar .wb-session-id code {
+  .wb-overview-label {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -3578,7 +3560,7 @@ input.jj-rev-input,
   color: var(--gold);
 }
 .rs-tabbar {
-  height: 44px;
+  height: var(--chromeH);
   flex: none;
   display: flex;
   align-items: center;
@@ -3587,6 +3569,12 @@ input.jj-rev-input,
   border-bottom: 1px solid var(--divider);
   background: var(--bg);
   min-width: 0;
+}
+.workbench[data-workbench-layout="full"] .rs-tabbar {
+  padding-left: max(8px, calc(var(--chrome-left-w) - var(--left-sidebar-width, var(--railW)) + 8px));
+}
+.shell[data-sidebar-open="false"] .workbench[data-workbench-layout="full"] .rs-tabbar {
+  padding-left: calc(var(--chrome-left-w) + 4px);
 }
 .rs-tabs {
   flex: 1;

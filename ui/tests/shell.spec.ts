@@ -21,14 +21,30 @@ test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", 
   await p.locator("[data-toggle-drawer]").click();
   await expect(p.locator("[data-right-sidebar]")).toBeVisible();
 
-  // Cycle hidden -> split -> full -> hidden via topbar cycle button.
+  // Verify single-row split-titlebar geometry & zero duplicate controls.
+  await expect(p.locator("[data-layout-cycle]")).toHaveCount(0);
+  await expect(p.locator("[data-copy-session-id]")).toHaveCount(0);
+  await expect(p.locator("[data-quick-nav]")).toHaveCount(0);
+  const wbBarBox = await p.locator(".workbench-bar").boundingBox();
+  const rsTabbarBox = await p.locator(".rs-tabbar").boundingBox();
+  expect(wbBarBox).not.toBeNull();
+  expect(rsTabbarBox).not.toBeNull();
+  expect(Math.round(wbBarBox!.y)).toBe(0);
+  expect(Math.round(rsTabbarBox!.y)).toBe(0);
+  expect(wbBarBox!.height).toBeGreaterThanOrEqual(40);
+  expect(wbBarBox!.height).toBeLessThanOrEqual(44);
+  expect(Math.round(rsTabbarBox!.height)).toBe(Math.round(wbBarBox!.height));
+
+  // Transition split -> full -> split via zoom button and split -> hidden -> split via toggle.
   const wb = p.locator("[data-workbench]");
   await expect(wb).toHaveAttribute("data-workbench-layout", "split");
-  await p.locator("[data-layout-cycle]").click();
+  await p.locator("[data-right-sidebar-zoom]").click();
   await expect(wb).toHaveAttribute("data-workbench-layout", "full");
-  await p.locator("[data-layout-cycle]").click();
+  await p.locator("[data-right-sidebar-zoom]").click();
+  await expect(wb).toHaveAttribute("data-workbench-layout", "split");
+  await p.locator("[data-toggle-drawer]").click();
   await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
-  await p.locator("[data-layout-cycle]").click();
+  await p.locator("[data-toggle-drawer]").click();
   await expect(wb).toHaveAttribute("data-workbench-layout", "split");
 
   // Open a second tab; main conversation stays center and right sidebar hosts tabs.
@@ -787,4 +803,53 @@ test("Settings tabs share the modal focus trap and return focus to the opener", 
   await expect(modal.getByRole("button", { name: "Close", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(opener).toBeFocused();
+});
+
+test("unified topbar hides redundant search when sidebar is open and exposes Copy session ID in context menu and command palette", async ({
+  page: p,
+}) => {
+  await p.evaluate(() => {
+    const writes: string[] = [];
+    (window as unknown as { __clipWrites?: string[] }).__clipWrites = writes;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          writes.push(text);
+        },
+      },
+    });
+  });
+
+  // Left sidebar open: topbar quick-nav Search icon is hidden.
+  await expect(p.locator("[data-quick-nav]")).toHaveCount(0);
+
+  // Collapsing left sidebar reveals topbar quick-nav Search icon.
+  await p.locator("[data-sidebar-toggle]").click();
+  await expect(p.locator("[data-quick-nav]")).toBeVisible();
+  await p.locator("[data-sidebar-toggle]").click();
+  await expect(p.locator("[data-quick-nav]")).toHaveCount(0);
+
+  // Copy session ID from session context menu.
+  const chosenRow = p.locator("aside.sidebar .session.chosen");
+  await chosenRow.click({ button: "right" });
+  const ctxCopy = p.locator("[data-ctx-copy-session-id]");
+  await expect(ctxCopy).toBeVisible();
+  await ctxCopy.click();
+  await expect(p.getByRole("status")).toContainText("Copied session ID: a");
+
+  // Copy session ID from Cmd+K Command Palette.
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+  await palette.getByRole("textbox", { name: "Search" }).fill("Copy session ID");
+  const copyCmd = palette.locator('[data-command-id="copySessionId"]');
+  await expect(copyCmd).toBeVisible();
+  await p.keyboard.press("Enter");
+  await expect(palette).toHaveCount(0);
+
+  const writes = await p.evaluate(
+    () => (window as unknown as { __clipWrites?: string[] }).__clipWrites ?? [],
+  );
+  expect(writes).toEqual(["a", "a"]);
 });

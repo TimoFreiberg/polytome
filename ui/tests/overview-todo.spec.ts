@@ -281,7 +281,7 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
 
   // 0. Main conversation header shows only the Overview trigger; session files/panes live in the overview popover.
   // Because sessionRich has a subagent, OverviewPopover auto-expanded; dismiss it before testing the right-sidebar menu.
-  const launchers = p.locator(".workbench-launchers");
+  const launchers = p.locator(".wb-actions");
   await expect(launchers.locator("[data-open-pane]")).toHaveCount(0);
   await expect(launchers.locator("[data-wb-launcher-overflow]")).toHaveCount(0);
   await expect(launchers.locator("[data-overview-trigger]")).toBeVisible();

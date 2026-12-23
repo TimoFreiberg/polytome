@@ -1566,7 +1566,7 @@ test("REQ-132 regression: workbench bar stays single-row 44px with unclipped cli
 
     // Open a pane to enter split mode above the 900px full-layout breakpoint.
     const header = p.locator(".workbench-bar");
-    const launchers = p.locator(".workbench-launchers");
+    const launchers = p.locator(".wb-actions");
     await expect(header).toBeVisible();
     await expect(launchers).toBeVisible();
 
@@ -1585,7 +1585,7 @@ test("REQ-132 regression: workbench bar stays single-row 44px with unclipped cli
 
     const metrics = await launchers.evaluate((container) => {
       const cRect = container.getBoundingClientRect();
-      const buttons = Array.from(container.querySelectorAll<HTMLElement>(".wb-launcher")).map((btn) => {
+      const buttons = Array.from(container.querySelectorAll<HTMLElement>(".wb-overview-trigger")).map((btn) => {
         const r = btn.getBoundingClientRect();
         return {
           text: btn.textContent?.trim() ?? "",
@@ -1902,15 +1902,18 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
     ).toBeVisible();
 
     const header = p.locator(".workbench-bar");
-    const launchers = p.locator(".workbench-launchers");
+    const launchers = p.locator(".wb-actions");
     const titleSpan = header.locator(".wb-bar-head > span.truncate");
     await expect(header).toBeVisible();
     await expect(launchers).toBeVisible();
 
-    // Main conversation header renders only the Overview trigger; session files/panes are hidden until Overview is opened.
+    // Main conversation header renders only the Overview trigger; dismiss auto-expanded Overview (running subagents) before checking closed state.
     await expect(launchers.locator("[data-open-pane]")).toHaveCount(0);
     await expect(launchers.locator("[data-wb-launcher-overflow]")).toHaveCount(0);
     await expect(p.locator("[data-wb-launcher-menu]")).toHaveCount(0);
+    if ((await p.locator("[data-overview-popover]").count()) > 0) {
+      await p.locator("[data-overview-close]").click();
+    }
     await expect(p.locator("[data-overview-popover]")).toHaveCount(0);
 
     // Open Files (from the empty right sidebar on first pass, or select the restored tab on second pass) to enter split mode above the 900px full-layout breakpoint.
@@ -1939,7 +1942,7 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
     expect(titleBox!.width).toBeGreaterThanOrEqual(60);
 
     const clipMetrics = await header.evaluate((barEl) => {
-      const lEl = barEl.querySelector<HTMLElement>(".workbench-launchers")!;
+      const lEl = barEl.querySelector<HTMLElement>(".wb-actions")!;
       return {
         barScrollWidth: barEl.scrollWidth,
         barClientWidth: barEl.clientWidth,

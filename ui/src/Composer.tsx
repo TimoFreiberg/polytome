@@ -2129,7 +2129,7 @@ export function Composer(p: {
     if (typeof chatTop === "number" && chatTop > 0) {
       topBound = Math.max(topBound, chatTop + 8);
     }
-    for (const sel of [".topbar", ".workbench-bar"]) {
+    for (const sel of [".topbar-left", ".workbench-bar"]) {
       const bar = document.querySelector<HTMLElement>(sel);
       if (!bar) continue;
       const br = bar.getBoundingClientRect();

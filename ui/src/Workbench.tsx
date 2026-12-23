@@ -11,9 +11,8 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import {
-  Check,
-  Copy,
   Layers,
+  PanelRight,
   Server,
   MessageSquare,
   X,
@@ -30,7 +29,6 @@ import {
   conversation,
   local,
   persist,
-  writeClipboard,
   type Client,
   type Pane,
   type Session,
@@ -80,7 +78,6 @@ export type WorkbenchActions = {
   closeActiveTab: () => boolean;
   reopenClosedTab: () => boolean;
   action: (a: Action) => void;
-  cycleLayout: () => void;
 };
 export type StripActions = WorkbenchActions;
 
@@ -159,7 +156,6 @@ export function Workbench(p: {
   const [floatingComposer, setFloatingComposer] = createSignal(false);
   const [overviewOpen, setOverviewOpen] = createSignal(false);
   const [draggingResize, setDraggingResize] = createSignal(false);
-  const [copiedId, setCopiedId] = createSignal(false);
   const [pendingCloseTab, setPendingCloseTab] =
     createSignal<WorkbenchTabState | null>(null);
   const [closeSaveBusy, setCloseSaveBusy] = createSignal(false);
@@ -168,7 +164,6 @@ export function Workbench(p: {
     initialLayout === "full" ? "full" : "split";
   let workbenchEl!: HTMLDivElement;
   let mainEl!: HTMLElement;
-  let copyTimer: number | undefined;
   let scrollPersistTimer: number | undefined;
   let pendingScrollFlush = false;
   let stopResizeDrag: (() => void) | undefined;
@@ -270,9 +265,6 @@ export function Workbench(p: {
       document.removeEventListener("keydown", onKeyDown, true);
     });
   });
-
-  const rawSessionId = () =>
-    p.session.sessionId || sessionId.split(":").at(-1) || "";
 
   const availablePanes = createMemo(() => p.session.attachments);
   const hasActiveOverviewJobs = createMemo(() =>
@@ -732,17 +724,6 @@ export function Workbench(p: {
     }
   }
 
-  function cycleLayout() {
-    const cur = effectiveLayout();
-    if (narrow()) {
-      applyLayout(cur === "hidden" ? "split" : "hidden");
-      return;
-    }
-    if (cur === "hidden") applyLayout("split");
-    else if (cur === "split") applyLayout("full");
-    else applyLayout("hidden");
-  }
-
   function startResize(e: PointerEvent) {
     if (e.button !== 0 || effectiveLayout() !== "split" || !workbenchEl) return;
     const sidebarEl = workbenchEl.querySelector<HTMLElement>(
@@ -878,15 +859,6 @@ export function Workbench(p: {
     });
   }
 
-  async function copySessionId(sid: string) {
-    if (!sid) return;
-    const ok = await writeClipboard(sid);
-    if (!ok) return;
-    clearTimeout(copyTimer);
-    setCopiedId(true);
-    copyTimer = window.setTimeout(() => setCopiedId(false), 1400);
-  }
-
   onMount(() => {
     const syncContainerWidth = () => {
       if (workbenchEl) setContainerWidth(workbenchEl.clientWidth);
@@ -972,7 +944,6 @@ export function Workbench(p: {
       closeTab,
       closeActiveTab,
       reopenClosedTab,
-      cycleLayout,
       action: (a: Action) => {
         if (a === "toggleDrawer") toggleSidebar();
         else if (a === "toggleTerminal") toggleTerminal();
@@ -1004,7 +975,6 @@ export function Workbench(p: {
       window.removeEventListener("pt-open-file", onOpenFileEvent);
       window.removeEventListener("pt-resize-end", onResizeEnd);
       window.removeEventListener("keydown", onKeyDown, true);
-      clearTimeout(copyTimer);
       if (pendingScrollFlush) {
         flushPersistNow();
       } else {
@@ -1095,8 +1065,8 @@ export function Workbench(p: {
             </button>
           </div>
         </Show>
-        <div class="bar workbench-bar">
-          <div class="wb-bar-head">
+        <div class="bar workbench-bar" data-tauri-drag-region>
+          <div class="wb-bar-head" data-tauri-drag-region>
             <Show when={p.session.host && p.session.host !== "local"}>
               <span class="wb-host" role="img"
                 aria-label={`SSH · ${p.session.host.replace(/^ssh:/, "")}`}
@@ -1105,25 +1075,6 @@ export function Workbench(p: {
               </span>
             </Show>
             <span class="truncate">{p.session.title}</span>
-            <Show when={rawSessionId()}>
-              {(sid) => (
-                <button
-                  type="button"
-                  class="wb-session-id"
-                  data-copy-session-id
-                  title={`Copy session ID (${sid()})`}
-                  aria-label={`Copy session ID (${sid()})`}
-                  onClick={() => void copySessionId(sid())}
-                >
-                  <Show when={copiedId()} fallback={<Copy />}>
-                    <Check />
-                  </Show>
-                  <code class="truncate">
-                    {copiedId() ? "Copied" : sid()}
-                  </code>
-                </button>
-              )}
-            </Show>
           </div>
           <Show when={p.session.reloadStatus}>
             {(st) => (
@@ -1228,13 +1179,13 @@ export function Workbench(p: {
             )}
           </Show>
           <div
-            class="workbench-launchers"
+            class="wb-actions"
             role="toolbar"
-            aria-label="Session panes"
+            aria-label="Session actions"
           >
             <button
               type="button"
-              class="wb-launcher wb-overview-trigger"
+              class="wb-overview-trigger"
               data-overview-trigger
               data-overview-attention={overviewAttention() ? "true" : undefined}
               title="Session overview (⌥O)"
@@ -1248,7 +1199,7 @@ export function Workbench(p: {
               onClick={() => toggleOverview()}
             >
               <Layers />
-              <span class="wb-launcher-label">Overview</span>
+              <span class="wb-overview-label">Overview</span>
               <Show when={overviewAttention()}>
                 <span
                   class="wb-overview-dot"
@@ -1257,6 +1208,19 @@ export function Workbench(p: {
                 />
               </Show>
             </button>
+            <Show when={!isSidebarOpen()}>
+              <button
+                type="button"
+                class="wb-drawer-toggle"
+                data-toggle-drawer
+                title="Expand right sidebar"
+                aria-label="Expand right sidebar"
+                aria-expanded={false}
+                onClick={() => toggleSidebar()}
+              >
+                <PanelRight />
+              </button>
+            </Show>
           </div>
         </div>
         {untrack(() => p.renderPane(conversation))}

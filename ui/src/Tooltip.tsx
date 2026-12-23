@@ -133,7 +133,7 @@ function computePosition(
 
   const rawLeft = anchor.left + anchor.width / 2 - box.width / 2;
   const maxLeft = Math.max(VIEWPORT_MARGIN, vw - box.width - VIEWPORT_MARGIN);
-  const left = Math.round(Math.min(Math.max(VIEWPORT_MARGIN, rawLeft), maxLeft));
+  const left = Math.floor(Math.min(Math.max(VIEWPORT_MARGIN, rawLeft), maxLeft));
 
   const topAbove = anchor.top - box.height - ANCHOR_GAP;
   const topBelow = anchor.bottom + ANCHOR_GAP;
@@ -150,7 +150,7 @@ function computePosition(
   }
 
   const maxTop = Math.max(VIEWPORT_MARGIN, vh - box.height - VIEWPORT_MARGIN);
-  const top = Math.round(Math.min(Math.max(VIEWPORT_MARGIN, rawTop), maxTop));
+  const top = Math.floor(Math.min(Math.max(VIEWPORT_MARGIN, rawTop), maxTop));
 
   return { left, top, placement };
 }

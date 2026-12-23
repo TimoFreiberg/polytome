@@ -12,7 +12,7 @@
       "create": false,
       "title": "Polytome",
       "width": 1340, "height": 870, "minWidth": 760, "minHeight": 520,
-      "backgroundColor": "#202022",
+      "backgroundColor": "#181818",
       "titleBarStyle": "Overlay",
       "hiddenTitle": true
     }],

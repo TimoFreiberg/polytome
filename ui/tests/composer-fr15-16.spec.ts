@@ -356,9 +356,8 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     await page.goto("/?pt_token=test");
 
     // Enter full workbench layout (hidden -> split -> full) and open floating composer with an empty editor.
-    const cycleBtn = page.locator("[data-layout-cycle]");
-    await cycleBtn.click();
-    await cycleBtn.click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator("[data-right-sidebar-zoom]").click();
     await expect(page.locator("[data-workbench]")).toHaveAttribute(
       "data-workbench-layout",
       "full",
@@ -420,9 +419,8 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     await setupComposerMock(page);
     await page.goto("/?pt_token=test");
 
-    const cycleBtn = page.locator("[data-layout-cycle]");
-    await cycleBtn.click();
-    await cycleBtn.click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator("[data-right-sidebar-zoom]").click();
     await expect(page.locator("[data-workbench]")).toHaveAttribute(
       "data-workbench-layout",
       "full",

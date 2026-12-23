@@ -93,6 +93,9 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await p.goto("/?demo");
     await expect(p.locator(".operator")).toContainText("startup");
 
+    // Collapse sidebar so [data-quick-nav] is visible in the topbar, then move pointer away before cold-hovering.
+    await p.locator("[data-sidebar-toggle]").click();
+    await p.mouse.move(640, 420);
     const toggleBtn = p.locator("[data-sidebar-toggle]");
     const quickNavBtn = p.locator("[data-quick-nav]");
     await expect(toggleBtn).toBeVisible();
@@ -108,7 +111,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     );
     const tooltip = p.locator("[data-pt-tooltip]");
     await expect(tooltip).toBeVisible({ timeout: 500 });
-    await expect(tooltip).toContainText("Hide sidebar");
+    await expect(tooltip).toContainText("Show sidebar");
 
     // Move to nearby toolbar button within 300ms: tooltip should switch immediately (<100ms).
     const switchStart = Date.now();
@@ -159,6 +162,8 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await p.goto("/?demo");
     await expect(p.locator(".operator")).toContainText("startup");
 
+    // Collapse sidebar so [data-quick-nav] is visible in the topbar.
+    await p.locator("[data-sidebar-toggle]").click();
     const quickNavBtn = p.locator("[data-quick-nav]");
     await expect(quickNavBtn).toHaveAttribute("title", "Quick navigate");
 
@@ -183,7 +188,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await expect(p.locator("[data-pt-tooltip]")).toBeVisible({ timeout: 500 });
     await toggleBtn.click();
     await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
-    await expect(toggleBtn).toHaveAttribute("title", "Show sidebar");
+    await expect(toggleBtn).toHaveAttribute("title", "Hide sidebar");
     await expect(toggleBtn).not.toHaveAttribute("data-pt-title-stash", /.+/);
   });
 
@@ -215,10 +220,10 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await p.keyboard.press("Escape");
     await expect(tooltip).toHaveCount(0);
 
-    // 2. Top-right edge: [data-layout-cycle] should stay clamped <= vw - 8.
-    const layoutBtn = p.locator("[data-layout-cycle]");
-    await expect(layoutBtn).toBeVisible();
-    await layoutBtn.hover();
+    // 2. Top-right edge: [data-toggle-drawer] should stay clamped <= vw - 8.
+    const drawerBtn = p.locator("[data-toggle-drawer]");
+    await expect(drawerBtn).toBeVisible();
+    await drawerBtn.hover();
     await expect(tooltip).toBeVisible({ timeout: 500 });
     const topRightBox = (await tooltip.boundingBox())!;
     expect(topRightBox.x).toBeGreaterThanOrEqual(8);

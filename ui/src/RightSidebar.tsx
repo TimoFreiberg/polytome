@@ -378,6 +378,7 @@ export function RightSidebar(p: {
     >
       <div
         class="rs-tabbar"
+        data-tauri-drag-region
         role="tablist"
         aria-label="Open tabs"
         onMouseDown={(e) => {
@@ -492,8 +493,10 @@ export function RightSidebar(p: {
           type="button"
           class="rs-collapse"
           data-right-sidebar-close
+          data-toggle-drawer
           title="Collapse right sidebar"
           aria-label="Collapse right sidebar"
+          aria-expanded={true}
           onClick={(e) => {
             if (e.detail >= 2 && performance.now() - mountedAt < 600) return;
             p.onCollapse();
