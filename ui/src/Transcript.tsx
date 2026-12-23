@@ -1097,6 +1097,44 @@ function useTemporaryDetailsOpen(
 }
 
 export function RetainedDiffPreviewView(p: { preview: DiffPreviewSummary }) {
+  const numberedLines = createMemo(() => {
+    let oldLine = 1;
+    let newLine = 1;
+    return p.preview.lines.map((line) => {
+      if (line.kind === "hunk") {
+        oldLine = line.old_start;
+        newLine = line.new_start;
+        return { kind: "hunk" as const, line };
+      }
+      if (line.kind === "added") {
+        const num = newLine++;
+        return {
+          kind: "added" as const,
+          line,
+          oldNum: null as number | null,
+          newNum: num as number | null,
+        };
+      }
+      if (line.kind === "removed") {
+        const num = oldLine++;
+        return {
+          kind: "removed" as const,
+          line,
+          oldNum: num as number | null,
+          newNum: null as number | null,
+        };
+      }
+      const o = oldLine++;
+      const n = newLine++;
+      return {
+        kind: "context" as const,
+        line,
+        oldNum: o as number | null,
+        newNum: n as number | null,
+      };
+    });
+  });
+
   return (
     <div class="retained-diff-preview" data-retained-diff-preview>
       <div class="retained-diff-head">
@@ -1107,28 +1145,51 @@ export function RetainedDiffPreviewView(p: { preview: DiffPreviewSummary }) {
         </span>
       </div>
       <pre class="retained-diff-lines mono">
-        <For each={p.preview.lines}>
-          {(line) => {
-            if (line.kind === "hunk") {
+        <For each={numberedLines()}>
+          {(entry) => {
+            if (entry.kind === "hunk") {
+              const hunk = entry.line;
               return (
-                <div class="diff-line hunk muted">
-                  @@ -{line.old_start},{line.old_len} +{line.new_start},
-                  {line.new_len} @@
+                <div class="diff-line hunk muted" data-retained-diff-line="hunk">
+                  <span class="diff-ln diff-ln-old" aria-hidden="true" />
+                  <span class="diff-ln diff-ln-new" aria-hidden="true" />
+                  <span class="diff-hunk-text">
+                    @@ -{hunk.old_start},{hunk.old_len} +{hunk.new_start},
+                    {hunk.new_len} @@
+                  </span>
                 </div>
               );
             }
             const cls =
-              line.kind === "added"
+              entry.kind === "added"
                 ? "add"
-                : line.kind === "removed"
+                : entry.kind === "removed"
                   ? "del"
                   : "ctx";
             const sign =
-              line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
+              entry.kind === "added"
+                ? "+"
+                : entry.kind === "removed"
+                  ? "-"
+                  : " ";
             return (
               <div class={`diff-line ${cls}`} data-retained-diff-line={cls}>
+                <span
+                  class="diff-ln diff-ln-old"
+                  data-diff-old-line={entry.oldNum ?? undefined}
+                  aria-hidden="true"
+                >
+                  {entry.oldNum ?? ""}
+                </span>
+                <span
+                  class="diff-ln diff-ln-new"
+                  data-diff-new-line={entry.newNum ?? undefined}
+                  aria-hidden="true"
+                >
+                  {entry.newNum ?? ""}
+                </span>
                 <span class="sign">{sign}</span>
-                <span class="diff-text">{line.text}</span>
+                <span class="diff-text">{entry.line.text}</span>
               </div>
             );
           }}

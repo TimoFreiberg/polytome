@@ -3834,7 +3834,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
     el.scrollTop = 145;
     el.dispatchEvent(new Event("scroll"));
   });
-  await p.locator('[data-pane="job:j1"] button', { hasText: "stdout" }).click();
+  await p.locator('[data-pane="job:j1"] button', { hasText: "stderr" }).click();
   await expect(p.locator('[data-job-scroller="stderr"]')).toBeVisible();
   await p.locator(".session", { hasText: "Beta Remote" }).click();
   await p.locator(".session", { hasText: "Alpha Session" }).click();

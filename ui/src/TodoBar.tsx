@@ -32,7 +32,7 @@ export function normalizeTodoStatus(raw: string): NormalizedTodoStatus {
   return "unknown";
 }
 
-const STATUS_LABELS: Record<NormalizedTodoStatus, string> = {
+export const TODO_STATUS_LABELS: Record<NormalizedTodoStatus, string> = {
   completed: "Completed",
   in_progress: "In progress",
   pending: "Pending",
@@ -42,7 +42,35 @@ const STATUS_LABELS: Record<NormalizedTodoStatus, string> = {
   unknown: "Unknown status",
 };
 
-function TodoProgressRing(p: { pct: number; complete: boolean }) {
+export function TodoStatusIcon(p: {
+  status: NormalizedTodoStatus;
+  rawStatus?: string;
+  turnInFlight?: boolean;
+}) {
+  const label = () =>
+    p.status === "unknown"
+      ? `Unknown status: ${(p.rawStatus ?? "").trim() || "(empty)"}`
+      : TODO_STATUS_LABELS[p.status];
+  return (
+    <span
+      class={`todo-item-icon todo-status-${p.status}`}
+      title={label()}
+      aria-label={label()}
+    >
+      <Show when={p.status === "completed"}><CheckCircle2 /></Show>
+      <Show when={p.status === "in_progress"}>
+        <LoaderCircle class={p.turnInFlight ? "spin" : undefined} />
+      </Show>
+      <Show when={p.status === "pending"}><Circle /></Show>
+      <Show when={p.status === "blocked"}><PauseCircle /></Show>
+      <Show when={p.status === "failed"}><AlertCircle /></Show>
+      <Show when={p.status === "cancelled"}><XCircle /></Show>
+      <Show when={p.status === "unknown"}><AlertTriangle /></Show>
+    </span>
+  );
+}
+
+export function TodoProgressRing(p: { pct: number; complete: boolean }) {
   const r = 5.5;
   const circ = 2 * Math.PI * r;
   const dash = () => (Math.min(100, Math.max(0, p.pct)) / 100) * circ;
@@ -134,29 +162,11 @@ export function TodoBar(p: { todos: TodoEntry[]; turnInFlight?: boolean }) {
             <For each={items()}>
               {(item) => (
                 <li class={`todo-bar-item is-${item.status}`} data-todo-item={item.id} data-todo-status={item.status}>
-                  <span
-                    class={`todo-item-icon todo-status-${item.status}`}
-                    title={
-                      item.status === "unknown"
-                        ? `Unknown status: ${item.rawStatus}`
-                        : STATUS_LABELS[item.status]
-                    }
-                    aria-label={
-                      item.status === "unknown"
-                        ? `Unknown status: ${item.rawStatus}`
-                        : STATUS_LABELS[item.status]
-                    }
-                  >
-                    <Show when={item.status === "completed"}><CheckCircle2 /></Show>
-                    <Show when={item.status === "in_progress"}>
-                      <LoaderCircle class={p.turnInFlight ? "spin" : undefined} />
-                    </Show>
-                    <Show when={item.status === "pending"}><Circle /></Show>
-                    <Show when={item.status === "blocked"}><PauseCircle /></Show>
-                    <Show when={item.status === "failed"}><AlertCircle /></Show>
-                    <Show when={item.status === "cancelled"}><XCircle /></Show>
-                    <Show when={item.status === "unknown"}><AlertTriangle /></Show>
-                  </span>
+                  <TodoStatusIcon
+                    status={item.status}
+                    rawStatus={item.rawStatus}
+                    turnInFlight={p.turnInFlight}
+                  />
                   <span class="todo-item-title">{item.title}</span>
                   <Show when={item.status === "unknown"}>
                     <span

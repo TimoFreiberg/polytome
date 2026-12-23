@@ -25,7 +25,26 @@ import type {
 import { Transcript, Markdown, Json, RetainedDiffPreviewView } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
 import { DiffViewer } from "./DiffViewer";
-import { Check, Code2, Copy, ExternalLink, Eye, RefreshCw, Save, Square, WrapText, X } from "lucide-solid";
+import {
+  ArrowDown,
+  Check,
+  Code2,
+  Copy,
+  ExternalLink,
+  Eye,
+  Link2,
+  RefreshCw,
+  Save,
+  Search,
+  Square,
+  WrapText,
+  X,
+} from "lucide-solid";
+import {
+  normalizeTodoStatus,
+  TodoProgressRing,
+  TodoStatusIcon,
+} from "./TodoBar";
 import { FileTree, fsTarget, revealTreeDir } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 import {
@@ -816,6 +835,130 @@ export function usePaneScrollMemory(
   });
 }
 
+type AnsiStyle = {
+  fg?: number;
+  bg?: number;
+  bold?: boolean;
+  dim?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+};
+
+type AnsiSpan = {
+  text: string;
+  className: string;
+};
+
+type AnsiLine = {
+  num: number;
+  plain: string;
+  spans: AnsiSpan[];
+};
+
+function ansiStyleClass(style: AnsiStyle): string {
+  const cls: string[] = [];
+  if (style.bold) cls.push("ansi-bold");
+  if (style.dim) cls.push("ansi-dim");
+  if (style.italic) cls.push("ansi-italic");
+  if (style.underline) cls.push("ansi-underline");
+  if (style.fg !== undefined) cls.push(`ansi-fg-${style.fg}`);
+  if (style.bg !== undefined) cls.push(`ansi-bg-${style.bg}`);
+  return cls.join(" ");
+}
+
+function applySgrParams(style: AnsiStyle, rawParams: string): void {
+  const parts = rawParams === "" ? [0] : rawParams.split(";").map((s) => (s === "" ? 0 : Number(s)));
+  for (let i = 0; i < parts.length; i += 1) {
+    const code = parts[i];
+    if (!Number.isFinite(code)) continue;
+    if (code === 0) {
+      style.fg = undefined;
+      style.bg = undefined;
+      style.bold = false;
+      style.dim = false;
+      style.italic = false;
+      style.underline = false;
+    } else if (code === 1) {
+      style.bold = true;
+    } else if (code === 2) {
+      style.dim = true;
+    } else if (code === 3) {
+      style.italic = true;
+    } else if (code === 4) {
+      style.underline = true;
+    } else if (code === 22) {
+      style.bold = false;
+      style.dim = false;
+    } else if (code === 23) {
+      style.italic = false;
+    } else if (code === 24) {
+      style.underline = false;
+    } else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+      style.fg = code;
+    } else if (code === 39) {
+      style.fg = undefined;
+    } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+      style.bg = code;
+    } else if (code === 49) {
+      style.bg = undefined;
+    } else if (code === 38 || code === 48) {
+      // Skip extended 256-color (5;n) or truecolor (2;r;g;b) params safely.
+      const mode = parts[i + 1];
+      if (mode === 5) i += 2;
+      else if (mode === 2) i += 4;
+    }
+  }
+}
+
+const ANSI_CSI_RE = /\x1b\[([0-9;?]*)([ -/]*)([@-~])/g;
+
+function parseAnsiLines(text: string): AnsiLine[] {
+  const rawLines = text.split("\n");
+  const style: AnsiStyle = {};
+  return rawLines.map((rawLine, idx) => {
+    const spans: AnsiSpan[] = [];
+    let plain = "";
+    let lastIndex = 0;
+    ANSI_CSI_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = ANSI_CSI_RE.exec(rawLine)) !== null) {
+      if (match.index > lastIndex) {
+        const chunk = rawLine.slice(lastIndex, match.index);
+        plain += chunk;
+        spans.push({ text: chunk, className: ansiStyleClass(style) });
+      }
+      if (match[3] === "m" && !match[1].includes("?") && match[2] === "") {
+        applySgrParams(style, match[1]);
+      }
+      lastIndex = ANSI_CSI_RE.lastIndex;
+    }
+    if (lastIndex < rawLine.length) {
+      const chunk = rawLine.slice(lastIndex);
+      plain += chunk;
+      spans.push({ text: chunk, className: ansiStyleClass(style) });
+    }
+    if (spans.length === 0) {
+      spans.push({ text: " ", className: "" });
+    }
+    return { num: idx + 1, plain, spans };
+  });
+}
+
+function formatJobElapsed(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) {
+    return `${totalSec < 10 ? totalSec.toFixed(1) : Math.round(totalSec)}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = Math.floor(totalSec % 60);
+  if (mins < 60) return `${mins}m ${secs}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h ${String(remMins).padStart(2, "0")}m`;
+}
+
 function JobOutputScroller(p: {
   scrollKey: string;
   handle: string;
@@ -825,41 +968,77 @@ function JobOutputScroller(p: {
 }) {
   let preEl!: HTMLPreElement;
   let innerEl!: HTMLDivElement;
+  const [filter, setFilter] = createSignal("");
+  const savedInit = savedPaneScroll.get(p.scrollKey);
+  const [following, setFollowing] = createSignal(
+    savedInit ? savedInit.follow : true,
+  );
+  const [canScroll, setCanScroll] = createSignal(false);
+
+  const parsedLines = createMemo(() => parseAnsiLines(p.content()));
+  const trimmedFilter = () => filter().trim().toLowerCase();
+  const filteredLines = createMemo(() => {
+    const q = trimmedFilter();
+    const lines = parsedLines();
+    if (!q) return lines;
+    return lines.filter((line) => line.plain.toLowerCase().includes(q));
+  });
+
+  let followRef = savedInit ? savedInit.follow : true;
+  let lockedTopRef: number | null =
+    savedInit && !savedInit.follow ? savedInit.top : null;
+
+  function updateScrollState() {
+    if (!preEl || (preEl.clientHeight === 0 && preEl.scrollHeight === 0)) return;
+    const maxScroll = Math.max(0, preEl.scrollHeight - preEl.clientHeight);
+    const hasOverflow = maxScroll > 12;
+    setCanScroll(hasOverflow);
+    if (lockedTopRef !== null) {
+      if (maxScroll < lockedTopRef - 2) {
+        return;
+      }
+      if (Math.abs(preEl.scrollTop - lockedTopRef) > 4) {
+        lockedTopRef = null;
+      }
+    }
+    const atBottom = !hasOverflow || maxScroll - preEl.scrollTop < 36;
+    followRef = atBottom;
+    setFollowing(atBottom);
+    savedPaneScroll.set(p.scrollKey, { top: preEl.scrollTop, follow: atBottom });
+    notifyPaneScroll(p.scrollKey, preEl.scrollTop);
+  }
+
+  function jumpToTail() {
+    if (!preEl) return;
+    lockedTopRef = null;
+    followRef = true;
+    setFollowing(true);
+    preEl.scrollTop = preEl.scrollHeight;
+    savedPaneScroll.set(p.scrollKey, { top: preEl.scrollTop, follow: true });
+    notifyPaneScroll(p.scrollKey, preEl.scrollTop);
+  }
+
   onMount(() => {
-    const saved = savedPaneScroll.get(p.scrollKey);
-    let follow = saved ? saved.follow : true;
-    let lockedTop: number | null = saved && !saved.follow ? saved.top : null;
-    if (lockedTop !== null) {
-      preEl.scrollTop = lockedTop;
+    if (lockedTopRef !== null) {
+      preEl.scrollTop = lockedTopRef;
     } else {
       preEl.scrollTop = preEl.scrollHeight;
     }
     const clearLock = () => {
-      lockedTop = null;
-    };
-    const onScroll = () => {
-      if (preEl.clientHeight === 0 && preEl.scrollHeight === 0) return;
-      const maxScroll = Math.max(0, preEl.scrollHeight - preEl.clientHeight);
-      if (lockedTop !== null) {
-        if (maxScroll < lockedTop - 2) {
-          return;
-        }
-        if (Math.abs(preEl.scrollTop - lockedTop) > 4) {
-          lockedTop = null;
-        }
-      }
-      follow = preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight < 36;
-      savedPaneScroll.set(p.scrollKey, { top: preEl.scrollTop, follow });
-      notifyPaneScroll(p.scrollKey, preEl.scrollTop);
+      lockedTopRef = null;
     };
     const observer = new ResizeObserver(() => {
       if (preEl.clientHeight === 0 && preEl.scrollHeight === 0) return;
-      if (lockedTop !== null) {
-        preEl.scrollTop = lockedTop;
+      const maxScroll = Math.max(0, preEl.scrollHeight - preEl.clientHeight);
+      setCanScroll(maxScroll > 12);
+      if (lockedTopRef !== null) {
+        preEl.scrollTop = lockedTopRef;
+        setFollowing(false);
         return;
       }
-      if (follow) {
+      if (followRef) {
         preEl.scrollTop = preEl.scrollHeight;
+        setFollowing(true);
         savedPaneScroll.set(p.scrollKey, {
           top: preEl.scrollTop,
           follow: true,
@@ -870,35 +1049,101 @@ function JobOutputScroller(p: {
     observer.observe(innerEl);
     preEl.addEventListener("wheel", clearLock, { passive: true });
     preEl.addEventListener("pointerdown", clearLock, { passive: true });
-    preEl.addEventListener("scroll", onScroll, { passive: true });
+    preEl.addEventListener("scroll", updateScrollState, { passive: true });
+    requestAnimationFrame(updateScrollState);
     onCleanup(() => {
       observer.disconnect();
       preEl.removeEventListener("wheel", clearLock);
       preEl.removeEventListener("pointerdown", clearLock);
-      preEl.removeEventListener("scroll", onScroll);
+      preEl.removeEventListener("scroll", updateScrollState);
     });
   });
+
   return (
-    <pre
-      class="scroll"
-      ref={preEl}
-      data-job-scroller={p.stream}
-      aria-busy={p.loading()}
-    >
-      <div ref={innerEl}>
-        <For each={p.content().split("\n")}>
-          {(line, i) => (
-            <div
-              data-origin={
-                "Job " + p.handle + " " + p.stream + " L" + (i() + 1)
+    <div class="job-output-shell">
+      <div class="job-filter-bar" data-job-filter-bar>
+        <Search class="ft-filter-icon" aria-hidden="true" />
+        <input
+          type="text"
+          class="ft-filter-input mono"
+          data-job-filter-input
+          aria-label={`Filter ${p.stream} output`}
+          placeholder={`Filter ${p.stream}…`}
+          value={filter()}
+          onInput={(e) => setFilter(e.currentTarget.value)}
+        />
+        <Show when={trimmedFilter()}>
+          <span class="job-filter-count mono muted" data-job-filter-count>
+            {filteredLines().length}/{parsedLines().length}
+          </span>
+          <button
+            type="button"
+            class="ft-filter-clear"
+            data-job-filter-clear
+            aria-label="Clear filter"
+            title="Clear filter"
+            onClick={() => setFilter("")}
+          >
+            <X />
+          </button>
+        </Show>
+      </div>
+      <div class="job-scroller-wrap">
+        <pre
+          class="scroll job-output-pre mono"
+          ref={preEl}
+          data-job-scroller={p.stream}
+          aria-busy={p.loading()}
+        >
+          <div class="job-output-inner" ref={innerEl}>
+            <For
+              each={filteredLines()}
+              fallback={
+                <div class="job-filter-empty muted" data-job-filter-empty>
+                  No lines match “{filter().trim()}”.
+                </div>
               }
             >
-              {line || " "}
-            </div>
-          )}
-        </For>
+              {(line) => (
+                <div
+                  class="job-line"
+                  data-job-line={line.num}
+                  data-origin={
+                    "Job " + p.handle + " " + p.stream + " L" + line.num
+                  }
+                >
+                  <span class="job-line-num" aria-hidden="true">
+                    {line.num}
+                  </span>
+                  <span class="job-line-text">
+                    <For each={line.spans}>
+                      {(span) =>
+                        span.className ? (
+                          <span class={span.className}>{span.text}</span>
+                        ) : (
+                          <>{span.text}</>
+                        )
+                      }
+                    </For>
+                  </span>
+                </div>
+              )}
+            </For>
+          </div>
+        </pre>
+        <Show when={canScroll() && !following()}>
+          <button
+            type="button"
+            class="job-follow-pill"
+            data-job-follow-tail
+            onClick={jumpToTail}
+          >
+            <ArrowDown />
+            <span>Follow tail</span>
+          </button>
+        </Show>
       </div>
-    </pre>
+    </div>
   );
 }
 
@@ -908,7 +1153,9 @@ function Job(p: DocumentProps) {
     call = p.client.call;
   const [stream, select] = createSignal<"stdout" | "stderr">("stdout"),
     [error, fail] = createSignal(""),
-    [sure, ask] = createSignal(false);
+    [sure, ask] = createSignal(false),
+    [copied, setCopied] = createSignal(false),
+    [nowMs, setNowMs] = createSignal(Date.now());
   const [data, { refetch }] = createResource(
     () => (p.pane.kind === "agent" ? ("agent" as const) : stream()),
     async (source) => {
@@ -940,59 +1187,227 @@ function Job(p: DocumentProps) {
   };
   const job = () => p.view.attached.jobs.find((j) => j.handle === handle);
   const running = () => ["running", "queued"].includes(job()?.status ?? "");
+  const titleText = () => (job()?.label || "").trim() || handle;
+  const elapsedLabel = createMemo(() => {
+    const j = job();
+    if (!j) return "";
+    if (typeof j.duration_ms === "number" && Number.isFinite(j.duration_ms)) {
+      return formatJobElapsed(j.duration_ms);
+    }
+    if (j.started_at) {
+      const started = Date.parse(j.started_at);
+      if (Number.isFinite(started)) {
+        return formatJobElapsed(Math.max(0, nowMs() - started));
+      }
+    }
+    return "";
+  });
+
   onMount(() => {
-    const t = setInterval(() => {
+    const poll = setInterval(() => {
       if (running() && !data.loading) void refetch();
     }, 1800);
-    onCleanup(() => clearInterval(t));
+    const tick = setInterval(() => {
+      if (running()) setNowMs(Date.now());
+    }, 1000);
+    onCleanup(() => {
+      clearInterval(poll);
+      clearInterval(tick);
+    });
   });
+
+  createEffect(() => {
+    if (!running() && sure()) {
+      ask(false);
+    }
+  });
+
+  createEffect(() => {
+    if (!sure()) return;
+    const timer = setTimeout(() => ask(false), 3000);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        ask(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    onCleanup(() => {
+      clearTimeout(timer);
+      window.removeEventListener("keydown", onKeyDown, true);
+    });
+  });
+
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+  });
+
+  async function copyJobText() {
+    const cur = data();
+    const text =
+      cur && cur.kind === "job"
+        ? cur.content
+        : job()?.command_or_model || titleText();
+    try {
+      await writeClipboard(text);
+      setCopied(true);
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard unavailable.
+    }
+  }
+
   return (
-    <>
-      <div class="document">
-        <div class="row">
-          <span class="fill">
-            {job()?.status} · {handle}
-          </span>
-          <Show when={p.pane.kind === "job"}>
-            <button
-              onClick={() =>
-                select(stream() === "stdout" ? "stderr" : "stdout")
+    <div class="job-pane" data-job-pane={handle}>
+      <div class="pane-head job-pane-head" data-job-header>
+        <div class="pane-head-row">
+          <div class="pane-head-title-group">
+            <span
+              class="pane-head-title truncate"
+              data-job-title
+              title={
+                job()?.label && job()?.label !== handle
+                  ? `${job()!.label} (${handle})`
+                  : handle
               }
             >
-              {stream()}
-            </button>
-          </Show>
-          <button title="Refresh job" onClick={() => refetch()}>
-            <RefreshCw />
-          </button>
-          <Show when={running()}>
+              {titleText()}
+            </span>
+            <Show when={job()?.status}>
+              {(st) => (
+                <span
+                  class={`rs-bg-task-status is-${st()}`}
+                  data-job-status={st()}
+                >
+                  {st()}
+                </span>
+              )}
+            </Show>
+            <Show when={elapsedLabel()}>
+              {(el) => (
+                <span class="job-elapsed mono" data-job-elapsed>
+                  {el()}
+                </span>
+              )}
+            </Show>
+          </div>
+          <div class="pane-head-actions">
+            <Show when={p.pane.kind === "job"}>
+              <div
+                class="md-mode-switch job-stream-switch"
+                role="group"
+                aria-label="Job output stream"
+                data-job-stream-switch
+              >
+                <button
+                  type="button"
+                  class="md-mode-btn"
+                  classList={{ chosen: stream() === "stdout" }}
+                  aria-pressed={stream() === "stdout"}
+                  data-job-stream="stdout"
+                  onClick={() => select("stdout")}
+                >
+                  stdout
+                </button>
+                <button
+                  type="button"
+                  class="md-mode-btn"
+                  classList={{ chosen: stream() === "stderr" }}
+                  aria-pressed={stream() === "stderr"}
+                  data-job-stream="stderr"
+                  onClick={() => select("stderr")}
+                >
+                  stderr
+                </button>
+              </div>
+            </Show>
             <button
-              class="danger"
-              onClick={async () => {
-                if (!sure()) return ask(true);
-                try {
-                  await call({ type: "cancel_job", session_key, handle });
-                } catch (e) {
-                  fail(String(e));
-                }
-                ask(false);
-              }}
+              type="button"
+              class="file-icon-btn"
+              data-job-copy
+              title={
+                copied()
+                  ? "Copied"
+                  : p.pane.kind === "job"
+                    ? `Copy ${stream()}`
+                    : "Copy command"
+              }
+              aria-label={
+                p.pane.kind === "job" ? `Copy ${stream()}` : "Copy command"
+              }
+              onClick={() => void copyJobText()}
             >
-              <Square />
-              {sure() ? "Confirm stop" : "Stop"}
+              <Show when={copied()} fallback={<Copy />}>
+                <Check />
+              </Show>
             </button>
-          </Show>
+            <button
+              type="button"
+              class="file-icon-btn"
+              data-job-refresh
+              title="Refresh job"
+              aria-label="Refresh job"
+              onClick={() => refetch()}
+            >
+              <RefreshCw />
+            </button>
+            <Show when={running()}>
+              <button
+                type="button"
+                class="pane-head-btn danger job-stop-btn"
+                classList={{ armed: sure() }}
+                data-job-stop
+                data-job-stop-armed={sure() ? "true" : undefined}
+                title={
+                  sure()
+                    ? "Click again to stop (Esc or wait 3s to cancel)"
+                    : "Stop job"
+                }
+                onClick={async () => {
+                  if (!sure()) {
+                    ask(true);
+                    return;
+                  }
+                  try {
+                    await call({ type: "cancel_job", session_key, handle });
+                    fail("");
+                  } catch (e) {
+                    fail(String(e));
+                  }
+                  ask(false);
+                }}
+              >
+                <Square />
+                <span>{sure() ? "Confirm stop" : "Stop"}</span>
+              </button>
+            </Show>
+          </div>
         </div>
-        <code>{job()?.command_or_model}</code>
-        <div class="error">{error()}</div>
+        <Show when={job()?.command_or_model}>
+          {(cmd) => (
+            <code
+              class="pane-head-sub mono truncate"
+              data-job-command
+              title={cmd()}
+            >
+              {cmd()}
+            </code>
+          )}
+        </Show>
+        <Show when={error()}>
+          <div class="job-head-error error">{error()}</div>
+        </Show>
       </div>
       <Show
         when={!data.error}
-        fallback={<p class="error">{String(data.error)}</p>}
+        fallback={<p class="error job-pane-msg">{String(data.error)}</p>}
       >
         <Show
           when={!pendingStreamSwitch()}
-          fallback={<p class="muted">Loading {stream()}…</p>}
+          fallback={<p class="muted job-pane-msg">Loading {stream()}…</p>}
         >
           <Show when={data()}>
             {(d) => (
@@ -1070,7 +1485,7 @@ function Job(p: DocumentProps) {
           </Show>
         </Show>
       </Show>
-    </>
+    </div>
   );
 }
 
@@ -1239,15 +1654,82 @@ function Artifact(
 
 function PlanDoc(p: DocumentProps) {
   let scroller: HTMLDivElement | undefined;
+  const [copied, setCopied] = createSignal(false);
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+  });
+
   usePaneScrollMemory(
     () => scroller,
     () => `${p.view.session_key}\0${p.pane.id}`,
     false,
   );
+
+  const plan = () => p.view.attached.active_plan;
+  const planPath = () => (plan()?.path ?? "").trim();
+  const planContent = () => plan()?.content ?? "";
+  const hasContent = () => planContent().trim().length > 0;
+
+  async function copyMarkdown() {
+    if (!hasContent()) return;
+    try {
+      await writeClipboard(planContent());
+      setCopied(true);
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard unavailable.
+    }
+  }
+
   return (
-    <div class="scroll document" ref={scroller} data-origin="Active plan">
-      <div class="doc-inner">
-        <Markdown text={p.view.attached.active_plan?.content || ""} />
+    <div class="plan-pane" data-plan-pane>
+      <div class="pane-head plan-pane-head" data-plan-header>
+        <div class="pane-head-row">
+          <div class="pane-head-title-group">
+            <span
+              class="plan-path mono truncate"
+              data-plan-path
+              title={planPath() || "Active plan"}
+            >
+              {planPath() || "Active plan"}
+            </span>
+          </div>
+          <div class="pane-head-actions">
+            <button
+              type="button"
+              class="pane-head-btn"
+              data-plan-copy
+              disabled={!hasContent()}
+              title={copied() ? "Copied Markdown" : "Copy Markdown"}
+              onClick={() => void copyMarkdown()}
+            >
+              <Show when={copied()} fallback={<Copy />}>
+                <Check />
+              </Show>
+              <span>{copied() ? "Copied" : "Copy Markdown"}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div
+        class="scroll document plan-scroll"
+        ref={scroller}
+        data-origin="Active plan"
+      >
+        <Show
+          when={hasContent()}
+          fallback={
+            <div class="pane-empty plan-empty muted" data-plan-empty>
+              No active plan yet.
+            </div>
+          }
+        >
+          <div class="doc-inner plan-body" data-plan-body>
+            <Markdown text={planContent()} />
+          </div>
+        </Show>
       </div>
     </div>
   );
@@ -1260,16 +1742,118 @@ function TodosDoc(p: DocumentProps) {
     () => `${p.view.session_key}\0${p.pane.id}`,
     false,
   );
+
+  const turnInFlight = () =>
+    !!p.client.summary(p.view.session_key)?.activity.turn_in_flight;
+
+  const items = createMemo(() =>
+    (p.view.attached.todos ?? []).map((entry) => ({
+      id: entry.id,
+      title: (entry.title || entry.id || "").trim(),
+      status: normalizeTodoStatus(entry.status),
+      rawStatus: (entry.status ?? "").trim() || "(empty)",
+      dependsOn: Array.isArray(entry.depends_on)
+        ? entry.depends_on.filter(Boolean)
+        : [],
+    })),
+  );
+  const titleById = createMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of items()) {
+      map.set(item.id, item.title);
+    }
+    return map;
+  });
+  const completedCount = createMemo(
+    () => items().filter((t) => t.status === "completed").length,
+  );
+  const totalCount = () => items().length;
+  const progressPct = createMemo(() =>
+    totalCount() ? Math.round((completedCount() / totalCount()) * 100) : 0,
+  );
+
   return (
-    <div class="scroll document" ref={scroller}>
-      <div class="doc-inner">
-        <For each={p.view.attached.todos}>
-          {(t) => (
-            <p data-origin={"Todo " + t.id}>
-              {t.title} · {t.status}
-            </p>
-          )}
-        </For>
+    <div class="todos-pane" data-todos-pane>
+      <div class="pane-head todos-pane-head" data-todos-header>
+        <div class="pane-head-row">
+          <div class="pane-head-title-group">
+            <TodoProgressRing
+              pct={progressPct()}
+              complete={totalCount() > 0 && completedCount() === totalCount()}
+            />
+            <span class="pane-head-title">Todos</span>
+            <span class="todos-doc-count mono" data-todos-doc-count>
+              {completedCount()}/{totalCount()} steps
+            </span>
+          </div>
+        </div>
+      </div>
+      <div class="scroll document todos-scroll" ref={scroller}>
+        <Show
+          when={totalCount() > 0}
+          fallback={
+            <div class="pane-empty todos-empty muted" data-todos-empty>
+              No todos yet.
+            </div>
+          }
+        >
+          <div class="doc-inner todos-doc-inner">
+            <ul class="todos-doc-list" data-todos-doc-list>
+              <For each={items()}>
+                {(item) => (
+                  <li
+                    class={`todo-bar-item todos-doc-item is-${item.status}`}
+                    data-origin={"Todo " + item.id}
+                    data-todo-doc-item={item.id}
+                    data-todo-status={item.status}
+                  >
+                    <TodoStatusIcon
+                      status={item.status}
+                      rawStatus={item.rawStatus}
+                      turnInFlight={turnInFlight()}
+                    />
+                    <div class="todos-doc-main">
+                      <div class="todos-doc-title-row">
+                        <span class="todo-item-title">{item.title}</span>
+                        <Show when={item.status === "unknown"}>
+                          <span
+                            class="todo-status-unknown-badge mono"
+                            data-todo-unknown-status={item.rawStatus}
+                          >
+                            {item.rawStatus}
+                          </span>
+                        </Show>
+                      </div>
+                      <Show when={item.dependsOn.length > 0}>
+                        <div class="todo-deps" data-todo-deps>
+                          <For each={item.dependsOn}>
+                            {(dep) => {
+                              const resolved = () => titleById().get(dep);
+                              return (
+                                <span
+                                  class="todo-dep-chip mono"
+                                  data-todo-dep={dep}
+                                  title={
+                                    resolved()
+                                      ? `Depends on ${dep}: ${resolved()}`
+                                      : `Depends on ${dep}`
+                                  }
+                                >
+                                  <Link2 aria-hidden="true" />
+                                  <span>{dep}</span>
+                                </span>
+                              );
+                            }}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </div>
+        </Show>
       </div>
     </div>
   );
