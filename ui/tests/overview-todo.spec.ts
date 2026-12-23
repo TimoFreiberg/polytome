@@ -1759,3 +1759,515 @@ test("OverviewPopover renders Uploads section with user prompt attachments at 32
 
   expect(pageErrors).toEqual([]);
 });
+
+test("OverviewPopover latches auto-expansion when subagents clear and shows attention dot for all active job statuses", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const sessionA = {
+    session_key: "local:latch-a",
+    host_id: "local",
+    remote_host_label: null,
+    session_id: "latch-a",
+    title: "Latch Session A",
+    project_path: "/repo/demo",
+    project_name: "demo",
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+  const sessionB = {
+    ...sessionA,
+    session_key: "local:latch-b",
+    session_id: "latch-b",
+    title: "Latch Session B",
+  };
+
+  let attachedA: {
+    jobs: Array<{
+      handle: string;
+      job_kind: string;
+      status: string;
+      label: string;
+    }>;
+    artifacts: unknown[];
+    surfaces: unknown[];
+    flags: unknown[];
+    todos: unknown[];
+  } = { jobs: [], artifacts: [], surfaces: [], flags: [], todos: [] };
+
+  let activeWs: { send: (data: string) => void } | null = null;
+  const pushJobsA = (
+    jobs: Array<{
+      handle: string;
+      job_kind: string;
+      status: string;
+      label: string;
+    }>,
+  ) => {
+    attachedA = { ...attachedA, jobs };
+    activeWs?.send(
+      JSON.stringify({
+        event: {
+          type: "session_attached_updated",
+          session_key: "local:latch-a",
+          attached: attachedA,
+        },
+      }),
+    );
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    activeWs = ws;
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA, sessionB],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        const isA = req.session_key === "local:latch-a";
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: isA ? "Latch Session A" : "Latch Session B",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: isA
+            ? attachedA
+            : { jobs: [], artifacts: [], surfaces: [], flags: [], todos: [] },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Latch Session A" })).toBeVisible();
+
+  const trigger = p.locator("[data-overview-trigger]");
+  const popover = p.locator("[data-overview-popover]");
+  const dot = trigger.locator("[data-overview-attention-dot]");
+
+  // 1. Auto-expand on first subagent, then remove the subagent -> Overview stays open (latched).
+  await expect(popover).toHaveCount(0);
+  pushJobsA([
+    { handle: "sub-1", job_kind: "subagent", status: "running", label: "Subagent 1" },
+  ]);
+  await expect(popover).toBeVisible();
+
+  pushJobsA([]);
+  await expect(popover).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+  // Switching away and back preserves latched open state.
+  await p.locator(".session", { hasText: "Latch Session B" }).click();
+  await expect(popover).toHaveCount(0);
+  await p.locator(".session", { hasText: "Latch Session A" }).click();
+  await expect(popover).toBeVisible();
+
+  // Explicit close dismisses it and sets pref=false.
+  await popover.locator("[data-overview-close]").click();
+  await expect(popover).toHaveCount(0);
+
+  // 2. Verify attention dot recognizes all active job statuses case-insensitively.
+  for (const status of [
+    "starting",
+    "pending",
+    "reconnecting",
+    "in_progress",
+    "reserved",
+    "stopping",
+    "STARTING",
+    "In_Progress",
+  ]) {
+    pushJobsA([
+      { handle: "sh-1", job_kind: "shell", status, label: `Job ${status}` },
+    ]);
+    await expect(dot, `expected attention dot for status=${status}`).toBeVisible();
+  }
+
+  for (const status of ["completed", "failed", "cancelled"]) {
+    pushJobsA([
+      { handle: "sh-1", job_kind: "shell", status, label: `Job ${status}` },
+    ]);
+    await expect(dot, `expected no attention dot for status=${status}`).toHaveCount(0);
+  }
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("OverviewPopover upload click unfolds long prompt and scrolls specific attachment into view", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const longPrompt = Array.from(
+    { length: 24 },
+    (_, i) => `Prompt requirement line ${i + 1}: verify upload navigation unfolds long prompts.`,
+  ).join("\n");
+  const longAnswer = Array.from(
+    { length: 40 },
+    (_, i) => `### Section ${i + 1}\n\nDetailed response paragraph ${i + 1} with plenty of vertical height to push the prompt far above the viewport.\n`,
+  ).join("\n");
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:upload-scroll",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "upload-scroll",
+              title: "Upload Scroll Session",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Upload Scroll Session",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "turn-long-1",
+              prompt_id: "p-long-1",
+              user_prompt: {
+                text: longPrompt,
+                attachments: [
+                  {
+                    attachment_id: "att-img-1",
+                    media_type: "image/png",
+                    byte_length: 24576,
+                    availability: "available",
+                    text_fallback: "architecture-diagram.png",
+                  },
+                  {
+                    attachment_id: "att-pdf-2",
+                    media_type: "application/pdf",
+                    byte_length: 1572864,
+                    availability: "available",
+                    text_fallback: "spec.pdf",
+                  },
+                ],
+              },
+              pre_answer_prose: [],
+              activity_groups: [],
+              final_answer_markdown: longAnswer,
+              completion: { state: "completed_collapsed", duration_ms: 800 },
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "read_attachment") {
+        data = {
+          artifact_id: req.artifact_id,
+          offset: 0,
+          total_bytes: 68,
+          media_type: "image/png",
+          data_base64:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 760 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Upload Scroll Session" })).toBeVisible();
+
+  const turn = p.locator('[data-pane="chat"] [data-turn="turn-long-1"]');
+  await expect(turn.locator(".operator.prompt-folded")).toBeVisible();
+  await expect(turn.locator(".prompt-toggle")).toHaveAttribute("aria-expanded", "false");
+
+  // Scroll transcript to the very bottom so the prompt & attachments are far offscreen.
+  await p.locator(".thread").evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+
+  await p.locator("[data-overview-trigger]").click();
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+  await popover.locator('[data-overview-item="upload:att-pdf-2"]').click();
+
+  await expect(popover).toHaveCount(0);
+  await expect(turn.locator(".operator.prompt-folded")).toHaveCount(0);
+  await expect(turn.locator(".prompt-toggle")).toHaveAttribute("aria-expanded", "true");
+
+  const targetAtt = turn.locator('[data-attachment-id="att-pdf-2"]');
+  await expect(targetAtt).toBeVisible();
+  await expect
+    .poll(async () => {
+      const threadBox = await p.locator(".thread").boundingBox();
+      const attBox = await targetAtt.boundingBox();
+      if (!threadBox || !attBox) return false;
+      return (
+        attBox.y >= threadBox.y &&
+        attBox.y + attBox.height <= threadBox.y + threadBox.height
+      );
+    })
+    .toBe(true);
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("OverviewPopover lets composer slash picker consume Escape before dismissing Overview", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:esc-prio",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "esc-prio",
+              title: "Escape Priority Session",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [
+            {
+              canonical: "/help",
+              aliases: ["/h"],
+              category: "immediate",
+              description: "Show commands",
+            },
+          ],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Escape Priority Session",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [
+              {
+                handle: "sub-1",
+                job_kind: "subagent",
+                status: "running",
+                label: "Helper",
+              },
+            ],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "search_session_files") {
+        data = {
+          items: [
+            { rel_path: "src/Session.tsx", score: 100 },
+          ],
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Escape Priority Session" })).toBeVisible();
+
+  const trigger = p.locator("[data-overview-trigger]");
+  const popover = p.locator("[data-overview-popover]");
+  const composer = p.locator("[data-composer]");
+
+  // Auto-expanded because of subagent.
+  await expect(popover).toBeVisible();
+
+  // Open slash suggestions picker in composer while Overview is open.
+  await composer.click();
+  await p.keyboard.insertText("/h");
+  const suggestionsPopover = p.locator(".suggestions-popover");
+  await expect(suggestionsPopover).toBeVisible();
+
+  // First Escape closes the slash picker and leaves Overview open.
+  await p.keyboard.press("Escape");
+  await expect(suggestionsPopover).toHaveCount(0);
+  await expect(popover).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+  // Open @ file picker in composer while Overview is still open.
+  await p.keyboard.insertText(" @src");
+  await expect(suggestionsPopover).toBeVisible();
+
+  // Escape closes the @ picker and still leaves Overview open.
+  await p.keyboard.press("Escape");
+  await expect(suggestionsPopover).toHaveCount(0);
+  await expect(popover).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+  // Next Escape (with no composer picker open) dismisses Overview and restores focus to Overview trigger.
+  await p.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await expect(trigger).toBeFocused();
+
+  expect(pageErrors).toEqual([]);
+});

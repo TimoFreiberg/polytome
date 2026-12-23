@@ -99,6 +99,21 @@ const FILES_PANE: Pane = {
   title: "Files",
 };
 
+const ACTIVE_JOB_STATUSES = new Set([
+  "running",
+  "queued",
+  "reserved",
+  "pending",
+  "starting",
+  "reconnecting",
+  "in_progress",
+  "stopping",
+]);
+
+function isActiveJobStatus(status: string | undefined): boolean {
+  return !!status && ACTIVE_JOB_STATUSES.has(status.toLowerCase());
+}
+
 export function Workbench(p: {
   session: Session;
   client?: Client;
@@ -264,7 +279,7 @@ export function Workbench(p: {
     availablePanes().some(
       (pane) =>
         (pane.kind === "agent" || pane.kind === "job") &&
-        (pane.status === "running" || pane.status === "queued"),
+        isActiveJobStatus(pane.status),
     ),
   );
   const overviewAttention = createMemo(

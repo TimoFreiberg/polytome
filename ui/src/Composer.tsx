@@ -1558,6 +1558,9 @@ export function Composer(p: {
         return;
       }
       dismissSuggestions({ rememberToken: true });
+      if (document.querySelector("[data-overview-popover]")) {
+        return;
+      }
       if (cancellableTurn()) {
         e.preventDefault();
         void cancelActiveTurn();

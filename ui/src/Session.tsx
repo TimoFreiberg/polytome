@@ -195,6 +195,11 @@ export function SessionPane(p: {
 
   if (p.pane.id === "chat") {
     createEffect(() => {
+      if (hasSubagent() && getOverviewPref(session_key) === undefined) {
+        setOverviewPref(session_key, true);
+      }
+    });
+    createEffect(() => {
       window.dispatchEvent(
         new CustomEvent("pt-session-overview-state", {
           detail: { session_key, open: overviewOpen() },
@@ -493,14 +498,23 @@ export function SessionPane(p: {
                     title: surface.surface_id,
                   });
                 }}
-                onOpenUpload={({ turnId }) => {
-                  const turnEl = document.querySelector<HTMLElement>(
-                    `[data-pane="chat"] [data-turn="${CSS.escape(turnId)}"]`,
+                onOpenUpload={({
+                  turnId,
+                  attachmentId,
+                  attachmentIndex,
+                  legacy,
+                }) => {
+                  window.dispatchEvent(
+                    new CustomEvent("pt-reveal-upload", {
+                      detail: {
+                        session_key,
+                        turn_id: turnId,
+                        attachment_id: attachmentId,
+                        attachment_index: attachmentIndex,
+                        legacy,
+                      },
+                    }),
                   );
-                  turnEl?.scrollIntoView({
-                    behavior: "smooth",
-                    block: "center",
-                  });
                 }}
               />
               <Show when={stopped()}>

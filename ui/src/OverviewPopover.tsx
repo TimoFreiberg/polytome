@@ -50,6 +50,9 @@ type OverviewUploadItem = {
   key: string;
   itemId: string;
   turnId: string;
+  attachmentId?: string;
+  attachmentIndex: number;
+  legacy?: boolean;
   title: string;
   subtitle: string;
   isImage: boolean;
@@ -111,7 +114,13 @@ export function OverviewPopover(p: {
   onOpenAttachedArtifact: (artifact: ArtifactEntry) => void;
   onOpenHtmlFile: (relPath: string) => void;
   onOpenSurface: (surface: PluginSurfaceEntry) => void;
-  onOpenUpload?: (upload: { turnId: string; itemId: string }) => void;
+  onOpenUpload?: (upload: {
+    turnId: string;
+    itemId: string;
+    attachmentId?: string;
+    attachmentIndex: number;
+    legacy?: boolean;
+  }) => void;
 }) {
   const activePlan = createMemo(() => p.view.attached.active_plan ?? null);
   const reviewItems = createMemo(() => buildTurnEdits(p.evidence ?? [], p.projectPath));
@@ -138,6 +147,9 @@ export function OverviewPopover(p: {
             key: `${item.turn_id}:${id}:${idx}`,
             itemId: `upload:${id}`,
             turnId: item.turn_id,
+            attachmentId: att.attachment_id?.trim() || undefined,
+            attachmentIndex: idx,
+            legacy: false,
             title,
             subtitle: [typePart, sizePart].filter(Boolean).join(" · "),
             isImage,
@@ -152,6 +164,8 @@ export function OverviewPopover(p: {
             key: id,
             itemId: `upload:${id}`,
             turnId: item.turn_id,
+            attachmentIndex: idx,
+            legacy: true,
             title: `Image ${idx + 1}`,
             subtitle: "IMAGE",
             isImage: true,
@@ -253,15 +267,21 @@ export function OverviewPopover(p: {
     if (!p.open) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeEvent(ev)) return;
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        p.onClose({ restoreFocus: true });
+      if (ev.key !== "Escape") return;
+      if (
+        document.querySelector(
+          ".suggestions-popover, .prompt-history-search, .foot-pop, .context-menu, .overlay, .pin",
+        )
+      ) {
+        return;
       }
+      ev.preventDefault();
+      ev.stopPropagation();
+      p.onClose({ restoreFocus: true });
     };
-    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onKeyDown);
     onCleanup(() => {
-      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keydown", onKeyDown);
     });
   });
 
@@ -503,7 +523,13 @@ export function OverviewPopover(p: {
                           class="overview-row"
                           data-overview-item={upload.itemId}
                           onClick={() => {
-                            p.onOpenUpload?.({ turnId: upload.turnId, itemId: upload.itemId });
+                            p.onOpenUpload?.({
+                              turnId: upload.turnId,
+                              itemId: upload.itemId,
+                              attachmentId: upload.attachmentId,
+                              attachmentIndex: upload.attachmentIndex,
+                              legacy: upload.legacy,
+                            });
                             p.onClose({ restoreFocus: false });
                           }}
                         >

@@ -1224,6 +1224,7 @@ function UserPromptAttachments(p: {
       <For each={p.attachments}>
         {(att, idx) => {
           const entry = () => states()[idx()] ?? { status: "loading" as const };
+          const attId = () => att.attachment_id?.trim() || undefined;
           return (
             <Show
               when={entry().status === "loaded"}
@@ -1234,6 +1235,8 @@ function UserPromptAttachments(p: {
                     <span
                       class="prompt-image-fallback"
                       data-prompt-image-error
+                      data-attachment-id={attId()}
+                      data-attachment-index={idx()}
                       title={
                         (
                           entry() as Extract<
@@ -1257,6 +1260,8 @@ function UserPromptAttachments(p: {
                   <span
                     class="prompt-image-placeholder"
                     data-prompt-image-loading
+                    data-attachment-id={attId()}
+                    data-attachment-index={idx()}
                     aria-label="Loading image"
                   >
                     <LoaderCircle class="spin" />
@@ -1268,6 +1273,8 @@ function UserPromptAttachments(p: {
                 type="button"
                 class="prompt-image-thumb"
                 data-prompt-image-thumb
+                data-attachment-id={attId()}
+                data-attachment-index={idx()}
                 title="Preview image"
                 aria-label={`Preview attached image ${idx() + 1}`}
                 onClick={(e) => openAt(idx(), e.currentTarget)}
@@ -1966,7 +1973,7 @@ function TurnView(p: {
                   when={(q().attachments?.length ?? 0) > 0}
                   fallback={
                     <Show when={(q().images_count ?? 0) > 0}>
-                      <div class="operator-images-legacy">
+                      <div class="operator-images-legacy" data-prompt-images-legacy>
                         {q().images_count}{" "}
                         {q().images_count === 1 ? "image" : "images"}
                       </div>
@@ -3077,6 +3084,73 @@ export function Transcript(p: {
       persistScroll();
     };
     window.addEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
+    const onRevealUpload = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          session_key?: string;
+          turn_id?: string;
+          attachment_id?: string;
+          attachment_index?: number;
+          legacy?: boolean;
+        }>
+      ).detail;
+      if (!detail?.turn_id) return;
+      if (detail.session_key && detail.session_key !== p.sessionKey) return;
+      const turnEl = content.querySelector<HTMLElement>(
+        `[data-turn="${CSS.escape(detail.turn_id)}"]`,
+      );
+      if (!turnEl) return;
+      lockedRestoreTop = null;
+      follow = false;
+      const foldedOperator = turnEl.querySelector<HTMLElement>(
+        ".operator.prompt-folded",
+      );
+      if (foldedOperator) {
+        const toggle = turnEl.querySelector<HTMLButtonElement>(
+          ".prompt-toggle[aria-expanded='false']",
+        );
+        toggle?.click();
+      }
+      const scrollTarget = () => {
+        const idEsc = detail.attachment_id
+          ? CSS.escape(detail.attachment_id)
+          : "";
+        const idxAttr =
+          typeof detail.attachment_index === "number"
+            ? `[data-attachment-index="${detail.attachment_index}"]`
+            : "";
+        const target =
+          (idEsc && idxAttr
+            ? turnEl.querySelector<HTMLElement>(
+                `[data-attachment-id="${idEsc}"]${idxAttr}`,
+              )
+            : null) ??
+          (idEsc
+            ? turnEl.querySelector<HTMLElement>(
+                `[data-attachment-id="${idEsc}"]`,
+              )
+            : null) ??
+          (idxAttr ? turnEl.querySelector<HTMLElement>(idxAttr) : null) ??
+          (detail.legacy
+            ? turnEl.querySelector<HTMLElement>("[data-prompt-images-legacy]")
+            : null) ??
+          turnEl.querySelector<HTMLElement>("[data-prompt-images]") ??
+          turnEl;
+        target.scrollIntoView({ block: "center" });
+        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        follow = dist <= FOLLOW_SNAP_PX;
+        setShowJumpPill(!follow && dist > JUMP_PILL_PX);
+        lastScrollTop = el.scrollTop;
+        if (!follow) captureReadingAnchor();
+        persistScroll();
+      };
+      if (foldedOperator) {
+        requestAnimationFrame(scrollTarget);
+      } else {
+        scrollTarget();
+      }
+    };
+    window.addEventListener("pt-reveal-upload", onRevealUpload);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.defaultPrevented || hasOpenModal()) return;
@@ -3131,6 +3205,7 @@ export function Transcript(p: {
       content.removeEventListener("toggle", onDetailsToggle, true);
       window.removeEventListener("pt-resume-follow", onResumeFollow);
       window.removeEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
+      window.removeEventListener("pt-reveal-upload", onRevealUpload);
       window.removeEventListener("keydown", onWindowKey, true);
     });
   });
