@@ -1815,6 +1815,7 @@ export async function live(): Promise<Live> {
     },
     configure: async (hosts: SshHostInput[]) => {
       const res = await call({ type: "configure_ssh_hosts", hosts });
+      setPreferencesSignal((prev) => ({ ...prev, ssh_hosts: hosts }));
       update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
     },
     archive: async (id, confirmed): Promise<ArchiveOutcome> => {

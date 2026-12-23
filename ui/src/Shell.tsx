@@ -13,6 +13,7 @@ import { TooltipHost } from "./Tooltip";
 import { hasOpenModal } from "./Modal";
 import {
   Archive,
+  FolderPlus,
   FolderOpen,
   Folder,
   Search,
@@ -388,7 +389,9 @@ export function Shell(p: {
     [projectRoots, setProjectRoots] = createSignal<string[]>(["~/src"]),
     [rootsOpen, setRootsOpen] = createSignal(false),
     [rootsDraft, setRootsDraft] = createSignal("~/src"),
-    [pickerHost, setPickerHost] = createSignal("local"),
+    [pickerHost, setPickerHost] = createSignal("all"),
+    [addingHost, setAddingHost] = createSignal(false),
+    [savingHosts, setSavingHosts] = createSignal(false),
     [recentFilesByKey, setRecentFilesByKey] = createSignal<
       Record<string, string[]>
     >({});
@@ -568,11 +571,15 @@ export function Shell(p: {
       }
       return style;
     }),
-    sshAliases = createMemo(() =>
-      (c.hosts?.() ?? [])
-        .filter((x) => !x.is_local)
-        .map((x) => x.ssh_target || x.host_id.replace(/^ssh:/, "")),
-    );
+    sshHosts = createMemo(() => {
+      const configs = c.preferences?.().ssh_hosts ?? [];
+      return (c.hosts?.() ?? [])
+        .filter((h) => !h.is_local)
+        .map((h) => {
+          const alias = h.ssh_target || h.host_id.replace(/^ssh:/, "");
+          return configs.find((config) => config.alias === alias) ?? { alias };
+        });
+    });
   const storedLeftWidth = local<number | null>(LEFT_SIDEBAR_STORAGE_KEY, null);
   const [leftSidebarWidth, setLeftSidebarWidth] = createSignal<number | null>(
     typeof storedLeftWidth === "number" && Number.isFinite(storedLeftWidth)
@@ -942,13 +949,61 @@ export function Shell(p: {
       setHostNote("Host configuration unavailable");
       return;
     }
+    if (savingHosts()) return;
+    setSavingHosts(true);
+    setHostNote("");
     try {
       await c.configure(hosts);
       setHostAlias("");
       setHostNote("Saved");
+      return true;
     } catch (e) {
       setHostNote(String(e));
+    } finally {
+      setSavingHosts(false);
     }
+  }
+  function AddHostForm() {
+    let mounted = true;
+    onCleanup(() => {
+      mounted = false;
+    });
+    return (
+      <>
+        <form
+          class="row"
+          data-host-select
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const alias = hostAlias().trim();
+            if (!alias || savingHosts()) return;
+            const hosts = sshHosts();
+            if (!hosts.some((h) => h.alias === alias)) {
+              if (!(await saveHosts([...hosts, { alias }]))) return;
+            }
+            if (mounted && addingHost()) {
+              setAddingHost(false);
+              selectPickerHost("ssh:" + alias);
+            }
+          }}
+        >
+          <input
+            class="fill"
+            aria-label="SSH host alias"
+            placeholder="SSH host alias"
+            value={hostAlias()}
+            disabled={savingHosts()}
+            onInput={(e) => setHostAlias(e.currentTarget.value)}
+          />
+          <button type="submit" disabled={savingHosts() || !hostAlias().trim()}>
+            {savingHosts() ? "Connecting…" : "Add host"}
+          </button>
+        </form>
+        <Show when={hostNote()}>
+          <small role="status">{hostNote()}</small>
+        </Show>
+      </>
+    );
   }
   async function resumeHistory(entry: HistoricalSessionEntry) {
     try {
@@ -1078,6 +1133,8 @@ export function Shell(p: {
     search("");
     setModalKbdIdx(0);
     setHostNote("");
+    setAddingHost(false);
+    setHostAlias("");
     setRootsOpen(false);
     clear();
     if (t === "Archive") fetchHistory("");
@@ -1584,9 +1641,17 @@ export function Shell(p: {
     );
     setModalKbdIdx(idx >= 0 ? idx : 0);
   }
+  function selectPickerHost(host: string) {
+    setPickerHost(host);
+    setModalKbdIdx(0);
+    setRootsOpen(false);
+    document.querySelector<HTMLInputElement>(".picker-toolbar input")?.focus();
+  }
+  const remotePicker = () => pickerHost().startsWith("ssh:");
+  const pickerHostError = () =>
+    c.hosts?.().find((host) => host.host_id === pickerHost())?.last_error;
   function loadProjectsForPicker() {
-    const cur = current();
-    setPickerHost(cur ? hostIdOfSession(cur) : "local");
+    setPickerHost("all");
     const seeded = seedProjectsFromSessions();
     setProjectRows(seeded);
     selectCurrentProjectIndex(seeded);
@@ -1599,7 +1664,7 @@ export function Shell(p: {
         setProjectRows(res.projects);
         setProjectRoots(res.roots);
         setRootsDraft(res.roots.join(", "));
-        if (!query().trim()) {
+        if (!query().trim() && pickerHost() === "all") {
           selectCurrentProjectIndex(res.projects);
         } else {
           setModalKbdIdx(0);
@@ -1628,6 +1693,7 @@ export function Shell(p: {
     };
     const scored: Array<{ opt: PickerOption; score: number; idx: number }> = [];
     projectRows().forEach((item, idx) => {
+      if (pickerHost() !== "all" && item.host_id !== pickerHost()) return;
       const hostLabel = hostLabelOf(
         item.host_id,
         item.remote_host_label ?? undefined,
@@ -1669,11 +1735,15 @@ export function Shell(p: {
       rawQ.startsWith("../") ||
       /^ssh:[^:\s]+:\/.+/.test(rawQ);
     if (looksLikePath) {
-      let manualHost = pickerHost();
+      let manualHost =
+        pickerHost() === "all"
+          ? (destinationFromSession(current())?.hostId ?? "local")
+          : pickerHost();
       let manualPath = rawQ;
       const sshMatch = rawQ.match(/^ssh:([^:\s]+):(\/.*)$/);
       if (sshMatch) {
         manualHost = "ssh:" + sshMatch[1];
+        if (pickerHost() !== "all" && manualHost !== pickerHost()) return [];
         manualPath = sshMatch[2];
       }
       const cleanManual = manualPath.replace(/\/+$/, "") || "/";
@@ -1694,8 +1764,7 @@ export function Shell(p: {
           source: "manual",
           isManual: true,
         };
-        if (list.length === 0) list.unshift(manualOpt);
-        else list.push(manualOpt);
+        list.unshift(manualOpt);
       }
     }
     return list;
@@ -2809,6 +2878,15 @@ export function Shell(p: {
               {activityViewActive() ? "Activity" : "Sessions"}
             </span>
             <div class="sidebar-head-actions row">
+              <button
+                type="button"
+                class="sidebar-icon-btn"
+                aria-label="Add project"
+                title="Add project"
+                onClick={() => dialog("Open project")}
+              >
+                <FolderPlus />
+              </button>
               <Show when={unreadCount() >= 2 || activityViewActive()}>
                 <button
                   type="button"
@@ -3022,17 +3100,20 @@ export function Shell(p: {
                   firstSession()?.project ||
                   g.split("\0")[1]?.split("/").filter(Boolean).at(-1) ||
                   g;
-                const hostBadge = () => {
-                  const s = firstSession();
-                  if (!s) return "";
-                  return hostIdOfSession(s) === "local" ? "" : s.host;
-                };
+                const hostId = () => g.split("\0")[0];
+                const hostBadge = () =>
+                  hostLabelOf(hostId(), firstSession()?.host);
+                const projectLabel = () =>
+                  hostId() === "local"
+                    ? projName()
+                    : projName() + " · " + hostBadge();
                 return (
                   <>
                     <div
                       class="project-head row"
                       classList={{ pinned: pinned() }}
                       data-project-group={projPinId()}
+                      data-project-host={hostId()}
                       data-project-pinned={pinned() ? "true" : undefined}
                       onContextMenu={(e) =>
                         onProjectContextMenu(e, g, firstSession())
@@ -3040,6 +3121,7 @@ export function Shell(p: {
                     >
                       <button
                         class="project fill"
+                        title={`${hostId() === "local" ? "Local" : "SSH · " + hostBadge()} · ${firstSession()?.projectPath || projName()}`}
                         onClick={() => {
                           let f = closed()
                             ? fold().filter((x) => x !== g)
@@ -3050,7 +3132,15 @@ export function Shell(p: {
                       >
                         {closed() ? <Folder /> : <FolderOpen />}
                         <span class="fill truncate">{projName()}</span>
-                        {hostBadge() && <small>{hostBadge()}</small>}
+                        <Show when={hostId() !== "local"}>
+                          <small
+                            class="project-host"
+                            aria-label={"SSH · " + hostBadge()}
+                          >
+                            <Server />
+                            <span class="truncate">{hostBadge()}</span>
+                          </small>
+                        </Show>
                         {closed() ? <ChevronRight /> : <ChevronDown />}
                       </button>
                       <Show when={c.setPinnedProjects}>
@@ -3062,13 +3152,13 @@ export function Shell(p: {
                           aria-pressed={pinned()}
                           title={
                             pinned()
-                              ? "Unpin " + projName()
-                              : "Pin " + projName()
+                              ? "Unpin " + projectLabel()
+                              : "Pin " + projectLabel()
                           }
                           aria-label={
                             pinned()
-                              ? "Unpin " + projName()
-                              : "Pin " + projName()
+                              ? "Unpin " + projectLabel()
+                              : "Pin " + projectLabel()
                           }
                           onClick={(e) => {
                             e.stopPropagation();
@@ -3082,8 +3172,8 @@ export function Shell(p: {
                         type="button"
                         class="project-add"
                         data-project-new
-                        title={"New conversation in " + projName()}
-                        aria-label={"New conversation in " + projName()}
+                        title={"New conversation in " + projectLabel()}
+                        aria-label={"New conversation in " + projectLabel()}
                         onClick={(e) => {
                           e.stopPropagation();
                           const dest = destinationFromSession(firstSession());
@@ -3618,13 +3708,9 @@ export function Shell(p: {
                         title={"Remove host " + h.label}
                         onClick={() =>
                           void saveHosts(
-                            sshAliases()
-                              .filter(
-                                (alias) =>
-                                  alias !==
-                                  (h.ssh_target || h.host_id.replace(/^ssh:/, "")),
-                              )
-                              .map((alias) => ({ alias })),
+                            sshHosts().filter(
+                              ({ alias }) => "ssh:" + alias !== h.host_id,
+                            ),
                           )
                         }
                       >
@@ -3634,30 +3720,7 @@ export function Shell(p: {
                   </div>
                 )}
               </For>
-              <form
-                class="row"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const alias = hostAlias().trim();
-                  if (!alias) return;
-                  const next = sshAliases().includes(alias)
-                    ? sshAliases()
-                    : [...sshAliases(), alias];
-                  await saveHosts(next.map((a) => ({ alias: a })));
-                }}
-              >
-                <input
-                  class="fill"
-                  aria-label="SSH host alias"
-                  placeholder="SSH host alias"
-                  value={hostAlias()}
-                  onInput={(e) => setHostAlias(e.currentTarget.value)}
-                />
-                <button type="submit">Add host</button>
-              </form>
-              <Show when={hostNote()}>
-                <p class="muted">{hostNote()}</p>
-              </Show>
+              <AddHostForm />
             </Show>
             <Show when={modal() === "Shortcuts"}>
               <Show when={recordError()}>
@@ -3702,13 +3765,19 @@ export function Shell(p: {
                 Reset shortcuts
               </button>
             </Show>
-            <Show when={modal() === "Open project" || modal() === "New session"}>
+            <Show
+              when={modal() === "Open project" || modal() === "New session"}
+            >
               <div class="row picker-toolbar">
                 <input
                   class="fill"
                   data-modal-primary
                   aria-label="Search projects or enter path"
-                  placeholder="Project name or path…"
+                  placeholder={
+                    remotePicker()
+                      ? "Remote project or path…"
+                      : "Project name or path…"
+                  }
                   value={query()}
                   onInput={(e) => {
                     search(e.currentTarget.value);
@@ -3728,28 +3797,28 @@ export function Shell(p: {
                     }
                   }}
                 />
-                <Show when={sshAliases().length > 0}>
+                <Show when={sshHosts().length > 0}>
                   <select
                     data-host-select
                     aria-label="Target host"
                     value={pickerHost()}
-                    onChange={(e) => setPickerHost(e.currentTarget.value)}
+                    onChange={(e) => selectPickerHost(e.currentTarget.value)}
                   >
-                    <option value="local">local</option>
-                    <For each={sshAliases()}>
-                      {(alias) => (
-                        <option value={"ssh:" + alias}>{alias}</option>
+                    <option value="all">All hosts</option>
+                    <option value="local">Local</option>
+                    <For each={sshHosts()}>
+                      {({ alias }) => (
+                        <option value={"ssh:" + alias}>SSH · {alias}</option>
                       )}
                     </For>
                   </select>
                 </Show>
-                <Show when={c.pickFolder}>
+                <Show when={c.pickFolder && !remotePicker()}>
                   <button
                     type="button"
                     data-pick-folder
                     onClick={() => {
-                      void c
-                        .pickFolder!()
+                      void c.pickFolder!()
                         .then((picked) => {
                           if (!picked) return;
                           pickProjectFromModal({
@@ -3769,6 +3838,11 @@ export function Shell(p: {
                   </button>
                 </Show>
               </div>
+              <Show when={pickerHostError()}>
+                <small role="status">
+                  SSH connection failed. {pickerHostError()}
+                </small>
+              </Show>
               <div class="picker-list scroll">
                 <For
                   each={projectMatches()}
@@ -3800,29 +3874,54 @@ export function Shell(p: {
                           {item.dest.projectPath}
                         </small>
                       </span>
-                      <Show when={item.dest.hostId !== "local"}>
-                        <small class="host-pill">{item.dest.hostLabel}</small>
-                      </Show>
+                      <small class="truncate picker-host">
+                        {item.dest.hostId === "local"
+                          ? "Local"
+                          : "SSH · " + item.dest.hostLabel}
+                      </small>
                     </button>
                   )}
                 </For>
               </div>
+              <Show when={addingHost()}>
+                <AddHostForm />
+              </Show>
               <div class="row picker-foot">
-                <button
-                  type="button"
-                  data-toggle-roots
-                  onClick={() => {
-                    setRootsDraft(projectRoots().join(", "));
-                    setRootsOpen(!rootsOpen());
-                  }}
-                >
-                  <SlidersHorizontal />
-                  Roots ({projectRoots().join(", ") || "~/src"})
-                </button>
+                <Show when={!remotePicker()}>
+                  <button
+                    type="button"
+                    data-toggle-roots
+                    onClick={() => {
+                      setRootsDraft(projectRoots().join(", "));
+                      setRootsOpen(!rootsOpen());
+                    }}
+                  >
+                    <SlidersHorizontal />
+                    Roots ({projectRoots().join(", ") || "~/src"})
+                  </button>
+                </Show>
                 <span class="fill" />
-                <button type="button" onClick={() => dialog("Hosts")}>
-                  Configure hosts
-                </button>
+                <Show when={c.configure}>
+                  <button
+                    type="button"
+                    disabled={savingHosts()}
+                    aria-expanded={addingHost()}
+                    onClick={() => {
+                      setHostNote("");
+                      setAddingHost(!addingHost());
+                      document
+                        .querySelector<HTMLInputElement>(
+                          addingHost()
+                            ? "form[data-host-select] input"
+                            : ".picker-toolbar input",
+                        )
+                        ?.focus();
+                    }}
+                  >
+                    <Server />
+                    {addingHost() ? "Cancel" : "Add SSH host"}
+                  </button>
+                </Show>
               </div>
               <Show when={rootsOpen()}>
                 <form

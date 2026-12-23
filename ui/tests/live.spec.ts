@@ -7801,3 +7801,117 @@ test("A2 point: composing dedicated pointing chords invoke annotate and preventD
     },
   ]);
 });
+
+test("sidebar adds an SSH project and switches hosts at the same path", async ({
+  page,
+}) => {
+  const path = "/work/atlas";
+  const existing = {
+    alias: "build",
+    polytoken_bin: "/bin/pt",
+    data_path: "/data",
+  };
+  const hostRow = (alias: string) => ({
+    host_id: "ssh:" + alias,
+    label: alias,
+    ssh_target: alias,
+    is_local: false,
+    connection_state: "connected",
+  });
+  const calls: Record<string, unknown>[] = [];
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      calls.push(req);
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap")
+        data = {
+          sessions: [{ ...session, project_path: path }],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [hostRow("build")],
+          client_store: { preferences: { ssh_hosts: [existing] } },
+        };
+      if (req.type === "configure_ssh_hosts")
+        data = { hosts: [hostRow("build"), hostRow("dev")] };
+      if (req.type === "list_projects")
+        data = {
+          roots: ["~/src"],
+          projects: [
+            {
+              host_id: "local",
+              project_path: path,
+              project_name: "atlas",
+              source: "active",
+            },
+          ],
+        };
+      if (req.type === "subscribe_session")
+        data = { ...view, session_key: req.session_key };
+      if (req.type === "create_session")
+        data = {
+          session: {
+            ...session,
+            session_key: "ssh:dev:b",
+            session_id: "b",
+            host_id: "ssh:dev",
+            project_path: path,
+            title: "Remote reader",
+          },
+        };
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+  await page.goto("/?pt_token=test");
+  const add = page.getByRole("button", { name: "Add project", exact: true });
+  const machine = page.getByLabel("Target host");
+  const input = page.getByLabel("Search projects or enter path");
+  const local = page.locator('[data-project-group="local:/work/atlas"]');
+  const remote = page.locator('[data-project-group="ssh:dev:/work/atlas"]');
+  await add.click();
+  await input.fill(path);
+  await page.getByRole("button", { name: "Add SSH host" }).click();
+  await page.getByLabel("SSH host alias").fill("dev");
+  await page.getByRole("button", { name: "Add host", exact: true }).click();
+  await expect(machine).toHaveValue("ssh:dev");
+  expect(calls.find((c) => c.type === "configure_ssh_hosts")?.hosts).toEqual([
+    existing,
+    { alias: "dev" },
+  ]);
+  await expect(page.locator("[data-pick-folder]")).toHaveCount(0);
+  await expect(page.locator(".project-result")).toContainText("SSH · dev");
+  await input.press("Enter");
+  await expect(local).toBeVisible();
+  await expect(local.locator(".project-host")).toHaveCount(0);
+  await expect(remote.locator(".project-host")).toHaveText("dev");
+  const composer = page.locator("[data-composer]");
+  await composer.fill("Read this project");
+  await page.keyboard.press("Meta+KeyP");
+  await machine.selectOption("local");
+  await input.press("Enter");
+  await expect(page.locator("[data-composer-project]")).toHaveText("atlas");
+  await expect(composer).toHaveText("Read this project");
+  await expect(remote).toHaveCount(0);
+  await page.keyboard.press("Meta+KeyP");
+  await machine.selectOption("ssh:dev");
+  await input.fill(path);
+  await input.press("Enter");
+  await expect(page.locator("[data-composer-project]")).toHaveText(
+    "atlas · dev",
+  );
+  expect(calls.some((c) => c.type === "create_session")).toBe(false);
+  await composer.press("Enter");
+  await expect
+    .poll(() => calls.find((c) => c.type === "create_session"))
+    .toMatchObject({
+      host_id: "ssh:dev",
+      project_path: path,
+    });
+  await expect(remote.locator(".project-host")).toHaveText("dev");
+  await local.locator("[data-project-new]").click();
+  await expect(page.locator("[data-composer-project]")).toHaveText("atlas");
+  await remote.locator("[data-project-new]").click();
+  await expect(page.locator("[data-composer-project]")).toHaveText(
+    "atlas · dev",
+  );
+});

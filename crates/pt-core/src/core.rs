@@ -7255,6 +7255,21 @@ mod tests {
     use pt_fleet::{MockRemoteSession, MockSshRunner};
 
     #[test]
+    fn project_identity_scopes_the_same_path_to_each_machine() {
+        let path = "/work/atlas";
+        let (local, _, _) = canonicalize_project_for_host("local", path);
+        let (dev, remote_path, name) = canonicalize_project_for_host("ssh:dev", "/work//atlas/");
+        let (build, _, _) = canonicalize_project_for_host("ssh:build", path);
+        assert_ne!(local, dev);
+        assert_ne!(dev, build);
+        assert_eq!(dev, canonicalize_project_for_host("ssh:dev", path).0);
+        assert_eq!(remote_path, path);
+        assert_eq!(name, "atlas");
+        assert_eq!(remote_label_for_host("ssh:dev").as_deref(), Some("dev"));
+        assert_eq!(remote_label_for_host("local"), None);
+    }
+
+    #[test]
     fn reload_combines_http_and_sse_diagnostics_without_duplicates() {
         let mut http = reload_status_from_error(&ClientError::Decode("invalid".into()));
         http.unknown_fields = vec!["shared".into(), "http".into()];
