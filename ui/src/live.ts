@@ -1328,22 +1328,55 @@ export async function live(): Promise<Live> {
     }
   }
   rpcRef = call;
+  if (disposed) {
+    throw new Error("Live client disposed during initialization");
+  }
+  const bootFleetStart = fleetEventEpoch;
+  const bootHostsStart = hostsEventEpoch;
+  const bootConfigWatcherStart = configWatcherEventEpoch;
+  const boot = await call({ type: "get_bootstrap" });
+  if (disposed) {
+    throw new Error("Live client disposed during bootstrap");
+  }
   setExternalOpener(async (url) => {
     await call({ type: "open_external_url", url });
   });
-  const boot = await call({ type: "get_bootstrap" });
+  type Prefs = ClientStoreSnapshot["preferences"];
+  type PrefKey = keyof Prefs;
+  const prefFieldVersion = new Map<PrefKey, number>();
+  const committedPrefs: Record<string, { existed: boolean; value: unknown }> = {};
+  let nextPrefVersion = 0;
+  function recordCommittedPrefs(snapshot: Prefs) {
+    for (const k of Object.keys(committedPrefs)) {
+      delete committedPrefs[k];
+    }
+    for (const k of Object.keys(snapshot) as PrefKey[]) {
+      committedPrefs[k] = { existed: true, value: snapshot[k] };
+    }
+  }
   if (boot.client_store?.preferences) {
     setPreferencesSignal(boot.client_store.preferences);
+    recordCommittedPrefs(boot.client_store.preferences);
+  } else {
+    recordCommittedPrefs(preferences());
   }
-  const bootFleet = reconcileFleetUpdate(
-    boot.sessions ?? [],
-    boot.archived_recent ?? [],
-  );
-  observeSessionNotifications(bootFleet.sessions, true);
-  update("sessions", bootFleet.sessions);
-  update("archive", bootFleet.archive);
-  update("hosts", boot.hosts ?? []);
-  setConfigWatcherStatus(boot.config_watcher_status ?? null);
+  batch(() => {
+    if (fleetEventEpoch === bootFleetStart) {
+      const bootFleet = reconcileFleetUpdate(
+        boot.sessions ?? [],
+        boot.archived_recent ?? [],
+      );
+      observeSessionNotifications(bootFleet.sessions, true);
+      update("sessions", bootFleet.sessions);
+      update("archive", bootFleet.archive);
+    }
+    if (hostsEventEpoch === bootHostsStart) {
+      update("hosts", reconcile(boot.hosts ?? [], { key: "host_id" }));
+    }
+    if (configWatcherEventEpoch === bootConfigWatcherStart) {
+      setConfigWatcherStatus(boot.config_watcher_status ?? null);
+    }
+  });
   hydrateClientStore(boot.client_store);
   refreshUnsentDraftFlags();
   setKeySync((overrides) => {
@@ -1361,8 +1394,46 @@ export async function live(): Promise<Live> {
     });
   };
   const savePrefs: Live["savePrefs"] = async (patch) => {
+    const keys = Object.keys(patch) as PrefKey[];
+    const versions = new Map<PrefKey, number>();
+    for (const k of keys) {
+      const v = ++nextPrefVersion;
+      versions.set(k, v);
+      prefFieldVersion.set(k, v);
+      if (!(k in committedPrefs)) {
+        const cur = preferences();
+        committedPrefs[k] = {
+          existed: Object.prototype.hasOwnProperty.call(cur, k),
+          value: cur[k],
+        };
+      }
+    }
     setPreferencesSignal((prev) => ({ ...prev, ...patch }));
-    await call({ type: "save_preferences", preferences: patch });
+    try {
+      await call({ type: "save_preferences", preferences: patch });
+      for (const k of keys) {
+        if (prefFieldVersion.get(k) === versions.get(k)) {
+          committedPrefs[k] = { existed: true, value: patch[k] };
+        }
+      }
+    } catch (err) {
+      setPreferencesSignal((cur) => {
+        let changed = false;
+        const next: Record<string, unknown> = { ...cur };
+        for (const k of keys) {
+          if (prefFieldVersion.get(k) !== versions.get(k)) continue;
+          const prevInfo = committedPrefs[k];
+          if (prevInfo?.existed) {
+            next[k] = prevInfo.value;
+          } else {
+            delete next[k];
+          }
+          changed = true;
+        }
+        return changed ? (next as Prefs) : cur;
+      });
+      throw err;
+    }
   };
   const [pinnedProjects, setPinnedProjectsSignal] = createSignal<string[]>(
     boot.client_store?.preferences?.pinned_projects ?? [],
@@ -2172,6 +2243,8 @@ export async function live(): Promise<Live> {
     configure: async (hosts: SshHostInput[]) => {
       const res = await call({ type: "configure_ssh_hosts", hosts });
       hostsEventEpoch += 1;
+      prefFieldVersion.set("ssh_hosts", ++nextPrefVersion);
+      committedPrefs["ssh_hosts"] = { existed: true, value: hosts };
       setPreferencesSignal((prev) => ({ ...prev, ssh_hosts: hosts }));
       update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
     },

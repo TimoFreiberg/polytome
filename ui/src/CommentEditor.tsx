@@ -14,6 +14,8 @@ export interface CommentEditorProps {
   rows?: number;
   maxHeight?: number;
   autoFocus?: boolean;
+  focusToken?: number;
+  onAutoFocused?: (token: number) => void;
   ref?: (el: HTMLTextAreaElement) => void;
   dataReviewTrayEditInput?: boolean;
   dataDiffCommentInput?: boolean;
@@ -35,6 +37,7 @@ function syncEditorHeight(el: HTMLTextAreaElement, maxHeight: number) {
 
 export function CommentEditor(p: CommentEditorProps) {
   let textareaEl: HTMLTextAreaElement | undefined;
+  let lastFocusedToken = 0;
 
   const maxHeight = () => p.maxHeight ?? DEFAULT_MAX_HEIGHT_PX;
 
@@ -43,16 +46,33 @@ export function CommentEditor(p: CommentEditorProps) {
     syncEditorHeight(textareaEl, maxHeight());
   };
 
+  const focusToEnd = () => {
+    if (!textareaEl || !textareaEl.isConnected) return;
+    textareaEl.focus({ preventScroll: true });
+    const len = textareaEl.value.length;
+    textareaEl.setSelectionRange(len, len);
+  };
+
   onMount(() => {
     resize();
     queueMicrotask(() => {
       if (!textareaEl || !textareaEl.isConnected) return;
       resize();
-      if (p.autoFocus) {
-        textareaEl.focus({ preventScroll: true });
-        const len = textareaEl.value.length;
-        textareaEl.setSelectionRange(len, len);
+      if (p.autoFocus && p.focusToken === undefined) {
+        focusToEnd();
       }
+    });
+  });
+
+  createEffect(() => {
+    const token = p.focusToken ?? 0;
+    if (token <= 0 || token === lastFocusedToken) return;
+    lastFocusedToken = token;
+    queueMicrotask(() => {
+      if (!textareaEl || !textareaEl.isConnected) return;
+      resize();
+      focusToEnd();
+      p.onAutoFocused?.(token);
     });
   });
 

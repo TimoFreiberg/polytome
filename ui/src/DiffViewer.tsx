@@ -8,6 +8,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  untrack,
 } from "solid-js";
 import {
   Check,
@@ -286,11 +287,81 @@ function clearDiffDraftNote(key: string) {
   });
 }
 
+function lineNumForSide(
+  line: DiffLineEntry,
+  side: "old" | "new" | "ctx",
+): number | null {
+  if (side === "old") return line.old_line;
+  if (side === "new") return line.new_line;
+  return line.new_line ?? line.old_line;
+}
+
+function lineBelongsToSide(
+  line: DiffLineEntry,
+  side: "old" | "new" | "ctx",
+): boolean {
+  if (side === "old") return line.old_line != null;
+  if (side === "new") return line.new_line != null;
+  return line.kind === "context";
+}
+
+function draftMatchesLineBlock(
+  draft: DiffSelectionDraft,
+  filePath: string,
+  blockLines: DiffLineEntry[],
+): boolean {
+  if (
+    draft.startLine == null ||
+    draft.endLine == null ||
+    draft.lines.length === 0
+  ) {
+    return false;
+  }
+  const lo = Math.min(draft.startLine, draft.endLine);
+  const hi = Math.max(draft.startLine, draft.endLine);
+  const expectedCount = hi - lo + 1;
+  if (draft.lines.length !== expectedCount) return false;
+
+  const matched: Array<{ num: number; line: DiffLineEntry }> = [];
+  for (const l of blockLines) {
+    if (!lineBelongsToSide(l, draft.side)) continue;
+    const num = lineNumForSide(l, draft.side);
+    if (num == null || num < lo || num > hi) continue;
+    matched.push({ num, line: l });
+  }
+  if (matched.length !== expectedCount) return false;
+  for (let i = 0; i < expectedCount; i += 1) {
+    const entry = matched[i]!;
+    if (entry.num !== lo + i) return false;
+    if (entry.line.text !== draft.lines[i]) return false;
+  }
+  const lastLine = matched[matched.length - 1]!.line;
+  const keySide: "old" | "new" =
+    lastLine.kind === "del"
+      ? "old"
+      : lastLine.new_line != null
+        ? "new"
+        : "old";
+  const lineNum =
+    lastLine.kind === "del"
+      ? lastLine.old_line
+      : (lastLine.new_line ?? lastLine.old_line);
+  const lineKey = commentLineKey(filePath, keySide, lineNum);
+  const altOldKey =
+    lastLine.kind === "context" && lastLine.old_line != null
+      ? commentLineKey(filePath, "old", lastLine.old_line)
+      : null;
+  return (
+    draft.key === lineKey || (altOldKey !== null && draft.key === altOldKey)
+  );
+}
+
 function draftMatchesDoc(
   draft: DiffSelectionDraft,
   sessionKey: string,
   ws: string | null,
   doc: VcsDiffDocument,
+  extraBlocks?: DiffLineEntry[][],
 ): boolean {
   if (draft.sessionKey !== sessionKey) return false;
   if ((draft.workspace ?? null) !== (ws ?? null)) return false;
@@ -298,20 +369,13 @@ function draftMatchesDoc(
   const file = doc.files.find((f) => f.path === draft.filePath);
   if (!file) return false;
   for (const h of file.hunks) {
-    for (const l of h.lines) {
-      const keySide: "old" | "new" =
-        l.kind === "del" ? "old" : l.new_line != null ? "new" : "old";
-      const lineNum =
-        l.kind === "del" ? l.old_line : (l.new_line ?? l.old_line);
-      const lineKey = commentLineKey(file.path, keySide, lineNum);
-      const altOldKey =
-        l.kind === "context" && l.old_line != null
-          ? commentLineKey(file.path, "old", l.old_line)
-          : null;
-      if (
-        draft.key === lineKey ||
-        (altOldKey !== null && draft.key === altOldKey)
-      ) {
+    if (draftMatchesLineBlock(draft, file.path, h.lines)) {
+      return true;
+    }
+  }
+  if (extraBlocks) {
+    for (const block of extraBlocks) {
+      if (draftMatchesLineBlock(draft, file.path, block)) {
         return true;
       }
     }
@@ -789,10 +853,14 @@ export function DiffViewer(p: DocumentProps) {
   // Unified review selection (single-line or drag-selected multi-line) & Review Tray
   const [selectionDraft, setSelectionDraft] =
     createSignal<DiffSelectionDraft | null>(null);
+  const [draftFocusToken, setDraftFocusToken] = createSignal(0);
+  let nextDraftFocusToken = 0;
   const [dragState, setDragState] = createSignal<DiffDragState | null>(null);
   const [reviewTrayOpen, setReviewTrayOpen] = createSignal(true);
   const [editingTrayUid, setEditingTrayUid] = createSignal<string | null>(null);
   const [editingTrayNote, setEditingTrayNote] = createSignal("");
+  const [trayEditFocusToken, setTrayEditFocusToken] = createSignal(0);
+  let nextTrayEditFocusToken = 0;
   const [copiedFilePath, setCopiedFilePath] = createSignal<string | null>(null);
   const [jumpNotice, setJumpNotice] = createSignal<string | null>(null);
   const [pendingJumpRef, setPendingJumpRef] = createSignal<{
@@ -1183,7 +1251,7 @@ export function DiffViewer(p: DocumentProps) {
 
   // Reset per-document UI state and auto-collapse lockfiles/generated files when the diff changes.
   createEffect(() => {
-    diffQuery();
+    const q = diffQuery();
     const res = data();
     const loading = data.loading;
     const initialCollapsed: Record<string, boolean> = {};
@@ -1203,19 +1271,22 @@ export function DiffViewer(p: DocumentProps) {
     setVisibleFileLimit(INITIAL_VISIBLE_FILES);
     setExternalOpenError("");
 
-    const curDraft = selectionDraft();
+    const curDraft = untrack(selectionDraft);
     if (curDraft) {
+      const reqWs = q.workspace ?? null;
       if (
-        curDraft.sessionKey !== p.view.session_key ||
-        (curDraft.workspace ?? null) !== requestedWorkspace()
+        curDraft.sessionKey !== q.sessionKey ||
+        (curDraft.workspace ?? null) !== reqWs
       ) {
         setSelectionDraft(null);
+        setDraftFocusToken(0);
       } else if (!loading && res) {
         if (
           !res.ok ||
-          !draftMatchesDoc(curDraft, p.view.session_key, res.workspace, res.doc)
+          !draftMatchesDoc(curDraft, q.sessionKey, res.workspace, res.doc)
         ) {
           setSelectionDraft(null);
+          setDraftFocusToken(0);
         }
       }
     }
@@ -2373,24 +2444,6 @@ export function DiffViewer(p: DocumentProps) {
     });
   }
 
-  function lineNumForSide(
-    line: DiffLineEntry,
-    side: "old" | "new" | "ctx",
-  ): number | null {
-    if (side === "old") return line.old_line;
-    if (side === "new") return line.new_line;
-    return line.new_line ?? line.old_line;
-  }
-
-  function lineBelongsToSide(
-    line: DiffLineEntry,
-    side: "old" | "new" | "ctx",
-  ): boolean {
-    if (side === "old") return line.old_line != null;
-    if (side === "new") return line.new_line != null;
-    return line.kind === "context";
-  }
-
   function buildSelectionDraftFromRange(
     filePath: string,
     revLabel: string,
@@ -2536,8 +2589,10 @@ export function DiffViewer(p: DocumentProps) {
       diffCommentDraftKey(cur) === diffCommentDraftKey(draft)
     ) {
       setSelectionDraft(null);
+      setDraftFocusToken(0);
       return;
     }
+    setDraftFocusToken(++nextDraftFocusToken);
     setSelectionDraft(draft);
     window.dispatchEvent(
       new CustomEvent("pt-pin-tab", {
@@ -2552,6 +2607,7 @@ export function DiffViewer(p: DocumentProps) {
   function cancelSelectionDraft(draft: DiffSelectionDraft) {
     clearDiffDraftNote(diffCommentDraftKey(draft));
     setSelectionDraft((cur) => (cur === draft ? null : cur));
+    setDraftFocusToken(0);
   }
 
   function finalizeDragSelection() {
@@ -2619,11 +2675,25 @@ export function DiffViewer(p: DocumentProps) {
   ) {
     ev?.preventDefault();
     if (isStale()) return;
+    const doc = diffDoc();
+    const ws = loadedWorkspace();
+    const extraBlocks: DiffLineEntry[][] = [];
+    for (const [gapKey, state] of Object.entries(expandedGaps())) {
+      if (!state.lines.length) continue;
+      const sepIdx = gapKey.lastIndexOf(":");
+      if (sepIdx <= 0) continue;
+      if (gapKey.slice(0, sepIdx) === draft.filePath) {
+        extraBlocks.push(state.lines);
+      }
+    }
+    if (!doc || !draftMatchesDoc(draft, p.view.session_key, ws, doc, extraBlocks)) {
+      setSelectionDraft(null);
+      setDraftFocusToken(0);
+      return;
+    }
     const draftKey = diffCommentDraftKey(draft);
     const note = mode === "quote" ? "" : getDiffDraftNote(draftKey).trim();
     if (mode === "comment" && !note) return;
-    const doc = diffDoc();
-    const ws = loadedWorkspace();
     const anchorObj: DiffAnchor = {
       filePath: draft.filePath,
       side: draft.side,
@@ -2631,8 +2701,8 @@ export function DiffViewer(p: DocumentProps) {
       endLine: draft.endLine,
       revLabel: draft.revLabel,
       workspace: ws,
-      resolvedFromCommit: doc?.resolved_from_commit ?? null,
-      resolvedToCommit: doc?.resolved_to_commit ?? null,
+      resolvedFromCommit: doc.resolved_from_commit ?? null,
+      resolvedToCommit: doc.resolved_to_commit ?? null,
       quote: draft.lines.join("\n"),
       beforeText: draft.beforeText,
       afterText: draft.afterText,
@@ -2649,6 +2719,7 @@ export function DiffViewer(p: DocumentProps) {
     });
     clearDiffDraftNote(draftKey);
     setSelectionDraft(null);
+    setDraftFocusToken(0);
   }
 
   function renderUnifiedSelectionForm(draft: DiffSelectionDraft) {
@@ -2692,7 +2763,10 @@ export function DiffViewer(p: DocumentProps) {
           onInput={(val) => setDiffDraftNote(draftKey, val)}
           onSubmit={() => submitReviewSelection(null, draft, "comment")}
           onCancel={() => cancelSelectionDraft(draft)}
-          autoFocus
+          focusToken={draftFocusToken()}
+          onAutoFocused={(tok) => {
+            if (draftFocusToken() === tok) setDraftFocusToken(0);
+          }}
         />
         <button type="submit" class="primary">
           Add to prompt
@@ -2878,50 +2952,61 @@ export function DiffViewer(p: DocumentProps) {
       });
     });
 
+    const unifiedRows = createMemo(() =>
+      lines().map((line, idx) => ({ line, idx })),
+    );
+
     const splitRows = createMemo(() => buildSplitRows(lines()));
 
-    const virtualWindow = createMemo(() => {
-      const total =
-        effectiveMode() === "split" ? splitRows().length : lines().length;
-      if (total <= VIRTUALIZE_ROW_THRESHOLD || wrapLines()) {
+    const virtualWindow = createMemo(
+      () => {
+        const total =
+          effectiveMode() === "split"
+            ? splitRows().length
+            : unifiedRows().length;
+        if (total <= VIRTUALIZE_ROW_THRESHOLD || wrapLines()) {
+          return {
+            virtualized: false,
+            start: 0,
+            end: total,
+            padTop: 0,
+            padBottom: 0,
+          };
+        }
+        const st = scrollTop();
+        const vh = scrollerHeight();
+        const blockTop = blockEl ? blockEl.offsetTop : 0;
+        const relTop = Math.max(0, st - blockTop);
+        const visibleStart = Math.floor(relTop / ESTIMATED_ROW_HEIGHT_PX);
+        const visibleCount = Math.ceil(vh / ESTIMATED_ROW_HEIGHT_PX) + 1;
+        const start = Math.max(0, visibleStart - VIRTUALIZE_OVERSCAN);
+        const end = Math.min(
+          total,
+          visibleStart + visibleCount + VIRTUALIZE_OVERSCAN,
+        );
         return {
-          virtualized: false,
-          start: 0,
-          end: total,
-          padTop: 0,
-          padBottom: 0,
+          virtualized: true,
+          start,
+          end,
+          padTop: start * ESTIMATED_ROW_HEIGHT_PX,
+          padBottom: Math.max(0, (total - end) * ESTIMATED_ROW_HEIGHT_PX),
         };
-      }
-      const st = scrollTop();
-      const vh = scrollerHeight();
-      const blockTop = blockEl ? blockEl.offsetTop : 0;
-      const relTop = Math.max(0, st - blockTop);
-      const visibleStart = Math.floor(relTop / ESTIMATED_ROW_HEIGHT_PX);
-      const visibleCount = Math.ceil(vh / ESTIMATED_ROW_HEIGHT_PX) + 1;
-      const start = Math.max(0, visibleStart - VIRTUALIZE_OVERSCAN);
-      const end = Math.min(
-        total,
-        visibleStart + visibleCount + VIRTUALIZE_OVERSCAN,
-      );
-      return {
-        virtualized: true,
-        start,
-        end,
-        padTop: start * ESTIMATED_ROW_HEIGHT_PX,
-        padBottom: Math.max(0, (total - end) * ESTIMATED_ROW_HEIGHT_PX),
-      };
-    });
+      },
+      undefined,
+      {
+        equals: (a, b) =>
+          a.virtualized === b.virtualized &&
+          a.start === b.start &&
+          a.end === b.end &&
+          a.padTop === b.padTop &&
+          a.padBottom === b.padBottom,
+      },
+    );
 
     const unifiedSlice = createMemo(() => {
-      const list = lines();
+      const rows = unifiedRows();
       const win = virtualWindow();
-      const start = win.start;
-      const end = win.end;
-      const out: Array<{ line: DiffLineEntry; idx: number }> = [];
-      for (let i = start; i < end; i += 1) {
-        out.push({ line: list[i]!, idx: i });
-      }
-      return out;
+      return rows.slice(win.start, win.end);
     });
 
     const splitSlice = createMemo(() => {
@@ -4570,6 +4655,7 @@ export function DiffViewer(p: DocumentProps) {
                           title="Edit comment"
                           aria-label="Edit comment"
                           onClick={() => {
+                            setTrayEditFocusToken(++nextTrayEditFocusToken);
                             setEditingTrayUid(item.uid);
                             setEditingTrayNote(item.note);
                           }}
@@ -4635,9 +4721,18 @@ export function DiffViewer(p: DocumentProps) {
                               note: editingTrayNote().trim(),
                             });
                             setEditingTrayUid(null);
+                            setTrayEditFocusToken(0);
                           }}
-                          onCancel={() => setEditingTrayUid(null)}
-                          autoFocus
+                          onCancel={() => {
+                            setEditingTrayUid(null);
+                            setTrayEditFocusToken(0);
+                          }}
+                          focusToken={trayEditFocusToken()}
+                          onAutoFocused={(tok) => {
+                            if (trayEditFocusToken() === tok) {
+                              setTrayEditFocusToken(0);
+                            }
+                          }}
                         />
                         <button
                           type="submit"
