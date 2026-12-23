@@ -2870,6 +2870,10 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
       if (req.type === "dequeue_newest_prompt") {
         const finishDequeue = () => {
           const popped = queuedInputs[queuedInputs.length - 1];
+          if (popped?.id === "q-foreign") {
+            reply({ applied: true, dequeued_item: null });
+            return;
+          }
           queuedInputs = queuedInputs.slice(0, -1);
           queueRev += 1;
           queuedInputs = queuedInputs.map((q) => ({
@@ -3083,7 +3087,7 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
   );
 
   // 4. Queued prompt recall:
-  // 4a. Refusal without a dequeue when queue_revision is missing or full payload is unavailable (preview-only item).
+  // 4a. Refuse before dequeue when the revision is missing.
   const dequeuesBefore = calls.filter(
     (c) => c.type === "dequeue_newest_prompt",
   ).length;
@@ -3094,7 +3098,7 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
   ).toBe(dequeuesBefore);
   await expect(composer).toHaveText("Keep my local note");
 
-  // Also test refusal when revision is present but full payload is unavailable (e.g. queued from another client).
+  // An empty withdrawal response must never replace a draft with preview text.
   queuedInputs = [
     {
       id: "q-foreign",
@@ -3111,12 +3115,10 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
   });
   await expect(p.locator("[data-queued-row]")).toContainText("Queued from TUI…");
   await p.locator("[data-recall-queued]").click();
-  expect(
-    calls.filter((c) => c.type === "dequeue_newest_prompt").length,
-  ).toBe(dequeuesBefore);
   await expect(p.locator(".compose .notice")).toContainText(
-    "Full content for this queued prompt is unavailable",
+    "Withdrawal unconfirmed",
   );
+  await expect(composer).toHaveText("Keep my local note");
 
   // 4b. Seed a real queued acknowledgement with full text (> preview) + image attachment!
   await composer.fill(
@@ -3266,7 +3268,10 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
 
   // 6. Drop duplicate PNG screenshot (deduplicated to 1!), workspace file main.rs (@src/main.rs), and unsupported archive.zip!
   await p.locator(".compose").evaluate((el) => {
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const pngBytes = Uint8Array.from(
+      atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="),
+      (c) => c.charCodeAt(0),
+    );
     const img1 = new File([pngBytes], "shot.png", { type: "image/png" });
     const imgDup = new File([pngBytes], "shot-copy.png", { type: "image/png" });
     const rsFile = new File(["fn main() {}"], "main.rs", {

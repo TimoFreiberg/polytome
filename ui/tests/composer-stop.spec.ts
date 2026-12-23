@@ -41,6 +41,7 @@ async function setupStopHarness(
   page: Page,
   opts?: {
     initialTurnState?: "in_progress" | "completed_collapsed";
+    queue?: Array<{ id: string; preview: string; queue_revision: number }>;
     holdTypes?: string[];
     failNext?: Record<string, string>;
   },
@@ -103,7 +104,7 @@ async function setupStopHarness(
       artifacts: [],
     },
     interrogatives: [],
-    queued_inputs: [],
+    queued_inputs: opts?.queue ?? [],
     queue_revision: 0,
     fyi_updates: [],
     catalog: {
@@ -169,6 +170,10 @@ async function setupStopHarness(
       }
       if (req.type === "subscribe_session") {
         respondOk(makeSnapshot(opts?.initialTurnState ?? "in_progress"));
+        return;
+      }
+      if (req.type === "send_prompt") {
+        respondOk({ client_draft_id: req.client_draft_id, disposition: "accepted" });
         return;
       }
       respondOk({ applied: true });
@@ -352,4 +357,130 @@ test("Escape cancellation still cancels the active turn with empty or non-empty 
   await expect
     .poll(() => h.callsOf("cancel_turn").length)
     .toBe(2);
+});
+
+const queued = { id: "q2", preview: "Follow up…", queue_revision: 8 };
+const removed = {
+  id: queued.id,
+  content: "Follow up with the complete prompt",
+  images: [
+    { media_type: "image/png", data_base64: ONE_PX_PNG.toString("base64") },
+  ],
+};
+
+test("only the newest prompt can be deleted, with no queue reordering", async ({
+  page,
+}) => {
+  const { heldRpcs, callsOf } = await setupStopHarness(page, {
+    queue: [{ ...queued, id: "q1", preview: "First" }, queued],
+    holdTypes: ["dequeue_newest_prompt"],
+  });
+  const rows = page.locator("[data-queued-row]");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first().getByRole("button")).toHaveCount(0);
+  await expect(rows.last().getByRole("button")).toHaveCount(3);
+  await expect(rows.last().getByText("Send now")).toBeDisabled();
+  await expect(page.locator('.prompt-queue [draggable="true"]')).toHaveCount(0);
+  await setComposerText(page, "Keep this");
+  await rows.last().getByLabel("Delete queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  expect(heldRpcs[0].req).toMatchObject({
+    expected_item_id: "q2",
+    expected_queue_revision: 8,
+    session_key: "local:stop-1",
+  });
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect(rows.last().getByLabel("Delete queued prompt")).toBeEnabled();
+  await expect(page.locator("[data-composer]")).toHaveText("Keep this");
+  expect(callsOf("send_prompt")).toHaveLength(0);
+  expect(callsOf("cancel_turn")).toHaveLength(0);
+});
+
+test("edit restores a foreign queued prompt and stashes the draft", async ({
+  page,
+}) => {
+  const { heldRpcs } = await setupStopHarness(page, {
+    queue: [queued],
+    holdTypes: ["dequeue_newest_prompt"],
+  });
+  await setComposerText(page, "Keep this");
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect(page.locator("[data-composer]")).toHaveText(removed.content);
+  await expect(page.locator("[data-stashed-draft]")).toBeVisible();
+  await expect(page.getByTitle("Remove image")).toBeVisible();
+});
+
+test("send now confirms, withdraws, stops the targeted turn and submits full input", async ({
+  page,
+}) => {
+  const { heldRpcs, callsOf } = await setupStopHarness(page, {
+    queue: [queued],
+    holdTypes: ["dequeue_newest_prompt", "cancel_turn"],
+  });
+  await setComposerText(page, "Keep this");
+  await page.getByText("Send now", { exact: true }).click();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(heldRpcs).toHaveLength(0);
+  await page.getByText("Send now", { exact: true }).click();
+  await page.getByText("Stop and send").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  expect(heldRpcs[0].req.type).toBe("dequeue_newest_prompt");
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect.poll(() => heldRpcs.length).toBe(2);
+  expect(heldRpcs[1].req).toMatchObject({
+    type: "cancel_turn",
+    generation: 7,
+    prompt_id: "prompt-42",
+  });
+  expect(callsOf("send_prompt")).toHaveLength(0);
+  heldRpcs[1].resolve();
+  await expect
+    .poll(() => callsOf("send_prompt"))
+    .toEqual([
+      expect.objectContaining({
+        text: removed.content,
+        images: removed.images,
+      }),
+    ]);
+  await expect(page.locator("[data-composer]")).toHaveText("Keep this");
+});
+
+test("failed cancellation recovers the withdrawn prompt without sending", async ({
+  page,
+}) => {
+  const { heldRpcs, callsOf } = await setupStopHarness(page, {
+    queue: [queued],
+    holdTypes: ["dequeue_newest_prompt"],
+    failNext: { cancel_turn: "Turn changed" },
+  });
+  await page.getByText("Send now", { exact: true }).click();
+  await page.getByText("Stop and send").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect(page.locator("[data-composer]")).toHaveText(removed.content);
+  await expect(page.locator(".compose .notice")).toContainText("Turn changed");
+  expect(callsOf("send_prompt")).toHaveLength(0);
+});
+
+test("send now reports when Polytoken queues the prompt again", async ({
+  page,
+}) => {
+  const { heldRpcs } = await setupStopHarness(page, {
+    queue: [queued],
+    holdTypes: ["dequeue_newest_prompt", "send_prompt"],
+  });
+  await page.getByText("Send now", { exact: true }).click();
+  await page.getByText("Stop and send").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect.poll(() => heldRpcs.length).toBe(2);
+  heldRpcs[1].resolve({
+    client_draft_id: heldRpcs[1].req.client_draft_id,
+    disposition: "queued",
+    queue_item_id: "q3",
+  });
+  await expect(page.locator(".compose .notice")).toContainText("queued again");
 });

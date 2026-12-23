@@ -4822,3 +4822,27 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   .todo-bar { width: calc(100% - 20px); margin-bottom: 6px; }
   .todo-bar-list { max-height: 120px; }
 }
+
+.prompt-queue {
+  max-height: 25vh;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--divider);
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+}
+.compose .prompt-queue .row {
+  flex-wrap: nowrap;
+  min-height: 30px;
+  gap: 4px;
+}
+.prompt-queue button {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 6px;
+  color: var(--mut);
+  font-size: inherit;
+}
+.prompt-queue button:hover:not(:disabled) {
+  color: var(--fg);
+}

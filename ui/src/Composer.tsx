@@ -10,6 +10,8 @@ import {
 import {
   ArrowUp,
   Folder,
+  Pencil,
+  Trash2,
   Plus,
   Square,
   X,
@@ -361,21 +363,25 @@ export function Composer(p: {
       typeof turn.generation === "number" ? turn.generation : null;
     const prompt_id = turn.prompt_id?.trim() || null;
     if (generation === null && prompt_id === null) return undefined;
-    return { turn, generation, prompt_id };
+    return { generation, prompt_id };
   };
   const hasDraft = () => content().trim().length > 0 || images().length > 0;
   const showStop = () => !hasDraft() && !!cancellableTurn();
+  type SendTarget = NonNullable<ReturnType<typeof cancellableTurn>>;
+  function cancelTarget(target: SendTarget) {
+    return call({
+      type: "cancel_turn",
+      session_key: id,
+      generation: target.generation,
+      prompt_id: target.prompt_id,
+    });
+  }
   async function cancelActiveTurn(): Promise<boolean> {
     const target = cancellableTurn();
-    if (!target || cancelling()) return false;
+    if (!target || cancelling() || recallingQueue()) return false;
     setCancelling(true);
     try {
-      await call({
-        type: "cancel_turn",
-        session_key: id,
-        generation: target.generation,
-        prompt_id: target.prompt_id,
-      });
+      await cancelTarget(target);
       return true;
     } catch (err) {
       info(String(err));
@@ -1756,108 +1762,162 @@ export function Composer(p: {
     const activeIds = p.view.queued_inputs.map((q) => q.id);
     pruneQueuedItemPayloads(id, activeIds, writeDraftStore);
   });
-  async function recallNewestQueued(item: QueuedInputPreview) {
-    if (recallingQueue() || sending()) return;
-    const newest = p.view.queued_inputs[p.view.queued_inputs.length - 1];
-    if (!newest || newest.id !== item.id) {
-      info("Queue changed before recall. Check the updated queue.");
-      return;
-    }
-    if (typeof item.queue_revision !== "number") {
-      info("Queue revision is unavailable; refresh before editing.");
-      return;
-    }
-    const existingBefore = syncContent();
-    if (stashedForRecall() && isBaseDraftPayloadNonEmpty(existingBefore)) {
-      info(
-        "Send or restore your stashed draft before editing another queued prompt.",
-      );
-      return;
-    }
-    const authPayload = getQueuedItemPayload(id, item.id);
-    if (!authPayload) {
-      info(
-        "Full content for this queued prompt is unavailable to edit; use Withdraw to remove it.",
-      );
-      return;
-    }
-    setRecallingQueue(true);
-    info("");
-    try {
-      await call({
-        type: "dequeue_newest_prompt",
-        session_key: id,
-        expected_item_id: item.id,
-        expected_queue_revision: item.queue_revision,
-      });
-      removeQueuedItemPayload(id, item.id, writeDraftStore);
-      const latestExisting: DraftPayload = isMounted
-        ? syncContent()
-        : (local<DraftPayload | null>(key, null) ?? {
-            parts: [],
-            images: [],
-            recall_stash: stashedForRecall(),
-          });
-      const currentStash =
-        stashedForRecall() ?? latestExisting.recall_stash ?? null;
-      let nextStash: DraftBasePayload | null = currentStash
-        ? cloneDraftBasePayload(currentStash)
-        : null;
-      const restored: DraftBasePayload = cloneDraftBasePayload(authPayload);
-      if (!nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
-        nextStash = cloneDraftBasePayload(latestExisting);
-      } else if (nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
-        // User typed during a second recall while a stash already existed; keep their typed text instead of dropping it.
-        const extra = cloneDraftBasePayload(latestExisting);
-        if (extra.parts.length) {
-          if (restored.parts.length) restored.parts.push("\n");
-          restored.parts.push(...extra.parts);
-        }
-        if (extra.images.length) {
-          restored.images.push(...extra.images);
-        }
+  function restoreQueuedPrompt(restored: DraftBasePayload) {
+    const latestExisting: DraftPayload = isMounted
+      ? syncContent()
+      : (local<DraftPayload | null>(key, null) ?? {
+          parts: [],
+          images: [],
+          recall_stash: stashedForRecall(),
+        });
+    const currentStash =
+      stashedForRecall() ?? latestExisting.recall_stash ?? null;
+    let nextStash: DraftBasePayload | null = currentStash
+      ? cloneDraftBasePayload(currentStash)
+      : null;
+    if (!nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
+      nextStash = cloneDraftBasePayload(latestExisting);
+    } else if (nextStash && isBaseDraftPayloadNonEmpty(latestExisting)) {
+      // User typed during a second recall while a stash already existed; keep their typed text instead of dropping it.
+      const extra = cloneDraftBasePayload(latestExisting);
+      if (extra.parts.length) {
+        if (restored.parts.length) restored.parts.push("\n");
+        restored.parts.push(...extra.parts);
       }
-      if (isMounted) {
-        setStashedForRecall(nextStash);
-        applyDraftToDom(restored, false);
-        save();
-        el.focus();
-      } else {
-        recordDraftEdit(
-          id,
-          { ...restored, recall_stash: nextStash },
-          writeDraftStore,
-        );
+      if (extra.images.length) {
+        restored.images.push(...extra.images);
       }
-    } catch (err) {
-      if (isMounted) info("Could not recall queued prompt: " + String(err));
-    } finally {
-      if (isMounted) setRecallingQueue(false);
+    }
+    if (isMounted) {
+      setStashedForRecall(nextStash);
+      applyDraftToDom(restored, false);
+      save();
+      el.focus();
+    } else {
+      recordDraftEdit(
+        id,
+        { ...restored, recall_stash: nextStash },
+        writeDraftStore,
+      );
     }
   }
-  async function withdrawNewestQueued(item: QueuedInputPreview) {
-    if (recallingQueue()) return;
-    const newest = p.view.queued_inputs[p.view.queued_inputs.length - 1];
-    if (!newest || newest.id !== item.id) {
-      info("Queue changed before withdraw. Check the updated queue.");
+
+  const [sendConfirmation, confirmSend] = createSignal<{
+    item: QueuedInputPreview;
+    target: SendTarget;
+  }>();
+  const queueBusy = () => recallingQueue() || sending() || cancelling();
+
+  async function submitPrompt(
+    draft: string,
+    text: string,
+    images: DraftImage[],
+    submittedBasePayload: DraftBasePayload,
+  ) {
+    const ack = await call({
+      type: "send_prompt",
+      session_key: id,
+      client_draft_id: draft,
+      text,
+      images,
+    });
+    if (
+      ack.client_draft_id !== draft ||
+      !["accepted", "queued"].includes(ack.disposition)
+    ) {
+      throw Error("Unconfirmed prompt. Check the session before retrying.");
+    }
+    if (ack.disposition === "queued" && ack.queue_item_id) {
+      saveQueuedItemPayload(
+        id,
+        ack.queue_item_id,
+        submittedBasePayload,
+        writeDraftStore,
+      );
+    }
+    return ack;
+  }
+
+  async function changeQueue(
+    item: QueuedInputPreview,
+    action: "edit" | "delete" | SendTarget,
+  ) {
+    if (queueBusy()) return;
+    const queue = p.view.queued_inputs;
+    const newest = queue.at(-1);
+    if (
+      newest?.id !== item.id ||
+      newest.queue_revision !== item.queue_revision
+    ) {
+      info("Queue changed. Check the latest prompt.");
       return;
     }
     if (typeof item.queue_revision !== "number") {
-      info("Queue revision is unavailable; refresh before withdrawing.");
+      info("Queue revision unavailable. Refresh the session.");
       return;
     }
+    if (typeof action === "object") {
+      const current = cancellableTurn();
+      if (
+        queue.length !== 1 ||
+        current?.generation !== action.generation ||
+        current.prompt_id !== action.prompt_id
+      ) {
+        info("The turn or queue changed. Check the session before sending.");
+        return;
+      }
+    }
+    if (
+      action !== "delete" &&
+      stashedForRecall() &&
+      isBaseDraftPayloadNonEmpty(syncContent())
+    ) {
+      info("Send or restore your stashed draft first.");
+      return;
+    }
+    const cached =
+      action === "delete" ? null : getQueuedItemPayload(id, item.id);
     setRecallingQueue(true);
     info("");
     try {
-      await call({
+      const { dequeued_item: removed } = await call({
         type: "dequeue_newest_prompt",
         session_key: id,
         expected_item_id: item.id,
         expected_queue_revision: item.queue_revision,
       });
+      if (removed?.id !== item.id) {
+        throw Error("Withdrawal unconfirmed. Check the queue.");
+      }
       removeQueuedItemPayload(id, item.id, writeDraftStore);
+      if (action === "delete") return;
+      const payload = cached ?? {
+        parts: [removed.content],
+        images: removed.images,
+      };
+      if (action === "edit") {
+        restoreQueuedPrompt(payload);
+        return;
+      }
+
+      // Never interrupt the running turn until withdrawal is confirmed.
+      try {
+        await cancelTarget(action);
+        const ack = await submitPrompt(
+          crypto.randomUUID(),
+          removed.content,
+          removed.images,
+          payload,
+        );
+        if (ack.disposition === "queued" && isMounted) {
+          info("The session is still busy. Your prompt was queued again.");
+        }
+      } catch (err) {
+        restoreQueuedPrompt(payload);
+        if (isMounted) info("Prompt restored to the composer. " + String(err));
+      }
     } catch (err) {
-      if (isMounted) info("Could not withdraw queued prompt: " + String(err));
+      if (isMounted) info("Could not withdraw queued prompt. " + String(err));
     } finally {
       if (isMounted) setRecallingQueue(false);
     }
@@ -2957,7 +3017,7 @@ export function Composer(p: {
     }
   }
   async function send() {
-    if (sending() || activeDialog()) return;
+    if (sending() || recallingQueue() || activeDialog()) return;
     resetReverseSearchState();
     syncContent();
     const raw = content(),
@@ -3038,28 +3098,7 @@ export function Composer(p: {
           parts: parts(),
           images: images(),
         });
-        const ack = await call({
-          type: "send_prompt",
-          session_key: id,
-          client_draft_id: draft,
-          text,
-          images: images(),
-        });
-        if (
-          ack.client_draft_id !== draft ||
-          !["accepted", "queued"].includes(ack.disposition)
-        ) {
-          cancelDraftSubmission(id, draft);
-          throw Error("Unconfirmed prompt. Check the session before retrying.");
-        }
-        if (ack.disposition === "queued" && ack.queue_item_id) {
-          saveQueuedItemPayload(
-            id,
-            ack.queue_item_id,
-            submittedBasePayload,
-            writeDraftStore,
-          );
-        }
+        await submitPrompt(draft, text, images(), submittedBasePayload);
       }
       if (text) {
         const prevHist =
@@ -3320,31 +3359,102 @@ export function Composer(p: {
           </button>
         </div>
       </Show>
-      <For each={p.view.queued_inputs}>
-        {(item, i) => (
-          <div class="row" data-queued-row>
-            <span class="fill truncate">{item.preview}</span>
-            <Show when={i() === p.view.queued_inputs.length - 1}>
-              <button
-                type="button"
-                data-recall-queued
-                disabled={recallingQueue() || sending()}
-                onClick={() => void recallNewestQueued(item)}
-              >
-                Edit
-              </button>
-              <button
-                type="button"
-                data-withdraw-queued
-                disabled={recallingQueue()}
-                onClick={() => void withdrawNewestQueued(item)}
-              >
-                Withdraw
-              </button>
-            </Show>
-          </div>
+      <Show when={p.view.queued_inputs.length}>
+        <div class="prompt-queue" role="list" aria-label="Queued prompts">
+          <For each={p.view.queued_inputs}>
+            {(item, i) => (
+              <div class="row" role="listitem" data-queued-row>
+                <span class="fill truncate" title={item.preview}>
+                  {item.preview}
+                  {item.image_count ? `${item.preview ? " · " : ""}${item.image_count} image${item.image_count === 1 ? "" : "s"}` : ""}
+                </span>
+                <Show
+                  when={i() === p.view.queued_inputs.length - 1}
+                  fallback={
+                    <span title="Only the newest prompt can be edited or deleted">
+                      Queued
+                    </span>
+                  }
+                >
+                  <Show when={cancellableTurn()}>
+                    {(target) => (
+                      <button
+                        type="button"
+                        disabled={queueBusy() || i() !== 0}
+                        title={
+                          i() === 0
+                            ? "Stop the current turn and send this prompt"
+                            : "Send now requires a single queued prompt"
+                        }
+                        onClick={() =>
+                          confirmSend({ item: { ...item }, target: target() })
+                        }
+                      >
+                        Send now
+                      </button>
+                    )}
+                  </Show>
+                  <button
+                    type="button"
+                    data-recall-queued
+                    title="Withdraw and edit in the composer"
+                    aria-label="Edit queued prompt"
+                    disabled={queueBusy()}
+                    onClick={() => void changeQueue(item, "edit")}
+                  >
+                    <Pencil size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    data-withdraw-queued
+                    title="Delete queued prompt"
+                    aria-label="Delete queued prompt"
+                    disabled={queueBusy()}
+                    onClick={() => void changeQueue(item, "delete")}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </Show>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+      <Show when={sendConfirmation()}>
+        {(pending) => (
+          <Modal
+            onClose={() => confirmSend(undefined)}
+            ariaLabelledBy={`${dialogIdPrefix}-send-title`}
+            backdropClass="overlay composer-dialog-backdrop"
+            dialogClass="modal composer-dialog"
+            restoreFocus={() => el}
+          >
+            <div class="composer-dialog-content">
+              <h3 class="composer-dialog-title" id={`${dialogIdPrefix}-send-title`}>
+                Stop the current turn and send now?
+              </h3>
+              <p class="composer-dialog-desc">
+                Polytoken will withdraw the prompt and resubmit it after requesting
+                a stop. If the session is still busy, the prompt may queue again.
+              </p>
+              <div class="composer-dialog-actions">
+                <button type="button" onClick={() => confirmSend(undefined)}>Cancel</button>
+                <button
+                  type="button"
+                  class="primary"
+                  onClick={() => {
+                    const { item, target } = pending();
+                    confirmSend(undefined);
+                    void changeQueue(item, target);
+                  }}
+                >
+                  Stop and send
+                </button>
+              </div>
+            </div>
+          </Modal>
         )}
-      </For>
+      </Show>
       <Show when={images().length > 0}>
         <div class="row compose-attachments" data-composer-attachments>
           <For each={images()}>
@@ -3924,7 +4034,7 @@ export function Composer(p: {
                 type="button"
                 class="primary compose-send"
                 data-composer-send
-                disabled={sending()}
+                disabled={sending() || recallingQueue()}
                 title={activeTurn() ? "Queue" : "Send"}
                 aria-label={activeTurn() ? "Queue" : "Send"}
                 onClick={send}
@@ -3937,7 +4047,7 @@ export function Composer(p: {
               type="button"
               class="primary compose-send compose-stop"
               data-composer-stop
-              disabled={cancelling()}
+              disabled={cancelling() || recallingQueue()}
               title="Stop (Esc)"
               aria-label="Stop"
               onClick={() => void cancelActiveTurn()}
