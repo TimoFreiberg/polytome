@@ -968,75 +968,94 @@ export async function live(): Promise<Live> {
     try {
       do {
         lagNeedsRerun = false;
-        invalidateReadiness();
+        let iterEpoch = invalidateReadiness();
         const fleetStart = fleetEventEpoch;
         const hostsStart = hostsEventEpoch;
         const configWatcherStart = configWatcherEventEpoch;
         const target = active();
         const targetGen = generation;
 
-        const bootPromise = rpcRef({ type: "get_bootstrap" }).then((res) => {
-          if (lagNeedsRerun) return;
-          let settled: ArchiveSettledEvent[] = [];
-          batch(() => {
-            if (fleetEventEpoch === fleetStart) {
-              const fleet = reconcileFleetUpdate(
-                res.sessions ?? [],
-                res.archived_recent ?? [],
-              );
-              settled = fleet.settled;
-              observeSessionNotifications(fleet.sessions, false);
-              update(
-                "sessions",
-                reconcile(fleet.sessions, { key: "session_key" }),
-              );
-              update("archive", fleet.archive);
-            }
-            if (hostsEventEpoch === hostsStart) {
-              update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
-            }
-            if (configWatcherEventEpoch === configWatcherStart) {
-              setConfigWatcherStatus(res.config_watcher_status ?? null);
-            }
+        try {
+          const bootPromise = rpcRef({ type: "get_bootstrap" }).then((res) => {
+            if (lagNeedsRerun || iterEpoch !== recoveryEpoch) return;
+            let settled: ArchiveSettledEvent[] = [];
+            batch(() => {
+              if (fleetEventEpoch === fleetStart) {
+                const fleet = reconcileFleetUpdate(
+                  res.sessions ?? [],
+                  res.archived_recent ?? [],
+                );
+                settled = fleet.settled;
+                observeSessionNotifications(fleet.sessions, false);
+                update(
+                  "sessions",
+                  reconcile(fleet.sessions, { key: "session_key" }),
+                );
+                update("archive", fleet.archive);
+              }
+              if (hostsEventEpoch === hostsStart) {
+                update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+              }
+              if (configWatcherEventEpoch === configWatcherStart) {
+                setConfigWatcherStatus(res.config_watcher_status ?? null);
+              }
+            });
+            notifyArchiveSettled(settled);
+            pruneStaleSessionTerminals();
           });
-          notifyArchiveSettled(settled);
-          pruneStaleSessionTerminals();
-        });
 
-        const subPromise =
-          target && !target.startsWith("new:")
-            ? subscribeWithEventReplay(
-                target,
-                () => active() === target && generation === targetGen && !lagNeedsRerun,
-                targetGen,
-              )
-            : Promise.resolve();
+          const subPromise =
+            target && !target.startsWith("new:")
+              ? subscribeWithEventReplay(
+                  target,
+                  () =>
+                    active() === target &&
+                    generation === targetGen &&
+                    !lagNeedsRerun,
+                  targetGen,
+                )
+              : Promise.resolve();
 
-        await Promise.all([bootPromise, subPromise]);
-        if (
-          !lagNeedsRerun &&
-          active() !== target &&
-          active() &&
-          !active().startsWith("new:")
-        ) {
-          // Session switched mid-recovery: verify the newly active session also has an up-to-date snapshot.
-          const switched = active();
-          const switchedGen = generation;
-          invalidateReadiness();
-          await subscribeWithEventReplay(
-            switched,
-            () => active() === switched && generation === switchedGen && !lagNeedsRerun,
-            switchedGen,
-          );
-        }
-        if (!lagNeedsRerun) {
-          lagRetryDelayMs = 200;
-          setRecoveryFailure("");
-          setHistoryFailure("");
+          await Promise.all([bootPromise, subPromise]);
+          if (
+            !lagNeedsRerun &&
+            iterEpoch === recoveryEpoch &&
+            active() !== target &&
+            active() &&
+            !active().startsWith("new:")
+          ) {
+            // Session switched mid-recovery: verify the newly active session also has an up-to-date snapshot.
+            const switched = active();
+            const switchedGen = generation;
+            iterEpoch = invalidateReadiness();
+            await subscribeWithEventReplay(
+              switched,
+              () =>
+                active() === switched &&
+                generation === switchedGen &&
+                !lagNeedsRerun,
+              switchedGen,
+            );
+          }
+          if (
+            !lagNeedsRerun &&
+            iterEpoch === recoveryEpoch &&
+            lagRetryTimer === undefined
+          ) {
+            lagRetryDelayMs = 200;
+            setRecoveryFailure("");
+            setHistoryFailure("");
+          }
+        } catch (err) {
+          if (lagNeedsRerun) {
+            continue;
+          }
+          if (iterEpoch === recoveryEpoch) {
+            scheduleRecoveryRetry("Bridge lagged; retrying sync… " + String(err));
+          }
+          break;
         }
       } while (lagNeedsRerun);
-    } catch (err) {
-      scheduleRecoveryRetry("Bridge lagged; retrying sync… " + String(err));
     } finally {
       lagRecoveryInFlight = false;
     }
@@ -1154,6 +1173,7 @@ export async function live(): Promise<Live> {
       return;
     }
     const res = await call({ type: "configure_ssh_hosts", hosts: list });
+    hostsEventEpoch += 1;
     update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
     const cur = active();
     if (cur && !cur.startsWith("new:") && cur.startsWith(hostId + ":")) {
@@ -1165,6 +1185,17 @@ export async function live(): Promise<Live> {
           () => cur === active() && curGen === generation,
           curGen,
         );
+        if (
+          cur === active() &&
+          curGen === generation &&
+          curEpoch === recoveryEpoch
+        ) {
+          clearTimeout(lagRetryTimer);
+          lagRetryTimer = undefined;
+          lagRetryDelayMs = 200;
+          setRecoveryFailure("");
+          setHistoryFailure("");
+        }
       } catch (err) {
         if (
           cur === active() &&
