@@ -160,7 +160,7 @@ test("FR #17: ```ts + Enter opens code box, Enter inserts newline, ArrowDown + E
   const input = block.locator("[data-composer-code-input]");
 
   await expect(block).toBeVisible();
-  await expect(lang).toHaveText("ts");
+  await expect(lang).toHaveValue("ts");
   await expect(input).toBeFocused();
   expect(sentPrompts).toHaveLength(0);
 
@@ -197,7 +197,8 @@ test("FR #17: bare ``` + Space opens unlabeled code box, Tab indents, Cmd/Ctrl+E
 
   await expect(block).toBeVisible();
   await expect(block).toHaveAttribute("data-lang", "");
-  await expect(lang).toHaveText("code");
+  await expect(lang).toHaveValue("");
+  await expect(lang).toHaveAttribute("placeholder", "code");
   await expect(input).toBeFocused();
 
   await page.keyboard.press("Tab");
@@ -273,7 +274,7 @@ test("FR #17: draft persistence across reload restores visible code box lossless
   const restoredInput = restoredBlock.locator("[data-composer-code-input]");
 
   await expect(restoredBlock).toBeVisible();
-  await expect(restoredLang).toHaveText("ts");
+  await expect(restoredLang).toHaveValue("ts");
   await expect(restoredInput).toHaveValue("const x = 1;\nconst y = 2;");
 
   await restoredInput.focus();

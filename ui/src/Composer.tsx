@@ -8,12 +8,24 @@ import {
   untrack,
 } from "solid-js";
 import {
+  AlertTriangle,
   ArrowUp,
+  Bot,
+  Cpu,
+  File,
+  FileCode,
+  FileImage,
+  FileJson,
+  FileText,
   Folder,
+  Layers,
+  Loader2,
   Pencil,
-  Trash2,
   Plus,
+  Sparkles,
   Square,
+  Terminal,
+  Trash2,
   X,
 } from "lucide-solid";
 import type { Live } from "./live";
@@ -25,12 +37,17 @@ import type {
 } from "./bridge-contract";
 import {
   formatFileSuggestion,
+  fuzzyMatchSpans,
+  fuzzyScore,
   hasReferenceToken,
   isLikelySecretFilePath,
   matchCatalogSuggestions,
   mergeMixedSuggestions,
   parseAtToken,
+  sliceHighlightSpans,
+  substringMatchSpans,
   type AtCategory,
+  type HighlightSpan,
 } from "./at-complete";
 import { SessionFooter } from "./Controls";
 import { local, persist } from "./model";
@@ -181,6 +198,105 @@ function splitMarkdownCodeBlocks(raw: string): CodeBlockSegment[] {
 const TEXT_DROP_EXT_RE =
   /\.(?:txt|md|markdown|json|jsonl|toml|yaml|yml|rs|ts|tsx|js|jsx|mjs|cjs|py|sh|zsh|bash|css|html|svg|xml|sql|go|c|h|cc|cpp|java|kt|swift|rb|nix|lock|log|csv)$/i;
 
+const CODE_FILE_EXT_RE =
+  /\.(?:rs|ts|tsx|js|jsx|mjs|cjs|py|sh|zsh|bash|css|scss|html|sql|go|c|h|cc|cpp|hpp|java|kt|swift|rb|nix|lua|zig|vue|svelte)$/i;
+const JSON_FILE_EXT_RE = /\.(?:json|jsonl|yaml|yml|toml|xml|ini|env)$/i;
+const DOC_FILE_EXT_RE = /\.(?:md|markdown|txt|log|csv|rst)$/i;
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|bmp|avif)$/i;
+
+const IME_COMPOSITION_GRACE_MS = 50;
+
+function createPasteSvg(kind: "file-text" | "chevron-right"): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute(
+    "class",
+    kind === "file-text"
+      ? "lucide paste-chip-icon"
+      : "lucide paste-chip-chevron",
+  );
+  if (kind === "file-text") {
+    const p1 = document.createElementNS(ns, "path");
+    p1.setAttribute(
+      "d",
+      "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z",
+    );
+    const p2 = document.createElementNS(ns, "path");
+    p2.setAttribute("d", "M14 2v4a2 2 0 0 0 2 2h4");
+    const p3 = document.createElementNS(ns, "path");
+    p3.setAttribute("d", "M10 9H8");
+    const p4 = document.createElementNS(ns, "path");
+    p4.setAttribute("d", "M16 13H8");
+    const p5 = document.createElementNS(ns, "path");
+    p5.setAttribute("d", "M16 17H8");
+    svg.append(p1, p2, p3, p4, p5);
+  } else {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", "m9 18 6-6-6-6");
+    svg.append(p);
+  }
+  return svg;
+}
+
+function HighlightedSpans(props: { spans: HighlightSpan[]; markClass: string }) {
+  return (
+    <For each={props.spans}>
+      {(span) =>
+        span.match ? (
+          <mark class={props.markClass}>{span.text}</mark>
+        ) : (
+          <>{span.text}</>
+        )
+      }
+    </For>
+  );
+}
+
+function SuggestionIcon(props: { item: SuggestionItem }) {
+  const badge = props.item.badge;
+  if (badge === "skill") return <Sparkles size={14} aria-hidden="true" />;
+  if (badge === "subagent") return <Bot size={14} aria-hidden="true" />;
+  if (badge === "model") return <Cpu size={14} aria-hidden="true" />;
+  if (badge === "group") return <Layers size={14} aria-hidden="true" />;
+  if (badge === "file") {
+    const path = props.item.value.replace(/^@/, "");
+    if (path.endsWith("/")) return <Folder size={14} aria-hidden="true" />;
+    if (IMAGE_FILE_EXT_RE.test(path)) {
+      return <FileImage size={14} aria-hidden="true" />;
+    }
+    if (JSON_FILE_EXT_RE.test(path)) {
+      return <FileJson size={14} aria-hidden="true" />;
+    }
+    if (CODE_FILE_EXT_RE.test(path)) {
+      return <FileCode size={14} aria-hidden="true" />;
+    }
+    if (DOC_FILE_EXT_RE.test(path)) {
+      return <FileText size={14} aria-hidden="true" />;
+    }
+    return <File size={14} aria-hidden="true" />;
+  }
+  if (props.item.value.startsWith("/")) {
+    return <Terminal size={14} aria-hidden="true" />;
+  }
+  return <File size={14} aria-hidden="true" />;
+}
+
+function draftSignature(payload: DraftPayload): string {
+  return JSON.stringify({
+    parts: payload.parts,
+    images: payload.images.map((i) => `${i.media_type}:${i.data_base64.length}:${i.data_base64.slice(0, 24)}`),
+  });
+}
+
 type SuggestionItem = {
   id: string;
   value: string;
@@ -224,6 +340,7 @@ export function Composer(p: {
     suggestionsEl: HTMLDivElement | undefined,
     file!: HTMLInputElement,
     historySearchInputEl: HTMLInputElement | undefined,
+    historyPreviewEl: HTMLDivElement | undefined,
     clearCancelBtnEl: HTMLButtonElement | undefined,
     feedbackTextareaEl: HTMLTextAreaElement | undefined,
     range: Range | undefined,
@@ -233,8 +350,11 @@ export function Composer(p: {
     stashedDraft: DraftPayload | null = null,
     reverseSearchStash: DraftBasePayload | null = null,
     reverseSearchReqSeq = 0,
+    compositionEndedAt = 0,
     applyingHistory = false;
   const [images, setImages] = createSignal<DraftImage[]>(initial.images),
+    [pendingImageCount, setPendingImageCount] = createSignal(0),
+    [composing, setComposing] = createSignal(false),
     [localSent, setLocalSent] = createSignal<string[]>(
       local<string[]>(histKey, []),
     ),
@@ -247,8 +367,10 @@ export function Composer(p: {
     [sending, wait] = createSignal(false),
     [cancelling, setCancelling] = createSignal(false),
     [suggestions, suggest] = createSignal<SuggestionItem[]>([]),
+    [sugQuery, setSugQuery] = createSignal(""),
     [includeIgnored, setIncludeIgnored] = createSignal(false),
     [atFileMode, setAtFileMode] = createSignal(false),
+    [atFileOnlyMode, setAtFileOnlyMode] = createSignal(false),
     [fileSearchPending, setFileSearchPending] = createSignal(false),
     [secretNotice, setSecretNotice] = createSignal<{
       token: string;
@@ -348,7 +470,11 @@ export function Composer(p: {
       active?.scrollIntoView({ block: "nearest" });
     });
   });
-  let pasteUndoStack: DraftPayload[] = [];
+  let pasteUndoStack: Array<{ before: DraftPayload; after: string }> = [];
+  const isComposingOrGrace = () =>
+    composing() ||
+    (compositionEndedAt > 0 &&
+      performance.now() - compositionEndedAt < IME_COMPOSITION_GRACE_MS);
   const activeTurn = () => {
     for (let i = p.view.transcript.length - 1; i >= 0; i -= 1) {
       const item = p.view.transcript[i];
@@ -554,17 +680,32 @@ export function Composer(p: {
 
     const toggle = document.createElement("button");
     toggle.type = "button";
+    toggle.className = "paste-chip-toggle";
     toggle.setAttribute("data-paste-toggle", "true");
+    const fileIcon = createPasteSvg("file-text");
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "paste-chip-label";
+    const chevronIcon = createPasteSvg("chevron-right");
+    toggle.append(fileIcon, labelSpan, chevronIcon);
     const updateLabel = () => {
       const n = entry.lines;
-      toggle.textContent = `Pasted text · ${n} ${n === 1 ? "line" : "lines"}`;
+      labelSpan.textContent = `Pasted text · ${n} ${n === 1 ? "line" : "lines"}`;
     };
     updateLabel();
+    toggle.onmouseenter = () => {
+      if (wrap.classList.contains("expanded")) return;
+      const snippet =
+        entry.text.length > 400 ? entry.text.slice(0, 400) + "…" : entry.text;
+      openPeek(snippet);
+    };
+    toggle.onmouseleave = scheduleClosePeek;
 
     let editorWrap: HTMLDivElement | null = null;
     toggle.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
+      clearTimeout(peekTimer);
+      peek("");
       if (editorWrap) {
         editorWrap.remove();
         editorWrap = null;
@@ -581,6 +722,7 @@ export function Composer(p: {
       ta.rows = Math.min(14, Math.max(4, entry.lines));
       ta.value = entry.text;
       ta.oninput = () => {
+        pasteUndoStack = [];
         entry.text = ta.value;
         entry.lines = countLines(entry.text);
         updateLabel();
@@ -602,6 +744,55 @@ export function Composer(p: {
       requestAnimationFrame(() => ta.focus());
     };
 
+    const unfoldBtn = document.createElement("button");
+    unfoldBtn.type = "button";
+    unfoldBtn.className = "paste-chip-unfold";
+    unfoldBtn.setAttribute("data-paste-unfold", "true");
+    unfoldBtn.title = "Unfold pasted text into composer";
+    unfoldBtn.textContent = "Unfold";
+    unfoldBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      clearTimeout(peekTimer);
+      peek("");
+      const before = snapshotDraftPayload();
+      pastes.delete(entry.uid);
+      const frag = document.createDocumentFragment();
+      let lastInserted: Node | null = null;
+      const segments = splitMarkdownCodeBlocks(entry.text);
+      if (segments.length) {
+        for (const seg of segments) {
+          const node =
+            seg.kind === "code"
+              ? codeBlockNode(seg.lang, seg.code)
+              : document.createTextNode(seg.text);
+          frag.append(node);
+          lastInserted = node;
+        }
+      } else {
+        const node = document.createTextNode(entry.text);
+        frag.append(node);
+        lastInserted = node;
+      }
+      wrap.replaceWith(frag);
+      if (lastInserted) {
+        const r = document.createRange();
+        if (lastInserted.nodeType === Node.TEXT_NODE) {
+          r.setStart(lastInserted, (lastInserted as Text).data.length);
+        } else {
+          r.setStartAfter(lastInserted);
+        }
+        r.collapse(true);
+        range = r.cloneRange();
+        el.focus({ preventScroll: true });
+        const sel = getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+      }
+      save();
+      pushPasteUndo(before);
+    };
+
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
     removeBtn.setAttribute("data-paste-remove", "true");
@@ -610,23 +801,30 @@ export function Composer(p: {
     removeBtn.onclick = (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      pushPasteUndo();
+      clearTimeout(peekTimer);
+      peek("");
+      const before = snapshotDraftPayload();
       pastes.delete(entry.uid);
       wrap.remove();
       save();
+      pushPasteUndo(before);
     };
 
-    head.append(toggle, removeBtn);
+    head.append(toggle, unfoldBtn, removeBtn);
     wrap.append(head);
     return wrap;
   }
-  function pushPasteUndo() {
-    pasteUndoStack.push({
+  function snapshotDraftPayload(): DraftPayload {
+    return {
       parts: parts().map((pt) =>
         isPasteBlock(pt) ? { ...pt } : typeof pt === "string" ? pt : { ...pt },
       ),
       images: [...images()],
-    });
+    };
+  }
+  function pushPasteUndo(before: DraftPayload) {
+    const after = draftSignature(syncContent());
+    pasteUndoStack.push({ before, after });
     if (pasteUndoStack.length > 25) pasteUndoStack.shift();
   }
   function exitCodeBlock(blockEl: HTMLElement, side: "before" | "after") {
@@ -742,11 +940,17 @@ export function Composer(p: {
     const head = document.createElement("div");
     head.className = "composer-code-block-head";
 
-    const label = document.createElement("span");
-    label.className = "composer-code-lang" + (safeLang ? "" : " muted");
-    label.setAttribute("data-composer-code-lang", "true");
-    label.dataset.lang = safeLang;
-    label.textContent = safeLang || "code";
+    const langInput = document.createElement("input");
+    langInput.type = "text";
+    langInput.className = "composer-code-lang" + (safeLang ? "" : " muted");
+    langInput.setAttribute("data-composer-code-lang", "true");
+    langInput.setAttribute("aria-label", "Code block language");
+    langInput.placeholder = "code";
+    langInput.spellcheck = false;
+    langInput.autocomplete = "off";
+    langInput.autocapitalize = "off";
+    langInput.value = safeLang;
+    langInput.dataset.lang = safeLang;
 
     const removeBtn = document.createElement("button");
     removeBtn.type = "button";
@@ -761,7 +965,7 @@ export function Composer(p: {
       removeCodeBlock(wrap);
     };
 
-    head.append(label, removeBtn);
+    head.append(langInput, removeBtn);
 
     const ta = document.createElement("textarea");
     ta.className = "composer-code-input";
@@ -777,6 +981,42 @@ export function Composer(p: {
     ta.rows = Math.max(1, countLines(initialCode));
     ta.value = initialCode;
 
+    langInput.oninput = (ev) => {
+      ev.stopPropagation();
+      const cleaned = langInput.value.replace(/[^A-Za-z0-9_+#.-]/g, "");
+      if (cleaned !== langInput.value) langInput.value = cleaned;
+      wrap.dataset.lang = cleaned;
+      langInput.dataset.lang = cleaned;
+      langInput.classList.toggle("muted", !cleaned);
+      ta.setAttribute(
+        "aria-label",
+        cleaned ? `${cleaned} code block` : "Code block",
+      );
+      pasteUndoStack = [];
+      save();
+    };
+    langInput.onpaste = (ev) => {
+      ev.stopPropagation();
+    };
+    langInput.onkeydown = (ke) => {
+      if (ke.defaultPrevented || isImeEvent(ke)) return;
+      ke.stopPropagation();
+      if (
+        ke.key === "Enter" &&
+        (ke.metaKey || ke.ctrlKey) &&
+        !ke.shiftKey &&
+        !ke.altKey
+      ) {
+        ke.preventDefault();
+        if (!ke.repeat) void send();
+        return;
+      }
+      if (ke.key === "Enter" || ke.key === "ArrowDown" || ke.key === "Escape") {
+        ke.preventDefault();
+        ta.focus();
+      }
+    };
+
     const resize = () => {
       ta.rows = Math.max(1, countLines(ta.value));
       ta.style.height = "auto";
@@ -787,6 +1027,7 @@ export function Composer(p: {
 
     ta.oninput = (ev) => {
       ev.stopPropagation();
+      pasteUndoStack = [];
       resize();
       save();
     };
@@ -972,7 +1213,7 @@ export function Composer(p: {
     };
 
     wrap.onclick = (ev) => {
-      if (ev.target === removeBtn) return;
+      if (ev.target === removeBtn || ev.target === langInput) return;
       if (document.activeElement !== ta) {
         ta.focus();
       }
@@ -1153,22 +1394,10 @@ export function Composer(p: {
     if (!matches.length) return;
     setReverseSearchIdx((idx) => (idx + step + matches.length) % matches.length);
   }
-  function openReverseSearch() {
-    if (reverseSearchOpen()) {
-      cycleReverseSearch(1);
-      requestAnimationFrame(() => historySearchInputEl?.focus());
-      return;
-    }
-    reverseSearchStash = cloneDraftBasePayload({
-      parts: parts(),
-      images: images(),
-    });
-    dismissSuggestions();
-    setReverseSearchQuery("");
-    setReverseSearchIdx(0);
-    setHistoryNotice(null);
-    setReverseSearchOpen(true);
-    requestAnimationFrame(() => historySearchInputEl?.focus());
+  function mergedPromptHistory(): string[] {
+    return reverseSearchEntries().reverse();
+  }
+  function loadSharedHistory() {
     const pm = projectMeta();
     const reqSeq = ++reverseSearchReqSeq;
     if (pm.path && pm.hostId === "local") {
@@ -1186,6 +1415,41 @@ export function Composer(p: {
           // Fall back cleanly to local session history.
         });
     }
+  }
+  createEffect(() => {
+    const pm = projectMeta();
+    void pm.path;
+    void pm.hostId;
+    loadSharedHistory();
+  });
+  createEffect(() => {
+    if (!reverseSearchOpen()) return;
+    const q = reverseSearchQuery().trim();
+    void reverseSearchIdx();
+    void currentReverseMatch();
+    if (!q) return;
+    queueMicrotask(() => {
+      const firstMark = historyPreviewEl?.querySelector<HTMLElement>("mark");
+      firstMark?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+  });
+  function openReverseSearch() {
+    if (reverseSearchOpen()) {
+      cycleReverseSearch(1);
+      requestAnimationFrame(() => historySearchInputEl?.focus());
+      return;
+    }
+    reverseSearchStash = cloneDraftBasePayload({
+      parts: parts(),
+      images: images(),
+    });
+    dismissSuggestions();
+    setReverseSearchQuery("");
+    setReverseSearchIdx(0);
+    setHistoryNotice(null);
+    setReverseSearchOpen(true);
+    requestAnimationFrame(() => historySearchInputEl?.focus());
+    loadSharedHistory();
   }
   function resetReverseSearchState() {
     reverseSearchReqSeq += 1;
@@ -1330,7 +1594,7 @@ export function Composer(p: {
       : caretRect.bottom >= maxBottom - tol;
   }
   function stepPromptHistory(delta: -1 | 1): boolean {
-    const entries = promptHistory();
+    const entries = mergedPromptHistory();
     if (!entries.length) return false;
     if (delta === -1) {
       if (historyIdx < 0) {
@@ -1602,10 +1866,14 @@ export function Composer(p: {
     opts?: { strictImages?: boolean; suppressNotice?: boolean },
   ): Promise<string[]> {
     const list = Array.from(files || []);
+    const candidates = list.filter(
+      (f) => opts?.strictImages || isImageCandidateFile(f),
+    );
+    if (!candidates.length) return [];
     let added = false;
     const errors: string[] = [];
-    for (const f of list) {
-      if (!opts?.strictImages && !isImageCandidateFile(f)) continue;
+    setPendingImageCount((n) => n + candidates.length);
+    for (const f of candidates) {
       let img: DraftImage;
       try {
         img = await prepareImageAttachment(f);
@@ -1613,6 +1881,8 @@ export function Composer(p: {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg && !errors.includes(msg)) errors.push(msg);
         continue;
+      } finally {
+        setPendingImageCount((n) => Math.max(0, n - 1));
       }
       if (!img.data_base64) continue;
       setImages((prev) => {
@@ -1629,7 +1899,10 @@ export function Composer(p: {
         return [...prev, img];
       });
     }
-    if (added) save();
+    if (added) {
+      pasteUndoStack = [];
+      save();
+    }
     if (errors.length && !opts?.suppressNotice) {
       info(errors.join(" "));
     }
@@ -1638,13 +1911,63 @@ export function Composer(p: {
   function insertPastedText(raw: string) {
     if (!raw) return;
     if (shouldFoldPaste(raw)) {
-      pushPasteUndo();
+      const before = snapshotDraftPayload();
       insert({
         kind: "paste",
         uid: crypto.randomUUID(),
         text: raw,
         lines: countLines(raw),
       });
+      pushPasteUndo(before);
+      return;
+    }
+    const segments = splitMarkdownCodeBlocks(raw);
+    if (segments.some((s) => s.kind === "code")) {
+      const before = snapshotDraftPayload();
+      const prevScrollTop = el.scrollTop;
+      const hasValidRange =
+        !!range &&
+        range.startContainer.isConnected &&
+        range.endContainer.isConnected &&
+        el.contains(range.startContainer) &&
+        el.contains(range.endContainer);
+      const r = hasValidRange ? range!.cloneRange() : document.createRange();
+      if (!hasValidRange) {
+        r.selectNodeContents(el);
+        r.collapse(false);
+      }
+      r.deleteContents();
+      let lastNode: Node | null = null;
+      for (const seg of segments) {
+        const node =
+          seg.kind === "code"
+            ? codeBlockNode(seg.lang, seg.code)
+            : document.createTextNode(seg.text);
+        if (!lastNode) {
+          r.insertNode(node);
+        } else if (lastNode instanceof Element || lastNode instanceof CharacterData) {
+          lastNode.after(node);
+        } else {
+          r.insertNode(node);
+        }
+        lastNode = node;
+      }
+      if (lastNode) {
+        const nextRange = document.createRange();
+        if (lastNode.nodeType === Node.TEXT_NODE) {
+          nextRange.setStart(lastNode, (lastNode as Text).data.length);
+        } else {
+          nextRange.setStartAfter(lastNode);
+        }
+        nextRange.collapse(true);
+        range = nextRange.cloneRange();
+        el.focus({ preventScroll: true });
+        getSelection()?.removeAllRanges();
+        getSelection()?.addRange(nextRange);
+      }
+      el.scrollTop = prevScrollTop;
+      save();
+      pushPasteUndo(before);
       return;
     }
     const ok = document.execCommand("insertText", false, raw);
@@ -1723,29 +2046,10 @@ export function Composer(p: {
       return null;
     }
   }
-  async function handleDrop(e: DragEvent) {
-    e.preventDefault();
-    e.stopPropagation();
-    setDropping(false);
-    const dt = e.dataTransfer;
-    if (!dt) return;
-    placeCaretAtPoint(e.clientX, e.clientY);
-    const files = Array.from(dt.files || []);
-    if (!files.length) {
-      const uriList = dt.getData("text/uri-list")?.trim();
-      if (uriList && uriList.startsWith("file://")) {
-        const decoded = decodeURIComponent(uriList.replace(/^file:\/\//, "").split(/\r?\n/)[0]);
-        const pm = projectMeta();
-        const prefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
-        const rel = prefix && decoded.startsWith(prefix) ? decoded.slice(prefix.length) : decoded;
-        const tok = "@" + rel;
-        if (!content().split(/\s+/).includes(tok)) insert(tok + " ");
-        return;
-      }
-      const plain = dt.getData("text/plain");
-      if (plain) insertPastedText(plain);
-      return;
-    }
+  async function processIncomingFiles(
+    files: File[],
+    source: "drop" | "paste",
+  ) {
     const imageFiles = files.filter((f) => isImageCandidateFile(f));
     const imageErrors = imageFiles.length
       ? await attach(imageFiles, { suppressNotice: true })
@@ -1781,11 +2085,40 @@ export function Composer(p: {
     }
     const notices = [...imageErrors];
     if (unsupported.length) {
-      notices.push("Unsupported dropped file: " + unsupported.join(", "));
+      notices.push(
+        (source === "paste"
+          ? "Unsupported pasted file: "
+          : "Unsupported dropped file: ") + unsupported.join(", "),
+      );
     }
     if (notices.length) {
       info(notices.join(" "));
     }
+  }
+  async function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    setDropping(false);
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    placeCaretAtPoint(e.clientX, e.clientY);
+    const files = Array.from(dt.files || []);
+    if (!files.length) {
+      const uriList = dt.getData("text/uri-list")?.trim();
+      if (uriList && uriList.startsWith("file://")) {
+        const decoded = decodeURIComponent(uriList.replace(/^file:\/\//, "").split(/\r?\n/)[0]);
+        const pm = projectMeta();
+        const prefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
+        const rel = prefix && decoded.startsWith(prefix) ? decoded.slice(prefix.length) : decoded;
+        const tok = "@" + rel;
+        if (!content().split(/\s+/).includes(tok)) insert(tok + " ");
+        return;
+      }
+      const plain = dt.getData("text/plain");
+      if (plain) insertPastedText(plain);
+      return;
+    }
+    await processIncomingFiles(files, "drop");
   }
   createEffect(() => {
     const activeIds = p.view.queued_inputs.map((q) => q.id);
@@ -2455,6 +2788,8 @@ export function Composer(p: {
     activeCompletionCtx = null;
     setIncludeIgnored(false);
     setAtFileMode(false);
+    setAtFileOnlyMode(false);
+    setSugQuery("");
     updateSuggestions([]);
   }
   onCleanup(() => {
@@ -2554,14 +2889,25 @@ export function Composer(p: {
     const next = !includeIgnored();
     setIncludeIgnored(next);
     ctx.fileEntries = null;
+    const prevFileItems = untrack(suggestions).filter(
+      (s) => s.badge === "file",
+    );
     if (parsedAt.mode === "mixed") {
       const liveCatalogItems = matchCatalogSuggestions(
         p.view.catalog,
         parsedAt,
         12,
       );
-      updateSuggestions(liveCatalogItems, { preserveSelection: true });
-    } else {
+      const merged = prevFileItems.length
+        ? [
+            ...liveCatalogItems,
+            ...prevFileItems.filter(
+              (f) => !liveCatalogItems.some((c) => c.id === f.id),
+            ),
+          ]
+        : liveCatalogItems;
+      updateSuggestions(merged, { preserveSelection: true });
+    } else if (!prevFileItems.length) {
       updateSuggestions([], { preserveSelection: false });
     }
     dispatchAtFileSearch(p.view.session_key, liveTok, parsedAt, next, 0);
@@ -2571,6 +2917,10 @@ export function Composer(p: {
     const sessionKey = p.view.session_key;
     const text = content();
     caretTick();
+    if (composing()) {
+      invalidatePendingSearch();
+      return;
+    }
     if (suppressSuggest()) {
       dismissSuggestions();
       return;
@@ -2587,17 +2937,20 @@ export function Composer(p: {
       dismissedCompletion = null;
     }
     if (
-      /^\s*\/\S+$/.test(text) &&
+      /^\s*\/\S*$/.test(text) &&
       !el?.querySelector(".chip") &&
       tok.token.startsWith("/")
     ) {
       const q = text.trim();
+      const slashQuery = q.slice(1);
       const sameContext =
         matchesOccurrence(activeCompletionCtx, sessionKey, tok) &&
         activeCompletionCtx?.mode === "slash";
       invalidatePendingSearch();
       setIncludeIgnored(false);
       setAtFileMode(false);
+      setAtFileOnlyMode(false);
+      setSugQuery(slashQuery);
       activeCompletionCtx = {
         sessionKey,
         mode: "slash",
@@ -2607,22 +2960,37 @@ export function Composer(p: {
         end: tok.end,
         fileEntries: null,
       };
-      updateSuggestions(
-        p.client.boot.slash_commands
-          .filter(
-            (s) =>
-              s.canonical.startsWith(q) ||
-              s.aliases.some((a) => a.startsWith(q)),
-          )
-          .slice(0, 7)
-          .map((s) => ({
+      const rankedSlash: Array<{ item: SuggestionItem; score: number }> = [];
+      for (const s of p.client.boot.slash_commands) {
+        const canonicalTarget = s.canonical.replace(/^\//, "");
+        let best = fuzzyScore(slashQuery, canonicalTarget);
+        for (const alias of s.aliases ?? []) {
+          const aliasScore = fuzzyScore(slashQuery, alias.replace(/^\//, ""));
+          if (aliasScore !== null && (best === null || aliasScore > best)) {
+            best = aliasScore;
+          }
+        }
+        if (best === null) continue;
+        rankedSlash.push({
+          score: best,
+          item: {
             id: `slash:${s.canonical}`,
             value: s.canonical,
             label: s.canonical,
             description: s.description || undefined,
             aliases: s.aliases?.length ? s.aliases : undefined,
             category: s.category || undefined,
-          })),
+          },
+        });
+      }
+      rankedSlash.sort(
+        (a, b) =>
+          b.score - a.score ||
+          a.item.label.localeCompare(b.item.label) ||
+          a.item.id.localeCompare(b.item.id),
+      );
+      updateSuggestions(
+        rankedSlash.map((r) => r.item),
         { preserveSelection: sameContext },
       );
       return;
@@ -2634,10 +3002,12 @@ export function Composer(p: {
         matchesOccurrence(activeCompletionCtx, sessionKey, tok) &&
         activeCompletionCtx?.mode === parsedAt.mode;
       const catalog = p.view.catalog;
+      setSugQuery(parsedAt.query);
       if (parsedAt.mode === "typed") {
         invalidatePendingSearch();
         setIncludeIgnored(false);
         setAtFileMode(false);
+        setAtFileOnlyMode(false);
         activeCompletionCtx = {
           sessionKey,
           mode: parsedAt.mode,
@@ -2652,7 +3022,13 @@ export function Composer(p: {
         });
         return;
       }
+      const wasAtFileMode = untrack(atFileMode);
+      const prevFileItems =
+        wasAtFileMode && fileSearchAvailable()
+          ? untrack(suggestions).filter((s) => s.badge === "file")
+          : [];
       setAtFileMode(true);
+      setAtFileOnlyMode(parsedAt.mode === "file_only");
       const catalogItems =
         parsedAt.mode === "mixed"
           ? matchCatalogSuggestions(catalog, parsedAt, 12)
@@ -2670,7 +3046,15 @@ export function Composer(p: {
               { preserveSelection: true },
             );
           } else {
-            updateSuggestions(catalogItems, { preserveSelection: true });
+            const retained = prevFileItems.length
+              ? [
+                  ...catalogItems,
+                  ...prevFileItems.filter(
+                    (f) => !catalogItems.some((c) => c.id === f.id),
+                  ),
+                ]
+              : catalogItems;
+            updateSuggestions(retained, { preserveSelection: true });
           }
         }
         return;
@@ -2685,7 +3069,21 @@ export function Composer(p: {
         end: tok.end,
         fileEntries: null,
       };
-      updateSuggestions(catalogItems, { preserveSelection: false });
+      if (parsedAt.mode === "file_only") {
+        if (!prevFileItems.length) {
+          updateSuggestions([], { preserveSelection: false });
+        }
+      } else {
+        const retained = prevFileItems.length
+          ? [
+              ...catalogItems,
+              ...prevFileItems.filter(
+                (f) => !catalogItems.some((c) => c.id === f.id),
+              ),
+            ]
+          : catalogItems;
+        updateSuggestions(retained, { preserveSelection: false });
+      }
       dispatchAtFileSearch(sessionKey, tok, parsedAt, includeIgnoredFlag, 40);
       return;
     }
@@ -3200,6 +3598,7 @@ export function Composer(p: {
                     {(target) => (
                       <button
                         type="button"
+                        class="queued-send-now"
                         disabled={queueBusy() || i() !== 0}
                         title={
                           i() === 0
@@ -3210,7 +3609,12 @@ export function Composer(p: {
                           confirmSend({ item: { ...item }, target: target() })
                         }
                       >
-                        Send now
+                        <span>Send now</span>
+                        <Show when={i() === 0 && !hasDraft()}>
+                          <kbd class="queued-send-kbd" aria-hidden="true">
+                            ⏎
+                          </kbd>
+                        </Show>
                       </button>
                     )}
                   </Show>
@@ -3284,7 +3688,8 @@ export function Composer(p: {
               bottom: `${sn().bottom}px`,
             }}
           >
-            May contain secrets
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span>May contain secrets</span>
           </div>
         )}
       </Show>
@@ -3298,68 +3703,155 @@ export function Composer(p: {
             when={suggestions().length}
             fallback={
               <div class="suggestions-empty" data-suggestions-empty>
-                {fileSearchPending() ? "Searching files…" : "No matching files"}
+                <Show when={fileSearchPending()}>
+                  <Loader2 class="spin" size={14} aria-hidden="true" />
+                </Show>
+                <span>
+                  {fileSearchPending() ? "Searching files…" : "No matching files"}
+                </span>
               </div>
             }
           >
             <div
               ref={suggestionsEl}
               class="suggestions"
+              classList={{ "is-stale": fileSearchPending() }}
+              data-suggestions-stale={fileSearchPending() ? "true" : undefined}
               role="listbox"
               aria-label="Suggestions"
               data-placement={sugPlacement()}
             >
               <For each={suggestions()}>
-                {(s, i) => (
-                  <button
-                    role="option"
-                    class="suggestion-row"
-                    classList={{ active: i() === sugIdx() }}
-                    aria-selected={i() === sugIdx()}
-                    data-suggestion-category={s.badge}
-                    onMouseEnter={() => setSugIdx(i())}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => complete(s.value, s.badge)}
-                  >
-                    <span class="suggestion-main">
-                      <Show
-                        when={s.pathBase}
-                        fallback={<span class="suggestion-name">{s.label}</span>}
-                      >
-                        <span
-                          class="suggestion-name suggestion-file-path"
-                          title={s.label}
-                        >
-                          <Show when={s.pathDir}>
-                            <span class="suggestion-file-dir">{s.pathDir}</span>
-                          </Show>
-                          <span class="suggestion-file-base">{s.pathBase}</span>
+                {(s, i) => {
+                  const fileSpans = () => {
+                    const q = sugQuery();
+                    const dir = s.pathDir ?? "";
+                    const base = s.pathBase ?? s.label;
+                    if (!q) {
+                      return {
+                        dir: dir ? [{ text: dir, match: false }] : [],
+                        base: [{ text: base, match: false }],
+                      };
+                    }
+                    const baseMatches = fuzzyMatchSpans(q, base);
+                    if (
+                      !q.includes("/") &&
+                      baseMatches.some((sp) => sp.match)
+                    ) {
+                      return {
+                        dir: dir ? [{ text: dir, match: false }] : [],
+                        base: baseMatches,
+                      };
+                    }
+                    const fullSpans = fuzzyMatchSpans(q, dir + base);
+                    const [dSpans, bSpans] = sliceHighlightSpans(
+                      fullSpans,
+                      dir.length,
+                    );
+                    return { dir: dSpans, base: bSpans };
+                  };
+                  const labelSpans = () => {
+                    const q = sugQuery();
+                    if (!q) return [{ text: s.label, match: false }];
+                    const colonIdx = s.label.indexOf(":");
+                    const prefixLen = s.label.startsWith("/")
+                      ? 1
+                      : colonIdx >= 0
+                        ? colonIdx + 1
+                        : 0;
+                    if (prefixLen > 0) {
+                      const prefix = s.label.slice(0, prefixLen);
+                      const rest = s.label.slice(prefixLen);
+                      return [
+                        { text: prefix, match: false },
+                        ...fuzzyMatchSpans(q, rest),
+                      ];
+                    }
+                    return fuzzyMatchSpans(q, s.label);
+                  };
+                  return (
+                    <button
+                      role="option"
+                      class="suggestion-row"
+                      classList={{
+                        active: i() === sugIdx(),
+                        "is-stale-file":
+                          fileSearchPending() && s.badge === "file",
+                      }}
+                      aria-selected={i() === sugIdx()}
+                      data-suggestion-category={s.badge}
+                      onMouseEnter={() => {
+                        setSugIdx(i());
+                        setSugMoved(true);
+                      }}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => complete(s.value, s.badge)}
+                    >
+                      <span class="suggestion-main">
+                        <span class="suggestion-icon" aria-hidden="true">
+                          <SuggestionIcon item={s} />
                         </span>
-                      </Show>
-                      <Show when={s.aliases?.length}>
-                        <span
-                          class="suggestion-aliases"
-                          data-suggestion-aliases
+                        <Show
+                          when={s.pathBase}
+                          fallback={
+                            <span class="suggestion-name">
+                              <HighlightedSpans
+                                spans={labelSpans()}
+                                markClass="suggestion-match"
+                              />
+                            </span>
+                          }
                         >
-                          {s.aliases!.join(", ")}
-                        </span>
-                      </Show>
-                      <Show when={s.badge}>
-                        <span
-                          class="suggestion-badge"
-                          data-suggestion-badge={s.badge}
+                          <span
+                            class="suggestion-name suggestion-file-path"
+                            title={s.label}
+                          >
+                            <Show when={s.pathDir}>
+                              <span class="suggestion-file-dir">
+                                <HighlightedSpans
+                                  spans={fileSpans().dir}
+                                  markClass="suggestion-match"
+                                />
+                              </span>
+                            </Show>
+                            <span class="suggestion-file-base">
+                              <HighlightedSpans
+                                spans={fileSpans().base}
+                                markClass="suggestion-match"
+                              />
+                            </span>
+                          </span>
+                        </Show>
+                        <Show when={s.aliases?.length}>
+                          <span
+                            class="suggestion-aliases"
+                            data-suggestion-aliases
+                          >
+                            {s.aliases!.join(", ")}
+                          </span>
+                        </Show>
+                        <Show
+                          when={
+                            s.badge &&
+                            !(s.badge === "file" && atFileOnlyMode())
+                          }
                         >
-                          {s.badge}
-                        </span>
-                      </Show>
-                    </span>
-                    <Show when={s.description}>
-                      <span class="suggestion-desc" data-suggestion-desc>
-                        {s.description}
+                          <span
+                            class="suggestion-badge"
+                            data-suggestion-badge={s.badge}
+                          >
+                            {s.badge}
+                          </span>
+                        </Show>
                       </span>
-                    </Show>
-                  </button>
-                )}
+                      <Show when={s.description}>
+                        <span class="suggestion-desc" data-suggestion-desc>
+                          {s.description}
+                        </span>
+                      </Show>
+                    </button>
+                  );
+                }}
               </For>
             </div>
           </Show>
@@ -3379,7 +3871,18 @@ export function Composer(p: {
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => toggleIncludeIgnored()}
               >
-                <span>Include ignored files</span>
+                <span class="suggestions-toggle-label">
+                  <span>Include ignored files</span>
+                  <Show when={fileSearchPending()}>
+                    <span
+                      class="suggestions-pending"
+                      data-suggestions-spinner
+                      aria-label="Searching files"
+                    >
+                      <Loader2 class="spin" size={12} aria-hidden="true" />
+                    </span>
+                  </Show>
+                </span>
                 <kbd class="suggestions-shortcut">⇧Tab</kbd>
               </button>
             </div>
@@ -3480,7 +3983,7 @@ export function Composer(p: {
           </Modal>
         )}
       </Show>
-      <Show when={images().length > 0}>
+      <Show when={images().length > 0 || pendingImageCount() > 0}>
         <div class="row compose-attachments" data-composer-attachments>
           <For each={images()}>
             {(img, i) => {
@@ -3526,6 +4029,7 @@ export function Composer(p: {
                     onClick={() => {
                       const next = images().filter((x) => x !== img);
                       setImages(next);
+                      pasteUndoStack = [];
                       save();
                       const openIdx = previewImageIndex();
                       if (openIdx !== null) {
@@ -3541,6 +4045,18 @@ export function Composer(p: {
                 </div>
               );
             }}
+          </For>
+          <For each={Array.from({ length: pendingImageCount() })}>
+            {() => (
+              <div
+                class="compose-thumb compose-thumb-pending"
+                data-composer-image-pending
+                role="status"
+                aria-label="Preparing image attachment"
+              >
+                <Loader2 class="spin" size={18} aria-hidden="true" />
+              </div>
+            )}
           </For>
         </div>
       </Show>
@@ -3806,6 +4322,7 @@ export function Composer(p: {
             )}
           </Show>
           <div
+            ref={historyPreviewEl}
             class="prompt-history-preview"
             data-prompt-history-preview
             classList={{ muted: currentReverseMatch() === undefined }}
@@ -3813,7 +4330,17 @@ export function Composer(p: {
               if (currentReverseMatch() !== undefined) acceptReverseSearch();
             }}
           >
-            {currentReverseMatch() ?? "No matching prompts"}
+            <Show
+              when={currentReverseMatch()}
+              fallback={"No matching prompts"}
+            >
+              {(match) => (
+                <HighlightedSpans
+                  spans={substringMatchSpans(reverseSearchQuery(), match())}
+                  markClass="prompt-history-match"
+                />
+              )}
+            </Show>
           </div>
         </div>
       </Show>
@@ -3823,6 +4350,14 @@ export function Composer(p: {
         role="textbox"
         aria-label="Message session"
         ref={el}
+        onCompositionStart={() => {
+          setComposing(true);
+          compositionEndedAt = 0;
+        }}
+        onCompositionEnd={() => {
+          setComposing(false);
+          compositionEndedAt = performance.now();
+        }}
         onFocus={() => {
           if (!applyingHistory && reverseSearchOpen()) {
             resetReverseSearchState();
@@ -3832,6 +4367,7 @@ export function Composer(p: {
           dismissedCompletion = null;
           setSuppressSuggest(false);
           if (!applyingHistory) {
+            pasteUndoStack = [];
             if (reverseSearchOpen()) resetReverseSearchState();
             historyIdx = -1;
             stashedDraft = null;
@@ -3847,8 +4383,14 @@ export function Composer(p: {
             return;
           }
           e.preventDefault();
-          if (e.clipboardData?.files.length) void attach(e.clipboardData.files);
-          else insertPastedText(e.clipboardData?.getData("text/plain") || "");
+          if (e.clipboardData?.files.length) {
+            void processIncomingFiles(
+              Array.from(e.clipboardData.files),
+              "paste",
+            );
+          } else {
+            insertPastedText(e.clipboardData?.getData("text/plain") || "");
+          }
         }}
         onMouseDown={(e) => {
           if (e.target !== el) return;
@@ -3882,11 +4424,15 @@ export function Composer(p: {
           exitCodeBlock(lastBlock, "after");
         }}
         onKeyDown={(e) => {
-          if (e.defaultPrevented || isImeEvent(e)) return;
+          if (e.defaultPrevented || isImeEvent(e) || composing()) return;
           if (
             e.target instanceof HTMLElement &&
             e.target.closest("[data-composer-code-block], [data-paste-chip]")
           ) {
+            return;
+          }
+          if (e.key === "Enter" && isComposingOrGrace()) {
+            e.preventDefault();
             return;
           }
           if (
@@ -3908,11 +4454,16 @@ export function Composer(p: {
             e.code === "KeyZ" &&
             pasteUndoStack.length > 0
           ) {
-            e.preventDefault();
-            const prevPayload = pasteUndoStack.pop()!;
-            applyDraftToDom(prevPayload, false);
-            save();
-            return;
+            const top = pasteUndoStack[pasteUndoStack.length - 1];
+            const currentSig = draftSignature(syncContent());
+            if (currentSig === top.after) {
+              e.preventDefault();
+              pasteUndoStack.pop();
+              applyDraftToDom(top.before, false);
+              save();
+              return;
+            }
+            pasteUndoStack = [];
           }
           const sugs = suggestions();
           if (e.key === "Escape") {
@@ -4017,7 +4568,28 @@ export function Composer(p: {
           }
           if (e.key === "Enter" && !e.shiftKey && e.target === el) {
             e.preventDefault();
-            if (!e.repeat) void send();
+            if (!e.repeat) {
+              if (
+                !hasDraft() &&
+                !e.metaKey &&
+                !e.ctrlKey &&
+                !e.altKey &&
+                p.view.queued_inputs.length === 1 &&
+                !queueBusy() &&
+                !activeDialog() &&
+                !sendConfirmation()
+              ) {
+                const target = cancellableTurn();
+                if (target) {
+                  confirmSend({
+                    item: { ...p.view.queued_inputs[0] },
+                    target,
+                  });
+                  return;
+                }
+              }
+              void send();
+            }
           }
         }}
       />

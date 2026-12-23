@@ -339,3 +339,111 @@ export function hasReferenceToken(text: string, token: string): boolean {
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?:^|\\s)${escaped}(?=$|\\s)`).test(text);
 }
+
+export interface HighlightSpan {
+  text: string;
+  match: boolean;
+}
+
+export function fuzzyMatchSpans(
+  query: string,
+  target: string,
+): HighlightSpan[] {
+  if (!target) return [];
+  const q = query.toLowerCase();
+  if (!q) return [{ text: target, match: false }];
+  const t = target.toLowerCase();
+
+  const subIdx = t.indexOf(q);
+  if (subIdx !== -1) {
+    const out: HighlightSpan[] = [];
+    if (subIdx > 0) out.push({ text: target.slice(0, subIdx), match: false });
+    out.push({ text: target.slice(subIdx, subIdx + q.length), match: true });
+    if (subIdx + q.length < target.length) {
+      out.push({ text: target.slice(subIdx + q.length), match: false });
+    }
+    return out;
+  }
+
+  const matched: number[] = [];
+  let qi = 0;
+  for (let ti = 0; ti < t.length && qi < q.length; ti += 1) {
+    if (t[ti] === q[qi]) {
+      matched.push(ti);
+      qi += 1;
+    }
+  }
+  if (qi < q.length) {
+    return [{ text: target, match: false }];
+  }
+
+  const out: HighlightSpan[] = [];
+  let cursor = 0;
+  let mIdx = 0;
+  while (mIdx < matched.length) {
+    const start = matched[mIdx];
+    if (start > cursor) {
+      out.push({ text: target.slice(cursor, start), match: false });
+    }
+    let end = start + 1;
+    while (mIdx + 1 < matched.length && matched[mIdx + 1] === end) {
+      mIdx += 1;
+      end += 1;
+    }
+    out.push({ text: target.slice(start, end), match: true });
+    cursor = end;
+    mIdx += 1;
+  }
+  if (cursor < target.length) {
+    out.push({ text: target.slice(cursor), match: false });
+  }
+  return out;
+}
+
+export function sliceHighlightSpans(
+  spans: HighlightSpan[],
+  splitAt: number,
+): [HighlightSpan[], HighlightSpan[]] {
+  const before: HighlightSpan[] = [];
+  const after: HighlightSpan[] = [];
+  let pos = 0;
+  for (const span of spans) {
+    const end = pos + span.text.length;
+    if (end <= splitAt) {
+      before.push(span);
+    } else if (pos >= splitAt) {
+      after.push(span);
+    } else {
+      const cut = splitAt - pos;
+      before.push({ text: span.text.slice(0, cut), match: span.match });
+      after.push({ text: span.text.slice(cut), match: span.match });
+    }
+    pos = end;
+  }
+  return [before, after];
+}
+
+export function substringMatchSpans(
+  query: string,
+  target: string,
+): HighlightSpan[] {
+  if (!target) return [];
+  const q = query.trim().toLowerCase();
+  if (!q) return [{ text: target, match: false }];
+  const t = target.toLowerCase();
+  const out: HighlightSpan[] = [];
+  let cursor = 0;
+  while (cursor < target.length) {
+    const idx = t.indexOf(q, cursor);
+    if (idx === -1) {
+      out.push({ text: target.slice(cursor), match: false });
+      break;
+    }
+    if (idx > cursor) {
+      out.push({ text: target.slice(cursor, idx), match: false });
+    }
+    out.push({ text: target.slice(idx, idx + q.length), match: true });
+    cursor = idx + q.length;
+  }
+  return out;
+}
