@@ -606,13 +606,39 @@ export function Workbench(p: {
     flushPersistNow();
   }
 
+  let pendingCloseQueue: string[] = [];
+
+  function cancelPendingClose() {
+    pendingCloseQueue = [];
+    setPendingCloseTab(null);
+  }
+
+  function advancePendingCloseQueue() {
+    while (pendingCloseQueue.length > 0) {
+      const nextId = pendingCloseQueue.shift()!;
+      const nextTab = tabs().find((t) => t.id === nextId);
+      if (!nextTab) continue;
+      if (!isTabDirty(sessionId, nextId)) {
+        clearFileBuffer(sessionId, nextId);
+        forceCloseTab(nextId, { wasDirty: false });
+        continue;
+      }
+      setActiveTabId(nextTab.id);
+      setPendingCloseTab(nextTab);
+      flushPersistNow();
+      return;
+    }
+  }
+
   function closeTab(tabId: string) {
     const closing = tabs().find((t) => t.id === tabId);
     if (!closing) return;
     if (isTabDirty(sessionId, tabId)) {
+      pendingCloseQueue = [];
       setPendingCloseTab(closing);
       return;
     }
+    pendingCloseQueue = pendingCloseQueue.filter((id) => id !== tabId);
     if (pendingCloseTab()?.id === tabId) setPendingCloseTab(null);
     clearFileBuffer(sessionId, tabId);
     forceCloseTab(tabId, { wasDirty: false });
@@ -682,9 +708,12 @@ export function Workbench(p: {
     }
 
     if (dirtyTabs.length > 0) {
+      pendingCloseQueue = dirtyTabs.slice(1).map((t) => t.id);
       setActiveTabId(dirtyTabs[0].id);
       setPendingCloseTab(dirtyTabs[0]);
       flushPersistNow();
+    } else {
+      pendingCloseQueue = [];
     }
   }
 
@@ -722,10 +751,15 @@ export function Workbench(p: {
     try {
       const outcome = await saveFileBuffer(sessionId, tabId);
       if (pendingCloseTab()?.id === tabId) setPendingCloseTab(null);
-      if (!tabs().some((t) => t.id === tabId)) return;
+      if (!tabs().some((t) => t.id === tabId)) {
+        advancePendingCloseQueue();
+        return;
+      }
       if (outcome === "saved" && !isTabDirty(sessionId, tabId)) {
         forceCloseTab(tabId, { wasDirty: true });
+        advancePendingCloseQueue();
       } else {
+        pendingCloseQueue = [];
         selectTab(tabId);
       }
     } finally {
@@ -737,6 +771,7 @@ export function Workbench(p: {
     clearFileBuffer(sessionId, tabId);
     setPendingCloseTab(null);
     forceCloseTab(tabId, { wasDirty: true });
+    advancePendingCloseQueue();
   }
 
   function isClosedTabAvailable(entry: WorkbenchTabState): boolean {
@@ -1442,7 +1477,7 @@ export function Workbench(p: {
           onReorderTab={reorderTab}
           onConfirmSaveClose={(tabId) => void confirmSaveClose(tabId)}
           onConfirmDiscardClose={confirmDiscardClose}
-          onCancelClose={() => setPendingCloseTab(null)}
+          onCancelClose={cancelPendingClose}
           onOpenPane={openPane}
           onOpenSearch={p.onOpenSearch}
           onToggleZoom={toggleZoom}

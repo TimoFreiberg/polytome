@@ -2968,3 +2968,162 @@ async fn git_sha256_repo_supports_unborn_root_live_and_remote_diffs() {
         .expect("SHA-256 live file lines");
     assert_eq!(lines.lines, ["second"]);
 }
+
+#[tokio::test]
+async fn git_worktree_with_unrelated_jj_repo_preserves_git_backend_locally_and_over_ssh() {
+    let temp = TempDir::new("git-wt-unrelated-jj");
+    let repo = temp.path().join("repo");
+    let wt = temp.path().join("wt");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    git_fixture(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("shared.txt"), "git-base\n").unwrap();
+    git_fixture(&repo, &["add", "shared.txt"]);
+    git_fixture(&repo, &["commit", "-m", "base"]);
+    git_fixture(&repo, &["worktree", "add", "-b", "wt-branch", wt.to_str().unwrap()]);
+
+    // Initialize an unrelated JJ repo inside the Git worktree.
+    run_jj(&wt, &["git", "init"]).await;
+    std::fs::write(wt.join("jj_only.txt"), "from-jj\n").unwrap();
+    run_jj(&wt, &["commit", "-m", "jj commit"]).await;
+    std::fs::write(wt.join("shared.txt"), "git-live\n").unwrap();
+
+    let wt_key = std::fs::canonicalize(&wt)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Local: workspace selection must preserve Git backend through diff() and lines().
+    let local_doc = pt_fleet::get_vcs_diff_in_workspace(
+        &repo,
+        Some(&wt_key),
+        &VcsDiffSpec::WorkingCopy,
+        None,
+    )
+    .await
+    .expect("local Git worktree diff must preserve Git backend");
+    assert!(
+        local_doc.snapshot.operation_id.is_none(),
+        "expected Git snapshot (no jj operation_id), got: {:?}",
+        local_doc.snapshot
+    );
+    let shared_file = find_file(&local_doc, "shared.txt");
+    assert_eq!(shared_file.status, DiffFileStatus::Modified);
+
+    let local_old = pt_fleet::vcs_file_lines_in_workspace(
+        &repo,
+        Some(&wt_key),
+        &local_doc.snapshot,
+        VcsDiffSide::Old,
+        "shared.txt",
+        1,
+        1,
+    )
+    .await
+    .expect("local Git worktree old file lines");
+    assert_eq!(local_old.lines, ["git-base"]);
+
+    let local_new = pt_fleet::vcs_file_lines_in_workspace(
+        &repo,
+        Some(&wt_key),
+        &local_doc.snapshot,
+        VcsDiffSide::New,
+        "shared.txt",
+        1,
+        1,
+    )
+    .await
+    .expect("local Git worktree new file lines");
+    assert_eq!(local_new.lines, ["git-live"]);
+
+    // SSH: same backend preservation through vcs_diff() and vcs_file_lines().
+    let remote = loopback_provider();
+    let ssh_doc = remote
+        .vcs_diff(
+            repo.to_str().unwrap(),
+            Some(&wt_key),
+            &VcsDiffSpec::WorkingCopy,
+            None,
+        )
+        .await
+        .expect("SSH Git worktree diff must preserve Git backend");
+    assert!(ssh_doc.snapshot.operation_id.is_none());
+    assert_eq!(ssh_doc.files, local_doc.files);
+
+    let ssh_old = remote
+        .vcs_file_lines(
+            repo.to_str().unwrap(),
+            Some(&wt_key),
+            &ssh_doc.snapshot,
+            VcsDiffSide::Old,
+            "shared.txt",
+            1..=1,
+        )
+        .await
+        .expect("SSH Git worktree old file lines");
+    assert_eq!(ssh_old.lines, ["git-base"]);
+}
+
+#[tokio::test]
+async fn git_sparse_primary_worktree_allows_populated_linked_worktree_live_diff() {
+    let temp = TempDir::new("git-sparse-primary-populated-wt");
+    let repo = temp.path().join("repo");
+    let wt = temp.path().join("wt");
+    std::fs::create_dir_all(repo.join("a")).unwrap();
+    std::fs::create_dir_all(repo.join("b")).unwrap();
+    std::fs::write(repo.join("a/in_cone.txt"), "in\n").unwrap();
+    std::fs::write(repo.join("b/out_of_cone.txt"), "out\n").unwrap();
+
+    git_fixture(&repo, &["init", "-b", "main"]);
+    git_fixture(&repo, &["add", "."]);
+    git_fixture(&repo, &["commit", "-m", "base"]);
+    git_fixture(&repo, &["worktree", "add", "-b", "full-wt", wt.to_str().unwrap()]);
+    git_fixture(&repo, &["sparse-checkout", "set", "a"]);
+    git_fixture(&wt, &["sparse-checkout", "disable"]);
+
+    assert!(!repo.join("b/out_of_cone.txt").exists());
+    assert!(wt.join("b/out_of_cone.txt").exists());
+
+    std::fs::write(wt.join("b/out_of_cone.txt"), "out\nedited\n").unwrap();
+
+    // Primary sparse worktree is still declined.
+    let primary_err = pt_fleet::get_vcs_diff_in_workspace(
+        &repo,
+        None,
+        &VcsDiffSpec::WorkingCopy,
+        None,
+    )
+    .await
+    .expect_err("sparse primary worktree live diff must still be declined");
+    assert!(primary_err.to_string().to_lowercase().contains("sparse"));
+
+    // Populated linked worktree must succeed locally and over SSH.
+    let wt_key = std::fs::canonicalize(&wt)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let local_doc = pt_fleet::get_vcs_diff_in_workspace(
+        &repo,
+        Some(&wt_key),
+        &VcsDiffSpec::WorkingCopy,
+        None,
+    )
+    .await
+    .expect("populated linked worktree live diff must succeed locally");
+    assert_eq!(
+        find_file(&local_doc, "b/out_of_cone.txt").status,
+        DiffFileStatus::Modified
+    );
+
+    let remote = loopback_provider();
+    let ssh_doc = remote
+        .vcs_diff(
+            repo.to_str().unwrap(),
+            Some(&wt_key),
+            &VcsDiffSpec::WorkingCopy,
+            None,
+        )
+        .await
+        .expect("populated linked worktree live diff must succeed over SSH");
+    assert_eq!(ssh_doc.files, local_doc.files);
+}

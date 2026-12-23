@@ -36,8 +36,8 @@ use pt_client::{
     SessionSubscriber, SessionSubscriberConfig, ZeroizingToken,
 };
 use pt_fleet::{
-    expand_tilde_local, get_vcs_diff, host_fs_for_host, inspect_local_daemon_presence,
-    vcs_file_lines, job_is_active, plural, query_live_archive_risk, resolve_vcs_workspace,
+    expand_tilde_local, get_vcs_diff_in_workspace, host_fs_for_host, inspect_local_daemon_presence,
+    vcs_file_lines_in_workspace, job_is_active, plural, query_live_archive_risk,
     resolve_polytoken_config_root, terminate_and_verify_daemon, ArchiveDecision, DiscoveredSession,
     FleetError, HostDaemonPresence, HostFsError, LocalHostProvider, LocalTunnel, SessionRecord,
     SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
@@ -4979,12 +4979,14 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .await
                     .map_err(fleet_error_to_rpc)?
             } else {
-                let repo_cwd =
-                    resolve_vcs_workspace(&runtime.summary.project_path, workspace.as_deref()).await
-                        .map_err(fleet_error_to_rpc)?;
-                get_vcs_diff(&repo_cwd, &spec, paths.as_deref())
-                    .await
-                    .map_err(fleet_error_to_rpc)?
+                get_vcs_diff_in_workspace(
+                    &runtime.summary.project_path,
+                    workspace.as_deref(),
+                    &spec,
+                    paths.as_deref(),
+                )
+                .await
+                .map_err(fleet_error_to_rpc)?
             };
             encode(document)
         }
@@ -5014,17 +5016,14 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .await
                     .map_err(fleet_error_to_rpc)?
             } else {
-                let repo_cwd =
-                    resolve_vcs_workspace(&runtime.summary.project_path, workspace.as_deref()).await
-                        .map_err(fleet_error_to_rpc)?;
-                vcs_file_lines(
-                    &repo_cwd,
+                vcs_file_lines_in_workspace(
+                    &runtime.summary.project_path,
+                    workspace.as_deref(),
                     &snapshot,
                     side,
                     &path,
                     start_line,
                     end_line,
-        
                 )
                 .await
                 .map_err(fleet_error_to_rpc)?

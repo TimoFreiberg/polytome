@@ -686,7 +686,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     const optionEl = target?.closest?.<HTMLElement>("[data-palette-item]");
     if (!optionEl || !dialogEl?.contains(optionEl)) return;
     const itemId = optionEl.getAttribute("data-palette-item");
-    if (!itemId) return;
+    if (!itemId || !indexById().has(itemId)) return;
     setActiveItemId(itemId);
     if (document.activeElement?.closest('[role="option"]')) {
       inputEl?.focus();
@@ -996,8 +996,15 @@ export function CommandPalette(props: CommandPaletteProps) {
     return out;
   });
 
+  const isSectionStale = (section: PaletteSection) =>
+    section.id === "text" && isTextStale();
+
+  const selectableSections = createMemo<readonly PaletteSection[]>(() =>
+    sections().filter((section) => !isSectionStale(section)),
+  );
+
   const flatItems = createMemo<readonly PaletteItem[]>(() =>
-    sections().flatMap((section) => section.items),
+    selectableSections().flatMap((section) => section.items),
   );
 
   const indexById = createMemo(() => {
@@ -1159,7 +1166,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       e.stopPropagation();
       keyboardNavigating = true;
       inputEl?.focus();
-      const secs = sections();
+      const secs = selectableSections();
       if (secs.length > 1) {
         const cur = activeItem();
         const curSecIdx = cur
@@ -1423,8 +1430,10 @@ export function CommandPalette(props: CommandPaletteProps) {
                   </div>
                   <For each={section.items}>
                     {(item) => {
+                      const stale = () => isSectionStale(section);
                       const idx = () => indexById().get(item.id) ?? -1;
-                      const selected = () => idx() >= 0 && idx() === activeIndex();
+                      const selected = () =>
+                        !stale() && idx() >= 0 && idx() === activeIndex();
                       return (
                         <button
                           type="button"
@@ -1433,6 +1442,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                           class="result palette-item"
                           role="option"
                           aria-selected={selected()}
+                          aria-disabled={stale() ? "true" : undefined}
                           data-kbd-focus={selected() ? "true" : undefined}
                           data-palette-item={item.id}
                           data-palette-kind={item.section}
@@ -1443,9 +1453,10 @@ export function CommandPalette(props: CommandPaletteProps) {
                           data-search-turn-index={item.turnIndex}
                           classList={{ chosen: selected() }}
                           onFocus={() => {
-                            setActiveItemId(item.id);
+                            if (!stale()) setActiveItemId(item.id);
                           }}
                           onClick={(e) => {
+                            if (stale()) return;
                             if (e.metaKey && item.onPinSelect) {
                               item.onPinSelect();
                             } else {

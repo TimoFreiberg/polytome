@@ -37,7 +37,9 @@ pub use jj::{
     parse_git_unified_diff, resolve_local_jj_workspace, resolve_remote_jj_workspace,
     validate_workspace_name,
 };
-pub use vcs::{get_vcs_diff, vcs_file_lines, list_vcs_workspaces, resolve_vcs_workspace, MAX_VCS_FILE_LINES_PER_REQUEST,
+pub use vcs::{
+    get_vcs_diff, get_vcs_diff_in_workspace, list_vcs_workspaces, resolve_vcs_workspace,
+    vcs_file_lines, vcs_file_lines_in_workspace, MAX_VCS_FILE_LINES_PER_REQUEST,
 };
 pub use local::{
     parse_credential_json, read_credential_token, DiscoveredSession, LocalHostProvider,

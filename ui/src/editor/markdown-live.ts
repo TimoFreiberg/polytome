@@ -230,12 +230,12 @@ class LiveTableWidget extends WidgetType {
 
     for (const a of Array.from(frag.querySelectorAll("a"))) {
       const href = (a.getAttribute("href") ?? "").trim();
-      if (!href) {
-        a.removeAttribute("href");
-        continue;
-      }
+      a.removeAttribute("href");
+      if (!href) continue;
       a.classList.add("cm-md-live-link");
       a.setAttribute("data-md-live-href", href);
+      a.setAttribute("role", "link");
+      a.tabIndex = 0;
       a.title = `${href} (${MOD_CLICK_LABEL} to open)`;
     }
 
@@ -285,6 +285,17 @@ class LiveTableWidget extends WidgetType {
         selection: { anchor: Math.max(0, Math.min(view.state.doc.length, targetPos)) },
       });
       view.focus();
+    });
+
+    wrap.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      const target = e.target as HTMLElement | null;
+      const link = target?.closest<HTMLElement>("[data-md-live-href]");
+      const href = link?.getAttribute("data-md-live-href");
+      if (!href) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dispatchLinkHref(href, this.options);
     });
 
     return wrap;
@@ -650,7 +661,6 @@ export function markdownLivePreview(options: MarkdownLivePreviewOptions = {}): E
 
   return [
     markdownSourceStyling(),
-    EditorView.lineWrapping,
     EditorView.editorAttributes.of({ class: "cm-md-live" }),
     liveTableField,
     livePlugin,

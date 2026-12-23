@@ -2765,15 +2765,29 @@ test("Command Palette polish: leading icons, match highlights across all section
   await expect(textSection.locator("mark.palette-match")).toHaveText("terminal");
   await expect(textSection).not.toHaveAttribute("data-palette-stale", "true");
 
-  // Typing another character keeps the previous text hit visible and dimmed while debouncing/searching.
+  // Typing a query that matches no sessions/files/actions keeps the previous text hit visible
+  // and dimmed, but excludes it from keyboard navigation and Enter selection while searching.
+  await input.fill("terminzzzz");
+  await expect(textSection).toBeVisible();
+  await expect(textSection).toHaveAttribute("data-palette-stale", "true");
+  await expect(palette.locator(".palette-head [data-palette-searching]")).toBeVisible();
+  const staleTextItem = textSection.locator(".palette-item").first();
+  await expect(staleTextItem).toHaveAttribute("aria-disabled", "true");
+  await expect(staleTextItem).not.toHaveAttribute("data-kbd-focus", "true");
+  await p.keyboard.press("ArrowDown");
+  await expect(staleTextItem).not.toHaveAttribute("data-kbd-focus", "true");
+  await p.keyboard.press("Enter");
+  await expect(palette).toBeVisible();
+
+  // Typing "termin" keeps the previous text hit visible and dimmed while debouncing/searching.
   await input.fill("termin");
   await expect(textSection).toBeVisible();
   await expect(textSection).toHaveAttribute("data-palette-stale", "true");
   await expect(palette.locator(".palette-head [data-palette-searching]")).toBeVisible();
 
-  // Resolving the second search clears the stale dimming and replaces the hit.
-  await expect.poll(() => pendingSearches.length).toBe(2);
-  pendingSearches[1]!.resolve([
+  // Resolving the latest search clears the stale dimming and replaces the hit.
+  await expect.poll(() => pendingSearches.length).toBeGreaterThanOrEqual(2);
+  pendingSearches[pendingSearches.length - 1]!.resolve([
     {
       session_key: "local:pol-1",
       title: "Terminal layout work",
@@ -2785,5 +2799,9 @@ test("Command Palette polish: leading icons, match highlights across all section
   ]);
   await expect(textSection).not.toHaveAttribute("data-palette-stale", "true");
   await expect(textSection.locator("mark.palette-match")).toHaveText("termin");
+  await expect(textSection.locator(".palette-item").first()).not.toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
   await expect(palette.locator("[data-palette-searching]")).toHaveCount(0);
 });

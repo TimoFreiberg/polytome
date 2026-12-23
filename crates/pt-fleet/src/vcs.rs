@@ -108,18 +108,33 @@ use crate::jj::shell_quote;
 use crate::{git,jj};
 use std::ops::RangeInclusive;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VcsKind {
+    Jj,
+    Git,
+}
+
 pub(crate) struct Repo<'a> {
-    pub path:PathBuf,
-    pub remote:Option<(&'a dyn SshRunner,&'a str)>,
+    pub path: PathBuf,
+    pub remote: Option<(&'a dyn SshRunner, &'a str)>,
+    pub kind: Option<VcsKind>,
 }
 
 impl<'a> Repo<'a> {
-    fn local(path:impl AsRef<Path>)->Self {
-        Self{path:path.as_ref().into(),remote:None}
+    fn local(path: impl AsRef<Path>) -> Self {
+        Self {
+            path: path.as_ref().into(),
+            remote: None,
+            kind: None,
+        }
     }
 
-    pub fn remote(runner:&'a dyn SshRunner,alias:&'a str,path:&str)->Self {
-        Self{path:path.into(),remote:Some((runner,alias))}
+    pub fn remote(runner: &'a dyn SshRunner, alias: &'a str, path: &str) -> Self {
+        Self {
+            path: path.into(),
+            remote: Some((runner, alias)),
+            kind: None,
+        }
     }
 
     async fn run(&self,bin:&str,args:&[&str],diff:bool)->Result<String,FleetError> {
@@ -172,51 +187,75 @@ impl<'a> Repo<'a> {
         self.run("sh",&flags,diff).await
     }
 
-    async fn detect(mut self)->Result<(Self,bool),FleetError>{
-        let (root,is_jj)=match self.jj(None,&["root"]).await {
-            Ok(root)=>(root,true),
-            Err(err) if should_fallback_to_git(&err, self.remote.is_some()) => {
-                (self.git(&["rev-parse","--show-toplevel"]).await?,false)
-            }
+    async fn detect(mut self) -> Result<(Self, VcsKind), FleetError> {
+        if let Some(kind) = self.kind {
+            return Ok((self, kind));
+        }
+        let (root, kind) = match self.jj(None, &["root"]).await {
+            Ok(root) => (root, VcsKind::Jj),
+            Err(err) if should_fallback_to_git(&err, self.remote.is_some()) => (
+                self.git(&["rev-parse", "--show-toplevel"]).await?,
+                VcsKind::Git,
+            ),
             Err(err) => return Err(err),
         };
-        self.path=root.trim_end_matches(['\n','\r']).into();
-        Ok((self,is_jj))
+        self.path = root.trim_end_matches(['\n', '\r']).into();
+        self.kind = Some(kind);
+        Ok((self, kind))
     }
 
-    async fn registered(self)->Result<(Self,bool,Vec<(String,PathBuf)>),FleetError> {
-        let (repo,is_jj)=self.detect().await?;
-        let raw=if is_jj {repo.jj(None,&["workspace","list","-T",r#"root ++ "\0""#]).await?}
-            else {repo.git(&["worktree","list","--porcelain","-z"]).await?};
-        let mut entries=Vec::new();
+    async fn registered(self) -> Result<(Self, VcsKind, Vec<(String, PathBuf)>), FleetError> {
+        let (repo, kind) = self.detect().await?;
+        let raw = match kind {
+            VcsKind::Jj => repo.jj(None, &["workspace", "list", "-T", r#"root ++ "\0""#]).await?,
+            VcsKind::Git => repo.git(&["worktree", "list", "--porcelain", "-z"]).await?,
+        };
+        let mut entries = Vec::new();
         for field in raw.split('\0') {
-            let root=if is_jj {field} else if let Some(path)=field.strip_prefix("worktree "){path}else{continue};
-            let path=Path::new(root);
-            if !path.is_absolute() || path==repo.path {continue;}
-            if repo.remote.is_none() && !path.is_dir(){continue;}
-            let key=if path.parent()==Some(&repo.path.join(".workspaces")) {
-                let name=path.file_name().unwrap().to_string_lossy();
+            let root = match kind {
+                VcsKind::Jj => field,
+                VcsKind::Git => {
+                    if let Some(path) = field.strip_prefix("worktree ") {
+                        path
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            let path = Path::new(root);
+            if !path.is_absolute() || path == repo.path {
+                continue;
+            }
+            if repo.remote.is_none() && !path.is_dir() {
+                continue;
+            }
+            let key = if path.parent() == Some(&repo.path.join(".workspaces")) {
+                let name = path.file_name().unwrap().to_string_lossy();
                 jj::validate_workspace_name(&name)?
-            } else {root.into()};
-            entries.push((key,path.to_owned()));
+            } else {
+                root.into()
+            };
+            entries.push((key, path.to_owned()));
         }
         entries.sort();
-        Ok((repo,is_jj,entries))
+        Ok((repo, kind, entries))
     }
 
-    pub async fn workspaces(self)->Result<Vec<String>,FleetError>{
-        Ok(self.registered().await?.2.into_iter().map(|(key,_)|key).collect())
+    pub async fn workspaces(self) -> Result<Vec<String>, FleetError> {
+        Ok(self.registered().await?.2.into_iter().map(|(key, _)| key).collect())
     }
 
-    pub async fn select(self,workspace:Option<&str>)->Result<Self,FleetError>{
-        let Some(key)=workspace else {return Ok(self)};
-        let remote=self.remote;
-        let (origin,is_jj,entries)=self.registered().await?;
-        let (_,path)=entries.into_iter().find(|(k,_)|k==key)
-            .ok_or_else(||FleetError::InvalidArgument(format!("Unknown workspace: {key}")))?;
+    pub async fn select(self, workspace: Option<&str>) -> Result<Self, FleetError> {
+        let Some(key) = workspace else { return Ok(self) };
+        let remote = self.remote;
+        let (origin, kind, entries) = self.registered().await?;
+        let (_, path) = entries
+            .into_iter()
+            .find(|(k, _)| k == key)
+            .ok_or_else(|| FleetError::InvalidArgument(format!("Unknown workspace: {key}")))?;
         if remote.is_none() {
-            if path.to_string_lossy()!=key {
-                jj::resolve_local_jj_workspace(&origin.path,Some(key))?;
+            if path.to_string_lossy() != key {
+                jj::resolve_local_jj_workspace(&origin.path, Some(key))?;
             }
             let canonical = std::fs::canonicalize(&path).map_err(|_| {
                 FleetError::InvalidArgument(format!("Workspace path does not exist: {key}"))
@@ -231,48 +270,86 @@ impl<'a> Repo<'a> {
                     "Workspace path redirected: {key}"
                 )));
             }
-            let repo = Self { path: canonical, remote: None };
-            verify_local_workspace_belongs_to_origin(&origin, &repo, is_jj, key).await?;
+            let repo = Self {
+                path: canonical,
+                remote: None,
+                kind: Some(kind),
+            };
+            verify_local_workspace_belongs_to_origin(&origin, &repo, kind, key).await?;
             return Ok(repo);
         }
-        let repo=Self{path,remote};
-        if repo.shell("pwd -P",&[],false).await?.trim_end()!=repo.path.to_string_lossy() {
+        let repo = Self {
+            path,
+            remote,
+            kind: Some(kind),
+        };
+        if repo.shell("pwd -P", &[], false).await?.trim_end() != repo.path.to_string_lossy() {
             return Err(FleetError::InvalidArgument("Workspace path changed".into()));
         }
-        verify_remote_workspace_belongs_to_origin(&origin, &repo, is_jj, key).await?;
+        verify_remote_workspace_belongs_to_origin(&origin, &repo, kind, key).await?;
         Ok(repo)
     }
 
-    pub async fn diff(self,spec:&VcsDiffSpec,paths:Option<&[String]>)->Result<VcsDiffDocument,FleetError> {
+    pub async fn diff(self, spec: &VcsDiffSpec, paths: Option<&[String]>) -> Result<VcsDiffDocument, FleetError> {
         match spec {
-            VcsDiffSpec::Range{from,to}=>{validate_operand(from,"from")?;validate_operand(to,"to")?;}
-            VcsDiffSpec::Revision{rev}=>{validate_operand(rev,"revision")?;}
-            _=>{}
+            VcsDiffSpec::Range { from, to } => {
+                validate_operand(from, "from")?;
+                validate_operand(to, "to")?;
+            }
+            VcsDiffSpec::Revision { rev } => {
+                validate_operand(rev, "revision")?;
+            }
+            _ => {}
         }
-        for path in paths.unwrap_or_default(){validate_operand(path,"path")?;}
-        let (repo,is_jj)=self.detect().await?;
-        if is_jj {jj::diff(&repo,spec,paths).await} else {git::diff(&repo,spec,paths).await}
+        for path in paths.unwrap_or_default() {
+            validate_operand(path, "path")?;
+        }
+        let (repo, kind) = self.detect().await?;
+        match kind {
+            VcsKind::Jj => jj::diff(&repo, spec, paths).await,
+            VcsKind::Git => git::diff(&repo, spec, paths).await,
+        }
     }
 
-    pub async fn lines(self,pin:&VcsSnapshot,side:VcsDiffSide,path:&str,range:RangeInclusive<u32>)->Result<VcsFileLinesResponse,FleetError> {
-        let path=validate_repo_rel_path(path)?;
-        if *range.start()==0 || range.is_empty(){return Err(FleetError::InvalidArgument("Invalid line range".into()));}
-        let (repo,is_jj)=self.detect().await?;
-        let id=match side {VcsDiffSide::Old=>&pin.resolved_from_commit,VcsDiffSide::New=>&pin.resolved_to_commit};
-        let id=id.as_deref().ok_or_else(||FleetError::InvalidArgument("No unique context for a merged tree".into()))?;
-        validate_id(id)?;
-        let text=if pin.live_side==Some(side){
-            let tree=pin.live_tree.as_deref().ok_or_else(||FleetError::InvalidArgument("Missing working tree snapshot".into()))?;
-            validate_id(tree)?;
-            git::live_file(&repo,tree,id,&path).await?
-        }else if is_jj {
-            let op=pin.operation_id.as_deref().ok_or_else(||FleetError::InvalidArgument("Missing jj operation".into()))?;
-            validate_id(op)?;
-            repo.jj(Some(op),&["file","show","-r",id,"--",&format!("root-file:{path}")]).await?
-        }else{
-            repo.git(&["cat-file","blob",&format!("{id}:{path}")]).await?
+    pub async fn lines(
+        self,
+        pin: &VcsSnapshot,
+        side: VcsDiffSide,
+        path: &str,
+        range: RangeInclusive<u32>,
+    ) -> Result<VcsFileLinesResponse, FleetError> {
+        let path = validate_repo_rel_path(path)?;
+        if *range.start() == 0 || range.is_empty() {
+            return Err(FleetError::InvalidArgument("Invalid line range".into()));
+        }
+        let (repo, kind) = self.detect().await?;
+        let id = match side {
+            VcsDiffSide::Old => &pin.resolved_from_commit,
+            VcsDiffSide::New => &pin.resolved_to_commit,
         };
-        slice_file_lines(path,&text,*range.start(),*range.end())
+        let id = id
+            .as_deref()
+            .ok_or_else(|| FleetError::InvalidArgument("No unique context for a merged tree".into()))?;
+        validate_id(id)?;
+        let text = if pin.live_side == Some(side) {
+            let tree = pin
+                .live_tree
+                .as_deref()
+                .ok_or_else(|| FleetError::InvalidArgument("Missing working tree snapshot".into()))?;
+            validate_id(tree)?;
+            git::live_file(&repo, tree, id, &path).await?
+        } else if kind == VcsKind::Jj {
+            let op = pin
+                .operation_id
+                .as_deref()
+                .ok_or_else(|| FleetError::InvalidArgument("Missing jj operation".into()))?;
+            validate_id(op)?;
+            repo.jj(Some(op), &["file", "show", "-r", id, "--", &format!("root-file:{path}")])
+                .await?
+        } else {
+            repo.git(&["cat-file", "blob", &format!("{id}:{path}")]).await?
+        };
+        slice_file_lines(path, &text, *range.start(), *range.end())
     }
 }
 
@@ -333,10 +410,10 @@ fn resolve_jj_repo_store(ws_root: &Path) -> Result<PathBuf, FleetError> {
 async fn verify_local_workspace_belongs_to_origin(
     origin: &Repo<'_>,
     candidate: &Repo<'_>,
-    is_jj: bool,
+    kind: VcsKind,
     key: &str,
 ) -> Result<(), FleetError> {
-    if is_jj {
+    if kind == VcsKind::Jj {
         let origin_store = resolve_jj_repo_store(&origin.path)?;
         let candidate_store = resolve_jj_repo_store(&candidate.path)?;
         if origin_store != candidate_store {
@@ -401,10 +478,10 @@ async fn verify_local_workspace_belongs_to_origin(
 async fn verify_remote_workspace_belongs_to_origin(
     origin: &Repo<'_>,
     candidate: &Repo<'_>,
-    is_jj: bool,
+    kind: VcsKind,
     key: &str,
 ) -> Result<(), FleetError> {
-    if is_jj {
+    if kind == VcsKind::Jj {
         let candidate_root = candidate.jj(None, &["root"]).await?;
         if candidate_root.trim_end_matches(['\r', '\n']) != candidate.path.to_string_lossy() {
             return Err(FleetError::InvalidArgument(format!(
@@ -464,8 +541,14 @@ pub async fn resolve_vcs_workspace(path:impl AsRef<Path>,workspace:Option<&str>)
 pub async fn get_vcs_diff(path:impl AsRef<Path>,spec:&VcsDiffSpec,paths:Option<&[String]>)->Result<VcsDiffDocument,FleetError>{
     Repo::local(path).diff(spec,paths).await
 }
+pub async fn get_vcs_diff_in_workspace(path:impl AsRef<Path>,workspace:Option<&str>,spec:&VcsDiffSpec,paths:Option<&[String]>)->Result<VcsDiffDocument,FleetError>{
+    Repo::local(path).select(workspace).await?.diff(spec,paths).await
+}
 pub async fn vcs_file_lines(repo:impl AsRef<Path>,snapshot:&VcsSnapshot,side:VcsDiffSide,path:&str,start:u32,end:u32)->Result<VcsFileLinesResponse,FleetError>{
     Repo::local(repo).lines(snapshot,side,path,start..=end).await
+}
+pub async fn vcs_file_lines_in_workspace(repo:impl AsRef<Path>,workspace:Option<&str>,snapshot:&VcsSnapshot,side:VcsDiffSide,path:&str,start:u32,end:u32)->Result<VcsFileLinesResponse,FleetError>{
+    Repo::local(repo).select(workspace).await?.lines(snapshot,side,path,start..=end).await
 }
 
 #[cfg(test)]

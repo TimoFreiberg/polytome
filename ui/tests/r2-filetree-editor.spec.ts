@@ -17,14 +17,14 @@ const SAMPLE_MD = [
   "",
   "| Name | Status |",
   "| :--- | ---: |",
-  "| Alpha | Ready |",
+  "| [Alpha](../src/deep/nested/app.ts) | Ready |",
   "| Beta | Pending |",
   "",
   "```ts",
   "export const version = 2;",
   "```",
   "",
-  "Trailing paragraph.",
+  "Trailing paragraph with a very long line that should only wrap when the word wrap toggle is explicitly enabled in the editor toolbar.",
 ].join("\n");
 
 function makeSessionSummary() {
@@ -428,14 +428,43 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     const liveBtn = viewer.locator('[data-md-mode="live"]');
     await expect(liveBtn).toHaveAttribute("aria-pressed", "true");
 
+    // Word wrap compartment is the sole source of wrapping in Live Preview mode
+    const mdWrapBtn = viewer.locator("[data-file-word-wrap]");
+    await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "false");
+    await expect(viewer.locator(".cm-content")).not.toHaveClass(/cm-lineWrapping/);
+    await mdWrapBtn.click();
+    await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "true");
+    await expect(viewer.locator(".cm-content")).toHaveClass(/cm-lineWrapping/);
+    await mdWrapBtn.click();
+    await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "false");
+    await expect(viewer.locator(".cm-content")).not.toHaveClass(/cm-lineWrapping/);
+
     // Live Preview GFM Table widget renders a real <table> when cursor is outside
     const tableWidget = viewer.locator("[data-md-live-table]");
     await expect(tableWidget).toBeVisible();
     await expect(tableWidget.locator("table thead th")).toHaveText(["Name", "Status"]);
     await expect(tableWidget.locator("table tbody tr")).toHaveCount(2);
 
+    // Table links strip native href and route keyboard Enter activation through the app handler
+    const tableLink = tableWidget.locator("[data-md-live-href]").first();
+    await expect(tableLink).toBeVisible();
+    await expect(tableLink).not.toHaveAttribute("href");
+    await expect(tableLink).toHaveAttribute("role", "link");
+    // Pin guide.md first so opening the link target doesn't replace the preview tab
+    await page.locator('[data-right-sidebar] [data-tab-id="fs:docs/guide.md"]').dblclick();
+    await tableLink.focus();
+    await page.keyboard.press("Enter");
+    await expect(
+      page.locator('[data-file-viewer][data-file-path="src/deep/nested/app.ts"]'),
+    ).toBeVisible();
+
+    // Switch back to guide.md tab to verify clicking the table drops it to raw Markdown
+    await page.locator('[data-right-sidebar] [data-tab-id="fs:docs/guide.md"]').click();
+    await expect(viewer).toBeVisible();
+    await expect(tableWidget).toBeVisible();
+
     // Clicking the table widget drops it to raw Markdown
-    await tableWidget.locator("tbody tr").first().click();
+    await tableWidget.locator("tbody tr").last().click();
     await expect(tableWidget).toHaveCount(0);
     await expect(viewer.locator(".cm-content")).toContainText("| Alpha | Ready |");
 

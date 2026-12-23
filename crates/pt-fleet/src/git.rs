@@ -30,9 +30,13 @@ pub(crate) const GIT_ENV_OVERRIDES: &[&str] = &[
     "GIT_GRAFT_FILE",
     "GIT_REPLACE_REF_BASE",
     "GIT_NO_REPLACE_OBJECTS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
 
-pub(crate) const REMOTE_GIT_ENV_UNSET: &str = "unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS; ";
+pub(crate) const REMOTE_GIT_ENV_UNSET: &str = "unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; ";
 
 pub(crate) fn clear_inherited_git_env(cmd: &mut tokio::process::Command) {
     for var in GIT_ENV_OVERRIDES {
@@ -495,13 +499,11 @@ async fn detect_object_format(repo: &Repo<'_>, git_dir: Option<&Path>) -> Result
     Ok("sha1".to_string())
 }
 
-async fn ensure_not_sparse_checkout(repo: &Repo<'_>, git_dir: Option<&Path>) -> Result<(), FleetError> {
-    let mut args: Vec<&str> = Vec::new();
-    if let Some(dir) = git_dir.and_then(|p| p.to_str()) {
-        args.extend(["--git-dir", dir]);
-    }
-    args.extend(["config", "--bool", "--get", "core.sparseCheckout"]);
-    if let Ok(out) = repo.git(&args).await {
+async fn ensure_not_sparse_checkout(repo: &Repo<'_>) -> Result<(), FleetError> {
+    if let Ok(out) = repo
+        .git(&["config", "--bool", "--get", "core.sparseCheckout"])
+        .await
+    {
         if out.trim() == "true" {
             return Err(FleetError::InvalidArgument(
                 "Live working-copy diff is not supported for Git sparse checkouts. Compare committed revisions instead.".into(),
@@ -518,7 +520,6 @@ pub(crate) async fn local_live(
     label: String,
     paths: Option<&[String]>,
 ) -> Result<VcsDiffDocument, FleetError> {
-    ensure_not_sparse_checkout(repo, Some(dir)).await?;
     let object_format = detect_object_format(repo, Some(dir)).await?;
     let empty_tree = empty_tree_oid(&object_format)?;
     let reverse = pin.live_side == Some(VcsDiffSide::Old);
@@ -772,7 +773,7 @@ async fn compare(
         ..Default::default()
     };
     let raw = if let Some(side) = live {
-        ensure_not_sparse_checkout(repo, None).await?;
+        ensure_not_sparse_checkout(repo).await?;
         if repo.remote.is_none() {
             let common = repo
                 .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -826,7 +827,8 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
     GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
     GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM \
     GIT_NAMESPACE GIT_SUPER_PREFIX GIT_PREFIX \
-    GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS
+    GIT_SHALLOW_FILE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS \
+    GIT_LITERAL_PATHSPECS GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS
 if [ "$(git config --bool --get core.sparseCheckout 2>/dev/null || true)" = "true" ]; then
     echo 'Live working-copy diff is not supported for Git sparse checkouts. Compare committed revisions instead.' >&2
     exit 1
@@ -851,23 +853,25 @@ if test -f "$common/info/exclude"; then cp "$common/info/exclude" "$GIT_DIR/info
 if test -n "$exclude"; then git config core.excludesFile "$exclude"; fi
 git read-tree "$1"
 stage_live() {
-    set -- add -A -- .
-    if ! git check-ignore -q -- .jj; then
-        set -- "$@" ':(top,literal,exclude).jj'
-    fi
-    while IFS= read -r entry; do
-        rel=${entry#./}
-        rel=${rel%/.jj}
-        if [ -n "$rel" ] && ! git check-ignore -q -- "$rel"; then
-            set -- "$@" ":(top,literal,exclude)$rel"
+    {
+        printf '%s\0' .
+        if ! git check-ignore -q -- .jj; then
+            printf '%s\0' ':(top,literal,exclude).jj'
         fi
-    done <<EOF
-$(find . \
-    \( -name .git -o -path './.jj' \) -prune -o \
-    \( -type d \( -name node_modules -o -name target \) -exec git check-ignore -q -- {} \; -prune \) -o \
-    \( -name .jj -print -prune \) 2>/dev/null || true)
-EOF
-    git "$@"
+        find . \
+            \( -name .git -o -path './.jj' \) -prune -o \
+            \( -type d \( -name node_modules -o -name target \) -exec git check-ignore -q -- {} \; -prune \) -o \
+            \( -name .jj -prune -exec sh -c '
+                for entry do
+                    rel=${entry#./}
+                    rel=${rel%/.jj}
+                    if [ -n "$rel" ] && ! git check-ignore -q -- "$rel"; then
+                        printf ":(top,literal,exclude)%s\0" "$rel"
+                    fi
+                done
+            ' sh {} + \) 2>/dev/null || true
+    } > "$tmp/pathspecs"
+    git add -A --pathspec-from-file="$tmp/pathspecs" --pathspec-file-nul
 }
 stage_live
 tree=$(git write-tree)
@@ -1043,22 +1047,29 @@ mod tests {
             .get_envs()
             .filter_map(|(k, v)| v.is_none().then_some(k))
             .collect();
-        for required in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_CONFIG_PARAMETERS",
-            "GIT_CONFIG_COUNT",
-            "GIT_CONFIG_GLOBAL",
-            "GIT_CONFIG_SYSTEM",
-            "GIT_CONFIG_NOSYSTEM",
-        ] {
+        for required in GIT_ENV_OVERRIDES {
             assert!(
                 removed.contains(std::ffi::OsStr::new(required)),
                 "expected {required} to be explicitly removed"
+            );
+            assert!(
+                REMOTE_GIT_ENV_UNSET.contains(required),
+                "expected REMOTE_GIT_ENV_UNSET to unset {required}"
+            );
+            assert!(
+                REMOTE_LIVE.contains(required),
+                "expected REMOTE_LIVE to unset {required}"
+            );
+        }
+        for pathspec_var in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            assert!(
+                removed.contains(std::ffi::OsStr::new(pathspec_var)),
+                "expected pathspec override {pathspec_var} to be explicitly removed"
             );
         }
     }
@@ -1100,6 +1111,12 @@ mod tests {
         .trim()
         .to_string();
         std::fs::write(repo.join("a.txt"), "changed\n").expect("write changed");
+        std::fs::create_dir_all(repo.join(".jj")).expect("create .jj");
+        std::fs::write(repo.join(".jj/internal.txt"), "jj-internal\n").expect("write .jj file");
+        let newline_ws = repo.join("nested\nws");
+        std::fs::create_dir_all(newline_ws.join(".jj")).expect("create newline nested ws");
+        std::fs::write(newline_ws.join("secret.txt"), "nested-secret\n")
+            .expect("write nested secret");
 
         let out = tokio::process::Command::new("sh")
             .current_dir(&repo)
@@ -1111,6 +1128,10 @@ mod tests {
             .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &poison_obj)
             .env("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/nonexistent'")
             .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_GLOB_PATHSPECS", "1")
+            .env("GIT_NOGLOB_PATHSPECS", "1")
+            .env("GIT_ICASE_PATHSPECS", "1")
             .args(["-c", REMOTE_LIVE, "pt-vcs", &head, "", &head, "forward"])
             .output()
             .await
@@ -1122,6 +1143,14 @@ mod tests {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("+changed"), "expected diff output, got: {stdout}");
+        assert!(
+            !stdout.contains("jj-internal"),
+            "REMOTE_LIVE must exclude .jj even under GIT_LITERAL_PATHSPECS=1: {stdout}"
+        );
+        assert!(
+            !stdout.contains("nested-secret"),
+            "REMOTE_LIVE must exclude nested JJ workspaces with newlines in their name: {stdout}"
+        );
         assert!(
             std::fs::read_dir(&poison_obj).expect("read poison").next().is_none(),
             "REMOTE_LIVE must not write objects into inherited GIT_OBJECT_DIRECTORY"

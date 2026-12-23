@@ -351,4 +351,182 @@ test.describe("Round-2 workbench polish: floating composer, split resizer, and r
     await ctxMenu.locator("[data-rs-tab-menu-close]").click();
     await expect(sidebar).toHaveCount(0);
   });
+
+  test("Close Tabs to the Right and Close Other Tabs queue multiple dirty tabs, advancing on save/discard and stopping on cancel or save failure", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+
+    const files: Record<string, { content: string; sha256: string }> = {
+      "keep.ts": { content: "export const keep = 1;\n", sha256: "sha-keep" },
+      "dirty1.ts": { content: "export const d1 = 1;\n", sha256: "sha-d1" },
+      "clean.ts": { content: "export const c = 1;\n", sha256: "sha-c" },
+      "dirty2.ts": { content: "export const d2 = 1;\n", sha256: "sha-d2" },
+      "dirty3.ts": { content: "export const d3 = 1;\n", sha256: "sha-d3" },
+    };
+    let failWritePath: string | null = null;
+
+    await p.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((m) => {
+        const parsed = JSON.parse(String(m));
+        const { req, id } = parsed;
+        if (!req || typeof req.type !== "string") return;
+
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+        const fail = (code: string, message: string) =>
+          ws.send(JSON.stringify({ id, res: { ok: false, error: { code, message } } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [
+              {
+                session_key: "local:dirty-q",
+                session_id: "dirty-q",
+                host_id: "local",
+                title: "Dirty queue session",
+                project_name: "atlas",
+                project_path: "/tmp/atlas",
+                activity: {},
+                archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+                warm_cache: { state: "unknown_or_cold" },
+                lifecycle: "live",
+              },
+            ],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply({
+            session_key: req.session_key,
+            header: {
+              active_model: "Model",
+              permission_monitor: "ask",
+              active_facet: "execute",
+            },
+            catalog: { models: [], facets: [], mcp_servers: [] },
+            transcript: [],
+            interrogatives: [],
+            attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+            queued_inputs: [],
+            fyi_updates: [],
+          });
+        }
+        if (req.type === "fs_read") {
+          const entry = files[req.rel_path];
+          if (!entry) return fail("not_found", "File not found");
+          return reply({
+            rel_path: req.rel_path,
+            content: entry.content,
+            sha256: entry.sha256,
+            size: entry.content.length,
+            truncated: false,
+          });
+        }
+        if (req.type === "fs_write") {
+          if (failWritePath === req.rel_path) {
+            return fail("io_error", "Simulated disk full");
+          }
+          const nextSha = `sha-saved-${Date.now()}`;
+          files[req.rel_path] = { content: req.content, sha256: nextSha };
+          return reply({
+            rel_path: req.rel_path,
+            sha256: nextSha,
+            size: req.content.length,
+          });
+        }
+        return reply();
+      });
+    });
+
+    await p.goto("/?pt_token=test");
+    await expect(
+      p.locator(".session", { hasText: "Dirty queue session" }),
+    ).toBeVisible();
+
+    const sidebar = p.locator("[data-right-sidebar]");
+    const dirtyPrompt = p.locator("[data-dirty-close-confirm]");
+    const ctxMenu = p.locator("[data-rs-tab-context-menu]");
+    const tabOrder = () =>
+      sidebar
+        .locator("[data-tab-id]")
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-tab-id")));
+
+    const makeDirty = async (relPath: string) => {
+      const viewer = p.locator(`[data-file-viewer][data-file-path="${relPath}"]`);
+      await expect(viewer).toBeVisible();
+      await viewer.locator(".cm-content").click();
+      await p.keyboard.type("// dirty\n");
+      await expect(sidebar.locator(`[data-tab-id="fs:${relPath}"]`)).toHaveAttribute(
+        "data-dirty",
+        "true",
+      );
+    };
+
+    await openFileTab(p, "local:dirty-q", "keep.ts", true);
+    await openFileTab(p, "local:dirty-q", "dirty1.ts", true);
+    await makeDirty("dirty1.ts");
+    await openFileTab(p, "local:dirty-q", "clean.ts", true);
+    await openFileTab(p, "local:dirty-q", "dirty2.ts", true);
+    await makeDirty("dirty2.ts");
+
+    await expect.poll(tabOrder).toEqual([
+      "fs:keep.ts",
+      "fs:dirty1.ts",
+      "fs:clean.ts",
+      "fs:dirty2.ts",
+    ]);
+
+    // 1. Close Tabs to the Right on keep.ts: clean.ts closes immediately, prompt opens for dirty1.ts.
+    await sidebar.locator('[data-tab-id="fs:keep.ts"]').click({ button: "right" });
+    await ctxMenu.locator("[data-rs-tab-menu-close-right]").click();
+    await expect.poll(tabOrder).toEqual(["fs:keep.ts", "fs:dirty1.ts", "fs:dirty2.ts"]);
+    await expect(dirtyPrompt).toBeVisible();
+    await expect(dirtyPrompt).toContainText("dirty1.ts");
+
+    // Discard dirty1.ts -> advances immediately to dirty2.ts.
+    await dirtyPrompt.locator("[data-dirty-close-discard]").click();
+    await expect.poll(tabOrder).toEqual(["fs:keep.ts", "fs:dirty2.ts"]);
+    await expect(dirtyPrompt).toBeVisible();
+    await expect(dirtyPrompt).toContainText("dirty2.ts");
+
+    // Cancel on dirty2.ts -> stops queue and leaves dirty2.ts open.
+    await dirtyPrompt.locator("[data-dirty-close-cancel]").click();
+    await expect(dirtyPrompt).toHaveCount(0);
+    await expect.poll(tabOrder).toEqual(["fs:keep.ts", "fs:dirty2.ts"]);
+
+    // 2. Open dirty3.ts and fail save on dirty2.ts -> Close Other Tabs stops on save failure.
+    await openFileTab(p, "local:dirty-q", "dirty3.ts", true);
+    await makeDirty("dirty3.ts");
+    failWritePath = "dirty2.ts";
+
+    await sidebar.locator('[data-tab-id="fs:keep.ts"]').click({ button: "right" });
+    await ctxMenu.locator("[data-rs-tab-menu-close-others]").click();
+    await expect(dirtyPrompt).toBeVisible();
+    await expect(dirtyPrompt).toContainText("dirty2.ts");
+
+    await dirtyPrompt.locator("[data-dirty-close-save]").click();
+    await expect(dirtyPrompt).toHaveCount(0);
+    await expect.poll(tabOrder).toEqual(["fs:keep.ts", "fs:dirty2.ts", "fs:dirty3.ts"]);
+
+    // 3. Allow save to succeed -> Close Other Tabs saves and closes both dirty2.ts and dirty3.ts.
+    failWritePath = null;
+    await sidebar.locator('[data-tab-id="fs:keep.ts"]').click({ button: "right" });
+    await ctxMenu.locator("[data-rs-tab-menu-close-others]").click();
+    await expect(dirtyPrompt).toBeVisible();
+    await expect(dirtyPrompt).toContainText("dirty2.ts");
+
+    await dirtyPrompt.locator("[data-dirty-close-save]").click();
+    await expect(dirtyPrompt).toBeVisible();
+    await expect(dirtyPrompt).toContainText("dirty3.ts");
+
+    await dirtyPrompt.locator("[data-dirty-close-save]").click();
+    await expect(dirtyPrompt).toHaveCount(0);
+    await expect.poll(tabOrder).toEqual(["fs:keep.ts"]);
+  });
 });
