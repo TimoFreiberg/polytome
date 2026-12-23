@@ -89,7 +89,8 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
     await expect(p.locator(".operator")).toContainText("startup");
 
     // Open a pane so the right sidebar enters split layout.
-    await p.locator('[data-open-pane="report"]').click();
+    await p.locator("[data-toggle-drawer]").click();
+    await p.locator('[data-rs-action="review"]').click();
     const workbench = p.locator("[data-workbench]");
     const resizer = p.locator("[data-workbench-resizer]");
     const rightSidebar = p.locator("[data-right-sidebar]");
@@ -451,7 +452,8 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
     expect(await storedWidth()).toBe("420");
 
     // Open a pane so the workbench enters split layout at 1340px (still fits 420px).
-    await p.locator('[data-open-pane="report"]').click();
+    await p.locator("[data-toggle-drawer]").click();
+    await p.locator('[data-rs-action="review"]').click();
     await expect(workbench).toHaveAttribute("data-workbench-layout", "split");
     await expect(rightSidebar).toBeVisible();
     await expect.poll(cssLeftWidth).toBe(420);

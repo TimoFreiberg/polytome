@@ -157,32 +157,41 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await composer.fill(alphaDraft);
     await expect(composer).toContainText(alphaDraft);
 
-    // 2. Open job, artifact, and JJ diff tabs in the right sidebar.
-    const jobLauncher = page.locator('[data-open-pane^="job:"]').first();
-    const artifactLauncher = page.locator('[data-open-pane^="file:"]').first();
-    const diffLauncher = page.locator('[data-open-pane="jj"]');
-    await expect(jobLauncher).toBeVisible({ timeout: 10_000 });
-    await expect(artifactLauncher).toBeVisible({ timeout: 10_000 });
-    await expect(diffLauncher).toBeVisible();
-
-    const jobId = await jobLauncher.getAttribute("data-open-pane");
-    const artifactId = await artifactLauncher.getAttribute("data-open-pane");
+    // 2. Open job, artifact, and JJ diff tabs in the right sidebar (via Overview + shortcut).
+    await expect(page.locator(".workbench-launchers [data-open-pane]")).toHaveCount(0);
+    await page.locator("[data-overview-trigger]").click();
+    const overview = page.locator("[data-overview-popover]");
+    await expect(overview).toBeVisible();
+    const jobItem = overview.locator('[data-overview-item^="job:"]').first();
+    await expect(jobItem).toBeVisible({ timeout: 10_000 });
+    const jobId = await jobItem.getAttribute("data-overview-item");
     expect(jobId).toBeTruthy();
-    expect(artifactId).toBeTruthy();
 
-    await jobLauncher.dblclick();
+    await jobItem.click();
     await expect(page.locator("[data-right-sidebar]")).toBeVisible();
     await expect(page.locator(`[data-tab-id="${jobId}"]`)).toHaveClass(/active/);
+    await page.locator(`[data-tab-id="${jobId}"] .rs-tab-btn`).dblclick();
 
-    await artifactLauncher.dblclick();
+    await page.locator("[data-overview-trigger]").click();
+    await expect(overview).toBeVisible();
+    const artifactItem = overview
+      .locator('[data-overview-item^="artifact:attached:"]')
+      .first();
+    await expect(artifactItem).toBeVisible({ timeout: 10_000 });
+    const artifactAttr = await artifactItem.getAttribute("data-overview-item");
+    expect(artifactAttr).toBeTruthy();
+    const artifactId = artifactAttr!.replace("artifact:attached:", "file:");
+
+    await artifactItem.click();
     await expect(page.locator(`[data-tab-id="${artifactId}"]`)).toHaveClass(
       /active/,
     );
+    await page.locator(`[data-tab-id="${artifactId}"] .rs-tab-btn`).dblclick();
     await expect(page.locator('[data-right-sidebar] iframe')).toBeVisible({
       timeout: 10_000,
     });
 
-    await diffLauncher.dblclick();
+    await page.keyboard.press("Meta+Alt+KeyB");
     await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
     await expect(page.locator(".rs-tab")).toHaveCount(3);
     await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
@@ -238,18 +247,15 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
       const barRect = await page.locator(".workbench-bar").boundingBox();
       expect(barRect).not.toBeNull();
       const buttons = launchersBar.locator(".wb-launcher");
-      const count = await buttons.count();
-      expect(count).toBeGreaterThanOrEqual(3);
-      for (let i = 0; i < count; i++) {
-        const btn = buttons.nth(i);
-        await expect(btn).toBeVisible();
-        const box = await btn.boundingBox();
-        expect(box).not.toBeNull();
-        expect(box!.x).toBeGreaterThanOrEqual(barRect!.x - 1);
-        expect(box!.x + box!.width).toBeLessThanOrEqual(
-          barRect!.x + barRect!.width + 1,
-        );
-      }
+      await expect(buttons).toHaveCount(1);
+      const btn = buttons.first();
+      await expect(btn).toBeVisible();
+      const box = await btn.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.x).toBeGreaterThanOrEqual(barRect!.x - 1);
+      expect(box!.x + box!.width).toBeLessThanOrEqual(
+        barRect!.x + barRect!.width + 1,
+      );
     }
 
     await page.setViewportSize({ width: 1340, height: 870 });
@@ -292,8 +298,9 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
       "hidden",
     );
     await assertLaunchersUnclipped();
-    // Clicking a launcher at narrow width reopens cleanly in "full" mode with active tab visible.
-    await jobLauncher.click();
+    // Opening an item from Overview at narrow width reopens cleanly in "full" mode with active tab visible.
+    await page.locator("[data-overview-trigger]").click();
+    await page.locator(`[data-overview-popover] [data-overview-item="${jobId}"]`).click();
     await expect(page.locator("[data-workbench]")).toHaveAttribute(
       "data-workbench-layout",
       "full",
@@ -319,12 +326,16 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await betaComposer.fill(betaDraft);
     await expect(betaComposer).toContainText(betaDraft);
 
-    const betaArtifactLauncher = page
-      .locator('[data-open-pane^="file:"]')
+    await page.locator("[data-overview-trigger]").click();
+    const betaArtifactItem = page
+      .locator('[data-overview-popover] [data-overview-item^="artifact:attached:"]')
       .first();
-    await expect(betaArtifactLauncher).toBeVisible({ timeout: 10_000 });
-    const betaArtifactId = await betaArtifactLauncher.getAttribute("data-open-pane");
-    await betaArtifactLauncher.click();
+    await expect(betaArtifactItem).toBeVisible({ timeout: 10_000 });
+    const betaArtifactId = (await betaArtifactItem.getAttribute("data-overview-item"))!.replace(
+      "artifact:attached:",
+      "file:",
+    );
+    await betaArtifactItem.click();
     await expect(page.locator(".rs-tab")).toHaveCount(1);
     await expect(page.locator(`[data-tab-id="${betaArtifactId}"]`)).toHaveClass(
       /active/,
@@ -490,7 +501,8 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
 
     // 2. Open JJ diff tab and test keyboard shortcuts (Alt+KeyZ for zoom, Meta+Shift+KeyB for toggleDrawer).
-    await page.locator('[data-open-pane="jj"]').click();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="review"]').click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
     await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
       timeout: 10_000,
@@ -705,13 +717,14 @@ test("B2 split resize over HTML artifact iframe follows pointer and does not sti
       timeout: 15_000,
     });
 
-    // Open architecture.html artifact in split mode.
-    const artifactLauncher = page
-      .locator('[data-open-pane^="file:"]')
+    // Open architecture.html artifact in split mode via Overview.
+    await page.locator("[data-overview-trigger]").click();
+    const artifactItem = page
+      .locator('[data-overview-popover] [data-overview-item^="artifact:"]')
       .filter({ hasText: "architecture.html" })
       .first();
-    await expect(artifactLauncher).toBeVisible({ timeout: 10_000 });
-    await artifactLauncher.click();
+    await expect(artifactItem).toBeVisible({ timeout: 10_000 });
+    await artifactItem.click();
 
     const wb = page.locator("[data-workbench]");
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
@@ -823,20 +836,30 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
       timeout: 15_000,
     });
 
-    const jobLauncher = page.locator('[data-open-pane^="job:"]').first();
-    const artifactLauncher = page.locator('[data-open-pane^="file:"]').first();
-    const diffLauncher = page.locator('[data-open-pane="jj"]');
-    await expect(jobLauncher).toBeVisible({ timeout: 10_000 });
-    await expect(artifactLauncher).toBeVisible({ timeout: 10_000 });
-    await expect(diffLauncher).toBeVisible();
-
-    const jobId = (await jobLauncher.getAttribute("data-open-pane"))!;
-    const artifactId = (await artifactLauncher.getAttribute("data-open-pane"))!;
-    expect(jobId).toBeTruthy();
-    expect(artifactId).toBeTruthy();
+    const openOverviewJob = async () => {
+      await page.locator("[data-overview-trigger]").click();
+      const item = page.locator('[data-overview-popover] [data-overview-item^="job:"]').first();
+      await expect(item).toBeVisible({ timeout: 10_000 });
+      const id = (await item.getAttribute("data-overview-item"))!;
+      await item.click();
+      return id;
+    };
+    const openOverviewArtifact = async () => {
+      await page.locator("[data-overview-trigger]").click();
+      const item = page
+        .locator('[data-overview-popover] [data-overview-item^="artifact:attached:"]')
+        .first();
+      await expect(item).toBeVisible({ timeout: 10_000 });
+      const id = (await item.getAttribute("data-overview-item"))!.replace(
+        "artifact:attached:",
+        "file:",
+      );
+      await item.click();
+      return id;
+    };
 
     // 1. Single-click opens an italicized preview tab (data-preview="true").
-    await jobLauncher.click();
+    const jobId = await openOverviewJob();
     const jobTab = page.locator(`[data-tab-id="${jobId}"]`);
     await expect(jobTab).toHaveClass(/active/);
     await expect(jobTab).toHaveAttribute("data-preview", "true");
@@ -847,8 +870,8 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     ).toBe("italic");
     await expect(page.locator(".rs-tab")).toHaveCount(1);
 
-    // 2. Single-clicking a different launcher replaces the single preview tab in place.
-    await artifactLauncher.click();
+    // 2. Opening a different item from Overview replaces the single preview tab in place.
+    const artifactId = await openOverviewArtifact();
     const artifactTab = page.locator(`[data-tab-id="${artifactId}"]`);
     await expect(artifactTab).toHaveClass(/active/);
     await expect(artifactTab).toHaveAttribute("data-preview", "true");
@@ -864,15 +887,16 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
         .evaluate((el) => getComputedStyle(el).fontStyle),
     ).toBe("normal");
 
-    // 4. Single-clicking another launcher keeps the pinned tab and opens a new preview tab.
-    await jobLauncher.click();
+    // 4. Opening another item keeps the pinned tab and opens a new preview tab.
+    await openOverviewJob();
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     await expect(artifactTab).not.toHaveAttribute("data-preview", "true");
     await expect(jobTab).toHaveClass(/active/);
     await expect(jobTab).toHaveAttribute("data-preview", "true");
 
-    // Single-clicking JJ diff replaces the preview tab (job) without replacing the pinned tab (artifact).
-    await diffLauncher.click();
+    // Opening JJ diff via Overview replaces the preview tab (job) without replacing the pinned tab (artifact).
+    await page.locator("[data-overview-trigger]").click();
+    await page.locator("[data-overview-open-diff]").click();
     const diffTab = page.locator('[data-tab-id="jj"]');
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     await expect(artifactTab).toBeVisible();
@@ -880,11 +904,12 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     await expect(diffTab).toHaveClass(/active/);
     await expect(diffTab).toHaveAttribute("data-preview", "true");
 
-    // Clicking an already-open tab's launcher activates it without creating duplicates.
-    await artifactLauncher.click();
+    // Clicking an already-open tab's overview item activates it without creating duplicates.
+    await openOverviewArtifact();
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     await expect(artifactTab).toHaveClass(/active/);
-    await diffLauncher.click();
+    await page.locator("[data-overview-trigger]").click();
+    await page.locator("[data-overview-open-diff]").click();
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     await expect(diffTab).toHaveClass(/active/);
     await expect(diffTab).toHaveAttribute("data-preview", "true");
@@ -908,8 +933,9 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     await page.locator("[data-diff-comment-form] input").press("Escape");
     await expect(page.locator("[data-diff-comment-form]")).toHaveCount(0);
 
-    // 6. Double-clicking a launcher opens and pins it directly.
-    await jobLauncher.dblclick();
+    // 6. Opening and pinning the job tab gives 3 pinned tabs.
+    await openOverviewJob();
+    await jobTab.locator(".rs-tab-btn").dblclick();
     await expect(page.locator(".rs-tab")).toHaveCount(3);
     await expect(jobTab).toHaveClass(/active/);
     await expect(jobTab).not.toHaveAttribute("data-preview", "true");

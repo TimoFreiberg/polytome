@@ -10,9 +10,10 @@ test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", 
   page: p,
 }) => {
   await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
-  await p.getByTitle("Open startup.html").dblclick();
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-action="review"]').dblclick();
   await expect(p.locator("[data-right-sidebar]")).toBeVisible();
-  await expect(p.locator('[data-tab-id="report"]')).toHaveClass(/active/);
+  await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
 
   // Collapse and re-expand via topbar right-sidebar toggle.
   await p.locator("[data-toggle-drawer]").click();
@@ -31,27 +32,27 @@ test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", 
   await expect(wb).toHaveAttribute("data-workbench-layout", "split");
 
   // Open a second tab; main conversation stays center and right sidebar hosts tabs.
-  await p.getByTitle("Open loader.rs").click();
+  await p.locator("[data-right-sidebar-files]").click();
   await expect(p.locator(".rs-tab")).toHaveCount(2);
-  await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
-  await expect(p.locator('[data-pane="review"]')).toBeVisible();
+  await expect(p.locator('[data-tab-id="files"]')).toHaveClass(/active/);
+  await expect(p.locator('[data-pane="files"]')).toBeVisible();
 
   // Navigate tabs via nextPane / prevPane shortcuts.
   await p.keyboard.press("Meta+Alt+ArrowLeft");
-  await expect(p.locator('[data-tab-id="report"]')).toHaveClass(/active/);
-  await p.keyboard.press("Meta+Alt+ArrowRight");
   await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
+  await p.keyboard.press("Meta+Alt+ArrowRight");
+  await expect(p.locator('[data-tab-id="files"]')).toHaveClass(/active/);
 
   // Reload restores persisted open tabs and active tab.
   await p.reload();
   await expect(p.locator("[data-right-sidebar]")).toBeVisible();
   await expect(p.locator(".rs-tab")).toHaveCount(2);
-  await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
+  await expect(p.locator('[data-tab-id="files"]')).toHaveClass(/active/);
 
   // Closing all tabs collapses the right sidebar.
+  await p.locator('[data-tab-close="files"]').click();
+  await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
   await p.locator('[data-tab-close="review"]').click();
-  await expect(p.locator('[data-tab-id="report"]')).toHaveClass(/active/);
-  await p.locator('[data-tab-close="report"]').click();
   await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
 });
 test("active archive rejects rapid repeat, allows deliberate confirmation and undo", async ({
@@ -742,7 +743,8 @@ test("Meta+Backslash hides and reopens sidebar with defaultPrevented in both dir
 test("theme selection colors stay independent of session and tab fills", async ({
   page,
 }) => {
-  await page.getByTitle("Open loader.rs").click();
+  await page.locator("[data-toggle-drawer]").click();
+  await page.locator('[data-rs-action="review"]').click();
   const active = page.locator(".session.chosen, .rs-tab.active");
   await expect(active).toHaveCount(2);
   const fills = () =>

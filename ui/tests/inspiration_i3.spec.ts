@@ -234,7 +234,7 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
         },
       });
     });
-    await p.getByRole("button", { name: "JJ diff", exact: true }).click();
+    await p.keyboard.press("Meta+Alt+KeyB");
     await expect(p.locator("[data-diff-too-large]")).toBeVisible();
     const copyPathBtn = p.locator("[data-diff-copy-path]");
     await expect(copyPathBtn).toBeVisible();
@@ -342,7 +342,8 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
     await p.goto("/");
     await expect(p.locator("[data-composer]")).toBeVisible();
 
-    await p.getByRole("button", { name: "JJ diff", exact: true }).click();
+    await p.locator("[data-toggle-drawer]").click();
+    await p.locator('[data-rs-action="review"]').click();
     await expect(p.locator("[data-diff-too-large]")).toBeVisible();
     await expect(p.locator("[data-diff-open-in-editor]")).toBeDisabled();
     await expect(p.locator("[data-diff-open-in-terminal]")).toBeDisabled();
@@ -813,7 +814,8 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
     await p.goto("/");
     await expect(p.locator("[data-composer]")).toBeVisible();
 
-    await p.getByRole("button", { name: "JJ diff", exact: true }).click();
+    await p.locator("[data-toggle-drawer]").click();
+    await p.locator('[data-rs-action="review"]').click();
     await expect(p.locator("[data-diff-too-large]")).toBeVisible();
 
     const wsSelect = p.locator("[data-diff-workspace]");
@@ -1419,7 +1421,8 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
 
     await p.goto("/");
     await expect(p.locator("[data-composer]")).toBeVisible();
-    await p.getByRole("button", { name: "JJ diff", exact: true }).click();
+    await p.locator("[data-toggle-drawer]").click();
+    await p.locator('[data-rs-action="review"]').click();
     await expect(p.locator("[data-diff-too-large]")).toBeVisible();
 
     const editorBtn = p.locator("[data-diff-open-in-editor]");

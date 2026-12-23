@@ -2311,7 +2311,8 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
 
   // 6. Maximized JJ diff -> clicking floating Compose focuses [data-composer] at end of draft!
   await composer.fill("Existing review note");
-  await p.locator('[data-open-pane="jj"]').click();
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-action="review"]').click();
   const jjPane = p.locator('[data-pane="jj"]');
   await expect(jjPane).toBeVisible();
   await p.locator("[data-right-sidebar-zoom]").click();
@@ -3754,8 +3755,11 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
   await p.locator(".session", { hasText: "Alpha Session" }).click();
 
   // 6. Workbench: open JJ diff + Job tabs, single-write resizer drag + double-click reset, double-click tabbar maximize/restore, and per-pane scroll memory!
-  await p.getByTitle("Open JJ diff").dblclick();
-  await p.getByTitle("Open Server logs").click();
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-action="review"]').click();
+  await p.locator('[data-tab-id="jj"] .rs-tab-btn').dblclick();
+  await p.locator("[data-overview-trigger]").click();
+  await p.locator('[data-overview-popover] [data-overview-item^="job:"]').first().click();
   await expect(p.locator(".rs-tab")).toHaveCount(2);
 
   // Count localStorage writes during split resizer drag -> 0 during pointermove, 1 on pointerup!
@@ -4925,17 +4929,16 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
   await expect(cachePill).toContainText(/\d+:\d{2}/);
   expect(await cachePill.getAttribute("title")).toContain("Prompt cache warm");
 
-  // 3. Right sidebar workbench launchers open and close tabs cleanly!
-  const todosBtn = p.locator('[data-drawer-item="todos"]');
-  await todosBtn.click();
-  await expect(p.locator('[data-pane="todos"]')).toBeVisible();
-  await expect(todosBtn).toHaveAttribute("aria-pressed", "true");
-  await p.locator('[data-tab-close="todos"]').click();
-  await expect(p.locator('[data-pane="todos"]')).toHaveCount(0);
-  await expect(todosBtn).toHaveAttribute("aria-pressed", "false");
+  // 3. Right sidebar opens and closes tabs cleanly!
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-action="review"]').click();
+  await expect(p.locator('[data-pane="jj"]')).toBeVisible();
+  await p.locator('[data-tab-close="jj"]').click();
+  await expect(p.locator('[data-pane="jj"]')).toHaveCount(0);
 
   // 4. Diff viewer: monospace jj revset input + inline line comment adds reference to composer!
-  await p.locator('[data-drawer-item="jj"]').click();
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-action="review"]').click();
   const revInput = p.locator(".jj-rev-input");
   await expect(revInput).toBeVisible();
   const fontFamily = await revInput.evaluate(
@@ -5374,14 +5377,18 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   await p.locator(".pin textarea").press("Enter");
   await expect(composer.locator(".chip")).toHaveCount(1);
 
-  // Forty attachments put the later launchers in the scrollable overflow menu.
-  await p.getByRole("button", { name: "More workspace actions" }).click();
-  const diffBtn = p.locator('[data-drawer-item="jj"]');
-  await diffBtn.scrollIntoViewIfNeeded();
-  await expect(diffBtn).toBeInViewport();
+  // Forty attachments are hidden from the transcript header and scrollable inside the Overview popover.
+  await expect(p.locator(".workbench-launchers [data-open-pane]")).toHaveCount(0);
+  await expect(p.locator("[data-wb-launcher-overflow]")).toHaveCount(0);
+  await p.locator("[data-overview-trigger]").click();
+  const overview = p.locator("[data-overview-popover]");
+  await expect(overview).toBeVisible();
+  const lastJob = overview.locator('[data-overview-item="job:job-20"]');
+  await lastJob.scrollIntoViewIfNeeded();
+  await expect(lastJob).toBeInViewport();
   await p.setViewportSize({ width: 1100, height: 520 });
-  await diffBtn.scrollIntoViewIfNeeded();
-  await expect(diffBtn).toBeInViewport();
+  await lastJob.scrollIntoViewIfNeeded();
+  await expect(lastJob).toBeInViewport();
 
   emit({
     type: "session_attached_updated",
@@ -5403,7 +5410,7 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
     },
   });
 
-  const newJob = p.locator('[data-drawer-item="job:job-21"]');
+  const newJob = overview.locator('[data-overview-item="job:job-21"]');
   await newJob.scrollIntoViewIfNeeded();
   await expect(newJob).toBeInViewport();
 });

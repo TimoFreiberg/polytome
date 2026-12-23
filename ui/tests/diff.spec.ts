@@ -106,9 +106,8 @@ test("F1: diff file list with status & counts, click-to-scroll, collapse-all, n/
     await expect(composer).toBeVisible();
 
     // Open JJ diff tab in the right sidebar.
-    const diffLauncher = page.locator('[data-open-pane="jj"]');
-    await expect(diffLauncher).toBeVisible();
-    await diffLauncher.dblclick();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="review"]').dblclick();
 
     const diffPane = page.locator('[data-pane="jj"]');
     const fileList = diffPane.locator("[data-diff-file-list]");
@@ -335,7 +334,8 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
-    await page.locator('[data-open-pane="jj"]').dblclick();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="review"]').dblclick();
     const diffPane = page.locator('[data-pane="jj"]');
     const diffViewer = diffPane.locator("[data-diff-viewer]");
     await expect(diffViewer).toBeVisible({ timeout: 15_000 });
@@ -619,7 +619,8 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     await page.getByRole("button", { name: "F3 Preset Diff", exact: true }).click();
     await expect(page.locator("[data-composer]")).toBeVisible();
 
-    await page.locator('[data-open-pane="jj"]').dblclick();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="review"]').dblclick();
     const diffPane = page.locator('[data-pane="jj"]');
     const presetSelect = diffPane.locator("[data-diff-preset]");
     const workspaceSelect = diffPane.locator("[data-diff-workspace]");
@@ -895,7 +896,8 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
-    await page.locator('[data-open-pane="jj"]').dblclick();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="review"]').dblclick();
     const diffPane = page.locator('[data-pane="jj"]');
     const diffViewer = diffPane.locator("[data-diff-viewer]");
     await expect(diffViewer).toBeVisible({ timeout: 15_000 });
@@ -1170,7 +1172,8 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
     await page.getByRole("button", { name: "H4 Boundary Checks", exact: true }).click();
     await expect(page.locator("[data-composer]")).toBeVisible();
 
-    await page.locator('[data-open-pane="jj"]').dblclick();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="review"]').dblclick();
     const diffPane = page.locator('[data-pane="jj"]');
     const diffViewer = diffPane.locator("[data-diff-viewer]");
     await expect(diffViewer).toBeVisible({ timeout: 15_000 });

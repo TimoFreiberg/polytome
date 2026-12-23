@@ -234,7 +234,8 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(cacheBadge).toBeVisible({ timeout: 15_000 });
 
     // 2. Real JJ diff opens in the right sidebar split.
-    await page.getByTitle("Open JJ diff").dblclick();
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator('[data-rs-action="review"]').dblclick();
     await expect(page.locator("[data-right-sidebar]")).toBeVisible();
     await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
     const jjPane = page.locator('[data-pane="jj"]');
@@ -256,7 +257,12 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     expect(Math.abs(paneWidths[0] - paneWidths[1])).toBeLessThan(200);
 
     // 3. Cross-origin sandboxed artifact iframe + point and comment.
-    await page.getByTitle("Open architecture.html").click();
+    await page.locator("[data-overview-trigger]").click();
+    await page
+      .locator('[data-overview-popover] [data-overview-item^="artifact:"]')
+      .filter({ hasText: "architecture.html" })
+      .first()
+      .click();
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     const artifactPane = page.locator('[data-pane="file:architecture.html"]');
     const iframe = artifactPane.locator("iframe");
@@ -298,7 +304,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await snap(page, testInfo, "01-split-and-artifact.png");
 
     // Reopen JJ diff for screenshot 02 and keep conversation + JJ visible.
-    await page.getByTitle("Open JJ diff").dblclick();
+    await page.keyboard.press("Meta+Alt+KeyB");
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     await page.locator('[data-tab-close="file:architecture.html"]').click();
     await expect(page.locator(".rs-tab")).toHaveCount(1);

@@ -279,10 +279,10 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await expect(cancelledItem.locator(".todo-item-icon")).toHaveAttribute("aria-label", "Cancelled");
   await expect(cancelledItem).toHaveCSS("text-decoration-line", "line-through");
 
-  // 0. FR #8: Main conversation header has no Files or Terminal launcher buttons.
+  // 0. Main conversation header shows only the Overview trigger; session files/panes live in the overview popover.
   const launchers = p.locator(".workbench-launchers");
-  await expect(launchers.locator('[data-open-pane="files"]')).toHaveCount(0);
-  await expect(launchers.locator('[data-open-pane="terminal"]')).toHaveCount(0);
+  await expect(launchers.locator("[data-open-pane]")).toHaveCount(0);
+  await expect(launchers.locator("[data-wb-launcher-overflow]")).toHaveCount(0);
   await expect(launchers.locator("[data-overview-trigger]")).toBeVisible();
 
   // 0b. FR #9: Opening right sidebar with zero tabs shows Antigravity-style empty launcher.

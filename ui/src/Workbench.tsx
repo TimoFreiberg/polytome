@@ -15,7 +15,6 @@ import {
   Copy,
   Layers,
   MessageSquare,
-  MoreHorizontal,
   X,
 } from "lucide-solid";
 import { hasOpenModal } from "./Modal";
@@ -50,7 +49,6 @@ import { setDiffFilterRequest } from "./DiffViewer";
 import {
   MAX_CLOSED_TABS,
   RightSidebar,
-  iconForTabKind,
   normalizeWorkbenchState,
   paneKindToTabKind,
   tabKindToPaneKind,
@@ -88,15 +86,6 @@ export type StripActions = WorkbenchActions;
 const NARROW_QUERY = "(max-width: 900px)";
 const MIN_SIDEBAR_WIDTH = 240;
 const MIN_MAIN_WIDTH = 280;
-const COMPACT_BAR_MAX = 720;
-const COMPACT_LAUNCHER_W = 25;
-const COMPACT_LAUNCHER_GAP = 2;
-const WIDE_LAUNCHER_GAP = 4;
-const OVERFLOW_BTN_RESERVE = 36;
-
-function estimateWideLauncherWidth(title: string | undefined): number {
-  return Math.min(150, 34 + Math.ceil((title ?? "").length * 7.5));
-}
 const TERMINAL_PANE: Pane = {
   id: "terminal",
   kind: "terminal",
@@ -158,21 +147,11 @@ export function Workbench(p: {
   const [pendingCloseTab, setPendingCloseTab] =
     createSignal<WorkbenchTabState | null>(null);
   const [closeSaveBusy, setCloseSaveBusy] = createSignal(false);
-  const [barWidth, setBarWidth] = createSignal(0);
-  const [overflowOpen, setOverflowOpen] = createSignal(false);
-  const [overflowMenuPos, setOverflowMenuPos] = createSignal({
-    top: 48,
-    right: 10,
-    maxHeight: 280,
-  });
 
   let lastOpenLayout: "split" | "full" =
     initialLayout === "full" ? "full" : "split";
   let workbenchEl!: HTMLDivElement;
   let mainEl!: HTMLElement;
-  let barEl: HTMLDivElement | undefined;
-  let overflowBtnEl: HTMLButtonElement | undefined;
-  let overflowMenuEl: HTMLDivElement | undefined;
   let copyTimer: number | undefined;
   let scrollPersistTimer: number | undefined;
   let pendingScrollFlush = false;
@@ -280,196 +259,6 @@ export function Workbench(p: {
     p.session.sessionId || sessionId.split(":").at(-1) || "";
 
   const availablePanes = createMemo(() => p.session.attachments);
-  const headerLauncherPanes = createMemo(() =>
-    availablePanes().filter(
-      (pane) => pane.id !== "files" && pane.kind !== "terminal",
-    ),
-  );
-
-  const launcherPartition = createMemo<{ visible: Pane[]; overflow: Pane[] }>(
-    () => {
-      const panes = headerLauncherPanes();
-      const width = barWidth();
-      if (panes.length === 0 || width <= 0) {
-        return { visible: panes, overflow: [] };
-      }
-      const compact = width <= COMPACT_BAR_MAX;
-      const minHeadWidth = width <= 420 ? 120 : 160;
-      const budget = Math.max(0, width - 26 - minHeadWidth);
-      const gap = compact ? COMPACT_LAUNCHER_GAP : WIDE_LAUNCHER_GAP;
-      const overviewW = compact
-        ? COMPACT_LAUNCHER_W
-        : estimateWideLauncherWidth("Overview");
-      const widths = panes.map((pane) =>
-        compact ? COMPACT_LAUNCHER_W : estimateWideLauncherWidth(pane.title),
-      );
-      const totalAll =
-        overviewW + widths.reduce((sum, w) => sum + gap + w, 0);
-      if (totalAll <= budget) {
-        return { visible: panes, overflow: [] };
-      }
-      const inlineBudget = Math.max(0, budget - OVERFLOW_BTN_RESERVE);
-      let used = overviewW;
-      let visibleCount = 0;
-      for (let i = 0; i < widths.length; i++) {
-        const nextUsed = used + gap + widths[i]!;
-        if (nextUsed <= inlineBudget) {
-          used = nextUsed;
-          visibleCount = i + 1;
-        } else {
-          break;
-        }
-      }
-      if (
-        visibleCount === 0 &&
-        widths.length > 0 &&
-        overviewW + gap + widths[0]! + OVERFLOW_BTN_RESERVE <= width - 26 - 90
-      ) {
-        visibleCount = 1;
-      }
-      return {
-        visible: panes.slice(0, visibleCount),
-        overflow: panes.slice(visibleCount),
-      };
-    },
-  );
-
-  function updateOverflowMenuPos() {
-    if (!overflowBtnEl) return;
-    const rect = overflowBtnEl.getBoundingClientRect();
-    const top = Math.round(rect.bottom + 4);
-    const right = Math.max(8, Math.round(window.innerWidth - rect.right));
-    const maxHeight = Math.max(
-      120,
-      Math.min(320, window.innerHeight - top - 12),
-    );
-    setOverflowMenuPos({ top, right, maxHeight });
-  }
-
-  function focusOverflowMenuItem(edge: "first" | "last") {
-    requestAnimationFrame(() => {
-      const items = overflowMenuEl?.querySelectorAll<HTMLElement>(
-        '[role="menuitem"]',
-      );
-      if (!items || items.length === 0) return;
-      const target = edge === "last" ? items[items.length - 1] : items[0];
-      target?.focus();
-    });
-  }
-
-  function openOverflowMenu(focusEdge?: "first" | "last") {
-    updateOverflowMenuPos();
-    setOverflowOpen(true);
-    if (focusEdge) focusOverflowMenuItem(focusEdge);
-  }
-
-  function toggleOverflowMenu() {
-    if (overflowOpen()) {
-      setOverflowOpen(false);
-      return;
-    }
-    openOverflowMenu();
-  }
-
-  function onOverflowTriggerKeyDown(ev: KeyboardEvent) {
-    if (ev.key === "ArrowDown") {
-      ev.preventDefault();
-      openOverflowMenu("first");
-      return;
-    }
-    if (ev.key === "ArrowUp") {
-      ev.preventDefault();
-      openOverflowMenu("last");
-      return;
-    }
-    if (ev.key === "Enter" || ev.key === " ") {
-      ev.preventDefault();
-      if (overflowOpen()) {
-        setOverflowOpen(false);
-      } else {
-        openOverflowMenu("first");
-      }
-      return;
-    }
-    if (ev.key === "Tab" && overflowOpen()) {
-      setOverflowOpen(false);
-    }
-  }
-
-  function onOverflowMenuKeyDown(ev: KeyboardEvent) {
-    const items = Array.from(
-      overflowMenuEl?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
-    );
-    if (ev.key === "Escape") {
-      ev.preventDefault();
-      ev.stopPropagation();
-      setOverflowOpen(false);
-      overflowBtnEl?.focus();
-      return;
-    }
-    if (ev.key === "Tab") {
-      setOverflowOpen(false);
-      return;
-    }
-    if (items.length === 0) return;
-    const activeIdx = items.indexOf(document.activeElement as HTMLElement);
-    if (ev.key === "ArrowDown") {
-      ev.preventDefault();
-      const next = activeIdx < 0 ? 0 : (activeIdx + 1) % items.length;
-      items[next]?.focus();
-      return;
-    }
-    if (ev.key === "ArrowUp") {
-      ev.preventDefault();
-      const prev = activeIdx <= 0 ? items.length - 1 : activeIdx - 1;
-      items[prev]?.focus();
-      return;
-    }
-    if (ev.key === "Home") {
-      ev.preventDefault();
-      items[0]?.focus();
-      return;
-    }
-    if (ev.key === "End") {
-      ev.preventDefault();
-      items[items.length - 1]?.focus();
-      return;
-    }
-    if (ev.key === "Enter" || ev.key === " ") {
-      if (activeIdx >= 0) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        items[activeIdx]?.click();
-      }
-    }
-  }
-
-  createEffect(() => {
-    if (launcherPartition().overflow.length === 0 && overflowOpen()) {
-      setOverflowOpen(false);
-    }
-  });
-
-  createEffect(() => {
-    if (!overflowOpen()) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Node | null;
-      if (
-        target &&
-        (overflowMenuEl?.contains(target) || overflowBtnEl?.contains(target))
-      ) {
-        return;
-      }
-      setOverflowOpen(false);
-    };
-    const onReposition = () => updateOverflowMenuPos();
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("resize", onReposition);
-    onCleanup(() => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("resize", onReposition);
-    });
-  });
 
   function buildSnapshot(): SessionWorkbenchState {
     const currentTabs = tabs().map((t) => ({
@@ -1126,36 +915,14 @@ export function Workbench(p: {
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (hasOpenModal()) return;
-      if (ev.key === "Escape" && overflowOpen()) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setOverflowOpen(false);
-        overflowBtnEl?.focus();
-        return;
-      }
       if (ev.key === "Escape" && pendingCloseTab() && !closeSaveBusy()) {
         ev.preventDefault();
         ev.stopPropagation();
         setPendingCloseTab(null);
       }
     };
-    const syncBarWidth = () => {
-      if (barEl) setBarWidth(Math.round(barEl.clientWidth));
-    };
-    syncBarWidth();
-    const barObserver =
-      typeof ResizeObserver !== "undefined" && barEl
-        ? new ResizeObserver(() => {
-            if (workbenchEl?.closest('[data-resizing="true"]')) return;
-            syncBarWidth();
-            if (overflowOpen()) updateOverflowMenuPos();
-          })
-        : null;
-    if (barEl) barObserver?.observe(barEl);
     const onResizeEnd = () => {
       syncContainerWidth();
-      syncBarWidth();
-      if (overflowOpen()) updateOverflowMenuPos();
     };
     window.addEventListener("pt-resize-end", onResizeEnd);
     window.addEventListener("pagehide", onPageHide);
@@ -1197,7 +964,6 @@ export function Workbench(p: {
       workbenchRo?.disconnect();
       mq?.removeEventListener?.("change", syncNarrow);
       window.removeEventListener("resize", syncNarrow);
-      barObserver?.disconnect();
       stopResizeDrag?.();
       unsubScroll();
       window.removeEventListener("pagehide", onPageHide);
@@ -1297,7 +1063,7 @@ export function Workbench(p: {
             </button>
           </div>
         </Show>
-        <div class="bar workbench-bar" ref={barEl}>
+        <div class="bar workbench-bar">
           <div class="wb-bar-head">
             <span class="truncate">{p.session.title}</span>
             <Show when={rawSessionId()}>
@@ -1441,60 +1207,6 @@ export function Workbench(p: {
               <Layers />
               <span class="wb-launcher-label">Overview</span>
             </button>
-            <For each={launcherPartition().visible}>
-              {(pane) => {
-                const Icon = iconForTabKind(
-                  paneKindToTabKind(pane.kind),
-                  pane.id,
-                );
-                const isOpen = () => tabs().some((t) => t.id === pane.id);
-                const isActive = () =>
-                  isSidebarOpen() && activeTabId() === pane.id;
-                return (
-                  <button
-                    type="button"
-                    class="wb-launcher"
-                    data-open-pane={pane.id}
-                    data-drawer-item={pane.id}
-                    title={`Open ${pane.title}`}
-                    aria-label={pane.title}
-                    aria-pressed={isActive()}
-                    classList={{ open: isOpen(), chosen: isActive() }}
-                    onClick={() => openPane(pane)}
-                    onDblClick={(e) => {
-                      e.preventDefault();
-                      openPane(pane, { pin: true });
-                    }}
-                  >
-                    <Icon />
-                    <span class="wb-launcher-label truncate">{pane.title}</span>
-                  </button>
-                );
-              }}
-            </For>
-            <Show when={launcherPartition().overflow.length > 0}>
-              <button
-                ref={overflowBtnEl}
-                type="button"
-                class="wb-launcher wb-launcher-overflow"
-                data-wb-launcher-overflow
-                title={`More workspace actions (${launcherPartition().overflow.length})`}
-                aria-label="More workspace actions"
-                aria-haspopup="menu"
-                aria-expanded={overflowOpen()}
-                classList={{
-                  chosen:
-                    overflowOpen() ||
-                    launcherPartition().overflow.some(
-                      (pane) => isSidebarOpen() && activeTabId() === pane.id,
-                    ),
-                }}
-                onClick={() => toggleOverflowMenu()}
-                onKeyDown={onOverflowTriggerKeyDown}
-              >
-                <MoreHorizontal />
-              </button>
-            </Show>
           </div>
         </div>
         {untrack(() => p.renderPane(conversation))}
@@ -1544,51 +1256,6 @@ export function Workbench(p: {
           onToggleZoom={toggleZoom}
           onCollapse={toggleSidebar}
         />
-      </Show>
-      <Show when={overflowOpen() && launcherPartition().overflow.length > 0}>
-        <div
-          ref={overflowMenuEl}
-          class="wb-launcher-menu scroll"
-          data-wb-launcher-menu
-          role="menu"
-          aria-label="More workspace actions"
-          onKeyDown={onOverflowMenuKeyDown}
-          style={{
-            top: `${overflowMenuPos().top}px`,
-            right: `${overflowMenuPos().right}px`,
-            "max-height": `${overflowMenuPos().maxHeight}px`,
-          }}
-        >
-          <For each={launcherPartition().overflow}>
-            {(pane) => {
-              const Icon = iconForTabKind(
-                paneKindToTabKind(pane.kind),
-                pane.id,
-              );
-              const isOpen = () => tabs().some((t) => t.id === pane.id);
-              const isActive = () =>
-                isSidebarOpen() && activeTabId() === pane.id;
-              return (
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="wb-launcher-menu-item"
-                  data-open-pane={pane.id}
-                  data-drawer-item={pane.id}
-                  data-wb-launcher-menu-item={pane.id}
-                  classList={{ open: isOpen(), chosen: isActive() }}
-                  onClick={() => {
-                    setOverflowOpen(false);
-                    openPane(pane);
-                  }}
-                >
-                  <Icon />
-                  <span class="truncate">{pane.title}</span>
-                </button>
-              );
-            }}
-          </For>
-        </div>
       </Show>
       <Show when={isFull() && !floatingComposer()}>
         <button

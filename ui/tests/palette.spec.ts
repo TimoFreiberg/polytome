@@ -1570,14 +1570,18 @@ test("REQ-132 regression: workbench bar stays single-row 44px with unclipped cli
     await expect(header).toBeVisible();
     await expect(launchers).toBeVisible();
 
-    const integrationBtn = launchers.getByRole("button", { name: "Integration tests" });
-    await expect(integrationBtn).toBeVisible();
-    await integrationBtn.click();
+    if ((await p.locator("[data-workbench]").getAttribute("data-workbench-layout")) !== "split") {
+      await p.locator("[data-toggle-drawer]").click();
+      await p.locator('[data-rs-action="review"]').click();
+    }
     await expect(p.locator("[data-workbench]")).toHaveAttribute("data-workbench-layout", "split");
 
     const headerBox = await header.boundingBox();
     expect(headerBox).not.toBeNull();
     expect(headerBox!.height).toBeLessThanOrEqual(46);
+
+    await expect(launchers.locator("[data-open-pane]")).toHaveCount(0);
+    await expect(launchers.locator("[data-wb-launcher-overflow]")).toHaveCount(0);
 
     const metrics = await launchers.evaluate((container) => {
       const cRect = container.getBoundingClientRect();
@@ -1602,7 +1606,7 @@ test("REQ-132 regression: workbench bar stays single-row 44px with unclipped cli
       };
     });
 
-    expect(metrics.buttons.length).toBeGreaterThanOrEqual(4);
+    expect(metrics.buttons.length).toBe(1);
     expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth + 1);
     for (const btn of metrics.buttons) {
       expect(btn.width).toBeGreaterThan(0);
@@ -1613,11 +1617,9 @@ test("REQ-132 regression: workbench bar stays single-row 44px with unclipped cli
       expect(btn.bottom).toBeLessThanOrEqual(headerBox!.y + headerBox!.height + 1);
     }
 
-    // Verify launchers remain clickable in compact single-row mode.
-    const loaderBtn = launchers.getByRole("button", { name: "loader.rs" });
-    await expect(loaderBtn).toBeVisible();
-    await loaderBtn.click();
-    await expect(loaderBtn).toHaveAttribute("aria-pressed", "true");
+    // Overview trigger remains visible and clickable in compact single-row mode.
+    const overviewBtn = launchers.locator("[data-overview-trigger]");
+    await expect(overviewBtn).toBeVisible();
   }
 });
 
@@ -1905,9 +1907,11 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
     await expect(header).toBeVisible();
     await expect(launchers).toBeVisible();
 
-    // FR #8: Files and Terminal are not rendered in the main conversation header launchers.
-    await expect(launchers.locator('[data-open-pane="files"]')).toHaveCount(0);
-    await expect(launchers.locator('[data-open-pane="terminal"]')).toHaveCount(0);
+    // Main conversation header renders only the Overview trigger; session files/panes are hidden until Overview is opened.
+    await expect(launchers.locator("[data-open-pane]")).toHaveCount(0);
+    await expect(launchers.locator("[data-wb-launcher-overflow]")).toHaveCount(0);
+    await expect(p.locator("[data-wb-launcher-menu]")).toHaveCount(0);
+    await expect(p.locator("[data-overview-popover]")).toHaveCount(0);
 
     // Open Files (from the empty right sidebar on first pass, or select the restored tab on second pass) to enter split mode above the 900px full-layout breakpoint.
     if ((await p.locator('[data-tab-id="files"]').count()) > 0) {
@@ -1926,12 +1930,6 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
     await expect(filesPane).toBeVisible();
     await expect(filesPane.locator("[data-fs-error]")).toHaveCount(0);
     await expect(filesPane).toContainText("README.md");
-
-    // Wait for ResizeObserver to settle after split mode narrows .workbench-bar.
-    const overflowBtn = launchers.locator("[data-wb-launcher-overflow]");
-    await expect(overflowBtn).toBeVisible();
-    await expect(overflowBtn).toHaveAttribute("aria-haspopup", "menu");
-    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
 
     const headerBox = await header.boundingBox();
     const titleBox = await titleSpan.boundingBox();
@@ -1956,68 +1954,26 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
       clipMetrics.launchersClientWidth + 1,
     );
 
-    // Overview remains directly visible and unclipped.
-    await expect(launchers.locator("[data-overview-trigger]")).toBeVisible();
+    // Overview remains directly visible and unclipped, and reveals the session's files and jobs on demand.
+    const overviewBtn = launchers.locator("[data-overview-trigger]");
+    await expect(overviewBtn).toBeVisible();
+    await expect(overviewBtn).toHaveAttribute("aria-expanded", "false");
+    await overviewBtn.click();
 
-    // Keyboard-only overflow menu navigation: Enter -> focus first item -> Escape returns focus.
-    const menu = p.locator("[data-wb-launcher-menu]");
-    await overflowBtn.focus();
-    await expect(overflowBtn).toBeFocused();
-    await p.keyboard.press("Enter");
-    await expect(menu).toBeVisible();
-    await expect(overflowBtn).toHaveAttribute("aria-expanded", "true");
-    const menuItems = menu.locator('[role="menuitem"]');
-    await expect(menuItems.first()).toBeFocused();
+    const overview = p.locator("[data-overview-popover]");
+    await expect(overview).toBeVisible();
+    await expect(overviewBtn).toHaveAttribute("aria-expanded", "true");
+    const firstArtifact = overview.locator('[data-overview-item^="artifact:attached:"]').first();
+    await expect(firstArtifact).toBeVisible();
+    const artifactKey = (await firstArtifact.getAttribute("data-overview-item"))!.replace(
+      "artifact:attached:",
+      "",
+    );
+    await firstArtifact.click();
 
-    await p.keyboard.press("Escape");
-    await expect(menu).toHaveCount(0);
-    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
-    await expect(overflowBtn).toBeFocused();
-
-    // ArrowDown reopens and focuses first item; ArrowDown moves to second; Enter activates it.
-    await p.keyboard.press("ArrowDown");
-    await expect(menu).toBeVisible();
-    await expect(menuItems.first()).toBeFocused();
-    await p.keyboard.press("ArrowDown");
-    const secondItem = menuItems.nth(1);
-    await expect(secondItem).toBeFocused();
-    const secondPaneId = await secondItem.getAttribute("data-open-pane");
-    expect(secondPaneId).toBeTruthy();
-    await p.keyboard.press("Enter");
-    await expect(menu).toHaveCount(0);
-    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
-    await expect(p.locator(`[data-tab-id="${secondPaneId}"]`)).toBeVisible();
-
-    // ArrowUp opens on last item; Tab closes menu without leaving it orphaned.
-    await overflowBtn.focus();
-    await p.keyboard.press("ArrowUp");
-    await expect(menu).toBeVisible();
-    await expect(menuItems.last()).toBeFocused();
-    await p.keyboard.press("Tab");
-    await expect(menu).toHaveCount(0);
-    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
-
-    // Open the overflow menu by click and select the last overflowed launcher ("JJ diff").
-    await overflowBtn.click();
-    await expect(overflowBtn).toHaveAttribute("aria-expanded", "true");
-    await expect(menu).toBeVisible();
-    await expect(menu).toHaveAttribute("role", "menu");
-
-    const menuBox = await menu.boundingBox();
-    expect(menuBox).not.toBeNull();
-    expect(menuBox!.x).toBeGreaterThanOrEqual(0);
-    expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(vp.width);
-    expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(vp.height);
-
-    await expect(menu.getByRole("menuitem", { name: "Terminal" })).toHaveCount(0);
-    await expect(menu.getByRole("menuitem", { name: "Files" })).toHaveCount(0);
-    const diffItem = menu.getByRole("menuitem", { name: "JJ diff" });
-    await expect(diffItem).toBeVisible();
-    await diffItem.click();
-
-    await expect(menu).toHaveCount(0);
-    await expect(overflowBtn).toHaveAttribute("aria-expanded", "false");
-    await expect(p.locator('[data-tab-id="jj"]')).toBeVisible();
+    await expect(overview).toHaveCount(0);
+    await expect(overviewBtn).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator(`[data-tab-id="file:${artifactKey}"]`)).toBeVisible();
   }
 });
 
