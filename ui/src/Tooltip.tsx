@@ -75,7 +75,7 @@ function findTooltipTarget(node: EventTarget | null): HTMLElement | null {
   const target = node.closest<HTMLElement>(TOOLTIP_TARGET_SELECTOR);
   if (!target) return null;
   if (target.closest(EXCLUDED_ANCESTOR_SELECTOR)) return null;
-  if (target.closest(".session") && !target.matches(".session-pin, .archive, .session-cache")) return null;
+  if (target.closest(".session") && !target.matches(".session-pin, .archive")) return null;
   return target;
 }
 

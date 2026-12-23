@@ -31,15 +31,15 @@ export function readSandboxTheme(
     root.dataset.variant === "light" ? "light" : "dark";
   const light = variant === "light";
 
-  const bg = readCssVar(s, "--bg") || (light ? "#ffffff" : "#0e0f12");
-  const rail = readCssVar(s, "--rail") || (light ? "#f5f5f7" : "#141519");
-  const box = readCssVar(s, "--box") || (light ? "#eeeeee" : "#1b1c21");
+  const bg = readCssVar(s, "--bg") || (light ? "#ffffff" : "#181818");
+  const rail = readCssVar(s, "--rail") || (light ? "#f5f5f7" : "#212121");
+  const box = readCssVar(s, "--box") || (light ? "#eeeeee" : "#2d2d2d");
   const statusBg =
-    readCssVar(s, "--status-bg") || (light ? "#e1e1e5" : "#26282f");
+    readCssVar(s, "--status-bg") || (light ? "#e1e1e5" : "#303030");
   const fg = readCssVar(s, "--fg") || (light ? "#1e1e1e" : "#dcdcdc");
-  const mut = readCssVar(s, "--mut") || (light ? "#6e6e73" : "#969696");
-  const dim = readCssVar(s, "--dim") || (light ? "#787878" : "#7c7c82");
-  const line = readCssVar(s, "--line") || (light ? "#d0d0d6" : "#34363d");
+  const mut = readCssVar(s, "--mut") || (light ? "#6e6e73" : "#afafaf");
+  const dim = readCssVar(s, "--dim") || (light ? "#787878" : "#9b9b9b");
+  const line = readCssVar(s, "--line") || (light ? "#d0d0d6" : "#414141");
   const accent =
     readCssVar(s, "--accent", "--gold") || (light ? "#0064dc" : "#78c8ff");
   const link =

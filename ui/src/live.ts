@@ -275,8 +275,6 @@ function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
     writeIfAbsent("pt:workbench:" + key, value);
   const preferences = store.preferences;
   if (preferences) {
-    if (preferences.theme_id)
-      writeIfAbsent("pt:theme", preferences.theme_id);
     if (typeof preferences.font_size_px === "number")
       writeIfAbsent("pt:font-size-px", preferences.font_size_px);
     const overrides = preferences.keymap_overrides ?? {};

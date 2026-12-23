@@ -144,10 +144,20 @@ impl ClientStore {
     pub fn save_preferences(&mut self, partial: PartialClientPreferences) -> Result<()> {
         let preferences = &mut self.file.snapshot.preferences;
         if let Some(theme_id) = partial.theme_id {
-            preferences.theme_id = Some(theme_id);
+            let trimmed = theme_id.trim();
+            preferences.theme_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         if let Some(theme_variant) = partial.theme_variant {
-            preferences.theme_variant = Some(theme_variant);
+            let trimmed = theme_variant.trim();
+            preferences.theme_variant = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         if let Some(keymap_overrides) = partial.keymap_overrides {
             preferences.keymap_overrides = keymap_overrides;
@@ -597,6 +607,52 @@ mod tests {
         assert_eq!(prefs2.notifications_questions_enabled, Some(true));
         assert_eq!(prefs2.notifications_sound.as_deref(), Some("default"));
         assert_eq!(prefs2.prevent_sleep_while_running, Some(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_store_persists_and_clears_theme_preferences() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-theme-prefs-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = ClientStore::load(&dir).expect("load fresh store");
+        assert_eq!(store.snapshot().preferences.theme_id, None);
+        assert_eq!(store.snapshot().preferences.theme_variant, None);
+
+        store
+            .save_preferences(PartialClientPreferences {
+                theme_id: Some("rose-pine".to_string()),
+                theme_variant: Some("light".to_string()),
+                ..PartialClientPreferences::default()
+            })
+            .expect("save theme prefs");
+
+        let mut reloaded = ClientStore::load(&dir).expect("reload theme prefs");
+        assert_eq!(
+            reloaded.snapshot().preferences.theme_id.as_deref(),
+            Some("rose-pine")
+        );
+        assert_eq!(
+            reloaded.snapshot().preferences.theme_variant.as_deref(),
+            Some("light")
+        );
+
+        // Sending empty strings clears saved overrides so Polytoken config takes over.
+        reloaded
+            .save_preferences(PartialClientPreferences {
+                theme_id: Some(String::new()),
+                theme_variant: Some(String::new()),
+                ..PartialClientPreferences::default()
+            })
+            .expect("clear theme prefs");
+
+        let reloaded2 = ClientStore::load(&dir).expect("reload cleared theme prefs");
+        assert_eq!(reloaded2.snapshot().preferences.theme_id, None);
+        assert_eq!(reloaded2.snapshot().preferences.theme_variant, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

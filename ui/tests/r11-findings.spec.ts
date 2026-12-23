@@ -434,18 +434,20 @@ test.describe("R11 review findings regressions", () => {
     ).toBe("rgb(255, 255, 255)");
   });
 
-  test("Shell caches configured theme variant rather than session-only override so reload has zero flash", async ({
+  test("Shell persists Appearance theme and variant choices via savePrefs across reloads with zero boot flash", async ({
     page,
   }) => {
     page.on("pageerror", (err) => {
       throw err;
     });
 
-    await page.emulateMedia({ colorScheme: "light" });
+    await page.emulateMedia({ colorScheme: "dark" });
 
     let holdBootstrap = false;
     let releaseBootstrap: (() => void) | null = null;
-    let configuredVariant = "dark";
+    const configuredVariant = "dark";
+    const savedPrefs: { theme_id?: string; theme_variant?: string } = {};
+    const prefPatches: Array<Record<string, unknown>> = [];
 
     await page.routeWebSocket("**/api/bridge*", (ws) => {
       ws.onMessage((raw) => {
@@ -454,6 +456,20 @@ test.describe("R11 review findings regressions", () => {
         const reply = (data: unknown = { applied: true }) =>
           ws.send(JSON.stringify({ id, res: { ok: true, data } }));
 
+        if (req.type === "save_preferences") {
+          const patch = (req.preferences ?? {}) as Record<string, unknown>;
+          prefPatches.push(patch);
+          if (typeof patch.theme_id === "string") {
+            if (patch.theme_id.trim()) savedPrefs.theme_id = patch.theme_id;
+            else delete savedPrefs.theme_id;
+          }
+          if (typeof patch.theme_variant === "string") {
+            if (patch.theme_variant.trim())
+              savedPrefs.theme_variant = patch.theme_variant;
+            else delete savedPrefs.theme_variant;
+          }
+          return reply({ applied: true });
+        }
         if (req.type === "get_bootstrap") {
           const sendBoot = () =>
             reply({
@@ -463,6 +479,32 @@ test.describe("R11 review findings regressions", () => {
               hosts: [],
               configured_theme_id: "default",
               configured_theme_variant: configuredVariant,
+              client_store: {
+                prompt_drafts: {},
+                interview_drafts: {},
+                view_strips: {},
+                preferences: {
+                  keymap_overrides: {},
+                  ssh_hosts: [],
+                  ...savedPrefs,
+                },
+              },
+              themes: [
+                {
+                  id: "default",
+                  title: "Default",
+                  source: "builtin",
+                  dark_tokens: { bg: "#181818", fg: "#dcdcdc" },
+                  light_tokens: { bg: "#ffffff", fg: "#1e1e1e" },
+                },
+                {
+                  id: "rose-pine",
+                  title: "Rose Pine",
+                  source: "builtin",
+                  dark_tokens: { bg: "#191724", fg: "#e0def4" },
+                  light_tokens: { bg: "#faf4ed", fg: "#575279" },
+                },
+              ],
             });
           if (holdBootstrap) {
             releaseBootstrap = sendBoot;
@@ -477,25 +519,32 @@ test.describe("R11 review findings regressions", () => {
     await page.goto("/?pt_token=test");
     await expect(page.locator("[data-session-empty]")).toBeVisible();
     await expect(page.locator(".shell")).toHaveAttribute("data-variant", "dark");
+    await expect(page.locator(".shell")).toHaveAttribute("data-theme", "default");
 
     // Configured variant "dark" should be cached in localStorage.
     await expect
       .poll(() => page.evaluate(() => localStorage.getItem("pt:theme-variant")))
       .toBe(JSON.stringify("dark"));
 
-    // Open Settings -> Appearance and select session-only Light override.
+    // Open Settings -> Appearance and select Light variant + Rose Pine theme.
     await page.keyboard.press("Meta+Comma");
     const lightBtn = page.locator('[data-theme-variant="light"]');
     await expect(lightBtn).toBeVisible();
     await lightBtn.click();
+    await page.locator('[data-theme-choice="rose-pine"]').click();
 
-    // Live UI reflects session override, but localStorage keeps configured "dark".
+    // Live UI, save_preferences RPC, and boot-cache pt:theme-variant all reflect the persisted choices.
     await expect(page.locator(".shell")).toHaveAttribute("data-variant", "light");
-    expect(
-      await page.evaluate(() => localStorage.getItem("pt:theme-variant")),
-    ).toBe(JSON.stringify("dark"));
+    await expect(page.locator(".shell")).toHaveAttribute("data-theme", "rose-pine");
+    await expect
+      .poll(() => page.evaluate(() => localStorage.getItem("pt:theme-variant")))
+      .toBe(JSON.stringify("light"));
+    await expect.poll(() => savedPrefs).toEqual({
+      theme_variant: "light",
+      theme_id: "rose-pine",
+    });
 
-    // Reload while holding bootstrap pending: index.html, AppBootSkeleton, and Shell must all agree on "dark".
+    // Reload while holding bootstrap pending: index.html, AppBootSkeleton, and Shell must all agree on "light" + "rose-pine".
     holdBootstrap = true;
     await page.reload();
 
@@ -503,15 +552,27 @@ test.describe("R11 review findings regressions", () => {
     await expect(skeleton).toBeVisible();
     expect(
       await page.evaluate(() => document.documentElement.dataset.variant),
-    ).toBe("dark");
+    ).toBe("light");
     expect(
       await page.evaluate(() => getComputedStyle(document.body).backgroundColor),
-    ).toBe("rgb(24, 24, 24)");
-    await expect(skeleton).toHaveAttribute("data-variant", "dark");
+    ).toBe("rgb(255, 255, 255)");
+    await expect(skeleton).toHaveAttribute("data-variant", "light");
 
     expect(releaseBootstrap).not.toBeNull();
     releaseBootstrap!();
     await expect(skeleton).toHaveCount(0);
+    await expect(page.locator(".shell")).toHaveAttribute("data-variant", "light");
+    await expect(page.locator(".shell")).toHaveAttribute("data-theme", "rose-pine");
+
+    // Resetting to Polytoken config clears saved prefs via save_preferences and updates pt:theme-variant back to "dark".
+    await page.keyboard.press("Meta+Comma");
+    await page.locator("[data-theme-reset]").click();
     await expect(page.locator(".shell")).toHaveAttribute("data-variant", "dark");
+    await expect(page.locator(".shell")).toHaveAttribute("data-theme", "default");
+    await expect
+      .poll(() => page.evaluate(() => localStorage.getItem("pt:theme-variant")))
+      .toBe(JSON.stringify("dark"));
+    await expect.poll(() => savedPrefs).toEqual({});
+    expect(prefPatches.at(-1)).toEqual({ theme_id: "", theme_variant: "" });
   });
 });

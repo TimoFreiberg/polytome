@@ -13,6 +13,7 @@ import { TooltipHost } from "./Tooltip";
 import { Modal, hasOpenModal } from "./Modal";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Select, type SelectOption } from "./Select";
+import { SwitchRow } from "./SwitchRow";
 import {
   Archive,
   FolderPlus,
@@ -317,11 +318,12 @@ function themeSwatches(
   const tokens =
     (variant === "light" ? t.light_tokens : t.dark_tokens) ?? t.tokens ?? {};
   const isLight = variant === "light";
-  const bg = tokens["bg"] || (isLight ? "#f7f7f8" : "#151618");
+  const bg = tokens["bg"] || (isLight ? "#f7f7f8" : "#181818");
   const surface =
-    tokens["rail"] || tokens["surface"] || (isLight ? "#eceef1" : "#1e2024");
-  const fg = tokens["fg"] || (isLight ? "#1c1e21" : "#e6e8eb");
-  const accent = tokens["accent"] || tokens["gold"] || "#e0a545";
+    tokens["rail"] || tokens["surface"] || (isLight ? "#eceef1" : "#212121");
+  const fg = tokens["fg"] || (isLight ? "#1c1e21" : "#dcdcdc");
+  const accent =
+    tokens["accent"] || tokens["gold"] || (isLight ? "#0064dc" : "#78c8ff");
   return [bg, surface, fg, accent];
 }
 
@@ -367,42 +369,6 @@ function highlightMatch(text: string, rawQuery: string): JSX.Element {
   );
 }
 
-function SwitchRow(p: {
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-  label: string;
-  description?: string;
-  attrs?: Record<string, string | undefined>;
-}) {
-  return (
-    <div
-      class="settings-switch-row"
-      onClick={() => p.onChange(!p.checked)}
-    >
-      <div class="settings-switch-text">
-        <span class="settings-switch-label">{p.label}</span>
-        <Show when={p.description}>
-          <small class="settings-switch-desc">{p.description}</small>
-        </Show>
-      </div>
-      <button
-        type="button"
-        role="switch"
-        class="pt-switch"
-        classList={{ checked: p.checked }}
-        aria-checked={p.checked}
-        aria-label={p.label}
-        {...(p.attrs ?? {})}
-        onClick={(e) => {
-          e.stopPropagation();
-          p.onChange(!p.checked);
-        }}
-      >
-        <span class="pt-switch-thumb" aria-hidden="true" />
-      </button>
-    </div>
-  );
-}
 function hostTint(id: string) {
   let hash = 0;
   for (const ch of id) hash = (Math.imul(hash, 31) + ch.charCodeAt(0)) | 0;
@@ -499,10 +465,10 @@ export function Shell(p: {
     [fontSizePx, setFontSizePx] = createSignal(
       clampFontSizePx(local<number>("font-size-px", DEFAULT_FONT_SIZE_PX)),
     ),
-    [sessionThemeOverride, setSessionThemeOverride] = createSignal<string | null>(
+    [localThemeOverride, setLocalThemeOverride] = createSignal<string | null>(
       null,
     ),
-    [sessionVariantOverride, setSessionVariantOverride] =
+    [localVariantOverride, setLocalVariantOverride] =
       createSignal<ThemeVariantPref | null>(null),
     [systemLight, setSystemLight] = createSignal(
       typeof window !== "undefined" &&
@@ -568,9 +534,46 @@ export function Shell(p: {
     void c.savePrefs?.(patch).catch(() => {});
   }
 
+  const savedThemePref = createMemo<string | null>(() => {
+    const id = c.preferences?.().theme_id?.trim();
+    return id ? id : null;
+  });
+  const savedVariantPref = createMemo<ThemeVariantPref | null>(() => {
+    const v = c.preferences?.().theme_variant?.trim().toLowerCase();
+    return v === "auto" || v === "dark" || v === "light" ? v : null;
+  });
+  const themePrefOverride = createMemo<string | null>(() =>
+    c.savePrefs ? savedThemePref() : localThemeOverride(),
+  );
+  const variantPrefOverride = createMemo<ThemeVariantPref | null>(() =>
+    c.savePrefs ? savedVariantPref() : localVariantOverride(),
+  );
+  function applyThemePref(next: string | null) {
+    if (c.savePrefs) {
+      updatePref({ theme_id: next ?? "" });
+    } else {
+      setLocalThemeOverride(next);
+    }
+  }
+  function applyVariantPref(next: ThemeVariantPref | null) {
+    if (c.savePrefs) {
+      updatePref({ theme_variant: next ?? "" });
+    } else {
+      setLocalVariantOverride(next);
+    }
+  }
+  function resetThemePrefs() {
+    if (c.savePrefs) {
+      updatePref({ theme_id: "", theme_variant: "" });
+    } else {
+      setLocalThemeOverride(null);
+      setLocalVariantOverride(null);
+    }
+  }
+
   const theme = createMemo(
     () =>
-      sessionThemeOverride() ??
+      themePrefOverride() ??
       c.configuredTheme?.().id ??
       "default",
   );
@@ -578,7 +581,7 @@ export function Shell(p: {
     () => c.configuredTheme?.().variant ?? "auto",
   );
   const themeVariantPref = createMemo<ThemeVariantPref>(
-    () => sessionVariantOverride() ?? configuredThemeVariant(),
+    () => variantPrefOverride() ?? configuredThemeVariant(),
   );
   const resolvedVariant = createMemo<"dark" | "light">(() => {
     const pref = themeVariantPref();
@@ -586,7 +589,7 @@ export function Shell(p: {
     return systemLight() ? "light" : "dark";
   });
   createEffect(() => {
-    persist("theme-variant", configuredThemeVariant());
+    persist("theme-variant", themeVariantPref());
   });
   createEffect(() => {
     if (typeof document !== "undefined") {
@@ -3350,7 +3353,7 @@ export function Shell(p: {
           .trim()
           .toLowerCase();
         if (arg === "dark" || arg === "light" || arg === "auto") {
-          setSessionVariantOverride(arg);
+          applyVariantPref(arg);
           return;
         }
         if (arg) {
@@ -3360,7 +3363,7 @@ export function Shell(p: {
               t.title.toLowerCase() === arg,
           );
           if (hit) {
-            setSessionThemeOverride(hit.id);
+            applyThemePref(hit.id);
             return;
           }
         }
@@ -4152,7 +4155,7 @@ export function Shell(p: {
                                   pinned: !!x.starred,
                                 }}
                                 onMouseOver={(e) => {
-                                  if ((e.target as Element).closest(".session-pin, .archive, .session-cache")) {
+                                  if ((e.target as Element).closest(".session-pin, .archive")) {
                                     scheduleHoverPreviewDismiss();
                                   } else if (!hoverPreviewTimer) {
                                     scheduleHoverPreview(x.id, e.currentTarget);
@@ -4730,7 +4733,7 @@ export function Shell(p: {
                               aria-checked={themeVariantPref() === v}
                               classList={{ chosen: themeVariantPref() === v }}
                               data-theme-variant={v}
-                              onClick={() => setSessionVariantOverride(v)}
+                              onClick={() => applyVariantPref(v)}
                             >
                               {v === "auto" ? "Auto" : v === "dark" ? "Dark" : "Light"}
                             </button>
@@ -4751,7 +4754,7 @@ export function Shell(p: {
                                 class="theme-choice-row"
                                 data-theme-choice={t.id}
                                 classList={{ chosen: isActive() }}
-                                onClick={() => setSessionThemeOverride(t.id)}
+                                onClick={() => applyThemePref(t.id)}
                               >
                                 <span class="theme-swatches" data-theme-swatches aria-hidden="true">
                                   <For each={swatches()}>
@@ -4780,18 +4783,15 @@ export function Shell(p: {
                       </div>
                       <Show
                         when={
-                          sessionThemeOverride() !== null ||
-                          sessionVariantOverride() !== null
+                          themePrefOverride() !== null ||
+                          variantPrefOverride() !== null
                         }
                       >
                         <button
                           type="button"
                           class="theme-reset-btn"
                           data-theme-reset
-                          onClick={() => {
-                            setSessionThemeOverride(null);
-                            setSessionVariantOverride(null);
-                          }}
+                          onClick={() => resetThemePrefs()}
                         >
                           Follow Polytoken config
                         </button>

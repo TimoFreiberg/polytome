@@ -25,6 +25,7 @@ import type {
   WarmCacheStatus,
 } from "./bridge-contract";
 import { binding, pretty } from "./keys";
+import { SwitchRow } from "./SwitchRow";
 
 export type SessionPopupKind =
   | ""
@@ -1594,35 +1595,27 @@ export function SessionFooter(p: {
                 <X />
               </button>
             </div>
+            <SwitchRow
+              checked={
+                h().notification_autodrain_known !== false &&
+                h().notification_autodrain
+              }
+              disabled={off()}
+              label={
+                h().notification_autodrain_known === false
+                  ? "Notification autodrain (unknown)"
+                  : "Notification autodrain"
+              }
+              attrs={{ "data-autodrain-switch": "" }}
+              onChange={(enabled) =>
+                void run("autodrain", {
+                  type: "set_autodrain",
+                  session_key: key(),
+                  enabled,
+                })
+              }
+            />
             <div class="row">
-              <label class="row fill">
-                <input
-                  type="checkbox"
-                  ref={(el) => {
-                    createEffect(() => {
-                      el.indeterminate =
-                        h().notification_autodrain_known === false;
-                    });
-                  }}
-                  checked={
-                    h().notification_autodrain_known !== false &&
-                    h().notification_autodrain
-                  }
-                  disabled={off()}
-                  onChange={(e) =>
-                    void run("autodrain", {
-                      type: "set_autodrain",
-                      session_key: key(),
-                      enabled: e.currentTarget.checked,
-                    })
-                  }
-                />
-                Notification autodrain
-                <Show when={h().notification_autodrain_known === false}>
-                  {" "}
-                  (unknown)
-                </Show>
-              </label>
               <button
                 type="button"
                 data-reload-daemon
