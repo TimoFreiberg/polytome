@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -588,6 +588,7 @@ impl Core {
             on_confirm_quit: options.on_confirm_quit,
             current_badge_count: AtomicUsize::new(0),
             dirty_buffer_count: AtomicUsize::new(0),
+            dirty_buffer_sync_seq: AtomicU64::new(0),
             last_badge_count: StdMutex::new(None),
             sleep_inhibitor: StdMutex::new(SleepInhibitor::new()),
             external_launcher: StdMutex::new(None),
@@ -737,6 +738,11 @@ impl Core {
         self.inner.dirty_buffer_count.load(AtomicOrdering::SeqCst)
     }
 
+    /// Monotonically incremented whenever the UI reports dirty-buffer state or confirms quit.
+    pub fn dirty_buffer_sync_seq(&self) -> u64 {
+        self.inner.dirty_buffer_sync_seq.load(AtomicOrdering::SeqCst)
+    }
+
     pub fn set_external_launcher(&self, launcher: ExternalLauncher) {
         if let Ok(mut slot) = self.inner.external_launcher.lock() {
             *slot = Some(launcher);
@@ -797,6 +803,7 @@ pub(crate) struct Inner {
     on_confirm_quit: Option<ConfirmQuitHandler>,
     current_badge_count: AtomicUsize,
     dirty_buffer_count: AtomicUsize,
+    dirty_buffer_sync_seq: AtomicU64,
     last_badge_count: StdMutex<Option<usize>>,
     sleep_inhibitor: StdMutex<SleepInhibitor>,
     external_launcher: StdMutex<Option<ExternalLauncher>>,
@@ -5659,10 +5666,16 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         }
         BridgeRequest::SetDirtyBufferCount { count } => {
             inner.dirty_buffer_count.store(count, AtomicOrdering::SeqCst);
+            inner
+                .dirty_buffer_sync_seq
+                .fetch_add(1, AtomicOrdering::SeqCst);
             encode(AckResponse::default())
         }
         BridgeRequest::ConfirmQuit => {
             inner.dirty_buffer_count.store(0, AtomicOrdering::SeqCst);
+            inner
+                .dirty_buffer_sync_seq
+                .fetch_add(1, AtomicOrdering::SeqCst);
             if let Some(handler) = inner.on_confirm_quit.clone() {
                 let _ = tokio::task::spawn_blocking(move || handler()).await;
             }

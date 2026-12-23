@@ -103,7 +103,7 @@ import {
   isScratchProject,
   persist,
   local,
-  writeClipboard,
+  copyTextWithNotice,
   parseTimestampMs,
   formatRelativeTime,
   formatExactTime,
@@ -504,7 +504,7 @@ export function Shell(p: {
     );
     if (shouldSave) {
       persist("font-size-px", clamped);
-      void c.savePrefs?.({ font_size_px: clamped }).catch(() => {});
+      updatePref({ font_size_px: clamped }, "font size");
     }
   }
   onMount(() => {
@@ -550,8 +550,22 @@ export function Shell(p: {
   ];
   function updatePref(
     patch: Partial<NonNullable<ReturnType<NonNullable<Client["preferences"]>>>>,
+    failureLabel = "preferences",
   ) {
-    void c.savePrefs?.(patch).catch(() => {});
+    void c.savePrefs?.(patch).catch((err) => {
+      const detail =
+        err instanceof Error && err.message
+          ? err.message
+          : typeof err === "string" && err.trim()
+            ? err.trim()
+            : "";
+      note(
+        detail
+          ? `Could not save ${failureLabel}. ${detail}`
+          : `Could not save ${failureLabel}.`,
+        7000,
+      );
+    });
   }
 
   const savedThemePref = createMemo<string | null>(() => {
@@ -570,21 +584,21 @@ export function Shell(p: {
   );
   function applyThemePref(next: string | null) {
     if (c.savePrefs) {
-      updatePref({ theme_id: next ?? "" });
+      updatePref({ theme_id: next ?? "" }, "theme preference");
     } else {
       setLocalThemeOverride(next);
     }
   }
   function applyVariantPref(next: ThemeVariantPref | null) {
     if (c.savePrefs) {
-      updatePref({ theme_variant: next ?? "" });
+      updatePref({ theme_variant: next ?? "" }, "theme variant");
     } else {
       setLocalVariantOverride(next);
     }
   }
   function resetThemePrefs() {
     if (c.savePrefs) {
-      updatePref({ theme_id: "", theme_variant: "" });
+      updatePref({ theme_id: "", theme_variant: "" }, "theme preferences");
     } else {
       setLocalThemeOverride(null);
       setLocalVariantOverride(null);
@@ -2773,9 +2787,8 @@ export function Shell(p: {
   async function copySessionId(x?: Session) {
     const sid = rawSessionIdOf(x);
     if (!sid) return;
-    const ok = await writeClipboard(sid);
+    const ok = await copyTextWithNotice(sid, "Could not copy session ID.");
     if (ok) note(`Copied session ID: ${sid}`);
-    else note("Could not copy session ID.");
   }
   function isMarkdownCopyReady(x?: Session): boolean {
     if (!x || x.isDraft) return false;
@@ -2819,15 +2832,16 @@ export function Shell(p: {
       note("Nothing to copy yet.");
       return;
     }
-    const ok = await writeClipboard(markdown);
+    const ok = await copyTextWithNotice(
+      markdown,
+      "Could not copy conversation.",
+    );
     if (ok) {
       note(
         hasOlderUnloaded
           ? "Copied conversation as Markdown (older history not loaded)"
           : "Copied conversation as Markdown",
       );
-    } else {
-      note("Could not copy conversation.");
     }
   }
   async function copyLastCodeBlock(x?: Session) {
@@ -2838,9 +2852,8 @@ export function Shell(p: {
       note("No code block found in this conversation");
       return;
     }
-    const ok = await writeClipboard(code);
+    const ok = await copyTextWithNotice(code, "Could not copy code block.");
     if (ok) note("Copied last code block");
-    else note("Could not copy code block.");
   }
   function collapseAllProjects() {
     const activeGroup = current() ? groupKeyOf(current()!) : "";
@@ -3382,14 +3395,41 @@ export function Shell(p: {
       }
     }
   }
-  let lastReportedDirtyCount = -1;
+  let ackedDirtyCount = -1;
+  let desiredDirtyCount = 0;
+  let dirtySyncInFlight = false;
+  let dirtySyncForce = false;
   let allowUnloadWithoutPrompt = false;
   let quitSaveBtnEl: HTMLButtonElement | undefined;
+  async function flushDirtyBufferCount() {
+    if (dirtySyncInFlight || !c.setDirtyBufferCount) return;
+    dirtySyncInFlight = true;
+    try {
+      while (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount) {
+        const nextCount = desiredDirtyCount;
+        dirtySyncForce = false;
+        try {
+          await c.setDirtyBufferCount(nextCount);
+          ackedDirtyCount = nextCount;
+        } catch {
+          // Leave ackedDirtyCount un-updated so subsequent edits or quit probes retry.
+          break;
+        }
+      }
+    } finally {
+      dirtySyncInFlight = false;
+    }
+  }
+  function scheduleDirtyBufferSync(count: number, force = false) {
+    desiredDirtyCount = count;
+    if (force) dirtySyncForce = true;
+    if (dirtySyncForce || desiredDirtyCount !== ackedDirtyCount) {
+      void flushDirtyBufferCount();
+    }
+  }
   createEffect(() => {
     const count = getAllDirtyBuffers().length;
-    if (count === lastReportedDirtyCount) return;
-    lastReportedDirtyCount = count;
-    void c.setDirtyBufferCount?.(count).catch(() => {});
+    scheduleDirtyBufferSync(count);
   });
   let lastScrolledActiveId = "";
   createEffect(() => {
@@ -3479,7 +3519,9 @@ export function Shell(p: {
     });
     c.onMenuAction?.((action) => {
       if (action === "requestQuit") {
-        if (hasAnyDirtyBuffers()) {
+        const dirtyCount = getAllDirtyBuffers().length;
+        if (hasAnyDirtyBuffers() || dirtyCount > 0) {
+          scheduleDirtyBufferSync(Math.max(dirtyCount, 1), true);
           setQuitError("");
           setQuitPrompt(true);
         } else {
@@ -6018,7 +6060,8 @@ export function Shell(p: {
               label: "Copy Project Path",
               icon: () => <Copy />,
               attrs: { "data-copy-project-path": "" },
-              onSelect: () => void writeClipboard(pth),
+              onSelect: () =>
+                void copyTextWithNotice(pth, "Could not copy project path."),
             });
             return list;
           };
@@ -6062,6 +6105,17 @@ export function Shell(p: {
                 const names = result.failed.map((f) => f.title).join(", ");
                 setQuitError(
                   `Could not save ${names}. Cancel to resolve conflicts or discard changes.`,
+                );
+                return;
+              }
+              if (hasAnyDirtyBuffers()) {
+                const remaining = getAllDirtyBuffers();
+                const names = remaining.map((item) => item.title).join(", ");
+                scheduleDirtyBufferSync(Math.max(remaining.length, 1), true);
+                setQuitError(
+                  names
+                    ? `Unsaved changes remain in ${names}. Save again or cancel to review.`
+                    : "Unsaved changes remain. Save again or cancel to review.",
                 );
                 return;
               }

@@ -6,7 +6,7 @@ mod macos_notifications;
 use pt_core::{Core, CoreOptions, StreamFrame};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{OnceLock, Weak};
 use std::sync::{Arc, Mutex};
@@ -535,8 +535,88 @@ where
     }
 }
 
-fn should_intercept_exit_request(is_quitting: bool, dirty_buffer_count: usize) -> bool {
-    !is_quitting && dirty_buffer_count > 0
+const QUIT_PROBE_FAILSAFE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseRequestAction {
+    AllowClose,
+    HideWindow,
+    RequestRendererQuit,
+}
+
+fn close_request_action(
+    is_macos: bool,
+    is_quitting: bool,
+    has_live_window: bool,
+    dirty_buffer_count: usize,
+) -> CloseRequestAction {
+    if is_quitting {
+        return CloseRequestAction::AllowClose;
+    }
+    if is_macos {
+        return CloseRequestAction::HideWindow;
+    }
+    if has_live_window || dirty_buffer_count > 0 {
+        CloseRequestAction::RequestRendererQuit
+    } else {
+        CloseRequestAction::AllowClose
+    }
+}
+
+fn should_intercept_exit_request(
+    is_quitting: bool,
+    has_live_window: bool,
+    dirty_buffer_count: usize,
+) -> bool {
+    !is_quitting && (has_live_window || dirty_buffer_count > 0)
+}
+
+fn should_force_exit_after_quit_probe(
+    is_quitting: bool,
+    current_probe_gen: u64,
+    expected_probe_gen: u64,
+    dirty_buffer_count: usize,
+    current_sync_seq: u64,
+    sync_seq_before: u64,
+) -> bool {
+    !is_quitting
+        && current_probe_gen == expected_probe_gen
+        && dirty_buffer_count == 0
+        && current_sync_seq == sync_seq_before
+}
+
+fn trigger_renderer_quit_probe<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    core: &Arc<Core>,
+    is_quitting: &Arc<AtomicBool>,
+    quit_probe_gen: &Arc<AtomicU64>,
+) {
+    let dirty_count = core.dirty_buffer_count();
+    let sync_seq_before = core.dirty_buffer_sync_seq();
+    let probe_gen = quit_probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    focus_main_window(app_handle);
+    core.trigger_menu_action("requestQuit");
+
+    if dirty_count == 0 {
+        let app_handle = app_handle.clone();
+        let core = Arc::clone(core);
+        let is_quitting = Arc::clone(is_quitting);
+        let quit_probe_gen = Arc::clone(quit_probe_gen);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(QUIT_PROBE_FAILSAFE_TIMEOUT).await;
+            if should_force_exit_after_quit_probe(
+                is_quitting.load(Ordering::SeqCst),
+                quit_probe_gen.load(Ordering::SeqCst),
+                probe_gen,
+                core.dirty_buffer_count(),
+                core.dirty_buffer_sync_seq(),
+                sync_seq_before,
+            ) {
+                is_quitting.store(true, Ordering::SeqCst);
+                app_handle.exit(0);
+            }
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -558,6 +638,8 @@ fn main() {
     }
     let is_quitting = Arc::new(AtomicBool::new(false));
     let is_quitting_for_setup = Arc::clone(&is_quitting);
+    let quit_probe_gen = Arc::new(AtomicU64::new(0));
+    let quit_probe_gen_for_setup = Arc::clone(&quit_probe_gen);
 
     tauri::Builder::default()
         .menu(build_app_menu)
@@ -665,8 +747,10 @@ fn main() {
             {
                 let win_for_events = window.clone();
                 let state_for_events = Arc::clone(&window_state);
-                #[cfg(target_os = "macos")]
                 let quitting = Arc::clone(&is_quitting_for_setup);
+                let core_for_events = Arc::clone(&core);
+                let app_handle_for_events = app.handle().clone();
+                let quit_probe_gen_for_events = Arc::clone(&quit_probe_gen_for_setup);
                 window.on_window_event(move |event| match event {
                     tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                         state_for_events.update_from_window(&win_for_events);
@@ -678,13 +762,28 @@ fn main() {
                     tauri::WindowEvent::CloseRequested { api, .. } => {
                         state_for_events.update_from_window(&win_for_events);
                         state_for_events.persist();
-                        #[cfg(target_os = "macos")]
-                        if !quitting.load(Ordering::SeqCst) {
-                            api.prevent_close();
-                            let _ = win_for_events.hide();
+                        let dirty_count = core_for_events.dirty_buffer_count();
+                        match close_request_action(
+                            cfg!(target_os = "macos"),
+                            quitting.load(Ordering::SeqCst),
+                            true,
+                            dirty_count,
+                        ) {
+                            CloseRequestAction::AllowClose => {}
+                            CloseRequestAction::HideWindow => {
+                                api.prevent_close();
+                                let _ = win_for_events.hide();
+                            }
+                            CloseRequestAction::RequestRendererQuit => {
+                                api.prevent_close();
+                                trigger_renderer_quit_probe(
+                                    &app_handle_for_events,
+                                    &core_for_events,
+                                    &quitting,
+                                    &quit_probe_gen_for_events,
+                                );
+                            }
                         }
-                        #[cfg(not(target_os = "macos"))]
-                        let _ = api;
                     }
                     _ => {}
                 });
@@ -715,15 +814,27 @@ fn main() {
         .expect("desktop runtime build failed")
         .run(move |app_handle, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {
-                let dirty_count = app_handle
-                    .try_state::<Arc<Core>>()
-                    .map(|core| core.dirty_buffer_count())
+                let has_live_window = app_handle.get_webview_window("main").is_some();
+                let core = app_handle.try_state::<Arc<Core>>().map(|s| Arc::clone(&*s));
+                let dirty_count = core
+                    .as_ref()
+                    .map(|c| c.dirty_buffer_count())
                     .unwrap_or(0);
-                if should_intercept_exit_request(is_quitting.load(Ordering::SeqCst), dirty_count) {
+                if should_intercept_exit_request(
+                    is_quitting.load(Ordering::SeqCst),
+                    has_live_window,
+                    dirty_count,
+                ) {
                     api.prevent_exit();
-                    focus_main_window(app_handle);
-                    if let Some(core) = app_handle.try_state::<Arc<Core>>() {
-                        core.trigger_menu_action("requestQuit");
+                    if let Some(core) = core {
+                        trigger_renderer_quit_probe(
+                            app_handle,
+                            &core,
+                            &is_quitting,
+                            &quit_probe_gen,
+                        );
+                    } else {
+                        focus_main_window(app_handle);
                     }
                 } else {
                     is_quitting.store(true, Ordering::SeqCst);
@@ -1173,12 +1284,106 @@ mod tests {
     }
 
     #[test]
-    fn exit_request_guard_only_intercepts_when_dirty_and_not_quitting() {
-        assert!(!super::should_intercept_exit_request(false, 0));
-        assert!(super::should_intercept_exit_request(false, 1));
-        assert!(super::should_intercept_exit_request(false, 3));
-        assert!(!super::should_intercept_exit_request(true, 1));
-        assert!(!super::should_intercept_exit_request(true, 0));
+    fn exit_request_guard_asks_live_renderer_and_protects_dirty_buffers() {
+        // With a live window, always ask the renderer first so in-flight edits
+        // cannot race async dirty-count IPC.
+        assert!(super::should_intercept_exit_request(false, true, 0));
+        assert!(super::should_intercept_exit_request(false, true, 1));
+        assert!(super::should_intercept_exit_request(false, true, 3));
+        // Without a live window, only intercept if dirty buffers are still recorded.
+        assert!(!super::should_intercept_exit_request(false, false, 0));
+        assert!(super::should_intercept_exit_request(false, false, 1));
+        // Once quit is confirmed, never intercept.
+        assert!(!super::should_intercept_exit_request(true, true, 1));
+        assert!(!super::should_intercept_exit_request(true, true, 0));
+        assert!(!super::should_intercept_exit_request(true, false, 0));
+    }
+
+    #[test]
+    fn non_macos_close_request_intercepts_before_window_destruction() {
+        // Non-macOS must prevent close and ask the renderer while the window is alive,
+        // both when dirty buffers are already known and when an edit may be in flight.
+        assert_eq!(
+            super::close_request_action(false, false, true, 2),
+            super::CloseRequestAction::RequestRendererQuit
+        );
+        assert_eq!(
+            super::close_request_action(false, false, true, 0),
+            super::CloseRequestAction::RequestRendererQuit
+        );
+        assert_eq!(
+            super::close_request_action(false, false, false, 1),
+            super::CloseRequestAction::RequestRendererQuit
+        );
+        assert_eq!(
+            super::close_request_action(false, false, false, 0),
+            super::CloseRequestAction::AllowClose
+        );
+        assert_eq!(
+            super::close_request_action(false, true, true, 2),
+            super::CloseRequestAction::AllowClose
+        );
+
+        // macOS keeps standard hide-on-close until quit is confirmed.
+        assert_eq!(
+            super::close_request_action(true, false, true, 0),
+            super::CloseRequestAction::HideWindow
+        );
+        assert_eq!(
+            super::close_request_action(true, false, true, 2),
+            super::CloseRequestAction::HideWindow
+        );
+        assert_eq!(
+            super::close_request_action(true, true, true, 0),
+            super::CloseRequestAction::AllowClose
+        );
+    }
+
+    #[test]
+    fn quit_probe_failsafe_respects_renderer_ack_and_dirty_state() {
+        // Unresponsive renderer with zero dirty buffers and no sync activity force-exits.
+        assert!(super::should_force_exit_after_quit_probe(false, 4, 4, 0, 10, 10));
+        // Any dirty buffer or renderer sync activity cancels failsafe force-exit.
+        assert!(!super::should_force_exit_after_quit_probe(false, 4, 4, 1, 10, 10));
+        assert!(!super::should_force_exit_after_quit_probe(false, 4, 4, 0, 11, 10));
+        // Already quitting or superseded by a newer probe cancels failsafe force-exit.
+        assert!(!super::should_force_exit_after_quit_probe(true, 4, 4, 0, 10, 10));
+        assert!(!super::should_force_exit_after_quit_probe(false, 5, 4, 0, 10, 10));
+    }
+
+    #[tokio::test]
+    async fn dirty_buffer_sync_seq_advances_on_dirty_count_and_confirm_quit() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-dirty-seq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let options = pt_core::CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            ..Default::default()
+        };
+        let core = pt_core::Core::with_options(options).await.expect("core init");
+        assert_eq!(core.dirty_buffer_count(), 0);
+        let seq0 = core.dirty_buffer_sync_seq();
+
+        let _ = core
+            .rpc(serde_json::json!({ "type": "set_dirty_buffer_count", "count": 2 }))
+            .await;
+        assert_eq!(core.dirty_buffer_count(), 2);
+        let seq1 = core.dirty_buffer_sync_seq();
+        assert!(seq1 > seq0);
+
+        let _ = core
+            .rpc(serde_json::json!({ "type": "confirm_quit" }))
+            .await;
+        assert_eq!(core.dirty_buffer_count(), 0);
+        let seq2 = core.dirty_buffer_sync_seq();
+        assert!(seq2 > seq1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
