@@ -4801,16 +4801,30 @@ input.jj-rev-input,
   overflow: visible;
   animation: floating-composer-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
+.workbench-main.floating:has(.interview-overlay) {
+  max-height: min(68vh, 520px);
+}
 .workbench-main.floating .workbench-bar,
 .workbench-main.floating .thread-wrap,
 .workbench-main.floating .thread,
 .workbench-main.floating .empty-session-landing,
+.workbench-main.floating .overview-popover,
+.workbench-main.floating .todo-bar,
 .workbench-main.floating .foot:not(.compose-bar),
 .workbench-main.floating .compose-draft-bar,
 .workbench-main.floating .stopped-banner,
 .workbench-main.floating .fyi-banner,
 .workbench-main.floating .note {
   display: none;
+}
+.workbench-main.floating .interview-overlay {
+  position: static;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  border-top: 0;
+  border-radius: 0 0 21px 21px;
+  box-shadow: none;
 }
 .workbench-main.floating .chat.is-empty-session .chat-stage {
   justify-content: flex-start;
