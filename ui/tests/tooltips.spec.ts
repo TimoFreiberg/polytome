@@ -188,7 +188,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await expect(p.locator("[data-pt-tooltip]")).toBeVisible({ timeout: 500 });
     await toggleBtn.click();
     await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
-    await expect(toggleBtn).toHaveAttribute("title", "Hide sidebar");
+    await expect(toggleBtn).toHaveAttribute("title", /^Hide sidebar/);
     await expect(toggleBtn).not.toHaveAttribute("data-pt-title-stash", /.+/);
   });
 

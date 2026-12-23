@@ -1967,6 +1967,9 @@ export async function live(): Promise<Live> {
     confirmQuit: async () => {
       await call({ type: "confirm_quit" });
     },
+    hideWindow: async () => {
+      await call({ type: "hide_window" });
+    },
     view: (id) => {
       if (id.startsWith("new:")) {
         const d = drafts().find((x) => x.id === id);

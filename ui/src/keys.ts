@@ -67,7 +67,6 @@ export const BUILTIN_COMMANDS = [
     title: "Close tab or transcript",
     category: "Session",
     defaultKeys: [`${primaryMod}+KeyW`],
-    when: requiresSession,
   },
   { id: "archive", title: "Stop & archive session", category: "Session", defaultKeys: [], when: canArchiveFromKeyboard },
   { id: "restoreArchived", title: "Reopen closed tab or archived session", category: "Session", defaultKeys: [`${primaryMod}+Shift+KeyT`] },

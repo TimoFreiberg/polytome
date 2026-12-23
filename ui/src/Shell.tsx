@@ -80,6 +80,7 @@ import {
   executeCommand,
   dispatchCommandKey,
   dispatchMouseNav,
+  matchCommand,
   isBuiltInCommand,
   isEditableEditingKey,
   isEditableTarget,
@@ -388,6 +389,7 @@ const LEFT_SIDEBAR_MAX = 420;
 const WORKBENCH_MIN_WIDTH = 280;
 const RIGHT_SIDEBAR_MIN_WIDTH = 240;
 const LEFT_SIDEBAR_STORAGE_KEY = "left-sidebar-width";
+const LEFT_SIDEBAR_OPEN_STORAGE_KEY = "left-sidebar-open";
 const HOVER_PREVIEW_DELAY_MS = 450;
 const HOVER_PREVIEW_CLOSE_DELAY_MS = 160;
 const HOVER_PREVIEW_WIDTH = 304;
@@ -469,7 +471,9 @@ export function Shell(p: {
     } | null>(null);
   let autoResumeSeq = 0;
   const [fold, setFold] = createSignal(local<string[]>("fold", [])),
-    [side, toggle] = createSignal(true),
+    [side, setSide] = createSignal(
+      local<boolean>(LEFT_SIDEBAR_OPEN_STORAGE_KEY, true) !== false,
+    ),
     [fontSizePx, setFontSizePx] = createSignal(
       clampFontSizePx(local<number>("font-size-px", DEFAULT_FONT_SIZE_PX)),
     ),
@@ -482,6 +486,14 @@ export function Shell(p: {
       typeof window !== "undefined" &&
         !!window.matchMedia?.("(prefers-color-scheme: light)").matches,
     );
+  function toggle(next: boolean) {
+    setSide(next);
+    persist(LEFT_SIDEBAR_OPEN_STORAGE_KEY, next);
+  }
+  function shortcutTitle(label: string, action: Action): string {
+    const chord = binding(action);
+    return chord ? `${label} (${pretty(chord)})` : label;
+  }
   function applyFontSizePx(next: number, shouldSave = true) {
     const clamped = clampFontSizePx(next);
     setFontSizePx(clamped);
@@ -2339,6 +2351,17 @@ export function Shell(p: {
       }
       return;
     }
+    if (isSettingsModalOpen()) {
+      const matched = matchCommand(e);
+      if (
+        matched &&
+        (matched.id === "zoomIn" ||
+          matched.id === "zoomOut" ||
+          matched.id === "zoomReset")
+      ) {
+        if (dispatchCommandKey(e, commandContext(e))) return;
+      }
+    }
     if (
       e.target instanceof Element &&
       e.target.matches(".settings-tabs [role=tab]") &&
@@ -2390,8 +2413,25 @@ export function Shell(p: {
       return;
     }
   }
+  function isSettingsModalOpen(): boolean {
+    return SETTINGS_TABS.some((t) => t.id === modal());
+  }
   function key(e: KeyboardEvent) {
-    if (e.defaultPrevented || isImeEvent(e) || hasOpenModal()) return;
+    if (e.defaultPrevented || isImeEvent(e)) return;
+    if (hasOpenModal()) {
+      if (isSettingsModalOpen() && !record()) {
+        const matched = matchCommand(e);
+        if (
+          matched &&
+          (matched.id === "zoomIn" ||
+            matched.id === "zoomOut" ||
+            matched.id === "zoomReset")
+        ) {
+          dispatchCommandKey(e, commandContext(e));
+        }
+      }
+      return;
+    }
     if (e.key === "Escape") {
       const hadHoverPreview = !!hoverPreview();
       dismissHoverPreview();
@@ -3276,6 +3316,7 @@ export function Shell(p: {
         data-rename-session
         aria-label="Rename session"
         value={renameDraft()}
+        onFocus={(e) => e.currentTarget.select()}
         onInput={(e) => setRenameDraft(e.currentTarget.value)}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
@@ -3291,7 +3332,7 @@ export function Shell(p: {
           }
         }}
         onBlur={() => {
-          if (renamingId() === x.id) setRenamingId("");
+          if (renamingId() === x.id) void commitRename(x);
         }}
       />
     );
@@ -3369,11 +3410,6 @@ export function Shell(p: {
   });
 
   onMount(() => {
-    const relativeTimeTimer = window.setInterval(
-      () => setRelativeTimeNow(Date.now()),
-      60_000,
-    );
-    onCleanup(() => window.clearInterval(relativeTimeTimer));
     const openPickerEvent = () => dialog("Open project");
     const onUiCommand = (ev: Event) => {
       const detail = (ev as CustomEvent<{ cmd?: string }>).detail;
@@ -3452,10 +3488,12 @@ export function Shell(p: {
         }
         return;
       }
+      const isZoomAction =
+        action === "zoomIn" || action === "zoomOut" || action === "zoomReset";
+      if (isRecordingShortcut()) return;
       if (
-        isRecordingShortcut() ||
-        hasOpenModal() ||
-        Boolean(document.querySelector(".overlay"))
+        (hasOpenModal() || Boolean(document.querySelector(".overlay"))) &&
+        !(isZoomAction && isSettingsModalOpen())
       ) {
         return;
       }
@@ -3525,11 +3563,20 @@ export function Shell(p: {
       },
       closeTab: () => {
         const cur = current();
-        if (!cur) return;
+        if (!cur) {
+          void c.hideWindow?.().catch(() => {});
+          return;
+        }
         if (api?.closeActiveTab()) return;
-        if (cur.isDraft) return;
+        if (cur.isDraft) {
+          void c.hideWindow?.().catch(() => {});
+          return;
+        }
         const dest = destinationFromSession(cur);
-        if (!dest) return;
+        if (!dest) {
+          void c.hideWindow?.().catch(() => {});
+          return;
+        }
         startConversationInProject(dest);
       },
       toggleSidebar: () => {
@@ -3765,7 +3812,10 @@ export function Shell(p: {
         <div class="chrome">
           <button
             data-sidebar-toggle
-            title={side() ? "Hide sidebar" : "Show sidebar"}
+            title={shortcutTitle(
+              side() ? "Hide sidebar" : "Show sidebar",
+              "toggleSidebar",
+            )}
             aria-label={side() ? "Hide sidebar" : "Show sidebar"}
             aria-expanded={side()}
             onClick={() => toggle(!side())}
@@ -3774,7 +3824,7 @@ export function Shell(p: {
           </button>
           <button
             data-nav-back
-            title="Back"
+            title={shortcutTitle("Back", "back")}
             aria-label="Back"
             disabled={!canBack()}
             onClick={() => navigate(-1)}
@@ -3783,7 +3833,7 @@ export function Shell(p: {
           </button>
           <button
             data-nav-forward
-            title="Forward"
+            title={shortcutTitle("Forward", "forward")}
             aria-label="Forward"
             disabled={!canForward()}
             onClick={() => navigate(1)}
@@ -3929,13 +3979,16 @@ export function Shell(p: {
                     >
                     <For each={ACTIVITY_FILTERS}>
                       {(f) => {
-                        const count = () =>
-                          f.id === "all"
-                            ? c.sessions().length
-                            : c
-                                .sessions()
-                                .filter((s) => matchesActivityFilter(s, f.id))
-                                .length;
+                        const count = () => {
+                          const unsnoozed = c
+                            .sessions()
+                            .filter((s) => !isSessionSnoozed(s));
+                          return f.id === "all"
+                            ? unsnoozed.length
+                            : unsnoozed.filter((s) =>
+                                matchesActivityFilter(s, f.id),
+                              ).length;
+                        };
                         const selected = () =>
                           !activityViewActive() && activityFilter() === f.id;
                         return (
@@ -4235,6 +4288,7 @@ export function Shell(p: {
                                   chosen: current()?.id === x.id,
                                   selected: selected().includes(x.id),
                                   pinned: !!x.starred,
+                                  "is-renaming": renamingId() === x.id,
                                 }}
                                 onMouseOver={(e) => {
                                   if ((e.target as Element).closest(".session-pin, .archive")) {
@@ -4332,7 +4386,13 @@ export function Shell(p: {
                                 >
                                   {renderSessionRenameInput(x)}
                                 </Show>
-                                <Show when={!x.isDraft && c.toggleStar}>
+                                <Show
+                                  when={
+                                    renamingId() !== x.id &&
+                                    !x.isDraft &&
+                                    c.toggleStar
+                                  }
+                                >
                                   <button
                                     type="button"
                                     class="session-pin"
@@ -4357,14 +4417,16 @@ export function Shell(p: {
                                     <Pin />
                                   </button>
                                 </Show>
-                                <button
-                                  class="archive"
-                                  disabled={!!pending()}
-                                  title={"Archive " + x.title}
-                                  onClick={() => archive(x)}
-                                >
-                                  <Archive />
-                                </button>
+                                <Show when={renamingId() !== x.id}>
+                                  <button
+                                    class="archive"
+                                    disabled={!!pending()}
+                                    title={"Archive " + x.title}
+                                    onClick={() => archive(x)}
+                                  >
+                                    <Archive />
+                                  </button>
+                                </Show>
                               </div>
                               <Show when={showSessionPinDivider()}>
                                 <div
@@ -4417,6 +4479,7 @@ export function Shell(p: {
                           classList={{
                             chosen: current()?.id === x.id,
                             selected: selected().includes(x.id),
+                            "is-renaming": renamingId() === x.id,
                           }}
                           onMouseOver={(e) => {
                             if ((e.target as Element).closest(".session-unsnooze, .archive")) {
@@ -4472,19 +4535,30 @@ export function Shell(p: {
                           >
                             {renderSessionRenameInput(x)}
                           </Show>
-                          <button
-                            type="button"
-                            class="session-unsnooze"
-                            data-session-unsnooze={x.id}
-                            title={`Unsnooze ${x.title}`}
-                            aria-label={`Unsnooze ${x.title}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              unsnoozeSession(x.id);
-                            }}
-                          >
-                            <Bell />
-                          </button>
+                          <Show when={renamingId() !== x.id}>
+                            <button
+                              type="button"
+                              class="session-unsnooze"
+                              data-session-unsnooze={x.id}
+                              title={`Unsnooze ${x.title}`}
+                              aria-label={`Unsnooze ${x.title}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                unsnoozeSession(x.id);
+                              }}
+                            >
+                              <Bell />
+                            </button>
+                            <button
+                              class="archive"
+                              disabled={!!pending()}
+                              title={"Archive " + x.title}
+                              aria-label={"Archive " + x.title}
+                              onClick={() => archive(x)}
+                            >
+                              <Archive />
+                            </button>
+                          </Show>
                         </div>
                       );
                     }}
@@ -4776,7 +4850,7 @@ export function Shell(p: {
                         <button
                           type="button"
                           data-font-size-dec
-                          title="Decrease font size (⌘-)"
+                          title={shortcutTitle("Decrease font size", "zoomOut")}
                           disabled={fontSizePx() <= MIN_FONT_SIZE_PX}
                           onClick={() => applyFontSizePx(fontSizePx() - 1)}
                         >
@@ -4788,7 +4862,7 @@ export function Shell(p: {
                         <button
                           type="button"
                           data-font-size-inc
-                          title="Increase font size (⌘=)"
+                          title={shortcutTitle("Increase font size", "zoomIn")}
                           disabled={fontSizePx() >= MAX_FONT_SIZE_PX}
                           onClick={() => applyFontSizePx(fontSizePx() + 1)}
                         >
@@ -4798,7 +4872,7 @@ export function Shell(p: {
                           <button
                             type="button"
                             data-font-size-reset
-                            title="Reset font size (⌘0)"
+                            title={shortcutTitle("Reset font size", "zoomReset")}
                             onClick={() => applyFontSizePx(DEFAULT_FONT_SIZE_PX)}
                           >
                             Reset

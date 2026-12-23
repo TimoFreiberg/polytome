@@ -433,6 +433,7 @@ export interface BridgeResponseMap {
   preview_notification_sound: { played: boolean };
   set_dirty_buffer_count: AckResponse;
   confirm_quit: AckResponse;
+  hide_window: { hidden: boolean };
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

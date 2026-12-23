@@ -1932,6 +1932,7 @@ pub enum BridgeRequest {
         count: usize,
     },
     ConfirmQuit,
+    HideWindow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1947,6 +1948,11 @@ pub struct ClearSessionNotificationsResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreviewNotificationSoundResponse {
     pub played: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HideWindowResponse {
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

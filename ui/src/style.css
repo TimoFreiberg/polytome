@@ -716,6 +716,11 @@ small svg.lucide {
 .session:focus-within .archive {
   opacity: 1;
 }
+.session.is-renaming .session-pin,
+.session.is-renaming .archive,
+.session.is-renaming .session-unsnooze {
+  display: none;
+}
 .archive:hover {
   color: var(--error);
 }
@@ -3960,8 +3965,12 @@ article img {
   position: absolute;
   width: 1px;
   height: 1px;
+  padding: 0;
+  margin: -1px;
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* Diff viewer monospace revset & inline line comments (REQ-015) */
@@ -6800,7 +6809,6 @@ input.jj-rev-input,
 .cm-editor .cm-md-table td.md-align-right { text-align: right; }
 
 /* Unified Command Palette (Slice N1) */
-.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .palette-overlay { padding-top: min(11vh, 88px); background: color-mix(in srgb, #000 52%, transparent); }
 .modal.palette { width: min(560px, 94vw); max-height: min(520px, calc(100vh - 32px)); padding: 0; overflow: hidden; display: flex; flex-direction: column; border-radius: var(--panel-radius); border: 1px solid var(--divider); box-shadow: var(--shadow); }
 .palette-head { flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--divider); background: var(--popup); }
@@ -7111,7 +7119,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   z-index: 1;
 }
 .compose .row button.compose-thumb-remove:hover {
-  background: var(--surface-hover, var(--surface));
+  background: color-mix(in srgb, var(--fg) 8%, var(--popup));
   border-color: var(--line-focus);
 }
 .compose .row button.compose-thumb-remove svg.lucide {
@@ -9132,7 +9140,7 @@ button.danger-ghost:hover:not(:disabled) {
 }
 .session-unsnooze {
   position: absolute;
-  right: 4px;
+  right: 30px;
   opacity: 0;
   padding: 5px;
   color: var(--mut);

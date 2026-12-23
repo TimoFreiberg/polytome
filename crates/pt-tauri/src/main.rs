@@ -582,6 +582,16 @@ fn main() {
                     quit_handle.exit(0);
                 }));
             }
+            {
+                let hide_handle = app.handle().clone();
+                options.on_hide_window = Some(Arc::new(move || {
+                    if let Some(win) = hide_handle.get_webview_window("main") {
+                        win.hide().is_ok()
+                    } else {
+                        false
+                    }
+                }));
+            }
             #[cfg(target_os = "macos")]
             let core_slot: Arc<OnceLock<Weak<Core>>> = Arc::new(OnceLock::new());
             #[cfg(target_os = "macos")]

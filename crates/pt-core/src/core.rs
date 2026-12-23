@@ -16,7 +16,7 @@ use pt_bridge::{
     BridgeRequest, CheckLocalPathResponse, ClearSessionNotificationsResponse,
     ConfigureSshHostsResponse,
     CreateOrResumeSessionResponse, DequeueNewestPromptResponse, DequeuedInputPayload,
-    ExportSessionHtmlResponse, FsTarget, GoalControlAction,
+    ExportSessionHtmlResponse, FsTarget, GoalControlAction, HideWindowResponse,
     HistoricalSessionEntry, HostConnectionState, HostSummary, InterrogativeKindTag,
     ListHistoricalSessionsResponse, ListProjectsResponse, LoadOlderHistoryResponse,
     McpControlAction, PartialClientPreferences, PickProjectFolderResponse,
@@ -82,6 +82,7 @@ pub type DesktopNotificationHandler =
     Arc<dyn Fn(DesktopNotificationRequest) -> bool + Send + Sync>;
 pub type ClearSessionNotificationsHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type PreviewNotificationSoundHandler = Arc<dyn Fn(String) -> bool + Send + Sync>;
+pub type HideWindowHandler = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type BadgeCountHandler = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 pub type ConfirmQuitHandler = Arc<dyn Fn() + Send + Sync>;
 
@@ -98,6 +99,7 @@ pub struct CoreOptions {
     pub on_desktop_notification: Option<DesktopNotificationHandler>,
     pub on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
     pub on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
+    pub on_hide_window: Option<HideWindowHandler>,
     pub on_badge_count_change: Option<BadgeCountHandler>,
     pub on_confirm_quit: Option<ConfirmQuitHandler>,
 }
@@ -136,6 +138,7 @@ impl std::fmt::Debug for CoreOptions {
                 "on_preview_notification_sound",
                 &self.on_preview_notification_sound.is_some(),
             )
+            .field("on_hide_window", &self.on_hide_window.is_some())
             .field("on_badge_count_change", &self.on_badge_count_change.is_some())
             .field("on_confirm_quit", &self.on_confirm_quit.is_some())
             .finish()
@@ -155,6 +158,7 @@ impl Default for CoreOptions {
             on_desktop_notification: None,
             on_clear_session_notifications: None,
             on_preview_notification_sound: None,
+            on_hide_window: None,
             on_badge_count_change: None,
             on_confirm_quit: None,
         }
@@ -579,6 +583,7 @@ impl Core {
             on_desktop_notification: options.on_desktop_notification,
             on_clear_session_notifications: options.on_clear_session_notifications,
             on_preview_notification_sound: options.on_preview_notification_sound,
+            on_hide_window: options.on_hide_window,
             on_badge_count_change: options.on_badge_count_change,
             on_confirm_quit: options.on_confirm_quit,
             current_badge_count: AtomicUsize::new(0),
@@ -787,6 +792,7 @@ pub(crate) struct Inner {
     on_desktop_notification: Option<DesktopNotificationHandler>,
     on_clear_session_notifications: Option<ClearSessionNotificationsHandler>,
     on_preview_notification_sound: Option<PreviewNotificationSoundHandler>,
+    on_hide_window: Option<HideWindowHandler>,
     on_badge_count_change: Option<BadgeCountHandler>,
     on_confirm_quit: Option<ConfirmQuitHandler>,
     current_badge_count: AtomicUsize,
@@ -5661,6 +5667,16 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let _ = tokio::task::spawn_blocking(move || handler()).await;
             }
             encode(AckResponse::default())
+        }
+        BridgeRequest::HideWindow => {
+            let hidden = if let Some(handler) = inner.on_hide_window.clone() {
+                tokio::task::spawn_blocking(move || handler())
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            encode(HideWindowResponse { hidden })
         }
     }
 }

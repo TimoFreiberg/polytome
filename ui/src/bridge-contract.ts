@@ -1159,6 +1159,9 @@ export type BridgeRequest =
     }
   | {
       type: "confirm_quit";
+    }
+  | {
+      type: "hide_window";
     };
 
 export type BridgeEvent =
