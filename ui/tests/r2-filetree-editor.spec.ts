@@ -155,6 +155,14 @@ async function setupMock(
       if (req.type === "fs_watch_update" || req.type === "fs_watch_stop") {
         return reply({ ok: true });
       }
+      if (req.type === "get_vcs_status") {
+        return reply({
+          files: [
+            { path: "src/deep/nested/app.ts", status: "modified" },
+            { path: "package.json", status: "added" },
+          ],
+        });
+      }
       if (req.type === "get_vcs_diff") {
         return reply({
           spec_label: "@",

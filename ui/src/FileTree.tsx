@@ -110,10 +110,154 @@ type TreeRow = {
   loading: boolean;
   isWorkspaceRoot?: boolean;
   errorMessage?: string;
+  setSize: number;
+  posInSet: number;
 };
+
+type RawTreeRow = Omit<TreeRow, "setSize" | "posInSet">;
+type FilterSearchEntry = { path: string; kind: "file" | "dir" };
 
 const HIDDEN_VCS_DIRS = new Set([".git", ".jj"]);
 const WORKSPACES_KEY = "__workspaces__";
+const VIRTUAL_THRESHOLD = 160;
+const ROW_HEIGHT = 26;
+const VIRTUAL_OVERSCAN = 12;
+const VCS_REFRESH_DEBOUNCE_MS = 120;
+const FILTER_SEARCH_DEBOUNCE_MS = 80;
+
+function annotateAriaTreeMeta(list: RawTreeRow[]): TreeRow[] {
+  const counts = new Map<string, number>();
+  for (const row of list) {
+    const group = row.parentKey ?? "__root__";
+    counts.set(group, (counts.get(group) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return list.map((row) => {
+    const group = row.parentKey ?? "__root__";
+    const posInSet = (seen.get(group) ?? 0) + 1;
+    seen.set(group, posInSet);
+    return {
+      ...row,
+      setSize: counts.get(group) ?? 1,
+      posInSet,
+    };
+  });
+}
+
+function buildFilteredTreeRows(
+  matches: FilterSearchEntry[],
+  collapsed: Record<string, boolean>,
+): TreeRow[] {
+  type FilterNode = {
+    key: string;
+    label: string;
+    relPath: string;
+    kind: "group" | "dir" | "file";
+    isWorkspaceRoot?: boolean;
+    children: Map<string, FilterNode>;
+  };
+
+  const roots = new Map<string, FilterNode>();
+  let workspacesGroup: FilterNode | null = null;
+
+  const ensureChild = (
+    parentMap: Map<string, FilterNode>,
+    key: string,
+    label: string,
+    relPath: string,
+    kind: "group" | "dir" | "file",
+    isWorkspaceRoot?: boolean,
+  ): FilterNode => {
+    const existing = parentMap.get(key);
+    if (existing) {
+      if (kind === "dir" && existing.kind === "file") existing.kind = "dir";
+      return existing;
+    }
+    const created: FilterNode = {
+      key,
+      label,
+      relPath,
+      kind,
+      isWorkspaceRoot,
+      children: new Map(),
+    };
+    parentMap.set(key, created);
+    return created;
+  };
+
+  for (const item of matches) {
+    const clean = item.path.replace(/^(\.\/|\/)+/, "").replace(/\/+$/, "");
+    if (!clean) continue;
+    const parts = clean.split("/").filter(Boolean);
+    if (!parts.length || parts.some((seg) => HIDDEN_VCS_DIRS.has(seg))) continue;
+
+    if (parts[0] === ".workspaces") {
+      if (!workspacesGroup) {
+        workspacesGroup = {
+          key: WORKSPACES_KEY,
+          label: "Workspaces",
+          relPath: ".workspaces",
+          kind: "group",
+          children: new Map(),
+        };
+      }
+      let curMap = workspacesGroup.children;
+      for (let i = 1; i < parts.length; i += 1) {
+        const rel = parts.slice(0, i + 1).join("/");
+        const isLast = i === parts.length - 1;
+        const nodeKind: "dir" | "file" = isLast ? item.kind : "dir";
+        const node = ensureChild(curMap, rel, parts[i], rel, nodeKind, i === 1);
+        curMap = node.children;
+      }
+      continue;
+    }
+
+    let curMap = roots;
+    for (let i = 0; i < parts.length; i += 1) {
+      const rel = parts.slice(0, i + 1).join("/");
+      const isLast = i === parts.length - 1;
+      const nodeKind: "dir" | "file" = isLast ? item.kind : "dir";
+      const node = ensureChild(curMap, rel, parts[i], rel, nodeKind);
+      curMap = node.children;
+    }
+  }
+
+  const sortNodes = (map: Map<string, FilterNode>): FilterNode[] =>
+    Array.from(map.values()).sort((a, b) => {
+      const aDir = a.kind === "dir" || a.kind === "group" ? 0 : 1;
+      const bDir = b.kind === "dir" || b.kind === "group" ? 0 : 1;
+      if (aDir !== bDir) return aDir - bDir;
+      return a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+    });
+
+  const out: RawTreeRow[] = [];
+  const walk = (nodes: FilterNode[], depth: number, parentKey: string | null) => {
+    for (const node of nodes) {
+      const expandable = node.kind === "dir" || node.kind === "group";
+      const isOpen = expandable && !collapsed[node.key];
+      out.push({
+        key: node.key,
+        label: node.label,
+        relPath: node.relPath,
+        kind: node.kind,
+        depth,
+        parentKey,
+        expanded: isOpen,
+        loading: false,
+        isWorkspaceRoot: node.isWorkspaceRoot,
+      });
+      if (isOpen && node.children.size > 0) {
+        walk(sortNodes(node.children), depth + 1, node.key);
+      }
+    }
+  };
+
+  walk(sortNodes(roots), 0, null);
+  if (workspacesGroup && workspacesGroup.children.size > 0) {
+    walk([workspacesGroup], 0, null);
+  }
+  return annotateAriaTreeMeta(out);
+}
 
 function formatFolderError(raw: string): string {
   const lower = raw.toLowerCase();
@@ -132,8 +276,10 @@ function formatActionError(action: string, err: unknown): string {
 
 const savedTreeState = new Map<
   string,
-  { expanded: Record<string, boolean>; selectedKey: string | null }
+  { expanded: Record<string, boolean>; selectedKey: string | null; scrollTop: number }
 >();
+
+const vcsStatusCache = new Map<string, Record<string, VcsBadgeCode>>();
 
 export function FileTree(p: {
   client: Live;
@@ -149,7 +295,8 @@ export function FileTree(p: {
       : { session_key: p.view.session_key };
     return { sig: `${p.view.session_key}\0${hostId}\0${projectRoot}`, hostId, projectRoot, target };
   };
-  const initialSaved = savedTreeState.get(getTargetInfo().sig);
+  const initialSig = getTargetInfo().sig;
+  const initialSaved = savedTreeState.get(initialSig);
   const [entriesByDir, setEntriesByDir] = createSignal<Record<string, FsEntry[]>>({});
   const [expanded, setExpanded] = createSignal<Record<string, boolean>>(
     initialSaved ? { ...initialSaved.expanded } : { [WORKSPACES_KEY]: true },
@@ -159,6 +306,8 @@ export function FileTree(p: {
   const [selectedKey, setSelectedKey] = createSignal<string | null>(
     initialSaved?.selectedKey ?? null,
   );
+  const [scrollTop, setScrollTop] = createSignal<number>(initialSaved?.scrollTop ?? 0);
+  const [viewportHeight, setViewportHeight] = createSignal<number>(420);
   const [hasWorkspaces, setHasWorkspaces] = createSignal(false);
   const [remoteUnsupported, setRemoteUnsupported] = createSignal(false);
   const [rootError, setRootError] = createSignal("");
@@ -167,7 +316,14 @@ export function FileTree(p: {
   const [watchPaused, setWatchPaused] = createSignal(false);
   const [watchRetrySeq, setWatchRetrySeq] = createSignal(0);
   const [filterQuery, setFilterQuery] = createSignal("");
-  const [vcsStatusByPath, setVcsStatusByPath] = createSignal<Record<string, VcsBadgeCode>>({});
+  const [filterStatus, setFilterStatus] = createSignal<"idle" | "searching" | "ready" | "error">("idle");
+  const [filterError, setFilterError] = createSignal("");
+  const [filterResults, setFilterResults] = createSignal<FilterSearchEntry[] | null>(null);
+  const [filterCollapsed, setFilterCollapsed] = createSignal<Record<string, boolean>>({});
+  const [filterRetrySeq, setFilterRetrySeq] = createSignal(0);
+  const [vcsStatusByPath, setVcsStatusByPath] = createSignal<Record<string, VcsBadgeCode>>(
+    vcsStatusCache.get(initialSig) ?? {},
+  );
   const [ctxMenu, setCtxMenu] = createSignal<{
     x: number;
     y: number;
@@ -179,9 +335,48 @@ export function FileTree(p: {
   let filterInputEl: HTMLInputElement | undefined;
   let loadSeq = 0;
   let vcsSeq = 0;
+  let filterSeq = 0;
+  let vcsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let vcsInFlight = false;
+  let vcsPending = false;
+  let pendingRestoreScrollTop: number | null = initialSaved?.scrollTop ?? null;
 
   const targetSig = createMemo(getTargetInfo);
   const isRemote = () => targetSig().hostId !== "local";
+
+  function clearVcsRefreshTimer() {
+    if (vcsRefreshTimer !== null) {
+      clearTimeout(vcsRefreshTimer);
+      vcsRefreshTimer = null;
+    }
+  }
+
+  onCleanup(() => {
+    clearVcsRefreshTimer();
+  });
+
+  function persistTreeState(nextScrollTop?: number) {
+    const sig = untrack(() => targetSig().sig);
+    const existing = savedTreeState.get(sig);
+    savedTreeState.set(sig, {
+      expanded: untrack(() => expanded()),
+      selectedKey: untrack(() => selectedKey()),
+      scrollTop: nextScrollTop ?? existing?.scrollTop ?? untrack(() => scrollTop()),
+    });
+  }
+
+  function restoreSavedScrollTop(targetScroll: number, seq: number) {
+    if (targetScroll <= 0) {
+      pendingRestoreScrollTop = null;
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (seq !== loadSeq || !treeEl) return;
+      treeEl.scrollTop = targetScroll;
+      setScrollTop(treeEl.scrollTop);
+      pendingRestoreScrollTop = null;
+    });
+  }
 
   function absPathFor(relPath: string): string {
     const root = targetSig().projectRoot.replace(/\/+$/, "");
@@ -270,20 +465,21 @@ export function FileTree(p: {
   }
 
   async function fetchVcsStatus() {
+    const info = untrack(targetSig);
     if (p.client.isDraft(p.view.session_key) || remoteUnsupported()) {
+      vcsStatusCache.delete(info.sig);
       setVcsStatusByPath({});
       return;
     }
     const seq = ++vcsSeq;
     try {
-      const doc = await p.client.call({
-        type: "get_vcs_diff",
+      const res = await p.client.call({
+        type: "get_vcs_status",
         session_key: p.view.session_key,
-        spec: { kind: "working_copy" },
       });
       if (seq !== vcsSeq) return;
       const next: Record<string, VcsBadgeCode> = {};
-      for (const f of doc.files ?? []) {
+      for (const f of res?.files ?? []) {
         const rawStatus = String(f.status ?? "").toLowerCase();
         const code: VcsBadgeCode =
           rawStatus === "added"
@@ -295,15 +491,40 @@ export function FileTree(p: {
                 : "M";
         if (f.path) next[f.path] = code;
       }
+      vcsStatusCache.set(info.sig, next);
       setVcsStatusByPath(next);
     } catch {
       if (seq === vcsSeq) setVcsStatusByPath({});
     }
   }
 
+  function runCoalescedVcsRefresh() {
+    if (vcsInFlight) {
+      vcsPending = true;
+      return;
+    }
+    vcsInFlight = true;
+    void fetchVcsStatus().finally(() => {
+      vcsInFlight = false;
+      if (vcsPending) {
+        vcsPending = false;
+        runCoalescedVcsRefresh();
+      }
+    });
+  }
+
+  function scheduleVcsStatusRefresh(delayMs = VCS_REFRESH_DEBOUNCE_MS) {
+    clearVcsRefreshTimer();
+    vcsRefreshTimer = setTimeout(() => {
+      vcsRefreshTimer = null;
+      runCoalescedVcsRefresh();
+    }, delayMs);
+  }
+
   async function loadRoot(preserveExpanded = false) {
     const seq = ++loadSeq;
-    const saved = savedTreeState.get(targetSig().sig);
+    const sig = targetSig().sig;
+    const saved = savedTreeState.get(sig);
     const nextExpanded = preserveExpanded
       ? untrack(() => expanded())
       : saved
@@ -315,21 +536,37 @@ export function FileTree(p: {
     setLoadingDirs({});
     setDirErrors({});
     if (!preserveExpanded) {
+      clearVcsRefreshTimer();
+      vcsPending = false;
       setEntriesByDir({});
       setExpanded(nextExpanded);
       setSelectedKey(saved?.selectedKey ?? null);
       setHasWorkspaces(false);
+      const cachedVcs = vcsStatusCache.get(sig);
+      setVcsStatusByPath(cachedVcs ? { ...cachedVcs } : {});
+      pendingRestoreScrollTop = saved?.scrollTop ?? 0;
+      setScrollTop(saved?.scrollTop ?? 0);
     }
-    void fetchVcsStatus();
+    runCoalescedVcsRefresh();
     const rootEntries = await fetchDir("", seq);
     if (seq !== loadSeq || !rootEntries) return;
     const wsDir = rootEntries.find((e) => e.name === ".workspaces" && e.kind === "dir");
     setHasWorkspaces(!!wsDir);
+    const subLoads: Promise<unknown>[] = [];
     if (wsDir && nextExpanded[WORKSPACES_KEY] !== false) {
-      await fetchDir(".workspaces", seq);
+      subLoads.push(fetchDir(".workspaces", seq));
     }
     for (const [key, isOpen] of Object.entries(nextExpanded)) {
-      if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces") void fetchDir(key, seq);
+      if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces") {
+        subLoads.push(fetchDir(key, seq));
+      }
+    }
+    if (subLoads.length > 0) {
+      await Promise.all(subLoads);
+    }
+    if (seq !== loadSeq) return;
+    if (!preserveExpanded && pendingRestoreScrollTop !== null) {
+      restoreSavedScrollTop(pendingRestoreScrollTop, seq);
     }
   }
 
@@ -364,14 +601,97 @@ export function FileTree(p: {
 
   createEffect(() => {
     const sig = targetSig().sig;
-    savedTreeState.set(sig, { expanded: expanded(), selectedKey: selectedKey() });
+    const exp = expanded();
+    const sel = selectedKey();
+    const prev = savedTreeState.get(sig);
+    savedTreeState.set(sig, {
+      expanded: exp,
+      selectedKey: sel,
+      scrollTop: prev?.scrollTop ?? untrack(() => scrollTop()),
+    });
+  });
+
+  createEffect(() => {
+    const q = filterQuery().trim();
+    const info = targetSig();
+    const unsupported = remoteUnsupported();
+    filterRetrySeq();
+
+    if (!q) {
+      filterSeq += 1;
+      setFilterStatus("idle");
+      setFilterError("");
+      setFilterResults(null);
+      setFilterCollapsed({});
+      return;
+    }
+
+    if (unsupported || !info.projectRoot) {
+      filterSeq += 1;
+      setFilterStatus("ready");
+      setFilterError("");
+      setFilterResults(null);
+      return;
+    }
+
+    const seq = ++filterSeq;
+    setFilterStatus("searching");
+    setFilterError("");
+    setFilterResults(null);
+    setFilterCollapsed({});
+
+    const timer = setTimeout(() => {
+      const req = p.client.isDraft(p.view.session_key)
+        ? p.client.call({
+            type: "search_project_files",
+            host_id: info.hostId,
+            project_path: info.projectRoot,
+            query: q,
+            limit: 200,
+          })
+        : p.client.call({
+            type: "search_session_files",
+            session_key: p.view.session_key,
+            query: q,
+            limit: 200,
+          });
+      void req
+        .then((res) => {
+          if (seq !== filterSeq) return;
+          if (!Array.isArray(res?.entries)) {
+            setFilterResults(null);
+            setFilterStatus("ready");
+            return;
+          }
+          const matches: FilterSearchEntry[] = [];
+          for (const entry of res.entries) {
+            if (entry.kind !== "file" && entry.kind !== "dir") continue;
+            const clean = entry.path.replace(/^(\.\/|\/)+/, "").replace(/\/+$/, "");
+            if (!clean) continue;
+            const segs = clean.split("/");
+            if (segs.some((s) => HIDDEN_VCS_DIRS.has(s))) continue;
+            matches.push({ path: clean, kind: entry.kind });
+          }
+          setFilterResults(matches);
+          setFilterStatus("ready");
+        })
+        .catch((err) => {
+          if (seq !== filterSeq) return;
+          setFilterError(formatActionError("Couldn't search files", err));
+          setFilterResults([]);
+          setFilterStatus("error");
+        });
+    }, FILTER_SEARCH_DEBOUNCE_MS);
+
+    onCleanup(() => {
+      clearTimeout(timer);
+    });
   });
 
   async function refreshWatchedDir(dir: string) {
     const seq = loadSeq;
     const entries = await fetchDir(dir, seq);
     if (seq !== loadSeq || !entries) return;
-    void fetchVcsStatus();
     if (dir === "") {
       const wsDir = entries.find((e) => e.name === ".workspaces" && e.kind === "dir");
       setHasWorkspaces(!!wsDir);
@@ -405,6 +725,7 @@ export function FileTree(p: {
             if (exp[rel]) dirs.add(rel);
           }
           for (const dir of dirs) void refreshWatchedDir(dir);
+          if (dirs.size > 0 || ev.paths.length > 0) scheduleVcsStatusRefresh();
         });
       })
       .catch((err) => {
@@ -443,8 +764,19 @@ export function FileTree(p: {
   });
 
   const rows = createMemo<TreeRow[]>(() => {
+    const q = filterQuery().trim().toLowerCase();
+    const remoteMatches = filterResults();
+    if (q) {
+      if (filterStatus() === "searching" || filterStatus() === "error") {
+        return [];
+      }
+      if (remoteMatches !== null) {
+        return buildFilteredTreeRows(remoteMatches, filterCollapsed());
+      }
+    }
+
     const map = entriesByDir(), exp = expanded(), loading = loadingDirs(), errors = dirErrors();
-    const out: TreeRow[] = [];
+    const out: RawTreeRow[] = [];
     const pushDirError = (dirPath: string, depth: number, parentKey: string) => {
       const msg = errors[dirPath];
       if (!msg || loading[dirPath]) return false;
@@ -493,10 +825,9 @@ export function FileTree(p: {
       }
     }
 
-    const q = filterQuery().trim().toLowerCase();
-    if (!q) return out;
+    if (!q) return annotateAriaTreeMeta(out);
 
-    const byKey = new Map<string, TreeRow>();
+    const byKey = new Map<string, RawTreeRow>();
     for (const r of out) byKey.set(r.key, r);
     const keep = new Set<string>();
     for (const r of out) {
@@ -510,22 +841,144 @@ export function FileTree(p: {
         }
       }
     }
-    return out.filter((r) => keep.has(r.key));
+    return annotateAriaTreeMeta(out.filter((r) => keep.has(r.key)));
+  });
+
+  const isVirtualized = createMemo(() => rows().length > VIRTUAL_THRESHOLD);
+
+  const virtualWindow = createMemo(() => {
+    const list = rows();
+    if (list.length <= VIRTUAL_THRESHOLD) {
+      return { start: 0, end: list.length, topPad: 0, bottomPad: 0, slice: list };
+    }
+    const top = Math.max(0, scrollTop());
+    const vh = Math.max(ROW_HEIGHT, viewportHeight());
+    const start = Math.max(0, Math.floor(top / ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+    const visibleCount = Math.ceil(vh / ROW_HEIGHT);
+    const end = Math.min(list.length, start + visibleCount + VIRTUAL_OVERSCAN * 2);
+    return {
+      start,
+      end,
+      topPad: start * ROW_HEIGHT,
+      bottomPad: Math.max(0, (list.length - end) * ROW_HEIGHT),
+      slice: list.slice(start, end),
+    };
+  });
+
+  const stickyAncestors = createMemo<TreeRow[]>(() => {
+    const top = scrollTop();
+    if (top <= 4) return [];
+    const list = rows();
+    if (!list.length) return [];
+
+    let topIdx = Math.min(list.length - 1, Math.max(0, Math.floor(top / ROW_HEIGHT)));
+    if (!isVirtualized() && treeEl) {
+      const rowEls = treeEl.querySelectorAll<HTMLElement>("[data-tree-key]");
+      for (let i = 0; i < rowEls.length; i += 1) {
+        const el = rowEls[i];
+        if (el.offsetTop + el.offsetHeight > top + 2) {
+          const key = el.getAttribute("data-tree-key");
+          const found = key ? list.findIndex((r) => r.key === key) : -1;
+          if (found >= 0) topIdx = found;
+          break;
+        }
+      }
+    }
+
+    const topRow = list[topIdx];
+    if (!topRow || !topRow.parentKey) return [];
+    const byKey = new Map<string, TreeRow>();
+    for (const r of list) byKey.set(r.key, r);
+    const chain: TreeRow[] = [];
+    let cur: string | null = topRow.parentKey;
+    while (cur) {
+      const parent = byKey.get(cur);
+      if (!parent) break;
+      chain.push(parent);
+      cur = parent.parentKey;
+    }
+    chain.reverse();
+    return chain;
+  });
+
+  createEffect(() => {
+    const el = treeEl;
+    if (!el) return;
+    setViewportHeight(el.clientHeight || 420);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+    });
+    ro.observe(el);
+    onCleanup(() => ro.disconnect());
   });
 
   function collapseAll() {
+    if (filterQuery().trim() && filterResults() !== null) {
+      const next: Record<string, boolean> = {};
+      for (const r of rows()) {
+        if (r.kind === "dir" || r.kind === "group") next[r.key] = true;
+      }
+      setFilterCollapsed(next);
+      return;
+    }
     setExpanded({});
   }
 
   function selectRow(key: string) {
     setSelectedKey(key);
+    if (isVirtualized() && treeEl) {
+      const idx = rows().findIndex((r) => r.key === key);
+      if (idx >= 0) {
+        const rowTop = idx * ROW_HEIGHT;
+        const rowBottom = rowTop + ROW_HEIGHT;
+        const viewTop = treeEl.scrollTop;
+        const viewBottom = viewTop + (treeEl.clientHeight || viewportHeight());
+        if (rowTop < viewTop) {
+          treeEl.scrollTop = rowTop;
+          setScrollTop(treeEl.scrollTop);
+          persistTreeState(treeEl.scrollTop);
+        } else if (rowBottom > viewBottom) {
+          treeEl.scrollTop = Math.max(0, rowBottom - (treeEl.clientHeight || viewportHeight()));
+          setScrollTop(treeEl.scrollTop);
+          persistTreeState(treeEl.scrollTop);
+        }
+      }
+      return;
+    }
     requestAnimationFrame(() => {
       treeEl?.querySelector<HTMLElement>(`[data-tree-key="${CSS.escape(key)}"]`)
         ?.scrollIntoView({ block: "nearest", inline: "nearest" });
     });
   }
 
+  function scrollToRow(key: string) {
+    setSelectedKey(key);
+    treeEl?.focus({ preventScroll: true });
+    if (isVirtualized() && treeEl) {
+      const idx = rows().findIndex((r) => r.key === key);
+      if (idx >= 0) {
+        treeEl.scrollTop = idx * ROW_HEIGHT;
+        setScrollTop(treeEl.scrollTop);
+        persistTreeState(treeEl.scrollTop);
+      }
+      return;
+    }
+    requestAnimationFrame(() => {
+      const el = treeEl?.querySelector<HTMLElement>(`[data-tree-key="${CSS.escape(key)}"]`);
+      if (el && treeEl) {
+        treeEl.scrollTop = Math.max(0, el.offsetTop - 4);
+        setScrollTop(treeEl.scrollTop);
+        persistTreeState(treeEl.scrollTop);
+      }
+    });
+  }
+
   function setDirExpanded(row: TreeRow, open: boolean) {
+    if (filterQuery().trim() && filterResults() !== null) {
+      setFilterCollapsed((prev) => ({ ...prev, [row.key]: !open }));
+      return;
+    }
     setExpanded((prev) => ({ ...prev, [row.key]: open }));
     if (open) {
       const dir = row.kind === "group" ? ".workspaces" : row.relPath;
@@ -669,20 +1122,102 @@ export function FileTree(p: {
               </button>
             </div>
           </Show>
-          <div class="file-tree scroll" ref={treeEl} role="tree" tabIndex={0} aria-label="Project files" data-file-tree onKeyDown={onTreeKeyDown}>
+          <Show when={stickyAncestors().length > 0}>
+            <div
+              class="ft-sticky-ancestors"
+              data-ft-sticky-ancestors
+              role="navigation"
+              aria-label="Current folder path"
+            >
+              <For each={stickyAncestors()}>
+                {(anc, i) => (
+                  <>
+                    <Show when={i() > 0}>
+                      <span class="ft-sticky-sep" aria-hidden="true">/</span>
+                    </Show>
+                    <button
+                      type="button"
+                      class="ft-sticky-crumb truncate"
+                      data-ft-sticky-crumb={anc.relPath}
+                      title={anc.relPath}
+                      onClick={() => scrollToRow(anc.key)}
+                    >
+                      {anc.label}
+                    </button>
+                  </>
+                )}
+              </For>
+            </div>
+          </Show>
+          <div
+            class="file-tree scroll"
+            ref={treeEl}
+            role="tree"
+            tabIndex={0}
+            aria-label="Project files"
+            data-file-tree
+            data-ft-virtualized={isVirtualized() ? "true" : undefined}
+            data-ft-total-rows={rows().length}
+            onKeyDown={onTreeKeyDown}
+            onScroll={(e) => {
+              const nextTop = e.currentTarget.scrollTop;
+              setScrollTop(nextTop);
+              if (pendingRestoreScrollTop === null) {
+                persistTreeState(nextTop);
+              }
+            }}
+          >
             <Show
               when={rows().length > 0}
               fallback={
-                <p class="muted fs-notice">
-                  {loadingDirs()[""]
-                    ? "Loading files…"
-                    : filterQuery().trim()
-                      ? "No matching files"
-                      : "No files"}
-                </p>
+                <Show
+                  when={!loadingDirs()[""]}
+                  fallback={<p class="muted fs-notice">Loading files…</p>}
+                >
+                  <Show
+                    when={filterQuery().trim().length > 0}
+                    fallback={<p class="muted fs-notice">No files</p>}
+                  >
+                    <Show
+                      when={filterStatus() !== "searching"}
+                      fallback={
+                        <p class="muted fs-notice" data-ft-filter-status="searching">
+                          Searching files…
+                        </p>
+                      }
+                    >
+                      <Show
+                        when={filterStatus() !== "error"}
+                        fallback={
+                          <div class="fs-notice" data-ft-filter-status="error">
+                            <p class="error">{filterError()}</p>
+                            <button
+                              type="button"
+                              data-ft-filter-retry
+                              onClick={() => setFilterRetrySeq((n) => n + 1)}
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        }
+                      >
+                        <p class="muted fs-notice" data-ft-filter-status="empty">
+                          No matching files
+                        </p>
+                      </Show>
+                    </Show>
+                  </Show>
+                </Show>
               }
             >
-              <For each={rows()}>
+              <Show when={virtualWindow().topPad > 0}>
+                <div
+                  style={{ height: `${virtualWindow().topPad}px` }}
+                  aria-hidden="true"
+                  data-ft-spacer-top
+                />
+              </Show>
+              <For each={virtualWindow().slice}>
                 {(row) => {
                   const isSelected = () => selectedKey() === row.key;
                   const isExpandable = row.kind === "dir" || row.kind === "group";
@@ -707,6 +1242,8 @@ export function FileTree(p: {
                           classList={{ selected: isSelected() }}
                           role="treeitem"
                           aria-level={row.depth + 1}
+                          aria-setsize={row.setSize}
+                          aria-posinset={row.posInSet}
                           aria-selected={isSelected()}
                           data-tree-key={row.key}
                           data-tree-kind="error"
@@ -747,6 +1284,8 @@ export function FileTree(p: {
                         classList={{ selected: isSelected(), "ft-group": row.kind === "group", "ft-dir": row.kind === "dir" }}
                         role="treeitem"
                         aria-level={row.depth + 1}
+                        aria-setsize={row.setSize}
+                        aria-posinset={row.posInSet}
                         aria-selected={isSelected()}
                         aria-expanded={isExpandable ? row.expanded : undefined}
                         data-tree-key={row.key}
@@ -848,6 +1387,13 @@ export function FileTree(p: {
                   );
                 }}
               </For>
+              <Show when={virtualWindow().bottomPad > 0}>
+                <div
+                  style={{ height: `${virtualWindow().bottomPad}px` }}
+                  aria-hidden="true"
+                  data-ft-spacer-bottom
+                />
+              </Show>
             </Show>
           </div>
         </Show>

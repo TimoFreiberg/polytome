@@ -38,11 +38,12 @@ use pt_client::{
     SessionSubscriber, SessionSubscriberConfig, ZeroizingToken,
 };
 use pt_fleet::{
-    expand_tilde_local, get_vcs_diff_in_workspace, host_fs_for_host, inspect_local_daemon_presence,
-    vcs_file_lines_in_workspace, job_is_active, plural, query_live_archive_risk,
-    resolve_polytoken_config_root, terminate_and_verify_daemon, ArchiveDecision, DiscoveredSession,
-    FleetError, HostDaemonPresence, HostFsError, LocalHostProvider, LocalTunnel, SessionRecord,
-    SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
+    expand_tilde_local, get_vcs_diff_in_workspace, get_vcs_status_in_workspace, host_fs_for_host,
+    inspect_local_daemon_presence, vcs_file_lines_in_workspace, job_is_active, plural,
+    query_live_archive_risk, resolve_polytoken_config_root, terminate_and_verify_daemon,
+    ArchiveDecision, DiscoveredSession, FleetError, HostDaemonPresence, HostFsError,
+    LocalHostProvider, LocalTunnel, SessionRecord, SshDiscoveredSession, SshHostProvider,
+    SshRunner, SystemSshRunner,
 };
 use pt_wire::{DaemonEvent, InterrogativeType, PromptImagePart, PublicHistoryBodyV1, SyncSummaryV1};
 use serde::Serialize;
@@ -5134,6 +5135,25 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 pt_fleet::list_vcs_workspaces(path).await
             };
             encode(names.map_err(fleet_error_to_rpc)?)
+        }
+        BridgeRequest::GetVcsStatus {
+            session_key,
+            workspace,
+        } => {
+            let runtime = current_runtime(inner, &session_key).await?;
+            let response = if let Some(alias) = &runtime.ssh_alias {
+                let config = ssh_config(inner, alias).await?;
+                let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
+                provider
+                    .vcs_status(&runtime.summary.project_path, workspace.as_deref())
+                    .await
+                    .map_err(fleet_error_to_rpc)?
+            } else {
+                get_vcs_status_in_workspace(&runtime.summary.project_path, workspace.as_deref())
+                    .await
+                    .map_err(fleet_error_to_rpc)?
+            };
+            encode(response)
         }
         BridgeRequest::GetVcsDiff {
             session_key,

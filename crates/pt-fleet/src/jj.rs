@@ -1,7 +1,7 @@
 //! Safe `jj diff --git` execution and deterministic unified-diff parsing.
 use pt_bridge::{
     DiffFileStatus, DiffLineKind, VcsCommitSummary, VcsDiffDocument, VcsDiffFile, VcsDiffHunk,
-    VcsDiffLine, VcsDiffSide, VcsDiffSpec,
+    VcsDiffLine, VcsDiffSide, VcsDiffSpec, VcsFileStatus, VcsStatusEntry, VcsStatusResponse,
 };
 use crate::vcs::{Repo,validate_operand};
 use std::path::{Path,PathBuf};
@@ -683,6 +683,51 @@ async fn unique(repo: &Repo<'_>, op: &str, rev: &str) -> Result<Option<String>, 
     Ok(ids.next().filter(|_| ids.next().is_none()).map(str::to_owned))
 }
 
+#[derive(serde::Deserialize)]
+struct JjStatusRecord {
+    status: String,
+    path: String,
+}
+
+pub(crate) fn parse_jj_status_json(raw: &str) -> Vec<VcsStatusEntry> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<JjStatusRecord>(trimmed) else {
+            continue;
+        };
+        if rec.path.is_empty() || rec.path == ".jj" || rec.path.starts_with(".jj/") {
+            continue;
+        }
+        let status = match rec.status.to_ascii_lowercase().as_str() {
+            "added" => VcsFileStatus::Added,
+            "removed" | "deleted" => VcsFileStatus::Deleted,
+            "renamed" => VcsFileStatus::Renamed,
+            "copied" => VcsFileStatus::Copied,
+            "untracked" => VcsFileStatus::Untracked,
+            _ => VcsFileStatus::Modified,
+        };
+        entries.push(VcsStatusEntry {
+            path: rec.path,
+            status,
+        });
+    }
+    entries
+}
+
+pub(crate) async fn status(repo: &Repo<'_>) -> Result<VcsStatusResponse, FleetError> {
+    const TEMPLATE: &str = r#"diff.files().map(|e| "{\"status\":" ++ json(e.status()) ++ ",\"path\":" ++ json(e.path().display()) ++ "}\n").join("")"#;
+    let raw = repo
+        .jj(None, &["log", "--no-graph", "-r", "@", "-T", TEMPLATE])
+        .await?;
+    Ok(VcsStatusResponse {
+        files: parse_jj_status_json(&raw),
+    })
+}
+
 pub(crate) async fn diff(
     repo: &Repo<'_>,
     spec: &VcsDiffSpec,
@@ -1036,5 +1081,44 @@ index 4444444..5555555
 
         // short_commit_id must never panic on multibyte UTF-8 boundaries.
         assert_eq!(short_commit_id("日本語テスト🚀a余"), "日本語テスト🚀a");
+    }
+
+    #[test]
+    fn parse_jj_status_json_maps_all_statuses_and_skips_invalid_lines() {
+        let raw = concat!(
+            "{\"status\":\"added\",\"path\":\"src/new.rs\"}\n",
+            "{\"status\":\"modified\",\"path\":\"src/lib.rs\"}\n",
+            "{\"status\":\"removed\",\"path\":\"src/old.rs\"}\n",
+            "{\"status\":\"renamed\",\"path\":\"src/moved.rs\"}\n",
+            "{\"status\":\"copied\",\"path\":\"src/copy.rs\"}\n",
+            "{\"status\":\"added\",\"path\":\".jj/internal\"}\n",
+            "not-json\n",
+        );
+        let entries = parse_jj_status_json(raw);
+        assert_eq!(
+            entries,
+            vec![
+                VcsStatusEntry {
+                    path: "src/new.rs".into(),
+                    status: VcsFileStatus::Added,
+                },
+                VcsStatusEntry {
+                    path: "src/lib.rs".into(),
+                    status: VcsFileStatus::Modified,
+                },
+                VcsStatusEntry {
+                    path: "src/old.rs".into(),
+                    status: VcsFileStatus::Deleted,
+                },
+                VcsStatusEntry {
+                    path: "src/moved.rs".into(),
+                    status: VcsFileStatus::Renamed,
+                },
+                VcsStatusEntry {
+                    path: "src/copy.rs".into(),
+                    status: VcsFileStatus::Copied,
+                },
+            ]
+        );
     }
 }

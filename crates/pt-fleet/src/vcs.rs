@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 use pt_bridge::{
     VcsDiffDocument, VcsSnapshot, VcsDiffSide,
-    VcsDiffSpec, VcsFileLinesResponse,
+    VcsDiffSpec, VcsFileLinesResponse, VcsStatusResponse,
 };
 
 /// Maximum number of lines returned by a single `vcs_file_lines` request.
@@ -290,6 +290,14 @@ impl<'a> Repo<'a> {
         Ok(repo)
     }
 
+    pub async fn status(self) -> Result<VcsStatusResponse, FleetError> {
+        let (repo, kind) = self.detect().await?;
+        match kind {
+            VcsKind::Jj => jj::status(&repo).await,
+            VcsKind::Git => git::status(&repo).await,
+        }
+    }
+
     pub async fn diff(self, spec: &VcsDiffSpec, paths: Option<&[String]>) -> Result<VcsDiffDocument, FleetError> {
         match spec {
             VcsDiffSpec::Range { from, to } => {
@@ -537,6 +545,12 @@ pub async fn list_vcs_workspaces(path:impl AsRef<Path>)->Result<Vec<String>,Flee
 }
 pub async fn resolve_vcs_workspace(path:impl AsRef<Path>,workspace:Option<&str>)->Result<PathBuf,FleetError>{
     Ok(Repo::local(path).select(workspace).await?.path)
+}
+pub async fn get_vcs_status(path:impl AsRef<Path>)->Result<VcsStatusResponse,FleetError>{
+    Repo::local(path).status().await
+}
+pub async fn get_vcs_status_in_workspace(path:impl AsRef<Path>,workspace:Option<&str>)->Result<VcsStatusResponse,FleetError>{
+    Repo::local(path).select(workspace).await?.status().await
 }
 pub async fn get_vcs_diff(path:impl AsRef<Path>,spec:&VcsDiffSpec,paths:Option<&[String]>)->Result<VcsDiffDocument,FleetError>{
     Repo::local(path).diff(spec,paths).await

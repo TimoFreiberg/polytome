@@ -978,6 +978,28 @@ pub enum DiffFileStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum VcsFileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    Untracked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsStatusEntry {
+    pub path: String,
+    pub status: VcsFileStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsStatusResponse {
+    pub files: Vec<VcsStatusEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffLineKind {
     Context,
     Add,
@@ -1734,6 +1756,11 @@ pub enum BridgeRequest {
         sandbox_url: String,
     },
     ListVcsWorkspaces { session_key: SessionKey },
+    GetVcsStatus {
+        session_key: SessionKey,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+    },
     GetVcsDiff {
         session_key: SessionKey,
         spec: VcsDiffSpec,
@@ -2824,6 +2851,10 @@ mod tests {
                     "http_path": "index.html"
                 },
                 "enable_pointing_overlay": true
+            }),
+            json!({
+                "type": "get_vcs_status",
+                "session_key": "local:0ge5z3-crate"
             }),
             json!({
                 "type": "get_vcs_diff",

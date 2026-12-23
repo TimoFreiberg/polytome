@@ -10,6 +10,7 @@ import type {
   HostSummary,
   VcsDiffDocument,
   VcsFileLinesResponse,
+  VcsStatusResponse,
   JobSummary,
   ProjectCandidateEntry,
   ResolveTranscriptPathsResponse,
@@ -401,6 +402,7 @@ export interface BridgeResponseMap {
   open_artifact_ticket: ArtifactSandboxTicket;
   revoke_artifact_ticket: AckResponse;
   list_vcs_workspaces: string[];
+  get_vcs_status: VcsStatusResponse;
   get_vcs_diff: VcsDiffDocument;
   get_vcs_file_lines: VcsFileLinesResponse;
   list_feedback_artifacts: FeedbackArtifactListResponse;

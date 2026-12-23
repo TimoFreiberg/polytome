@@ -38,8 +38,9 @@ pub use jj::{
     validate_workspace_name,
 };
 pub use vcs::{
-    get_vcs_diff, get_vcs_diff_in_workspace, list_vcs_workspaces, resolve_vcs_workspace,
-    vcs_file_lines, vcs_file_lines_in_workspace, MAX_VCS_FILE_LINES_PER_REQUEST,
+    get_vcs_diff, get_vcs_diff_in_workspace, get_vcs_status, get_vcs_status_in_workspace,
+    list_vcs_workspaces, resolve_vcs_workspace, vcs_file_lines, vcs_file_lines_in_workspace,
+    MAX_VCS_FILE_LINES_PER_REQUEST,
 };
 pub use local::{
     parse_credential_json, read_credential_token, DiscoveredSession, LocalHostProvider,

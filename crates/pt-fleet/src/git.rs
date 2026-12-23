@@ -124,7 +124,10 @@ impl Drop for TempDiffDir {
 use crate::env::{apply_augmented_path, resolve_executable};
 use crate::error::FleetError;
 use crate::vcs::Repo;
-use pt_bridge::{VcsCommitSummary, VcsDiffDocument, VcsDiffSide, VcsDiffSpec};
+use pt_bridge::{
+    VcsCommitSummary, VcsDiffDocument, VcsDiffSide, VcsDiffSpec, VcsFileStatus, VcsStatusEntry,
+    VcsStatusResponse,
+};
 fn git_command_failed(args: &[&str], out: &std::process::Output) -> FleetError {
     FleetError::CommandFailed {
         command: format!("git {}", args.join(" ")),
@@ -629,6 +632,62 @@ async fn trunk(repo: &Repo<'_>) -> Result<String, FleetError> {
     Err(FleetError::InvalidArgument(
         "No default branch found. Specify comparison endpoints.".into(),
     ))
+}
+
+pub(crate) fn parse_git_status_porcelain_z(raw: &str) -> Vec<VcsStatusEntry> {
+    let mut entries = Vec::new();
+    let mut parts = raw.split('\0');
+    while let Some(record) = parts.next() {
+        if record.len() < 4 {
+            continue;
+        }
+        let bytes = record.as_bytes();
+        if bytes[2] != b' ' {
+            continue;
+        }
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let path = &record[3..];
+        let is_rename_or_copy = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
+        if is_rename_or_copy {
+            // In `git status --porcelain=v1 -z`, renames/copies emit
+            // `XY <new_path>\0<old_path>\0`; consume the trailing old path.
+            let _old_path = parts.next();
+        }
+        if x == '!' && y == '!' {
+            continue;
+        }
+        if path.is_empty() || path == ".jj" || path.starts_with(".jj/") {
+            continue;
+        }
+        let status = if x == '?' && y == '?' {
+            VcsFileStatus::Untracked
+        } else if x == 'R' || y == 'R' {
+            VcsFileStatus::Renamed
+        } else if x == 'C' || y == 'C' {
+            VcsFileStatus::Copied
+        } else if x == 'D' || y == 'D' {
+            VcsFileStatus::Deleted
+        } else if x == 'A' || y == 'A' {
+            VcsFileStatus::Added
+        } else {
+            VcsFileStatus::Modified
+        };
+        entries.push(VcsStatusEntry {
+            path: path.to_string(),
+            status,
+        });
+    }
+    entries
+}
+
+pub(crate) async fn status(repo: &Repo<'_>) -> Result<VcsStatusResponse, FleetError> {
+    let raw = repo
+        .git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .await?;
+    Ok(VcsStatusResponse {
+        files: parse_git_status_porcelain_z(&raw),
+    })
 }
 
 pub(crate) async fn diff(
@@ -1209,5 +1268,95 @@ mod tests {
 
         // short_commit_id must never panic on multibyte UTF-8 boundaries.
         assert_eq!(short_commit_id("日本語テスト🚀a余"), "日本語テスト🚀a");
+    }
+
+    #[test]
+    fn parse_git_status_porcelain_z_handles_untracked_renames_copies_and_exclusions() {
+        let raw = concat!(
+            "?? untracked/new file.txt\0",
+            " M src/modified.rs\0",
+            "A  src/staged_add.rs\0",
+            "D  src/deleted.rs\0",
+            "R  src/renamed_new.rs\0src/renamed_old.rs\0",
+            "C  src/copied_new.rs\0src/copied_old.rs\0",
+            "!! target/ignored.o\0",
+            "?? .jj/repo/store\0",
+        );
+        let entries = parse_git_status_porcelain_z(raw);
+        assert_eq!(
+            entries,
+            vec![
+                VcsStatusEntry {
+                    path: "untracked/new file.txt".into(),
+                    status: VcsFileStatus::Untracked,
+                },
+                VcsStatusEntry {
+                    path: "src/modified.rs".into(),
+                    status: VcsFileStatus::Modified,
+                },
+                VcsStatusEntry {
+                    path: "src/staged_add.rs".into(),
+                    status: VcsFileStatus::Added,
+                },
+                VcsStatusEntry {
+                    path: "src/deleted.rs".into(),
+                    status: VcsFileStatus::Deleted,
+                },
+                VcsStatusEntry {
+                    path: "src/renamed_new.rs".into(),
+                    status: VcsFileStatus::Renamed,
+                },
+                VcsStatusEntry {
+                    path: "src/copied_new.rs".into(),
+                    status: VcsFileStatus::Copied,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn git_working_copy_status_reports_untracked_and_tracked_changes_read_only() {
+        let temp = TempDiffDir::new().expect("temp dir");
+        let repo_dir = temp.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join("src")).expect("create src");
+
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo_dir.join("src/kept.rs"), "v1\n").expect("write kept");
+        std::fs::write(repo_dir.join("src/gone.rs"), "bye\n").expect("write gone");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        std::fs::write(repo_dir.join("src/kept.rs"), "v2\n").expect("modify kept");
+        std::fs::remove_file(repo_dir.join("src/gone.rs")).expect("delete gone");
+        std::fs::write(repo_dir.join("src/staged.rs"), "new\n").expect("write staged");
+        run_git(&["add", "src/staged.rs"]);
+        std::fs::write(repo_dir.join("src/untracked.rs"), "fresh\n").expect("write untracked");
+
+        let res = crate::get_vcs_status(&repo_dir).await.expect("get_vcs_status");
+        let by_path: std::collections::BTreeMap<_, _> = res
+            .files
+            .into_iter()
+            .map(|e| (e.path, e.status))
+            .collect();
+        assert_eq!(by_path.get("src/kept.rs"), Some(&VcsFileStatus::Modified));
+        assert_eq!(by_path.get("src/gone.rs"), Some(&VcsFileStatus::Deleted));
+        assert_eq!(by_path.get("src/staged.rs"), Some(&VcsFileStatus::Added));
+        assert_eq!(
+            by_path.get("src/untracked.rs"),
+            Some(&VcsFileStatus::Untracked)
+        );
     }
 }

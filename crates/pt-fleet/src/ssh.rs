@@ -1129,6 +1129,9 @@ impl SshHostProvider {
     pub async fn list_vcs_workspaces(&self,path:&str)->Result<Vec<String>,FleetError> {
         self.repo(path).workspaces().await
     }
+    pub async fn vcs_status(&self,path:&str,workspace:Option<&str>)->Result<pt_bridge::VcsStatusResponse,FleetError> {
+        self.repo(path).select(workspace).await?.status().await
+    }
     pub async fn vcs_diff(&self,path:&str,workspace:Option<&str>,spec:&VcsDiffSpec,paths:Option<&[String]>)->Result<VcsDiffDocument,FleetError> {
         self.repo(path).select(workspace).await?.diff(spec,paths).await
     }

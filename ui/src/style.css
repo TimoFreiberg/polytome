@@ -5685,8 +5685,14 @@ input.jj-rev-input,
 .ft-filter-clear { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 3px; background: transparent; color: var(--mut); cursor: pointer; }
 .ft-filter-clear:hover { color: var(--fg); background: var(--hover); }
 .ft-filter-clear svg.lucide { width: 11px; height: 11px; }
+.ft-sticky-ancestors { flex: none; display: flex; align-items: center; gap: 2px; padding: 3px 8px; border-bottom: 1px solid var(--divider); background: color-mix(in srgb, var(--rail) 88%, var(--bg)); font-size: 11px; color: var(--mut); overflow: hidden; white-space: nowrap; }
+.ft-sticky-crumb { flex: 0 1 auto; min-width: 0; max-width: 140px; padding: 1px 4px; border: 0; border-radius: 3px; background: transparent; color: var(--mut); font: inherit; cursor: pointer; text-align: left; }
+.ft-sticky-crumb:hover { color: var(--fg); background: var(--hover); }
+.ft-sticky-sep { flex: none; color: var(--dim); opacity: 0.7; user-select: none; }
 .file-tree { flex: 1; min-height: 0; padding: 6px 0; outline: none; font-size: calc(12.5px * var(--pt-font-scale, 1)); }
 .ft-row { position: relative; display: flex; align-items: center; gap: 5px; padding: 4px 10px; font-size: calc(12.5px * var(--pt-font-scale, 1)); color: var(--fg); cursor: pointer; user-select: none; border-radius: 4px; margin: 0 4px; }
+.file-tree[data-ft-virtualized="true"] .ft-row { height: 26px; box-sizing: border-box; padding-top: 0; padding-bottom: 0; }
+.file-tree[data-ft-virtualized="true"] .ft-row.ft-group { margin-top: 0; padding-top: 0; }
 .ft-row:hover { background: var(--hover); }
 .ft-row.selected { background: var(--active); }
 .file-tree:focus-visible .ft-row.selected,

@@ -517,6 +517,23 @@ export interface VcsCommitSummary {
   body?: string | null;
 }
 
+export type VcsFileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "untracked";
+
+export interface VcsStatusEntry {
+  path: string;
+  status: VcsFileStatus;
+}
+
+export interface VcsStatusResponse {
+  files: VcsStatusEntry[];
+}
+
 export interface VcsDiffDocument extends VcsSnapshot {
   spec_label: string;
   snapshot_only?: boolean;
@@ -962,6 +979,11 @@ export type BridgeRequest =
       sandbox_url: string;
     }
   | { type: "list_vcs_workspaces"; session_key: SessionKey }
+  | {
+      type: "get_vcs_status";
+      session_key: SessionKey;
+      workspace?: string;
+    }
   | {
       type: "get_vcs_diff";
       session_key: SessionKey;
