@@ -11,41 +11,21 @@ import {
   type CommandContext,
 } from "./keys";
 import type { Live } from "./live";
-export type Reference = {
-  title: string;
-  text: string;
-  note: string;
-  pane: string;
-  anchor?: string;
-  turn?: string;
-  subpath?: number[];
-  inActivity?: boolean;
-  selector?: string;
-  uid: string;
-};
-export function serialize(r: Reference) {
-  return (
-    "[" +
-    r.title +
-    (r.selector ? " · " + r.selector : "") +
-    "]\n" +
-    r.text
-      .split("\n")
-      .map((l) => "> " + l)
-      .join("\n") +
-    (r.note ? "\n" + r.note : "") +
-    "\n"
-  );
-}
+import {
+  addReference,
+  type NewReferenceInput,
+  type ReferenceSourceKind,
+} from "./references";
+
 type Hit = {
-  r: Reference;
+  r: NewReferenceInput;
   x: number;
   y: number;
   editing: boolean;
   placeX: "left" | "right";
   placeY: "above" | "below";
 };
-export function Point(p: { client: Live; insert: (r: Reference) => void }) {
+export function Point(p: { client: Live; sessionKey: string }) {
   const [enabled, enable] = createSignal(false),
     [hit, set] = createSignal<Hit>(),
     [note, edit] = createSignal("");
@@ -110,11 +90,22 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     path.reverse();
     return path.length ? path : undefined;
   }
-  function inspect(el: HTMLElement, text?: string): Reference {
+  function inferSource(el: HTMLElement, pane: string): ReferenceSourceKind {
+    if (el.closest("[data-diff-viewer]")) return "diff";
+    if (
+      pane.startsWith("file:") ||
+      el.closest("[data-code-editor], .cm-editor")
+    )
+      return "file";
+    if (el.tagName === "IFRAME") return "artifact";
+    return "transcript";
+  }
+  function inspect(el: HTMLElement, text?: string): NewReferenceInput {
     const parent = el.closest<HTMLElement>("[data-origin]"),
       pane = el.closest<HTMLElement>("[data-pane]")?.dataset.pane || "chat";
     return {
       uid: crypto.randomUUID(),
+      source: inferSource(el, pane),
       title: parent?.dataset.origin || el.title || el.tagName.toLowerCase(),
       text: text || el.innerText || el.title,
       pane,
@@ -125,7 +116,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       note: "",
     };
   }
-  function pop(r: Reference, x: number, y: number, editing: boolean) {
+  function pop(r: NewReferenceInput, x: number, y: number, editing: boolean) {
     if (editing && r.pane && r.pane !== "chat") {
       window.dispatchEvent(
         new CustomEvent("pt-pin-tab", {
@@ -196,7 +187,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     const h = hit();
     if (!h) return;
     cancelPendingSelect();
-    p.insert({ ...h.r, note: note() });
+    addReference(p.sessionKey, { ...h.r, note: note() });
     set();
     mode(false);
   }
@@ -337,6 +328,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     pop(
       {
         ...inspect(frame),
+        source: "artifact",
         title: frame.title,
         text: String(data.text_quote ?? "").slice(0, 20000),
         selector: String(data.selector ?? data.tag).slice(0, 500),

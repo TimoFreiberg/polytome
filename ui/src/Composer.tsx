@@ -53,7 +53,16 @@ import { SessionFooter } from "./Controls";
 import { local, persist } from "./model";
 import { binding, isImeEvent, pretty, registerCommandHandlers } from "./keys";
 import type { StripActions } from "./Workbench";
-import { Point, type Reference, serialize } from "./point";
+import { Point } from "./point";
+import {
+  clearSessionReferences,
+  getReferenceByUid,
+  getSessionReferences,
+  removeReference,
+  serializeReference,
+  syncSessionReferencesFromDraft,
+  type ReferenceItem,
+} from "./references";
 import {
   SAFE_IMAGE_ACCEPT,
   hasDraggedFiles,
@@ -543,10 +552,20 @@ export function Composer(p: {
       (hostId.startsWith("ssh:") ? hostId.slice(4) : "");
     return { path, name, hostId, hostLabel };
   };
-  const refs = new Map<string, Reference>();
   const pastes = new Map<string, PasteBlock>();
-  function jump(r: Reference) {
+  let syncingFromStore = false;
+  function jump(r: ReferenceItem) {
     p.api().open({ id: r.pane, title: r.title, kind: "details" });
+    if (r.source === "diff" && r.diff) {
+      requestAnimationFrame(() => {
+        window.dispatchEvent(
+          new CustomEvent("pt-diff-jump-ref", {
+            detail: { session_key: id, uid: r.uid },
+          }),
+        );
+      });
+      return;
+    }
     requestAnimationFrame(() => {
       const paneRoot = document.querySelector<HTMLElement>(
         '[data-pane="' + CSS.escape(r.pane) + '"]',
@@ -638,27 +657,55 @@ export function Composer(p: {
     peekTimer = window.setTimeout(() => peek(""), 180);
   }
   onCleanup(() => clearTimeout(peekTimer));
-  function chip(r: Reference) {
-    refs.set(r.uid, r);
+  function updateChipElement(e: HTMLElement, r: ReferenceItem) {
+    e.classList.toggle("stale", !!r.stale);
+    if (r.stale) e.dataset.refStale = "true";
+    else delete e.dataset.refStale;
+    const link = e.querySelector<HTMLButtonElement>("[data-chip-link]");
+    if (!link) return;
+    const labelText = r.title + (r.note ? " · " + r.note : "");
+    const nextSig = `${labelText}\0${r.stale ? "1" : "0"}`;
+    if (link.dataset.sig === nextSig) return;
+    link.dataset.sig = nextSig;
+    link.replaceChildren(document.createTextNode(labelText));
+    if (r.stale) {
+      const badge = document.createElement("span");
+      badge.className = "chip-stale-badge";
+      badge.setAttribute("data-chip-stale-badge", "true");
+      badge.textContent = "Stale";
+      link.append(" ", badge);
+    }
+  }
+  function chip(r: ReferenceItem) {
     const e = document.createElement("span");
     e.className = "chip";
     e.contentEditable = "false";
     e.dataset.uid = r.uid;
     const link = document.createElement("button");
-    link.textContent = r.title + (r.note ? " · " + r.note : "");
-    link.onclick = () => jump(r);
-    link.onmouseenter = () => openPeek(serialize(r));
+    link.type = "button";
+    link.setAttribute("data-chip-link", "true");
+    link.onclick = () => {
+      const latest = untrack(() => getReferenceByUid(id, r.uid)) ?? r;
+      jump(latest);
+    };
+    link.onmouseenter = () => {
+      const latest = untrack(() => getReferenceByUid(id, r.uid)) ?? r;
+      openPeek(serializeReference(latest));
+    };
     link.onmouseleave = scheduleClosePeek;
     const x = document.createElement("button");
+    x.type = "button";
     x.title = "Remove reference";
     x.textContent = "×";
     x.onclick = () => {
       clearTimeout(peekTimer);
       peek("");
       e.remove();
+      removeReference(id, r.uid);
       save();
     };
     e.append(link, x);
+    updateChipElement(e, r);
     return e;
   }
   function pasteChip(block: PasteBlock) {
@@ -1298,16 +1345,15 @@ export function Composer(p: {
           afterCodeBlock = false;
         }
         list.push({ ...pastes.get(n.dataset.pasteUid)! });
-      } else if (
-        n instanceof HTMLElement &&
-        n.dataset.uid &&
-        refs.has(n.dataset.uid)
-      ) {
-        if (afterCodeBlock) {
-          list.push("\n");
-          afterCodeBlock = false;
+      } else if (n instanceof HTMLElement && n.dataset.uid) {
+        const refItem = untrack(() => getReferenceByUid(id, n.dataset.uid!));
+        if (refItem) {
+          if (afterCodeBlock) {
+            list.push("\n");
+            afterCodeBlock = false;
+          }
+          list.push(refItem);
         }
-        list.push(refs.get(n.dataset.uid)!);
       } else if (n.nodeName === "BR") {
         afterCodeBlock = false;
         list.push("\n");
@@ -1493,12 +1539,24 @@ export function Composer(p: {
     }
     requestAnimationFrame(() => el?.focus());
   }
+  function extractDraftRefs(draftParts: DraftPart[]): ReferenceItem[] {
+    const out: ReferenceItem[] = [];
+    for (const part of draftParts) {
+      if (typeof part !== "string" && !isPasteBlock(part)) {
+        out.push(part);
+      }
+    }
+    return out;
+  }
   function applyDraftToDom(payload: DraftPayload, suppressAutocomplete = true) {
     applyingHistory = true;
     setSuppressSuggest(suppressAutocomplete);
     try {
+      const draftRefs = extractDraftRefs(payload.parts ?? []);
+      if (draftRefs.length > 0) {
+        syncSessionReferencesFromDraft(id, draftRefs);
+      }
       el.replaceChildren();
-      refs.clear();
       pastes.clear();
       setImages(payload.images);
       appendDraftPartsToDom(payload.parts);
@@ -1641,7 +1699,7 @@ export function Composer(p: {
             ? i
             : isPasteBlock(i)
               ? i.text
-              : serialize(i),
+              : serializeReference(i),
         )
         .join(""),
     );
@@ -1651,6 +1709,18 @@ export function Composer(p: {
     if (!applyingHistory) {
       historyIdx = -1;
       stashedDraft = null;
+    }
+    if (!syncingFromStore && !applyingHistory && historyIdx < 0 && el) {
+      const presentUids = new Set<string>();
+      el.querySelectorAll<HTMLElement>(".chip[data-uid]").forEach((node) => {
+        if (node.dataset.uid) presentUids.add(node.dataset.uid);
+      });
+      const currentStoreRefs = untrack(() => getSessionReferences(id));
+      for (const item of currentStoreRefs) {
+        if (!presentUids.has(item.uid)) {
+          removeReference(id, item.uid);
+        }
+      }
     }
     const value = syncContent();
     if (!recordDraftEdit(id, value, writeDraftStore))
@@ -1664,7 +1734,7 @@ export function Composer(p: {
     resetReverseSearchState();
     pasteUndoStack = [];
     setSuppressSuggest(false);
-    refs.clear();
+    clearSessionReferences(id);
     pastes.clear();
     setImages([]);
     update("");
@@ -1719,6 +1789,67 @@ export function Composer(p: {
     range = r.cloneRange();
     el.scrollTop = prevScrollTop;
   }
+  function insertReferenceChipIntoDom(item: ReferenceItem) {
+    const prevScrollTop = el.scrollTop;
+    const n = chip(item);
+    const hasValidRange =
+      !!range &&
+      range.startContainer.isConnected &&
+      range.endContainer.isConnected &&
+      el.contains(range.startContainer) &&
+      el.contains(range.endContainer);
+    const r = hasValidRange ? range!.cloneRange() : document.createRange();
+    if (!hasValidRange) {
+      r.selectNodeContents(el);
+      r.collapse(false);
+    }
+    r.deleteContents();
+    r.insertNode(n);
+    r.setStartAfter(n);
+    r.collapse(true);
+    range = r.cloneRange();
+    el.scrollTop = prevScrollTop;
+  }
+  createEffect(() => {
+    const storeRefs = getSessionReferences(id);
+    if (!isMounted || !el || applyingHistory || historyIdx >= 0) return;
+    syncingFromStore = true;
+    let changed = false;
+    try {
+      const byUid = new Map<string, ReferenceItem>();
+      for (const item of storeRefs) {
+        byUid.set(item.uid, item);
+      }
+      const seen = new Set<string>();
+      el.querySelectorAll<HTMLElement>(".chip[data-uid]").forEach((node) => {
+        const uid = node.dataset.uid;
+        if (!uid) return;
+        const item = byUid.get(uid);
+        if (!item) {
+          node.remove();
+          changed = true;
+        } else {
+          const link = node.querySelector<HTMLButtonElement>("[data-chip-link]");
+          const prevSig = link?.dataset.sig ?? "";
+          updateChipElement(node, item);
+          const nextSig = link?.dataset.sig ?? "";
+          if (prevSig !== nextSig) changed = true;
+          seen.add(uid);
+        }
+      });
+      for (const item of storeRefs) {
+        if (!seen.has(item.uid)) {
+          insertReferenceChipIntoDom(item);
+          changed = true;
+        }
+      }
+    } finally {
+      syncingFromStore = false;
+    }
+    if (changed) {
+      save();
+    }
+  });
   onMount(() => {
     const restoreMounted = (
       next: DraftPayload,
@@ -1778,8 +1909,33 @@ export function Composer(p: {
           }
         : null,
     );
+    const initialDraftRefs = extractDraftRefs(current.parts ?? []);
+    if (initialDraftRefs.length > 0) {
+      syncSessionReferencesFromDraft(id, initialDraftRefs);
+    }
     appendDraftPartsToDom(current.parts ?? []);
     syncContent();
+    // Ensure any persisted references in the unified store not yet in draft DOM are attached.
+    const persistedRefs = untrack(() => getSessionReferences(id));
+    if (persistedRefs.length > 0) {
+      syncingFromStore = true;
+      try {
+        const present = new Set<string>();
+        el.querySelectorAll<HTMLElement>(".chip[data-uid]").forEach((n) => {
+          if (n.dataset.uid) present.add(n.dataset.uid);
+        });
+        let added = false;
+        for (const item of persistedRefs) {
+          if (!present.has(item.uid)) {
+            insertReferenceChipIntoDom(item);
+            added = true;
+          }
+        }
+        if (added) syncContent();
+      } finally {
+        syncingFromStore = false;
+      }
+    }
     const unregister = registerMountedDraftEditor(
       id,
       clearMounted,
@@ -1800,15 +1956,6 @@ export function Composer(p: {
       });
     }
     document.addEventListener("selectionchange", remember);
-    const onInsertReference = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{ session_key?: string; reference?: Reference }>
-      ).detail;
-      if (!detail?.reference) return;
-      if (detail.session_key && detail.session_key !== id) return;
-      insert(detail.reference);
-    };
-    window.addEventListener("pt-insert-reference", onInsertReference);
     const onWindowKey = (e: KeyboardEvent) => {
       if (
         isImeEvent(e) ||
@@ -1859,7 +2006,6 @@ export function Composer(p: {
     onCleanup(() => {
       disposeCommands();
       document.removeEventListener("selectionchange", remember);
-      window.removeEventListener("pt-insert-reference", onInsertReference);
       window.removeEventListener("keydown", onWindowKey);
     });
   });
@@ -3667,7 +3813,7 @@ export function Composer(p: {
       }}
       onDrop={(e) => void handleDrop(e)}
     >
-      <Point client={p.client} insert={insert} />
+      <Point client={p.client} sessionKey={id} />
       <Show when={preview()}>
         <pre
           class="preview"

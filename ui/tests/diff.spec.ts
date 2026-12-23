@@ -1257,23 +1257,6 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
     );
     await expect(pairedNewL3Cell).toContainText("anchorCtxLine");
 
-    // Capture pt-insert-reference events dispatched on window.
-    await page.evaluate(() => {
-      const captured: Array<{ title: string; anchor: string; note: string; text: string }> = [];
-      (window as unknown as Record<string, unknown>).__ptCapturedRefs = captured;
-      window.addEventListener("pt-insert-reference", (ev) => {
-        const detail = (ev as CustomEvent).detail;
-        if (detail?.reference) {
-          captured.push({
-            title: detail.reference.title,
-            anchor: detail.reference.anchor,
-            note: detail.reference.note,
-            text: detail.reference.text,
-          });
-        }
-      });
-    });
-
     await oldL2Cell.locator("[data-diff-comment-btn]").click({ force: true });
     const commentForm = shiftCard.locator("[data-diff-comment-form]");
     await expect(commentForm).toBeVisible();
@@ -1304,20 +1287,29 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
       })
       .toBe(true);
 
-    // Submit while in Unified fallback and assert the exact original old L2 anchor was emitted.
+    // Submit while in Unified fallback and assert the exact original old L2 anchor was saved in the unified store & Review Tray.
     await commentForm.getByRole("button", { name: "Add to prompt" }).click();
     await expect(commentForm).toHaveCount(0);
 
-    const capturedRefs = await page.evaluate(
-      () =>
-        (window as unknown as Record<string, Array<{ title: string; anchor: string; note: string; text: string }>>)
-          .__ptCapturedRefs,
-    );
-    expect(capturedRefs).toHaveLength(1);
-    expect(capturedRefs[0]!.anchor).toContain("src/shifted_ctx.ts old L2");
-    expect(capturedRefs[0]!.title).toContain("src/shifted_ctx.ts (old L2 · ");
-    expect(capturedRefs[0]!.note).toBe("Preserve old L2 anchor across resize");
-    expect(capturedRefs[0]!.text).toContain("anchorCtxLine");
+    const storedRefs = await page.evaluate(() => {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith("pt:references:")) {
+          return JSON.parse(localStorage.getItem(k) || "[]") as Array<{
+            title: string;
+            anchor: string;
+            note: string;
+            text: string;
+          }>;
+        }
+      }
+      return [];
+    });
+    expect(storedRefs).toHaveLength(1);
+    expect(storedRefs[0]!.anchor).toContain("src/shifted_ctx.ts old L2");
+    expect(storedRefs[0]!.title).toContain("src/shifted_ctx.ts (old L2 · ");
+    expect(storedRefs[0]!.note).toBe("Preserve old L2 anchor across resize");
+    expect(storedRefs[0]!.text).toContain("anchorCtxLine");
 
     // Restore wide viewport (back to Split mode) for same-row side-switch and gap boundary checks.
     await page.setViewportSize({ width: 1340, height: 870 });
@@ -1387,11 +1379,20 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
     await gap1Form.getByRole("button", { name: "Add to prompt" }).click();
     await expect(gap1Form).toHaveCount(0);
 
-    const allCapturedRefs = await page.evaluate(
-      () =>
-        (window as unknown as Record<string, Array<{ title: string; anchor: string; note: string; text: string }>>)
-          .__ptCapturedRefs,
-    );
+    const allCapturedRefs = await page.evaluate(() => {
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith("pt:references:")) {
+          return JSON.parse(localStorage.getItem(k) || "[]") as Array<{
+            title: string;
+            anchor: string;
+            note: string;
+            text: string;
+          }>;
+        }
+      }
+      return [];
+    });
     expect(allCapturedRefs).toHaveLength(3);
     expect(allCapturedRefs[1]!.anchor).toContain("src/shifted_ctx.ts new L3");
     expect(allCapturedRefs[1]!.title).toContain("src/shifted_ctx.ts (new L3 · ");

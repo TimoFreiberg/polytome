@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { local, persist } from "./model";
-import type { Reference } from "./point";
+import type { ReferenceItem } from "./references";
 
 export type DraftImage = { media_type: string; data_base64: string };
 export type PasteBlock = {
@@ -9,7 +9,7 @@ export type PasteBlock = {
   text: string;
   lines: number;
 };
-export type DraftPart = string | Reference | PasteBlock;
+export type DraftPart = string | ReferenceItem | PasteBlock;
 export type DraftBasePayload = { parts: DraftPart[]; images: DraftImage[] };
 export type RejectedFirstPrompt = {
   payload: DraftBasePayload;

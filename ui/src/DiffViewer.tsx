@@ -10,20 +10,26 @@ import {
   Show,
 } from "solid-js";
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   ChevronsDownUp,
   ChevronsUpDown,
+  Copy,
+  CornerDownRight,
   ExternalLink,
   Folder,
   FolderOpen,
   GitCommitHorizontal,
   MessageSquare,
   PanelLeft,
+  Pencil,
   Search,
+  Trash2,
   UnfoldVertical,
   WrapText,
+  X,
 } from "lucide-solid";
 import type {
   VcsCommitSummary,
@@ -38,6 +44,17 @@ import {
   usePaneScrollMemory,
   type DocumentProps,
 } from "./Documents";
+import {
+  addReference,
+  buildDiffReferenceLabels,
+  formatDiffLineRange,
+  getSessionReferences,
+  reanchorDiffReferences,
+  removeReference,
+  updateReference,
+  type DiffAnchor,
+  type ReferenceItem,
+} from "./references";
 import {
   computeWordDiff,
   getCachedDiffLanguage,
@@ -205,13 +222,27 @@ function commentLineKey(
   return `${filePath}:${side}:${lineNum ?? ""}`;
 }
 
-type CommentAnchor = {
+type DiffSelectionDraft = {
   key: string;
   filePath: string;
   revLabel: string;
   side: "old" | "new" | "ctx";
-  lineNumber: number | null;
-  text: string;
+  startLine: number | null;
+  endLine: number | null;
+  lines: string[];
+  beforeText?: string;
+  afterText?: string;
+};
+
+type DiffDragState = {
+  filePath: string;
+  revLabel: string;
+  side: "old" | "new" | "ctx";
+  hunkLines: DiffLineEntry[];
+  anchorIdx: number;
+  currentIdx: number;
+  moved: boolean;
+  splitCol?: "left" | "right";
 };
 
 type SplitRow = {
@@ -668,13 +699,32 @@ export function DiffViewer(p: DocumentProps) {
     null,
   );
 
-  // Per-line commenting & comment counts
-  const [commentingAnchor, setCommentingAnchor] =
-    createSignal<CommentAnchor | null>(null);
-  const [commentText, setCommentText] = createSignal("");
-  const [commentCounts, setCommentCounts] = createSignal<
-    Record<string, number>
-  >({});
+  // Unified review selection (single-line or drag-selected multi-line) & Review Tray
+  const [selectionDraft, setSelectionDraft] =
+    createSignal<DiffSelectionDraft | null>(null);
+  const [draftNote, setDraftNote] = createSignal("");
+  const [dragState, setDragState] = createSignal<DiffDragState | null>(null);
+  const [reviewTrayOpen, setReviewTrayOpen] = createSignal(true);
+  const [editingTrayUid, setEditingTrayUid] = createSignal<string | null>(null);
+  const [editingTrayNote, setEditingTrayNote] = createSignal("");
+  const [copiedFilePath, setCopiedFilePath] = createSignal<string | null>(null);
+  let copyFileTimer: number | undefined;
+  let lastPointerFinalizeMs = 0;
+
+  const sessionRefs = createMemo(() =>
+    getSessionReferences(p.view.session_key),
+  );
+  const diffRefs = createMemo(() =>
+    sessionRefs().filter((r) => r.source === "diff"),
+  );
+  const commentCountsByFile = createMemo(() => {
+    const map: Record<string, number> = {};
+    for (const r of diffRefs()) {
+      const fp = r.diff?.filePath;
+      if (fp) map[fp] = (map[fp] ?? 0) + 1;
+    }
+    return map;
+  });
 
   // Collapse, viewed, navigation, and expansion state
   const [collapsedFiles, setCollapsedFiles] = createSignal<
@@ -990,6 +1040,7 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   function openFileInTab(filePath: string) {
+    if (isExternalWorkspace()) return;
     const wsRel = diffWorkspaceRelPath();
     const clean = normalizeDiffPath(filePath);
     const relPath =
@@ -1037,8 +1088,9 @@ export function DiffViewer(p: DocumentProps) {
     setViewedFiles({});
     setActiveHunkIndex(-1);
     setActiveFilePath(null);
-    setCommentingAnchor(null);
-    setCommentText("");
+    setSelectionDraft(null);
+    setDraftNote("");
+    setDragState(null);
     setExpandedGaps({});
     setVisibleFileLimit(INITIAL_VISIBLE_FILES);
     setExternalOpenError("");
@@ -1667,6 +1719,98 @@ export function DiffViewer(p: DocumentProps) {
     }
   }
 
+  function jumpToAdjacentFile(delta: 1 | -1) {
+    const list = files();
+    if (list.length === 0) return;
+    const curPath = activeFilePath();
+    const curIdx = curPath ? list.findIndex((f) => f.path === curPath) : -1;
+    const nextIdx =
+      curIdx < 0
+        ? delta === 1
+          ? 0
+          : list.length - 1
+        : (curIdx + delta + list.length) % list.length;
+    jumpToFile(list[nextIdx]!.path);
+  }
+
+  function jumpToDiffReference(item: ReferenceItem) {
+    const diff = item.diff;
+    if (!diff) return;
+    const fileIndex = files().findIndex((f) => f.path === diff.filePath);
+    if (fileIndex < 0) return;
+    if (fileIndex >= visibleFileLimit()) {
+      setVisibleFileLimit(fileIndex + 1);
+    }
+    if (isFileCollapsed(diff.filePath)) {
+      setFileCollapsed(diff.filePath, false);
+    }
+    setActiveFilePath(diff.filePath);
+
+    const highlightTarget = () => {
+      const fileEl = fileEls.get(diff.filePath);
+      if (!fileEl) return;
+      const targetLine = diff.startLine;
+      let targetEl: HTMLElement | null = null;
+      if (targetLine != null) {
+        if (effectiveMode() === "split") {
+          const sideSel = diff.side === "old" ? "old" : "new";
+          targetEl =
+            fileEl.querySelector<HTMLElement>(
+              `.diff-split-cell[data-diff-side="${sideSel}"][data-diff-line="${targetLine}"]`,
+            ) ??
+            fileEl.querySelector<HTMLElement>(
+              `.diff-split-cell[data-diff-line="${targetLine}"]`,
+            );
+        } else {
+          targetEl =
+            fileEl.querySelector<HTMLElement>(
+              `.diff-line[data-diff-side="${diff.side}"][data-diff-line="${targetLine}"]`,
+            ) ??
+            fileEl.querySelector<HTMLElement>(
+              `.diff-line[data-diff-line="${targetLine}"]`,
+            );
+        }
+      }
+      const elToScroll = targetEl ?? fileEl;
+      scrollTargetIntoView(elToScroll, targetEl ? "hunk" : "file");
+      elToScroll.classList.add("target");
+      window.setTimeout(() => elToScroll.classList.remove("target"), 1600);
+    };
+    requestAnimationFrame(() => requestAnimationFrame(highlightTarget));
+  }
+
+  async function copyFilePath(path: string) {
+    try {
+      await writeClipboard(path);
+      setCopiedFilePath(path);
+      if (copyFileTimer !== undefined) window.clearTimeout(copyFileTimer);
+      copyFileTimer = window.setTimeout(() => {
+        setCopiedFilePath((cur) => (cur === path ? null : cur));
+      }, 1500);
+    } catch {
+      // Ignore clipboard write errors.
+    }
+  }
+
+  function isDiffNavScoped(): boolean {
+    if (!rootEl?.isConnected || rootEl.offsetParent === null) return false;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && rootEl.contains(active)) {
+      return true;
+    }
+    if (rootEl.closest('[data-workbench-layout="full"]')) {
+      if (
+        !(active instanceof HTMLElement) ||
+        active === document.body ||
+        active === document.documentElement ||
+        rootEl.contains(active)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function ensureCommentFormInView(
     formEl: HTMLFormElement | undefined = commentFormEl,
   ) {
@@ -1710,10 +1854,16 @@ export function DiffViewer(p: DocumentProps) {
 
   createEffect(() => {
     const mode = effectiveMode();
-    const anchor = commentingAnchor();
-    if (mode && anchor) {
+    const draft = selectionDraft();
+    if (mode && draft) {
       scheduleEnsureCommentFormInView();
     }
+  });
+
+  createEffect(() => {
+    const doc = diffDoc();
+    if (!doc || isStale()) return;
+    reanchorDiffReferences(p.view.session_key, doc, loadedWorkspace());
   });
 
   onMount(() => {
@@ -1724,13 +1874,14 @@ export function DiffViewer(p: DocumentProps) {
         setScrollerHeight(scroller.clientHeight || 600);
       }
       if (rootEl) setViewerWidth(rootEl.clientWidth);
-      if (commentingAnchor()) {
+      if (selectionDraft()) {
         scheduleEnsureCommentFormInView();
       }
     };
     window.addEventListener("resize", onResize);
     onCleanup(() => {
       window.removeEventListener("resize", onResize);
+      if (copyFileTimer !== undefined) window.clearTimeout(copyFileTimer);
       if (commentScrollRaf) {
         cancelAnimationFrame(commentScrollRaf);
         commentScrollRaf = 0;
@@ -1757,7 +1908,7 @@ export function DiffViewer(p: DocumentProps) {
         if (rootEl) {
           setViewerWidth(rootEl.clientWidth);
         }
-        if (commentingAnchor()) {
+        if (selectionDraft()) {
           scheduleEnsureCommentFormInView();
         }
       });
@@ -1769,13 +1920,18 @@ export function DiffViewer(p: DocumentProps) {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeEvent(ev)) return;
       if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
-      if (!rootEl?.isConnected || rootEl.offsetParent === null) return;
+      if (!isDiffNavScoped()) return;
       if (isRecordingShortcut() || isInNonNavigableContext(ev.target)) return;
-      if (ev.key === "n" || ev.key === "p") {
+      if (ev.key === "n" || ev.key === "j" || ev.key === "p" || ev.key === "k") {
         if (hunks().length === 0) return;
         ev.preventDefault();
         ev.stopPropagation();
-        jumpToHunk(ev.key === "n" ? 1 : -1);
+        jumpToHunk(ev.key === "n" || ev.key === "j" ? 1 : -1);
+      } else if (ev.key === "]" || ev.key === "[") {
+        if (files().length === 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        jumpToAdjacentFile(ev.key === "]" ? 1 : -1);
       } else if (ev.key === "w") {
         ev.preventDefault();
         ev.stopPropagation();
@@ -1787,7 +1943,33 @@ export function DiffViewer(p: DocumentProps) {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    onCleanup(() => window.removeEventListener("keydown", onKeyDown));
+
+    const onPointerUp = () => {
+      if (dragState()) {
+        finalizeDragSelection();
+      }
+    };
+    window.addEventListener("pointerup", onPointerUp);
+
+    const onJumpDiffRef = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ session_key?: string; uid?: string }>
+      ).detail;
+      if (!detail?.uid) return;
+      if (detail.session_key && detail.session_key !== p.view.session_key)
+        return;
+      const found = getSessionReferences(p.view.session_key).find(
+        (r) => r.uid === detail.uid,
+      );
+      if (found) jumpToDiffReference(found);
+    };
+    window.addEventListener("pt-diff-jump-ref", onJumpDiffRef);
+
+    onCleanup(() => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pt-diff-jump-ref", onJumpDiffRef);
+    });
   });
 
   function onScrollerScroll() {
@@ -1800,65 +1982,252 @@ export function DiffViewer(p: DocumentProps) {
     });
   }
 
-  function openCommentBox(anchor: CommentAnchor) {
-    if (isStale()) return;
-    if (commentingAnchor()?.key === anchor.key) {
-      setCommentingAnchor(null);
-      setCommentText("");
-    } else {
-      setCommentingAnchor(anchor);
-      setCommentText("");
-      window.dispatchEvent(
-        new CustomEvent("pt-pin-tab", {
-          detail: {
-            session_key: p.view.session_key,
-            pane_id: p.pane.id,
-          },
-        }),
-      );
-    }
+  function lineNumForSide(
+    line: DiffLineEntry,
+    side: "old" | "new" | "ctx",
+  ): number | null {
+    if (side === "old") return line.old_line;
+    if (side === "new") return line.new_line;
+    return line.new_line ?? line.old_line;
   }
 
-  function submitLineComment(
-    ev: Event,
+  function buildSelectionDraftFromRange(
     filePath: string,
-    shortLabel: string,
-    origin: string,
-    text: string,
+    revLabel: string,
+    side: "old" | "new" | "ctx",
+    hunkLines: DiffLineEntry[],
+    lo: number,
+    hi: number,
+    splitCol?: "left" | "right",
+  ): DiffSelectionDraft | null {
+    const picked: Array<{ num: number | null; text: string; line: DiffLineEntry }> =
+      [];
+    for (let i = lo; i <= hi; i += 1) {
+      const l = hunkLines[i];
+      if (!l) continue;
+      if (splitCol === "left") {
+        if (l.kind === "add") continue;
+        picked.push({ num: l.old_line, text: l.text, line: l });
+      } else if (splitCol === "right") {
+        if (l.kind === "del") continue;
+        picked.push({ num: l.new_line, text: l.text, line: l });
+      } else {
+        picked.push({ num: lineNumForSide(l, side), text: l.text, line: l });
+      }
+    }
+    if (picked.length === 0) return null;
+    const first = picked[0]!;
+    const last = picked[picked.length - 1]!;
+    const effectiveSide: "old" | "new" | "ctx" = splitCol
+      ? splitCol === "left"
+        ? "old"
+        : "new"
+      : picked.length === 1
+        ? side
+        : picked.every((p) => p.line.kind === "del")
+          ? "old"
+          : picked.some((p) => p.line.kind === "add")
+            ? "new"
+            : "ctx";
+    const startLine = first.num;
+    const endLine = last.num;
+    const keySide: "old" | "new" =
+      effectiveSide === "old"
+        ? "old"
+        : last.line.new_line != null
+          ? "new"
+          : "old";
+    const endKey = commentLineKey(
+      filePath,
+      keySide,
+      keySide === "old" ? last.line.old_line : (last.line.new_line ?? last.line.old_line),
+    );
+    const beforeText = lo > 0 ? hunkLines[lo - 1]?.text : undefined;
+    const afterText =
+      hi + 1 < hunkLines.length ? hunkLines[hi + 1]?.text : undefined;
+    return {
+      key: endKey,
+      filePath,
+      revLabel,
+      side: effectiveSide,
+      startLine,
+      endLine,
+      lines: picked.map((p) => p.text),
+      beforeText,
+      afterText,
+    };
+  }
+
+  function startLineDrag(
+    ev: PointerEvent,
+    filePath: string,
+    revLabel: string,
+    side: "old" | "new" | "ctx",
+    hunkLines: DiffLineEntry[],
+    idx: number,
+    splitCol?: "left" | "right",
   ) {
+    if (isStale() || ev.button !== 0) return;
     ev.preventDefault();
+    ev.stopPropagation();
+    setDragState({
+      filePath,
+      revLabel,
+      side,
+      hunkLines,
+      anchorIdx: idx,
+      currentIdx: idx,
+      moved: false,
+      splitCol,
+    });
+  }
+
+  function extendLineDrag(
+    filePath: string,
+    idx: number,
+    splitCol?: "left" | "right",
+  ) {
+    const d = dragState();
+    if (!d) return;
+    if (d.filePath !== filePath) return;
+    if (d.splitCol && splitCol && d.splitCol !== splitCol) return;
+    if (d.currentIdx === idx) return;
+    setDragState({ ...d, currentIdx: idx, moved: true });
+  }
+
+  function openSelectionDraft(draft: DiffSelectionDraft, allowToggle: boolean) {
     if (isStale()) return;
-    const note = commentText().trim();
-    if (!note) return;
+    const cur = selectionDraft();
+    if (
+      allowToggle &&
+      cur &&
+      cur.key === draft.key &&
+      cur.side === draft.side &&
+      cur.startLine === draft.startLine &&
+      cur.endLine === draft.endLine
+    ) {
+      setSelectionDraft(null);
+      setDraftNote("");
+      return;
+    }
+    setSelectionDraft(draft);
+    setDraftNote("");
     window.dispatchEvent(
-      new CustomEvent("pt-insert-reference", {
+      new CustomEvent("pt-pin-tab", {
         detail: {
           session_key: p.view.session_key,
-          reference: {
-            uid: crypto.randomUUID(),
-            title: shortLabel,
-            text,
-            note,
-            pane: p.pane.id,
-            anchor: origin,
-          },
+          pane_id: p.pane.id,
         },
       }),
     );
-    setCommentCounts((prev) => ({
-      ...prev,
-      [filePath]: (prev[filePath] ?? 0) + 1,
-    }));
-    setCommentingAnchor(null);
-    setCommentText("");
   }
 
-  function renderCommentForm(
+  function finalizeDragSelection() {
+    const d = dragState();
+    setDragState(null);
+    if (!d) return;
+    lastPointerFinalizeMs = Date.now();
+    const lo = Math.min(d.anchorIdx, d.currentIdx);
+    const hi = Math.max(d.anchorIdx, d.currentIdx);
+    const draft = buildSelectionDraftFromRange(
+      d.filePath,
+      d.revLabel,
+      d.side,
+      d.hunkLines,
+      lo,
+      hi,
+      d.splitCol,
+    );
+    if (!draft) return;
+    openSelectionDraft(draft, !d.moved);
+  }
+
+  function isLineInActiveRange(
     filePath: string,
-    shortLabel: string,
-    origin: string,
-    text: string,
+    idx: number,
+    lineNum: number | null,
+    side: "old" | "new" | "ctx",
+    splitCol?: "left" | "right",
+  ): boolean {
+    const d = dragState();
+    if (d && d.filePath === filePath) {
+      if (d.splitCol && splitCol && d.splitCol !== splitCol) return false;
+      const lo = Math.min(d.anchorIdx, d.currentIdx);
+      const hi = Math.max(d.anchorIdx, d.currentIdx);
+      if (idx >= lo && idx <= hi) return true;
+    }
+    const sel = selectionDraft();
+    if (
+      sel &&
+      sel.filePath === filePath &&
+      lineNum != null &&
+      sel.startLine != null &&
+      sel.endLine != null
+    ) {
+      if (splitCol) {
+        const wantSide = splitCol === "left" ? "old" : "new";
+        if (sel.side !== wantSide) return false;
+      } else if (sel.side === "old" && side === "new") {
+        return false;
+      } else if (sel.side === "new" && side === "old") {
+        return false;
+      }
+      const lo = Math.min(sel.startLine, sel.endLine);
+      const hi = Math.max(sel.startLine, sel.endLine);
+      return lineNum >= lo && lineNum <= hi;
+    }
+    return false;
+  }
+
+  function submitReviewSelection(
+    ev: Event,
+    draft: DiffSelectionDraft,
+    mode: "comment" | "quote",
   ) {
+    ev.preventDefault();
+    if (isStale()) return;
+    const note = mode === "quote" ? "" : draftNote().trim();
+    if (mode === "comment" && !note) return;
+    const doc = diffDoc();
+    const ws = loadedWorkspace();
+    const anchorObj: DiffAnchor = {
+      filePath: draft.filePath,
+      side: draft.side,
+      startLine: draft.startLine,
+      endLine: draft.endLine,
+      revLabel: draft.revLabel,
+      workspace: ws,
+      resolvedFromCommit: doc?.resolved_from_commit ?? null,
+      resolvedToCommit: doc?.resolved_to_commit ?? null,
+      quote: draft.lines.join("\n"),
+      beforeText: draft.beforeText,
+      afterText: draft.afterText,
+    };
+    const { origin, shortLabel } = buildDiffReferenceLabels(anchorObj);
+    addReference(p.view.session_key, {
+      source: "diff",
+      title: shortLabel,
+      text: anchorObj.quote,
+      note,
+      pane: p.pane.id,
+      anchor: origin,
+      diff: anchorObj,
+    });
+    setSelectionDraft(null);
+    setDraftNote("");
+  }
+
+  function renderUnifiedSelectionForm(draft: DiffSelectionDraft) {
+    const ws = loadedWorkspace();
+    const { shortLabel } = buildDiffReferenceLabels({
+      filePath: draft.filePath,
+      side: draft.side,
+      startLine: draft.startLine,
+      endLine: draft.endLine,
+      revLabel: draft.revLabel,
+      workspace: ws,
+    });
+    const isMultiLine = draft.lines.length > 1;
     return (
       <form
         ref={(el) => {
@@ -1870,10 +2239,15 @@ export function DiffViewer(p: DocumentProps) {
         }}
         class="diff-comment-form row"
         data-diff-comment-form
-        onSubmit={(ev) =>
-          submitLineComment(ev, filePath, shortLabel, origin, text)
-        }
+        data-diff-selection-lines={draft.lines.length}
+        onSubmit={(ev) => submitReviewSelection(ev, draft, "comment")}
       >
+        <Show when={isMultiLine}>
+          <span class="diff-range-badge mono" data-diff-range-badge>
+            {formatDiffLineRange(draft.side, draft.startLine, draft.endLine)} (
+            {draft.lines.length} lines)
+          </span>
+        </Show>
         <input
           ref={(el) => {
             queueMicrotask(() => {
@@ -1884,15 +2258,15 @@ export function DiffViewer(p: DocumentProps) {
           class="fill"
           aria-label={`Line comment for ${shortLabel}`}
           placeholder={`Comment on ${shortLabel}…`}
-          value={commentText()}
-          onInput={(ev) => setCommentText(ev.currentTarget.value)}
+          value={draftNote()}
+          onInput={(ev) => setDraftNote(ev.currentTarget.value)}
           onKeyDown={(ev) => {
             if (ev.defaultPrevented || isImeEvent(ev)) return;
             if (ev.key === "Escape") {
               ev.preventDefault();
               ev.stopPropagation();
-              setCommentingAnchor(null);
-              setCommentText("");
+              setSelectionDraft(null);
+              setDraftNote("");
             }
           }}
           autofocus
@@ -1902,9 +2276,16 @@ export function DiffViewer(p: DocumentProps) {
         </button>
         <button
           type="button"
+          data-diff-quote-btn
+          onClick={(ev) => submitReviewSelection(ev, draft, "quote")}
+        >
+          Quote
+        </button>
+        <button
+          type="button"
           onClick={() => {
-            setCommentingAnchor(null);
-            setCommentText("");
+            setSelectionDraft(null);
+            setDraftNote("");
           }}
         >
           Cancel
@@ -1919,22 +2300,22 @@ export function DiffViewer(p: DocumentProps) {
     side: "old" | "new" | "ctx",
     lineNum: number | null,
   ) {
-    const lnPart = lineNum != null ? ` L${lineNum}` : "";
-    const ws = loadedWorkspace();
-    const wsPrefix = ws ? `${workspaceLabel(ws)} · ` : "";
-    return {
-      origin: `${wsPrefix}${revLabel} · ${filePath} ${side}${lnPart}`,
-      shortLabel: ws
-        ? `${workspaceLabel(ws)}/${filePath} (${side}${lnPart} · ${revLabel})`
-        : `${filePath} (${side}${lnPart} · ${revLabel})`,
-    };
+    return buildDiffReferenceLabels({
+      filePath,
+      revLabel,
+      side,
+      startLine: lineNum,
+      endLine: lineNum,
+      workspace: loadedWorkspace(),
+    });
   }
 
   function renderSplitCell(
     col: "left" | "right",
     line: DiffLineEntry | null,
+    lineIdx: number,
+    allLines: DiffLineEntry[],
     spans: RenderedSpan[],
-    lineKey: string,
     filePath: string,
     revLabel: string,
   ) {
@@ -1960,12 +2341,21 @@ export function DiffViewer(p: DocumentProps) {
         : line.kind === "add"
           ? "+"
           : " ";
+    const selected = () =>
+      line != null &&
+      lineIdx >= 0 &&
+      isLineInActiveRange(filePath, lineIdx, lineNum, side, col);
     return (
       <div
         class={`diff-split-cell ${col} ${cls}`}
+        classList={{ "diff-line-selected": selected() }}
         data-origin={meta?.origin}
         data-diff-side={line ? side : undefined}
         data-diff-line={line ? (lineNum ?? "") : undefined}
+        data-diff-selected={selected() ? "true" : undefined}
+        onPointerEnter={() => {
+          if (line && lineIdx >= 0) extendLineDrag(filePath, lineIdx, col);
+        }}
       >
         <Show when={line}>
           {(ln) => (
@@ -1975,23 +2365,58 @@ export function DiffViewer(p: DocumentProps) {
                 class="diff-comment-btn"
                 data-diff-comment-btn
                 disabled={isStale()}
-                title={`Comment on ${meta!.shortLabel}`}
+                title={`Comment or drag to select lines (${meta!.shortLabel})`}
                 aria-label={`Comment on ${meta!.shortLabel}`}
+                onPointerDown={(ev) => {
+                  if (lineIdx >= 0) {
+                    startLineDrag(
+                      ev,
+                      filePath,
+                      revLabel,
+                      side,
+                      allLines,
+                      lineIdx,
+                      col,
+                    );
+                  }
+                }}
                 onClick={(ev) => {
                   ev.stopPropagation();
-                  openCommentBox({
-                    key: lineKey,
-                    filePath,
-                    revLabel,
-                    side,
-                    lineNumber: lineNum,
-                    text: ln().text,
-                  });
+                  if (Date.now() - lastPointerFinalizeMs < 80) return;
+                  if (lineIdx >= 0) {
+                    const draft = buildSelectionDraftFromRange(
+                      filePath,
+                      revLabel,
+                      side,
+                      allLines,
+                      lineIdx,
+                      lineIdx,
+                      col,
+                    );
+                    if (draft) openSelectionDraft(draft, true);
+                  }
                 }}
               >
                 +
               </button>
-              <span class="ln">{lineNum ?? ""}</span>
+              <span
+                class="ln"
+                onPointerDown={(ev) => {
+                  if (lineIdx >= 0) {
+                    startLineDrag(
+                      ev,
+                      filePath,
+                      revLabel,
+                      side,
+                      allLines,
+                      lineIdx,
+                      col,
+                    );
+                  }
+                }}
+              >
+                {lineNum ?? ""}
+              </span>
               <span class="sign">{sign}</span>
               <span class="diff-text">
                 {renderHighlightedLine(spans, ln().text, showWhitespace())}
@@ -2114,8 +2539,8 @@ export function DiffViewer(p: DocumentProps) {
                   l.kind === "context" && l.old_line != null
                     ? commentLineKey(filePath, "old", l.old_line)
                     : null;
-                const activeAnchor = () => {
-                  const a = commentingAnchor();
+                const activeDraft = () => {
+                  const a = selectionDraft();
                   if (!a) return null;
                   if (
                     a.key === lineKey ||
@@ -2125,34 +2550,49 @@ export function DiffViewer(p: DocumentProps) {
                   }
                   return null;
                 };
+                const selected = () =>
+                  isLineInActiveRange(filePath, entry.idx, lineNum, side);
                 const spans = () => highlighted()[entry.idx] ?? [];
                 return (
                   <>
                     <div
                       class={`diff-line ${lineClass}`}
+                      classList={{ "diff-line-selected": selected() }}
                       data-origin={origin}
                       data-diff-side={side}
                       data-diff-line={lineNum ?? ""}
+                      data-diff-selected={selected() ? "true" : undefined}
+                      onPointerEnter={() => extendLineDrag(filePath, entry.idx)}
                     >
                       <button
                         type="button"
                         class="diff-comment-btn"
                         data-diff-comment-btn
                         disabled={isStale()}
-                        title={`Comment on ${shortLabel}`}
+                        title={`Comment or drag to select lines (${shortLabel})`}
                         aria-label={`Comment on ${shortLabel}`}
+                        onPointerDown={(ev) =>
+                          startLineDrag(
+                            ev,
+                            filePath,
+                            revLabel,
+                            side,
+                            lines(),
+                            entry.idx,
+                          )
+                        }
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          openCommentBox(
-                            activeAnchor() ?? {
-                              key: lineKey,
-                              filePath,
-                              revLabel,
-                              side,
-                              lineNumber: lineNum,
-                              text: l.text,
-                            },
+                          if (Date.now() - lastPointerFinalizeMs < 80) return;
+                          const draft = buildSelectionDraftFromRange(
+                            filePath,
+                            revLabel,
+                            side,
+                            lines(),
+                            entry.idx,
+                            entry.idx,
                           );
+                          if (draft) openSelectionDraft(draft, true);
                         }}
                       >
                         +
@@ -2160,12 +2600,32 @@ export function DiffViewer(p: DocumentProps) {
                       <span
                         class="ln ln-old"
                         data-diff-old-line={l.old_line ?? ""}
+                        onPointerDown={(ev) =>
+                          startLineDrag(
+                            ev,
+                            filePath,
+                            revLabel,
+                            side,
+                            lines(),
+                            entry.idx,
+                          )
+                        }
                       >
                         {l.old_line ?? ""}
                       </span>
                       <span
                         class="ln ln-new"
                         data-diff-new-line={l.new_line ?? ""}
+                        onPointerDown={(ev) =>
+                          startLineDrag(
+                            ev,
+                            filePath,
+                            revLabel,
+                            side,
+                            lines(),
+                            entry.idx,
+                          )
+                        }
                       >
                         {l.new_line ?? ""}
                       </span>
@@ -2180,21 +2640,8 @@ export function DiffViewer(p: DocumentProps) {
                         )}
                       </span>
                     </div>
-                    <Show when={activeAnchor()} keyed>
-                      {(anchor) => {
-                        const meta = lineMeta(
-                          anchor.filePath,
-                          anchor.revLabel,
-                          anchor.side,
-                          anchor.lineNumber,
-                        );
-                        return renderCommentForm(
-                          anchor.filePath,
-                          meta.shortLabel,
-                          meta.origin,
-                          anchor.text,
-                        );
-                      }}
+                    <Show when={activeDraft()} keyed>
+                      {(draft) => renderUnifiedSelectionForm(draft)}
                     </Show>
                   </>
                 );
@@ -2211,8 +2658,8 @@ export function DiffViewer(p: DocumentProps) {
                 const rightKey = row.right
                   ? commentLineKey(filePath, "new", row.right.new_line)
                   : "";
-                const activeAnchor = () => {
-                  const a = commentingAnchor();
+                const activeDraft = () => {
+                  const a = selectionDraft();
                   if (!a) return null;
                   if (
                     (row.left && a.key === leftKey) ||
@@ -2232,35 +2679,24 @@ export function DiffViewer(p: DocumentProps) {
                       {renderSplitCell(
                         "left",
                         row.left,
+                        row.leftIdx,
+                        lines(),
                         leftSpans(),
-                        leftKey,
                         filePath,
                         revLabel,
                       )}
                       {renderSplitCell(
                         "right",
                         row.right,
+                        row.rightIdx,
+                        lines(),
                         rightSpans(),
-                        rightKey,
                         filePath,
                         revLabel,
                       )}
                     </div>
-                    <Show when={activeAnchor()} keyed>
-                      {(anchor) => {
-                        const meta = lineMeta(
-                          anchor.filePath,
-                          anchor.revLabel,
-                          anchor.side,
-                          anchor.lineNumber,
-                        );
-                        return renderCommentForm(
-                          anchor.filePath,
-                          meta.shortLabel,
-                          meta.origin,
-                          anchor.text,
-                        );
-                      }}
+                    <Show when={activeDraft()} keyed>
+                      {(draft) => renderUnifiedSelectionForm(draft)}
                     </Show>
                   </>
                 );
@@ -2324,7 +2760,7 @@ export function DiffViewer(p: DocumentProps) {
           const meta = statusMeta(f.status);
           const counts = fileCounts(f);
           const label = displayFilePath(f);
-          const comments = () => commentCounts()[f.path] ?? 0;
+          const comments = () => commentCountsByFile()[f.path] ?? 0;
           const viewed = () => isFileViewed(f.path);
           return (
             <div
@@ -2427,11 +2863,16 @@ export function DiffViewer(p: DocumentProps) {
 
   function selectWorkspace(next: string) {
     if (next === workspace()) return;
+    const baseSpec = rangeBaseSpec();
+    const hadSelectedCommit = selectedCommitId() !== null;
     batch(() => {
       setWorkspace(next);
       setSelectedCommitId(null);
       setRangeCommits([]);
       setRangeBaseSpec(null);
+      if (hadSelectedCommit && baseSpec) {
+        apply({ ...baseSpec });
+      }
       setFilterPaths([]);
       setFilterBanner("");
     });
@@ -2475,6 +2916,7 @@ export function DiffViewer(p: DocumentProps) {
         "is-stacked-sidebar": isStackedSidebar(),
       }}
       ref={rootEl}
+      tabindex="-1"
       data-diff-viewer
       data-diff-preferred-mode={preferredMode()}
       data-diff-effective-mode={effectiveMode()}
@@ -2836,8 +3278,8 @@ export function DiffViewer(p: DocumentProps) {
                       class="diff-tool-btn"
                       data-diff-prev-hunk
                       disabled={hunks().length === 0}
-                      title="Previous hunk (p)"
-                      aria-label="Previous hunk (p)"
+                      title="Previous hunk (k / p)"
+                      aria-label="Previous hunk (k / p)"
                       onClick={() => jumpToHunk(-1)}
                     >
                       <ChevronUp />
@@ -2856,14 +3298,31 @@ export function DiffViewer(p: DocumentProps) {
                       class="diff-tool-btn"
                       data-diff-next-hunk
                       disabled={hunks().length === 0}
-                      title="Next hunk (n)"
-                      aria-label="Next hunk (n)"
+                      title="Next hunk (j / n)"
+                      aria-label="Next hunk (j / n)"
                       onClick={() => jumpToHunk(1)}
                     >
                       <ChevronDown />
                       <kbd>n</kbd>
                     </button>
                   </div>
+                  <Show when={sessionRefs().length > 0}>
+                    <button
+                      type="button"
+                      class="diff-tool-btn"
+                      classList={{ active: reviewTrayOpen() }}
+                      data-diff-review-tray-toggle
+                      aria-pressed={reviewTrayOpen()}
+                      title="Toggle review comments tray"
+                      onClick={() => setReviewTrayOpen((v) => !v)}
+                    >
+                      <MessageSquare />
+                      <span>Review</span>
+                      <span class="diff-review-count mono">
+                        {sessionRefs().length}
+                      </span>
+                    </button>
+                  </Show>
                   <button
                     type="button"
                     class="diff-tool-btn"
@@ -3036,16 +3495,25 @@ export function DiffViewer(p: DocumentProps) {
                     <For
                       each={visibleFiles()}
                       fallback={
-                        <p
-                          class={isFiltered() ? "muted" : undefined}
+                        <div
+                          class="diff-empty-state"
+                          data-diff-empty-state
                           data-diff-filtered-empty={
                             isFiltered() ? "true" : undefined
                           }
                         >
-                          {isFiltered()
-                            ? "No working-copy changes for these files"
-                            : "No differences"}
-                        </p>
+                          <GitCommitHorizontal class="diff-empty-icon" />
+                          <div class="diff-empty-title">
+                            {isFiltered()
+                              ? "No working-copy changes for these files"
+                              : "No differences"}
+                          </div>
+                          <div class="diff-empty-subtitle muted">
+                            {isFiltered()
+                              ? "Clear the file filter to inspect other changes."
+                              : "The selected revision has no changed files."}
+                          </div>
+                        </div>
                       }
                     >
                       {(f, fi) => {
@@ -3143,13 +3611,49 @@ export function DiffViewer(p: DocumentProps) {
                                 </Show>
                               </button>
                               <div class="diff-file-head-actions">
+                                <button
+                                  type="button"
+                                  class="diff-file-action-btn diff-file-copy-btn"
+                                  data-diff-copy-file-path={f.path}
+                                  data-copied={
+                                    copiedFilePath() === f.path
+                                      ? "true"
+                                      : undefined
+                                  }
+                                  title={
+                                    copiedFilePath() === f.path
+                                      ? "Copied path"
+                                      : `Copy path: ${f.path}`
+                                  }
+                                  aria-label={`Copy path ${f.path}`}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    void copyFilePath(f.path);
+                                  }}
+                                >
+                                  <Show
+                                    when={copiedFilePath() === f.path}
+                                    fallback={<Copy />}
+                                  >
+                                    <Check />
+                                  </Show>
+                                </button>
                                 <Show when={f.status !== "deleted"}>
                                   <button
                                     type="button"
                                     class="diff-file-action-btn"
                                     data-diff-open-file={f.path}
-                                    title={`Open ${f.path} in editor`}
-                                    aria-label={`Open ${f.path} in editor`}
+                                    disabled={isExternalWorkspace()}
+                                    title={
+                                      isExternalWorkspace()
+                                        ? "Cannot open external workspace files in this project's editor"
+                                        : `Open ${f.path} in editor`
+                                    }
+                                    aria-label={
+                                      isExternalWorkspace()
+                                        ? `Cannot open external workspace file ${f.path}`
+                                        : `Open ${f.path} in editor`
+                                    }
                                     onClick={(ev) => {
                                       ev.stopPropagation();
                                       openFileInTab(f.path);
@@ -3497,6 +4001,188 @@ export function DiffViewer(p: DocumentProps) {
           </div>
         </div>
       </div>
+
+      <Show when={sessionRefs().length > 0 && reviewTrayOpen()}>
+        <section
+          class="diff-review-tray"
+          data-diff-review-tray
+          aria-label="Review comments"
+        >
+          <div class="diff-review-tray-head">
+            <span class="diff-review-tray-title">
+              <MessageSquare />
+              <span>Review items</span>
+              <span class="diff-review-count mono">
+                {sessionRefs().length}
+              </span>
+            </span>
+            <button
+              type="button"
+              class="diff-review-tray-close"
+              aria-label="Hide review tray"
+              title="Hide review tray"
+              onClick={() => setReviewTrayOpen(false)}
+            >
+              <X />
+            </button>
+          </div>
+          <ul class="diff-review-tray-list">
+            <For each={sessionRefs()}>
+              {(item) => {
+                const isEditing = () => editingTrayUid() === item.uid;
+                const locationLabel = () =>
+                  item.diff
+                    ? `${item.diff.filePath} · ${formatDiffLineRange(item.diff.side, item.diff.startLine, item.diff.endLine)}`
+                    : item.title;
+                const quotePreview = () => {
+                  const lines = (item.text || "").split("\n");
+                  const head = lines.slice(0, 2).join(" / ");
+                  return head.length > 140 ? head.slice(0, 140) + "…" : head;
+                };
+                return (
+                  <li
+                    class="diff-review-tray-item"
+                    classList={{ stale: !!item.stale }}
+                    data-review-tray-item={item.uid}
+                    data-review-tray-stale={item.stale ? "true" : "false"}
+                  >
+                    <div class="diff-review-tray-item-top">
+                      <span
+                        class="diff-review-tray-location mono truncate"
+                        data-review-tray-location
+                        title={locationLabel()}
+                      >
+                        {locationLabel()}
+                      </span>
+                      <Show when={item.stale}>
+                        <span
+                          class="diff-stale-badge"
+                          data-diff-ref-stale
+                          title="This comment could not be matched in the current diff"
+                        >
+                          Stale
+                        </span>
+                      </Show>
+                      <div class="diff-review-tray-actions">
+                        <Show when={item.diff}>
+                          <button
+                            type="button"
+                            class="diff-review-action-btn"
+                            data-review-tray-jump
+                            disabled={!!item.stale}
+                            title={
+                              item.stale
+                                ? "Line no longer present in current diff"
+                                : "Jump to line"
+                            }
+                            aria-label="Jump to line"
+                            onClick={() => jumpToDiffReference(item)}
+                          >
+                            <CornerDownRight />
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class="diff-review-action-btn"
+                          data-review-tray-edit
+                          title="Edit comment"
+                          aria-label="Edit comment"
+                          onClick={() => {
+                            setEditingTrayUid(item.uid);
+                            setEditingTrayNote(item.note);
+                          }}
+                        >
+                          <Pencil />
+                        </button>
+                        <button
+                          type="button"
+                          class="diff-review-action-btn"
+                          data-review-tray-delete
+                          title="Delete comment"
+                          aria-label="Delete comment"
+                          onClick={() => {
+                            if (editingTrayUid() === item.uid) {
+                              setEditingTrayUid(null);
+                            }
+                            removeReference(p.view.session_key, item.uid);
+                          }}
+                        >
+                          <Trash2 />
+                        </button>
+                      </div>
+                    </div>
+                    <Show when={quotePreview()}>
+                      <div
+                        class="diff-review-tray-quote mono truncate"
+                        data-review-tray-quote
+                      >
+                        {quotePreview()}
+                      </div>
+                    </Show>
+                    <Show
+                      when={isEditing()}
+                      fallback={
+                        <div
+                          class="diff-review-tray-note"
+                          data-review-tray-note
+                        >
+                          {item.note || (
+                            <span class="muted">Quoted reference</span>
+                          )}
+                        </div>
+                      }
+                    >
+                      <form
+                        class="diff-review-tray-edit-form row"
+                        onSubmit={(ev) => {
+                          ev.preventDefault();
+                          updateReference(p.view.session_key, item.uid, {
+                            note: editingTrayNote().trim(),
+                          });
+                          setEditingTrayUid(null);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          class="fill"
+                          data-review-tray-edit-input
+                          aria-label="Edit review comment"
+                          value={editingTrayNote()}
+                          onInput={(ev) =>
+                            setEditingTrayNote(ev.currentTarget.value)
+                          }
+                          onKeyDown={(ev) => {
+                            if (ev.key === "Escape") {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                              setEditingTrayUid(null);
+                            }
+                          }}
+                          autofocus
+                        />
+                        <button
+                          type="submit"
+                          class="primary"
+                          data-review-tray-save
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          data-review-tray-cancel
+                          onClick={() => setEditingTrayUid(null)}
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    </Show>
+                  </li>
+                );
+              }}
+            </For>
+          </ul>
+        </section>
+      </Show>
     </div>
   );
 }

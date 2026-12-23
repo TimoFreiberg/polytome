@@ -173,21 +173,15 @@ test("N6: Ctrl+R reverse-incremental search, draft+attachment stash/restore, and
 
     // 3. Stashed draft + attachments (reference chip + image) restored on Escape, preserved on Enter.
     await composer.fill("Unsent draft with attachments");
-    await page.evaluate(() => {
-      window.dispatchEvent(
-        new CustomEvent("pt-insert-reference", {
-          detail: {
-            reference: {
-              uid: "ref-n6-1",
-              pane: "chat",
-              title: "README.md",
-              note: "Line 12",
-              text: "Check history format",
-            },
-          },
-        }),
-      );
-    });
+    const transcriptPara = page.locator(".pane .markdown p").first();
+    await expect(transcriptPara).toBeVisible();
+    const paraBox = await transcriptPara.boundingBox();
+    if (!paraBox) throw new Error("Transcript paragraph has no bounding box");
+    await page.mouse.dblclick(paraBox.x + 20, paraBox.y + paraBox.height / 2);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).dblclick();
+    await expect(pin).toHaveCount(0);
     const pngBase64 =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     await page.locator('.compose input[type="file"]').setInputFiles({
@@ -195,7 +189,9 @@ test("N6: Ctrl+R reverse-incremental search, draft+attachment stash/restore, and
       mimeType: "image/png",
       buffer: Buffer.from(pngBase64, "base64"),
     });
-    await expect(composer.locator(".chip")).toContainText("README.md");
+    await expect(composer.locator(".chip")).toHaveCount(1);
+    const chipText = await composer.locator(".chip").first().textContent();
+    expect(chipText).toBeTruthy();
     await expect(page.locator(".compose img")).toHaveCount(1);
 
     await composer.click();
@@ -209,7 +205,7 @@ test("N6: Ctrl+R reverse-incremental search, draft+attachment stash/restore, and
     await expect(searchBar).toHaveCount(0);
     await expect(composer).toBeFocused();
     await expect(composer).toContainText("Unsent draft with attachments");
-    await expect(composer.locator(".chip")).toContainText("README.md");
+    await expect(composer.locator(".chip")).toHaveCount(1);
     await expect(page.locator(".compose img")).toHaveCount(1);
 
     // Accepting with Enter preserves attached reference chip and image.
@@ -219,7 +215,7 @@ test("N6: Ctrl+R reverse-incremental search, draft+attachment stash/restore, and
     await searchInput.press("Enter");
     await expect(searchBar).toHaveCount(0);
     await expect(composer).toContainText("Deploy staging release");
-    await expect(composer.locator(".chip")).toContainText("README.md");
+    await expect(composer.locator(".chip")).toHaveCount(1);
     await expect(page.locator(".compose img")).toHaveCount(1);
 
     // 4. Regression: focusing/editing composer or sending while Ctrl+R is open closes search and never resurrects stale stash on Escape.
