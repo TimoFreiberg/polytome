@@ -1691,3 +1691,217 @@ test("ImageLightbox & ImageViewer: large image Fit scale derives from rendered/n
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-image-lightbox]")).toHaveCount(0);
 });
+
+test("ImageLightbox active toolbar buttons resolve accent styling inside .shell and light mode preserves focus-ring/selection contrast", async ({
+  page,
+}) => {
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary()],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [
+            {
+              id: "default",
+              title: "Polytoken Default",
+              source: "polytoken_builtin",
+              tokens: {
+                bg: "#181818",
+                fg: "#dcdcdc",
+                accent: "#78c8ff",
+                sel: "#465a82",
+                "focus-ring": "#142d5a",
+                "prompt-sel": "#465a82",
+              },
+              dark_tokens: {
+                bg: "#181818",
+                fg: "#dcdcdc",
+                accent: "#78c8ff",
+                sel: "#465a82",
+                "focus-ring": "#142d5a",
+                "prompt-sel": "#465a82",
+              },
+              light_tokens: {
+                bg: "#ffffff",
+                box: "#eeeeee",
+                fg: "#1e1e1e",
+                accent: "#0064dc",
+                sel: "#c7ddf7",
+                "focus-ring": "#2678e4",
+                "prompt-sel": "#c7ddf7",
+              },
+            },
+          ],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: {
+              theme: "default",
+              theme_variant: "light",
+              keymap_overrides: {},
+              ssh_hosts: [],
+            },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:img",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [
+            makeTurnWithAttachments("turn-theme-check", [
+              {
+                attachment_id: "att-red",
+                media_type: "image/png",
+                byte_length: Buffer.from(RED_PNG_B64, "base64").length,
+                availability: "available",
+                text_fallback: "red.png",
+              },
+            ]),
+          ],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "read_attachment") {
+        data = {
+          artifact_id: req.artifact_id,
+          offset: 0,
+          total_bytes: Buffer.from(RED_PNG_B64, "base64").length,
+          media_type: "image/png",
+          data_base64: RED_PNG_B64,
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:img", entries: [] };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.goto("/");
+  await expect(page.locator(".shell")).toHaveAttribute("data-variant", "light");
+
+  // 1. Verify computed light-mode focus-ring & selection colors (not yellow #ffe696 or near-white #e1eeff).
+  const lightThemeMetrics = await page.evaluate(() => {
+    const shell = document.querySelector(".shell") as HTMLElement;
+    const probe = document.createElement("div");
+    probe.style.color = "var(--focus-ring)";
+    probe.style.backgroundColor = "var(--sel)";
+    probe.style.borderColor = "var(--prompt-sel)";
+    shell.appendChild(probe);
+    const cs = getComputedStyle(probe);
+    const focusColor = cs.color;
+    const selColor = cs.backgroundColor;
+    const promptSelColor = cs.borderColor;
+    probe.remove();
+
+    const parseRgb = (str: string) => {
+      const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      if (!m) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3])] as const;
+    };
+    const luminance = (rgb: readonly [number, number, number]) => {
+      const ch = rgb.map((v) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+    };
+    const contrast = (a: readonly [number, number, number], b: readonly [number, number, number]) => {
+      const la = luminance(a);
+      const lb = luminance(b);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    };
+
+    const focusRgb = parseRgb(focusColor);
+    const selRgb = parseRgb(selColor);
+    const promptSelRgb = parseRgb(promptSelColor);
+    return {
+      focusColor,
+      selColor,
+      promptSelColor,
+      focusRgb,
+      selRgb,
+      promptSelRgb,
+      focusVsWhite: focusRgb ? contrast(focusRgb, [255, 255, 255]) : 0,
+      focusVsBox: focusRgb ? contrast(focusRgb, [238, 238, 238]) : 0,
+    };
+  });
+
+  expect(lightThemeMetrics.focusVsWhite).toBeGreaterThanOrEqual(3.0);
+  expect(lightThemeMetrics.focusVsBox).toBeGreaterThanOrEqual(3.0);
+  // Soft blue accent tint: blue channel > green > red (not yellow where red > blue).
+  expect(lightThemeMetrics.selRgb).not.toBeNull();
+  expect(lightThemeMetrics.selRgb![2]).toBeGreaterThan(lightThemeMetrics.selRgb![0]);
+  expect(lightThemeMetrics.promptSelRgb).toEqual(lightThemeMetrics.selRgb);
+
+  // 2. Open ImageLightbox and verify it mounts inside .shell and active Fit / 100% / checkerboard buttons resolve accent styles.
+  await page.locator("[data-prompt-image-thumb]").first().click();
+  const lightbox = page.locator("[data-image-lightbox]");
+  await expect(lightbox).toBeVisible();
+
+  const mountedInShell = await page.evaluate(() => {
+    const shell = document.querySelector(".shell");
+    const lb = document.querySelector("[data-image-lightbox]");
+    return Boolean(shell && lb && shell.contains(lb));
+  });
+  expect(mountedInShell).toBe(true);
+
+  const readBtnColors = async (selector: string) =>
+    page.locator(selector).evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        color: cs.color,
+        borderColor: cs.borderTopColor,
+        backgroundColor: cs.backgroundColor,
+      };
+    });
+
+  // Fit and checkerboard are active initially; 100% is inactive.
+  const fitActive = await readBtnColors("[data-lightbox-reset]");
+  const checkerActive = await readBtnColors("[data-lightbox-checker]");
+  const actualInactive = await readBtnColors("[data-lightbox-actual]");
+
+  // Active Fit button must not fall back to the inactive white text / transparent background.
+  expect(fitActive.color).not.toBe(actualInactive.color);
+  expect(fitActive.borderColor).not.toBe(actualInactive.borderColor);
+  expect(fitActive.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+  expect(checkerActive.borderColor).toBe(fitActive.borderColor);
+  expect(checkerActive.backgroundColor).toBe(fitActive.backgroundColor);
+
+  // Switch to 100% -> 100% gets the active accent styles, Fit reverts to inactive (wait for 120ms transition).
+  const actualBtn = page.locator("[data-lightbox-actual]");
+  const fitBtn = page.locator("[data-lightbox-reset]");
+  await actualBtn.click();
+  await expect(actualBtn).toHaveCSS("color", fitActive.color);
+  await expect(actualBtn).toHaveCSS("border-top-color", fitActive.borderColor);
+  await expect(actualBtn).toHaveCSS("background-color", fitActive.backgroundColor);
+  await expect(fitBtn).toHaveCSS("color", actualInactive.color);
+
+  await page.keyboard.press("Escape");
+  await expect(lightbox).toHaveCount(0);
+});

@@ -152,7 +152,7 @@ body {
   --ok: var(--success);
   --info: #005ac8;
   --sel: color-mix(in srgb, var(--accent) 22%, transparent);
-  --focus-ring: color-mix(in srgb, var(--accent) 45%, transparent);
+  --focus-ring: color-mix(in srgb, var(--accent) 82%, transparent);
   --prompt-sel: color-mix(in srgb, var(--accent) 22%, transparent);
   --link: #0050c8;
   --code-inline: #820050;
@@ -7123,6 +7123,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   pointer-events: auto;
 }
 .image-lightbox-controls {
+  --lightbox-accent: var(--accent, #78c8ff);
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -7133,6 +7134,9 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   color: #f4f4f5;
   font-size: 12px;
 }
+.shell[data-variant="light"] .image-lightbox-controls {
+  --lightbox-accent: color-mix(in srgb, var(--accent, #0064dc) 45%, #ffffff);
+}
 .image-lightbox-controls button {
   padding: 2px 7px;
   font-size: 11.5px;
@@ -7142,7 +7146,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   border-radius: 999px;
   cursor: pointer;
 }
-.image-lightbox-controls button:hover:not(:disabled) {
+.image-lightbox-controls button:hover:not(:disabled):not(.chosen) {
   background: rgba(255, 255, 255, 0.12);
   border-color: rgba(255, 255, 255, 0.34);
 }
@@ -7151,9 +7155,9 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   cursor: default;
 }
 .image-lightbox-controls button.chosen {
-  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--lightbox-accent) 65%, transparent);
+  color: var(--lightbox-accent);
+  background: color-mix(in srgb, var(--lightbox-accent) 14%, transparent);
 }
 .image-lightbox-zoom-label {
   min-width: 3.4em;

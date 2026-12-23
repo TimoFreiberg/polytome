@@ -73,11 +73,11 @@ pub(crate) fn load_themes(
         }
     }
 
-    // Lift Polytoken Default's pure-black dark surfaces to a softer dark grey ramp
-    // before user YAML themes load, so a user's themes/default.yaml still takes precedence
-    // and default_dark_tokens() does not leak into other themes.
+    // Apply Polytome's default surface/focus overrides (soft dark grey ramp + high-contrast
+    // light selection/focus ring) before user YAML themes load, so a user's themes/default.yaml
+    // still takes precedence and overrides do not leak into other themes.
     if let Some(entry) = by_id.get_mut("default") {
-        apply_polytome_default_dark_overrides(entry);
+        apply_polytome_default_overrides(entry);
     }
 
     // 2. User YAML themes in <config_dir>/themes/*.yaml / *.yml.
@@ -524,9 +524,20 @@ const POLYTOME_DEFAULT_DARK_OVERRIDES: &[(&str, &str)] = &[
     ("syn-comment", "#9b9b9b"),
 ];
 
-fn apply_polytome_default_dark_overrides(entry: &mut ThemeCatalogEntry) {
+const POLYTOME_DEFAULT_LIGHT_OVERRIDES: &[(&str, &str)] = &[
+    ("sel", "#c7ddf7"),
+    ("focus-ring", "#2678e4"),
+    ("prompt-sel", "#c7ddf7"),
+];
+
+fn apply_polytome_default_overrides(entry: &mut ThemeCatalogEntry) {
     for &(key, value) in POLYTOME_DEFAULT_DARK_OVERRIDES {
         entry.dark_tokens.insert(key.to_string(), value.to_string());
+    }
+    for &(key, value) in POLYTOME_DEFAULT_LIGHT_OVERRIDES {
+        entry
+            .light_tokens
+            .insert(key.to_string(), value.to_string());
     }
     entry.tokens = entry.dark_tokens.clone();
 }
@@ -605,9 +616,9 @@ fn default_light_tokens() -> BTreeMap<String, String> {
         ("warning", "#b45a00"),
         ("success", "#008200"),
         ("info", "#005ac8"),
-        ("sel", "#ffe696"),
-        ("focus-ring", "#e1eeff"),
-        ("prompt-sel", "#ffe696"),
+        ("sel", "#c7ddf7"),
+        ("focus-ring", "#2678e4"),
+        ("prompt-sel", "#c7ddf7"),
         ("link", "#0050c8"),
         ("code-inline", "#820050"),
         ("muted-emph", "#787878"),
@@ -964,6 +975,148 @@ light:
         // Unspecified tokens in user YAML inherit Polytoken's default_dark_tokens(), not Polytome's overrides.
         assert_eq!(def.dark_tokens.get("box").map(String::as_str), Some("#1b1b1b"));
         assert_eq!(def.light_tokens.get("bg").map(String::as_str), Some("#fcfcfc"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn hex_relative_luminance(hex: &str) -> f64 {
+        let hex = hex.strip_prefix('#').expect("hex prefix");
+        assert_eq!(hex.len(), 6, "expected 6-digit hex color: #{hex}");
+        let chan = |start: usize| {
+            let v = u8::from_str_radix(&hex[start..start + 2], 16).expect("hex byte") as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(0) + 0.7152 * chan(2) + 0.0722 * chan(4)
+    }
+
+    fn contrast_ratio(a: &str, b: &str) -> f64 {
+        let la = hex_relative_luminance(a);
+        let lb = hex_relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn default_light_selection_and_focus_ring_have_clear_contrast_and_respect_user_overrides() {
+        // 1. Fallback default light theme uses soft blue accent selection and high-contrast focus ring.
+        let resolved = load_themes(None, None);
+        let def = resolved
+            .themes
+            .iter()
+            .find(|t| t.id == "default")
+            .expect("fallback default theme");
+        let sel = def.light_tokens.get("sel").expect("light sel");
+        let prompt_sel = def.light_tokens.get("prompt-sel").expect("light prompt-sel");
+        let focus_ring = def.light_tokens.get("focus-ring").expect("light focus-ring");
+        let bg = def.light_tokens.get("bg").expect("light bg");
+        let box_bg = def.light_tokens.get("box").expect("light box");
+
+        assert_eq!(sel, "#c7ddf7");
+        assert_eq!(prompt_sel, "#c7ddf7");
+        assert_eq!(focus_ring, "#2678e4");
+        assert!(
+            contrast_ratio(focus_ring, bg) >= 3.0,
+            "light focus-ring {focus_ring} on bg {bg} should meet 3:1 non-text contrast"
+        );
+        assert!(
+            contrast_ratio(focus_ring, box_bg) >= 3.0,
+            "light focus-ring {focus_ring} on box {box_bg} should meet 3:1 non-text contrast"
+        );
+
+        // 2. Explicit user YAML overrides for light selected / focus_ring / prompt_selection are preserved.
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-themes-light-override-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let themes_dir = tmp.join("themes");
+        std::fs::create_dir_all(&themes_dir).expect("mkdir themes");
+        let user_yaml = r##"
+version: 1
+title: Custom Light Focus
+light:
+  selected:
+    bg: { rgb: "#d8f0dc" }
+  focus_ring:
+    bg: { rgb: "#1d6f42" }
+  prompt_selection:
+    bg: { rgb: "#c4e8ca" }
+"##;
+        std::fs::write(themes_dir.join("default.yaml"), user_yaml).expect("write user default.yaml");
+
+        let custom = load_themes(None, Some(&tmp));
+        let user_def = custom
+            .themes
+            .iter()
+            .find(|t| t.id == "default")
+            .expect("user default theme");
+        assert_eq!(user_def.light_tokens.get("sel").map(String::as_str), Some("#d8f0dc"));
+        assert_eq!(
+            user_def.light_tokens.get("focus-ring").map(String::as_str),
+            Some("#1d6f42")
+        );
+        assert_eq!(
+            user_def.light_tokens.get("prompt-sel").map(String::as_str),
+            Some("#c4e8ca")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_default_light_overrides_legacy_polytoken_selection_and_focus_ring() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-themes-bin-light-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let bin = tmp.join("polytoken-fake-light");
+        let script = r##"#!/bin/sh
+if [ "$1" = "theme" ] && [ "$2" = "list" ]; then
+  printf '[{"identity":"default","source":"built-in"}]\n'
+  exit 0
+fi
+if [ "$1" = "vfs" ] && [ "$2" = "cat" ] && [ "$3" = "polytoken://themes/default.yaml" ]; then
+  cat <<'EOF'
+version: 1
+title: Polytoken Default
+light:
+  app_background:
+    bg: { rgb: "#ffffff" }
+  selected:
+    bg: { rgb: "#ffe696" }
+  focus_ring:
+    bg: { rgb: "#e1eeff" }
+  prompt_selection:
+    bg: { rgb: "#ffe696" }
+EOF
+  exit 0
+fi
+exit 1
+"##;
+        std::fs::write(&bin, script).expect("write fake binary");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake binary");
+
+        let resolved = load_themes(Some(&bin), None);
+        let def = resolved
+            .themes
+            .iter()
+            .find(|t| t.id == "default")
+            .expect("binary default theme");
+        for &(key, expected) in POLYTOME_DEFAULT_LIGHT_OVERRIDES {
+            assert_eq!(
+                def.light_tokens.get(key).map(String::as_str),
+                Some(expected),
+                "binary default light_tokens[{key}]"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

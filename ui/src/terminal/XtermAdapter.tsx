@@ -113,7 +113,7 @@ function readThemeOptions(anchor: HTMLElement | null): {
       foreground: fg,
       cursor: accent,
       cursorAccent: bg,
-      selectionBackground: cssVar(s, "--sel") || (light ? "#ffe696" : "#2c3d59"),
+      selectionBackground: cssVar(s, "--sel") || (light ? "#c7ddf7" : "#2c3d59"),
       black: light ? fg : (cssVar(s, "--rail", "--bg") || "#212121"),
       red,
       green,
@@ -216,7 +216,7 @@ export function createTerminalHandle(): TerminalHandle {
     const root = themeRootOf(containerEl ?? hostEl);
     const s = getComputedStyle(root);
     const light = root.dataset.variant === "light" || currentLight;
-    const sel = cssVar(s, "--sel") || (light ? "#ffe696" : "#2c3d59");
+    const sel = cssVar(s, "--sel") || (light ? "#c7ddf7" : "#2c3d59");
     const accent = cssVar(s, "--accent", "--gold") || (light ? "#0064dc" : "#78c8ff");
     return {
       matchBackground: sel,

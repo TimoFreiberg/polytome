@@ -206,6 +206,11 @@ export function ImageLightbox(p: {
           ariaLabel="Image preview"
           backdropClass="image-lightbox-backdrop"
           backdropDataAttr="data-image-lightbox"
+          mount={
+            (p.opener?.closest(".shell") as HTMLElement | null) ??
+            document.querySelector<HTMLElement>(".shell") ??
+            document.body
+          }
           initialFocus={() => closeBtnEl}
           restoreFocus={() => p.opener}
           onKeyDown={(e) => {
