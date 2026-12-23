@@ -11,6 +11,7 @@ import {
   ArrowUp,
   Folder,
   Plus,
+  Square,
   X,
 } from "lucide-solid";
 import type { Live } from "./live";
@@ -240,6 +241,7 @@ export function Composer(p: {
     [historyNotice, setHistoryNotice] = createSignal<string | null>(null),
     [status, info] = createSignal(""),
     [sending, wait] = createSignal(false),
+    [cancelling, setCancelling] = createSignal(false),
     [suggestions, suggest] = createSignal<SuggestionItem[]>([]),
     [includeIgnored, setIncludeIgnored] = createSignal(false),
     [atFileMode, setAtFileMode] = createSignal(false),
@@ -352,6 +354,36 @@ export function Composer(p: {
     }
     return undefined;
   };
+  const cancellableTurn = () => {
+    const turn = activeTurn();
+    if (!turn) return undefined;
+    const generation =
+      typeof turn.generation === "number" ? turn.generation : null;
+    const prompt_id = turn.prompt_id?.trim() || null;
+    if (generation === null && prompt_id === null) return undefined;
+    return { turn, generation, prompt_id };
+  };
+  const hasDraft = () => content().trim().length > 0 || images().length > 0;
+  const showStop = () => !hasDraft() && !!cancellableTurn();
+  async function cancelActiveTurn(): Promise<boolean> {
+    const target = cancellableTurn();
+    if (!target || cancelling()) return false;
+    setCancelling(true);
+    try {
+      await call({
+        type: "cancel_turn",
+        session_key: id,
+        generation: target.generation,
+        prompt_id: target.prompt_id,
+      });
+      return true;
+    } catch (err) {
+      info(String(err));
+      return false;
+    } finally {
+      setCancelling(false);
+    }
+  }
   const projectMeta = () => {
     const sum = p.client.summary(id);
     const path =
@@ -1512,19 +1544,9 @@ export function Composer(p: {
         return;
       }
       dismissSuggestions({ rememberToken: true });
-      const turn = activeTurn();
-      if (turn) {
-        const generation =
-          typeof turn.generation === "number" ? turn.generation : null;
-        const prompt_id = turn.prompt_id?.trim() || null;
-        if (generation === null && prompt_id === null) return;
+      if (cancellableTurn()) {
         e.preventDefault();
-        void call({
-          type: "cancel_turn",
-          session_key: id,
-          generation,
-          prompt_id,
-        }).catch((err) => info(String(err)));
+        void cancelActiveTurn();
       }
     };
     window.addEventListener("keydown", onWindowKey);
@@ -3895,16 +3917,34 @@ export function Composer(p: {
           </>
         }
         trailing={
-          <button
-            type="button"
-            class="primary compose-send"
-            disabled={sending()}
-            title="Send"
-            aria-label="Send"
-            onClick={send}
+          <Show
+            when={showStop()}
+            fallback={
+              <button
+                type="button"
+                class="primary compose-send"
+                data-composer-send
+                disabled={sending()}
+                title={activeTurn() ? "Queue" : "Send"}
+                aria-label={activeTurn() ? "Queue" : "Send"}
+                onClick={send}
+              >
+                <ArrowUp />
+              </button>
+            }
           >
-            <ArrowUp />
-          </button>
+            <button
+              type="button"
+              class="primary compose-send compose-stop"
+              data-composer-stop
+              disabled={cancelling()}
+              title="Stop (Esc)"
+              aria-label="Stop"
+              onClick={() => void cancelActiveTurn()}
+            >
+              <Square />
+            </button>
+          </Show>
         }
       />
       </div>

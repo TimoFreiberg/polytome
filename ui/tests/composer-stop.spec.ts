@@ -1,0 +1,355 @@
+import { test, expect, type Page } from "@playwright/test";
+
+// Minimal 1x1 transparent PNG
+const ONE_PX_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+interface DeferredRpc {
+  req: Record<string, unknown>;
+  resolve: (data?: unknown) => void;
+  reject: (error: string) => void;
+}
+
+function makeTurn(opts: {
+  turn_id: string;
+  prompt_id?: string | null;
+  generation?: number | null;
+  state: "in_progress" | "completed_collapsed" | "cancelled";
+}) {
+  return {
+    kind: "turn" as const,
+    turn_id: opts.turn_id,
+    prompt_id: opts.prompt_id ?? null,
+    generation: opts.generation ?? null,
+    user_prompt: { text: "Run task" },
+    pre_answer_prose: [],
+    activity_groups: [],
+    final_answer_markdown:
+      opts.state === "completed_collapsed" ? "Done." : null,
+    completion:
+      opts.state === "in_progress"
+        ? { state: "in_progress" as const, started_at_ms: Date.now() - 1200 }
+        : opts.state === "cancelled"
+          ? { state: "cancelled" as const, duration_ms: 1200, reason: "Cancelled by user" }
+          : { state: "completed_collapsed" as const, duration_ms: 1200 },
+  };
+}
+
+async function setupStopHarness(
+  page: Page,
+  opts?: {
+    initialTurnState?: "in_progress" | "completed_collapsed";
+    holdTypes?: string[];
+    failNext?: Record<string, string>;
+  },
+) {
+  const rpcCalls: Array<Record<string, unknown>> = [];
+  const heldRpcs: DeferredRpc[] = [];
+  const holdSet = new Set(opts?.holdTypes ?? []);
+  const failNext = { ...(opts?.failNext ?? {}) };
+  let socket: { send: (data: string) => void } | null = null;
+
+  const sessionKey = "local:stop-1";
+  const sessions = [
+    {
+      session_key: sessionKey,
+      host_id: "local",
+      session_id: "stop-1",
+      title: "Stop Button Session",
+      project_path: "/tmp/polytome",
+      project_name: "polytome",
+      lifecycle: "live",
+      activity:
+        opts?.initialTurnState === "in_progress" ? "running" : "idle",
+      active_model: "anthropic/claude-4",
+      active_facet: "execute",
+      updated_at: "2026-12-23T00:00:00Z",
+      unread: false,
+      pinned: false,
+      pending_interrogatives: 0,
+    },
+  ];
+
+  const makeSnapshot = (
+    turnState: "in_progress" | "completed_collapsed" | "cancelled",
+  ) => ({
+    session_key: sessionKey,
+    daemon_epoch: "epoch-1",
+    header: {
+      title: "Stop Button Session",
+      project_cwd: "/tmp/polytome",
+      cwd: "/tmp/polytome",
+      active_facet: "execute",
+      active_model: "anthropic/claude-4",
+      reasoning_effort: "medium",
+      permission_monitor: "standard",
+      current_goal: null,
+    },
+    transcript: [
+      makeTurn({
+        turn_id: "t-1",
+        prompt_id: "prompt-42",
+        generation: 7,
+        state: turnState,
+      }),
+    ],
+    attached: {
+      todos: [],
+      jobs: [],
+      surfaces: [],
+      flags: [],
+      artifacts: [],
+    },
+    interrogatives: [],
+    queued_inputs: [],
+    queue_revision: 0,
+    fyi_updates: [],
+    catalog: {
+      facets: [{ name: "execute", description: "Execute changes" }],
+      models: [
+        {
+          locator: "anthropic/claude-4",
+          provider: "anthropic",
+          family: "claude-4",
+          reasoning_efforts: ["low", "medium", "high"],
+        },
+      ],
+      mcp_servers: [],
+      slash_commands: [],
+    },
+    has_older_history: false,
+    oldest_history_token: null,
+  });
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    socket = ws;
+    ws.onMessage((raw) => {
+      const { req, id } = JSON.parse(String(raw));
+      if (!req || typeof req.type !== "string") return;
+      rpcCalls.push(req);
+
+      const respondOk = (data: unknown) => {
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      };
+      const respondErr = (message: string) => {
+        ws.send(
+          JSON.stringify({
+            id,
+            res: { ok: false, error: { code: "rpc_error", message } },
+          }),
+        );
+      };
+
+      if (failNext[req.type]) {
+        const msg = failNext[req.type];
+        delete failNext[req.type];
+        respondErr(msg);
+        return;
+      }
+
+      if (holdSet.has(req.type)) {
+        heldRpcs.push({
+          req,
+          resolve: (data) => respondOk(data ?? { applied: true }),
+          reject: (error) => respondErr(error),
+        });
+        return;
+      }
+
+      if (req.type === "get_bootstrap") {
+        respondOk({
+          sessions,
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        respondOk(makeSnapshot(opts?.initialTurnState ?? "in_progress"));
+        return;
+      }
+      respondOk({ applied: true });
+    });
+  });
+
+  await page.goto("/?live=1");
+  await expect(page.locator("[data-composer]")).toBeVisible();
+
+  const pushTurnState = (
+    turnState: "in_progress" | "completed_collapsed" | "cancelled",
+  ) => {
+    if (!socket) throw new Error("WebSocket not connected");
+    socket.send(
+      JSON.stringify({
+        event: {
+          type: "session_snapshot_replaced",
+          session_key: sessionKey,
+          reason: "resync",
+          snapshot: makeSnapshot(turnState),
+        },
+      }),
+    );
+  };
+
+  return {
+    rpcCalls,
+    heldRpcs,
+    pushTurnState,
+    callsOf: (type: string) => rpcCalls.filter((c) => c.type === type),
+  };
+}
+
+async function setComposerText(page: Page, text: string) {
+  const composer = page.locator("[data-composer]");
+  await composer.click();
+  await composer.evaluate((el, value) => {
+    el.textContent = value;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  }, text);
+}
+
+test("Stop button appears while a turn is running with an empty draft and swaps to Queue when draft has text or attachments", async ({
+  page,
+}) => {
+  const h = await setupStopHarness(page, {
+    initialTurnState: "completed_collapsed",
+  });
+
+  const stopBtn = page.locator("[data-composer-stop]");
+  const sendBtn = page.locator("[data-composer-send]");
+
+  // Idle session: Send button is visible, Stop button is hidden.
+  await expect(sendBtn).toBeVisible();
+  await expect(sendBtn).toHaveAttribute("aria-label", "Send");
+  await expect(stopBtn).toHaveCount(0);
+
+  // Turn starts running with empty draft -> Stop replaces Send.
+  h.pushTurnState("in_progress");
+  await expect(stopBtn).toBeVisible();
+  await expect(stopBtn).toHaveAttribute("aria-label", "Stop");
+  await expect(stopBtn).toHaveAttribute("title", "Stop (Esc)");
+  await expect(sendBtn).toHaveCount(0);
+
+  // Whitespace-only draft still shows Stop.
+  await setComposerText(page, "   \n  ");
+  await expect(stopBtn).toBeVisible();
+  await expect(sendBtn).toHaveCount(0);
+
+  // Non-empty text swaps Stop back to Queue.
+  await setComposerText(page, "Follow-up prompt");
+  await expect(sendBtn).toBeVisible();
+  await expect(sendBtn).toHaveAttribute("aria-label", "Queue");
+  await expect(sendBtn).toHaveAttribute("title", "Queue");
+  await expect(stopBtn).toHaveCount(0);
+
+  // Clearing text swaps back to Stop.
+  await setComposerText(page, "");
+  await expect(stopBtn).toBeVisible();
+  await expect(sendBtn).toHaveCount(0);
+
+  // Attaching an image with empty text swaps Stop back to Queue.
+  const fileInput = page.locator('.compose input[type="file"]');
+  await fileInput.setInputFiles({
+    name: "screenshot.png",
+    mimeType: "image/png",
+    buffer: ONE_PX_PNG,
+  });
+  await expect(page.locator("[data-composer-image]")).toHaveCount(1);
+  await expect(sendBtn).toBeVisible();
+  await expect(sendBtn).toHaveAttribute("aria-label", "Queue");
+  await expect(stopBtn).toHaveCount(0);
+
+  // Removing the image swaps back to Stop.
+  await page.locator("[data-composer-image-remove]").click();
+  await expect(page.locator("[data-composer-image]")).toHaveCount(0);
+  await expect(stopBtn).toBeVisible();
+  await expect(sendBtn).toHaveCount(0);
+
+  // Turn finishes -> returns to Send.
+  h.pushTurnState("completed_collapsed");
+  await expect(sendBtn).toBeVisible();
+  await expect(sendBtn).toHaveAttribute("aria-label", "Send");
+  await expect(stopBtn).toHaveCount(0);
+});
+
+test("clicking Stop cancels the running turn, disables while in-flight, surfaces errors, and allows retry", async ({
+  page,
+}) => {
+  const h = await setupStopHarness(page, {
+    initialTurnState: "in_progress",
+    holdTypes: ["cancel_turn"],
+  });
+
+  const stopBtn = page.locator("[data-composer-stop]");
+  const sendBtn = page.locator("[data-composer-send]");
+  await expect(stopBtn).toBeVisible();
+
+  // Clicking Stop sends cancel_turn and disables the button while in flight.
+  await stopBtn.click();
+  await expect(stopBtn).toBeDisabled();
+  expect(h.callsOf("cancel_turn")).toEqual([
+    {
+      type: "cancel_turn",
+      session_key: "local:stop-1",
+      generation: 7,
+      prompt_id: "prompt-42",
+    },
+  ]);
+
+  // Simulate RPC failure: error notice appears and Stop re-enables for retry.
+  h.heldRpcs.shift()!.reject("daemon busy");
+  await expect(page.locator(".compose .notice")).toContainText("daemon busy");
+  await expect(stopBtn).toBeEnabled();
+
+  // Retry click sends a second cancel_turn, then turn transitions to cancelled.
+  await stopBtn.click();
+  await expect(stopBtn).toBeDisabled();
+  expect(h.callsOf("cancel_turn")).toHaveLength(2);
+  h.heldRpcs.shift()!.resolve({ applied: true });
+  h.pushTurnState("cancelled");
+  await expect(sendBtn).toBeVisible();
+  await expect(sendBtn).toHaveAttribute("aria-label", "Send");
+  await expect(stopBtn).toHaveCount(0);
+});
+
+test("Escape cancellation still cancels the active turn with empty or non-empty draft", async ({
+  page,
+}) => {
+  const h = await setupStopHarness(page, {
+    initialTurnState: "in_progress",
+  });
+
+  const stopBtn = page.locator("[data-composer-stop]");
+  const sendBtn = page.locator("[data-composer-send]");
+  await expect(stopBtn).toBeVisible();
+
+  // Escape with empty draft cancels active turn.
+  await page.keyboard.press("Escape");
+  await expect
+    .poll(() => h.callsOf("cancel_turn").length)
+    .toBe(1);
+  expect(h.callsOf("cancel_turn")[0]).toEqual({
+    type: "cancel_turn",
+    session_key: "local:stop-1",
+    generation: 7,
+    prompt_id: "prompt-42",
+  });
+
+  // Escape with non-empty draft (when Queue button is shown) also cancels active turn.
+  await setComposerText(page, "Queued thought");
+  await expect(sendBtn).toBeVisible();
+  await expect(sendBtn).toHaveAttribute("aria-label", "Queue");
+  await page.keyboard.press("Escape");
+  await expect
+    .poll(() => h.callsOf("cancel_turn").length)
+    .toBe(2);
+});
