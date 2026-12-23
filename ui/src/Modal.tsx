@@ -1,5 +1,6 @@
 import { onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
+import { isRecordingShortcut } from "./keys";
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -119,7 +120,13 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  if (e.key === "Tab") {
+  if (
+    e.key === "Tab" &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !isRecordingShortcut()
+  ) {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();

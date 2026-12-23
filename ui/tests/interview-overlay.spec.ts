@@ -990,3 +990,49 @@ test("permission scope menu renders in shell portal unclipped on short prompts a
   });
   await expect(menu).toHaveCount(0);
 });
+
+test("Interview keyboard handler ignores events from other panes, sidebar, and external editables", async ({
+  page,
+}) => {
+  await setupMock(page);
+  await page.goto("/");
+
+  const overlay = page.locator("[data-interview-expanded]");
+  await expect(overlay).toBeVisible();
+
+  // Digit and Escape dispatched from aside.sidebar must not select options or collapse Interview.
+  const sidebarBtn = page.locator("aside.sidebar button").first();
+  await expect(sidebarBtn).toBeVisible();
+  await sidebarBtn.focus();
+  await page.keyboard.press("1");
+  await expect(overlay.locator("button.option").first()).not.toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.keyboard.press("Escape");
+  await expect(overlay).toBeVisible();
+
+  // Escape from an editable outside Interview (e.g. Composer or external input) must not collapse Interview.
+  const externalInput = await page.evaluate(() => {
+    const pane = document.createElement("div");
+    pane.setAttribute("data-pane", "external-test");
+    const input = document.createElement("input");
+    input.id = "external-pane-input";
+    pane.appendChild(input);
+    document.body.appendChild(pane);
+    return "#external-pane-input";
+  });
+  await page.locator(externalInput).focus();
+  await page.keyboard.press("1");
+  await expect(overlay.locator("button.option").first()).not.toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.keyboard.press("Escape");
+  await expect(overlay).toBeVisible();
+
+  // Pressing Escape when focused inside Interview still collapses it.
+  await overlay.locator("button.option").first().focus();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-interview-collapsed]")).toBeVisible();
+});

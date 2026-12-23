@@ -199,11 +199,11 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     });
 
     // Verify nextPane / prevPane keyboard tab navigation works.
-    await page.keyboard.press("Meta+Alt+ArrowLeft");
+    await page.keyboard.press("Control+Shift+Tab");
     await expect(page.locator(`[data-tab-id="${artifactId}"]`)).toHaveClass(
       /active/,
     );
-    await page.keyboard.press("Meta+Alt+ArrowRight");
+    await page.keyboard.press("Control+Tab");
     await expect(page.locator('[data-tab-id="jj"]')).toHaveClass(/active/);
     await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
       timeout: 10_000,
@@ -946,9 +946,9 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     await expect(jobTab).not.toHaveAttribute("data-preview", "true");
 
     // Verify nextPane / prevPane cycles cleanly across all 3 tabs.
-    await page.keyboard.press("Meta+Alt+ArrowLeft");
+    await page.keyboard.press("Control+Shift+Tab");
     await expect(diffTab).toHaveClass(/active/);
-    await page.keyboard.press("Meta+Alt+ArrowRight");
+    await page.keyboard.press("Control+Tab");
     await expect(jobTab).toHaveClass(/active/);
 
     // 7. Close 3 tabs in known order: artifact -> diff -> job.

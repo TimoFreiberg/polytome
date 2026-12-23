@@ -101,11 +101,13 @@ function readThemeOptions(anchor: HTMLElement | null): {
   const magenta = cssVar(s, "--syn-number") || (light ? "#9a348e" : "#dc78dc");
   const cyan = cssVar(s, "--syn-type", "--accent") || (light ? "#007c91" : "#50c8dc");
   const brightDelta = light ? -0.14 : 0.22;
-  const rawSize = Number.parseFloat(cssVar(s, "--mono-size", "--font-mono-size"));
+  const rawScale = Number.parseFloat(cssVar(s, "--pt-font-scale"));
+  const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1;
+  const fontSize = Math.max(10, Math.min(24, Math.round(13 * scale)));
   return {
     light,
     fontFamily: cssVar(s, "--mono", "--font-mono") || DEFAULT_MONO,
-    fontSize: Number.isFinite(rawSize) && rawSize >= 10 && rawSize <= 24 ? rawSize : 13,
+    fontSize,
     theme: {
       background: bg,
       foreground: fg,
@@ -211,19 +213,16 @@ export function createTerminalHandle(): TerminalHandle {
   });
 
   function searchDecorations(): NonNullable<ISearchOptions["decorations"]> {
-    if (currentLight) {
-      return {
-        matchBackground: "#ffe696",
-        matchOverviewRuler: "#d4a72c",
-        activeMatchBackground: "#f59e0b",
-        activeMatchColorOverviewRuler: "#b45309",
-      };
-    }
+    const root = themeRootOf(containerEl ?? hostEl);
+    const s = getComputedStyle(root);
+    const light = root.dataset.variant === "light" || currentLight;
+    const sel = cssVar(s, "--sel") || (light ? "#ffe696" : "#2c3d59");
+    const accent = cssVar(s, "--accent", "--gold") || (light ? "#0064dc" : "#78c8ff");
     return {
-      matchBackground: "#4b3f1d",
-      matchOverviewRuler: "#d4a72c",
-      activeMatchBackground: "#9a6700",
-      activeMatchColorOverviewRuler: "#ffb432",
+      matchBackground: sel,
+      matchOverviewRuler: shiftLuminance(sel, light ? -0.18 : 0.25),
+      activeMatchBackground: shiftLuminance(accent, light ? 0.18 : -0.35),
+      activeMatchColorOverviewRuler: accent,
     };
   }
 
@@ -245,6 +244,28 @@ export function createTerminalHandle(): TerminalHandle {
       }
       return false;
     }
+    if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+      if (ev.code === "KeyA") {
+        ev.preventDefault();
+        term.selectAll();
+        return false;
+      }
+      if (ev.code === "ArrowLeft") {
+        ev.preventDefault();
+        term.input("\x01", true);
+        return false;
+      }
+      if (ev.code === "ArrowRight") {
+        ev.preventDefault();
+        term.input("\x05", true);
+        return false;
+      }
+      if (ev.code === "Backspace") {
+        ev.preventDefault();
+        term.input("\x15", true);
+        return false;
+      }
+    }
     // Let macOS copy/paste and app Meta shortcuts (⌘F, ⌘J, ⌘K, ⌘P, ⇧⌘B, ⌘1-9) bubble.
     if (ev.metaKey && !ev.ctrlKey) {
       if (!ev.altKey && !ev.shiftKey && ev.code === "KeyC" && !term.hasSelection()) {
@@ -260,6 +281,18 @@ export function createTerminalHandle(): TerminalHandle {
       !ev.shiftKey &&
       ev.code === "Backquote" &&
       activeKeysFor("toggleTerminal").includes("Ctrl+Backquote")
+    ) {
+      return false;
+    }
+    // Let Ctrl+Tab / Ctrl+Shift+Tab bubble when tab cycling is bound to them.
+    if (
+      ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      ev.code === "Tab" &&
+      (ev.shiftKey
+        ? activeKeysFor("prevPane").includes("Ctrl+Shift+Tab")
+        : activeKeysFor("nextPane").includes("Ctrl+Tab"))
     ) {
       return false;
     }
@@ -403,10 +436,17 @@ export function createTerminalHandle(): TerminalHandle {
           updateTheme();
           scheduleFit();
         });
-        mo.observe(themeRootOf(container), {
+        const themeRoot = themeRootOf(container);
+        mo.observe(themeRoot, {
           attributes: true,
           attributeFilter: ["style", "data-variant", "data-theme"],
         });
+        if (themeRoot !== document.documentElement) {
+          mo.observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: ["style"],
+          });
+        }
       }
     },
     unmount() {

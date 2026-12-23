@@ -5,15 +5,320 @@ mod macos_notifications;
 
 use pt_core::{Core, CoreOptions, StreamFrame};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{OnceLock, Weak};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{
     ipc::Channel,
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     Emitter, Manager, State,
 };
 use tokio::sync::broadcast::error::RecvError;
+
+const MIN_WINDOW_WIDTH: u32 = 760;
+const MIN_WINDOW_HEIGHT: u32 = 520;
+const WINDOW_STATE_FILE: &str = "window-state.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonitorRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn intersection_area(geom: &WindowGeometry, mon: MonitorRect) -> i64 {
+    let gx1 = i64::from(geom.x);
+    let gy1 = i64::from(geom.y);
+    let gx2 = gx1 + i64::from(geom.width);
+    let gy2 = gy1 + i64::from(geom.height);
+    let mx1 = i64::from(mon.x);
+    let my1 = i64::from(mon.y);
+    let mx2 = mx1 + i64::from(mon.width);
+    let my2 = my1 + i64::from(mon.height);
+    let iw = (gx2.min(mx2) - gx1.max(mx1)).max(0);
+    let ih = (gy2.min(my2) - gy1.max(my1)).max(0);
+    iw.saturating_mul(ih)
+}
+
+fn clamp_window_geometry(
+    geom: &WindowGeometry,
+    monitors: &[MonitorRect],
+    min_width: u32,
+    min_height: u32,
+) -> WindowGeometry {
+    if monitors.is_empty() {
+        return WindowGeometry {
+            x: geom.x,
+            y: geom.y,
+            width: geom.width.max(min_width),
+            height: geom.height.max(min_height),
+            maximized: geom.maximized,
+            fullscreen: geom.fullscreen,
+        };
+    }
+
+    let target = monitors
+        .iter()
+        .copied()
+        .max_by_key(|m| intersection_area(geom, *m))
+        .filter(|m| intersection_area(geom, *m) > 0)
+        .unwrap_or(monitors[0]);
+
+    let max_w = target.width.max(1);
+    let max_h = target.height.max(1);
+    let min_w = min_width.min(max_w);
+    let min_h = min_height.min(max_h);
+    let width = geom.width.clamp(min_w, max_w);
+    let height = geom.height.clamp(min_h, max_h);
+    let max_x = target.x.saturating_add((max_w.saturating_sub(width)) as i32);
+    let max_y = target.y.saturating_add((max_h.saturating_sub(height)) as i32);
+    let x = geom.x.clamp(target.x, max_x);
+    let y = geom.y.clamp(target.y, max_y);
+
+    WindowGeometry {
+        x,
+        y,
+        width,
+        height,
+        maximized: geom.maximized,
+        fullscreen: geom.fullscreen,
+    }
+}
+
+fn load_window_geometry(path: &Path) -> Option<WindowGeometry> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let x = i32::try_from(val.get("x")?.as_i64()?).ok()?;
+    let y = i32::try_from(val.get("y")?.as_i64()?).ok()?;
+    let width = u32::try_from(val.get("width")?.as_u64()?).ok()?;
+    let height = u32::try_from(val.get("height")?.as_u64()?).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let maximized = val.get("maximized").and_then(Value::as_bool).unwrap_or(false);
+    let fullscreen = val.get("fullscreen").and_then(Value::as_bool).unwrap_or(false);
+    Some(WindowGeometry {
+        x,
+        y,
+        width,
+        height,
+        maximized,
+        fullscreen,
+    })
+}
+
+fn save_window_geometry(path: &Path, geom: &WindowGeometry) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = json!({
+        "x": geom.x,
+        "y": geom.y,
+        "width": geom.width,
+        "height": geom.height,
+        "maximized": geom.maximized,
+        "fullscreen": geom.fullscreen,
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &text).is_ok() {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                let _ = std::fs::write(path, text);
+            }
+        }
+    }
+}
+
+fn capture_window_geometry<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    previous: Option<&WindowGeometry>,
+) -> Option<WindowGeometry> {
+    if window.is_minimized().unwrap_or(false) {
+        return previous.cloned();
+    }
+    let fullscreen = window.is_fullscreen().unwrap_or(false);
+    let maximized = window.is_maximized().unwrap_or(false);
+    if fullscreen || maximized {
+        if let Some(prev) = previous {
+            return Some(WindowGeometry {
+                maximized,
+                fullscreen,
+                ..prev.clone()
+            });
+        }
+    }
+    let pos = window.outer_position().ok()?;
+    let size = window.inner_size().ok()?;
+    if size.width == 0 || size.height == 0 {
+        return previous.cloned();
+    }
+    Some(WindowGeometry {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized,
+        fullscreen,
+    })
+}
+
+fn restore_window_geometry<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    saved: &WindowGeometry,
+) -> WindowGeometry {
+    let mut monitors = Vec::new();
+    if let Ok(Some(primary)) = window.primary_monitor() {
+        let p = primary.position();
+        let s = primary.size();
+        monitors.push(MonitorRect {
+            x: p.x,
+            y: p.y,
+            width: s.width,
+            height: s.height,
+        });
+    }
+    if let Ok(available) = window.available_monitors() {
+        for m in available {
+            let p = m.position();
+            let s = m.size();
+            let rect = MonitorRect {
+                x: p.x,
+                y: p.y,
+                width: s.width,
+                height: s.height,
+            };
+            if !monitors.contains(&rect) {
+                monitors.push(rect);
+            }
+        }
+    }
+    let clamped = clamp_window_geometry(saved, &monitors, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+        clamped.width,
+        clamped.height,
+    )));
+    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+        clamped.x,
+        clamped.y,
+    )));
+    if clamped.fullscreen {
+        let _ = window.set_fullscreen(true);
+    } else if clamped.maximized {
+        let _ = window.maximize();
+    }
+    clamped
+}
+
+struct WindowStateStore {
+    path: Option<PathBuf>,
+    last_geometry: Mutex<Option<WindowGeometry>>,
+}
+
+impl WindowStateStore {
+    fn new(path: Option<PathBuf>, initial: Option<WindowGeometry>) -> Self {
+        Self {
+            path,
+            last_geometry: Mutex::new(initial),
+        }
+    }
+
+    fn update_from_window<R: tauri::Runtime>(&self, window: &tauri::WebviewWindow<R>) {
+        if let Ok(mut guard) = self.last_geometry.lock() {
+            if let Some(next) = capture_window_geometry(window, guard.as_ref()) {
+                *guard = Some(next);
+            }
+        }
+    }
+
+    fn persist(&self) {
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        if let Ok(guard) = self.last_geometry.lock() {
+            if let Some(geom) = guard.as_ref() {
+                save_window_geometry(path, geom);
+            }
+        }
+    }
+}
+
+struct CustomMenuItemSpec {
+    id: &'static str,
+    label: &'static str,
+    accelerator: Option<&'static str>,
+}
+
+// Rebindable commands intentionally omit hardcoded native accelerators so
+// Settings -> Shortcuts rebindings and shortcut recording are never hijacked
+// by AppKit menu equivalents (e.g. Cmd+P opens Project Picker via keys.ts).
+const CUSTOM_MENU_ITEMS: &[CustomMenuItemSpec] = &[
+    CustomMenuItemSpec {
+        id: "openAppearance",
+        label: "Settings…",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "newSession",
+        label: "New Session",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "projectPicker",
+        label: "Open Project",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "closeTab",
+        label: "Close Tab",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "toggleSidebar",
+        label: "Toggle Sidebar",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "zoomIn",
+        label: "Zoom In",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "zoomOut",
+        label: "Zoom Out",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "zoomReset",
+        label: "Reset Zoom",
+        accelerator: None,
+    },
+];
+
+fn custom_menu_item<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    id: &str,
+) -> tauri::Result<MenuItem<R>> {
+    let spec = CUSTOM_MENU_ITEMS
+        .iter()
+        .find(|item| item.id == id)
+        .expect("known custom menu item id");
+    MenuItem::with_id(app, spec.id, spec.label, true, spec.accelerator)
+}
 
 #[tauri::command]
 async fn pt_rpc(core: State<'_, Arc<Core>>, req: Value) -> Result<Value, String> {
@@ -64,7 +369,8 @@ fn menu_action_for_id(id: &str) -> Option<&'static str> {
 fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
     // Explicit macOS application menu omitting File -> Print (Cmd+P) and Window -> Close (Cmd+W)
     // so Cmd+P stays free for Project Picker and Cmd+W closes the active tab or transcript.
-    let settings = MenuItem::with_id(app, "openAppearance", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    // Rebindable custom items omit hardcoded accelerators so keys.ts and shortcut recording stay authoritative.
+    let settings = custom_menu_item(app, "openAppearance")?;
     let app_menu = Submenu::with_items(
         app,
         "Polytome",
@@ -83,10 +389,9 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::quit(app, None)?,
         ],
     )?;
-    let new_session = MenuItem::with_id(app, "newSession", "New Session", true, Some("CmdOrCtrl+N"))?;
-    let open_project =
-        MenuItem::with_id(app, "projectPicker", "Open Project", true, Some("CmdOrCtrl+O"))?;
-    let close_tab = MenuItem::with_id(app, "closeTab", "Close Tab", true, Some("CmdOrCtrl+W"))?;
+    let new_session = custom_menu_item(app, "newSession")?;
+    let open_project = custom_menu_item(app, "projectPicker")?;
+    let close_tab = custom_menu_item(app, "closeTab")?;
     let file_menu = Submenu::with_items(
         app,
         "File",
@@ -112,16 +417,10 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::select_all(app, None)?,
         ],
     )?;
-    let toggle_sidebar = MenuItem::with_id(
-        app,
-        "toggleSidebar",
-        "Toggle Sidebar",
-        true,
-        Some("CmdOrCtrl+B"),
-    )?;
-    let zoom_in = MenuItem::with_id(app, "zoomIn", "Zoom In", true, Some("CmdOrCtrl+Plus"))?;
-    let zoom_out = MenuItem::with_id(app, "zoomOut", "Zoom Out", true, Some("CmdOrCtrl+-"))?;
-    let zoom_reset = MenuItem::with_id(app, "zoomReset", "Reset Zoom", true, Some("CmdOrCtrl+0"))?;
+    let toggle_sidebar = custom_menu_item(app, "toggleSidebar")?;
+    let zoom_in = custom_menu_item(app, "zoomIn")?;
+    let zoom_out = custom_menu_item(app, "zoomOut")?;
+    let zoom_reset = custom_menu_item(app, "zoomReset")?;
     let view_menu = Submenu::with_items(
         app,
         "View",
@@ -243,6 +542,11 @@ fn main() {
     if let Some(code) = pt_core::maybe_run_env_probe_cli() {
         std::process::exit(code);
     }
+    #[cfg(target_os = "macos")]
+    let is_quitting = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
+    let is_quitting_for_setup = Arc::clone(&is_quitting);
+
     tauri::Builder::default()
         .menu(build_app_menu)
         .on_menu_event(|app, event| {
@@ -257,7 +561,7 @@ fn main() {
             pt_stream_subscribe,
             pt_stream_unsubscribe
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let mut options = CoreOptions::default();
             #[cfg(target_os = "macos")]
             let core_slot: Arc<OnceLock<Weak<Core>>> = Arc::new(OnceLock::new());
@@ -300,6 +604,7 @@ fn main() {
                 .then(|| app.config().build.dev_url.clone())
                 .flatten();
             let mut builder = tauri::WebviewWindowBuilder::from_config(app, &win_cfg)?
+                .disable_drag_drop_handler()
                 .on_navigation(move |url| is_allowed_main_navigation(url, dev_origin.as_ref()))
                 .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny);
             #[cfg(target_os = "macos")]
@@ -309,6 +614,45 @@ fn main() {
                     .traffic_light_position(tauri::LogicalPosition::new(14.0, 21.0));
             }
             let window = builder.build()?;
+            let window_state_path = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .map(|dir| dir.join(WINDOW_STATE_FILE));
+            let restored = window_state_path
+                .as_deref()
+                .and_then(load_window_geometry)
+                .map(|saved| restore_window_geometry(&window, &saved));
+            let window_state = Arc::new(WindowStateStore::new(window_state_path, restored));
+            window_state.update_from_window(&window);
+            app.manage(Arc::clone(&window_state));
+            {
+                let win_for_events = window.clone();
+                let state_for_events = Arc::clone(&window_state);
+                #[cfg(target_os = "macos")]
+                let quitting = Arc::clone(&is_quitting_for_setup);
+                window.on_window_event(move |event| match event {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        state_for_events.update_from_window(&win_for_events);
+                    }
+                    tauri::WindowEvent::Focused(false) => {
+                        state_for_events.update_from_window(&win_for_events);
+                        state_for_events.persist();
+                    }
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        state_for_events.update_from_window(&win_for_events);
+                        state_for_events.persist();
+                        #[cfg(target_os = "macos")]
+                        if !quitting.load(Ordering::SeqCst) {
+                            api.prevent_close();
+                            let _ = win_for_events.hide();
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = api;
+                    }
+                    _ => {}
+                });
+            }
             #[cfg(target_os = "macos")]
             {
                 let _ = apply_badge_count(&window, core.current_attention_badge_count());
@@ -333,12 +677,29 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("desktop runtime build failed")
-        .run(|app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(move |app_handle, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::ExitRequested { .. } => {
+                is_quitting.store(true, Ordering::SeqCst);
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                focus_main_window(app_handle);
+            }
+            tauri::RunEvent::Exit => {
+                #[cfg(target_os = "macos")]
+                is_quitting.store(true, Ordering::SeqCst);
+                if let Some(state) = app_handle.try_state::<Arc<WindowStateStore>>() {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        state.update_from_window(&win);
+                    }
+                    state.persist();
+                }
                 if let Some(core) = app_handle.try_state::<Arc<Core>>() {
                     core.close_all_terminals();
                 }
             }
+            _ => {}
         });
 }
 
@@ -667,6 +1028,110 @@ mod tests {
             }
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn menu_items_map_to_actions_and_omit_hardcoded_accelerators() {
+        for item in super::CUSTOM_MENU_ITEMS {
+            assert_eq!(
+                super::menu_action_for_id(item.id),
+                Some(item.id),
+                "custom menu item {} must map to a menu action",
+                item.id
+            );
+            assert_eq!(
+                item.accelerator, None,
+                "rebindable menu item {} must not set a hardcoded native accelerator",
+                item.id
+            );
+        }
+    }
+
+    #[test]
+    fn tauri_config_disables_native_drag_drop_and_allows_toggle_maximize() {
+        let config: Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        assert_eq!(
+            config["app"]["windows"][0]["dragDropEnabled"],
+            Value::Bool(false)
+        );
+        let permissions: Vec<&str> = config["app"]["security"]["capabilities"][0]["permissions"]
+            .as_array()
+            .expect("permissions array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            permissions.contains(&"core:window:allow-toggle-maximize"),
+            "missing core:window:allow-toggle-maximize permission"
+        );
+    }
+
+    #[test]
+    fn window_geometry_clamps_offscreen_monitors_and_roundtrips_disk() {
+        let primary = super::MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let secondary = super::MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+
+        // Valid window on secondary monitor stays on secondary monitor.
+        let on_secondary = super::WindowGeometry {
+            x: 2100,
+            y: 120,
+            width: 1200,
+            height: 800,
+            maximized: false,
+            fullscreen: false,
+        };
+        assert_eq!(
+            super::clamp_window_geometry(&on_secondary, &[primary, secondary], 760, 520),
+            on_secondary
+        );
+
+        // When secondary monitor is unplugged, window clamps onto primary monitor.
+        let clamped = super::clamp_window_geometry(&on_secondary, &[primary], 760, 520);
+        assert_eq!(clamped.x, 720);
+        assert_eq!(clamped.y, 120);
+        assert_eq!(clamped.width, 1200);
+        assert_eq!(clamped.height, 800);
+
+        // Undersized / oversized windows clamp to [min, monitor] bounds and keep flags.
+        let extreme = super::WindowGeometry {
+            x: -500,
+            y: -200,
+            width: 4000,
+            height: 300,
+            maximized: true,
+            fullscreen: false,
+        };
+        let clamped_extreme = super::clamp_window_geometry(&extreme, &[primary], 760, 520);
+        assert_eq!(
+            clamped_extreme,
+            super::WindowGeometry {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 520,
+                maximized: true,
+                fullscreen: false,
+            }
+        );
+
+        // Round-trip save/load.
+        let tmp = std::env::temp_dir().join(format!("pt-tauri-win-geom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let path = tmp.join("window-state.json");
+        super::save_window_geometry(&path, &clamped_extreme);
+        assert_eq!(super::load_window_geometry(&path), Some(clamped_extreme));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

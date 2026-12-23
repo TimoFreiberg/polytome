@@ -64,6 +64,7 @@ import {
   isEditableEditingKey,
   isEditableTarget,
   isImeEvent,
+  isRecordingShortcut,
   isReservedChord,
   reservedChordTitle,
   setRecordingShortcut,
@@ -2551,6 +2552,13 @@ export function Shell(p: {
       go(targetId);
     });
     c.onMenuAction?.((action) => {
+      if (
+        isRecordingShortcut() ||
+        hasOpenModal() ||
+        Boolean(document.querySelector(".overlay"))
+      ) {
+        return;
+      }
       executeCommand(action, commandContext());
     });
     c.onArchiveSettled?.((event) => {

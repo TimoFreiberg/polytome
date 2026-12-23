@@ -410,6 +410,7 @@ export function Interview(p: Props) {
   }
   function keypress(e: KeyboardEvent) {
     if (
+      e.defaultPrevented ||
       collapsed() ||
       e.isComposing ||
       e.metaKey ||
@@ -420,6 +421,24 @@ export function Interview(p: Props) {
     )
       return;
 
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (
+      targetEl?.closest(
+        "aside.sidebar, .context-menu, .diff-comment-form, .rewind-confirm, [data-find-bar]",
+      )
+    ) {
+      return;
+    }
+    const targetPane = targetEl?.closest("[data-pane]");
+    const ownPane = rootEl?.closest("[data-pane]");
+    if (targetPane && targetPane !== ownPane) {
+      return;
+    }
+
+    const inEditable = Boolean(
+      targetEl?.closest("textarea,input,[contenteditable=true]"),
+    );
+
     if (e.key === "Escape") {
       if (scopeOpen()) {
         e.preventDefault();
@@ -427,6 +446,7 @@ export function Interview(p: Props) {
         scopeToggleEl?.focus();
         return;
       }
+      if (inEditable && !(targetEl && rootEl?.contains(targetEl))) return;
       if (document.querySelector(".overview-popover, .foot-pop")) return;
       e.preventDefault();
       setCollapsed(true);
@@ -434,11 +454,6 @@ export function Interview(p: Props) {
     }
 
     if (!list.length) return;
-
-    const targetEl = e.target as Element | null;
-    const inEditable = Boolean(
-      targetEl?.closest("textarea,input,[contenteditable=true]"),
-    );
 
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       const navEls = Array.from(

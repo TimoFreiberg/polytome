@@ -14,7 +14,8 @@
       "width": 1340, "height": 870, "minWidth": 760, "minHeight": 520,
       "backgroundColor": "#181818",
       "titleBarStyle": "Overlay",
-      "hiddenTitle": true
+      "hiddenTitle": true,
+      "dragDropEnabled": false
     }],
     "security": {
       "capabilities": [{
@@ -26,7 +27,8 @@
           "allow-pt-stream-unsubscribe",
           "core:event:allow-listen",
           "core:event:allow-unlisten",
-          "core:window:allow-start-dragging"
+          "core:window:allow-start-dragging",
+          "core:window:allow-toggle-maximize"
         ]
       }],
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-src http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'"

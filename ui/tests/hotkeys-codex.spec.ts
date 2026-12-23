@@ -504,3 +504,59 @@ test("no bare Alt+Key defaults remain, zoom chords include Shift+Equal and Numpa
   });
   expect(audit.stored).toBeNull();
 });
+
+test("Tab cycling defaults to Ctrl+Tab / Ctrl+Shift+Tab, migrates legacy bindings, and is recordable in Shortcuts", async ({
+  page: p,
+}) => {
+  const { pressMod } = await platformMod(p);
+
+  // Seed legacy Meta+Alt+ArrowRight/Left full-keymap entries and reload.
+  await p.evaluate(() => {
+    localStorage.setItem(
+      "keys.bindings.v1",
+      JSON.stringify({
+        nextPane: "Meta+Alt+ArrowRight",
+        prevPane: "Meta+Alt+ArrowLeft",
+      }),
+    );
+  });
+  await p.reload();
+  await expect(p.locator(".operator")).toContainText("startup");
+
+  const info = await p.evaluate(async () => {
+    const modPath = "/src/keys.ts";
+    const keys = (await import(modPath)) as typeof import("../src/keys");
+    return {
+      next: keys.getCommand("nextPane"),
+      prev: keys.getCommand("prevPane"),
+    };
+  });
+  expect(info.next?.title).toBe("Next tab");
+  expect(info.next?.keys).toEqual(["Ctrl+Tab"]);
+  expect(info.prev?.title).toBe("Previous tab");
+  expect(info.prev?.keys).toEqual(["Ctrl+Shift+Tab"]);
+
+  // Open Files and Terminal tabs, focus Terminal, and cycle with Ctrl+Tab / Ctrl+Shift+Tab.
+  await p.keyboard.press(`${pressMod}+Shift+KeyE`);
+  await expect(p.locator('[data-tab-id="files"]')).toHaveClass(/active/);
+  await p.keyboard.press("Control+Backquote");
+  await expect(p.locator('[data-tab-id="terminal"]')).toHaveClass(/active/);
+  await p.keyboard.press("Control+Tab");
+  await expect(p.locator('[data-tab-id="files"]')).toHaveClass(/active/);
+  await p.keyboard.press("Control+Shift+Tab");
+  await expect(p.locator('[data-tab-id="terminal"]')).toHaveClass(/active/);
+
+  // Open Shortcuts modal and verify Ctrl+Tab is not swallowed by Modal focus-trap while recording.
+  await p.keyboard.press(`${pressMod}+Slash`);
+  const dialog = p.getByRole("dialog", { name: "Settings" });
+  await expect(dialog).toBeVisible();
+  const nextTabRow = dialog.locator('[data-command-id="nextPane"]');
+  await expect(nextTabRow).toBeVisible();
+  await expect(nextTabRow).toContainText("Next tab");
+  await nextTabRow.click();
+  await expect(nextTabRow.locator("kbd")).toHaveText("Press shortcut…");
+  await p.keyboard.press("Control+Tab");
+  await expect(nextTabRow.locator("kbd")).toHaveText("⌃⇥");
+  await p.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+});

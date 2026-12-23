@@ -54,9 +54,9 @@ test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", 
   await expect(p.locator('[data-pane="files"]')).toBeVisible();
 
   // Navigate tabs via nextPane / prevPane shortcuts.
-  await p.keyboard.press("Meta+Alt+ArrowLeft");
+  await p.keyboard.press("Control+Shift+Tab");
   await expect(p.locator('[data-tab-id="review"]')).toHaveClass(/active/);
-  await p.keyboard.press("Meta+Alt+ArrowRight");
+  await p.keyboard.press("Control+Tab");
   await expect(p.locator('[data-tab-id="files"]')).toHaveClass(/active/);
 
   // Reload restores persisted open tabs and active tab.
