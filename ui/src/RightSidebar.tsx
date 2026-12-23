@@ -9,7 +9,6 @@ import {
   untrack,
   type JSX,
 } from "solid-js";
-import { Portal } from "solid-js/web";
 import {
   Bot,
   FileCode2,
@@ -21,6 +20,7 @@ import {
   Maximize2,
   Minimize2,
   PanelRightClose,
+  Pin,
   Search,
   SquareTerminal,
   Terminal,
@@ -34,6 +34,7 @@ import type {
 } from "./bridge-contract";
 import type { Pane, PaneKind } from "./model";
 import { formatBoundaryWhitespace } from "./OverviewPopover";
+import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 
 const VALID_TAB_KINDS = new Set<WorkbenchTabKind>([
   "job",
@@ -358,7 +359,6 @@ export function RightSidebar(p: {
     x: number;
     y: number;
   } | null>(null);
-  let tabCtxMenuEl: HTMLDivElement | undefined;
 
   const ctxMenuTab = createMemo(() => {
     const menu = tabCtxMenu();
@@ -370,81 +370,9 @@ export function RightSidebar(p: {
 
   createEffect(() => {
     const menu = tabCtxMenu();
-    if (!menu) return;
-    if (!p.tabs.some((t) => t.id === menu.tabId)) {
+    if (menu && !p.tabs.some((t) => t.id === menu.tabId)) {
       setTabCtxMenu(null);
-      return;
     }
-    const rafId = requestAnimationFrame(() => {
-      if (!tabCtxMenuEl) return;
-      const rect = tabCtxMenuEl.getBoundingClientRect();
-      const pad = 8;
-      const nextX = Math.max(
-        pad,
-        Math.min(menu.x, window.innerWidth - rect.width - pad),
-      );
-      const nextY = Math.max(
-        pad,
-        Math.min(menu.y, window.innerHeight - rect.height - pad),
-      );
-      if (nextX !== menu.x || nextY !== menu.y) {
-        setTabCtxMenu((prev) =>
-          prev && prev.tabId === menu.tabId
-            ? { ...prev, x: nextX, y: nextY }
-            : prev,
-        );
-      }
-      const firstBtn = tabCtxMenuEl.querySelector<HTMLButtonElement>(
-        "button:not([disabled])",
-      );
-      firstBtn?.focus();
-    });
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (target && tabCtxMenuEl?.contains(target)) return;
-      setTabCtxMenu(null);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setTabCtxMenu(null);
-        return;
-      }
-      if (
-        (e.key === "ArrowDown" || e.key === "ArrowUp") &&
-        tabCtxMenuEl
-      ) {
-        const items = Array.from(
-          tabCtxMenuEl.querySelectorAll<HTMLButtonElement>(
-            "button:not([disabled])",
-          ),
-        );
-        if (items.length === 0) return;
-        e.preventDefault();
-        const curIdx = items.indexOf(
-          document.activeElement as HTMLButtonElement,
-        );
-        const delta = e.key === "ArrowDown" ? 1 : -1;
-        const nextIdx =
-          curIdx < 0
-            ? 0
-            : (curIdx + delta + items.length) % items.length;
-        items[nextIdx]?.focus();
-      }
-    };
-    const closeMenu = () => setTabCtxMenu(null);
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("blur", closeMenu);
-    window.addEventListener("resize", closeMenu);
-    onCleanup(() => {
-      cancelAnimationFrame(rafId);
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("blur", closeMenu);
-      window.removeEventListener("resize", closeMenu);
-    });
   });
 
   function startTabReorder(e: PointerEvent, tabId: string) {
@@ -962,80 +890,57 @@ export function RightSidebar(p: {
       <Show when={tabCtxMenu() && ctxMenuTab()}>
         {(entry) => {
           const menu = () => tabCtxMenu()!;
-          const isPreview = () => !!entry().tab.preview;
-          const canCloseOthers = () => p.tabs.length > 1;
-          const canCloseRight = () =>
-            entry().index >= 0 && entry().index < p.tabs.length - 1;
+          const items = (): ContextMenuItem[] => {
+            const tab = entry().tab;
+            const canCloseOthers = p.tabs.length > 1;
+            const canCloseRight =
+              entry().index >= 0 && entry().index < p.tabs.length - 1;
+            const list: ContextMenuItem[] = [];
+            if (tab.preview) {
+              list.push(
+                {
+                  label: "Keep Open",
+                  icon: () => <Pin />,
+                  attrs: { "data-rs-tab-menu-keep-open": "" },
+                  onSelect: () => p.onPinTab(tab.id),
+                },
+                { kind: "separator" },
+              );
+            }
+            list.push(
+              {
+                label: "Close",
+                icon: () => <X />,
+                attrs: { "data-rs-tab-menu-close": "" },
+                onSelect: () => p.onCloseTab(tab.id),
+              },
+              {
+                label: "Close Other Tabs",
+                disabled: !canCloseOthers,
+                attrs: { "data-rs-tab-menu-close-others": "" },
+                onSelect: () => p.onCloseOtherTabs?.(tab.id),
+              },
+              {
+                label: "Close Tabs to the Right",
+                disabled: !canCloseRight,
+                attrs: { "data-rs-tab-menu-close-right": "" },
+                onSelect: () => p.onCloseTabsToRight?.(tab.id),
+              },
+            );
+            return list;
+          };
           return (
-            <Portal
-              mount={document.querySelector(".shell") ?? document.body}
-            >
-              <div
-                ref={tabCtxMenuEl}
-                class="context-menu rs-tab-context-menu"
-                data-rs-tab-context-menu
-                data-tab-id={entry().tab.id}
-                role="menu"
-                aria-label={`Tab actions for ${entry().tab.title}`}
-                style={{
-                  left: `${menu().x}px`,
-                  top: `${menu().y}px`,
-                }}
-              >
-                <Show when={isPreview()}>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-rs-tab-menu-keep-open
-                    onClick={() => {
-                      const id = entry().tab.id;
-                      setTabCtxMenu(null);
-                      p.onPinTab(id);
-                    }}
-                  >
-                    Keep Open
-                  </button>
-                </Show>
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-rs-tab-menu-close
-                  onClick={() => {
-                    const id = entry().tab.id;
-                    setTabCtxMenu(null);
-                    p.onCloseTab(id);
-                  }}
-                >
-                  Close
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-rs-tab-menu-close-others
-                  disabled={!canCloseOthers()}
-                  onClick={() => {
-                    const id = entry().tab.id;
-                    setTabCtxMenu(null);
-                    p.onCloseOtherTabs?.(id);
-                  }}
-                >
-                  Close Other Tabs
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-rs-tab-menu-close-right
-                  disabled={!canCloseRight()}
-                  onClick={() => {
-                    const id = entry().tab.id;
-                    setTabCtxMenu(null);
-                    p.onCloseTabsToRight?.(id);
-                  }}
-                >
-                  Close Tabs to the Right
-                </button>
-              </div>
-            </Portal>
+            <ContextMenu
+              x={menu().x}
+              y={menu().y}
+              items={items()}
+              ariaLabel={`Tab actions for ${entry().tab.title}`}
+              attrs={{
+                "data-rs-tab-context-menu": "",
+                "data-tab-id": entry().tab.id,
+              }}
+              onClose={() => setTabCtxMenu(null)}
+            />
           );
         }}
       </Show>

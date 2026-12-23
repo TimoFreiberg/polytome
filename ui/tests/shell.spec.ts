@@ -803,7 +803,11 @@ test("Settings tabs share the modal focus trap and return focus to the opener", 
   await expect(modal).toHaveAttribute("aria-modal", "true");
   await expect(modal.getByRole("tab", { name: "Appearance" })).toBeFocused();
   await page.keyboard.press("ArrowRight");
+  await expect(modal.getByRole("tab", { name: "Notifications" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
   await expect(modal.getByRole("tab", { name: "Shortcuts" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(modal.getByRole("tab", { name: "SSH Hosts" })).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(modal.getByRole("button", { name: "Close", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
@@ -1086,4 +1090,136 @@ test("draft sessions show compact Pencil icon and support inline rename via cont
   await p.locator("[data-sidebar-filter-trigger]").click();
   await p.locator("[data-filter-archived]").click();
   await expect(p.locator("[data-history-time]")).toHaveText("Yesterday");
+});
+
+test("Round-3: 2-column Settings (swatches, pill Switch, Shortcuts search/unbind/replace, SSH Hosts), unified ContextMenu, and custom Select", async ({
+  page: p,
+}) => {
+  // 1. Open Settings and verify 2-column layout with 4 tabs (including SSH Hosts).
+  await p.getByRole("button", { name: "Settings" }).click();
+  const modal = p.getByRole("dialog", { name: "Settings" });
+  await expect(modal).toBeVisible();
+  await expect(modal.locator("[data-settings-layout]")).toBeVisible();
+  const modalBox = await modal.boundingBox();
+  expect(modalBox).not.toBeNull();
+  expect(modalBox!.width).toBeGreaterThanOrEqual(600);
+
+  await expect(modal.getByRole("tab", { name: "Appearance" })).toBeVisible();
+  await expect(modal.getByRole("tab", { name: "Notifications" })).toBeVisible();
+  await expect(modal.getByRole("tab", { name: "Shortcuts" })).toBeVisible();
+  await expect(modal.getByRole("tab", { name: "SSH Hosts" })).toBeVisible();
+
+  // Appearance theme row has 4 color swatch dots + check icon on active theme.
+  const activeThemeRow = modal.locator(".theme-choice-row.chosen").first();
+  await expect(activeThemeRow).toBeVisible();
+  await expect(activeThemeRow.locator(".theme-swatch")).toHaveCount(4);
+  await expect(activeThemeRow.locator(".theme-check svg")).toHaveCount(1);
+
+  // 2. Notifications tab uses accessible pill <Switch role="switch"> and custom <Select>.
+  await modal.getByRole("tab", { name: "Notifications" }).click();
+  await expect(modal.locator("[data-notifications-settings]")).toBeVisible();
+  const permSwitch = modal.locator('[data-notif-permissions][role="switch"]');
+  await expect(permSwitch).toBeVisible();
+  await expect(permSwitch).toHaveAttribute("aria-checked", "true");
+  await expect(modal.locator('[data-notif-questions][role="switch"]')).toBeVisible();
+  await expect(modal.locator('[data-prevent-sleep][role="switch"]')).toBeVisible();
+  // No native <select> or raw <input type="checkbox"> in Settings.
+  await expect(modal.locator("select")).toHaveCount(0);
+  await expect(modal.locator('input[type="checkbox"]')).toHaveCount(0);
+
+  // Custom <Select> for notification sound opens popover listbox and Escape closes only the popover.
+  const soundTrigger = modal.locator('[data-notif-sound][role="combobox"]');
+  await expect(soundTrigger).toBeVisible();
+  await soundTrigger.click();
+  const selectMenu = p.locator('[data-pt-select-menu][role="listbox"]');
+  await expect(selectMenu).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(selectMenu).toHaveCount(0);
+  await expect(modal).toBeVisible();
+
+  // 3. Shortcuts tab: search filter, category grouping, active highlight, conflict Replace, and Backspace unbind.
+  await modal.getByRole("tab", { name: "Shortcuts" }).click();
+  await expect(modal.locator('[data-shortcut-category="Navigation"]')).toBeVisible();
+  const shortcutSearch = modal.locator("[data-shortcut-search]");
+  await shortcutSearch.fill("Search sessions");
+  await expect(modal.locator('[data-command-id="search"]')).toBeVisible();
+  await expect(modal.locator('[data-command-id="projectPicker"]')).toHaveCount(0);
+  await shortcutSearch.fill("");
+
+  const searchRow = modal.locator('[data-command-id="search"]');
+  await searchRow.click();
+  await expect(searchRow).toHaveAttribute("data-recording", "true");
+  // Trigger conflict with Open project (Meta+KeyP) and click Replace.
+  await p.keyboard.press("Meta+KeyP");
+  await expect(modal.locator("[data-shortcut-conflict-banner]")).toBeVisible();
+  const replaceBtn = modal.locator("[data-shortcut-replace]");
+  await expect(replaceBtn).toBeVisible();
+  await replaceBtn.click();
+  await expect(searchRow.locator("kbd")).toHaveText("⌘P");
+  await expect(modal.locator('[data-command-id="projectPicker"] kbd')).toHaveText("Unbound");
+
+  // Backspace unbinds a shortcut during recording.
+  await searchRow.click();
+  await p.keyboard.press("Backspace");
+  await expect(searchRow.locator("kbd")).toHaveText("Unbound");
+  await modal.locator("[data-reset-shortcuts]").click();
+  await expect(searchRow.locator("kbd")).toHaveText("⌘K");
+
+  // 4. SSH Hosts tab is reachable directly from Settings.
+  await modal.getByRole("tab", { name: "SSH Hosts" }).click();
+  await expect(modal.locator("[data-ssh-hosts-pane]")).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(modal).toHaveCount(0);
+
+  // 5. Project Picker uses custom <Select> (zero native <select>).
+  await p.keyboard.press("Meta+KeyP");
+  const pickerDialog = p.getByRole("dialog", { name: "Open project" });
+  await expect(pickerDialog).toBeVisible();
+  await expect(pickerDialog.locator("select")).toHaveCount(0);
+  const hostSelect = pickerDialog.locator('[data-host-select][role="combobox"]');
+  await expect(hostSelect).toBeVisible();
+  await hostSelect.click();
+  await expect(p.locator('[data-pt-select-menu][role="listbox"]')).toBeVisible();
+  await p.keyboard.press("Escape");
+  await expect(p.locator('[data-pt-select-menu]')).toHaveCount(0);
+  await p.keyboard.press("Escape");
+  await expect(pickerDialog).toHaveCount(0);
+
+  // 6. Unified <ContextMenu>: Shell session menu (danger Archive + keyboard nav + Esc) and RightSidebar tab menu.
+  const chosenRow = p.locator("aside.sidebar .session.chosen");
+  await chosenRow.click({ button: "right" });
+  const sessionMenu = p.locator("[data-session-context-menu]");
+  await expect(sessionMenu).toBeVisible();
+  await expect(sessionMenu.locator("[data-ctx-archive]")).toHaveClass(/danger/);
+  await p.keyboard.press("End");
+  await expect(sessionMenu.locator("[data-ctx-archive]")).toBeFocused();
+  await p.keyboard.press("Home");
+  await expect(sessionMenu.locator('[role="menuitem"]').first()).toBeFocused();
+  await p.keyboard.press("Escape");
+  await expect(sessionMenu).toHaveCount(0);
+
+  // RightSidebar tab context menu uses the same unified .context-menu.
+  await p.locator("[data-toggle-drawer]").click();
+  await p.locator('[data-rs-action="review"]').dblclick();
+  await p.locator('[data-tab-id="review"]').click({ button: "right" });
+  const tabMenu = p.locator("[data-rs-tab-context-menu]");
+  await expect(tabMenu).toBeVisible();
+  await expect(tabMenu).toHaveClass(/\bcontext-menu\b/);
+  await expect(tabMenu).not.toHaveClass(/rs-tab-context-menu/);
+  await p.keyboard.press("Escape");
+  await expect(tabMenu).toHaveCount(0);
+
+  // 7. Archive modal distinguishes empty vs no matching sessions.
+  await p.locator("[data-sidebar-filter-trigger]").click();
+  await p.locator("[data-filter-archived]").click();
+  const archiveDialog = p.getByRole("dialog", { name: "Archive" });
+  await expect(archiveDialog.locator("[data-archive-list]")).toBeVisible();
+  await expect(archiveDialog.locator("[data-archive-empty]")).toHaveText(
+    "No archived sessions yet",
+  );
+  await archiveDialog.locator("[data-modal-primary]").fill("zzz-no-such-session");
+  await expect(archiveDialog.locator("[data-archive-empty]")).toHaveText(
+    "No matching sessions",
+  );
+  await p.keyboard.press("Escape");
 });

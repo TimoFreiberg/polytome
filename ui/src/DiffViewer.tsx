@@ -44,6 +44,7 @@ import {
   usePaneScrollMemory,
   type DocumentProps,
 } from "./Documents";
+import { Select, type SelectOption } from "./Select";
 import {
   addReference,
   buildDiffReferenceLabels,
@@ -2935,41 +2936,48 @@ export function DiffViewer(p: DocumentProps) {
           data-diff-compare-bar
           onSubmit={submit}
         >
-          <select
+          <Select<DiffPresetId>
             class="diff-preset-select"
-            data-diff-preset
-            aria-label="Comparison preset"
+            size="sm"
+            ariaLabel="Comparison preset"
+            attrs={{ "data-diff-preset": "" }}
             value={preset()}
-            onChange={(e) => selectPreset(e.currentTarget.value as DiffPresetId)}
-          >
-            <For each={DIFF_PRESETS}>
-              {(item) => <option value={item.id}>{item.label}</option>}
-            </For>
-            <option value="custom">Revision or range…</option>
-            <option value="custom_range">
-              Custom endpoints (--from / --to)…
-            </option>
-          </select>
+            options={[
+              ...DIFF_PRESETS.map(
+                (item): SelectOption<DiffPresetId> => ({
+                  value: item.id,
+                  label: item.label,
+                }),
+              ),
+              {
+                value: "custom",
+                label: "Revision or range…",
+                separatorBefore: true,
+              },
+              {
+                value: "custom_range",
+                label: "Custom endpoints (--from / --to)…",
+              },
+            ]}
+            onChange={(val) => selectPreset(val)}
+          />
           <Show when={workspaces().length > 0 || workspace() !== ""}>
-            <select
+            <Select
               class="diff-workspace-select"
-              data-diff-workspace
-              aria-label="Workspace"
+              size="sm"
+              ariaLabel="Workspace"
+              attrs={{ "data-diff-workspace": "" }}
               value={workspace()}
-              onFocus={() => void refreshWorkspaces()}
-              onChange={(e) => selectWorkspace(e.currentTarget.value)}
-            >
-              <option value="" selected={workspace() === ""}>
-                Repo root
-              </option>
-              <For each={workspaces()}>
-                {(ws) => (
-                  <option value={ws} selected={workspace() === ws}>
-                    {workspaceLabel(ws)}
-                  </option>
-                )}
-              </For>
-            </select>
+              onOpen={() => void refreshWorkspaces()}
+              options={[
+                { value: "", label: "Repo root" },
+                ...workspaces().map((ws) => ({
+                  value: ws,
+                  label: workspaceLabel(ws),
+                })),
+              ]}
+              onChange={(val) => selectWorkspace(val)}
+            />
           </Show>
           <div
             class="diff-custom-group"

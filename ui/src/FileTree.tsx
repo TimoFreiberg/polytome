@@ -10,6 +10,7 @@ import type { Live } from "./live";
 import { writeClipboard } from "./model";
 import { isImageRelPath, isUnsupportedRemoteError } from "./ImageViewer";
 import { subscribeStream, type StreamSubscription } from "./transport";
+import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 
 export type FsRpcTarget = { session_key?: string; host_id?: string; project_root?: string };
 
@@ -176,57 +177,11 @@ export function FileTree(p: {
 
   let treeEl: HTMLDivElement | undefined;
   let filterInputEl: HTMLInputElement | undefined;
-  let ctxMenuEl: HTMLDivElement | undefined;
   let loadSeq = 0;
   let vcsSeq = 0;
 
   const targetSig = createMemo(getTargetInfo);
   const isRemote = () => targetSig().hostId !== "local";
-
-  createEffect(() => {
-    const menu = ctxMenu();
-    if (!menu) return;
-    const clampPosition = () => {
-      if (!ctxMenuEl) return;
-      const rect = ctxMenuEl.getBoundingClientRect();
-      const margin = 8;
-      const maxX = Math.max(margin, window.innerWidth - rect.width - margin);
-      const maxY = Math.max(margin, window.innerHeight - rect.height - margin);
-      const clampedX = Math.max(margin, Math.min(menu.x, maxX));
-      const clampedY = Math.max(margin, Math.min(menu.y, maxY));
-      ctxMenuEl.style.left = `${clampedX}px`;
-      ctxMenuEl.style.top = `${clampedY}px`;
-    };
-    clampPosition();
-    const onPointerDown = (ev: MouseEvent) => {
-      if (ctxMenuEl && !ctxMenuEl.contains(ev.target as Node)) {
-        setCtxMenu(null);
-      }
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.stopPropagation();
-        setCtxMenu(null);
-      }
-    };
-    const onScroll = (ev: Event) => {
-      if (ctxMenuEl && ev.target instanceof Node && ctxMenuEl.contains(ev.target)) {
-        return;
-      }
-      setCtxMenu(null);
-    };
-    const onResize = () => clampPosition();
-    window.addEventListener("mousedown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
-    onCleanup(() => {
-      window.removeEventListener("mousedown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-    });
-  });
 
   function absPathFor(relPath: string): string {
     const root = targetSig().projectRoot.replace(/\/+$/, "");
@@ -898,116 +853,101 @@ export function FileTree(p: {
         </Show>
       </Show>
       <Show when={ctxMenu()}>
-        {(menu) => (
-          <div
-            ref={ctxMenuEl}
-            class="context-menu ft-context-menu"
-            data-ft-context-menu
-            role="menu"
-            style={{ left: menu().x + "px", top: menu().y + "px" }}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              data-ft-open-in-editor
-              disabled={isRemote() || !targetSig().projectRoot}
-              title={isRemote() ? "Not available over SSH yet" : "Open in editor"}
-              onClick={() => {
-                const rel = menu().relPath;
-                const info = targetSig();
-                setCtxMenu(null);
-                setActionError("");
-                void p.client
-                  .call({
-                    type: "open_in_editor",
-                    host_id: info.hostId,
-                    root: info.projectRoot,
-                    rel_path: rel,
-                  })
-                  .catch((err) => {
-                    setActionError(formatActionError("Couldn't open in editor", err));
-                  });
-              }}
-            >
-              <ExternalLink />
-              Open in editor
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              data-ft-open-in-terminal
-              disabled={isRemote() || !targetSig().projectRoot}
-              title={isRemote() ? "Not available over SSH yet" : "Open in terminal"}
-              onClick={() => {
-                const rel = menu().relPath;
-                const info = targetSig();
-                setCtxMenu(null);
-                setActionError("");
-                void p.client
-                  .call({
-                    type: "open_in_terminal",
-                    host_id: info.hostId,
-                    root: info.projectRoot,
-                    rel_path: rel,
-                  })
-                  .catch((err) => {
-                    setActionError(formatActionError("Couldn't open in terminal", err));
-                  });
-              }}
-            >
-              <Terminal />
-              Open in terminal
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              data-ft-copy-path
-              data-ft-copy-rel-path
-              onClick={() => {
-                const rel = menu().relPath;
-                setCtxMenu(null);
-                void writeClipboard(rel);
-              }}
-            >
-              <Copy />
-              Copy relative path
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              data-ft-copy-abs-path
-              disabled={!targetSig().projectRoot}
-              onClick={() => {
-                const abs = absPathFor(menu().relPath);
-                setCtxMenu(null);
-                void writeClipboard(abs);
-              }}
-            >
-              <Copy />
-              Copy absolute path
-            </button>
-            <Show when={p.client.revealInFinder}>
-              <button
-                type="button"
-                role="menuitem"
-                data-ft-reveal-finder
-                disabled={isRemote() || !targetSig().projectRoot}
-                title={isRemote() ? "Not available over SSH yet" : "Reveal in Finder"}
-                onClick={() => {
-                  const full = absPathFor(menu().relPath);
-                  setCtxMenu(null);
+        {(menu) => {
+          const items = (): ContextMenuItem[] => {
+            const rel = menu().relPath;
+            const info = targetSig();
+            const list: ContextMenuItem[] = [
+              {
+                label: "Open in editor",
+                icon: () => <ExternalLink />,
+                disabled: isRemote() || !info.projectRoot,
+                title: isRemote() ? "Not available over SSH yet" : "Open in editor",
+                attrs: { "data-ft-open-in-editor": "" },
+                onSelect: () => {
                   setActionError("");
-                  void p.client.revealInFinder!(full).catch((err) => {
-                    setActionError(formatActionError("Couldn't reveal in Finder", err));
-                  });
-                }}
-              >
-                <FolderOpen />
-                Reveal in Finder
-              </button>
-            </Show>
-          </div>
-        )}
+                  void p.client
+                    .call({
+                      type: "open_in_editor",
+                      host_id: info.hostId,
+                      root: info.projectRoot,
+                      rel_path: rel,
+                    })
+                    .catch((err) => {
+                      setActionError(formatActionError("Couldn't open in editor", err));
+                    });
+                },
+              },
+              {
+                label: "Open in terminal",
+                icon: () => <Terminal />,
+                disabled: isRemote() || !info.projectRoot,
+                title: isRemote() ? "Not available over SSH yet" : "Open in terminal",
+                attrs: { "data-ft-open-in-terminal": "" },
+                onSelect: () => {
+                  setActionError("");
+                  void p.client
+                    .call({
+                      type: "open_in_terminal",
+                      host_id: info.hostId,
+                      root: info.projectRoot,
+                      rel_path: rel,
+                    })
+                    .catch((err) => {
+                      setActionError(formatActionError("Couldn't open in terminal", err));
+                    });
+                },
+              },
+              { kind: "separator" },
+              {
+                label: "Copy relative path",
+                icon: () => <Copy />,
+                attrs: { "data-ft-copy-path": "", "data-ft-copy-rel-path": "" },
+                onSelect: () => {
+                  void writeClipboard(rel);
+                },
+              },
+              {
+                label: "Copy absolute path",
+                icon: () => <Copy />,
+                disabled: !info.projectRoot,
+                attrs: { "data-ft-copy-abs-path": "" },
+                onSelect: () => {
+                  void writeClipboard(absPathFor(rel));
+                },
+              },
+            ];
+            if (p.client.revealInFinder) {
+              list.push(
+                { kind: "separator" },
+                {
+                  label: "Reveal in Finder",
+                  icon: () => <FolderOpen />,
+                  disabled: isRemote() || !info.projectRoot,
+                  title: isRemote() ? "Not available over SSH yet" : "Reveal in Finder",
+                  attrs: { "data-ft-reveal-finder": "" },
+                  onSelect: () => {
+                    setActionError("");
+                    void p.client.revealInFinder!(absPathFor(rel)).catch((err) => {
+                      setActionError(formatActionError("Couldn't reveal in Finder", err));
+                    });
+                  },
+                },
+              );
+            }
+            return list;
+          };
+          return (
+            <ContextMenu
+              x={menu().x}
+              y={menu().y}
+              items={items()}
+              ariaLabel="File actions"
+              attrs={{ "data-ft-context-menu": "" }}
+              onClose={() => setCtxMenu(null)}
+            />
+          );
+        }}
       </Show>
     </div>
   );

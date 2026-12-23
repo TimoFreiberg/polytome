@@ -1,0 +1,300 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { Portal } from "solid-js/web";
+import { Check, ChevronDown } from "lucide-solid";
+
+export interface SelectOption<T extends string = string> {
+  value: T;
+  label: string;
+  description?: string;
+  disabled?: boolean;
+  separatorBefore?: boolean;
+}
+
+export interface SelectProps<T extends string = string> {
+  value: T;
+  options: readonly SelectOption<T>[];
+  onChange: (value: T) => void;
+  onOpen?: () => void;
+  ariaLabel?: string;
+  placeholder?: string;
+  disabled?: boolean;
+  class?: string;
+  menuClass?: string;
+  size?: "sm" | "md";
+  attrs?: Record<string, string | undefined>;
+  mount?: Element | null;
+}
+
+const VIEWPORT_MARGIN = 8;
+const MENU_GAP = 4;
+
+export function Select<T extends string = string>(p: SelectProps<T>) {
+  let triggerEl: HTMLButtonElement | undefined;
+  let menuEl: HTMLDivElement | undefined;
+
+  const [open, setOpen] = createSignal(false);
+  const [activeIdx, setActiveIdx] = createSignal(0);
+  const [menuPos, setMenuPos] = createSignal({
+    left: 0,
+    top: 0,
+    minWidth: 140,
+    maxHeight: 280,
+  });
+
+  const selectedOption = createMemo(() =>
+    p.options.find((opt) => opt.value === p.value),
+  );
+
+  function computePosition() {
+    if (!triggerEl) return;
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const minWidth = Math.max(Math.round(rect.width), 148);
+    const measuredW = menuEl ? Math.ceil(menuEl.getBoundingClientRect().width) : minWidth;
+    const width = Math.min(Math.max(minWidth, measuredW), vw - VIEWPORT_MARGIN * 2);
+    const measuredH = menuEl ? Math.ceil(menuEl.scrollHeight) : 220;
+    const spaceBelow = Math.floor(vh - rect.bottom - MENU_GAP - VIEWPORT_MARGIN);
+    const spaceAbove = Math.floor(rect.top - MENU_GAP - VIEWPORT_MARGIN);
+
+    let top: number;
+    let maxHeight: number;
+    if (measuredH <= spaceBelow || spaceBelow >= spaceAbove) {
+      top = Math.round(rect.bottom + MENU_GAP);
+      maxHeight = Math.max(80, Math.min(320, spaceBelow));
+    } else {
+      maxHeight = Math.max(80, Math.min(320, spaceAbove));
+      const h = Math.min(measuredH, maxHeight);
+      top = Math.max(VIEWPORT_MARGIN, Math.round(rect.top - MENU_GAP - h));
+    }
+
+    const left = Math.max(
+      VIEWPORT_MARGIN,
+      Math.min(Math.round(rect.left), vw - width - VIEWPORT_MARGIN),
+    );
+
+    setMenuPos({ left, top, minWidth, maxHeight });
+  }
+
+  function firstEnabledIndex(from = 0, dir: 1 | -1 = 1): number {
+    const opts = p.options;
+    if (opts.length === 0) return -1;
+    for (let i = 0; i < opts.length; i += 1) {
+      const idx = (from + i * dir + opts.length) % opts.length;
+      if (!opts[idx]?.disabled) return idx;
+    }
+    return -1;
+  }
+
+  function openMenu() {
+    if (p.disabled) return;
+    p.onOpen?.();
+    const selIdx = p.options.findIndex((o) => o.value === p.value && !o.disabled);
+    setActiveIdx(selIdx >= 0 ? selIdx : Math.max(0, firstEnabledIndex(0, 1)));
+    computePosition();
+    setOpen(true);
+  }
+
+  function closeMenu(restoreFocus = false) {
+    setOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => triggerEl?.focus({ preventScroll: true }));
+    }
+  }
+
+  function selectOption(opt: SelectOption<T>) {
+    if (opt.disabled) return;
+    closeMenu(true);
+    p.onChange(opt.value);
+  }
+
+  createEffect(() => {
+    if (!open()) return;
+    computePosition();
+    const rafId = requestAnimationFrame(() => {
+      computePosition();
+      const target = menuEl?.querySelector<HTMLElement>('[data-kbd-focus="true"]');
+      target?.scrollIntoView({ block: "nearest" });
+    });
+
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null;
+      if (target && (menuEl?.contains(target) || triggerEl?.contains(target))) {
+        return;
+      }
+      closeMenu(false);
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeMenu(true);
+        return;
+      }
+      if (ev.key === "Tab") {
+        closeMenu(false);
+        return;
+      }
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const dir: 1 | -1 = ev.key === "ArrowDown" ? 1 : -1;
+        const next = firstEnabledIndex(activeIdx() + dir, dir);
+        if (next >= 0) {
+          setActiveIdx(next);
+          menuEl
+            ?.querySelector<HTMLElement>(`[data-select-idx="${next}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+      if (ev.key === "Home" || ev.key === "End") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const next =
+          ev.key === "Home"
+            ? firstEnabledIndex(0, 1)
+            : firstEnabledIndex(p.options.length - 1, -1);
+        if (next >= 0) {
+          setActiveIdx(next);
+          menuEl
+            ?.querySelector<HTMLElement>(`[data-select-idx="${next}"]`)
+            ?.scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const opt = p.options[activeIdx()];
+        if (opt && !opt.disabled) selectOption(opt);
+      }
+    };
+
+    const onScroll = (ev: Event) => {
+      if (menuEl && ev.target instanceof Node && menuEl.contains(ev.target)) {
+        return;
+      }
+      closeMenu(false);
+    };
+
+    const onResize = () => computePosition();
+
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+
+    onCleanup(() => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+    });
+  });
+
+  const mountTarget = () =>
+    p.mount ?? document.querySelector(".shell") ?? document.body;
+
+  return (
+    <>
+      <button
+        ref={triggerEl}
+        type="button"
+        role="combobox"
+        class={
+          p.class
+            ? `pt-select-trigger ${p.size === "sm" ? "sm" : ""} ${p.class}`
+            : `pt-select-trigger ${p.size === "sm" ? "sm" : ""}`
+        }
+        classList={{ open: open() }}
+        aria-haspopup="listbox"
+        aria-expanded={open()}
+        aria-label={p.ariaLabel}
+        data-value={p.value}
+        disabled={p.disabled}
+        {...(p.attrs ?? {})}
+        onClick={() => {
+          if (open()) closeMenu(false);
+          else openMenu();
+        }}
+        onKeyDown={(e) => {
+          if (open()) return;
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            e.stopPropagation();
+            openMenu();
+          }
+        }}
+      >
+        <span class="pt-select-label fill truncate">
+          {selectedOption()?.label ?? p.placeholder ?? p.value}
+        </span>
+        <ChevronDown class="pt-select-chev" aria-hidden="true" />
+      </button>
+      <Show when={open()}>
+        <Portal mount={mountTarget()}>
+          <div
+            ref={menuEl}
+            class={p.menuClass ? `pt-select-menu scroll ${p.menuClass}` : "pt-select-menu scroll"}
+            role="listbox"
+            aria-label={p.ariaLabel}
+            data-pt-select-menu
+            style={{
+              left: `${menuPos().left}px`,
+              top: `${menuPos().top}px`,
+              "min-width": `${menuPos().minWidth}px`,
+              "max-height": `${menuPos().maxHeight}px`,
+            }}
+          >
+            <For each={p.options}>
+              {(opt, i) => {
+                const isSelected = () => opt.value === p.value;
+                const isActive = () => i() === activeIdx();
+                return (
+                  <>
+                    <Show when={opt.separatorBefore && i() > 0}>
+                      <div class="pt-select-sep" role="separator" />
+                    </Show>
+                    <button
+                      type="button"
+                      role="option"
+                      class="pop-item pt-select-option"
+                      classList={{
+                        chosen: isSelected(),
+                        "kbd-active": isActive(),
+                      }}
+                      aria-selected={isSelected()}
+                      disabled={opt.disabled}
+                      data-select-idx={i()}
+                      data-select-value={opt.value}
+                      data-kbd-focus={isActive() ? "true" : undefined}
+                      onMouseEnter={() => {
+                        if (!opt.disabled) setActiveIdx(i());
+                      }}
+                      onClick={() => selectOption(opt)}
+                    >
+                      <span class="pt-select-check" aria-hidden="true">
+                        <Show when={isSelected()}>
+                          <Check />
+                        </Show>
+                      </span>
+                      <span class="pt-select-opt-body fill">
+                        <span class="truncate">{opt.label}</span>
+                        <Show when={opt.description}>
+                          <small class="muted truncate">{opt.description}</small>
+                        </Show>
+                      </span>
+                    </button>
+                  </>
+                );
+              }}
+            </For>
+          </div>
+        </Portal>
+      </Show>
+    </>
+  );
+}

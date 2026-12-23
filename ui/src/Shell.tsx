@@ -11,6 +11,8 @@ import {
 import { Portal } from "solid-js/web";
 import { TooltipHost } from "./Tooltip";
 import { Modal, hasOpenModal } from "./Modal";
+import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { Select, type SelectOption } from "./Select";
 import {
   Archive,
   FolderPlus,
@@ -38,6 +40,12 @@ import {
   ListFilter,
   Bell,
   Check,
+  Palette,
+  Keyboard,
+  Server,
+  History,
+  Mail,
+  MailOpen,
 } from "lucide-solid";
 import type {
   HistoricalSessionEntry,
@@ -53,6 +61,8 @@ import {
   pretty,
   chordOf,
   rebind,
+  unbind,
+  rebindReplace,
   resetKeys,
   listCommands,
   getCommand,
@@ -69,6 +79,7 @@ import {
   reservedChordTitle,
   setRecordingShortcut,
   type Action,
+  type CommandCategory,
   type CommandContext,
 } from "./keys";
 import {
@@ -145,6 +156,120 @@ type ThemeOption = {
 const fallbackThemes: ThemeOption[] = [
   { id: "default", title: "Polytoken Default", source: "polytoken_builtin", tokens: {} },
 ];
+
+type SettingsTabId = "Appearance" | "Notifications" | "Shortcuts" | "SSH Hosts";
+const SETTINGS_TABS: ReadonlyArray<{
+  id: SettingsTabId;
+  label: string;
+  icon: () => JSX.Element;
+}> = [
+  { id: "Appearance", label: "Appearance", icon: () => <Palette /> },
+  { id: "Notifications", label: "Notifications", icon: () => <Bell /> },
+  { id: "Shortcuts", label: "Shortcuts", icon: () => <Keyboard /> },
+  { id: "SSH Hosts", label: "SSH Hosts", icon: () => <Server /> },
+];
+const COMMAND_CATEGORIES: readonly CommandCategory[] = [
+  "Navigation",
+  "Session",
+  "Workspace",
+  "Controls",
+  "Annotations",
+  "General",
+];
+
+function themeSwatches(
+  t: ThemeOption,
+  variant: "dark" | "light",
+): readonly [string, string, string, string] {
+  const tokens =
+    (variant === "light" ? t.light_tokens : t.dark_tokens) ?? t.tokens ?? {};
+  const isLight = variant === "light";
+  const bg = tokens["bg"] || (isLight ? "#f7f7f8" : "#151618");
+  const surface =
+    tokens["rail"] || tokens["surface"] || (isLight ? "#eceef1" : "#1e2024");
+  const fg = tokens["fg"] || (isLight ? "#1c1e21" : "#e6e8eb");
+  const accent = tokens["accent"] || tokens["gold"] || "#e0a545";
+  return [bg, surface, fg, accent];
+}
+
+function highlightMatch(text: string, rawQuery: string): JSX.Element {
+  const q = rawQuery.trim();
+  if (!q) return text;
+  const lower = text.toLowerCase();
+  const qLower = q.toLowerCase();
+  const directIdx = lower.indexOf(qLower);
+  if (directIdx >= 0) {
+    const before = text.slice(0, directIdx);
+    const hit = text.slice(directIdx, directIdx + q.length);
+    const after = text.slice(directIdx + q.length);
+    return (
+      <>
+        {before}
+        <mark class="picker-match">{hit}</mark>
+        {after}
+      </>
+    );
+  }
+  const indices = new Set<number>();
+  let pos = 0;
+  for (const ch of qLower) {
+    const idx = lower.indexOf(ch, pos);
+    if (idx < 0) return text;
+    indices.add(idx);
+    pos = idx + 1;
+  }
+  const parts: Array<{ text: string; hit: boolean }> = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const isHit = indices.has(i);
+    const prev = parts[parts.length - 1];
+    if (prev && prev.hit === isHit) prev.text += text[i]!;
+    else parts.push({ text: text[i]!, hit: isHit });
+  }
+  return (
+    <For each={parts}>
+      {(part) =>
+        part.hit ? <mark class="picker-match">{part.text}</mark> : part.text
+      }
+    </For>
+  );
+}
+
+function SwitchRow(p: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label: string;
+  description?: string;
+  attrs?: Record<string, string | undefined>;
+}) {
+  return (
+    <div
+      class="settings-switch-row"
+      onClick={() => p.onChange(!p.checked)}
+    >
+      <div class="settings-switch-text">
+        <span class="settings-switch-label">{p.label}</span>
+        <Show when={p.description}>
+          <small class="settings-switch-desc">{p.description}</small>
+        </Show>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        class="pt-switch"
+        classList={{ checked: p.checked }}
+        aria-checked={p.checked}
+        aria-label={p.label}
+        {...(p.attrs ?? {})}
+        onClick={(e) => {
+          e.stopPropagation();
+          p.onChange(!p.checked);
+        }}
+      >
+        <span class="pt-switch-thumb" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
 function hostTint(id: string) {
   let hash = 0;
   for (const ch of id) hash = (Math.imul(hash, 31) + ch.charCodeAt(0)) | 0;
@@ -332,6 +457,19 @@ export function Shell(p: {
     [query, search] = createSignal(""),
     [record, setRecord] = createSignal<Action>(),
     [recordError, setRecordError] = createSignal(""),
+    [recordConflict, setRecordConflict] = createSignal<{
+      action: Action;
+      chord: string;
+      conflictId?: string;
+      conflictTitle: string;
+      reserved: boolean;
+      replaceable: boolean;
+    } | null>(null),
+    [shortcutQuery, setShortcutQuery] = createSignal(""),
+    [armedRemoveHost, setArmedRemoveHost] = createSignal<string | null>(null),
+    [projectsLoading, setProjectsLoading] = createSignal(false),
+    [rootsSaved, setRootsSaved] = createSignal(false),
+    [historyLoading, setHistoryLoading] = createSignal(false),
     [pending, stop] = createSignal(""),
     [alert, notify] = createSignal(""),
     [undo, allow] = createSignal(""),
@@ -386,7 +524,10 @@ export function Shell(p: {
   }
   onCleanup(() => setRecordingShortcut(false));
   let historySeq = 0,
-    projectSeq = 0;
+    projectSeq = 0,
+    rootsSavedTimer: number | undefined,
+    pickerListEl: HTMLDivElement | undefined;
+  onCleanup(() => clearTimeout(rootsSavedTimer));
   function hostIdOfSession(x: Session): string {
     if (x.hostId) return x.hostId;
     return !x.host || x.host === "local"
@@ -906,18 +1047,20 @@ export function Shell(p: {
   function manageHosts(alias = "", fromPicker = false) {
     if (fromPicker) {
       setReturnToPicker(true);
-      setModal("Manage SSH hosts");
-    } else dialog("Manage SSH hosts");
+      setModal("SSH Hosts");
+    } else dialog("SSH Hosts");
     setHostNote("");
+    setArmedRemoveHost(null);
     setEditingHost(alias);
     setHostAlias(alias);
     queueMicrotask(() =>
-      shellEl?.querySelector<HTMLInputElement>("[data-host-select] input")?.select(),
+      shellEl?.querySelector<HTMLInputElement>("[data-host-select-form] input")?.select(),
     );
   }
   function resumePicker(host = pickerHost()) {
     setReturnToPicker(false);
     setHostNote("");
+    setArmedRemoveHost(null);
     setModal("Open project");
     selectPickerHost(sshHosts().some(h => "ssh:" + h.alias === host) ? host : "local");
   }
@@ -926,17 +1069,23 @@ export function Shell(p: {
     setHistoryNote("");
     if (!c.history) {
       setHistoryRows([]);
+      setHistoryLoading(false);
       return;
     }
+    setHistoryLoading(true);
     void c
       .history(text)
       .then((rows) => {
-        if (seq === historySeq) setHistoryRows(rows);
+        if (seq === historySeq) {
+          setHistoryRows(rows);
+          setHistoryLoading(false);
+        }
       })
       .catch((e) => {
         if (seq === historySeq) {
           setHistoryRows([]);
           setHistoryNote(String(e));
+          setHistoryLoading(false);
         }
       });
   }
@@ -975,8 +1124,8 @@ export function Shell(p: {
     return (
       <>
         <form
-          class="row"
-          data-host-select
+          class="row host-form"
+          data-host-select-form
           onSubmit={async (e) => {
             e.preventDefault();
             const alias = hostAlias().trim();
@@ -992,23 +1141,37 @@ export function Shell(p: {
               : [...hosts, { alias }];
             if (!(await saveHosts(next)) || !mounted) return;
             setEditingHost("");
+            setArmedRemoveHost(null);
             if (returnToPicker()) resumePicker("ssh:" + alias);
           }}
         >
           <input
             class="fill"
             aria-label="SSH host alias"
-            placeholder="SSH host alias"
+            placeholder="SSH host alias (e.g. prod-box)"
             value={hostAlias()}
             disabled={savingHosts()}
             onInput={(e) => setHostAlias(e.currentTarget.value)}
           />
-          <button type="submit" disabled={savingHosts() || !hostAlias().trim()}>
-            {savingHosts() ? "Connecting…" : editingHost() ? "Save connection" : "Add host"}
+          <button type="submit" class="primary" disabled={savingHosts() || !hostAlias().trim()}>
+            {savingHosts() ? "Connecting…" : editingHost() ? "Save" : "Add host"}
           </button>
+          <Show when={editingHost()}>
+            <button
+              type="button"
+              data-host-cancel-edit
+              onClick={() => {
+                setEditingHost("");
+                setHostAlias("");
+                setHostNote("");
+              }}
+            >
+              Cancel
+            </button>
+          </Show>
         </form>
         <Show when={hostNote()}>
-          <small role="status">{hostNote()}</small>
+          <small class="host-form-note" role="status">{hostNote()}</small>
         </Show>
       </>
     );
@@ -1116,13 +1279,20 @@ export function Shell(p: {
     timer = window.setTimeout(clear, ms);
   }
   let skipRestore = false;
-  const settings = () => modal() === "Appearance" || modal() === "Shortcuts";
+  const settings = () =>
+    modal() === "Appearance" ||
+    modal() === "Notifications" ||
+    modal() === "Shortcuts" ||
+    modal() === "SSH Hosts";
   function dialog(t = "", restoreFocus = true) {
     skipRestore = !restoreFocus;
     setModal(t);
     if (t !== "Search sessions") setPaletteInitialQuery("");
     setRecordingAction(undefined);
     setRecordError("");
+    setRecordConflict(null);
+    setShortcutQuery("");
+    setArmedRemoveHost(null);
     search("");
     setModalKbdIdx(0);
     setHostNote("");
@@ -1130,6 +1300,7 @@ export function Shell(p: {
     setReturnToPicker(false);
     setHostAlias("");
     setRootsOpen(false);
+    setRootsSaved(false);
     clear();
     if (t === "Archive") fetchHistory("");
     if (t === "Open project") loadProjectsForPicker();
@@ -1344,9 +1515,10 @@ export function Shell(p: {
       setSelected([x.id]);
       setAnchor(x.id);
     }
+    setProjMenu(null);
     setCtxMenu({
-      x: Math.max(8, Math.min(e.clientX, innerWidth - 220)),
-      y: Math.max(8, Math.min(e.clientY, innerHeight - 100)),
+      x: e.clientX,
+      y: e.clientY,
       ids: targetIds,
     });
   }
@@ -1580,6 +1752,13 @@ export function Shell(p: {
     }
     return seeded;
   }
+  function scrollPickerSelectionIntoView() {
+    requestAnimationFrame(() => {
+      pickerListEl
+        ?.querySelector<HTMLElement>(".result.chosen, .result[data-kbd-focus='true']")
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  }
   function selectCurrentProjectIndex(items: ProjectCandidateEntry[]) {
     const cur = destinationFromSession(current());
     if (!cur) {
@@ -1593,6 +1772,7 @@ export function Shell(p: {
         p.host_id === cur.hostId && p.project_path.replace(/\/+$/, "") === cleanCur,
       );
     setModalKbdIdx(idx >= 0 ? idx : 0);
+    scrollPickerSelectionIntoView();
   }
   function selectPickerHost(host: string) {
     setPickerHost(host);
@@ -1610,8 +1790,12 @@ export function Shell(p: {
     const seeded = seedProjectsFromSessions();
     setProjectRows(seeded);
     selectCurrentProjectIndex(seeded);
-    if (!c.projects) return;
+    if (!c.projects) {
+      setProjectsLoading(false);
+      return;
+    }
     const seq = ++projectSeq;
+    setProjectsLoading(true);
     void c
       .projects()
       .then((res) => {
@@ -1619,6 +1803,7 @@ export function Shell(p: {
         setProjectRows(res.projects);
         setProjectRoots(res.roots);
         setRootsDraft(res.roots.join(", "));
+        setProjectsLoading(false);
         if (!query().trim()) {
           selectCurrentProjectIndex(res.projects);
         } else {
@@ -1626,7 +1811,10 @@ export function Shell(p: {
         }
       })
       .catch((e) => {
-        if (seq === projectSeq) note(String(e));
+        if (seq === projectSeq) {
+          setProjectsLoading(false);
+          note(String(e));
+        }
       });
   }
   type PickerOption = {
@@ -1759,6 +1947,7 @@ export function Shell(p: {
     if (!action) return dialog();
     setRecordingAction(undefined);
     setRecordError("");
+    setRecordConflict(null);
     document.querySelector<HTMLButtonElement>(
       `.modal .result[data-command-id="${CSS.escape(action)}"]`,
     )?.focus();
@@ -1768,11 +1957,24 @@ export function Shell(p: {
     const a = record();
     if (a) {
       e.preventDefault();
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.key === "Backspace" || e.key === "Delete")
+      ) {
+        unbind(a);
+        setRecordingAction(undefined);
+        setRecordError("");
+        setRecordConflict(null);
+        return;
+      }
       let k = chordOf(e);
       if (k && !e.repeat) {
         if (rebind(a, k)) {
           setRecordingAction(undefined);
           setRecordError("");
+          setRecordConflict(null);
         } else {
           const conflictId = findBindingConflict(a, k);
           const reserved = isReservedChord(k);
@@ -1788,14 +1990,39 @@ export function Shell(p: {
                 : `${pretty(k)} is already bound to “${conflictTitle}”.`
               : `${pretty(k)} cannot be bound.`,
           );
+          setRecordConflict({
+            action: a,
+            chord: k,
+            conflictId,
+            conflictTitle,
+            reserved,
+            replaceable: !reserved && !!conflictId && isBuiltInCommand(conflictId),
+          });
         }
       }
       return;
     }
-    if (e.target instanceof Element && e.target.matches(".settings-tabs [role=tab]") &&
-        (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    if (
+      e.target instanceof Element &&
+      e.target.matches(".settings-tabs [role=tab]") &&
+      (e.key === "ArrowLeft" ||
+        e.key === "ArrowRight" ||
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "Home" ||
+        e.key === "End")
+    ) {
       e.preventDefault();
-      dialog(modal() === "Appearance" ? "Shortcuts" : "Appearance");
+      const idx = SETTINGS_TABS.findIndex((t) => t.id === modal());
+      let nextIdx = idx < 0 ? 0 : idx;
+      if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = SETTINGS_TABS.length - 1;
+      else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+        nextIdx = (nextIdx + 1) % SETTINGS_TABS.length;
+      } else {
+        nextIdx = (nextIdx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+      }
+      dialog(SETTINGS_TABS[nextIdx]!.id);
       shellEl?.querySelector<HTMLElement>(".settings-tabs [aria-selected=true]")?.focus();
       return;
     }
@@ -2447,8 +2674,8 @@ export function Shell(p: {
     const actualPath = first.projectPath || first.project;
     if (!actualPath) return;
     const anchor = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const x = Math.max(8, Math.min(e.clientX || anchor.left, innerWidth - 230));
-    const y = Math.max(8, Math.min(e.clientY || anchor.bottom, innerHeight - 190));
+    const x = e.clientX || anchor.left;
+    const y = e.clientY || anchor.bottom;
     setProjMenu({ x, y, path: actualPath, groupKey, canReveal: false });
     if (hostId === "local") {
       if (c.checkLocalPath) {
@@ -3512,288 +3739,515 @@ export function Shell(p: {
         <Modal
           mount={shellEl}
           backdropClass="overlay"
-          dialogClass={modal() === "Appearance" ? "modal appearance" : "modal"}
+          dialogClass={
+            settings()
+              ? modal() === "Appearance"
+                ? "modal settings-modal appearance"
+                : "modal settings-modal"
+              : modal() === "Archive"
+                ? "modal archive-modal"
+                : modal() === "Open project"
+                  ? "modal picker-modal"
+                  : "modal"
+          }
           ariaLabel={settings() ? "Settings" : modal()}
           initialFocus={() => shellEl?.querySelector<HTMLElement>(
-            ".modal [data-modal-primary], .settings-tabs [aria-selected=true], .modal [data-host-select] input",
+            ".modal [data-modal-primary], .settings-tabs [aria-selected=true], .modal [data-host-select-form] input",
           )}
           skipRestore={() => skipRestore}
           onClose={closeShellModal}
           onKeyDown={modalKey}
         >
-            <div class="row">
+            <div class={settings() ? "row settings-header" : "row modal-header"}>
               <strong class="fill">{settings() ? "Settings" : modal()}</strong>
               <button title="Close" aria-label="Close" onClick={() => dialog()}>
                 <X />
               </button>
             </div>
             <Show when={settings()}>
-              <div class="settings-tabs row" role="tablist" aria-label="Settings">
-                <For each={["Appearance", "Shortcuts"]}>
-                  {(tab) => (
-                    <button role="tab" aria-selected={modal() === tab}
-                      tabIndex={modal() === tab ? 0 : -1}
-                      onClick={() => dialog(tab)}>{tab}</button>
-                  )}
-                </For>
-              </div>
-            </Show>
-            <Show when={modal() === "Appearance"}>
-              <div class="row font-size-bar" role="group" aria-label="Font size">
-                <small class="muted fill">Font size</small>
-                <button
-                  type="button"
-                  data-font-size-dec
-                  title="Decrease font size (⌘-)"
-                  disabled={fontSizePx() <= MIN_FONT_SIZE_PX}
-                  onClick={() => applyFontSizePx(fontSizePx() - 1)}
+              <div class="settings-layout" data-settings-layout>
+                <div
+                  class="settings-tabs settings-rail"
+                  role="tablist"
+                  aria-label="Settings"
+                  aria-orientation="vertical"
                 >
-                  −
-                </button>
-                <span class="font-size-value" data-font-size-value>
-                  {fontSizePx()}px
-                </span>
-                <button
-                  type="button"
-                  data-font-size-inc
-                  title="Increase font size (⌘=)"
-                  disabled={fontSizePx() >= MAX_FONT_SIZE_PX}
-                  onClick={() => applyFontSizePx(fontSizePx() + 1)}
-                >
-                  +
-                </button>
-                <Show when={fontSizePx() !== DEFAULT_FONT_SIZE_PX}>
-                  <button
-                    type="button"
-                    data-font-size-reset
-                    title="Reset font size (⌘0)"
-                    onClick={() => applyFontSizePx(DEFAULT_FONT_SIZE_PX)}
-                  >
-                    Reset
-                  </button>
-                </Show>
-              </div>
-              <div class="row theme-variant-bar" role="radiogroup" aria-label="Theme variant">
-                <small class="muted fill">Variant</small>
-                <For each={["auto", "dark", "light"] as const}>
-                  {(v) => (
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={themeVariantPref() === v}
-                      classList={{ chosen: themeVariantPref() === v }}
-                      data-theme-variant={v}
-                      onClick={() => setSessionVariantOverride(v)}
-                    >
-                      {v === "auto" ? "Auto" : v === "dark" ? "Dark" : "Light"}
-                    </button>
-                  )}
-                </For>
-              </div>
-              <For each={themes()}>
-                {(t) => (
-                  <button
-                    type="button"
-                    data-theme-choice={t.id}
-                    classList={{ chosen: t.id === theme() }}
-                    onClick={() => {
-                      setSessionThemeOverride(t.id);
-                    }}
-                  >
-                    <span class="fill truncate">{t.title}</span>
-                    <small class="muted">
-                      {t.source === "polytoken_user" ? "User · " : ""}
-                      {t.id}
-                    </small>
-                  </button>
-                )}
-              </For>
-              <Show
-                when={
-                  sessionThemeOverride() !== null ||
-                  sessionVariantOverride() !== null
-                }
-              >
-                <button
-                  type="button"
-                  data-theme-reset
-                  onClick={() => {
-                    setSessionThemeOverride(null);
-                    setSessionVariantOverride(null);
-                  }}
-                >
-                  Follow Polytoken config
-                </button>
-              </Show>
-              <div class="settings-section" data-notifications-settings>
-                <div class="row theme-variant-bar" role="radiogroup" aria-label="Turn completion notifications">
-                  <small class="muted fill">Turn alerts</small>
-                  <For each={["off", "unfocused", "always"] as const}>
-                    {(mode) => (
+                  <For each={SETTINGS_TABS}>
+                    {(tab) => (
                       <button
                         type="button"
-                        role="radio"
-                        aria-checked={notifTurnMode() === mode}
-                        classList={{ chosen: notifTurnMode() === mode }}
-                        data-notif-turn-mode={mode}
-                        onClick={() =>
-                          updatePref({ notifications_turn_mode: mode })
-                        }
+                        role="tab"
+                        aria-selected={modal() === tab.id}
+                        tabIndex={modal() === tab.id ? 0 : -1}
+                        data-settings-tab={tab.id}
+                        onClick={() => dialog(tab.id)}
                       >
-                        {mode === "off"
-                          ? "Off"
-                          : mode === "unfocused"
-                            ? "Unfocused"
-                            : "Always"}
+                        <span class="settings-tab-icon" aria-hidden="true">
+                          {tab.icon()}
+                        </span>
+                        <span class="truncate">{tab.label}</span>
                       </button>
                     )}
                   </For>
                 </div>
-                <label class="row settings-toggle">
-                  <span class="fill">Permission alerts</span>
-                  <input
-                    type="checkbox"
-                    data-notif-permissions
-                    checked={notifPermissionsEnabled()}
-                    onChange={(e) =>
-                      updatePref({
-                        notifications_permissions_enabled: e.currentTarget.checked,
-                      })
-                    }
-                  />
-                </label>
-                <label class="row settings-toggle">
-                  <span class="fill">Question alerts</span>
-                  <input
-                    type="checkbox"
-                    data-notif-questions
-                    checked={notifQuestionsEnabled()}
-                    onChange={(e) =>
-                      updatePref({
-                        notifications_questions_enabled: e.currentTarget.checked,
-                      })
-                    }
-                  />
-                </label>
-                <label class="row settings-select-row">
-                  <small class="muted fill">Notification sound</small>
-                  <select
-                    data-notif-sound
-                    value={notifSound()}
-                    onChange={(e) => {
-                      const nextSound = e.currentTarget
-                        .value as NotificationSound;
-                      updatePref({
-                        notifications_sound: nextSound,
-                      });
-                      if (nextSound !== "none") {
-                        void c.previewNotificationSound?.(nextSound).catch(() => {});
-                      }
-                    }}
-                  >
-                    <For each={NOTIFICATION_SOUNDS}>
-                      {(opt) => <option value={opt.value}>{opt.label}</option>}
-                    </For>
-                  </select>
-                </label>
-                <label class="row settings-toggle">
-                  <span class="fill">Prevent sleep while running</span>
-                  <input
-                    type="checkbox"
-                    data-prevent-sleep
-                    checked={preventSleepWhileRunning()}
-                    onChange={(e) =>
-                      updatePref({
-                        prevent_sleep_while_running: e.currentTarget.checked,
-                      })
-                    }
-                  />
-                </label>
-              </div>
-            </Show>
-            <Show when={modal() === "Manage SSH hosts"}>
-              <Show when={returnToPicker()}>
-                <button onClick={() => resumePicker()}><ArrowLeft /> Open project</button>
-              </Show>
-              <For each={c.hosts?.() ?? []}>
-                {(h) => (
-                  <div class="row host-row">
-                    <span class="fill truncate">
-                      {h.label}
-                      <small> · {h.host_id}</small>
-                    </span>
-                    <small>{hostState(h)}</small>
-                    <Show when={!h.is_local}>
-                      <button
-                        disabled={savingHosts()}
-                        onClick={() => manageHosts(h.host_id.replace(/^ssh:/, ""), returnToPicker())}
-                      >Edit</button>
-                      <button
-                        disabled={savingHosts() || !!editingHost()}
-                        title={"Remove host " + h.label}
-                        onClick={() =>
-                          void saveHosts(
-                            sshHosts().filter(
-                              ({ alias }) => "ssh:" + alias !== h.host_id,
-                            ),
-                          )
+                <div class="settings-pane scroll" role="tabpanel">
+                  <Show when={modal() === "Appearance"}>
+                    <div class="settings-panel-group">
+                      <h3 class="settings-group-head">Display</h3>
+                      <div class="row font-size-bar" role="group" aria-label="Font size">
+                        <small class="muted fill">Font size</small>
+                        <button
+                          type="button"
+                          data-font-size-dec
+                          title="Decrease font size (⌘-)"
+                          disabled={fontSizePx() <= MIN_FONT_SIZE_PX}
+                          onClick={() => applyFontSizePx(fontSizePx() - 1)}
+                        >
+                          −
+                        </button>
+                        <span class="font-size-value" data-font-size-value>
+                          {fontSizePx()}px
+                        </span>
+                        <button
+                          type="button"
+                          data-font-size-inc
+                          title="Increase font size (⌘=)"
+                          disabled={fontSizePx() >= MAX_FONT_SIZE_PX}
+                          onClick={() => applyFontSizePx(fontSizePx() + 1)}
+                        >
+                          +
+                        </button>
+                        <Show when={fontSizePx() !== DEFAULT_FONT_SIZE_PX}>
+                          <button
+                            type="button"
+                            data-font-size-reset
+                            title="Reset font size (⌘0)"
+                            onClick={() => applyFontSizePx(DEFAULT_FONT_SIZE_PX)}
+                          >
+                            Reset
+                          </button>
+                        </Show>
+                      </div>
+                      <div class="row theme-variant-bar" role="radiogroup" aria-label="Theme variant">
+                        <small class="muted fill">Variant</small>
+                        <For each={["auto", "dark", "light"] as const}>
+                          {(v) => (
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={themeVariantPref() === v}
+                              classList={{ chosen: themeVariantPref() === v }}
+                              data-theme-variant={v}
+                              onClick={() => setSessionVariantOverride(v)}
+                            >
+                              {v === "auto" ? "Auto" : v === "dark" ? "Dark" : "Light"}
+                            </button>
+                          )}
+                        </For>
+                      </div>
+                    </div>
+                    <div class="settings-panel-group">
+                      <h3 class="settings-group-head">Theme</h3>
+                      <div class="theme-list">
+                        <For each={themes()}>
+                          {(t) => {
+                            const swatches = () => themeSwatches(t, resolvedVariant());
+                            const isActive = () => t.id === theme();
+                            return (
+                              <button
+                                type="button"
+                                class="theme-choice-row"
+                                data-theme-choice={t.id}
+                                classList={{ chosen: isActive() }}
+                                onClick={() => setSessionThemeOverride(t.id)}
+                              >
+                                <span class="theme-swatches" data-theme-swatches aria-hidden="true">
+                                  <For each={swatches()}>
+                                    {(color) => (
+                                      <span
+                                        class="theme-swatch"
+                                        style={{ background: color }}
+                                      />
+                                    )}
+                                  </For>
+                                </span>
+                                <span class="fill truncate theme-choice-title">{t.title}</span>
+                                <small class="muted theme-choice-id">
+                                  {t.source === "polytoken_user" ? "User · " : ""}
+                                  {t.id}
+                                </small>
+                                <span class="theme-check" aria-hidden="true">
+                                  <Show when={isActive()}>
+                                    <Check />
+                                  </Show>
+                                </span>
+                              </button>
+                            );
+                          }}
+                        </For>
+                      </div>
+                      <Show
+                        when={
+                          sessionThemeOverride() !== null ||
+                          sessionVariantOverride() !== null
                         }
                       >
-                        Remove
-                      </button>
-                    </Show>
-                  </div>
-                )}
-              </For>
-              <HostForm />
-              <Show when={editingHost()}>
-                <button onClick={() => manageHosts("", returnToPicker())}>Cancel edit</button>
-              </Show>
-            </Show>
-            <Show when={modal() === "Shortcuts"}>
-              <Show when={recordError()}>
-                <p class="muted" data-shortcut-error>
-                  {recordError()}
-                </p>
-              </Show>
-              <For each={listCommands()}>
-                {(cmd) => {
-                  const rebindable = cmd.rebindable && isBuiltInCommand(cmd.id);
-                  return (
-                    <button
-                      class="result"
-                      data-command-id={cmd.id}
-                      data-readonly-shortcut={rebindable ? undefined : "true"}
-                      disabled={!rebindable}
-                      title={rebindable ? undefined : "Read-only shortcut"}
-                      onClick={() => {
-                        if (!cmd.rebindable || !isBuiltInCommand(cmd.id)) return;
-                        setRecordingAction(cmd.id);
-                        setRecordError("");
-                      }}
-                    >
-                      {cmd.title}
-                      <span class="fill" />
-                      <kbd>
-                        {record() === cmd.id
-                          ? "Press shortcut…"
-                          : cmd.keys[0]
-                            ? pretty(cmd.keys[0])
-                            : "Unbound"}
-                      </kbd>
-                    </button>
-                  );
-                }}
-              </For>
-              <button
-                onClick={() => {
-                  resetKeys();
-                  setRecordingAction(undefined);
-                  setRecordError("");
-                }}
-              >
-                Reset shortcuts
-              </button>
+                        <button
+                          type="button"
+                          class="theme-reset-btn"
+                          data-theme-reset
+                          onClick={() => {
+                            setSessionThemeOverride(null);
+                            setSessionVariantOverride(null);
+                          }}
+                        >
+                          Follow Polytoken config
+                        </button>
+                      </Show>
+                    </div>
+                  </Show>
+                  <Show when={modal() === "Notifications"}>
+                    <div class="settings-section settings-section-flat" data-notifications-settings>
+                      <div class="settings-field-block">
+                        <div class="row theme-variant-bar" role="radiogroup" aria-label="Turn completion notifications">
+                          <span class="settings-switch-label fill">Turn alerts</span>
+                          <For each={["off", "unfocused", "always"] as const}>
+                            {(mode) => (
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={notifTurnMode() === mode}
+                                classList={{ chosen: notifTurnMode() === mode }}
+                                data-notif-turn-mode={mode}
+                                onClick={() =>
+                                  updatePref({ notifications_turn_mode: mode })
+                                }
+                              >
+                                {mode === "off"
+                                  ? "Off"
+                                  : mode === "unfocused"
+                                    ? "Unfocused"
+                                    : "Always"}
+                              </button>
+                            )}
+                          </For>
+                        </div>
+                        <small class="settings-switch-desc">
+                          Choose when desktop notifications appear after a turn completes.
+                        </small>
+                      </div>
+                      <SwitchRow
+                        label="Permission alerts"
+                        description="Notify when a session pauses waiting for tool approval."
+                        checked={notifPermissionsEnabled()}
+                        attrs={{ "data-notif-permissions": "" }}
+                        onChange={(checked) =>
+                          updatePref({ notifications_permissions_enabled: checked })
+                        }
+                      />
+                      <SwitchRow
+                        label="Question alerts"
+                        description="Notify when an agent asks a clarifying question."
+                        checked={notifQuestionsEnabled()}
+                        attrs={{ "data-notif-questions": "" }}
+                        onChange={(checked) =>
+                          updatePref({ notifications_questions_enabled: checked })
+                        }
+                      />
+                      <div class="row settings-select-row">
+                        <div class="settings-switch-text">
+                          <span class="settings-switch-label">Notification sound</span>
+                          <small class="settings-switch-desc">
+                            Audio cue played when desktop alerts fire.
+                          </small>
+                        </div>
+                        <Select<NotificationSound>
+                          class="settings-sound-select"
+                          size="sm"
+                          ariaLabel="Notification sound"
+                          attrs={{ "data-notif-sound": "" }}
+                          value={notifSound()}
+                          options={NOTIFICATION_SOUNDS}
+                          mount={shellEl}
+                          onChange={(nextSound) => {
+                            updatePref({ notifications_sound: nextSound });
+                            if (nextSound !== "none") {
+                              void c.previewNotificationSound?.(nextSound).catch(() => {});
+                            }
+                          }}
+                        />
+                      </div>
+                      <SwitchRow
+                        label="Prevent sleep while running"
+                        description="Keep your Mac awake while an agent turn is actively running."
+                        checked={preventSleepWhileRunning()}
+                        attrs={{ "data-prevent-sleep": "" }}
+                        onChange={(checked) =>
+                          updatePref({ prevent_sleep_while_running: checked })
+                        }
+                      />
+                    </div>
+                  </Show>
+                  <Show when={modal() === "Shortcuts"}>
+                    <div class="shortcuts-pane">
+                      <div class="shortcuts-search-wrap">
+                        <Search class="shortcuts-search-icon" aria-hidden="true" />
+                        <input
+                          type="text"
+                          class="shortcuts-search-input"
+                          data-shortcut-search
+                          aria-label="Filter shortcuts"
+                          placeholder="Filter shortcuts…"
+                          value={shortcutQuery()}
+                          onInput={(e) => setShortcutQuery(e.currentTarget.value)}
+                        />
+                        <Show when={shortcutQuery().length > 0}>
+                          <button
+                            type="button"
+                            class="shortcuts-search-clear"
+                            aria-label="Clear shortcut filter"
+                            onClick={() => setShortcutQuery("")}
+                          >
+                            <X />
+                          </button>
+                        </Show>
+                      </div>
+                      <Show when={recordError()}>
+                        <div class="shortcut-conflict-banner" role="alert" data-shortcut-conflict-banner>
+                          <CircleAlert class="shortcut-conflict-icon" aria-hidden="true" />
+                          <span class="fill" data-shortcut-error>
+                            {recordError()}
+                          </span>
+                          <Show when={recordConflict()?.replaceable}>
+                            <button
+                              type="button"
+                              class="shortcut-replace-btn"
+                              data-shortcut-replace
+                              onClick={() => {
+                                const conflict = recordConflict();
+                                if (!conflict) return;
+                                if (rebindReplace(conflict.action, conflict.chord)) {
+                                  setRecordingAction(undefined);
+                                  setRecordError("");
+                                  setRecordConflict(null);
+                                }
+                              }}
+                            >
+                              Replace
+                            </button>
+                          </Show>
+                        </div>
+                      </Show>
+                      {(() => {
+                        const filtered = createMemo(() => {
+                          const q = shortcutQuery().trim().toLowerCase();
+                          const all = listCommands();
+                          if (!q) return all;
+                          return all.filter((cmd) => {
+                            const keyText = cmd.keys[0] ? pretty(cmd.keys[0]).toLowerCase() : "unbound";
+                            return `${cmd.title} ${cmd.category} ${cmd.keywords ?? ""} ${keyText}`
+                              .toLowerCase()
+                              .includes(q);
+                          });
+                        });
+                        const grouped = createMemo(() => {
+                          const byCat = new Map<CommandCategory, ReturnType<typeof listCommands>>();
+                          for (const cmd of filtered()) {
+                            const list = byCat.get(cmd.category) ?? [];
+                            list.push(cmd);
+                            byCat.set(cmd.category, list);
+                          }
+                          return COMMAND_CATEGORIES.filter((cat) => (byCat.get(cat)?.length ?? 0) > 0).map(
+                            (cat) => ({ category: cat, commands: byCat.get(cat)! }),
+                          );
+                        });
+                        return (
+                          <Show
+                            when={grouped().length > 0}
+                            fallback={<p class="muted shortcuts-empty">No matching shortcuts</p>}
+                          >
+                            <For each={grouped()}>
+                              {(group) => (
+                                <div class="shortcut-group" data-shortcut-category={group.category}>
+                                  <h3 class="settings-group-head">{group.category}</h3>
+                                  <For each={group.commands}>
+                                    {(cmd) => {
+                                      const rebindable = cmd.rebindable && isBuiltInCommand(cmd.id);
+                                      const isRecording = () => record() === cmd.id;
+                                      return (
+                                        <button
+                                          type="button"
+                                          class="result shortcut-row"
+                                          classList={{ recording: isRecording() }}
+                                          data-command-id={cmd.id}
+                                          data-recording={isRecording() ? "true" : undefined}
+                                          data-readonly-shortcut={rebindable ? undefined : "true"}
+                                          disabled={!rebindable}
+                                          title={
+                                            isRecording()
+                                              ? "Press a shortcut, Backspace to unbind, or Esc to cancel"
+                                              : rebindable
+                                                ? "Click to record shortcut"
+                                                : "Read-only shortcut"
+                                          }
+                                          onClick={() => {
+                                            if (!cmd.rebindable || !isBuiltInCommand(cmd.id)) return;
+                                            setRecordingAction(cmd.id);
+                                            setRecordError("");
+                                            setRecordConflict(null);
+                                          }}
+                                        >
+                                          <span class="fill truncate">{cmd.title}</span>
+                                          <Show when={isRecording()}>
+                                            <small class="shortcut-recording-hint">⌫ unbind</small>
+                                          </Show>
+                                          <kbd classList={{ unbound: !isRecording() && !cmd.keys[0] }}>
+                                            {isRecording()
+                                              ? "Press shortcut…"
+                                              : cmd.keys[0]
+                                                ? pretty(cmd.keys[0])
+                                                : "Unbound"}
+                                          </kbd>
+                                        </button>
+                                      );
+                                    }}
+                                  </For>
+                                </div>
+                              )}
+                            </For>
+                          </Show>
+                        );
+                      })()}
+                      <div class="shortcuts-footer">
+                        <button
+                          type="button"
+                          data-reset-shortcuts
+                          onClick={() => {
+                            resetKeys();
+                            setRecordingAction(undefined);
+                            setRecordError("");
+                            setRecordConflict(null);
+                          }}
+                        >
+                          Reset shortcuts
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
+                  <Show when={modal() === "SSH Hosts"}>
+                    <div class="ssh-hosts-pane" data-ssh-hosts-pane>
+                      <Show when={returnToPicker()}>
+                        <button
+                          type="button"
+                          class="host-back-btn"
+                          onClick={() => resumePicker()}
+                        >
+                          <ArrowLeft /> Open project
+                        </button>
+                      </Show>
+                      <div class="host-list">
+                        <For
+                          each={c.hosts?.() ?? []}
+                          fallback={<p class="muted">No hosts configured yet.</p>}
+                        >
+                          {(h) => {
+                            const alias = () => h.host_id.replace(/^ssh:/, "");
+                            const isArmed = () => armedRemoveHost() === alias();
+                            const stateTone = () => {
+                              if (h.is_local) return "connected";
+                              const st = h.connection_state ?? "disconnected";
+                              if (st === "connected") return "connected";
+                              if (st === "connecting" || st === "reconnecting") return "connecting";
+                              return "error";
+                            };
+                            return (
+                              <div class="row host-row" data-host-row={h.host_id}>
+                                <span
+                                  class={`host-status-dot is-${stateTone()}`}
+                                  data-host-status-dot={stateTone()}
+                                  aria-hidden="true"
+                                />
+                                <div class="host-row-info fill">
+                                  <span class="host-row-label truncate">
+                                    {h.label}
+                                    <small class="muted"> · {h.host_id}</small>
+                                  </span>
+                                  <small class="host-row-state muted truncate">
+                                    {hostState(h)}
+                                  </small>
+                                </div>
+                                <Show when={!h.is_local}>
+                                  <div class="row host-row-actions">
+                                    <Show when={!isArmed()}>
+                                      <button
+                                        type="button"
+                                        data-host-reconnect={alias()}
+                                        title={`Reconnect ${h.label}`}
+                                        disabled={savingHosts()}
+                                        onClick={() => c.reconnectNow?.()}
+                                      >
+                                        <RotateCw />
+                                        Reconnect
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-host-edit={alias()}
+                                        disabled={savingHosts()}
+                                        onClick={() => {
+                                          setArmedRemoveHost(null);
+                                          manageHosts(alias(), returnToPicker());
+                                        }}
+                                      >
+                                        Edit
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="danger-ghost"
+                                        data-host-remove={alias()}
+                                        disabled={savingHosts() || !!editingHost()}
+                                        title={"Remove host " + h.label}
+                                        onClick={() => setArmedRemoveHost(alias())}
+                                      >
+                                        Remove
+                                      </button>
+                                    </Show>
+                                    <Show when={isArmed()}>
+                                      <button
+                                        type="button"
+                                        class="danger"
+                                        data-host-confirm-remove={alias()}
+                                        disabled={savingHosts()}
+                                        onClick={() => {
+                                          setArmedRemoveHost(null);
+                                          void saveHosts(
+                                            sshHosts().filter(
+                                              ({ alias: a }) => "ssh:" + a !== h.host_id,
+                                            ),
+                                          );
+                                        }}
+                                      >
+                                        Confirm remove
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-host-cancel-remove={alias()}
+                                        onClick={() => setArmedRemoveHost(null)}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
+                                  </div>
+                                </Show>
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                      <HostForm />
+                    </div>
+                  </Show>
+                </div>
+              </div>
             </Show>
             <Show when={modal() === "Open project"}>
               <div class="row picker-toolbar">
@@ -3803,7 +4257,7 @@ export function Shell(p: {
                   aria-label="Search projects or enter path"
                   placeholder={
                     remotePicker()
-                      ? "Remote project or path…"
+                      ? "Remote project or path (/ or ~/…)"
                       : "Project name or path…"
                   }
                   value={query()}
@@ -3812,26 +4266,36 @@ export function Shell(p: {
                     setModalKbdIdx(0);
                   }}
                 />
-                <select
-                  data-host-select
-                  aria-label="Device or host"
+                <Select
+                  class="picker-host-select"
+                  size="sm"
+                  ariaLabel="Device or host"
+                  attrs={{ "data-host-select": "" }}
                   value={pickerHost()}
-                  onChange={(e) => {
-                    const value = e.currentTarget.value;
+                  mount={shellEl}
+                  options={[
+                    { value: "local", label: "This Mac" },
+                    ...sshHosts().map(
+                      ({ alias }): SelectOption => ({
+                        value: "ssh:" + alias,
+                        label: "SSH · " + alias,
+                      }),
+                    ),
+                    ...(c.configure
+                      ? [
+                          {
+                            value: "manage",
+                            label: "Manage SSH hosts…",
+                            separatorBefore: true,
+                          } satisfies SelectOption,
+                        ]
+                      : []),
+                  ]}
+                  onChange={(value) => {
                     if (value === "manage") manageHosts("", true);
                     else selectPickerHost(value);
                   }}
-                >
-                  <option value="local">This Mac</option>
-                  <For each={sshHosts()}>
-                    {({ alias }) => (
-                      <option value={"ssh:" + alias}>SSH · {alias}</option>
-                    )}
-                  </For>
-                  <Show when={c.configure}>
-                    <option value="manage">Manage SSH hosts…</option>
-                  </Show>
-                </select>
+                />
                 <Show when={c.pickFolder && !remotePicker()}>
                   <button
                     type="button"
@@ -3858,49 +4322,130 @@ export function Shell(p: {
                 </Show>
               </div>
               <Show when={pickerHostError()}>
-                <small role="status">
-                  SSH connection failed. {pickerHostError()}
-                </small>
+                <div class="picker-error-banner" role="status" data-picker-host-error>
+                  <CircleAlert class="picker-error-icon" aria-hidden="true" />
+                  <span class="fill">
+                    SSH connection failed. {pickerHostError()}
+                  </span>
+                  <button
+                    type="button"
+                    class="picker-error-action"
+                    onClick={() => c.reconnectNow?.()}
+                  >
+                    <RotateCw />
+                    Reconnect
+                  </button>
+                </div>
               </Show>
-              <div class="picker-list scroll">
-                <For
-                  each={projectMatches()}
-                  fallback={<p class="muted">Type a project path to open</p>}
-                >
-                  {(item, i) => (
-                    <button
-                      type="button"
-                      class="result project-result"
-                      data-project-option={
-                        item.dest.hostId + ":" + item.dest.projectPath
+              <div class="picker-list scroll" ref={pickerListEl}>
+                <Show when={projectsLoading() && projectMatches().length === 0}>
+                  <div class="picker-loading" data-picker-loading>
+                    <LoaderCircle class="spin" />
+                    <span>Loading projects…</span>
+                  </div>
+                </Show>
+                <Show when={!projectsLoading() || projectMatches().length > 0}>
+                  {(() => {
+                    const isEmptyQuery = () => !query().trim();
+                    const hasGroups = () => {
+                      if (!isEmptyQuery()) return false;
+                      const list = projectMatches();
+                      const hasRecent = list.some(
+                        (item) => item.source === "active" || item.source === "recent",
+                      );
+                      const hasOther = list.some(
+                        (item) => item.source !== "active" && item.source !== "recent",
+                      );
+                      return hasRecent && hasOther;
+                    };
+                    const orderedItems = createMemo(() => {
+                      const list = projectMatches();
+                      if (!hasGroups()) {
+                        return list.map((item, idx) => ({
+                          item,
+                          idx,
+                          section: null as "Recent" | "Projects" | null,
+                        }));
                       }
-                      data-manual-project={item.isManual ? "true" : undefined}
-                      data-kbd-focus={
-                        i() === modalKbdIdx() ? "true" : undefined
-                      }
-                      classList={{ chosen: i() === modalKbdIdx() }}
-                      onMouseEnter={() => setModalKbdIdx(i())}
-                      onClick={() => pickProjectFromModal(item.dest)}
-                    >
-                      <Folder />
-                      <span class="project-col fill truncate">
-                        <span class="project-title truncate">
-                          {item.isManual
-                            ? `Open "${item.dest.projectPath}"`
-                            : item.dest.projectName}
-                        </span>
-                        <small class="project-path truncate">
-                          {item.dest.projectPath}
-                        </small>
-                      </span>
-                      <small class="truncate picker-host">
-                        {item.dest.hostId === "local"
-                          ? "Local"
-                          : "SSH · " + item.dest.hostLabel}
-                      </small>
-                    </button>
-                  )}
-                </For>
+                      const recent = list.filter(
+                        (item) => item.source === "active" || item.source === "recent",
+                      );
+                      const others = list.filter(
+                        (item) => item.source !== "active" && item.source !== "recent",
+                      );
+                      const combined = [
+                        ...recent.map((item, j) => ({
+                          item,
+                          idx: j,
+                          section: j === 0 ? ("Recent" as const) : null,
+                        })),
+                        ...others.map((item, j) => ({
+                          item,
+                          idx: recent.length + j,
+                          section: j === 0 ? ("Projects" as const) : null,
+                        })),
+                      ];
+                      return combined;
+                    });
+                    return (
+                      <For
+                        each={orderedItems()}
+                        fallback={
+                          <p class="muted picker-empty">
+                            {remotePicker()
+                              ? "Type a remote path starting with / or ~/ to open"
+                              : "Type a project path to open"}
+                          </p>
+                        }
+                      >
+                        {(entry) => (
+                          <>
+                            <Show when={entry.section}>
+                              {(sec) => (
+                                <h3 class="modal-section picker-section-head">
+                                  {sec()}
+                                </h3>
+                              )}
+                            </Show>
+                            <button
+                              type="button"
+                              class="result project-result"
+                              data-project-option={
+                                entry.item.dest.hostId + ":" + entry.item.dest.projectPath
+                              }
+                              data-manual-project={entry.item.isManual ? "true" : undefined}
+                              data-kbd-focus={
+                                entry.idx === modalKbdIdx() ? "true" : undefined
+                              }
+                              classList={{ chosen: entry.idx === modalKbdIdx() }}
+                              onMouseEnter={() => setModalKbdIdx(entry.idx)}
+                              onClick={() => pickProjectFromModal(entry.item.dest)}
+                            >
+                              <Folder />
+                              <span class="project-col fill truncate">
+                                <span class="project-title truncate">
+                                  {entry.item.isManual
+                                    ? `Open "${entry.item.dest.projectPath}"`
+                                    : highlightMatch(entry.item.dest.projectName, query())}
+                                </span>
+                                <small class="project-path truncate">
+                                  {entry.item.isManual
+                                    ? entry.item.dest.projectPath
+                                    : highlightMatch(entry.item.dest.projectPath, query())}
+                                </small>
+                              </span>
+                              <small class="truncate picker-host">
+                                {entry.item.dest.hostId === "local"
+                                  ? "Local"
+                                  : "SSH · " + entry.item.dest.hostLabel}
+                              </small>
+                            </button>
+                          </>
+                        )}
+                      </For>
+                    );
+                  })()}
+                </Show>
               </div>
               <Show when={!remotePicker()}>
                 <div class="row picker-foot">
@@ -3915,11 +4460,23 @@ export function Shell(p: {
                     <SlidersHorizontal />
                     Roots ({projectRoots().join(", ") || "~/src"})
                   </button>
+                  <Show when={projectsLoading() && projectMatches().length > 0}>
+                    <span class="picker-foot-status muted">
+                      <LoaderCircle class="spin" />
+                      Scanning…
+                    </span>
+                  </Show>
+                  <Show when={rootsSaved()}>
+                    <span class="roots-saved-badge" data-roots-saved role="status">
+                      <Check />
+                      Saved
+                    </span>
+                  </Show>
                 </div>
               </Show>
               <Show when={rootsOpen()}>
                 <form
-                  class="row"
+                  class="roots-editor-wrap"
                   data-roots-editor
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -3930,50 +4487,69 @@ export function Shell(p: {
                     const next = parsed.length ? parsed : ["~/src"];
                     setProjectRoots(next);
                     setRootsOpen(false);
+                    setRootsSaved(true);
+                    clearTimeout(rootsSavedTimer);
+                    rootsSavedTimer = window.setTimeout(() => setRootsSaved(false), 2500);
                     void c
                       .saveProjectRoots?.(next)
                       .then(() => loadProjectsForPicker())
                       .catch((err) => note(String(err)));
                   }}
                 >
-                  <input
-                    class="fill"
-                    data-project-roots-input
-                    aria-label="Project discovery roots"
-                    placeholder="~/src"
-                    value={rootsDraft()}
-                    onInput={(e) => setRootsDraft(e.currentTarget.value)}
-                  />
-                  <button type="submit" data-save-roots>
-                    Save roots
-                  </button>
+                  <div class="row">
+                    <input
+                      class="fill"
+                      data-project-roots-input
+                      aria-label="Project discovery roots"
+                      placeholder="~/src, ~/work"
+                      value={rootsDraft()}
+                      onInput={(e) => setRootsDraft(e.currentTarget.value)}
+                    />
+                    <button type="submit" class="primary" data-save-roots>
+                      Save roots
+                    </button>
+                  </div>
+                  <small class="muted roots-hint">
+                    Separate multiple directories with commas (e.g. ~/src, ~/work).
+                  </small>
                 </form>
               </Show>
             </Show>
             <Show when={modal() === "Archive"}>
-              <input
-                data-modal-primary
-                aria-label="Search"
-                placeholder="Search…"
-                onInput={(e) => {
-                  search(e.currentTarget.value);
-                  setModalKbdIdx(0);
-                  if (modal() === "Archive")
+              <div class="archive-search-wrap">
+                <input
+                  data-modal-primary
+                  aria-label="Search"
+                  placeholder="Search archived & stopped sessions…"
+                  value={query()}
+                  onInput={(e) => {
+                    search(e.currentTarget.value);
+                    setModalKbdIdx(0);
                     fetchHistory(e.currentTarget.value);
-                }}
-              />
-              <Show when={modal() === "Archive"}>
+                  }}
+                />
+              </div>
+              <div class="archive-list scroll" data-archive-list>
                 <Show
                   when={
-                    historicalMatches().length > 0 || !!historyNote()
+                    historyLoading() &&
+                    historicalMatches().length === 0 &&
+                    matches().length === 0
                   }
                 >
+                  <div class="archive-loading" data-archive-loading>
+                    <LoaderCircle class="spin" />
+                    <span>Loading sessions…</span>
+                  </div>
+                </Show>
+                <Show when={historicalMatches().length > 0 || !!historyNote()}>
                   <h3 class="modal-section">Stopped history</h3>
                 </Show>
                 <For each={historicalMatches()}>
                   {(entry, i) => (
                     <button
-                      class="result"
+                      type="button"
+                      class="result archive-row"
                       data-kbd-focus={
                         i() === modalKbdIdx() ? "true" : undefined
                       }
@@ -3981,8 +4557,14 @@ export function Shell(p: {
                       onMouseEnter={() => setModalKbdIdx(i())}
                       onClick={() => void resumeHistory(entry)}
                     >
+                      <History class="archive-row-icon" aria-hidden="true" />
                       <span class="fill truncate">{entry.title}</span>
-                      <small>{entry.project_name}</small>
+                      <Show when={entry.host_id && entry.host_id !== "local"}>
+                        <span class="archive-host-pill">
+                          {hostLabelOf(entry.host_id)}
+                        </span>
+                      </Show>
+                      <small class="archive-project truncate">{entry.project_name}</small>
                       <Show when={parseTimestampMs(entry.last_active_at)}>
                         {(ts) => (
                           <small
@@ -3994,54 +4576,63 @@ export function Shell(p: {
                           </small>
                         )}
                       </Show>
+                      <span class="archive-action-cue" aria-hidden="true">
+                        Resume
+                      </span>
                     </button>
                   )}
                 </For>
                 <Show when={historyNote()}>
                   <p class="error">{historyNote()}</p>
                 </Show>
-              </Show>
-              <Show when={modal() === "Archive" && matches().length > 0}>
-                <h3 class="modal-section">Recently archived</h3>
-              </Show>
-              <For
-                each={matches()}
-                fallback={
-                  <Show
-                    when={
-                      modal() !== "Archive" ||
-                      historicalMatches().length === 0
-                    }
-                  >
-                    <p>No matches</p>
-                  </Show>
-                }
-              >
-                {(x, i) => {
-                  const rowIdx = () =>
-                    (modal() === "Archive" ? historicalMatches().length : 0) +
-                    i();
-                  return (
-                    <button
-                      class="result"
-                      data-kbd-focus={
-                        rowIdx() === modalKbdIdx() ? "true" : undefined
-                      }
-                      classList={{ chosen: rowIdx() === modalKbdIdx() }}
-                      onMouseEnter={() => setModalKbdIdx(rowIdx())}
-                      onClick={() =>
-                        modal() === "Archive"
-                          ? restore(x.id)
-                          : go(x.id, { autoResume: true })
-                      }
-                    >
-                      {modal() === "Archive" ? <ArchiveRestore /> : null}
-                      <span class="fill truncate">{x.title}</span>
-                      <small>{x.project}</small>
-                    </button>
-                  );
-                }}
-              </For>
+                <Show when={matches().length > 0}>
+                  <h3 class="modal-section">Recently archived</h3>
+                </Show>
+                <For each={matches()}>
+                  {(x, i) => {
+                    const rowIdx = () => historicalMatches().length + i();
+                    const isRemote = () => hostIdOfSession(x) !== "local";
+                    return (
+                      <button
+                        type="button"
+                        class="result archive-row"
+                        data-kbd-focus={
+                          rowIdx() === modalKbdIdx() ? "true" : undefined
+                        }
+                        classList={{ chosen: rowIdx() === modalKbdIdx() }}
+                        onMouseEnter={() => setModalKbdIdx(rowIdx())}
+                        onClick={() => restore(x.id)}
+                      >
+                        <ArchiveRestore class="archive-row-icon" aria-hidden="true" />
+                        <span class="fill truncate">{x.title}</span>
+                        <Show when={isRemote()}>
+                          <span class="archive-host-pill">
+                            {hostLabelOf(hostIdOfSession(x), x.host)}
+                          </span>
+                        </Show>
+                        <small class="archive-project truncate">{x.project}</small>
+                        <span class="archive-action-cue" aria-hidden="true">
+                          Restore
+                        </span>
+                      </button>
+                    );
+                  }}
+                </For>
+                <Show
+                  when={
+                    !historyLoading() &&
+                    historicalMatches().length === 0 &&
+                    matches().length === 0 &&
+                    !historyNote()
+                  }
+                >
+                  <p class="muted archive-empty" data-archive-empty>
+                    {query().trim()
+                      ? "No matching sessions"
+                      : "No archived sessions yet"}
+                  </p>
+                </Show>
+              </div>
             </Show>
         </Modal>
       </Show>
@@ -4121,172 +4712,154 @@ export function Shell(p: {
       </Show>
       <Show when={ctxMenu()}>
         {(menu) => {
-          const singleSession = () =>
-            menu().ids.length === 1
-              ? c.sessions().find((s) => s.id === menu().ids[0])
-              : undefined;
+          const items = (): ContextMenuItem[] => {
+            const ids = menu().ids;
+            const single =
+              ids.length === 1
+                ? c.sessions().find((s) => s.id === ids[0])
+                : undefined;
+            const list: ContextMenuItem[] = [];
+            if (single && !(single.isDraft && single.launching) && c.rename) {
+              const target = single;
+              list.push({
+                label: "Rename",
+                icon: () => <Pencil />,
+                shortcut: binding("renameSession")
+                  ? pretty(binding("renameSession"))
+                  : undefined,
+                attrs: { "data-ctx-rename": "" },
+                onSelect: () => beginRenameSession(target),
+              });
+            }
+            if (single && !single.isDraft && c.toggleStar) {
+              const target = single;
+              list.push({
+                label: target.starred ? "Unpin" : "Pin",
+                icon: () => <Pin />,
+                attrs: { "data-ctx-toggle-pin": "" },
+                onSelect: () => togglePinSession(target),
+              });
+            }
+            if (single && !single.isDraft && c.setUnread) {
+              const target = single;
+              list.push({
+                label: target.unread ? "Mark as read" : "Mark as unread",
+                icon: () => (target.unread ? <MailOpen /> : <Mail />),
+                shortcut: binding("toggleUnread")
+                  ? pretty(binding("toggleUnread"))
+                  : undefined,
+                attrs: { "data-ctx-toggle-unread": "" },
+                onSelect: () => void setSessionUnreadState(target.id, !target.unread),
+              });
+            }
+            if (rawSessionIdOf(single)) {
+              const target = single;
+              list.push({
+                label: "Copy session ID",
+                icon: () => <Copy />,
+                attrs: { "data-ctx-copy-session-id": "" },
+                onSelect: () => void copySessionId(target),
+              });
+            }
+            list.push(
+              { kind: "separator" },
+              {
+                label:
+                  ids.length > 1
+                    ? "Archive " + ids.length + " sessions"
+                    : "Archive session",
+                icon: () => <Archive />,
+                shortcut: binding("archive")
+                  ? pretty(binding("archive"))
+                  : undefined,
+                danger: true,
+                disabled: !!pending(),
+                attrs: { "data-ctx-archive": "" },
+                onSelect: () => void archiveBatch(ids),
+              },
+            );
+            if (ids.length > 1) {
+              list.push({
+                label: "Clear selection",
+                icon: () => <X />,
+                onSelect: () => setSelected([]),
+              });
+            }
+            return list;
+          };
           return (
-            <div
-              class="context-menu"
-              role="menu"
-              style={{ left: menu().x + "px", top: menu().y + "px" }}
-            >
-              <Show
-                when={
-                  singleSession() &&
-                  !(singleSession()!.isDraft && singleSession()!.launching) &&
-                  c.rename
-                }
-              >
-                <button
-                  role="menuitem"
-                  data-ctx-rename
-                  onClick={() => {
-                    const target = singleSession();
-                    setCtxMenu(null);
-                    if (target) beginRenameSession(target);
-                  }}
-                >
-                  <Pencil />
-                  Rename
-                </button>
-              </Show>
-              <Show
-                when={singleSession() && !singleSession()!.isDraft && c.toggleStar}
-              >
-                <button
-                  role="menuitem"
-                  data-ctx-toggle-pin
-                  onClick={() => {
-                    const target = singleSession();
-                    setCtxMenu(null);
-                    if (target) togglePinSession(target);
-                  }}
-                >
-                  <Pin />
-                  {singleSession()!.starred ? "Unpin" : "Pin"}
-                </button>
-              </Show>
-              <Show when={singleSession() && !singleSession()!.isDraft && c.setUnread}>
-                <button
-                  role="menuitem"
-                  data-ctx-toggle-unread
-                  onClick={() => {
-                    const target = singleSession();
-                    setCtxMenu(null);
-                    if (target) void setSessionUnreadState(target.id, !target.unread);
-                  }}
-                >
-                  {singleSession()!.unread ? "Mark as read" : "Mark as unread"}
-                </button>
-              </Show>
-              <Show when={rawSessionIdOf(singleSession())}>
-                <button
-                  role="menuitem"
-                  data-ctx-copy-session-id
-                  onClick={() => {
-                    const target = singleSession();
-                    setCtxMenu(null);
-                    void copySessionId(target);
-                  }}
-                >
-                  <Copy />
-                  Copy session ID
-                </button>
-              </Show>
-              <button
-                role="menuitem"
-                disabled={!!pending()}
-                onClick={() => void archiveBatch(menu().ids)}
-              >
-                <Archive />
-                {menu().ids.length > 1
-                  ? "Archive " + menu().ids.length + " sessions"
-                  : "Archive session"}
-              </button>
-              <Show when={menu().ids.length > 1}>
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    setSelected([]);
-                    setCtxMenu(null);
-                  }}
-                >
-                  <X />
-                  Clear selection
-                </button>
-              </Show>
-            </div>
+            <ContextMenu
+              x={menu().x}
+              y={menu().y}
+              items={items()}
+              mount={shellEl}
+              ariaLabel="Session actions"
+              attrs={{ "data-session-context-menu": "" }}
+              onClose={() => setCtxMenu(null)}
+            />
           );
         }}
       </Show>
       <Show when={projMenu()}>
-        {(menu) => (
-          <div
-            class="context-menu"
-            data-project-context-menu
-            role="menu"
-            style={{ left: menu().x + "px", top: menu().y + "px" }}
-          >
-            <Show when={c.setPinnedProjects}>
-              <button
-                role="menuitem"
-                data-toggle-pin-project
-                onClick={() => {
-                  const gk = menu().groupKey;
-                  setProjMenu(null);
-                  togglePinProject(gk);
-                }}
-              >
-                <Pin />
-                {isProjectPinned(menu().groupKey)
-                  ? "Unpin project"
-                  : "Pin project"}
-              </button>
-            </Show>
-            <Show when={menu().groupKey.startsWith("ssh:")}>
-              <button role="menuitem" onClick={() => {
-                const alias = menu().groupKey.split("\0")[0].slice(4);
-                setProjMenu(null);
-                manageHosts(alias);
-              }}>
-                <Settings /> Edit connection…
-              </button>
-              <button role="menuitem" onClick={() => {
-                setProjMenu(null);
-                c.reconnectNow?.();
-              }}>
-                <RotateCw /> Reconnect
-              </button>
-            </Show>
-            <Show when={menu().canReveal && c.revealInFinder}>
-              <button
-                role="menuitem"
-                data-reveal-finder
-                onClick={() => {
-                  const pth = menu().path;
-                  setProjMenu(null);
-                  void c.revealInFinder!(pth).catch((err) => note(String(err)));
-                }}
-              >
-                <FolderOpen />
-                Reveal in Finder
-              </button>
-            </Show>
-            <button
-              role="menuitem"
-              data-copy-project-path
-              onClick={() => {
-                const pth = menu().path;
-                setProjMenu(null);
-                void writeClipboard(pth);
-              }}
-            >
-              <Copy />
-              Copy Project Path
-            </button>
-          </div>
-        )}
+        {(menu) => {
+          const items = (): ContextMenuItem[] => {
+            const gk = menu().groupKey;
+            const pth = menu().path;
+            const list: ContextMenuItem[] = [];
+            if (c.setPinnedProjects) {
+              list.push({
+                label: isProjectPinned(gk) ? "Unpin project" : "Pin project",
+                icon: () => <Pin />,
+                attrs: { "data-toggle-pin-project": "" },
+                onSelect: () => togglePinProject(gk),
+              });
+            }
+            if (gk.startsWith("ssh:")) {
+              const alias = gk.split("\0")[0].slice(4);
+              list.push(
+                { kind: "separator" },
+                {
+                  label: "Edit connection…",
+                  icon: () => <Settings />,
+                  onSelect: () => manageHosts(alias),
+                },
+                {
+                  label: "Reconnect",
+                  icon: () => <RotateCw />,
+                  onSelect: () => c.reconnectNow?.(),
+                },
+              );
+            }
+            list.push({ kind: "separator" });
+            if (menu().canReveal && c.revealInFinder) {
+              list.push({
+                label: "Reveal in Finder",
+                icon: () => <FolderOpen />,
+                attrs: { "data-reveal-finder": "" },
+                onSelect: () =>
+                  void c.revealInFinder!(pth).catch((err) => note(String(err))),
+              });
+            }
+            list.push({
+              label: "Copy Project Path",
+              icon: () => <Copy />,
+              attrs: { "data-copy-project-path": "" },
+              onSelect: () => void writeClipboard(pth),
+            });
+            return list;
+          };
+          return (
+            <ContextMenu
+              x={menu().x}
+              y={menu().y}
+              items={items()}
+              mount={shellEl}
+              ariaLabel="Project actions"
+              attrs={{ "data-project-context-menu": "" }}
+              onClose={() => setProjMenu(null)}
+            />
+          );
+        }}
       </Show>
       <TooltipHost mount={() => shellEl} />
     </div>

@@ -1063,6 +1063,52 @@ export function rebind(action: Action, chord: string): boolean {
   return true;
 }
 
+export function unbind(action: Action): boolean {
+  if (!isAction(action)) return false;
+  const nextOverrides = cloneOverrides(persistedOverrides);
+  if (defaults[action] === "") {
+    delete nextOverrides[action];
+  } else {
+    nextOverrides[action] = [];
+  }
+  const { map, normalizedOverrides } = resolveKeyMap(nextOverrides);
+  persistedOverrides = normalizedOverrides;
+  setKeys(map);
+  persistOverrides(normalizedOverrides);
+  keySync?.(keyOverrides());
+  return true;
+}
+
+export function rebindReplace(action: Action, chord: string): boolean {
+  if (!isAction(action)) return false;
+  const normalized = normalizeChord(chord);
+  if (normalized === null) return false;
+  if (RESERVED_CHORD_OWNERS.has(normalized)) return false;
+
+  const conflictId = findBindingConflict(action, normalized);
+  if (conflictId !== undefined && !isAction(conflictId)) return false;
+
+  const nextOverrides = cloneOverrides(persistedOverrides);
+  if (conflictId !== undefined && isAction(conflictId)) {
+    if (defaults[conflictId] === "") {
+      delete nextOverrides[conflictId];
+    } else {
+      nextOverrides[conflictId] = [];
+    }
+  }
+  if (normalized === defaults[action]) {
+    delete nextOverrides[action];
+  } else {
+    nextOverrides[action] = [normalized];
+  }
+  const { map, normalizedOverrides } = resolveKeyMap(nextOverrides);
+  persistedOverrides = normalizedOverrides;
+  setKeys(map);
+  persistOverrides(normalizedOverrides);
+  keySync?.(keyOverrides());
+  return true;
+}
+
 export function resetKeys(): void {
   const { map, normalizedOverrides } = resolveKeyMap({});
   persistedOverrides = normalizedOverrides;

@@ -104,6 +104,11 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
   const root = top.getRoot();
   if (!root || !root.isConnected) return;
 
+  // Let an open floating select/context-menu popover handle Escape & navigation keys first.
+  if (document.querySelector("[data-pt-select-menu], .context-menu")) {
+    return;
+  }
+
   if (e.key === "Escape") {
     if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();

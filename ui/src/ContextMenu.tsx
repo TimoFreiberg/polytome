@@ -1,0 +1,215 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { Portal } from "solid-js/web";
+
+export type ContextMenuItem =
+  | {
+      kind?: "item";
+      id?: string;
+      label: string;
+      icon?: () => JSX.Element;
+      shortcut?: string;
+      danger?: boolean;
+      disabled?: boolean;
+      title?: string;
+      attrs?: Record<string, string | undefined>;
+      onSelect: () => void;
+    }
+  | {
+      kind: "separator";
+    };
+
+export interface ContextMenuProps {
+  x: number;
+  y: number;
+  items: readonly ContextMenuItem[];
+  onClose: () => void;
+  ariaLabel?: string;
+  mount?: Element | null;
+  class?: string;
+  attrs?: Record<string, string | undefined>;
+}
+
+const VIEWPORT_MARGIN = 8;
+
+export function ContextMenu(p: ContextMenuProps) {
+  let menuEl: HTMLDivElement | undefined;
+  const [pos, setPos] = createSignal({ x: p.x, y: p.y });
+
+  const normalizedItems = createMemo(() => {
+    const out: ContextMenuItem[] = [];
+    for (const item of p.items) {
+      if (item.kind === "separator") {
+        if (out.length === 0 || out[out.length - 1]?.kind === "separator") {
+          continue;
+        }
+        out.push(item);
+      } else {
+        out.push(item);
+      }
+    }
+    while (out.length > 0 && out[out.length - 1]?.kind === "separator") {
+      out.pop();
+    }
+    return out;
+  });
+
+  const hasAnyIcon = createMemo(() =>
+    normalizedItems().some((item) => item.kind !== "separator" && !!item.icon),
+  );
+
+  function clampPosition(rawX: number, rawY: number) {
+    if (!menuEl) {
+      setPos({ x: rawX, y: rawY });
+      return;
+    }
+    const rect = menuEl.getBoundingClientRect();
+    const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - rect.width - VIEWPORT_MARGIN);
+    const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - rect.height - VIEWPORT_MARGIN);
+    const nextX = Math.max(VIEWPORT_MARGIN, Math.min(rawX, maxX));
+    const nextY = Math.max(VIEWPORT_MARGIN, Math.min(rawY, maxY));
+    setPos((prev) => (prev.x === nextX && prev.y === nextY ? prev : { x: nextX, y: nextY }));
+  }
+
+  function getEnabledItems(): HTMLButtonElement[] {
+    if (!menuEl) return [];
+    return Array.from(
+      menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
+    );
+  }
+
+  createEffect(() => {
+    const rawX = p.x;
+    const rawY = p.y;
+    setPos({ x: rawX, y: rawY });
+    clampPosition(rawX, rawY);
+    const rafId = requestAnimationFrame(() => {
+      clampPosition(rawX, rawY);
+      const first = getEnabledItems()[0];
+      first?.focus({ preventScroll: true });
+    });
+
+    const onPointerDown = (ev: PointerEvent) => {
+      if (menuEl && ev.target instanceof Node && menuEl.contains(ev.target)) {
+        return;
+      }
+      p.onClose();
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        p.onClose();
+        return;
+      }
+      if (ev.key === "Tab") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        p.onClose();
+        return;
+      }
+      if (
+        ev.key === "ArrowDown" ||
+        ev.key === "ArrowUp" ||
+        ev.key === "Home" ||
+        ev.key === "End"
+      ) {
+        const items = getEnabledItems();
+        if (items.length === 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        let nextIdx: number;
+        if (ev.key === "Home") {
+          nextIdx = 0;
+        } else if (ev.key === "End") {
+          nextIdx = items.length - 1;
+        } else if (ev.key === "ArrowDown") {
+          nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+        } else {
+          nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
+        }
+        items[nextIdx]?.focus({ preventScroll: true });
+      }
+    };
+
+    const onScroll = (ev: Event) => {
+      if (menuEl && ev.target instanceof Node && menuEl.contains(ev.target)) {
+        return;
+      }
+      p.onClose();
+    };
+
+    const onResize = () => clampPosition(rawX, rawY);
+    const onBlur = () => p.onClose();
+
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("blur", onBlur);
+
+    onCleanup(() => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("blur", onBlur);
+    });
+  });
+
+  const mountTarget = () =>
+    p.mount ?? document.querySelector(".shell") ?? document.body;
+
+  return (
+    <Portal mount={mountTarget()}>
+      <div
+        ref={menuEl}
+        class={p.class ? `context-menu ${p.class}` : "context-menu"}
+        role="menu"
+        aria-label={p.ariaLabel}
+        {...(p.attrs ?? {})}
+        style={{
+          left: `${pos().x}px`,
+          top: `${pos().y}px`,
+        }}
+      >
+        <For each={normalizedItems()}>
+          {(item) =>
+            item.kind === "separator" ? (
+              <div class="context-menu-sep" role="separator" />
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                class="context-menu-item"
+                classList={{ danger: !!item.danger }}
+                disabled={item.disabled}
+                title={item.title}
+                {...(item.attrs ?? {})}
+                onClick={() => {
+                  if (item.disabled) return;
+                  p.onClose();
+                  item.onSelect();
+                }}
+              >
+                <Show when={hasAnyIcon()}>
+                  <span class="context-menu-icon" aria-hidden="true">
+                    {item.icon?.()}
+                  </span>
+                </Show>
+                <span class="context-menu-label fill truncate">
+                  {item.label}
+                </span>
+                <Show when={item.shortcut}>
+                  <kbd class="context-menu-shortcut">{item.shortcut}</kbd>
+                </Show>
+              </button>
+            )
+          }
+        </For>
+      </div>
+    </Portal>
+  );
+}
