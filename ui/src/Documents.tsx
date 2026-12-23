@@ -1,4 +1,3 @@
-import { fileUriCandidate } from "./links";
 import { SandboxFrame } from "./SandboxFrame";
 import {
   batch,
@@ -16,6 +15,7 @@ import type { Live } from "./live";
 import { writeClipboard, type Pane } from "./model";
 import type { WorkbenchActions } from "./Workbench";
 import type {
+  ArtifactSandboxTicket,
   DiffPreviewSummary,
   FsWatchEvent,
   ResolvedFileTarget,
@@ -1085,27 +1085,30 @@ function Artifact(
       (x) => "surface:" + x.plugin + ":" + x.surface_id === p.pane.id,
     );
   const artifactPath = () => p.relPath ?? attachedFile()?.path ?? "";
-  const sourceRelPath = () => {
-    const raw = fileUriCandidate(artifactPath()) ?? artifactPath();
-    if (!raw || !isHtmlRelPath(raw)) return null;
-    const projectPath = (
-      p.view.header.project_cwd ||
-      p.view.header.cwd ||
-      p.client.summary(p.view.session_key)?.project_path ||
-      ""
-    ).replace(/\/+$/, "");
-    if (!raw.startsWith("/")) return raw.replace(/^\.\//, "");
-    if (projectPath && raw.startsWith(`${projectPath}/`)) {
-      return raw.slice(projectPath.length + 1);
-    }
-    return null;
-  };
   const targetKey = () => {
     const s = attachedSurface();
     if (s) return `surface:${s.plugin}:${s.surface_id}:${s.http_path}`;
     const path = artifactPath();
     return path ? `file:${path}` : null;
   };
+  const [resolvedTicket, setResolvedTicket] =
+    createSignal<ArtifactSandboxTicket | null>(null);
+  createEffect(() => {
+    targetKey();
+    setResolvedTicket(null);
+  });
+  const watchRelPath = createMemo(() => {
+    const ticket = resolvedTicket();
+    if (!ticket || ticket.is_scratch) return null;
+    return ticket.project_rel_path ?? null;
+  });
+  const sourceRelPath = createMemo(() => {
+    const ticket = resolvedTicket();
+    if (!ticket || ticket.is_scratch || ticket.content_kind !== "html") {
+      return null;
+    }
+    return ticket.project_rel_path ?? null;
+  });
   const [refresh, setRefresh] = createSignal(0);
   const refetch = () => setRefresh(n => n + 1);
   async function openTicket() {
@@ -1120,12 +1123,14 @@ function Artifact(
           http_path: s.http_path,
         }
       : { kind: "file" as const, path };
-    return p.client.call({
+    const ticket = await p.client.call({
       type: "open_artifact_ticket",
       session_key: p.view.session_key,
       target,
       enable_pointing_overlay: true,
     });
+    setResolvedTicket(ticket);
+    return ticket;
   }
   async function openFile(candidate: string) {
     const res = await p.client.call({
@@ -1134,7 +1139,7 @@ function Artifact(
     if (p.api && res.matches[0]?.best) openResolvedFileLink(res.matches[0], p.api().openFile);
   }
   createEffect(() => {
-    const path = sourceRelPath();
+    const path = watchRelPath();
     if (!path) return;
     let timer: ReturnType<typeof setTimeout>;
     let disposed = false;
@@ -1154,15 +1159,19 @@ function Artifact(
       }).catch(() => {}); // Manual refresh remains available on unsupported hosts.
     onCleanup(() => { disposed = true; clearTimeout(timer); stop?.(); });
   });
-  const canViewSource = () =>
-    !!p.onViewSource || (!!sourceRelPath() && !!p.api);
+  const canViewSource = () => {
+    const rel = sourceRelPath();
+    if (!rel) return false;
+    return !!p.onViewSource || !!p.api;
+  };
   function handleViewSource() {
-    if (p.onViewSource) {
+    const rel = sourceRelPath();
+    if (!rel) return;
+    if (p.onViewSource && rel === p.relPath) {
       p.onViewSource();
       return;
     }
-    const rel = sourceRelPath();
-    if (rel && p.api) {
+    if (p.api) {
       p.api().openFile(rel, { line: 1 });
     }
   }

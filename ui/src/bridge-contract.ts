@@ -549,6 +549,12 @@ export interface ArtifactSandboxTicket {
   frame_nonce: string;
   content_kind: "html" | "plugin_surface" | "markdown" | "image";
   raw_text?: string | null;
+  /** Canonical resolved filesystem path on the target host, when backed by a file. */
+  resolved_path?: string | null;
+  /** Project-relative path when the resolved file lives inside the project root (not scratch). */
+  project_rel_path?: string | null;
+  /** True when the resolved file lives in the session's scratch directory. */
+  is_scratch?: boolean;
 }
 
 export interface RecentProjectEntry {

@@ -44,7 +44,7 @@ import {
   type LightboxImage,
 } from "./ImageLightbox";
 import { openExternalUrl } from "./transport";
-import { fileUriCandidate, linkifyTranscriptElement } from "./links";
+import { fileUriPath, linkifyTranscriptElement } from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import { writeClipboard } from "./model";
@@ -206,7 +206,12 @@ function parseEmbedAttributes(attrSource: string): {
 function validateEmbedSrc(src: string): string | null {
   const trimmed = src.trim();
   if (!trimmed) return "Missing embed source path";
-  if (!trimmed.startsWith("file:///") && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+  if (/^file:/i.test(trimmed)) {
+    return fileUriPath(trimmed)
+      ? null
+      : "Only local workspace or scratch artifact paths are supported";
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
     return "Only local workspace or scratch artifact paths are supported";
   }
   return null;
@@ -321,7 +326,8 @@ function AgentEmbed(p: {
     if (p.title) return p.title;
     const trimmed = p.src.trim();
     if (!trimmed) return "Embedded widget";
-    return trimmed.split("/").at(-1) || trimmed;
+    const normalized = fileUriPath(trimmed) ?? trimmed;
+    return normalized.split("/").at(-1) || normalized;
   };
 
   async function openTicket() {
@@ -352,7 +358,7 @@ function AgentEmbed(p: {
             onClick={(ev) => {
               ev.preventDefault();
               ev.stopPropagation();
-              p.onOpenInSidebar?.(fileUriCandidate(p.src.trim()) ?? p.src.trim());
+              p.onOpenInSidebar?.(fileUriPath(p.src.trim()) ?? p.src.trim());
             }}
           >
             <PanelRightOpen />

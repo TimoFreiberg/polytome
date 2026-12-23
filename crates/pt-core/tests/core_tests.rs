@@ -518,15 +518,62 @@ async fn artifact_ticket_isolation_security_and_plugin_proxy() {
         .expect("asset body")
         .contains("color: red"));
 
-    // Relative artifact key resolution.
+    // Relative artifact key resolution and scratch-vs-project identity.
+    std::fs::create_dir_all(project_dir.join("scratch")).expect("project scratch dir");
+    std::fs::write(
+        project_dir.join("scratch/report.html"),
+        "<!doctype html><html><body><h1>Project shadow</h1></body></html>",
+    )
+    .expect("write project shadow html");
+    std::fs::write(
+        project_dir.join("project.html"),
+        "<!doctype html><html><body><h1>Project artifact</h1></body></html>",
+    )
+    .expect("write project html");
+
     let relative_ticket = expect_ok(&open("report.html".to_string(), false).await).clone();
     assert_eq!(relative_ticket["content_kind"], "html");
+    assert_eq!(relative_ticket["is_scratch"], true);
+    assert!(
+        relative_ticket.get("project_rel_path").is_none()
+            || relative_ticket["project_rel_path"].is_null()
+    );
     let relative_response = http
         .get(relative_ticket["sandbox_url"].as_str().expect("url"))
         .send()
         .await
         .expect("fetch relative html");
     assert_eq!(relative_response.status(), 200);
+
+    // Scratch takes precedence over a same-named project file and reports is_scratch=true
+    // with no project_rel_path so View Source / fs_watch won't target the project shadow.
+    let shadow_ticket = expect_ok(&open("scratch/report.html".to_string(), false).await).clone();
+    assert_eq!(shadow_ticket["content_kind"], "html");
+    assert_eq!(shadow_ticket["is_scratch"], true);
+    assert!(
+        shadow_ticket.get("project_rel_path").is_none()
+            || shadow_ticket["project_rel_path"].is_null()
+    );
+    let shadow_body = http
+        .get(shadow_ticket["sandbox_url"].as_str().expect("shadow url"))
+        .send()
+        .await
+        .expect("fetch shadow html")
+        .text()
+        .await
+        .expect("shadow body");
+    assert!(shadow_body.contains("Report"));
+    assert!(!shadow_body.contains("Project shadow"));
+
+    // Project file opened via file://localhost/...#L10?x=1 resolves to project_rel_path.
+    let project_uri = format!(
+        "file://localhost{}#L10?x=1",
+        project_dir.join("project.html").to_string_lossy()
+    );
+    let project_ticket = expect_ok(&open(project_uri, false).await).clone();
+    assert_eq!(project_ticket["content_kind"], "html");
+    assert_eq!(project_ticket["is_scratch"], false);
+    assert_eq!(project_ticket["project_rel_path"], "project.html");
 
     // Markdown wrapper escapes markup and exposes raw_text.
     let notes_ticket = expect_ok(

@@ -1069,6 +1069,12 @@ pub struct ArtifactSandboxTicket {
     pub content_kind: SandboxContentKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_rel_path: Option<String>,
+    #[serde(default)]
+    pub is_scratch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

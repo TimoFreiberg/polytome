@@ -165,7 +165,7 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
-    await page.getByRole("button", { name: "Inline Embeds", exact: true }).click();
+    await page.locator(".session-title", { hasText: "Inline Embeds" }).click();
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
@@ -286,9 +286,12 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
     // Close sidebar tab so transcript has full width for tall/narrow cap check
     await sidebarTab.locator("button").first().click();
 
-    // Turn 3: tall widget (1200px) + missing file error + traversal error
+    // Turn 3: tall widget (1200px) + file://localhost URI with fragment/query + missing file error + traversal error
+    const localhostUri = `file://localhost${widgetPath}#L10?x=1`;
     const turn3Prose = [
       '<agent-embed src="tall-widget.html" />',
+      "",
+      `<agent-embed src="${localhostUri}" title="Localhost URI Widget" />`,
       "",
       '<agent-embed src="missing-widget.html" />',
       "",
@@ -303,6 +306,22 @@ test("inline <agent-embed>: sandboxed rendering, flush transparent body, nonce-c
     await composer.click();
     await composer.fill("Show tall and error embeds");
     await composer.press("Enter");
+
+    // file://localhost/...#L10?x=1 embed validates, loads, and opens cleanly in sidebar
+    const localhostEmbed = page.locator(
+      `[data-agent-embed][data-embed-src="${localhostUri}"]`,
+    );
+    await expect(
+      localhostEmbed.frameLocator("iframe[data-agent-embed-frame]").locator("#title"),
+    ).toHaveText("Metrics Widget", { timeout: 20_000 });
+    await localhostEmbed.locator("[data-embed-open-sidebar]").click();
+    const localhostTab = page.locator(`[data-tab-id="fs:${widgetPath}"]`);
+    await expect(localhostTab).toBeVisible({ timeout: 15_000 });
+    await expect(localhostTab).toHaveAttribute("data-tab-kind", "artifact");
+    await expect(
+      page.frameLocator("iframe[data-artifact-frame]").locator("#title"),
+    ).toHaveText("Metrics Widget", { timeout: 15_000 });
+    await localhostTab.locator("button").first().click();
 
     const tallEmbed = page.locator('[data-agent-embed][data-embed-src="tall-widget.html"]');
     const tallIframe = tallEmbed.locator("iframe[data-agent-embed-frame]");

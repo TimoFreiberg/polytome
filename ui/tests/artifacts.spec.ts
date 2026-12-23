@@ -100,7 +100,7 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
-    await page.getByRole("button", { name: "E4 HTML Artifacts", exact: true }).click();
+    await page.locator(".session-title", { hasText: "E4 HTML Artifacts" }).click();
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
@@ -368,7 +368,7 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
     await page.setViewportSize({ width: 1340, height: 870 });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
-    await page.getByRole("button", { name: "Artifact Theme Bridge", exact: true }).click();
+    await page.locator(".session-title", { hasText: "Artifact Theme Bridge" }).click();
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
@@ -482,6 +482,184 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
     await frame.locator("body").evaluate(() => location.replace("about:blank"));
     await expect(page.locator("[data-artifact-viewer]")).toContainText("navigation_blocked");
     await expect(page.locator("iframe[data-artifact-frame]")).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await rm(runtimeDir, { recursive: true, force: true });
+    await repo?.cleanup();
+  }
+});
+
+test("sandbox MessageChannel rejects forged window.postMessage even with real nonce, normalizes file://localhost URIs, and hides View source for scratch artifacts shadowing project files", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-sandbox-regressions-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    // Create a project-side scratch/report.html AND a session-scratch report.html
+    await mkdir(join(repo.repoDir, "scratch"), { recursive: true });
+    await writeFile(
+      join(repo.repoDir, "scratch/report.html"),
+      "<!doctype html><html><body><h1 id='which'>Project Shadow Report</h1></body></html>",
+    );
+
+    const sessionId = "0e4art-sec-reg";
+    const sessionScratchDir = join(dataDir, "sessions-v1", sessionId, "scratch");
+    await mkdir(sessionScratchDir, { recursive: true });
+    await writeFile(
+      join(sessionScratchDir, "report.html"),
+      "<!doctype html><html><body><h1 id='which'>Session Scratch Report</h1></body></html>",
+    );
+
+    // Probe artifact that attempts to forge privileged requests via window.parent.postMessage
+    // using a real frame_nonce injected by the test route, and also has a genuine file://localhost link.
+    await writeFile(
+      repo.files.artifactHtml,
+      `<!doctype html>
+<html><body>
+  <h1 id="probe-head">Security Probe</h1>
+  <p id="bridge-el">pending</p>
+  <button id="forge-priv" type="button">Forge privileged window.postMessage</button>
+  <a id="localhost-link" href="file://localhost${repo.files.multiHunk}?x=1#L8">Open localhost URI</a>
+  <script>
+    document.getElementById("bridge-el").textContent =
+      document.getElementById("__pt_theme_bridge") ? "present" : "removed";
+    document.getElementById("forge-priv").addEventListener("click", () => {
+      const stolen = window.__TEST_REAL_NONCE__ || "";
+      window.parent.postMessage({
+        kind: "pt_sandbox_open_file",
+        frame_nonce: stolen,
+        href: "file://${repo.files.multiHunk}#L2",
+      }, "*");
+      window.parent.postMessage({
+        kind: "pt_sandbox_error",
+        frame_nonce: stolen,
+        message: "FORGED_VIA_WINDOW_POSTMESSAGE",
+      }, "*");
+    });
+  </script>
+</body></html>`,
+    );
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        sessionId,
+        "--title",
+        "Sandbox Regressions",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    const startup = JSON.parse(await nextLine(fixture, "pt-sim-fixture"));
+    expect(startup.admin_info).toBeTruthy();
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    // Intercept the probe artifact response to extract the real frame_nonce and hand it to
+    // the untrusted script so we prove MessageChannel (not nonce secrecy alone) blocks forgery.
+    let capturedNonce = "";
+    await page.route("**/sandbox/*/index.html", async (route) => {
+      const response = await route.fetch();
+      let body = await response.text();
+      if (body.includes("Security Probe")) {
+        const match = /var nonce=("[^"]+")/.exec(body);
+        if (match) {
+          capturedNonce = JSON.parse(match[1]);
+          body = body.replace(
+            "window.__TEST_REAL_NONCE__",
+            JSON.stringify(capturedNonce),
+          );
+        }
+      }
+      await route.fulfill({ response, body });
+    });
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.locator(".session-title", { hasText: "Sandbox Regressions" }).click();
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    await composer.click();
+    await composer.fill("Run initial turn");
+    await composer.press("Enter");
+    await expect(page.getByRole("heading", { name: "Summary" })).toBeVisible({
+      timeout: 20_000,
+    });
+
+    fixture.stdin!.write(
+      JSON.stringify({
+        cmd: "enqueue_prose_turn",
+        prose: "Inspect `artifact.html` and `scratch/report.html`.",
+      }) + "\n",
+    );
+    await composer.click();
+    await composer.fill("Open probe and scratch artifacts");
+    await composer.press("Enter");
+
+    const probeLink = page.locator('[data-file-link="artifact.html"]').first();
+    await expect(probeLink).toBeVisible({ timeout: 20_000 });
+    await probeLink.click();
+
+    const frame = page.frameLocator("iframe[data-artifact-frame]");
+    await expect(frame.locator("#probe-head")).toHaveText("Security Probe", {
+      timeout: 15_000,
+    });
+    expect(capturedNonce).toBeTruthy();
+    await expect(frame.locator("#bridge-el")).toHaveText("removed");
+
+    // Clicking the forged button posts pt_sandbox_open_file and pt_sandbox_error with the
+    // REAL frame_nonce over window.parent.postMessage — parent must reject both!
+    await frame.locator("#forge-priv").click();
+    await page.waitForTimeout(300);
+    await expect(page.locator('[data-file-line="2"]')).toHaveCount(0);
+    await expect(page.locator("[data-artifact-viewer]")).not.toContainText(
+      "FORGED_VIA_WINDOW_POSTMESSAGE",
+    );
+
+    // Genuine user click on a file://localhost/...?x=1#L8 link goes over the private
+    // MessageChannel port and opens multi_hunk.ts at line 8.
+    await frame.locator("#localhost-link").click();
+    await expect(page.locator('[data-file-line="8"]')).toHaveAttribute(
+      "data-file-line-active",
+      "true",
+      { timeout: 15_000 },
+    );
+
+    // Open scratch/report.html (exists in BOTH session scratch and project):
+    // must render the session scratch file and hide View source so it can't open the project shadow.
+    const scratchLink = page.locator('[data-file-link="scratch/report.html"]').first();
+    await expect(scratchLink).toBeVisible({ timeout: 15_000 });
+    await scratchLink.click();
+
+    const scratchFrame = page.frameLocator("iframe[data-artifact-frame]");
+    await expect(scratchFrame.locator("#which")).toHaveText("Session Scratch Report", {
+      timeout: 15_000,
+    });
+    await expect(page.locator("[data-artifact-view-source]")).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   } finally {

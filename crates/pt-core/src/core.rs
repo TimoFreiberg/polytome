@@ -6126,15 +6126,28 @@ async fn open_artifact_ticket(
     let port = inner.sandbox.port();
     match target {
         ArtifactTicketTarget::File { path } => {
-            let (content_kind, layout, raw_text, payload) = if runtime.ssh_alias.is_some() {
-                let bytes = read_remote_artifact(inner, &runtime, &path).await?;
+            let (
+                content_kind,
+                layout,
+                raw_text,
+                payload,
+                resolved_path,
+                project_rel_path,
+                is_scratch,
+            ) = if runtime.ssh_alias.is_some() {
+                let remote = read_remote_artifact(inner, &runtime, &path).await?;
                 let (content_kind, layout, raw_text) =
-                    sandbox::classify_file(Path::new(&path), &bytes);
+                    sandbox::classify_file(Path::new(&remote.normalized_path), &remote.bytes);
                 (
                     content_kind,
                     layout,
                     raw_text,
-                    FilePayload::InMemory { bytes },
+                    FilePayload::InMemory {
+                        bytes: remote.bytes,
+                    },
+                    remote.resolved_path,
+                    remote.project_rel_path,
+                    remote.is_scratch,
                 )
             } else {
                 let resolved = resolve_local_artifact(
@@ -6145,6 +6158,9 @@ async fn open_artifact_ticket(
                 )?;
                 let (content_kind, layout, raw_text) =
                     sandbox::classify_file(&resolved.path, &resolved.bytes);
+                let resolved_path = Some(resolved.path.to_string_lossy().into_owned());
+                let project_rel_path = resolved.project_rel_path;
+                let is_scratch = resolved.is_scratch;
                 let payload = FilePayload::Local(LocalFilePolicy {
                     path: resolved.path,
                     main_roots: resolved.main_roots,
@@ -6152,7 +6168,15 @@ async fn open_artifact_ticket(
                     deny_prefixes: resolved.deny_prefixes,
                     scratch_root: resolved.scratch_root,
                 });
-                (content_kind, layout, raw_text, payload)
+                (
+                    content_kind,
+                    layout,
+                    raw_text,
+                    payload,
+                    resolved_path,
+                    project_rel_path,
+                    is_scratch,
+                )
             };
             inner.sandbox.insert(
                 ticket.clone(),
@@ -6169,6 +6193,9 @@ async fn open_artifact_ticket(
                 frame_nonce,
                 content_kind,
                 raw_text,
+                resolved_path,
+                project_rel_path,
+                is_scratch,
             })
         }
         ArtifactTicketTarget::PluginSurface {
@@ -6202,6 +6229,9 @@ async fn open_artifact_ticket(
                 frame_nonce,
                 content_kind,
                 raw_text: None,
+                resolved_path: None,
+                project_rel_path: None,
+                is_scratch: false,
             })
         }
     }
@@ -6233,11 +6263,48 @@ fn runtime_declared_cwds(runtime: &SessionRuntime) -> Vec<PathBuf> {
 
 struct ResolvedLocalArtifact {
     path: PathBuf,
+    project_rel_path: Option<String>,
+    is_scratch: bool,
     main_roots: Vec<PathBuf>,
     subasset_roots: Vec<PathBuf>,
     deny_prefixes: Vec<PathBuf>,
     scratch_root: Option<PathBuf>,
     bytes: Vec<u8>,
+}
+
+fn normalize_artifact_path(raw: &str) -> Result<String, RpcError> {
+    let raw = raw.trim();
+    let trimmed = if let Some(uri) = raw
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &raw[7..])
+    {
+        let path = if let Some(after_localhost) = uri
+            .get(..10)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
+            .map(|_| &uri[10..])
+        {
+            after_localhost
+        } else if let Some(after_slash) = uri.strip_prefix('/') {
+            after_slash
+        } else {
+            return Err(artifact_error(
+                "invalid_artifact_path",
+                "expected a local file URI",
+            ));
+        };
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        format!("/{}", sandbox::percent_decode(&path.replace('+', "%2B")))
+    } else {
+        raw.to_string()
+    };
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(artifact_error(
+            "invalid_artifact_path",
+            "artifact path is empty or invalid",
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn resolve_local_artifact(
@@ -6246,24 +6313,8 @@ fn resolve_local_artifact(
     data_dir: &Path,
     raw: &str,
 ) -> Result<ResolvedLocalArtifact, RpcError> {
-    let raw = raw.trim();
-    let decoded;
-    let trimmed = if let Some(uri) = raw.strip_prefix("file://") {
-        let path = uri.strip_prefix("localhost/").map_or_else(|| uri.strip_prefix('/'), Some)
-            .ok_or_else(|| artifact_error("invalid_artifact_path", "expected a local file URI"))?;
-        let path = path.split(['?', '#']).next().unwrap_or_default();
-        decoded = format!("/{}", sandbox::percent_decode(&path.replace('+', "%2B")));
-        decoded.as_str()
-    } else {
-        raw
-    };
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(artifact_error(
-            "invalid_artifact_path",
-            "artifact path is empty or invalid",
-        ));
-    }
-    let raw_path = Path::new(trimmed);
+    let trimmed = normalize_artifact_path(raw)?;
+    let raw_path = Path::new(&trimmed);
     for component in raw_path.components() {
         if matches!(component, Component::ParentDir) {
             return Err(artifact_error(
@@ -6284,6 +6335,9 @@ fn resolve_local_artifact(
         let actual = dir.join("scratch").canonicalize().ok()?;
         (actual == expected && actual.is_dir()).then_some(actual)
     });
+    let canonical_project_root = (!runtime.summary.project_path.trim().is_empty())
+        .then(|| PathBuf::from(&runtime.summary.project_path))
+        .and_then(|root| std::fs::canonicalize(root).ok());
     let mut root_paths = Vec::new();
     if !runtime.summary.project_path.trim().is_empty() {
         root_paths.push(PathBuf::from(&runtime.summary.project_path));
@@ -6350,12 +6404,31 @@ fn resolve_local_artifact(
         }
         let bytes = std::fs::read(&canonical)
             .map_err(|error| artifact_error("artifact_read_failed", error.to_string()))?;
+        let is_scratch = scratch_root
+            .as_ref()
+            .is_some_and(|root| canonical.starts_with(root));
+        let project_rel_path = if is_scratch {
+            None
+        } else {
+            canonical_project_root
+                .as_ref()
+                .and_then(|root| canonical.strip_prefix(root).ok())
+                .map(|rel| {
+                    rel.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .filter(|rel| !rel.is_empty())
+        };
         let subasset_root = canonical
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| canonical.clone());
         return Ok(ResolvedLocalArtifact {
             path: canonical,
+            project_rel_path,
+            is_scratch,
             main_roots,
             subasset_roots: vec![subasset_root],
             deny_prefixes,
@@ -6432,7 +6505,7 @@ fn build_remote_artifact_command(
            if [ \"$in_scratch\" -eq 0 ] && [ -n \"$sessions_root\" ]; then \
              case \"$canon\" in \"$sessions_root\"|\"$sessions_root\"/*) return 3 ;; esac; \
            fi; \
-           cat -- \"$canon\" && exit 0; \
+           printf '__PT_ARTIFACT_META__\\t%s\\t%s\\t%s\\n' \"$in_scratch\" \"$project_root\" \"$canon\" && cat -- \"$canon\" && exit 0; \
            return 4; \
          }; \
          denied=0; ",
@@ -6447,35 +6520,59 @@ fn build_remote_artifact_command(
     script
 }
 
+struct ResolvedRemoteArtifact {
+    normalized_path: String,
+    resolved_path: Option<String>,
+    project_rel_path: Option<String>,
+    is_scratch: bool,
+    bytes: Vec<u8>,
+}
+
+fn parse_remote_artifact_output(stdout: &str, normalized_path: String) -> ResolvedRemoteArtifact {
+    if let Some((header, body)) = stdout.split_once('\n') {
+        if let Some(meta) = header.strip_prefix("__PT_ARTIFACT_META__\t") {
+            let mut parts = meta.splitn(3, '\t');
+            let in_scratch = parts.next().unwrap_or("0") == "1";
+            let project_root = parts.next().unwrap_or("");
+            let canon = parts.next().unwrap_or("");
+            let resolved_path = (!canon.is_empty()).then(|| canon.to_string());
+            let project_rel_path = if in_scratch || project_root.is_empty() {
+                None
+            } else {
+                canon
+                    .strip_prefix(&format!("{}/", project_root.trim_end_matches('/')))
+                    .filter(|rel| !rel.is_empty())
+                    .map(str::to_string)
+            };
+            return ResolvedRemoteArtifact {
+                normalized_path: resolved_path.clone().unwrap_or(normalized_path),
+                resolved_path,
+                project_rel_path,
+                is_scratch: in_scratch,
+                bytes: body.as_bytes().to_vec(),
+            };
+        }
+    }
+    ResolvedRemoteArtifact {
+        normalized_path,
+        resolved_path: None,
+        project_rel_path: None,
+        is_scratch: false,
+        bytes: stdout.as_bytes().to_vec(),
+    }
+}
+
 async fn read_remote_artifact(
     inner: &Arc<Inner>,
     runtime: &SessionRuntime,
     raw: &str,
-) -> Result<Vec<u8>, RpcError> {
+) -> Result<ResolvedRemoteArtifact, RpcError> {
     let alias = runtime
         .ssh_alias
         .as_ref()
         .ok_or_else(|| rpc_error("invalid_host", "session is not remote"))?;
-    let raw = raw.trim();
-    let decoded;
-    let trimmed = if let Some(uri) = raw.strip_prefix("file://") {
-        let path = uri
-            .strip_prefix("localhost/")
-            .map_or_else(|| uri.strip_prefix('/'), Some)
-            .ok_or_else(|| artifact_error("invalid_artifact_path", "expected a local file URI"))?;
-        let path = path.split(['?', '#']).next().unwrap_or_default();
-        decoded = format!("/{}", sandbox::percent_decode(&path.replace('+', "%2B")));
-        decoded.as_str()
-    } else {
-        raw
-    };
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(artifact_error(
-            "invalid_artifact_path",
-            "artifact path is empty or invalid",
-        ));
-    }
-    let raw_path = Path::new(trimmed);
+    let trimmed = normalize_artifact_path(raw)?;
+    let raw_path = Path::new(&trimmed);
     for component in raw_path.components() {
         if matches!(component, Component::ParentDir) {
             return Err(artifact_error(
@@ -6509,7 +6606,7 @@ async fn read_remote_artifact(
         .to_string();
     let candidates: Vec<String> =
         if trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/") {
-            vec![trimmed.to_string()]
+            vec![trimmed.clone()]
         } else {
             let mut candidates = Vec::new();
             if let Ok(relative) = raw_path.strip_prefix("scratch") {
@@ -6540,7 +6637,7 @@ async fn read_remote_artifact(
         .await
         .map_err(fleet_error_to_rpc)?;
     match output.status {
-        Some(0) => Ok(output.stdout.into_bytes()),
+        Some(0) => Ok(parse_remote_artifact_output(&output.stdout, trimmed)),
         Some(3) => Err(artifact_error(
             "artifact_access_denied",
             "artifact path is outside allowed roots",
@@ -8505,7 +8602,13 @@ mod tests {
             "~/work/project/scratch/report.html".into(),
         ]);
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(out.stdout, b"scratch-ok");
+        let parsed = parse_remote_artifact_output(
+            &String::from_utf8_lossy(&out.stdout),
+            "scratch/report.html".into(),
+        );
+        assert_eq!(parsed.bytes, b"scratch-ok");
+        assert!(parsed.is_scratch);
+        assert_eq!(parsed.project_rel_path, None);
 
         // Form 2: bare relative in project
         let out = run_sh(vec![
@@ -8513,7 +8616,13 @@ mod tests {
             "~/work/project/app.html".into(),
         ]);
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(out.stdout, b"project-ok");
+        let parsed = parse_remote_artifact_output(
+            &String::from_utf8_lossy(&out.stdout),
+            "app.html".into(),
+        );
+        assert_eq!(parsed.bytes, b"project-ok");
+        assert!(!parsed.is_scratch);
+        assert_eq!(parsed.project_rel_path.as_deref(), Some("app.html"));
 
         // Form 3: absolute canonical path inside scratch
         let abs_scratch = std::fs::canonicalize(scratch.join("report.html"))
@@ -8522,7 +8631,13 @@ mod tests {
             .into_owned();
         let out = run_sh(vec![abs_scratch]);
         assert_eq!(out.status.code(), Some(0));
-        assert_eq!(out.stdout, b"scratch-ok");
+        let parsed = parse_remote_artifact_output(
+            &String::from_utf8_lossy(&out.stdout),
+            "report.html".into(),
+        );
+        assert_eq!(parsed.bytes, b"scratch-ok");
+        assert!(parsed.is_scratch);
+        assert_eq!(parsed.project_rel_path, None);
 
         // Symlink escaping project root is denied (exit 3)
         let out = run_sh(vec!["~/work/project/escape.html".into()]);
@@ -8533,5 +8648,32 @@ mod tests {
         assert_eq!(out.status.code(), Some(3));
 
         let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn normalize_artifact_path_and_remote_classification_handle_uri_queries_and_fragments() {
+        assert_eq!(
+            normalize_artifact_path("file://localhost/tmp/a+b%20c/report.html#L10?x=1").unwrap(),
+            "/tmp/a+b c/report.html"
+        );
+        assert_eq!(
+            normalize_artifact_path("FILE:///tmp/report.html?v=2#L10-L20").unwrap(),
+            "/tmp/report.html"
+        );
+        assert!(normalize_artifact_path("file://evil.example/tmp/report.html").is_err());
+
+        let normalized = normalize_artifact_path("file://localhost/remote/proj/report.html?x=1#L10")
+            .unwrap();
+        let parsed = parse_remote_artifact_output(
+            "__PT_ARTIFACT_META__\t0\t/remote/proj\t/remote/proj/report.html\n<h1>Hello</h1>",
+            normalized,
+        );
+        let (kind, layout, raw_text) =
+            sandbox::classify_file(Path::new(&parsed.normalized_path), &parsed.bytes);
+        assert_eq!(kind, SandboxContentKind::Html);
+        assert_eq!(layout, sandbox::FileLayout::Html);
+        assert_eq!(raw_text, None);
+        assert_eq!(parsed.project_rel_path.as_deref(), Some("report.html"));
+        assert!(!parsed.is_scratch);
     }
 }

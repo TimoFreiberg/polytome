@@ -144,16 +144,43 @@ function trimUrlTrailing(raw: string): { url: string; trailing: string } {
   return { url: raw.slice(0, end), trailing: raw.slice(end) };
 }
 
-// Convert only local URIs. The Rust resolver canonicalizes against the project root.
-export function fileUriCandidate(href: unknown): string | undefined {
-  if (typeof href !== "string") return;
-  const match = /^file:\/\/(\/[^?#]+)(?:#L([1-9]\d*)(?:-L?[1-9]\d*)?)?$/i.exec(href);
-  if (!match) return;
+export interface ParsedLocalFileUri {
+  path: string;
+  line?: number;
+}
+
+// Parse local `file://` URIs (`file:///...` and `file://localhost/...`), matching
+// Rust's `normalize_artifact_path` rules. The Rust resolver canonicalizes against
+// the project root.
+export function parseLocalFileUri(href: unknown): ParsedLocalFileUri | undefined {
+  if (typeof href !== "string") return undefined;
+  const trimmed = href.trim();
+  const match = /^file:\/\/(?:localhost)?(\/[^?#]*)(?:\?[^#]*)?(?:#(.*))?$/i.exec(trimmed);
+  if (!match) return undefined;
   try {
     const path = decodeURIComponent(match[1]);
-    if (path.includes("\0") || path.split("/").includes("..")) return;
-    return match[2] ? path + ":" + match[2] : path;
-  } catch { return; }
+    if (!path || path === "/" || path.includes("\0") || path.split("/").includes("..")) {
+      return undefined;
+    }
+    const fragment = match[2];
+    const lineMatch = fragment ? /^L([1-9]\d*)(?:-L?[1-9]\d*)?$/i.exec(fragment) : null;
+    const line = lineMatch ? Number(lineMatch[1]) : undefined;
+    return line ? { path, line } : { path };
+  } catch {
+    return undefined;
+  }
+}
+
+// Convert only local URIs into a transcript file-link candidate (`path` or `path:line`).
+export function fileUriCandidate(href: unknown): string | undefined {
+  const parsed = parseLocalFileUri(href);
+  if (!parsed) return undefined;
+  return parsed.line ? `${parsed.path}:${parsed.line}` : parsed.path;
+}
+
+// Return the normalized local path for a `file://` URI (without query/fragment/line).
+export function fileUriPath(href: unknown): string | undefined {
+  return parseLocalFileUri(href)?.path;
 }
 
 const TOKEN_RE =

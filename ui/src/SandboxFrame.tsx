@@ -8,7 +8,7 @@ const heights = new Map<string, number>();
 const MAX_EMBED_HEIGHT = 2400;
 
 function externalLink(href: unknown) {
-  if (typeof href !== "string" || !URL.canParse(href)) return;
+  if (!navigator.userActivation?.isActive || typeof href !== "string" || !URL.canParse(href)) return;
   const url = new URL(href);
   const host = url.hostname.replace(/\.+$/, "");
   if (
@@ -121,34 +121,17 @@ export function SandboxFrame(p: {
     const cap = () =>
       send("pt_sandbox_cap", { capped: height() > MAX_EMBED_HEIGHT });
     if (p.inline) createEffect(cap);
-    const message = (e: MessageEvent) => {
+    const handlePortMessage = (e: MessageEvent) => {
       const d = e.data;
-      if (
-        leaving ||
-        !frame.contentWindow ||
-        e.source !== frame.contentWindow ||
-        d?.frame_nonce !== t.frame_nonce
-      )
-        return;
-      if (d.kind === "pt_sandbox_ready" && !port && e.ports[0]) {
-        port = e.ports[0];
-        clearTimeout(timeout);
-        observer.observe(themeRootOf(frame), {
-          attributes: true,
-          attributeFilter: ["style", "data-variant", "data-theme", "class"],
-        });
-        theme();
-        point();
-        if (p.inline) cap();
-        if (p.scrollTop) send("pt_restore_scroll", { top: p.scrollTop });
-        return;
-      }
-      if (!port) return;
+      if (leaving || d?.frame_nonce !== t.frame_nonce) return;
       switch (d.kind) {
         case "pt_sandbox_leaving":
           leaving = true;
-          port.close();
-          port = undefined;
+          if (port) {
+            port.onmessage = null;
+            port.close();
+            port = undefined;
+          }
           break;
         case "pt_sandbox_resize":
           if (p.inline && Number.isFinite(d.height) && d.height >= 0) {
@@ -166,6 +149,7 @@ export function SandboxFrame(p: {
             setWarning(d.message.slice(0, 1000));
           break;
         case "pt_sandbox_open_file": {
+          if (!navigator.userActivation?.isActive) return;
           const candidate = fileUriCandidate(d.href);
           if (candidate) p.onOpenFile?.(candidate);
           break;
@@ -185,12 +169,41 @@ export function SandboxFrame(p: {
           );
       }
     };
+    const message = (e: MessageEvent) => {
+      const d = e.data;
+      if (
+        leaving ||
+        port ||
+        !frame.contentWindow ||
+        e.source !== frame.contentWindow ||
+        d?.frame_nonce !== t.frame_nonce ||
+        d?.kind !== "pt_sandbox_ready" ||
+        !e.ports[0]
+      )
+        return;
+      port = e.ports[0];
+      port.onmessage = handlePortMessage;
+      window.removeEventListener("message", message);
+      clearTimeout(timeout);
+      observer.observe(themeRootOf(frame), {
+        attributes: true,
+        attributeFilter: ["style", "data-variant", "data-theme", "class"],
+      });
+      theme();
+      point();
+      if (p.inline) cap();
+      if (p.scrollTop) send("pt_restore_scroll", { top: p.scrollTop });
+    };
     window.addEventListener("message", message);
     window.addEventListener("pt-frame-mode", point);
     onCleanup(() => {
       clearTimeout(timeout);
       observer.disconnect();
-      port?.close();
+      if (port) {
+        port.onmessage = null;
+        port.close();
+        port = undefined;
+      }
       window.removeEventListener("message", message);
       window.removeEventListener("pt-frame-mode", point);
     });
@@ -208,7 +221,11 @@ export function SandboxFrame(p: {
         onLoad={() => {
           if (++loads > 1) {
             leaving = true;
-            port?.close();
+            if (port) {
+              port.onmessage = null;
+              port.close();
+              port = undefined;
+            }
             setError("navigation_blocked");
           }
         }}

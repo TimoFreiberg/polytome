@@ -30,7 +30,9 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
   var nonce=__NONCE__;
   const inline=__INLINE__, overlay=__OVERLAY__;
   const channel=new MessageChannel();
-  const send=(kind,data={})=>parent.postMessage({kind,frame_nonce:nonce,...data},"*");
+  const port=channel.port1;
+  const send=(kind,data={})=>{try{port.postMessage({kind,frame_nonce:nonce,...data});}catch(e){}};
+  if (document.currentScript) document.currentScript.remove();
   for (const key of ["open","write","writeln"]) {
     Object.defineProperty(document,key,{value:()=>{},writable:false,configurable:false});
   }
@@ -63,7 +65,7 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
     }
   }
   // The transferred port belongs to this document, unlike a navigable WindowProxy.
-  channel.port1.onmessage=({data:d})=>{
+  port.onmessage=({data:d})=>{
     if (!d || d.frame_nonce!==nonce) return;
     if (d.kind==="pt_theme_sync") applyTheme(d.variant,d.vars);
     if (d.kind==="pt_sandbox_cap" && inline) root.style.overflow=d.capped?"auto":"hidden";
@@ -79,7 +81,7 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
     }
   };
   parent.postMessage({kind:"pt_sandbox_ready",frame_nonce:nonce},"*",[channel.port2]);
-  window.addEventListener("pagehide",()=>{send("pt_sandbox_leaving"); channel.port1.close();});
+  window.addEventListener("pagehide",()=>{send("pt_sandbox_leaving"); port.close();});
   const reportError=error=>send("pt_sandbox_error",{message:String(error).slice(0,1000)});
   window.addEventListener("error",e=>reportError(e.message));
   window.addEventListener("unhandledrejection",e=>reportError(e.reason));
@@ -112,8 +114,8 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
         }
         if(blob && blob.size<=16777216) send("pt_sandbox_download",{name:a.download,blob});
       } catch(err) { reportError(err); }
-    } else if(!e.isTrusted) return;
-    else if(/^file:\/\/\//i.test(href)) send("pt_sandbox_open_file",{href});
+    } else if(!e.isTrusted || (navigator.userActivation && !navigator.userActivation.isActive)) return;
+    else if(/^file:\/\/(?:localhost)?\//i.test(href)) send("pt_sandbox_open_file",{href});
     else if(/^https?:\/\//i.test(href)) send("pt_sandbox_open_url",{href});
   },true);
   document.addEventListener("mouseup",e=>{
@@ -199,9 +201,7 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
     if (!sc) return;
     var top=window.scrollY||sc.scrollTop||0;
     var follow=(sc.scrollHeight - top - window.innerHeight) < 32;
-    try {
-      window.parent.postMessage({kind:"pt_sandbox_scroll",frame_nonce:nonce,top:top,follow:follow},"*");
-    } catch (e) {}
+    send("pt_sandbox_scroll",{top:top,follow:follow});
   }, {passive:true});
   if(!overlay) return;
   document.addEventListener("pointerover", function(ev){
@@ -220,16 +220,12 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
     var r=el.getBoundingClientRect();
     var tag=el.tagName?el.tagName.toLowerCase():"element";
     var text=(el.innerText||el.textContent||"").toString().slice(0,20000);
-    try {
-      window.parent.postMessage({
-        kind:"pt_sandbox_point",
-        frame_nonce:nonce,
-        selector:(pick(el)||tag).slice(0,500),
-        tag:tag,
-        text_quote:text,
-        rect:{x:r.x,y:r.y,width:r.width,height:r.height}
-      },"*");
-    } catch (e) {}
+    send("pt_sandbox_point",{
+      selector:(pick(el)||tag).slice(0,500),
+      tag:tag,
+      text_quote:text,
+      rect:{x:r.x,y:r.y,width:r.width,height:r.height}
+    });
   }, true);
   document.addEventListener("auxclick", function(ev){ if (enabled) { ev.preventDefault(); ev.stopPropagation(); } }, true);
   document.addEventListener("submit", function(ev){ if (enabled) { ev.preventDefault(); ev.stopPropagation(); } }, true);
