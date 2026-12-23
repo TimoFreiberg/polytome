@@ -4804,12 +4804,17 @@ input.jj-rev-input,
 .workbench-main.floating .workbench-bar,
 .workbench-main.floating .thread-wrap,
 .workbench-main.floating .thread,
+.workbench-main.floating .empty-session-landing,
 .workbench-main.floating .foot:not(.compose-bar),
 .workbench-main.floating .compose-draft-bar,
 .workbench-main.floating .stopped-banner,
 .workbench-main.floating .fyi-banner,
 .workbench-main.floating .note {
   display: none;
+}
+.workbench-main.floating .chat.is-empty-session .chat-stage {
+  justify-content: flex-start;
+  padding-bottom: 0;
 }
 .workbench-main.floating .compose-wrap {
   flex: 1 1 auto;
@@ -8665,6 +8670,7 @@ button.danger-ghost:hover:not(:disabled) {
   justify-content: center;
   padding-bottom: 6vh;
 }
+.chat.is-empty-session .thread-wrap,
 .chat.is-empty-session .thread {
   flex: 0 0 0;
   min-height: 0;
