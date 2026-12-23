@@ -166,7 +166,7 @@ test("H7: FileTree per-folder error + Retry, Watch paused notice, and ImageViewe
     await expect(treePane).toBeVisible();
     const treeWatchNotice = treePane.locator("[data-watch-paused-notice]");
     await expect(treeWatchNotice).toBeVisible();
-    await expect(treeWatchNotice).toContainText("Watch paused");
+    await expect(treeWatchNotice).toContainText("Auto-refresh paused");
     await treeWatchNotice.locator("[data-watch-paused-refresh]").click();
     await expect(treeWatchNotice).toHaveCount(0);
 
@@ -202,7 +202,7 @@ test("H7: FileTree per-folder error + Retry, Watch paused notice, and ImageViewe
     await expect(fileViewer).toBeVisible();
     const fileWatchNotice = fileViewer.locator("[data-watch-paused-notice]");
     await expect(fileWatchNotice).toBeVisible();
-    await expect(fileWatchNotice).toContainText("Watch paused");
+    await expect(fileWatchNotice).toContainText("Auto-refresh paused");
     await fileWatchNotice.locator("[data-watch-paused-refresh]").click();
     await expect(fileWatchNotice).toHaveCount(0);
 

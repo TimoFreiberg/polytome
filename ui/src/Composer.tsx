@@ -3892,6 +3892,7 @@ export function Composer(p: {
           >
             <div
               ref={suggestionsEl}
+              id={`${dialogIdPrefix}-suggestions`}
               class="suggestions"
               classList={{ "is-stale": fileSearchPending() }}
               data-suggestions-stale={fileSearchPending() ? "true" : undefined}
@@ -3951,6 +3952,8 @@ export function Composer(p: {
                   const active = () => !stale() && i() === sugIdx();
                   return (
                     <button
+                      type="button"
+                      id={`${dialogIdPrefix}-suggestion-${i()}`}
                       role="option"
                       class="suggestion-row"
                       classList={{
@@ -4075,7 +4078,12 @@ export function Composer(p: {
       </Show>
       <Show when={status()}>
         <div class="notice">
-          <button title="Dismiss message" onClick={() => info("")}>
+          <button
+            type="button"
+            title="Dismiss message"
+            aria-label="Dismiss message"
+            onClick={() => info("")}
+          >
             <X />
           </button>
           {status()}
@@ -4488,6 +4496,7 @@ export function Composer(p: {
             <button
               type="button"
               title="Cancel and restore draft (Esc)"
+              aria-label="Cancel history search"
               data-prompt-history-cancel
               onClick={cancelReverseSearch}
             >
@@ -4531,7 +4540,24 @@ export function Composer(p: {
       <div
         data-composer
         contenteditable="true"
-        role="textbox"
+        role="combobox"
+        aria-multiline="true"
+        aria-autocomplete="list"
+        aria-haspopup="listbox"
+        aria-expanded={isPickerVisible() && suggestions().length > 0}
+        aria-controls={
+          isPickerVisible() && suggestions().length > 0
+            ? `${dialogIdPrefix}-suggestions`
+            : undefined
+        }
+        aria-activedescendant={
+          isPickerVisible() &&
+          suggestions().length > 0 &&
+          sugIdx() >= 0 &&
+          sugIdx() < suggestions().length
+            ? `${dialogIdPrefix}-suggestion-${sugIdx()}`
+            : undefined
+        }
         aria-label="Message session"
         ref={el}
         onCompositionStart={() => {

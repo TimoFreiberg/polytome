@@ -4,6 +4,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  createUniqueId,
   onCleanup,
   onMount,
   untrack,
@@ -190,6 +191,7 @@ export function normalizeWorkbenchState(raw: unknown): SessionWorkbenchState {
 export function RightSidebar(p: {
   tabs: WorkbenchTabState[];
   activeTabId: string | null;
+  pulsedTabId?: string | null;
   layout: WorkbenchLayout;
   narrow?: boolean;
   availablePanes: Pane[];
@@ -216,6 +218,12 @@ export function RightSidebar(p: {
   onCollapse: () => void;
 }) {
   const [emptyQuery, setEmptyQuery] = createSignal("");
+  const tablistId = createUniqueId();
+  const tabDomId = (id: string) => `${tablistId}-tab-${encodeURIComponent(id)}`;
+  const panelDomId = (id: string) =>
+    `${tablistId}-panel-${encodeURIComponent(id)}`;
+  const [canScrollLeft, setCanScrollLeft] = createSignal(false);
+  const [canScrollRight, setCanScrollRight] = createSignal(false);
   const activeTab = createMemo(() =>
     p.tabs.find((t) => t.id === p.activeTabId) ?? null,
   );
@@ -478,6 +486,19 @@ export function RightSidebar(p: {
     stopTabDrag?.();
   });
 
+  const updateTabsOverflow = () => {
+    const container = tabsEl;
+    if (!container) {
+      setCanScrollLeft(false);
+      setCanScrollRight(false);
+      return;
+    }
+    setCanScrollLeft(container.scrollLeft > 1);
+    setCanScrollRight(
+      container.scrollLeft + container.clientWidth < container.scrollWidth - 1,
+    );
+  };
+
   const scrollActiveTabIntoView = (activeId: string | null) => {
     const container = tabsEl;
     if (!container || !activeId) return;
@@ -485,24 +506,49 @@ export function RightSidebar(p: {
       container.querySelectorAll<HTMLElement>("[data-tab-id]"),
     ).find((el) => el.dataset.tabId === activeId);
     target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    updateTabsOverflow();
   };
 
   createEffect(() => {
     const activeId = p.activeTabId;
     const count = p.tabs.length;
-    if (!activeId || count === 0) return;
+    if (!activeId || count === 0) {
+      updateTabsOverflow();
+      return;
+    }
     scrollActiveTabIntoView(activeId);
     const rafId = requestAnimationFrame(() => scrollActiveTabIntoView(activeId));
     onCleanup(() => cancelAnimationFrame(rafId));
   });
 
   onMount(() => {
-    if (!tabsEl || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      scrollActiveTabIntoView(p.activeTabId);
+    const container = tabsEl;
+    if (!container) return;
+    const onScroll = () => updateTabsOverflow();
+    const onWheel = (e: WheelEvent) => {
+      if (container.scrollWidth <= container.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.deltaY !== 0) {
+        e.preventDefault();
+        container.scrollLeft += e.deltaY;
+        updateTabsOverflow();
+      }
+    };
+    container.addEventListener("scroll", onScroll, { passive: true });
+    container.addEventListener("wheel", onWheel, { passive: false });
+    updateTabsOverflow();
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        scrollActiveTabIntoView(p.activeTabId);
+        updateTabsOverflow();
+      });
+      ro.observe(container);
+    }
+    onCleanup(() => {
+      container.removeEventListener("scroll", onScroll);
+      container.removeEventListener("wheel", onWheel);
+      ro?.disconnect();
     });
-    ro.observe(tabsEl);
-    onCleanup(() => ro.disconnect());
   });
 
   return (
@@ -515,8 +561,6 @@ export function RightSidebar(p: {
       <div
         class="rs-tabbar"
         data-tauri-drag-region
-        role="tablist"
-        aria-label="Open tabs"
         onMouseDown={(e) => {
           const onControl =
             e.target instanceof Element &&
@@ -541,15 +585,24 @@ export function RightSidebar(p: {
       >
         <div
           class="rs-tabs"
-          classList={{ "is-reordering": draggingTabId() !== null }}
+          role="tablist"
+          aria-label="Open tabs"
+          classList={{
+            "is-reordering": draggingTabId() !== null,
+            "fade-left": canScrollLeft(),
+            "fade-right": canScrollRight(),
+          }}
+          data-scroll-left={canScrollLeft() ? "true" : undefined}
+          data-scroll-right={canScrollRight() ? "true" : undefined}
           ref={tabsEl}
         >
           <For each={p.tabs}>
-            {(tab) => {
+            {(tab, idx) => {
               const Icon = iconForTabKind(tab.kind, tab.id);
               const isActive = () => p.activeTabId === tab.id;
               const isDirty = () => !!p.isTabDirty?.(tab.id);
               const isDragging = () => draggingTabId() === tab.id;
+              const isRestored = () => p.pulsedTabId === tab.id;
               const dropSide = () => {
                 const ind = dropIndicator();
                 return ind && ind.tabId === tab.id ? ind.side : undefined;
@@ -561,12 +614,14 @@ export function RightSidebar(p: {
                     active: isActive(),
                     "rs-tab-preview": !!tab.preview,
                     "rs-tab-dirty": isDirty(),
+                    "rs-tab-restored": isRestored(),
                     dragging: isDragging(),
                   }}
                   data-tab-id={tab.id}
                   data-tab-kind={tab.kind}
                   data-preview={tab.preview ? "true" : undefined}
                   data-dirty={isDirty() ? "true" : undefined}
+                  data-restored={isRestored() ? "true" : undefined}
                   data-drop-side={dropSide()}
                   onPointerDown={(e) => startTabReorder(e, tab.id)}
                   onMouseDown={(e) => {
@@ -592,8 +647,13 @@ export function RightSidebar(p: {
                   <button
                     type="button"
                     role="tab"
+                    id={tabDomId(tab.id)}
                     class="rs-tab-btn"
+                    tabIndex={
+                      isActive() || (!p.activeTabId && idx() === 0) ? 0 : -1
+                    }
                     aria-selected={isActive()}
+                    aria-controls={panelDomId(tab.id)}
                     title={
                       isDirty()
                         ? `${tab.title} (unsaved changes)`
@@ -604,6 +664,39 @@ export function RightSidebar(p: {
                     onClick={() => {
                       if (suppressTabClick) return;
                       p.onSelectTab(tab.id);
+                    }}
+                    onKeyDown={(e) => {
+                      if (
+                        e.key !== "ArrowLeft" &&
+                        e.key !== "ArrowRight" &&
+                        e.key !== "Home" &&
+                        e.key !== "End"
+                      ) {
+                        return;
+                      }
+                      const list = p.tabs;
+                      if (list.length === 0) return;
+                      e.preventDefault();
+                      const curIdx = idx();
+                      const nextIdx =
+                        e.key === "Home"
+                          ? 0
+                          : e.key === "End"
+                            ? list.length - 1
+                            : (curIdx +
+                                (e.key === "ArrowRight" ? 1 : -1) +
+                                list.length) %
+                              list.length;
+                      const nextTab = list[nextIdx];
+                      if (!nextTab) return;
+                      p.onSelectTab(nextTab.id);
+                      requestAnimationFrame(() => {
+                        tabsEl
+                          ?.querySelector<HTMLButtonElement>(
+                            `[data-tab-id="${CSS.escape(nextTab.id)}"] .rs-tab-btn`,
+                          )
+                          ?.focus();
+                      });
                     }}
                     onDblClick={(e) => {
                       e.stopPropagation();
@@ -872,7 +965,10 @@ export function RightSidebar(p: {
             return (
               <Show when={isMounted() && !!tab()}>
                 <section
+                  id={panelDomId(tabId)}
                   class="pane rs-pane"
+                  role={isActive() ? "tabpanel" : undefined}
+                  aria-labelledby={isActive() ? tabDomId(tabId) : undefined}
                   data-pane={tabId}
                   data-tab-pane={tab()?.kind}
                   data-tab-active={isActive() ? "true" : undefined}

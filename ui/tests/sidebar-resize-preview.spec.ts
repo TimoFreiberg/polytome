@@ -744,4 +744,33 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
     await p.keyboard.press("Escape");
     await expect(card).toHaveCount(0);
   });
+
+  test("left sidebar resizer supports keyboard ArrowLeft/ArrowRight resizing", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    const sidebar = p.locator("aside.sidebar");
+    const resizer = p.locator("[data-left-sidebar-resizer]");
+    await expect(resizer).toBeVisible();
+    await expect(resizer).toHaveAttribute("tabindex", "0");
+
+    const initialWidth = Math.round((await sidebar.boundingBox())!.width);
+    await resizer.focus();
+    await expect(resizer).toBeFocused();
+
+    await p.keyboard.press("ArrowRight");
+    const widerWidth = Math.round((await sidebar.boundingBox())!.width);
+    expect(widerWidth).toBeGreaterThan(initialWidth);
+
+    await p.keyboard.press("ArrowLeft");
+    await p.keyboard.press("ArrowLeft");
+    const narrowerWidth = Math.round((await sidebar.boundingBox())!.width);
+    expect(narrowerWidth).toBeLessThan(widerWidth);
+  });
 });

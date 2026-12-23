@@ -1281,6 +1281,14 @@ export function CommandPalette(props: CommandPaletteProps) {
             data-modal-primary
             data-palette-input
             type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-haspopup="listbox"
+            aria-expanded="true"
+            aria-controls="palette-listbox"
+            aria-activedescendant={
+              activeItem() ? `palette-opt-${activeItem()!.id}` : undefined
+            }
             aria-label="Search"
             placeholder={
               props.fetchFiles

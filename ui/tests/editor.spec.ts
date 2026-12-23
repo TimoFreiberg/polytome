@@ -418,7 +418,7 @@ test("D2: editable CM6, auto-pin, buffer persistence across tab/session switch, 
     await pickerInput.press("Enter");
     await page.locator("[data-composer]").click();
     await page.keyboard.type("draft one");
-    await page.getByRole("button", { name: /^New conversation in / }).click();
+    await page.getByRole("button", { name: /^New session in / }).click();
     await page.locator("[data-composer]").click();
     await page.keyboard.type("draft two");
 

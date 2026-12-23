@@ -1105,10 +1105,10 @@ test("H3 regression: dirty preview guard, reopenClosedTab index fidelity & previ
       "fs:src/h3-c.ts",
     ]);
 
-    // Another Cmd+Shift+T must NOT reopen the unmodified preview tab.
+    // Another Cmd+Shift+T restores the closed preview tab as well.
     await page.keyboard.press("Meta+Shift+KeyT");
-    await expect(page.locator(".rs-tab")).toHaveCount(3);
-    await expect(tabPreview).toHaveCount(0);
+    await expect(page.locator(".rs-tab")).toHaveCount(4);
+    await expect(tabPreview).toHaveCount(1);
 
     // 3. Narrow-but-not-collapsed resize clamps rendered splitWidth without horizontal overflow.
     const resizer = page.locator("[data-workbench-resizer]");

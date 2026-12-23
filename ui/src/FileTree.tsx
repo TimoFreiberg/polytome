@@ -642,7 +642,7 @@ export function FileTree(p: {
           </div>
           <Show when={watchPaused()}>
             <div class="watch-paused-notice" data-watch-paused-notice role="status">
-              <span class="muted">Watch paused</span>
+              <span class="muted">Auto-refresh paused</span>
               <button
                 type="button"
                 class="file-external-btn"

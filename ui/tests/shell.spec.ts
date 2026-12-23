@@ -123,7 +123,7 @@ test("switch session via fuzzy search and persist shortcut", async ({
   page: p,
 }) => {
   await p.keyboard.press("Meta+KeyK");
-  await p.getByRole("textbox", { name: "Search" }).fill("rcvy");
+  await p.getByRole("combobox", { name: "Search" }).fill("rcvy");
   await p.keyboard.press("Enter");
   await expect(p.locator(".session.chosen")).toContainText("Session recovery");
   await p.getByTitle("Settings").click();
@@ -851,7 +851,7 @@ test("unified topbar hides redundant search when sidebar is open and exposes Cop
   await p.keyboard.press("Meta+KeyK");
   const palette = p.locator("[data-command-palette]");
   await expect(palette).toBeVisible();
-  await palette.getByRole("textbox", { name: "Search" }).fill("Copy session ID");
+  await palette.getByRole("combobox", { name: "Search" }).fill("Copy session ID");
   const copyCmd = palette.locator('[data-command-id="copySessionId"]');
   await expect(copyCmd).toBeVisible();
   await p.keyboard.press("Enter");
@@ -1057,7 +1057,7 @@ test("draft sessions show compact Pencil icon and support inline rename via cont
   await expect(p.locator("aside.sidebar .session-cache")).toHaveCount(0);
 
   // Create a draft session via New conversation button on the project header.
-  await p.locator('[data-project-group] button[title^="New conversation"]').first().click();
+  await p.locator('[data-project-group] button[title^="New session"]').first().click();
   const draftRow = p.locator('aside.sidebar .session[data-session-id^="new:"]');
   await expect(draftRow).toBeVisible();
 

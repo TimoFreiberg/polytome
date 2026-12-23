@@ -393,7 +393,7 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await p.locator(".session", { hasText: "Clean Session" }).click();
   await expect(p.locator("[data-todo-bar]")).toHaveCount(0);
   await trigger.click();
-  await expect(p.locator("[data-overview-empty]")).toHaveText("Nothing attached yet");
+  await expect(p.locator("[data-overview-empty]")).toHaveText("Nothing in this session yet");
   await expect(p.locator("[data-overview-group]")).toHaveCount(0);
   await p.keyboard.press("Escape");
 

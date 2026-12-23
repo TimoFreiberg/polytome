@@ -8,6 +8,7 @@ import {
   onMount,
   Show,
 } from "solid-js";
+import { Portal } from "solid-js/web";
 import {
   Check,
   ChevronDown,
@@ -251,6 +252,75 @@ export function SessionFooter(p: {
   let compactTimer: number | undefined,
     clearTimer: number | undefined,
     popupInstanceSeq = 0;
+  let widePopEl: HTMLDivElement | undefined;
+  const [widePopPos, setWidePopPos] = createSignal<{
+    left: number;
+    bottom: number;
+    maxHeight: number;
+  }>({ left: 8, bottom: 56, maxHeight: 440 });
+
+  function isWidePopup(kind: SessionPopupKind): boolean {
+    return (
+      kind === "model" ||
+      kind === "goal" ||
+      kind === "settings" ||
+      kind === "advanced"
+    );
+  }
+
+  function getActivePopEl(): HTMLElement | null {
+    if (isWidePopup(popup()) && widePopEl?.isConnected) return widePopEl;
+    return rootEl?.querySelector<HTMLElement>(".foot-pop") ?? null;
+  }
+
+  function updateWidePopPos(kind = popup()) {
+    if (!isWidePopup(kind) || !rootEl) return;
+    const anchor = rootEl.getBoundingClientRect();
+    const pad = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const measuredW = widePopEl?.isConnected
+      ? widePopEl.getBoundingClientRect().width
+      : 0;
+    const width =
+      measuredW > 0 ? measuredW : Math.min(390, Math.max(220, vw - pad * 2));
+    const alignRight = kind === "settings" || kind === "advanced";
+    const rawLeft = alignRight ? anchor.right - width : anchor.left;
+    const left = Math.round(
+      Math.max(pad, Math.min(rawLeft, vw - width - pad)),
+    );
+    const bottom = Math.round(Math.max(pad, vh - anchor.top + 6));
+    const maxHeight = Math.round(
+      Math.max(160, Math.min(440, anchor.top - 14, Math.floor(vh * 0.68))),
+    );
+    setWidePopPos({ left, bottom, maxHeight });
+  }
+
+  createEffect(() => {
+    const kind = popup();
+    if (!isWidePopup(kind)) {
+      widePopEl = undefined;
+      return;
+    }
+    updateWidePopPos(kind);
+    const rafId = requestAnimationFrame(() => updateWidePopPos(kind));
+    const onReflow = () => updateWidePopPos(kind);
+    window.addEventListener("resize", onReflow);
+    window.addEventListener("scroll", onReflow, true);
+    onCleanup(() => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", onReflow);
+      window.removeEventListener("scroll", onReflow, true);
+    });
+  });
+
+  function widePopMount(): Element {
+    return (
+      rootEl?.closest(".shell") ??
+      document.querySelector(".shell") ??
+      document.body
+    );
+  }
 
   function focusComposer() {
     requestAnimationFrame(() => {
@@ -317,7 +387,7 @@ export function SessionFooter(p: {
   }
 
   function focusPopupInitial(next: SessionPopupKind) {
-    const popEl = rootEl?.querySelector<HTMLElement>(".foot-pop");
+    const popEl = getActivePopEl();
     if (!popEl) return;
     if (next === "goal") {
       goalArea?.focus();
@@ -395,7 +465,7 @@ export function SessionFooter(p: {
     });
     requestAnimationFrame(() => {
       if (popupInstanceSeq !== seq) return;
-      const popEl = rootEl?.querySelector(".foot-pop");
+      const popEl = getActivePopEl();
       if (
         popEl &&
         !popEl.contains(document.activeElement) &&
@@ -430,7 +500,12 @@ export function SessionFooter(p: {
     const onOutside = (e: PointerEvent) => {
       if (!popup()) return;
       if (e.target instanceof Element && e.target.closest(".pin")) return;
-      if (e.target instanceof Node && rootEl?.contains(e.target)) return;
+      if (
+        e.target instanceof Node &&
+        (rootEl?.contains(e.target) || widePopEl?.contains(e.target))
+      ) {
+        return;
+      }
       openPopup("");
     };
     const onKey = (e: KeyboardEvent) => {
@@ -446,7 +521,7 @@ export function SessionFooter(p: {
       // Allow global Meta/Ctrl app shortcuts (e.g. toggling another popup) through,
       // except Cmd/Ctrl+Enter inside Goal textarea.
       if ((e.metaKey || e.ctrlKey) && kind !== "goal") return;
-      const popEl = rootEl?.querySelector<HTMLElement>(".foot-pop");
+      const popEl = getActivePopEl();
       if (!popEl) return;
 
       if (kind === "facet" || kind === "permissions") {
@@ -912,23 +987,33 @@ export function SessionFooter(p: {
       </Show>
 
       <Show when={popup() === "model"}>
-        <div
-          ref={modelPopEl}
-          class="foot-pop left wide"
-          role="dialog"
-          aria-label="Switch model"
-          data-session-popup="model"
-        >
-          <div class="pop-head row">
-            <span class="fill">Model</span>
-            <button
-              type="button"
-              title="Close"
-              onClick={() => openPopup("", true)}
-            >
-              <X />
-            </button>
-          </div>
+        <Portal mount={widePopMount()}>
+          <div
+            ref={(el) => {
+              modelPopEl = el;
+              widePopEl = el;
+            }}
+            class="foot-pop left wide fixed"
+            role="dialog"
+            aria-label="Switch model"
+            data-session-popup="model"
+            style={{
+              left: `${widePopPos().left}px`,
+              bottom: `${widePopPos().bottom}px`,
+              "max-height": `${widePopPos().maxHeight}px`,
+            }}
+          >
+            <div class="pop-head row">
+              <span class="fill">Model</span>
+              <button
+                type="button"
+                title="Close"
+                aria-label="Close"
+                onClick={() => openPopup("", true)}
+              >
+                <X />
+              </button>
+            </div>
           <input
             ref={modelFilterEl}
             type="text"
@@ -1021,7 +1106,8 @@ export function SessionFooter(p: {
             </For>
           </div>
           <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
-        </div>
+          </div>
+        </Portal>
       </Show>
 
       <Show when={popup() === "permissions"}>
@@ -1072,33 +1158,43 @@ export function SessionFooter(p: {
       </Show>
 
       <Show when={popup() === "goal"}>
-        <div
-          class="foot-pop left wide"
-          role="dialog"
-          aria-label="Session goal"
-          data-session-popup="goal"
-        >
-          <div class="pop-head row">
-            <span class="fill">Session goal</span>
-            <Show when={h().current_goal}>
-              {(g) => (
-                <small class="muted">
-                  {g().lifecycle}
-                  {g().continuations_used !== undefined
-                    ? ` · ${g().continuations_used}/${g().continuations_max ?? "?"}`
-                    : ""}
-                  {g().queued_control ? ` · queued ${g().queued_control}` : ""}
-                </small>
-              )}
-            </Show>
-            <button
-              type="button"
-              title="Close"
-              onClick={() => openPopup("")}
-            >
-              <X />
-            </button>
-          </div>
+        <Portal mount={widePopMount()}>
+          <div
+            ref={(el) => {
+              widePopEl = el;
+            }}
+            class="foot-pop left wide fixed"
+            role="dialog"
+            aria-label="Session goal"
+            data-session-popup="goal"
+            style={{
+              left: `${widePopPos().left}px`,
+              bottom: `${widePopPos().bottom}px`,
+              "max-height": `${widePopPos().maxHeight}px`,
+            }}
+          >
+            <div class="pop-head row">
+              <span class="fill">Session goal</span>
+              <Show when={h().current_goal}>
+                {(g) => (
+                  <small class="muted">
+                    {g().lifecycle}
+                    {g().continuations_used !== undefined
+                      ? ` · ${g().continuations_used}/${g().continuations_max ?? "?"}`
+                      : ""}
+                    {g().queued_control ? ` · queued ${g().queued_control}` : ""}
+                  </small>
+                )}
+              </Show>
+              <button
+                type="button"
+                title="Close"
+                aria-label="Close"
+                onClick={() => openPopup("", true)}
+              >
+                <X />
+              </button>
+            </div>
           <textarea
             ref={goalArea}
             rows={5}
@@ -1166,7 +1262,8 @@ export function SessionFooter(p: {
             </button>
           </div>
           <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
-        </div>
+          </div>
+        </Portal>
       </Show>
 
       <Show when={popup() === "context"}>
@@ -1252,7 +1349,7 @@ export function SessionFooter(p: {
                 disabled={off()}
                 onClick={onCompactClick}
               >
-                {armedCompact() ? "Click again" : "Compact"}
+                {armedCompact() ? "Confirm compact" : "Compact"}
               </button>
               <button
                 type="button"
@@ -1261,7 +1358,7 @@ export function SessionFooter(p: {
                 disabled={off() || c().context_clear_disabled}
                 onClick={onClearClick}
               >
-                {armedClear() ? "Click again" : "Clear context"}
+                {armedClear() ? "Confirm clear" : "Clear context"}
               </button>
             </div>
           </div>
@@ -1270,33 +1367,43 @@ export function SessionFooter(p: {
       </Show>
 
       <Show when={popup() === "settings" || popup() === "advanced"}>
-        <div
-          class="foot-pop right wide scroll"
-          role="dialog"
-          aria-label="Session settings"
-          data-settings-popover
-        >
-          <Show
-            when={popup() === "advanced"}
-            fallback={
-              <>
-                <div class="pop-head row">
-                  <span class="fill">Session &amp; MCP</span>
-                  <button
-                    type="button"
-                    onClick={() => openPopup("advanced")}
-                  >
-                    Advanced
-                    <ChevronRight />
-                  </button>
-                  <button
-                    type="button"
-                    title="Close"
-                    onClick={() => openPopup("", true)}
-                  >
-                    <X />
-                  </button>
-                </div>
+        <Portal mount={widePopMount()}>
+          <div
+            ref={(el) => {
+              widePopEl = el;
+            }}
+            class="foot-pop right wide fixed scroll"
+            role="dialog"
+            aria-label="Session settings"
+            data-settings-popover
+            style={{
+              left: `${widePopPos().left}px`,
+              bottom: `${widePopPos().bottom}px`,
+              "max-height": `${widePopPos().maxHeight}px`,
+            }}
+          >
+            <Show
+              when={popup() === "advanced"}
+              fallback={
+                <>
+                  <div class="pop-head row">
+                    <span class="fill">Session &amp; MCP</span>
+                    <button
+                      type="button"
+                      onClick={() => openPopup("advanced")}
+                    >
+                      Advanced
+                      <ChevronRight />
+                    </button>
+                    <button
+                      type="button"
+                      title="Close"
+                      aria-label="Close"
+                      onClick={() => openPopup("", true)}
+                    >
+                      <X />
+                    </button>
+                  </div>
                 <div class="row">
                   <label class="fill">
                     <span class="sr-only">Title</span>
@@ -1387,7 +1494,7 @@ export function SessionFooter(p: {
                           <small class="muted">
                             · {s.enabled ? s.state : "disabled"}
                             {s.tool_count !== undefined
-                              ? ` · ${s.tool_count} tools`
+                              ? ` · ${s.tool_count} ${s.tool_count === 1 ? "tool" : "tools"}`
                               : ""}
                           </small>
                         </span>
@@ -1436,6 +1543,7 @@ export function SessionFooter(p: {
                           <input
                             class="fill"
                             type="text"
+                            aria-label="OAuth callback URL"
                             placeholder="callback URL"
                             value={cbs()[s.name] ?? ""}
                             onInput={(e) =>
@@ -1480,7 +1588,8 @@ export function SessionFooter(p: {
               <button
                 type="button"
                 title="Close"
-                onClick={() => openPopup("")}
+                aria-label="Close"
+                onClick={() => openPopup("", true)}
               >
                 <X />
               </button>
@@ -1671,7 +1780,8 @@ export function SessionFooter(p: {
           </Show>
           <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
           <Show when={out()}>{(m) => <pre class="muted">{m()}</pre>}</Show>
-        </div>
+          </div>
+        </Portal>
       </Show>
 
       <div class="compose-bar-left row">
@@ -1731,6 +1841,7 @@ export function SessionFooter(p: {
           }}
           data-popup-trigger="settings"
           title={`Open Session settings (${pretty(binding("mcpMenu"))})`}
+          aria-label="Session settings"
           onClick={() => togglePopup("settings")}
         >
           <SlidersHorizontal />
@@ -1768,6 +1879,11 @@ export function SessionFooter(p: {
           }}
           data-popup-trigger="context"
           title="Context window usage & compaction"
+          aria-label={
+            usageMetrics()
+              ? `Context window, ${usageMetrics()!.pctLeft}% left`
+              : "Context window"
+          }
           onClick={() => togglePopup("context")}
         >
           <ContextRingSvg pctUsed={usageMetrics()?.pctUsed ?? 0} />

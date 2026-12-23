@@ -133,6 +133,7 @@ async function setupComposerMock(page: Page) {
           archived_recent: [],
           slash_commands: [
             { canonical: "/goal", aliases: [], description: "Set session goal" },
+            { canonical: "/feedback", aliases: [], description: "Send feedback" },
           ],
           hosts: [],
         };
@@ -370,7 +371,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
 
     // Open the model popup from the embedded compose bar inside the floating composer.
     await floating.locator('[data-popup-trigger="model"]').click();
-    const modelPop = floating.locator('[data-session-popup="model"]');
+    const modelPop = page.locator('[data-session-popup="model"]');
     const effortSection = modelPop.locator("[data-effort-section]");
     await expect(modelPop).toBeVisible();
     await expect(effortSection).toBeVisible();
@@ -380,7 +381,7 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
       const fl = document.querySelector<HTMLElement>(
         '[data-floating-composer="true"]',
       )!;
-      const pop = fl.querySelector<HTMLElement>(
+      const pop = document.querySelector<HTMLElement>(
         '[data-session-popup="model"]',
       )!;
       const eff = pop.querySelector<HTMLElement>("[data-effort-section]")!;
@@ -589,5 +590,39 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
     expect(setModelCall?.model).toBe("anthropic/claude-4");
     expect(setModelCall?.reasoning_effort).toBe("high");
+  });
+
+  test("Composer exposes combobox ARIA (role, aria-multiline, aria-expanded, aria-controls, aria-activedescendant)", async ({
+    page,
+  }) => {
+    await setupComposerMock(page);
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await page.goto("/?pt_token=test");
+
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+    await expect(composer).toHaveAttribute("role", "combobox");
+    await expect(composer).toHaveAttribute("aria-multiline", "true");
+    await expect(composer).toHaveAttribute("aria-expanded", "false");
+
+    await composer.click();
+    await page.keyboard.type("/");
+
+    const listbox = page.locator('.suggestions[role="listbox"]');
+    await expect(listbox).toBeVisible();
+    const listboxId = await listbox.getAttribute("id");
+    expect(listboxId).toBeTruthy();
+
+    await expect(composer).toHaveAttribute("aria-expanded", "true");
+    await expect(composer).toHaveAttribute("aria-controls", listboxId!);
+
+    const firstOptId = await listbox.locator('[role="option"]').nth(0).getAttribute("id");
+    const secondOptId = await listbox.locator('[role="option"]').nth(1).getAttribute("id");
+    expect(firstOptId).toBeTruthy();
+    expect(secondOptId).toBeTruthy();
+    await expect(composer).toHaveAttribute("aria-activedescendant", firstOptId!);
+
+    await page.keyboard.press("ArrowDown");
+    await expect(composer).toHaveAttribute("aria-activedescendant", secondOptId!);
   });
 });

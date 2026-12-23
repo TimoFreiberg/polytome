@@ -1039,6 +1039,26 @@ export function Shell(p: {
     window.dispatchEvent(new CustomEvent("pt-resize-end"));
   }
 
+  function onLeftResizeKeyDown(e: KeyboardEvent) {
+    if (!shellEl || !sidebarEl) return;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    e.stopPropagation();
+    const currentWidth =
+      effectiveLeftSidebarWidth() ??
+      Math.round(sidebarEl.getBoundingClientRect().width);
+    const step = e.shiftKey ? 48 : 20;
+    const delta = e.key === "ArrowRight" ? step : -step;
+    const nextWidth = clampRenderedLeftSidebarWidth(
+      currentWidth + delta,
+      window.innerWidth,
+    );
+    setLeftSidebarWidth(nextWidth);
+    shellEl.style.setProperty("--left-sidebar-width", `${nextWidth}px`);
+    persist(LEFT_SIDEBAR_STORAGE_KEY, nextWidth);
+    window.dispatchEvent(new CustomEvent("pt-resize-end"));
+  }
+
   function hostState(host?: HostSummary) {
     return [host?.connection_state ?? "disconnected", host?.last_error]
       .filter(Boolean)
@@ -1451,7 +1471,7 @@ export function Shell(p: {
           note(
             "Stopping and archiving “" +
               (only?.title || "session") +
-              "”..." +
+              "”…" +
               restoredSuffix,
           );
         } else {
@@ -1462,7 +1482,7 @@ export function Shell(p: {
       } else {
         note(
           (stoppingCount > 0
-            ? "Stopping and archiving " + archivedCount + " sessions..."
+            ? "Stopping and archiving " + archivedCount + " sessions…"
             : "Archived " + stoppedCount + " sessions") + restoredSuffix,
         );
       }
@@ -1604,7 +1624,7 @@ export function Shell(p: {
       if (outcome === "restored") {
         clear();
       } else if (outcome === "stopping") {
-        note("Stopping and archiving “" + x.title + "”...");
+        note("Stopping and archiving “" + x.title + "”…");
         toastOwnerId = x.id;
         allow(x.id);
       } else {
@@ -3038,6 +3058,12 @@ export function Shell(p: {
         </div>
       </div>
       <Show when={side()}>
+        <div
+          class="sidebar-scrim"
+          data-sidebar-scrim
+          aria-hidden="true"
+          onClick={() => toggle(false)}
+        />
         <aside ref={sidebarEl} class="sidebar">
           <div class="sidebar-drag" data-tauri-drag-region />
           <button onClick={() => act("newSession")}>
@@ -3268,6 +3294,17 @@ export function Shell(p: {
           <div class="fill scroll" onScroll={() => dismissHoverPreview()}>
             <Show
               when={
+                c.sessions().length === 0 &&
+                !activityViewActive() &&
+                activityFilter() === "all"
+              }
+            >
+              <p class="sidebar-empty muted" data-sidebar-empty>
+                No sessions yet
+              </p>
+            </Show>
+            <Show
+              when={
                 (activityViewActive() || activityFilter() !== "all") &&
                 filteredGroups().length === 0
               }
@@ -3375,8 +3412,8 @@ export function Shell(p: {
                           class="project-add"
                           data-project-new
                           disabled={offline()}
-                          title={offline() ? detail() : "New conversation in " + projectLabel()}
-                          aria-label={"New conversation in " + projectLabel()}
+                          title={offline() ? detail() : "New session in " + projectLabel()}
+                          aria-label={"New session in " + projectLabel()}
                           onClick={(e) => {
                             e.stopPropagation();
                             const dest = destinationFromSession(firstSession());
@@ -3621,11 +3658,19 @@ export function Shell(p: {
         <div
           class="sidebar-resize"
           role="separator"
+          tabIndex={0}
           aria-orientation="vertical"
           aria-label="Resize left sidebar"
+          aria-valuemin={LEFT_SIDEBAR_MIN}
+          aria-valuemax={clampRenderedLeftSidebarWidth(
+            LEFT_SIDEBAR_MAX,
+            viewportWidth(),
+          )}
+          aria-valuenow={Math.round(effectiveLeftSidebarWidth() ?? 235)}
           data-left-sidebar-resizer
           classList={{ dragging: draggingLeftResize() }}
           onPointerDown={startLeftResize}
+          onKeyDown={onLeftResizeKeyDown}
           onDblClick={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -3685,7 +3730,7 @@ export function Shell(p: {
               {(x) => (
                 <button class="danger" onClick={() => archive(x())}>
                   Stop &amp; archive
-                  {binding("archive") ? `　${pretty(binding("archive"))}` : ""}
+                  {binding("archive") ? ` ${pretty(binding("archive"))}` : ""}
                 </button>
               )}
             </Show>
@@ -3702,7 +3747,7 @@ export function Shell(p: {
             <Show when={undo()}>
               <button onClick={() => restore(undo())}>Undo</button>
             </Show>
-            <button title="Dismiss" onClick={clear}>
+            <button type="button" title="Dismiss" aria-label="Dismiss" onClick={clear}>
               <X />
             </button>
           </div>
@@ -4543,7 +4588,7 @@ export function Shell(p: {
                   </div>
                 </Show>
                 <Show when={historicalMatches().length > 0 || !!historyNote()}>
-                  <h3 class="modal-section">Stopped history</h3>
+                  <h3 class="modal-section">Past sessions</h3>
                 </Show>
                 <For each={historicalMatches()}>
                   {(entry, i) => (

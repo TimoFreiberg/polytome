@@ -1648,7 +1648,11 @@ function Artifact(
             type="button"
             class="artifact-refresh-btn"
             data-artifact-refresh
-            title="Refresh artifact from disk"
+            title={
+              attachedSurface()
+                ? "Refresh surface"
+                : "Refresh artifact from disk"
+            }
             onClick={() => void refetch()}
           >
             <RefreshCw />
@@ -2774,7 +2778,7 @@ function FileViewer(
           <Show when={!isMissingFile() && loadedData()}>
             {(res) => (
               <span class="file-meta muted">
-                {lineCount()} lines · {formatFileSize(res().size)}
+                {lineCount()} {lineCount() === 1 ? "line" : "lines"} · {formatFileSize(res().size)}
               </span>
             )}
           </Show>
@@ -3030,7 +3034,7 @@ function FileViewer(
       </Show>
       <Show when={!isMissingFile() && watchPaused()}>
         <div class="watch-paused-notice" data-watch-paused-notice role="status">
-          <span class="muted">Watch paused</span>
+          <span class="muted">Auto-refresh paused</span>
           <button
             type="button"
             class="file-external-btn"

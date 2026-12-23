@@ -31,8 +31,10 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
   await expect(palette).toBeVisible();
   await expect(p.getByRole("dialog", { name: "Command palette" })).toBeVisible();
 
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await expect(input).toBeFocused();
+  await expect(input).toHaveAttribute("aria-controls", "palette-listbox");
+  await expect(input).toHaveAttribute("aria-expanded", "true");
 
   const sessionsSection = palette.locator('[data-palette-section="sessions"]');
   const actionsSection = palette.locator('[data-palette-section="actions"]');
@@ -105,11 +107,13 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
   await expect(
     palette.locator(`[data-palette-item="${firstId}"]`),
   ).toHaveAttribute("data-kbd-focus", "true");
+  await expect(input).toHaveAttribute("aria-activedescendant", `palette-opt-${firstId}`);
 
   await p.keyboard.press("ArrowDown");
   await expect(
     palette.locator(`[data-palette-item="${secondId}"]`),
   ).toHaveAttribute("data-kbd-focus", "true");
+  await expect(input).toHaveAttribute("aria-activedescendant", `palette-opt-${secondId}`);
 
   await p.keyboard.press("Control+p");
   await expect(
@@ -192,7 +196,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
     const palette = p.locator("[data-command-palette]");
     await expect(palette).toBeVisible();
 
-    const input = palette.getByRole("textbox", { name: "Search" });
+    const input = palette.getByRole("combobox", { name: "Search" });
     await input.fill("Toggle sidebar");
     await expect(
       palette.locator('[data-command-id="toggleSidebar"]'),
@@ -214,7 +218,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
     const palette = p.locator("[data-command-palette]");
     await expect(palette).toBeVisible();
 
-    const input = palette.getByRole("textbox", { name: "Search" });
+    const input = palette.getByRole("combobox", { name: "Search" });
     const list = palette.locator("#palette-listbox");
 
     // Wrap to the last result so the list scrolls down.
@@ -251,7 +255,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
     const palette = p.locator("[data-command-palette]");
     await expect(palette).toBeVisible();
 
-    const input = palette.getByRole("textbox", { name: "Search" });
+    const input = palette.getByRole("combobox", { name: "Search" });
     await expect(input).toBeFocused();
 
     const firstId = await palette
@@ -307,7 +311,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
     const palette = p.locator("[data-command-palette]");
     await expect(palette).toBeVisible();
 
-    const input = palette.getByRole("textbox", { name: "Search" });
+    const input = palette.getByRole("combobox", { name: "Search" });
     const closeBtn = palette.getByRole("button", { name: "Close" });
     await expect(input).toBeFocused();
 
@@ -528,7 +532,7 @@ test("N1 regression: failed fetchHistory surfaces inspectable error notice while
   ).toBeVisible();
 
   // Switching to another live session via the palette still works.
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("Beta live");
   const betaRow = sessionsSection.locator(".palette-item", {
     hasText: "Beta live session",
@@ -639,7 +643,7 @@ test("N1 regression: delayed historical sessions preserve explicitly selected ac
   const palette = p.locator("[data-command-palette]");
   await expect(palette).toBeVisible();
 
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("archive");
 
   // Wait for the debounced historical search RPC to be in flight.
@@ -753,7 +757,7 @@ test("N1 regression: ArrowDown after programmatic focus on a result button retur
   const palette = p.locator("[data-command-palette]");
   await expect(palette).toBeVisible();
 
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("archive");
 
   const actionsSection = palette.locator('[data-palette-section="actions"]');
@@ -859,7 +863,7 @@ test("N1 regression: hovering another action after programmatic focus on a resul
   const palette = p.locator("[data-command-palette]");
   await expect(palette).toBeVisible();
 
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("archive");
   await archiveHistorySettled;
 
@@ -1012,7 +1016,7 @@ test("N2: Files section disambiguates workspaces, ranks recently opened first, a
   await expect(filesSection).toBeVisible();
 
   // Search duplicate filename "notes.md": root and workspace copies are clearly disambiguated.
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("notes.md");
   const rootNotes = filesSection.locator('[data-file-path="notes.md"]');
   const wsANotes = filesSection.locator('[data-file-path=".workspaces/a/notes.md"]');
@@ -2093,7 +2097,7 @@ test("H6: CommandPalette shows Searching… while FTS5 search is in flight and h
   const palette = p.locator("[data-command-palette]");
   await expect(palette).toBeVisible();
 
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("zirconium");
 
   // While debouncing and in flight, show "Searching…" instead of false empty state.
@@ -2159,7 +2163,7 @@ test("H6: repeated Enter on focused palette option button or input prevents nati
   const palette = p.locator("[data-command-palette]");
   await expect(palette).toBeVisible();
 
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("Toggle sidebar");
   const toggleBtn = palette.locator('[data-command-id="toggleSidebar"]');
   await expect(toggleBtn).toBeVisible();
@@ -2477,7 +2481,7 @@ test("H6: palette shows [data-palette-searching] alongside matching local sessio
   const palette = p.locator("[data-command-palette]");
   await expect(palette).toBeVisible();
 
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("Alpha");
 
   // Local session match is visible immediately, AND searching indicator renders alongside it.
@@ -2567,7 +2571,7 @@ test("H6: [data-palette-searching] stays visible outside overflowing 20-match lo
     const palette = p.locator("[data-command-palette]");
     await expect(palette).toBeVisible();
 
-    const input = palette.getByRole("textbox", { name: "Search" });
+    const input = palette.getByRole("combobox", { name: "Search" });
     await input.fill("OverflowMatch");
 
     // Verify all 20 local matches render and the scrolling list overflows.
@@ -2729,7 +2733,7 @@ test("Command Palette polish: leading icons, match highlights across all section
   ).toBeVisible();
 
   // Typing "term" highlights matches with <mark class="palette-match"> across sessions, files, and actions.
-  const input = palette.getByRole("textbox", { name: "Search" });
+  const input = palette.getByRole("combobox", { name: "Search" });
   await input.fill("term");
 
   await expect(

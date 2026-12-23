@@ -279,7 +279,7 @@ test.describe("N3 local SQLite FTS5 cross-session search", () => {
       await p.keyboard.press("Meta+KeyK");
       const palette = p.locator("[data-command-palette]");
       await expect(palette).toBeVisible();
-      const input = palette.getByRole("textbox", { name: "Search" });
+      const input = palette.getByRole("combobox", { name: "Search" });
       await input.fill("cobalt_quantum_telemetry");
 
       // Text section surfaces the hit from Beta's saved log.jsonl.

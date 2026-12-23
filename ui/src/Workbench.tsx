@@ -141,6 +141,9 @@ export function Workbench(p: {
   const [closedTabs, setClosedTabs] = createSignal<WorkbenchTabState[]>(
     initial.closed_tabs ?? [],
   );
+  const [pulsedTabId, setPulsedTabId] = createSignal<string | null>(null);
+  let pulseTimer: number | undefined;
+  onCleanup(() => clearTimeout(pulseTimer));
   const [activeTabId, setActiveTabId] = createSignal<string | null>(
     initial.active_tab_id ?? null,
   );
@@ -343,7 +346,7 @@ export function Workbench(p: {
 
   const unregisterTerminalExit = registerWorkbenchTerminalExitHandler(
     sessionId,
-    () => forceCloseTab(TERMINAL_PANE.id, { wasDirty: false }),
+    () => forceCloseTab(TERMINAL_PANE.id),
   );
   onCleanup(unregisterTerminalExit);
 
@@ -573,26 +576,23 @@ export function Workbench(p: {
     flushPersistNow();
   }
 
-  function forceCloseTab(tabId: string, opts?: { wasDirty?: boolean }) {
+  function forceCloseTab(tabId: string) {
     const cur = tabs();
     const idx = cur.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
     const closing = cur[idx];
-    const wasDirty = opts?.wasDirty ?? isTabDirty(sessionId, tabId);
-    if (!closing.preview || wasDirty) {
-      const closedEntry: WorkbenchTabState = {
-        id: closing.id,
-        kind: closing.kind,
-        title: closing.title,
-        scroll_top: scrollTops.get(closing.id) ?? closing.scroll_top ?? 0,
-        closed_index: idx,
-      };
-      const nextClosed = [
-        ...closedTabs().filter((t) => t.id !== closing.id),
-        closedEntry,
-      ].slice(-MAX_CLOSED_TABS);
-      setClosedTabs(nextClosed);
-    }
+    const closedEntry: WorkbenchTabState = {
+      id: closing.id,
+      kind: closing.kind,
+      title: closing.title,
+      scroll_top: scrollTops.get(closing.id) ?? closing.scroll_top ?? 0,
+      closed_index: idx,
+    };
+    const nextClosed = [
+      ...closedTabs().filter((t) => t.id !== closing.id),
+      closedEntry,
+    ].slice(-MAX_CLOSED_TABS);
+    setClosedTabs(nextClosed);
     const next = cur.filter((t) => t.id !== tabId);
     setTabs(next);
     if (next.length === 0) {
@@ -620,7 +620,7 @@ export function Workbench(p: {
       if (!nextTab) continue;
       if (!isTabDirty(sessionId, nextId)) {
         clearFileBuffer(sessionId, nextId);
-        forceCloseTab(nextId, { wasDirty: false });
+        forceCloseTab(nextId);
         continue;
       }
       setActiveTabId(nextTab.id);
@@ -641,7 +641,7 @@ export function Workbench(p: {
     pendingCloseQueue = pendingCloseQueue.filter((id) => id !== tabId);
     if (pendingCloseTab()?.id === tabId) setPendingCloseTab(null);
     clearFileBuffer(sessionId, tabId);
-    forceCloseTab(tabId, { wasDirty: false });
+    forceCloseTab(tabId);
   }
 
   function closeActiveTab(): boolean {
@@ -668,15 +668,13 @@ export function Workbench(p: {
       }
       cleanIds.add(tab.id);
       clearFileBuffer(sessionId, tab.id);
-      if (!tab.preview) {
-        newlyClosed.push({
-          id: tab.id,
-          kind: tab.kind,
-          title: tab.title,
-          scroll_top: scrollTops.get(tab.id) ?? tab.scroll_top ?? 0,
-          closed_index: idx,
-        });
-      }
+      newlyClosed.push({
+        id: tab.id,
+        kind: tab.kind,
+        title: tab.title,
+        scroll_top: scrollTops.get(tab.id) ?? tab.scroll_top ?? 0,
+        closed_index: idx,
+      });
     });
 
     if (cleanIds.size > 0) {
@@ -756,7 +754,7 @@ export function Workbench(p: {
         return;
       }
       if (outcome === "saved" && !isTabDirty(sessionId, tabId)) {
-        forceCloseTab(tabId, { wasDirty: true });
+        forceCloseTab(tabId);
         advancePendingCloseQueue();
       } else {
         pendingCloseQueue = [];
@@ -770,7 +768,7 @@ export function Workbench(p: {
   function confirmDiscardClose(tabId: string) {
     clearFileBuffer(sessionId, tabId);
     setPendingCloseTab(null);
-    forceCloseTab(tabId, { wasDirty: true });
+    forceCloseTab(tabId);
     advancePendingCloseQueue();
   }
 
@@ -835,6 +833,11 @@ export function Workbench(p: {
     nextTabs.splice(insertAt, 0, restored);
     setTabs(nextTabs);
     setActiveTabId(restored.id);
+    clearTimeout(pulseTimer);
+    setPulsedTabId(restored.id);
+    pulseTimer = window.setTimeout(() => {
+      setPulsedTabId((cur) => (cur === restored.id ? null : cur));
+    }, 700);
     if (restored.id.startsWith("fs:")) {
       p.onRecentFile?.(restored.id.slice(3));
     }
@@ -1461,6 +1464,7 @@ export function Workbench(p: {
         <RightSidebar
           tabs={tabs()}
           activeTabId={activeTabId()}
+          pulsedTabId={pulsedTabId()}
           layout={effectiveLayout()}
           narrow={narrow()}
           availablePanes={availablePanes()}

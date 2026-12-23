@@ -1218,7 +1218,7 @@ test("long shell summary clamps to one line with full hover tooltip, chip previe
   await ctxPop.getByLabel("Compact instructions").fill("Keep architecture decisions");
   const compactBtn = ctxPop.locator("[data-compact-btn]");
   await compactBtn.click();
-  await expect(compactBtn).toHaveText("Click again");
+  await expect(compactBtn).toHaveText("Confirm compact");
   await compactBtn.click();
   expect(
     calls.some(
@@ -5501,7 +5501,7 @@ test("REQ-027: chrome bar keeps sidebar toggle, session history and quick naviga
   await quick.click();
   const palette = p.getByRole("dialog");
   await expect(palette).toBeVisible();
-  await expect(palette.getByRole("textbox", { name: "Search" })).toBeVisible();
+  await expect(palette.getByRole("combobox", { name: "Search" })).toBeVisible();
   await p.keyboard.press("Escape");
   await expect(palette).toHaveCount(0);
 

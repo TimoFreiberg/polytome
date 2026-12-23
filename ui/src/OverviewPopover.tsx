@@ -302,7 +302,7 @@ export function OverviewPopover(p: {
           </button>
         </div>
 
-        <Show when={!isEmpty()} fallback={<p class="overview-empty muted" data-overview-empty>Nothing attached yet</p>}>
+        <Show when={!isEmpty()} fallback={<p class="overview-empty muted" data-overview-empty>Nothing in this session yet</p>}>
           <div class="overview-body scroll">
             <Show when={activePlan()}>
               {(plan) => {

@@ -105,7 +105,7 @@ test.describe("FR #25: Cmd+W closes active tab or transcript", () => {
     await p.keyboard.press("Meta+KeyK");
     const palette = p.locator("[data-command-palette]");
     await expect(palette).toBeVisible();
-    await palette.getByRole("textbox", { name: "Search" }).fill("Close tab");
+    await palette.getByRole("combobox", { name: "Search" }).fill("Close tab");
     const closeRow = palette.locator('[data-command-id="closeTab"]');
     await expect(closeRow).toBeVisible();
     await expect(closeRow.locator("kbd")).toHaveText(expectedGlyph);
@@ -292,5 +292,70 @@ test.describe("FR #25: Cmd+W closes active tab or transcript", () => {
         (r) => r.type === "archive_session" || r.type === "stop_session",
       ),
     ).toHaveLength(0);
+  });
+
+  test("RightSidebar tablist roving tabIndex, ArrowLeft/ArrowRight nav, active tabpanel, and preview tab Cmd+Shift+T restore with pulse", async ({
+    page: p,
+  }) => {
+    p.on("pageerror", (err) => {
+      throw err;
+    });
+    await p.setViewportSize({ width: 1340, height: 870 });
+    await p.goto("/?demo");
+    await expect(p.locator(".operator")).toContainText("startup");
+
+    // Open two pinned tabs and one preview tab.
+    await p.locator("[data-toggle-drawer]").click();
+    await p.locator('[data-rs-action="files"]').click();
+    await p.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: "README.md", pin: true } }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("pt-open-file", { detail: { rel_path: "preview-note.md" } }),
+      );
+    });
+
+    // role="tablist" must ONLY be on .rs-tabs (not .rs-tabbar).
+    await expect(p.locator(".rs-tabbar")).not.toHaveAttribute("role", "tablist");
+    const tablist = p.locator('.rs-tabs[role="tablist"]');
+    await expect(tablist).toHaveCount(1);
+
+    // Only one active tabpanel at a time.
+    await expect(p.locator('[role="tabpanel"]')).toHaveCount(1);
+
+    const tabs = tablist.locator('[role="tab"]');
+    await expect(tabs).toHaveCount(3);
+
+    // Active tab (index 2, preview) has tabIndex=0; inactive tabs have tabIndex=-1.
+    await expect(tabs.nth(0)).toHaveAttribute("tabindex", "-1");
+    await expect(tabs.nth(1)).toHaveAttribute("tabindex", "-1");
+    await expect(tabs.nth(2)).toHaveAttribute("tabindex", "0");
+
+    // Focus active tab and navigate with ArrowLeft / ArrowRight.
+    await tabs.nth(2).focus();
+    await p.keyboard.press("ArrowLeft");
+    await expect(tabs.nth(1)).toHaveAttribute("aria-selected", "true");
+    await expect(tabs.nth(1)).toHaveAttribute("tabindex", "0");
+    await expect(tabs.nth(2)).toHaveAttribute("tabindex", "-1");
+    await expect(tabs.nth(1)).toBeFocused();
+
+    await p.keyboard.press("ArrowRight");
+    await expect(tabs.nth(2)).toHaveAttribute("aria-selected", "true");
+    await expect(tabs.nth(2)).toBeFocused();
+
+    // Close preview tab and restore it via Cmd+Shift+T (or Ctrl+Shift+T) with a visual pulse.
+    const previewTab = p.locator('[data-tab-id="fs:preview-note.md"]');
+    await expect(previewTab).toHaveAttribute("data-preview", "true");
+    await p.locator('[data-tab-close="fs:preview-note.md"]').click();
+    await expect(previewTab).toHaveCount(0);
+
+    const ua = await p.evaluate(() => navigator.platform || navigator.userAgent);
+    const reopenChord = isMacUserAgent(ua) ? "Meta+Shift+KeyT" : "Control+Shift+KeyT";
+    await p.keyboard.press(reopenChord);
+
+    await expect(previewTab).toHaveCount(1);
+    await expect(previewTab).toHaveAttribute("data-restored", "true");
+    await expect(previewTab).toHaveClass(/rs-tab-restored/);
   });
 });

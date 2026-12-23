@@ -1444,7 +1444,8 @@ export function RetainedDiffPreviewView(p: { preview: DiffPreviewSummary }) {
       </pre>
       <Show when={p.preview.omitted_line_count > 0}>
         <p class="muted retained-diff-omitted">
-          … {p.preview.omitted_line_count} more lines omitted
+          … {p.preview.omitted_line_count} more{" "}
+          {p.preview.omitted_line_count === 1 ? "line" : "lines"} omitted
         </p>
       </Show>
     </div>
@@ -2436,7 +2437,8 @@ function TurnEditsCard(p: {
                             </pre>
                             <Show when={preview.omitted_line_count > 0}>
                               <p class="muted retained-diff-omitted">
-                                … {preview.omitted_line_count} more lines omitted
+                                … {preview.omitted_line_count} more{" "}
+                                {preview.omitted_line_count === 1 ? "line" : "lines"} omitted
                               </p>
                             </Show>
                           </div>
