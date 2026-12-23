@@ -19,7 +19,50 @@ use crate::core::Inner;
 const FILE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'";
 const PLUGIN_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'";
 
-const BASE_STYLE: &str = "html,body{margin:0;padding:18px;background:#fcfaf5;color:#302f2a;font-family:system-ui,-apple-system,sans-serif;line-height:1.5}pre{white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}h1,h2,h3{line-height:1.25}code{background:#eceae3;padding:1px 4px;border-radius:4px}.image-wrap{display:flex;justify-content:center}img{max-width:100%;height:auto}";
+const BASE_STYLE: &str = "html,body{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:system-ui,-apple-system,sans-serif;line-height:1.5}a{color:var(--link)}pre{white-space:pre-wrap;word-break:break-word;margin:0;padding:12px;background:var(--card);border:1px solid var(--card-border);border-radius:8px;color:var(--foreground);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}h1,h2,h3{line-height:1.25;color:var(--foreground)}code{background:var(--card);color:var(--code-foreground);padding:1px 4px;border-radius:4px}pre code{background:transparent;color:inherit;padding:0;border-radius:0}hr{border:0;border-top:1px solid var(--border)}.image-wrap{display:flex;justify-content:center}img{max-width:100%;height:auto}";
+
+const THEME_VARS_STYLE: &str = ":root{color-scheme:dark;--background:#0e0f12;--content:#0e0f12;--card:#1b1c21;--sidebar:#141519;--card-border:#34363d;--border:#34363d;--foreground:#dcdcdc;--muted-foreground:#969696;--placeholder:#7c7c82;--code-foreground:#ff8cb4;--primary:#78c8ff;--primary-foreground:#0e0f12;--secondary:#26282f;--secondary-foreground:#dcdcdc;--accent:#78c8ff;--link:#64b4ff;--success:#50dc50;--warning:#ffb432;--error:#ff6464;--chart-1:#78c8ff;--chart-2:#50dc50;--chart-3:#ffb432;--chart-4:#c8a0ff;--chart-5:#50c8dc;--chart-6:#ff8cb4}:root.light{color-scheme:light;--background:#ffffff;--content:#ffffff;--card:#eeeeee;--sidebar:#f5f5f7;--card-border:#d0d0d6;--border:#d0d0d6;--foreground:#1e1e1e;--muted-foreground:#6e6e73;--placeholder:#787878;--code-foreground:#820050;--primary:#0064dc;--primary-foreground:#ffffff;--secondary:#e1e1e5;--secondary-foreground:#1e1e1e;--accent:#0064dc;--link:#0050c8;--success:#008200;--warning:#b45a00;--error:#b40000;--chart-1:#0064dc;--chart-2:#008200;--chart-3:#b45a00;--chart-4:#8246c8;--chart-5:#0082b4;--chart-6:#820050}";
+
+const THEME_BRIDGE_SCRIPT_TEMPLATE: &str = r##"(function(){
+  var nonce=__NONCE__;
+  var lastSig=null;
+  var root=document.documentElement;
+  function applyTheme(variant,vars){
+    var isLight=variant==="light";
+    var applied={};
+    if (vars && typeof vars==="object") {
+      var keys=Object.keys(vars);
+      for (var i=0;i<keys.length;i++) {
+        var k=keys[i];
+        var v=vars[k];
+        if (typeof k==="string" && /^--[a-z0-9-]+$/i.test(k) && typeof v==="string") {
+          root.style.setProperty(k,v);
+          applied[k]=v;
+        }
+      }
+    }
+    root.classList.toggle("light",isLight);
+    root.style.colorScheme=isLight?"light":"dark";
+    var sig=JSON.stringify({v:isLight?"light":"dark",vars:applied});
+    if (sig!==lastSig) {
+      lastSig=sig;
+      var detail={variant:isLight?"light":"dark",light:isLight,vars:applied};
+      try {
+        root.dispatchEvent(new CustomEvent("themechange",{bubbles:true,detail:detail}));
+      } catch (e) {}
+    }
+  }
+  window.addEventListener("message",function(ev){
+    var d=ev.data;
+    if (!d || typeof d!=="object" || d.frame_nonce!==nonce) return;
+    if (d.kind==="pt_theme") {
+      applyTheme(d.variant,d.vars);
+    }
+  });
+  try {
+    window.parent.postMessage({kind:"pt_sandbox_ready",frame_nonce:nonce},"*");
+  } catch (e) {}
+})();"##;
 
 const POINT_SCRIPT_TEMPLATE: &str = r##"(function(){
   var nonce=__NONCE__;
@@ -256,11 +299,7 @@ async fn serve_file(
         let body = match layout {
             FileLayout::Html => {
                 let html = String::from_utf8_lossy(&bytes).into_owned();
-                if state.enable_pointing_overlay {
-                    inject_pointing_script(&html, &state.frame_nonce)
-                } else {
-                    html
-                }
+                decorate_html(&html, state.enable_pointing_overlay, &state.frame_nonce)
             }
             FileLayout::Markdown | FileLayout::Text | FileLayout::Image { .. } => {
                 render_wrapper_html(
@@ -294,12 +333,7 @@ async fn serve_file(
             let mime = mime_for_path(&resolved);
             let bytes = if mime.starts_with("text/html") {
                 let html = String::from_utf8_lossy(&bytes).into_owned();
-                let html = if state.enable_pointing_overlay {
-                    inject_pointing_script(&html, &state.frame_nonce)
-                } else {
-                    html
-                };
-                html.into_bytes()
+                decorate_html(&html, state.enable_pointing_overlay, &state.frame_nonce).into_bytes()
             } else {
                 bytes
             };
@@ -461,11 +495,7 @@ async fn serve_plugin(
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             if content_type.to_ascii_lowercase().starts_with("text/html") {
                 let html = String::from_utf8_lossy(&response.body).into_owned();
-                let html = if state.enable_pointing_overlay {
-                    inject_pointing_script(&html, &state.frame_nonce)
-                } else {
-                    html
-                };
+                let html = decorate_html(&html, state.enable_pointing_overlay, &state.frame_nonce);
                 html_response(status, html, false, PLUGIN_CSP)
             } else {
                 build_response(status, &content_type, response.body, PLUGIN_CSP)
@@ -618,11 +648,69 @@ fn render_wrapper_html(layout: FileLayout, bytes: &[u8], overlay: bool, nonce: &
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{BASE_STYLE}</style></head><body>{body}</body></html>"
     );
+    decorate_html(&html, overlay, nonce)
+}
+
+fn decorate_html(html: &str, overlay: bool, nonce: &str) -> String {
+    let themed = inject_theme_bridge(html, nonce);
     if overlay {
-        inject_pointing_script(&html, nonce)
+        inject_pointing_script(&themed, nonce)
     } else {
-        html
+        themed
     }
+}
+
+fn find_open_tag_end(lower: &str, tag: &str) -> Option<usize> {
+    let needle = format!("<{tag}");
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(&needle) {
+        let start = offset + rel;
+        let after = start + needle.len();
+        let boundary_ok = bytes
+            .get(after)
+            .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace());
+        if boundary_ok {
+            if let Some(close_rel) = lower[after..].find('>') {
+                return Some(after + close_rel + 1);
+            }
+            return None;
+        }
+        offset = after;
+    }
+    None
+}
+
+fn inject_theme_bridge(html: &str, nonce: &str) -> String {
+    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
+    let head_payload = format!(
+        "<style id=\"__pt_theme_vars\">{THEME_VARS_STYLE}</style><script id=\"__pt_theme_bridge\">{}</script>",
+        THEME_BRIDGE_SCRIPT_TEMPLATE.replace("__NONCE__", &nonce_json)
+    );
+    let lower = html.to_ascii_lowercase();
+    if let Some(index) = find_open_tag_end(&lower, "head") {
+        let mut out = String::with_capacity(html.len() + head_payload.len());
+        out.push_str(&html[..index]);
+        out.push_str(&head_payload);
+        out.push_str(&html[index..]);
+        return out;
+    }
+    let wrapped = format!("<head>{head_payload}</head>");
+    if let Some(index) = find_open_tag_end(&lower, "html") {
+        let mut out = String::with_capacity(html.len() + wrapped.len());
+        out.push_str(&html[..index]);
+        out.push_str(&wrapped);
+        out.push_str(&html[index..]);
+        return out;
+    }
+    if let Some(index) = find_open_tag_end(&lower, "!doctype") {
+        let mut out = String::with_capacity(html.len() + head_payload.len());
+        out.push_str(&html[..index]);
+        out.push_str(&head_payload);
+        out.push_str(&html[index..]);
+        return out;
+    }
+    format!("{head_payload}{html}")
 }
 
 fn inject_pointing_script(html: &str, nonce: &str) -> String {
@@ -1155,5 +1243,89 @@ mod tests {
         assert_security_headers(unknown.headers());
 
         handle.abort();
+    }
+
+    #[test]
+    fn base_style_is_theme_aware_and_theme_vars_cover_generative_ui_tokens() {
+        assert!(!BASE_STYLE.contains("#fcfaf5"));
+        assert!(!BASE_STYLE.contains("#302f2a"));
+        assert!(!BASE_STYLE.contains("#eceae3"));
+        assert!(BASE_STYLE.contains("var(--background)"));
+        assert!(BASE_STYLE.contains("var(--foreground)"));
+        assert!(BASE_STYLE.contains("var(--card)"));
+        assert!(BASE_STYLE.contains("var(--card-border)"));
+        assert!(BASE_STYLE.contains("var(--code-foreground)"));
+
+        let required_vars = [
+            "--background",
+            "--content",
+            "--card",
+            "--sidebar",
+            "--card-border",
+            "--border",
+            "--foreground",
+            "--muted-foreground",
+            "--placeholder",
+            "--code-foreground",
+            "--primary",
+            "--primary-foreground",
+            "--secondary",
+            "--secondary-foreground",
+            "--accent",
+            "--link",
+            "--success",
+            "--warning",
+            "--error",
+            "--chart-1",
+            "--chart-2",
+            "--chart-3",
+            "--chart-4",
+            "--chart-5",
+            "--chart-6",
+        ];
+        let (dark_block, light_block) = THEME_VARS_STYLE
+            .split_once(":root.light{")
+            .expect("theme vars style must define :root and :root.light");
+        for var in required_vars {
+            assert!(dark_block.contains(var), "missing {var} in dark :root");
+            assert!(light_block.contains(var), "missing {var} in :root.light");
+        }
+    }
+
+    #[test]
+    fn inject_theme_bridge_places_vars_and_nonce_script_across_html_shapes() {
+        let with_head = "<!doctype html><html><head><style>body{background:var(--background)}</style></head><body><header>Hi</header></body></html>";
+        let out = inject_theme_bridge(with_head, "nonce-123");
+        let style_pos = out.find("id=\"__pt_theme_vars\"").expect("theme vars style");
+        let script_pos = out.find("id=\"__pt_theme_bridge\"").expect("theme bridge script");
+        let author_style_pos = out.find("body{background:var(--background)}").expect("author style");
+        assert!(style_pos < script_pos && script_pos < author_style_pos);
+        assert!(out.contains("\"nonce-123\""));
+        assert!(out.contains("pt_theme"));
+        assert!(out.contains("classList.toggle(\"light\""));
+        assert!(out.contains("new CustomEvent(\"themechange\""));
+        assert!(out.contains("pt_sandbox_ready"));
+
+        // Must not mistake <header> for <head>
+        let with_header_only = "<html><body><header>Banner</header><p>Body</p></body></html>";
+        let out_header = inject_theme_bridge(with_header_only, "n2");
+        assert!(out_header.starts_with("<html><head><style id=\"__pt_theme_vars\""));
+        assert!(out_header.contains("<header>Banner</header>"));
+
+        // Bare fragment without <html> or <head>
+        let fragment = "<div>Fragment</div>";
+        let out_frag = inject_theme_bridge(fragment, "n3");
+        assert!(out_frag.starts_with("<style id=\"__pt_theme_vars\""));
+        assert!(out_frag.ends_with("<div>Fragment</div>"));
+    }
+
+    #[test]
+    fn wrapper_html_includes_theme_bridge_and_theme_aware_base_style() {
+        let html = render_wrapper_html(FileLayout::Markdown, b"# Title\n\nSome `code`.", false, "n-md");
+        assert!(html.contains("id=\"__pt_theme_vars\""));
+        assert!(html.contains("id=\"__pt_theme_bridge\""));
+        assert!(html.contains("var(--background)"));
+        assert!(html.contains("<h1>Title</h1>"));
+        assert!(!html.contains("pt_sandbox_point"));
     }
 }

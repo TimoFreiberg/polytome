@@ -247,3 +247,197 @@ test("E4: transcript HTML artifact opens isolated sandbox iframe, supports inter
     await repo?.cleanup();
   }
 });
+
+test("HTML artifact theme bridge injects semantic variables at load, pushes live updates on theme switch, and enforces frame_nonce", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-artifact-theme-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    const themeArtifactHtml = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Theme Probe Artifact</title>
+  <style>
+    body { background: var(--background); color: var(--foreground); }
+    .card { background: var(--card); border: 1px solid var(--card-border); }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <p id="theme-state">pending</p>
+    <p id="theme-events">0</p>
+    <p id="theme-missing">pending</p>
+  </div>
+  <script>
+    const required = [
+      "--background","--content","--card","--sidebar","--card-border","--border",
+      "--foreground","--muted-foreground","--placeholder","--code-foreground",
+      "--primary","--primary-foreground","--secondary","--secondary-foreground",
+      "--accent","--link","--success","--warning","--error",
+      "--chart-1","--chart-2","--chart-3","--chart-4","--chart-5","--chart-6"
+    ];
+    let events = 0;
+    function render() {
+      const root = document.documentElement;
+      const cs = getComputedStyle(root);
+      const missing = required.filter((k) => !cs.getPropertyValue(k).trim());
+      document.getElementById("theme-missing").textContent = missing.length ? missing.join(",") : "none";
+      document.getElementById("theme-state").textContent = JSON.stringify({
+        light: root.classList.contains("light"),
+        bg: cs.getPropertyValue("--background").trim(),
+        fg: cs.getPropertyValue("--foreground").trim(),
+        chart1: cs.getPropertyValue("--chart-1").trim(),
+        bodyBg: getComputedStyle(document.body).backgroundColor,
+      });
+      document.getElementById("theme-events").textContent = String(events);
+    }
+    window.addEventListener("themechange", () => {
+      events += 1;
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>
+`;
+    await writeFile(repo.files.artifactHtml, themeArtifactHtml);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0e4art-theme",
+        "--title",
+        "Artifact Theme Bridge",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    const startup = JSON.parse(await nextLine(fixture, "pt-sim-fixture"));
+    expect(startup.admin_info).toBeTruthy();
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page.getByRole("button", { name: "Artifact Theme Bridge", exact: true }).click();
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // Ensure starting in dark mode
+    await page.locator('button[title="Appearance"]').click();
+    await page.locator('[data-theme-variant="dark"]').click();
+    await page.locator('.modal button[title="Close"]').click();
+
+    await composer.click();
+    await composer.fill("Run initial turn");
+    await composer.press("Enter");
+    await expect(page.getByRole("heading", { name: "Summary" })).toBeVisible({
+      timeout: 20_000,
+    });
+
+    fixture.stdin!.write(
+      JSON.stringify({
+        cmd: "enqueue_prose_turn",
+        prose: "Open `artifact.html` to verify theme tokens.",
+      }) + "\n",
+    );
+    await composer.click();
+    await composer.fill("Show theme artifact");
+    await composer.press("Enter");
+
+    const htmlLink = page.locator('[data-file-link="artifact.html"]').first();
+    await expect(htmlLink).toBeVisible({ timeout: 20_000 });
+    await htmlLink.click();
+
+    const frame = page.frameLocator("iframe[data-artifact-frame]");
+    await expect(frame.locator("#theme-missing")).toHaveText("none", { timeout: 15_000 });
+
+    const readState = async () =>
+      JSON.parse((await frame.locator("#theme-state").textContent()) || "{}");
+    const darkState = await readState();
+    expect(darkState.light).toBe(false);
+    expect(darkState.bg).toBeTruthy();
+    expect(darkState.fg).toBeTruthy();
+    expect(darkState.chart1).toBeTruthy();
+
+    const eventsBeforeSwitch = Number(await frame.locator("#theme-events").textContent());
+
+    // Forged postMessage with wrong frame_nonce must be ignored
+    await page.evaluate(() => {
+      const iframe = document.querySelector<HTMLIFrameElement>("iframe[data-artifact-frame]");
+      iframe?.contentWindow?.postMessage(
+        {
+          kind: "pt_theme",
+          frame_nonce: "forged-wrong-nonce",
+          variant: "light",
+          vars: { "--background": "#ff0000" },
+        },
+        "*",
+      );
+    });
+    await expect(frame.locator("#theme-events")).toHaveText(String(eventsBeforeSwitch));
+    const afterForge = await readState();
+    expect(afterForge.light).toBe(false);
+    expect(afterForge.bg).not.toBe("#ff0000");
+
+    // Live switch to light mode pushes updated tokens, adds .light, and dispatches themechange
+    await page.locator('button[title="Appearance"]').click();
+    await page.locator('[data-theme-variant="light"]').click();
+    await page.locator('.modal button[title="Close"]').click();
+
+    await expect
+      .poll(async () => (await readState()).light, { timeout: 10_000 })
+      .toBe(true);
+    const lightState = await readState();
+    expect(lightState.bg).not.toBe(darkState.bg);
+    expect(lightState.fg).not.toBe(darkState.fg);
+    expect(lightState.bodyBg).not.toBe(darkState.bodyBg);
+    expect(Number(await frame.locator("#theme-events").textContent())).toBeGreaterThan(
+      eventsBeforeSwitch,
+    );
+
+    // Live switch back to dark mode removes .light and dispatches themechange again
+    const eventsAfterLight = Number(await frame.locator("#theme-events").textContent());
+    await page.locator('button[title="Appearance"]').click();
+    await page.locator('[data-theme-variant="dark"]').click();
+    await page.locator('.modal button[title="Close"]').click();
+
+    await expect
+      .poll(async () => (await readState()).light, { timeout: 10_000 })
+      .toBe(false);
+    const backToDark = await readState();
+    expect(backToDark.bg).toBe(darkState.bg);
+    expect(Number(await frame.locator("#theme-events").textContent())).toBeGreaterThan(
+      eventsAfterLight,
+    );
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await rm(runtimeDir, { recursive: true, force: true });
+    await repo?.cleanup();
+  }
+});
