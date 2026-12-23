@@ -5358,7 +5358,7 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   const composer = p.locator("[data-composer]");
   await expect(composer).toBeVisible();
 
-  // 1. Open permissions popup, activate point-and-comment via dedicated hotkey Cmd+Opt+Shift+P, click a button inside popup -> intercepts instead of executing!
+  // 1. Open permissions popup, activate point-and-comment via dedicated hotkey Cmd+Opt+Shift+P, click a button inside popup -> intercepts instead of executing or creating a comment!
   await p.locator('[data-popup-trigger="permissions"]').click();
   const bypassBtn = p.locator(".pop-item", { hasText: "Bypass" }).first();
   await expect(bypassBtn).toBeVisible();
@@ -5368,14 +5368,16 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
   await expect(bypassBtn).toBeVisible();
 
   await bypassBtn.click();
-  await expect(p.locator(".pin textarea")).toBeVisible();
-  // Normal button action MUST NOT have fired!
+  // Normal button action MUST NOT have fired and non-annotatable popup controls MUST NOT open a comment editor.
   expect(
     calls.filter((c) => c.type === "set_permission_monitor"),
   ).toHaveLength(0);
-  await p.locator(".pin textarea").fill("Annotate Bypass button");
-  await p.locator(".pin textarea").press("Enter");
-  await expect(composer.locator(".chip")).toHaveCount(1);
+  await expect(p.locator(".pin")).toHaveCount(0);
+  await expect(composer.locator(".chip")).toHaveCount(0);
+
+  // Exit pointing mode before interacting with Overview.
+  await p.keyboard.press("Escape");
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
 
   // Forty attachments are hidden from the transcript header and scrollable inside the Overview popover.
   await expect(p.locator(".workbench-launchers [data-open-pane]")).toHaveCount(0);

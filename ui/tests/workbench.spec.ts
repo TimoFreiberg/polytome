@@ -914,6 +914,12 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     await expect(diffTab).toHaveClass(/active/);
     await expect(diffTab).toHaveAttribute("data-preview", "true");
 
+    // Clear the session-evidence path filter so the fixture repo's working-copy diff lines are visible.
+    const clearFilter = page.locator('[data-pane="jj"] [data-diff-clear-filter]');
+    await expect(clearFilter).toBeVisible({ timeout: 10_000 });
+    await clearFilter.click();
+    await expect(diffTab).toHaveAttribute("data-preview", "true");
+
     // 5. Starting a diff-line comment automatically pins the preview tab!
     await expect(page.locator('[data-pane="jj"] .diff-line').first()).toBeVisible({
       timeout: 10_000,

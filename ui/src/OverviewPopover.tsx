@@ -82,11 +82,13 @@ export function OverviewPopover(p: {
   onOpenChangeFile: (file: TurnEditFile) => void;
   onOpenDiff: (req: { paths: string[]; workspace: string | null }) => void;
   onOpenJob: (job: JobSummary) => void;
+  onOpenPlan: () => void;
   onOpenAttachedArtifact: (artifact: ArtifactEntry) => void;
   onOpenHtmlFile: (relPath: string) => void;
   onOpenSurface: (surface: PluginSurfaceEntry) => void;
 }) {
   let panelEl: HTMLDivElement | undefined;
+  const activePlan = createMemo(() => p.view.attached.active_plan ?? null);
   const reviewItems = createMemo(() => buildTurnEdits(p.evidence ?? [], p.projectPath));
   const jobs = createMemo(() => p.view.attached.jobs ?? []);
 
@@ -168,7 +170,7 @@ export function OverviewPopover(p: {
   });
 
   const isEmpty = createMemo(
-    () => !reviewItems().length && !files().length && !jobs().length,
+    () => !activePlan() && !reviewItems().length && !files().length && !jobs().length,
   );
 
   createEffect(() => {
@@ -213,6 +215,51 @@ export function OverviewPopover(p: {
 
         <Show when={!isEmpty()} fallback={<p class="overview-empty muted" data-overview-empty>Nothing attached yet</p>}>
           <div class="overview-body scroll">
+            <Show when={activePlan()}>
+              {(plan) => {
+                const planPath = () => normalizePathKey(plan().path || "", p.projectPath);
+                return (
+                  <section class="overview-group" data-overview-group="plan">
+                    <div class="overview-group-head">
+                      <span class="overview-group-title">Plan</span>
+                    </div>
+                    <ul class="overview-list">
+                      <li>
+                        <button
+                          type="button"
+                          class="overview-row"
+                          data-overview-item="plan"
+                          onClick={() => {
+                            p.onOpenPlan();
+                            p.onClose({ restoreFocus: false });
+                          }}
+                        >
+                          <FileText class="overview-icon" />
+                          <Show
+                            when={planPath()}
+                            fallback={<span class="overview-row-main truncate">Active plan</span>}
+                          >
+                            {(path) => (
+                              <span class="overview-row-stack">
+                                <span class="overview-row-top">
+                                  <span class="overview-row-main truncate preserve-space">
+                                    {formatBoundaryWhitespace(basenameOf(path()))}
+                                  </span>
+                                </span>
+                                <span class="overview-row-path mono" data-overview-path>
+                                  {formatBoundaryWhitespace(path())}
+                                </span>
+                              </span>
+                            )}
+                          </Show>
+                        </button>
+                      </li>
+                    </ul>
+                  </section>
+                );
+              }}
+            </Show>
+
             <Show when={reviewItems().length > 0}>
               <section class="overview-group" data-overview-group="review">
                 <div class="overview-group-head">

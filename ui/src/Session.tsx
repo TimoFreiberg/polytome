@@ -443,6 +443,14 @@ export function SessionPane(p: {
                     title: job.label || job.handle,
                   });
                 }}
+                onOpenPlan={() => {
+                  p.api().open({
+                    id: "plan",
+                    kind: "plan",
+                    title: "Plan",
+                    body: v().attached.active_plan?.content,
+                  });
+                }}
                 onOpenAttachedArtifact={(artifact) => {
                   p.api().open({
                     id: "file:" + artifact.artifact_key,

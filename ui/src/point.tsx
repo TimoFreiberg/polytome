@@ -76,10 +76,18 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
     if (!(t instanceof HTMLElement || t instanceof SVGElement)) return;
     if (
       t.closest(
-        ".pin,.compose,.overlay,[data-ui-control],[data-find-bar],[data-jump-latest],input,textarea,[contenteditable]",
+        ".pin,.compose,.overlay,[data-ui-control],[data-find-bar],[data-jump-latest],input,textarea",
       )
     )
       return;
+    const ce = t.closest<HTMLElement>("[contenteditable]");
+    if (ce) {
+      const annotated = t.closest<HTMLElement>("[data-origin]");
+      if (annotated && ce.contains(annotated) && annotated !== ce) {
+        return annotated;
+      }
+      return;
+    }
     if (allowInteractive) {
       return (
         t.closest<HTMLElement>(

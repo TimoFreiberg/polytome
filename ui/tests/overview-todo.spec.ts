@@ -1122,3 +1122,250 @@ test("OverviewPopover layout: long external paths and flag modes remain unclippe
 
   expect(pageErrors).toEqual([]);
 });
+
+test("Overview exposes active_plan even when no other attachments exist and opens the plan pane", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:plan-only",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "plan-only",
+              title: "Plan Only Session",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Plan Only Session",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            active_plan: {
+              path: "/repo/demo/docs/implementation-plan.md",
+              content: "# Implementation Plan\n\n- Step 1: Wire active plan in Overview",
+            },
+            jobs: [],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Plan Only Session" })).toBeVisible();
+
+  await p.locator("[data-overview-trigger]").click();
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+  await expect(popover.locator("[data-overview-empty]")).toHaveCount(0);
+
+  const planRow = popover.locator('[data-overview-group="plan"] [data-overview-item="plan"]');
+  await expect(planRow).toBeVisible();
+  await expect(planRow).toContainText("implementation-plan.md");
+  await expect(planRow.locator("[data-overview-path]")).toHaveText("docs/implementation-plan.md");
+
+  await planRow.click();
+  await expect(popover).toHaveCount(0);
+  const planPane = p.locator('[data-pane="plan"]');
+  await expect(planPane).toBeVisible();
+  await expect(planPane).toContainText("Implementation Plan");
+  await expect(planPane).toContainText("Step 1: Wire active plan in Overview");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("Pointing mode allows commenting on CodeMirror lines with data-origin while rejecting composer contenteditable", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:cm-point",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "cm-point",
+              title: "CodeMirror Pointing",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "CodeMirror Pointing",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [],
+            artifacts: [],
+            surfaces: [],
+            flags: [{ path: "src/app.ts", mode: "read" }],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "fs_read") {
+        data = {
+          rel_path: req.rel_path,
+          content: "export const greeting = 'hello';\nexport const count = 42;\n",
+          sha256: "abc",
+          size: 58,
+          truncated: false,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "CodeMirror Pointing" })).toBeVisible();
+
+  // Open the source file in the right sidebar via Overview.
+  await p.locator("[data-overview-trigger]").click();
+  await p.locator('[data-overview-popover] [data-overview-item="file:flag:src/app.ts"]').click();
+  const cmLine = p.locator('.cm-line[data-origin="src/app.ts L2"]');
+  await expect(cmLine).toBeVisible();
+
+  // Enter pointing mode.
+  await p.keyboard.press("Meta+Alt+Shift+KeyP");
+  await expect(p.locator("body")).toHaveClass(/pointing/);
+
+  // Clicking the composer [contenteditable] must NOT open a comment editor.
+  const composer = p.locator("[data-composer]");
+  await composer.click();
+  await expect(p.locator(".pin")).toHaveCount(0);
+
+  // Clicking the annotated CodeMirror line inside .cm-content[contenteditable] MUST open a comment editor.
+  await cmLine.click();
+  await expect(p.locator(".pin textarea")).toBeVisible();
+  await p.locator(".pin textarea").fill("Verify magic constant");
+  await p.locator(".pin textarea").press("Enter");
+  await expect(p.locator("body")).not.toHaveClass(/pointing/);
+  await expect(composer.locator(".chip")).toHaveCount(1);
+  await expect(composer.locator(".chip")).toContainText("src/app.ts L2");
+
+  expect(pageErrors).toEqual([]);
+});
