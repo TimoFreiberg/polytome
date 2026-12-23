@@ -2253,11 +2253,42 @@ export function Composer(p: {
   }
   function insertFileRefToken(refPath: string) {
     const tok = "@" + refPath;
-    if (!content().split(/\s+/).includes(tok)) {
-      const needsLead =
-        content().length > 0 && !/\s$/.test(content()) ? " " : "";
-      insert(needsLead + tok + " ");
+    if (content().split(/\s+/).includes(tok)) return;
+    const hasValidRange =
+      !!range &&
+      range.startContainer.isConnected &&
+      range.endContainer.isConnected &&
+      el.contains(range.startContainer) &&
+      el.contains(range.endContainer);
+    let beforeText: string;
+    let afterText: string;
+    let precedingBr = false;
+    if (hasValidRange) {
+      const beforeRange = document.createRange();
+      beforeRange.selectNodeContents(el);
+      beforeRange.setEnd(range!.startContainer, range!.startOffset);
+      beforeText = beforeRange.toString();
+      precedingBr =
+        range!.startContainer.nodeType === Node.ELEMENT_NODE &&
+        range!.startOffset > 0 &&
+        range!.startContainer.childNodes[range!.startOffset - 1]?.nodeName ===
+          "BR";
+
+      const afterRange = document.createRange();
+      afterRange.selectNodeContents(el);
+      afterRange.setStart(range!.endContainer, range!.endOffset);
+      afterText = afterRange.toString();
+    } else {
+      beforeText = content();
+      afterText = "";
     }
+    const needsLead =
+      !precedingBr && beforeText.length > 0 && !/\s$/.test(beforeText)
+        ? " "
+        : "";
+    const needsTrail =
+      afterText.length === 0 || !/^\s/.test(afterText) ? " " : "";
+    insert(needsLead + tok + needsTrail);
   }
   async function processIncomingFiles(
     files: File[],

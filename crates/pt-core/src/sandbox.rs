@@ -86,7 +86,6 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
   // unhandled Escape to the host SandboxFrame over the existing MessagePort.
   const primaryOnlyActions={
     KeyK:"commandPalette",
-    KeyW:"closeTab",
     KeyL:"focusComposer",
     KeyP:"projectPicker",
     KeyB:"toggleSidebar",
@@ -1774,5 +1773,25 @@ mod tests {
         assert!(map.contains_key(&format!("t-{}", MAX_TICKETS + 4)));
 
         handle.abort();
+    }
+
+    #[test]
+    fn sandbox_bridge_action_allowlist_excludes_close_tab() {
+        assert!(
+            !SANDBOX_BRIDGE_SCRIPT.contains("closeTab"),
+            "sandbox bridge must not allowlist mutating closeTab action"
+        );
+        for allowed in [
+            "\"escape\"",
+            "\"commandPalette\"",
+            "\"focusComposer\"",
+            "\"toggleOverview\"",
+            "\"toggleSidebar\"",
+        ] {
+            assert!(
+                SANDBOX_BRIDGE_SCRIPT.contains(allowed),
+                "sandbox bridge should retain safe navigation action {allowed}"
+            );
+        }
     }
 }

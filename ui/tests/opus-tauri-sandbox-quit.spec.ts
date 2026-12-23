@@ -90,7 +90,6 @@ async function startSandboxFixtureServer(nonce: string) {
     parent.postMessage({ kind: "pt_sandbox_ready", frame_nonce: nonce }, "*", [channel.port2]);
     var primaryOnlyActions = {
       KeyK: "commandPalette",
-      KeyW: "closeTab",
       KeyL: "focusComposer",
       KeyP: "projectPicker",
       KeyB: "toggleSidebar",

@@ -15,7 +15,6 @@ const MAX_EMBED_HEIGHT = 2400;
 const SANDBOX_ACTION_TO_COMMAND: ReadonlyMap<string, Action> = new Map([
   ["commandPalette", "search"],
   ["projectPicker", "projectPicker"],
-  ["closeTab", "closeTab"],
   ["focusComposer", "composer"],
   ["toggleOverview", "overview"],
   ["toggleSidebar", "toggleSidebar"],

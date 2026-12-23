@@ -228,7 +228,14 @@ export function createTerminalHandle(): TerminalHandle {
 
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== "keydown") return true;
-    if (isImeEvent(ev)) return true;
+    if (isImeEvent(ev)) {
+      // Never forward composing keydowns (e.g. Backspace/8, Enter/13, ArrowLeft/37,
+      // ArrowRight/39 on WebKit/macOS) to xterm's keyDown PTY encoder; native
+      // textarea composition events still commit text independently.
+      // For non-composing keyCode 229 (IME initiation without compositionstart),
+      // let xterm's CompositionHelper observe textarea changes.
+      return ev.keyCode === 229 && !ev.isComposing && !ev.altKey;
+    }
     if (ev.defaultPrevented) return false;
     const isCopyShortcut =
       (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.code === "KeyC") ||

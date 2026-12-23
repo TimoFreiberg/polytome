@@ -321,7 +321,6 @@ export function FileTree(p: {
   const [filterResults, setFilterResults] = createSignal<FilterSearchEntry[] | null>(null);
   const [filterCollapsed, setFilterCollapsed] = createSignal<Record<string, boolean>>({});
   const [filterRetrySeq, setFilterRetrySeq] = createSignal(0);
-  const [filterRefreshSeq, setFilterRefreshSeq] = createSignal(0);
   const [vcsStatusByPath, setVcsStatusByPath] = createSignal<Record<string, VcsBadgeCode>>(
     vcsStatusCache.get(initialSig) ?? {},
   );
@@ -337,6 +336,14 @@ export function FileTree(p: {
   let loadSeq = 0;
   let vcsSeq = 0;
   let filterSeq = 0;
+  let filterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let filterInFlight = false;
+  let pendingFilterRefresh = false;
+  let activeFilterParams: {
+    seq: number;
+    q: string;
+    info: ReturnType<typeof getTargetInfo>;
+  } | null = null;
   let vcsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let vcsInFlight = false;
   let vcsPending = false;
@@ -522,10 +529,94 @@ export function FileTree(p: {
     }, delayMs);
   }
 
-  function scheduleFilterRefresh() {
-    if (!untrack(() => filterQuery().trim())) return;
-    if (untrack(() => remoteUnsupported()) || !untrack(() => targetSig().projectRoot)) return;
-    setFilterRefreshSeq((n) => n + 1);
+  function clearFilterDebounceTimer() {
+    if (filterDebounceTimer !== null) {
+      clearTimeout(filterDebounceTimer);
+      filterDebounceTimer = null;
+    }
+  }
+
+  function executeFilterSearch(params: {
+    seq: number;
+    q: string;
+    info: ReturnType<typeof getTargetInfo>;
+  }) {
+    filterInFlight = true;
+    const req = p.client.isDraft(p.view.session_key)
+      ? p.client.call({
+          type: "search_project_files",
+          host_id: params.info.hostId,
+          project_path: params.info.projectRoot,
+          query: params.q,
+          limit: 200,
+        })
+      : p.client.call({
+          type: "search_session_files",
+          session_key: p.view.session_key,
+          query: params.q,
+          limit: 200,
+        });
+    void req
+      .then((res) => {
+        if (params.seq !== filterSeq) return;
+        if (!Array.isArray(res?.entries)) {
+          setFilterResults(null);
+          setFilterStatus("ready");
+          return;
+        }
+        const matches: FilterSearchEntry[] = [];
+        for (const entry of res.entries) {
+          if (entry.kind !== "file" && entry.kind !== "dir") continue;
+          const clean = entry.path.replace(/^(\.\/|\/)+/, "").replace(/\/+$/, "");
+          if (!clean) continue;
+          const segs = clean.split("/");
+          if (segs.some((s) => HIDDEN_VCS_DIRS.has(s))) continue;
+          matches.push({ path: clean, kind: entry.kind });
+        }
+        setFilterResults(matches);
+        setFilterStatus("ready");
+      })
+      .catch((err) => {
+        if (params.seq !== filterSeq) return;
+        setFilterError(formatActionError("Couldn't search files", err));
+        setFilterResults([]);
+        setFilterStatus("error");
+      })
+      .finally(() => {
+        if (params.seq !== filterSeq) return;
+        filterInFlight = false;
+        if (pendingFilterRefresh) {
+          pendingFilterRefresh = false;
+          if (activeFilterParams && activeFilterParams.seq === params.seq) {
+            executeFilterSearch(activeFilterParams);
+          }
+        }
+      });
+  }
+
+  function scheduleFilterRefresh(immediate = false) {
+    const current = activeFilterParams;
+    if (!current || current.seq !== filterSeq) return;
+    if (filterInFlight) {
+      pendingFilterRefresh = true;
+      return;
+    }
+    if (filterDebounceTimer !== null) {
+      if (immediate) {
+        clearFilterDebounceTimer();
+        executeFilterSearch(current);
+      }
+      return;
+    }
+    if (immediate) {
+      executeFilterSearch(current);
+      return;
+    }
+    filterDebounceTimer = setTimeout(() => {
+      filterDebounceTimer = null;
+      if (!activeFilterParams || activeFilterParams.seq !== current.seq) return;
+      executeFilterSearch(activeFilterParams);
+    }, FILTER_SEARCH_DEBOUNCE_MS);
   }
 
   async function loadRoot(preserveExpanded = false) {
@@ -554,7 +645,7 @@ export function FileTree(p: {
       pendingRestoreScrollTop = saved?.scrollTop ?? 0;
       setScrollTop(saved?.scrollTop ?? 0);
     } else {
-      scheduleFilterRefresh();
+      scheduleFilterRefresh(true);
     }
     runCoalescedVcsRefresh();
     const rootEntries = await fetchDir("", seq);
@@ -620,16 +711,18 @@ export function FileTree(p: {
     });
   });
 
-  let lastFilterQuerySig = "";
   createEffect(() => {
     const q = filterQuery().trim();
     const info = targetSig();
     const unsupported = remoteUnsupported();
-    const retrySeq = filterRetrySeq();
-    filterRefreshSeq();
+    filterRetrySeq();
+
+    clearFilterDebounceTimer();
+    filterInFlight = false;
+    pendingFilterRefresh = false;
+    activeFilterParams = null;
 
     if (!q) {
-      lastFilterQuerySig = "";
       filterSeq += 1;
       setFilterStatus("idle");
       setFilterError("");
@@ -639,7 +732,6 @@ export function FileTree(p: {
     }
 
     if (unsupported || !info.projectRoot) {
-      lastFilterQuerySig = "";
       filterSeq += 1;
       setFilterStatus("ready");
       setFilterError("");
@@ -647,63 +739,28 @@ export function FileTree(p: {
       return;
     }
 
-    const querySig = `${info.sig}\0${q}\0${retrySeq}`;
-    const isFreshQuery = querySig !== lastFilterQuerySig;
-    lastFilterQuerySig = querySig;
-
     const seq = ++filterSeq;
+    const params = { seq, q, info };
+    activeFilterParams = params;
     setFilterError("");
-    if (isFreshQuery || untrack(() => filterResults()) === null) {
-      setFilterStatus("searching");
-      setFilterResults(null);
-      if (isFreshQuery) setFilterCollapsed({});
-    }
+    setFilterStatus("searching");
+    setFilterResults(null);
+    setFilterCollapsed({});
 
-    const timer = setTimeout(() => {
-      const req = p.client.isDraft(p.view.session_key)
-        ? p.client.call({
-            type: "search_project_files",
-            host_id: info.hostId,
-            project_path: info.projectRoot,
-            query: q,
-            limit: 200,
-          })
-        : p.client.call({
-            type: "search_session_files",
-            session_key: p.view.session_key,
-            query: q,
-            limit: 200,
-          });
-      void req
-        .then((res) => {
-          if (seq !== filterSeq) return;
-          if (!Array.isArray(res?.entries)) {
-            setFilterResults(null);
-            setFilterStatus("ready");
-            return;
-          }
-          const matches: FilterSearchEntry[] = [];
-          for (const entry of res.entries) {
-            if (entry.kind !== "file" && entry.kind !== "dir") continue;
-            const clean = entry.path.replace(/^(\.\/|\/)+/, "").replace(/\/+$/, "");
-            if (!clean) continue;
-            const segs = clean.split("/");
-            if (segs.some((s) => HIDDEN_VCS_DIRS.has(s))) continue;
-            matches.push({ path: clean, kind: entry.kind });
-          }
-          setFilterResults(matches);
-          setFilterStatus("ready");
-        })
-        .catch((err) => {
-          if (seq !== filterSeq) return;
-          setFilterError(formatActionError("Couldn't search files", err));
-          setFilterResults([]);
-          setFilterStatus("error");
-        });
+    filterDebounceTimer = setTimeout(() => {
+      filterDebounceTimer = null;
+      if (seq !== filterSeq) return;
+      executeFilterSearch(params);
     }, FILTER_SEARCH_DEBOUNCE_MS);
 
     onCleanup(() => {
-      clearTimeout(timer);
+      clearFilterDebounceTimer();
+      if (activeFilterParams?.seq === seq) {
+        filterSeq += 1;
+        filterInFlight = false;
+        pendingFilterRefresh = false;
+        activeFilterParams = null;
+      }
     });
   });
 
