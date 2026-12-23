@@ -7,7 +7,7 @@ import {
 import type { FsWatchEvent, SessionViewSnapshot } from "./bridge-contract";
 import type { FsEntry } from "./responses";
 import type { Live } from "./live";
-import { writeClipboard } from "./model";
+import { copyTextWithNotice } from "./model";
 import { isImageRelPath, isUnsupportedRemoteError } from "./ImageViewer";
 import { subscribeStream, type StreamSubscription } from "./transport";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
@@ -1476,7 +1476,7 @@ export function FileTree(p: {
                 icon: () => <Copy />,
                 attrs: { "data-ft-copy-path": "", "data-ft-copy-rel-path": "" },
                 onSelect: () => {
-                  void writeClipboard(rel);
+                  void copyTextWithNotice(rel);
                 },
               },
               {
@@ -1485,7 +1485,7 @@ export function FileTree(p: {
                 disabled: !info.projectRoot,
                 attrs: { "data-ft-copy-abs-path": "" },
                 onSelect: () => {
-                  void writeClipboard(absPathFor(rel));
+                  void copyTextWithNotice(absPathFor(rel));
                 },
               },
             ];

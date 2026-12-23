@@ -353,6 +353,45 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     );
   });
 
+  test("FileTree: copy relative/absolute path failure surfaces clipboard notice", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: () => Promise.reject(new Error("Clipboard blocked")),
+        },
+      });
+      document.execCommand = () => false;
+    });
+
+    await page.goto("/");
+    await openFilesTree(page);
+
+    const notice = page.locator("[data-clipboard-notice]");
+    const row = page.locator('[data-tree-path="package.json"]');
+    await expect(row).toBeVisible();
+
+    await row.click({ button: "right" });
+    await page.locator("[data-ft-copy-rel-path]").click();
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute("role", "status");
+    await expect(notice).toHaveAttribute("aria-live", "polite");
+    await expect(notice).toHaveText("Couldn't copy to clipboard");
+
+    await notice.evaluate((el) => el.remove());
+
+    await row.click({ button: "right" });
+    await page.locator("[data-ft-copy-abs-path]").click();
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveText("Couldn't copy to clipboard");
+  });
+
   test("FileViewer & CodeEditor: breadcrumbs, transient Meta+G Go-to-Line, word-wrap toggle, and Deleted on disk banner", async ({
     page,
   }) => {
