@@ -432,13 +432,19 @@ test("FR #27: delayed results after Escape do not reopen picker and last catalog
   // 2. Last catalog match disappearing: typing 'z' (@fastz) clears stale catalog rows immediately
   // before the async file search resolves.
   await page.keyboard.insertText("z");
-  await expect(listbox).toHaveCount(0);
+  await expect(listbox.locator(".suggestion-row")).toHaveCount(0);
+  await expect(page.locator("[data-suggestions-empty]")).toContainText(
+    "Searching files…",
+  );
   await expect.poll(() => pendingSearches.length).toBe(2);
   expect(pendingSearches[1].query).toBe("fastz");
   // Resolve with no files -> still empty.
   pendingSearches[1].resolve([]);
   await page.waitForTimeout(50);
-  await expect(listbox).toHaveCount(0);
+  await expect(listbox.locator(".suggestion-row")).toHaveCount(0);
+  await expect(page.locator("[data-suggestions-empty]")).toContainText(
+    "No matching files",
+  );
 });
 
 test("FR #27: explicit arrow selection survives async file merge by stable row identity", async ({
@@ -1287,7 +1293,8 @@ test("§1: typing @.env directly with zero tracked matches exposes toggle & Shif
   // Type @.env directly (zero tracked matches, zero catalog matches).
   await page.keyboard.insertText("@.env");
   await expect(popover).toBeVisible();
-  await expect(listbox).toHaveCount(0);
+  await expect(listbox).toBeVisible();
+  await expect(rows).toHaveCount(0);
   await expect(page.locator("[data-suggestions-empty]")).toHaveText(
     "No matching files",
   );
@@ -1315,7 +1322,8 @@ test("§1: typing @.env directly with zero tracked matches exposes toggle & Shif
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await expect(composer).toBeFocused();
   await expect(popover).toBeVisible();
-  await expect(listbox).toHaveCount(0);
+  await expect(listbox).toBeVisible();
+  await expect(rows).toHaveCount(0);
 
   // Escape dismisses the empty picker cleanly.
   await page.keyboard.press("Escape");

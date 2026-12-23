@@ -2160,19 +2160,86 @@ export function Composer(p: {
       sel?.addRange(range);
     }
   }
-  function extractDroppedFileUriPaths(dt: DataTransfer): string[] {
-    const uriList = dt.getData("text/uri-list")?.trim();
-    if (!uriList) return [];
-    const out: string[] = [];
+  type ParsedFileUriList =
+    | { kind: "empty"; paths: string[] }
+    | { kind: "non_file"; paths: string[] }
+    | { kind: "invalid"; paths: string[] }
+    | { kind: "ok"; paths: string[] };
+
+  function parseFileUriList(raw: string | null | undefined): ParsedFileUriList {
+    const uriList = raw?.trim();
+    if (!uriList) return { kind: "empty", paths: [] };
+    const entries: string[] = [];
+    let hasFileScheme = false;
     for (const rawLine of uriList.split(/\r?\n/)) {
       const line = rawLine.trim();
       if (!line || line.startsWith("#")) continue;
-      if (!/^file:/i.test(line)) return [];
-      const decoded = fileUriPath(line);
-      if (!decoded) return [];
-      out.push(decoded);
+      if (/^file:/i.test(line)) hasFileScheme = true;
+      entries.push(line);
     }
-    return out;
+    if (!entries.length) return { kind: "empty", paths: [] };
+    if (!hasFileScheme) return { kind: "non_file", paths: [] };
+    const paths: string[] = [];
+    for (const line of entries) {
+      if (!/^file:/i.test(line)) return { kind: "invalid", paths: [] };
+      const decoded = fileUriPath(line);
+      if (!decoded) return { kind: "invalid", paths: [] };
+      paths.push(decoded);
+    }
+    return { kind: "ok", paths };
+  }
+  function pathBasename(p: string): string {
+    const trimmed = p.replace(/\/+$/, "");
+    const idx = trimmed.lastIndexOf("/");
+    return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+  }
+  function matchDroppedUriPaths(
+    files: File[],
+    uriPaths: string[],
+  ): Array<string | undefined> {
+    if (!files.length || uriPaths.length !== files.length) {
+      return files.map(() => undefined);
+    }
+    const uriBasenames = uriPaths.map(pathBasename);
+    const fileNameCounts = new Map<string, number>();
+    const uriNameCounts = new Map<string, number>();
+    for (let i = 0; i < files.length; i += 1) {
+      const fileName = files[i].name;
+      const uriName = uriBasenames[i];
+      if (!fileName || !uriName || fileName !== uriName) {
+        return files.map(() => undefined);
+      }
+      fileNameCounts.set(fileName, (fileNameCounts.get(fileName) ?? 0) + 1);
+      uriNameCounts.set(uriName, (uriNameCounts.get(uriName) ?? 0) + 1);
+    }
+    return files.map((file, i) => {
+      const name = file.name;
+      if (fileNameCounts.get(name) !== 1 || uriNameCounts.get(name) !== 1) {
+        return undefined;
+      }
+      return uriPaths[i];
+    });
+  }
+  function isLocalSession(): boolean {
+    const hostId = projectMeta().hostId;
+    return !hostId || hostId === "local";
+  }
+  function formatLocalProjectRef(
+    localPath: string,
+    source: "drop" | "paste",
+  ): string | null {
+    if (!isLocalSession()) return null;
+    const trimmed = localPath.trim();
+    if (!trimmed) return null;
+    const pm = projectMeta();
+    const rootPrefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
+    if (rootPrefix && trimmed.startsWith(rootPrefix)) {
+      return trimmed.slice(rootPrefix.length);
+    }
+    if (source === "paste") {
+      return null;
+    }
+    return trimmed;
   }
   function resolveDroppedProjectRef(
     f: File,
@@ -2182,15 +2249,15 @@ export function Composer(p: {
     const nativePath =
       (f as File & { path?: string }).path?.trim() || uriPath?.trim();
     if (!nativePath) return null;
-    const pm = projectMeta();
-    const rootPrefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
-    if (rootPrefix && nativePath.startsWith(rootPrefix)) {
-      return nativePath.slice(rootPrefix.length);
+    return formatLocalProjectRef(nativePath, source);
+  }
+  function insertFileRefToken(refPath: string) {
+    const tok = "@" + refPath;
+    if (!content().split(/\s+/).includes(tok)) {
+      const needsLead =
+        content().length > 0 && !/\s$/.test(content()) ? " " : "";
+      insert(needsLead + tok + " ");
     }
-    if (source === "paste") {
-      return null;
-    }
-    return nativePath;
   }
   async function processIncomingFiles(
     files: File[],
@@ -2202,25 +2269,20 @@ export function Composer(p: {
       ? await attach(imageFiles, { suppressNotice: true })
       : [];
 
+    const matchedUriPaths = uriPaths
+      ? matchDroppedUriPaths(files, uriPaths)
+      : files.map(() => undefined);
     const otherEntries = files
       .map((file, index) => ({
         file,
-        uriPath:
-          uriPaths && uriPaths.length === files.length
-            ? uriPaths[index]
-            : undefined,
+        uriPath: matchedUriPaths[index],
       }))
       .filter(({ file }) => !imageFiles.includes(file));
     const unsupported: string[] = [];
     for (const { file: f, uriPath } of otherEntries) {
       const matchedPath = resolveDroppedProjectRef(f, source, uriPath);
       if (matchedPath) {
-        const tok = "@" + matchedPath;
-        if (!content().split(/\s+/).includes(tok)) {
-          const needsLead =
-            content().length > 0 && !/\s$/.test(content()) ? " " : "";
-          insert(needsLead + tok + " ");
-        }
+        insertFileRefToken(matchedPath);
         continue;
       }
       const isTextLike =
@@ -2258,35 +2320,28 @@ export function Composer(p: {
     if (!dt) return;
     placeCaretAtPoint(e.clientX, e.clientY);
     const files = Array.from(dt.files || []);
+    const parsedUris = parseFileUriList(dt.getData("text/uri-list"));
     if (!files.length) {
-      const uriList = dt.getData("text/uri-list")?.trim();
-      if (uriList) {
-        const firstUri = uriList
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .find((line) => line.length > 0 && !line.startsWith("#"));
-        if (firstUri && /^file:/i.test(firstUri)) {
-          const decoded = fileUriPath(firstUri);
-          if (!decoded) {
-            info("Unsupported dropped file URI.");
-            return;
-          }
-          const pm = projectMeta();
-          const prefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
-          const rel =
-            prefix && decoded.startsWith(prefix)
-              ? decoded.slice(prefix.length)
-              : decoded;
-          const tok = "@" + rel;
-          if (!content().split(/\s+/).includes(tok)) insert(tok + " ");
+      if (parsedUris.kind === "invalid") {
+        info("Unsupported dropped file URI.");
+        return;
+      }
+      if (parsedUris.kind === "ok") {
+        if (!isLocalSession()) {
+          info("Cannot attach local file path to a remote session.");
           return;
         }
+        for (const decoded of parsedUris.paths) {
+          const refPath = formatLocalProjectRef(decoded, "drop");
+          if (refPath) insertFileRefToken(refPath);
+        }
+        return;
       }
       const plain = dt.getData("text/plain");
       if (plain) insertPastedText(plain);
       return;
     }
-    const uriPaths = extractDroppedFileUriPaths(dt);
+    const uriPaths = parsedUris.kind === "ok" ? parsedUris.paths : [];
     await processIncomingFiles(files, "drop", uriPaths);
   }
   createEffect(() => {
@@ -3883,28 +3938,43 @@ export function Composer(p: {
           data-placement={sugPlacement()}
           style={{ "max-height": `${sugMaxHeight()}px` }}
         >
-          <Show
-            when={suggestions().length}
-            fallback={
-              <div class="suggestions-empty" data-suggestions-empty>
-                <Show when={fileSearchPending()}>
-                  <Loader2 class="spin" size={14} aria-hidden="true" />
-                </Show>
-                <span>
-                  {fileSearchPending() ? "Searching files…" : "No matching files"}
-                </span>
-              </div>
+          <div
+            ref={suggestionsEl}
+            id={`${dialogIdPrefix}-suggestions`}
+            class="suggestions"
+            classList={{
+              "is-stale": fileSearchPending() && suggestions().length > 0,
+              "is-empty": suggestions().length === 0,
+            }}
+            data-suggestions-stale={
+              fileSearchPending() && suggestions().length > 0
+                ? "true"
+                : undefined
             }
+            role="listbox"
+            aria-label="Suggestions"
+            aria-busy={fileSearchPending() ? "true" : undefined}
+            data-placement={sugPlacement()}
           >
-            <div
-              ref={suggestionsEl}
-              id={`${dialogIdPrefix}-suggestions`}
-              class="suggestions"
-              classList={{ "is-stale": fileSearchPending() }}
-              data-suggestions-stale={fileSearchPending() ? "true" : undefined}
-              role="listbox"
-              aria-label="Suggestions"
-              data-placement={sugPlacement()}
+            <Show
+              when={suggestions().length}
+              fallback={
+                <div
+                  class="suggestions-empty"
+                  data-suggestions-empty
+                  role="status"
+                  aria-live="polite"
+                >
+                  <Show when={fileSearchPending()}>
+                    <Loader2 class="spin" size={14} aria-hidden="true" />
+                  </Show>
+                  <span>
+                    {fileSearchPending()
+                      ? "Searching files…"
+                      : "No matching files"}
+                  </span>
+                </div>
+              }
             >
               <For each={suggestions()}>
                 {(s, i) => {
@@ -4046,8 +4116,8 @@ export function Composer(p: {
                   );
                 }}
               </For>
-            </div>
-          </Show>
+            </Show>
+          </div>
           <Show when={atFileMode()}>
             <div class="suggestions-footer">
               <button
@@ -4552,9 +4622,7 @@ export function Composer(p: {
         aria-haspopup="listbox"
         aria-expanded={isPickerVisible()}
         aria-controls={
-          isPickerVisible() && suggestions().length > 0
-            ? `${dialogIdPrefix}-suggestions`
-            : undefined
+          isPickerVisible() ? `${dialogIdPrefix}-suggestions` : undefined
         }
         aria-activedescendant={
           isPickerVisible() &&
