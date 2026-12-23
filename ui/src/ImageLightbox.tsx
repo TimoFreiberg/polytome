@@ -21,10 +21,13 @@ export function ImageLightbox(p: {
   onClose: () => void;
 }) {
   let closeBtnEl: HTMLButtonElement | undefined;
+  let imgEl: HTMLImageElement | undefined;
+  let imgResizeObs: ResizeObserver | null = null;
   let stopPanListeners: (() => void) | null = null;
 
   const [mode, setMode] = createSignal<"fit" | "zoom">("fit");
   const [scale, setScale] = createSignal(1);
+  const [fitScale, setFitScale] = createSignal<number | null>(null);
   const [pan, setPan] = createSignal({ x: 0, y: 0 });
   const [panning, setPanning] = createSignal(false);
   const [checker, setChecker] = createSignal(true);
@@ -32,7 +35,40 @@ export function ImageLightbox(p: {
   onCleanup(() => {
     stopPanListeners?.();
     stopPanListeners = null;
+    imgResizeObs?.disconnect();
+    imgResizeObs = null;
   });
+
+  const measureFitScale = () => {
+    if (mode() !== "fit" || !imgEl) return;
+    if (imgEl.naturalWidth > 0) {
+      const renderedW = imgEl.clientWidth;
+      if (renderedW > 0) {
+        setFitScale(renderedW / imgEl.naturalWidth);
+        return;
+      }
+    }
+    setFitScale(null);
+  };
+
+  const attachImgRef = (el: HTMLImageElement) => {
+    imgEl = el;
+    imgResizeObs?.disconnect();
+    if (typeof ResizeObserver !== "undefined") {
+      imgResizeObs = new ResizeObserver(() => measureFitScale());
+      imgResizeObs.observe(el);
+    }
+    measureFitScale();
+  };
+
+  const getEffectiveScale = (): number => {
+    if (mode() !== "fit") return scale();
+    if (imgEl && imgEl.naturalWidth > 0) {
+      const renderedW = imgEl.clientWidth;
+      if (renderedW > 0) return renderedW / imgEl.naturalWidth;
+    }
+    return fitScale() ?? 1;
+  };
 
   const clampedIndex = createMemo(() => {
     const len = p.images.length;
@@ -46,17 +82,22 @@ export function ImageLightbox(p: {
   });
 
   const hasMultiple = () => p.images.length > 1;
-  const atMinZoom = () => mode() === "zoom" && scale() <= MIN_ZOOM + 0.001;
-  const atMaxZoom = () => mode() === "zoom" && scale() >= MAX_ZOOM - 0.001;
+  const currentScale = () => (mode() === "fit" ? (fitScale() ?? 1) : scale());
+  const atMinZoom = () => currentScale() <= MIN_ZOOM + 0.001;
+  const atMaxZoom = () => currentScale() >= MAX_ZOOM - 0.001;
 
   const resetToFit = () => {
     setMode("fit");
     setScale(1);
+    setFitScale(null);
     setPan({ x: 0, y: 0 });
+    requestAnimationFrame(() => measureFitScale());
   };
 
   const stepZoom = (dir: 1 | -1) => {
-    const cur = mode() === "fit" ? 1 : scale();
+    const cur = getEffectiveScale();
+    if (dir < 0 && cur <= MIN_ZOOM + 0.001) return;
+    if (dir > 0 && cur >= MAX_ZOOM - 0.001) return;
     const list = dir > 0 ? ZOOM_STEPS : [...ZOOM_STEPS].reverse();
     const next = list.find((z) => (dir > 0 ? z > cur + 0.001 : z < cur - 0.001));
     setScale(next ?? (dir > 0 ? MAX_ZOOM : MIN_ZOOM));
@@ -234,6 +275,7 @@ export function ImageLightbox(p: {
             onWheel={handleWheel}
           >
             <img
+              ref={attachImgRef}
               class="image-lightbox-img"
               classList={{
                 checker: checker(),
@@ -246,6 +288,7 @@ export function ImageLightbox(p: {
               alt={img().alt}
               draggable={false}
               style={imgStyle()}
+              onLoad={() => measureFitScale()}
               onPointerDown={handleImgPointerDown}
               onClick={(e) => e.stopPropagation()}
             />

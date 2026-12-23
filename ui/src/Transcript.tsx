@@ -1249,6 +1249,8 @@ function extractToolInputSummary(
 function ToolRow(p: {
   item: () => ToolInvocationDetail | undefined;
   findOpen: () => boolean;
+  rawInputFindOpen?: () => boolean;
+  rawDiffFindOpen?: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
   onOpenJob?: (handle: string) => void;
   onOpenLightbox?: (
@@ -1258,7 +1260,15 @@ function ToolRow(p: {
   ) => void;
 }) {
   let detailsEl: HTMLDetailsElement | undefined;
+  const [rawInputDetailsEl, setRawInputDetailsEl] = createSignal<
+    HTMLDetailsElement | undefined
+  >(undefined);
+  const [rawDiffDetailsEl, setRawDiffDetailsEl] = createSignal<
+    HTMLDetailsElement | undefined
+  >(undefined);
   useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
+  useTemporaryDetailsOpen(rawInputDetailsEl, () => !!p.rawInputFindOpen?.());
+  useTemporaryDetailsOpen(rawDiffDetailsEl, () => !!p.rawDiffFindOpen?.());
   return (
     <Show when={p.item()}>
       {(t) => {
@@ -1392,7 +1402,7 @@ function ToolRow(p: {
                 {(diff) => <RetainedDiffPreviewView preview={diff()} />}
               </Show>
               <Show when={!diffPreview() && t().diff_preview}>
-                <details class="tool-raw-json">
+                <details ref={setRawDiffDetailsEl} class="tool-raw-json">
                   <summary class="tool-summary">
                     <ChevronRight class="disclosure" />
                     <span class="summary-text">Raw diff preview</span>
@@ -1437,7 +1447,11 @@ function ToolRow(p: {
                 )}
               </For>
               <Show when={t().input_json !== null && t().input_json !== undefined}>
-                <details class="tool-raw-json" data-tool-raw-json>
+                <details
+                  ref={setRawInputDetailsEl}
+                  class="tool-raw-json"
+                  data-tool-raw-json
+                >
                   <summary class="tool-summary">
                     <ChevronRight class="disclosure" />
                     <span class="summary-text">Raw input</span>
@@ -1793,6 +1807,12 @@ function Group(p: {
                         grp().items.find((x) => x.tool_use_id === tid)
                       }
                       findOpen={() => p.findOpenIds().has("tool:" + tid)}
+                      rawInputFindOpen={() =>
+                        p.findOpenIds().has("tool-raw-input:" + tid)
+                      }
+                      rawDiffFindOpen={() =>
+                        p.findOpenIds().has("tool-raw-diff:" + tid)
+                      }
                       onOpenFileLink={p.onOpenFileLink}
                       onOpenJob={p.onOpenJob}
                       onOpenLightbox={p.onOpenLightbox}
@@ -3224,15 +3244,20 @@ export function Transcript(p: {
             openIds.add("group:" + g.group_id);
           }
           for (const item of g.items) {
+            const matchedInput = has(item.input_json);
+            const matchedDiff = has(item.diff_preview);
             if (
               has(item.summary_label) ||
               has(item.tool_name) ||
               has(item.output_text) ||
-              has(item.input_json)
+              matchedInput ||
+              matchedDiff
             ) {
               inAct = true;
               openIds.add("group:" + g.group_id);
               openIds.add("tool:" + item.tool_use_id);
+              if (matchedInput) openIds.add("tool-raw-input:" + item.tool_use_id);
+              if (matchedDiff) openIds.add("tool-raw-diff:" + item.tool_use_id);
             }
           }
         }

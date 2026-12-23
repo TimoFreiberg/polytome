@@ -26,21 +26,118 @@ async function getMermaid() {
     mermaid.initialize({
       startOnLoad: false,
       securityLevel: "strict",
+      htmlLabels: false,
+      flowchart: { htmlLabels: false },
       theme,
       fontFamily: "var(--sans)",
-    });
+    } as Parameters<typeof mermaid.initialize>[0]);
     lastInitializedTheme = theme;
   }
   return mermaid;
 }
 
-function sanitizeMermaidSvg(rawSvg: string): string {
-  return DOMPurify.sanitize(rawSvg, {
-    USE_PROFILES: { svg: true, svgFilters: true, html: true },
-    ADD_TAGS: ["foreignObject"],
-    FORBID_TAGS: ["script", "iframe", "object", "embed", "form", "input"],
+const FORBIDDEN_SVG_TAGS = new Set([
+  "foreignobject",
+  "style",
+  "script",
+  "iframe",
+  "object",
+  "embed",
+  "link",
+  "form",
+  "input",
+]);
+
+const LOCAL_FRAGMENT_RE = /^#[^#\s'"]+$/;
+const URL_FUNC_RE = /url\s*\(([^)]*)\)/gi;
+const UNSAFE_CSS_DECL_RE = /expression\s*\(|@import|-moz-binding|behavior\s*:|\\/i;
+
+function isLocalFragmentUrl(raw: string): boolean {
+  const trimmed = raw.trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+  return LOCAL_FRAGMENT_RE.test(trimmed);
+}
+
+function hasOnlyLocalUrlRefs(value: string): boolean {
+  if (value.includes("\\")) return false;
+  URL_FUNC_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = URL_FUNC_RE.exec(value)) !== null) {
+    if (!isLocalFragmentUrl(match[1] ?? "")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sanitizeInlineStyle(styleValue: string): string {
+  const safeDecls: string[] = [];
+  for (const part of styleValue.split(";")) {
+    const decl = part.trim();
+    if (!decl) continue;
+    if (UNSAFE_CSS_DECL_RE.test(decl)) continue;
+    if (/url\s*\(/i.test(decl) && !hasOnlyLocalUrlRefs(decl)) continue;
+    safeDecls.push(decl);
+  }
+  return safeDecls.join("; ");
+}
+
+export function sanitizeMermaidSvg(rawSvg: string): string {
+  const fragment = DOMPurify.sanitize(rawSvg, {
+    USE_PROFILES: { svg: true, svgFilters: true },
+    FORBID_TAGS: [
+      "foreignObject",
+      "style",
+      "script",
+      "iframe",
+      "object",
+      "embed",
+      "link",
+      "form",
+      "input",
+    ],
     FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus"],
+    RETURN_DOM_FRAGMENT: true,
   });
+
+  const svgEl = fragment?.querySelector("svg");
+  if (!svgEl) return "";
+
+  const elements = [svgEl, ...Array.from(svgEl.querySelectorAll("*"))];
+  for (const el of elements) {
+    const tag = el.localName.toLowerCase();
+    if (FORBIDDEN_SVG_TAGS.has(tag)) {
+      el.remove();
+      continue;
+    }
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value;
+      if (name.startsWith("on")) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === "href" || name === "xlink:href" || name === "src") {
+        if (!isLocalFragmentUrl(val)) {
+          el.removeAttribute(attr.name);
+        }
+        continue;
+      }
+      if (name === "style") {
+        const cleaned = sanitizeInlineStyle(val);
+        if (cleaned) {
+          el.setAttribute("style", cleaned);
+        } else {
+          el.removeAttribute("style");
+        }
+        continue;
+      }
+      if (/url\s*\(/i.test(val) && !hasOnlyLocalUrlRefs(val)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  }
+
+  return svgEl.outerHTML;
 }
 
 function cleanupStrayMermaidNode(id: string) {

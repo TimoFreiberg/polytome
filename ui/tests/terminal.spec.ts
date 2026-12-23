@@ -1734,6 +1734,11 @@ test("Integrated Terminal polish: cwd label, Clear/Kill/Restart controls, Cmd+F 
   await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain("needle beta");
 
   await page.locator("[data-terminal-viewport]").click();
+  // Plain Ctrl+F must NOT open terminal find (preserves shell forward-char/page command).
+  await page.keyboard.press("Control+KeyF");
+  await expect(page.locator("[data-terminal-find-bar]")).toHaveCount(0);
+
+  // Cmd+F opens terminal find on macOS.
   await page.keyboard.press("Meta+KeyF");
   const findInput = page.locator("[data-terminal-find-input]");
   await expect(findInput).toBeVisible();
@@ -1743,10 +1748,11 @@ test("Integrated Terminal polish: cwd label, Clear/Kill/Restart controls, Cmd+F 
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-terminal-find-bar]")).toHaveCount(0);
 
-  // Non-zero exit keeps tab open & scrollback readable with subtle exit-code banner + Restart/Close.
+  // Non-zero exit keeps tab open & scrollback readable AND releases backend PTY via terminal_close.
   sendFrame!("term-stream-1", { kind: "closed", seq: 2, reason: "exit:137" });
   await expect(pane).toHaveAttribute("data-terminal-status", "exited");
   await expect(page.locator("[data-terminal-exited]")).toContainText("Process exited with code 137");
+  await expect.poll(() => closeCalls).toContain("term-1");
   expect(await terminalText(page)).toContain("needle beta");
 
   // Restart from exited banner spawns term-2.
@@ -1764,5 +1770,195 @@ test("Integrated Terminal polish: cwd label, Clear/Kill/Restart controls, Cmd+F 
   // Close button on exited banner closes the terminal tab.
   await page.locator("[data-terminal-exited-close]").click();
   await expect(pane).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+});
+
+test("Terminal Kill awaits confirmation, retains recoverable state on failure, handles concurrent exit, and uses Ctrl+Shift+F on non-macOS", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  // Simulate non-macOS platform to verify Ctrl+Shift+F (not Ctrl+F or Cmd+F).
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "platform", {
+      configurable: true,
+      get: () => "Linux x86_64",
+    });
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      get: () => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15",
+    });
+  });
+
+  const streamIds = new Map<string, number>();
+  let nextTermSeq = 0;
+  let closeAttempt = 0;
+  let releasePendingClose: (() => void) | null = null;
+  let sendFrame: ((streamName: string, frame: Record<string, unknown>) => void) | null = null;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    sendFrame = (streamName, frame) => {
+      const sid = streamIds.get(streamName);
+      if (sid === undefined) throw new Error(`No stream ${streamName}`);
+      ws.send(JSON.stringify({ stream_id: sid, frame }));
+    };
+
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub) {
+        streamIds.set(parsed.stream_sub.stream, parsed.stream_sub.id);
+        return;
+      }
+      if (parsed.stream_unsub) {
+        for (const [name, id] of streamIds.entries()) {
+          if (id === parsed.stream_unsub.id) streamIds.delete(name);
+        }
+        return;
+      }
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      if (req.type === "terminal_close") {
+        closeAttempt += 1;
+        if (closeAttempt === 1) {
+          // First kill attempt fails with an RPC error.
+          ws.send(
+            JSON.stringify({
+              id,
+              res: { ok: false, error: { code: "io_error", message: "close rpc failed" } },
+            }),
+          );
+          return;
+        }
+        if (closeAttempt === 2) {
+          // Second kill attempt stays pending so we can inject a concurrent closed frame first.
+          releasePendingClose = () => {
+            ws.send(JSON.stringify({ id, res: { ok: true, data: { ok: true } } }));
+          };
+          return;
+        }
+        ws.send(JSON.stringify({ id, res: { ok: true, data: { ok: true } } }));
+        return;
+      }
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-kill",
+              host_id: "local",
+              session_id: "sess-kill",
+              title: "Kill Semantics",
+              project_path: "/tmp/kill-proj",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-23T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/kill-proj",
+            cwd: "/tmp/kill-proj",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = { terminals: [] };
+      } else if (req.type === "terminal_create") {
+        nextTermSeq += 1;
+        data = {
+          terminal_id: `term-${nextTermSeq}`,
+          stream_name: `term-stream-${nextTermSeq}`,
+          cwd: "/tmp/kill-proj",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: "Kill Semantics" })).toBeVisible({ timeout: 10_000 });
+  await page.locator(".session", { hasText: "Kill Semantics" }).locator("button.fill").click();
+
+  // Open terminal via right sidebar launcher (since Meta+j is macOS-specific).
+  await page.locator("[data-toggle-drawer]").click();
+  await page.locator('[data-rs-action="terminal"]').click();
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-1");
+  await expect.poll(() => streamIds.has("term-stream-1")).toBe(true);
+
+  // Non-macOS shortcut check: Ctrl+F and Cmd+F do NOT open find; Ctrl+Shift+F DOES open find.
+  await page.locator("[data-terminal-viewport]").click();
+  await page.keyboard.press("Control+KeyF");
+  await expect(page.locator("[data-terminal-find-bar]")).toHaveCount(0);
+  await page.keyboard.press("Meta+KeyF");
+  await expect(page.locator("[data-terminal-find-bar]")).toHaveCount(0);
+  await page.keyboard.press("Control+Shift+KeyF");
+  await expect(page.locator("[data-terminal-find-bar]")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-terminal-find-bar]")).toHaveCount(0);
+
+  // 1. Kill RPC fails -> terminal stays running, keeps term-1 ID, surfaces error, and still receives output.
+  await page.locator("[data-terminal-kill]").click();
+  await expect(page.locator("[data-terminal-kill-error]")).toContainText("close rpc failed");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running");
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-1");
+  await expect(page.locator("[data-terminal-exited]")).toHaveCount(0);
+
+  sendFrame!("term-stream-1", {
+    kind: "bytes",
+    seq: 1,
+    data_base64: Buffer.from("STILL_ALIVE_AFTER_KILL_ERR\r\n", "utf8").toString("base64"),
+  });
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain("STILL_ALIVE_AFTER_KILL_ERR");
+
+  // 2. Second Kill awaits confirmation; concurrent closed frame transitions cleanly to exited (tab stays open),
+  //    and late RPC resolution causes no errors.
+  await page.locator("[data-terminal-kill]").click();
+  await expect.poll(() => releasePendingClose !== null, { timeout: 5_000 }).toBe(true);
+  // While terminal_close is still pending, terminal has NOT prematurely switched to exited.
+  await expect(pane).toHaveAttribute("data-terminal-status", "running");
+
+  sendFrame!("term-stream-1", { kind: "closed", seq: 2, reason: "eof" });
+  await expect(pane).toHaveAttribute("data-terminal-status", "exited");
+  await expect(page.locator("[data-terminal-exited]")).toContainText("Process terminated");
+  await expect(page.locator("[data-terminal-kill-error]")).toHaveCount(0);
+
+  releasePendingClose!();
+  await page.waitForTimeout(100);
+  await expect(pane).toHaveAttribute("data-terminal-status", "exited");
   expect(pageErrors).toEqual([]);
 });

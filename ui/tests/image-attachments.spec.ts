@@ -1517,3 +1517,157 @@ test("ImageLightbox & ImageViewer: checkerboard toggle, keyboard/wheel zoom, min
   await page.keyboard.press("Escape");
   await expect(lightbox).toHaveCount(0);
 });
+
+test("ImageLightbox & ImageViewer: large image Fit scale derives from rendered/natural dimensions and disables zoom-out at/below min", async ({
+  page,
+}) => {
+  const hugeSvgB64 = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="3000"><rect width="4000" height="3000" fill="#3498db"/></svg>',
+    "utf8",
+  ).toString("base64");
+  const mediumSvgB64 = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1500"><rect width="2000" height="1500" fill="#2ecc71"/></svg>',
+    "utf8",
+  ).toString("base64");
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary()],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {
+              "local:img": {
+                open: true,
+                layout: "split",
+                active_tab_id: "fs:assets/huge.svg",
+                tabs: [
+                  {
+                    id: "fs:assets/huge.svg",
+                    kind: "file",
+                    title: "huge.svg",
+                    scroll_top: 0,
+                  },
+                ],
+                closed_tabs: [],
+              },
+            },
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:img",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [
+            makeTurnWithAttachments("turn-huge", [
+              {
+                attachment_id: "att-huge",
+                media_type: "image/svg+xml",
+                byte_length: Buffer.from(hugeSvgB64, "base64").length,
+                availability: "available",
+                text_fallback: "huge.svg",
+              },
+              {
+                attachment_id: "att-medium",
+                media_type: "image/svg+xml",
+                byte_length: Buffer.from(mediumSvgB64, "base64").length,
+                availability: "available",
+                text_fallback: "medium.svg",
+              },
+            ]),
+          ],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "read_attachment") {
+        const b64 = req.artifact_id === "att-medium" ? mediumSvgB64 : hugeSvgB64;
+        data = {
+          artifact_id: req.artifact_id,
+          offset: 0,
+          total_bytes: Buffer.from(b64, "base64").length,
+          media_type: "image/svg+xml",
+          data_base64: b64,
+        };
+      } else if (req.type === "fs_read_image") {
+        data = {
+          rel_path: req.rel_path,
+          mime: "image/svg+xml",
+          size: Buffer.from(hugeSvgB64, "base64").length,
+          data_base64: hugeSvgB64,
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:img", entries: [] };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await page.goto("/");
+
+  // 1. ImageViewer with 4000x3000 image displayed in split pane (fit scale <= 25%).
+  const viewer = page.locator("[data-image-viewer]");
+  await expect(viewer).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator("[data-image-meta]")).toContainText("4000×3000");
+  await expect(page.locator("[data-img-zoom-label]")).toHaveText("Fit");
+  await expect(page.locator("[data-img-zoom-out]")).toBeDisabled();
+
+  // Pressing '-' in Fit mode must NOT enlarge to 75%.
+  await viewer.focus();
+  await page.keyboard.press("-");
+  await expect(page.locator("[data-img-zoom-label]")).toHaveText("Fit");
+
+  // Zooming in from ~12-15% fit scale steps to 25% (NOT 125%).
+  await page.locator("[data-img-zoom-in]").click();
+  await expect(page.locator("[data-img-zoom-label]")).toHaveText("25%");
+
+  // 2. ImageLightbox with 4000x3000 image (fit scale <= 25% at 1280x840).
+  await page.locator("[data-prompt-image-thumb]").nth(0).click();
+  await expect(page.locator("[data-image-lightbox]")).toBeVisible();
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("Fit");
+  await expect(page.locator("[data-lightbox-zoom-out]")).toBeDisabled();
+  await page.keyboard.press("-");
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("Fit");
+  await page.locator("[data-lightbox-zoom-in]").click();
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("25%");
+
+  // 3. Navigate to 2000x1500 image (~40-50% fit scale) -> zoom-out enabled and steps down to 25% (not 75%).
+  await page.locator("[data-image-lightbox-next]").click();
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("Fit");
+  await expect(page.locator("[data-lightbox-zoom-out]")).toBeEnabled();
+  await page.locator("[data-lightbox-zoom-out]").click();
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("25%");
+  await expect(page.locator("[data-lightbox-zoom-out]")).toBeDisabled();
+
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-image-lightbox]")).toHaveCount(0);
+});

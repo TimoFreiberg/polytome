@@ -29,6 +29,7 @@ export function formatFileSize(bytes: number): string {
 export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPath: string }) {
   const [mode, setMode] = createSignal<"fit" | "zoom">("fit");
   const [scale, setScale] = createSignal(1);
+  const [fitScale, setFitScale] = createSignal<number | null>(null);
   const [dims, setDims] = createSignal<{ w: number; h: number } | null>(null);
   const [imgError, setImgError] = createSignal(false);
   const [checker, setChecker] = createSignal(true);
@@ -36,18 +37,54 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
   let loadGen = 0;
   let viewerEl: HTMLDivElement | undefined;
   let stageEl: HTMLDivElement | undefined;
+  let imgEl: HTMLImageElement | undefined;
+  let imgResizeObs: ResizeObserver | null = null;
   let stopPanListeners: (() => void) | null = null;
 
   onCleanup(() => {
     stopPanListeners?.();
     stopPanListeners = null;
+    imgResizeObs?.disconnect();
+    imgResizeObs = null;
   });
+
+  const measureFitScale = () => {
+    if (mode() !== "fit" || !imgEl) return;
+    if (imgEl.naturalWidth > 0) {
+      const renderedW = imgEl.clientWidth;
+      if (renderedW > 0) {
+        setFitScale(renderedW / imgEl.naturalWidth);
+        return;
+      }
+    }
+    setFitScale(null);
+  };
+
+  const attachImgRef = (el: HTMLImageElement) => {
+    imgEl = el;
+    imgResizeObs?.disconnect();
+    if (typeof ResizeObserver !== "undefined") {
+      imgResizeObs = new ResizeObserver(() => measureFitScale());
+      imgResizeObs.observe(el);
+    }
+    measureFitScale();
+  };
+
+  const getEffectiveScale = (): number => {
+    if (mode() !== "fit") return scale();
+    if (imgEl && imgEl.naturalWidth > 0) {
+      const renderedW = imgEl.clientWidth;
+      if (renderedW > 0) return renderedW / imgEl.naturalWidth;
+    }
+    return fitScale() ?? 1;
+  };
 
   const [data, { refetch }] = createResource(
     () => ({ ...fsTarget(p.client, p.view), rel_path: p.relPath }),
     async (req) => {
       const gen = ++loadGen;
       setDims(null);
+      setFitScale(null);
       setImgError(false);
       setMode("fit");
       setScale(1);
@@ -58,11 +95,14 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
   );
 
   const loadedData = () => (data.state === "ready" ? data() : undefined);
-  const atMinZoom = () => mode() === "zoom" && scale() <= MIN_ZOOM + 0.001;
-  const atMaxZoom = () => mode() === "zoom" && scale() >= MAX_ZOOM - 0.001;
+  const currentScale = () => (mode() === "fit" ? (fitScale() ?? 1) : scale());
+  const atMinZoom = () => currentScale() <= MIN_ZOOM + 0.001;
+  const atMaxZoom = () => currentScale() >= MAX_ZOOM - 0.001;
 
   function stepZoom(dir: 1 | -1) {
-    const cur = mode() === "fit" ? 1 : scale();
+    const cur = getEffectiveScale();
+    if (dir < 0 && cur <= MIN_ZOOM + 0.001) return;
+    if (dir > 0 && cur >= MAX_ZOOM - 0.001) return;
     const list = dir > 0 ? ZOOM_STEPS : [...ZOOM_STEPS].reverse();
     const next = list.find((z) => (dir > 0 ? z > cur + 0.001 : z < cur - 0.001));
     setScale(next ?? (dir > 0 ? MAX_ZOOM : MIN_ZOOM));
@@ -72,6 +112,8 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
   function resetToFit() {
     setMode("fit");
     setScale(1);
+    setFitScale(null);
+    requestAnimationFrame(() => measureFitScale());
   }
 
   function handleKeyDown(e: KeyboardEvent) {
@@ -274,6 +316,7 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
                   }
                 >
                   <img
+                    ref={attachImgRef}
                     class="img-preview"
                     classList={{ fit: mode() === "fit", checker: checker() }}
                     src={`data:${res().mime};base64,${res().data_base64}`}
@@ -286,10 +329,12 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
                       setImgError(false);
                       const el = e.currentTarget;
                       if (el.naturalWidth > 0 && el.naturalHeight > 0) setDims({ w: el.naturalWidth, h: el.naturalHeight });
+                      measureFitScale();
                     }}
                     onError={() => {
                       if (gen !== loadGen) return;
                       setDims(null);
+                      setFitScale(null);
                       setImgError(true);
                     }}
                   />

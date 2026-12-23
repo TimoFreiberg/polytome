@@ -424,14 +424,69 @@ test("Lezer syntax highlight + Word Wrap, Mermaid diagram + error fallback, loca
   await expect(searchLink).toHaveAttribute("data-file-link-kind", "search");
   await expect(searchLink).toHaveText("src/lib.rs");
 
-  // 4. Mermaid rendering + Source toggle + parse-error fallback.
+  // 4. Mermaid rendering + strict SVG sanitization + both Source/Diagram toggle directions + parse-error fallback.
   const validMermaid = lastTurn.locator('[data-mermaid-block="true"]').nth(0);
   await expect(validMermaid).toHaveAttribute("data-mermaid-state", "rendered", {
     timeout: 15_000,
   });
-  await expect(validMermaid.locator("[data-mermaid-diagram] svg")).toBeVisible();
-  await validMermaid.locator("[data-mermaid-toggle]").click();
-  await expect(validMermaid.locator("pre")).toBeVisible();
+  const diagramWrap = validMermaid.locator("[data-mermaid-diagram]");
+  const sourcePre = validMermaid.locator("pre");
+  const toggleBtn = validMermaid.locator("[data-mermaid-toggle]");
+  await expect(diagramWrap).toBeVisible();
+  await expect(diagramWrap.locator("svg")).toBeVisible();
+  await expect(sourcePre).toBeHidden();
+  // Rendered Mermaid SVG must not include foreignObject, <style>, or active/external elements.
+  expect(await diagramWrap.locator("foreignObject, style, script, iframe, object, embed, link").count()).toBe(0);
+
+  // Toggle to Source: diagram must be hidden and source visible.
+  await toggleBtn.click();
+  await expect(diagramWrap).toBeHidden();
+  await expect(sourcePre).toBeVisible();
+  await expect(toggleBtn).toHaveText("Diagram");
+
+  // Toggle back to Diagram: diagram must be visible and source hidden.
+  await toggleBtn.click();
+  await expect(diagramWrap).toBeVisible();
+  await expect(sourcePre).toBeHidden();
+  await expect(toggleBtn).toHaveText("Source");
+
+  // Direct sanitizer check: strips foreignObject, <style>, external href/xlink:href/url(...), and CSS expression(...),
+  // while preserving local #id references and safe inline styles.
+  const sanitized = await page.evaluate(async () => {
+    const modPath: string = "/src/mermaidBlock.ts";
+    const mod = (await import(modPath)) as typeof import("../src/mermaidBlock");
+    const dirty = [
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">',
+      "<style>@import url(https://evil.example.com/leak.css); rect { fill: red; }</style>",
+      '<foreignObject width="100" height="50"><div xmlns="http://www.w3.org/1999/xhtml"><img src="https://evil.example.com/p.png"/></div></foreignObject>',
+      "<script>alert(1)</script>",
+      '<iframe src="https://evil.example.com"></iframe>',
+      '<a id="a-ext" href="https://evil.example.com/sprite.svg#a">ext</a>',
+      '<a id="a-loc" href="#local-marker">loc</a>',
+      '<path id="p1" marker-end="url(#arrow)" filter="url(https://evil.example.com/f.svg#x)" />',
+      '<rect id="r1" style="background: url(https://evil.example.com/bg.png); width: expression(alert(1)); fill: #123456;" />',
+      "</svg>",
+    ].join("");
+    const clean = mod.sanitizeMermaidSvg(dirty);
+    const doc = new DOMParser().parseFromString(clean, "image/svg+xml");
+    return {
+      clean,
+      forbiddenCount: doc.querySelectorAll("foreignObject, style, script, iframe, object, embed, link").length,
+      extHref: doc.querySelector("#a-ext")?.getAttribute("href") ?? null,
+      locHref: doc.querySelector("#a-loc")?.getAttribute("href") ?? null,
+      p1Marker: doc.querySelector("#p1")?.getAttribute("marker-end") ?? null,
+      p1Filter: doc.querySelector("#p1")?.getAttribute("filter") ?? null,
+      r1Style: doc.querySelector("#r1")?.getAttribute("style") ?? "",
+    };
+  });
+  expect(sanitized.forbiddenCount).toBe(0);
+  expect(sanitized.clean).not.toContain("evil.example.com");
+  expect(sanitized.clean).not.toContain("expression(");
+  expect(sanitized.extHref).toBeNull();
+  expect(sanitized.locHref).toBe("#local-marker");
+  expect(sanitized.p1Marker).toBe("url(#arrow)");
+  expect(sanitized.p1Filter).toBeNull();
+  expect(sanitized.r1Style).toContain("fill: #123456");
 
   const brokenMermaid = lastTurn.locator('[data-mermaid-block="true"]').nth(1);
   await expect(brokenMermaid).toHaveAttribute("data-mermaid-state", "error", {
@@ -483,4 +538,156 @@ test("Lezer syntax highlight + Word Wrap, Mermaid diagram + error fallback, loca
     return Math.abs(btn.left + btn.width / 2 - (wrap.left + wrap.width / 2));
   });
   expect(centerDelta).toBeLessThan(4);
+});
+
+test("Transcript Find temporarily expands nested Raw input disclosure and restores original state on close", async ({
+  page,
+}) => {
+  const turn = {
+    kind: "turn",
+    turn_id: "t-find-raw",
+    generation: 1,
+    prompt_id: "p-find-raw",
+    user_prompt: { text: "Inspect config", images_count: 0 },
+    activity_groups: [
+      {
+        group_id: "g-read",
+        kind: "read",
+        label: "Read 1 file",
+        in_progress: false,
+        items: [
+          {
+            tool_use_id: "tu-r1",
+            tool_name: "read_file",
+            category: "read",
+            status: "ok",
+            summary_label: "Read config.toml",
+            duration_ms: 40,
+            input_json: {
+              path: "config.toml",
+              extra_token: "secret_raw_input_needle_98765",
+            },
+            output_text: "ok",
+          },
+        ],
+      },
+    ],
+    pre_answer_prose: [],
+    final_answer_markdown: "Checked config.",
+    completion: { state: "completed_collapsed", duration_ms: 200 },
+    started_at_ms: Date.now() - 2000,
+    ended_at_ms: Date.now() - 1800,
+  };
+
+  await setupAuditMock(page, { turns: [turn] });
+  await page.goto("/?pt_token=test");
+
+  await expect(page.locator('[data-turn="t-find-raw"]')).toBeVisible();
+
+  // Open Find and search for text that exists ONLY inside collapsed Raw input JSON.
+  await page.keyboard.press("Meta+f");
+  const findInput = page.locator("[data-find-bar] input");
+  await expect(findInput).toBeVisible();
+  await findInput.fill("secret_raw_input_needle_98765");
+
+  await expect(page.locator("[data-find-bar]")).toContainText("1 / 1");
+  const rawInputDetails = page.locator("[data-tool-raw-json]").first();
+  await expect(rawInputDetails).toBeVisible();
+  expect(await rawInputDetails.evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
+  const rawContentBox = await rawInputDetails.locator("pre").boundingBox();
+  expect(rawContentBox).not.toBeNull();
+  expect(rawContentBox!.height).toBeGreaterThan(0);
+
+  // Closing Find restores the nested Raw input disclosure back to collapsed.
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-find-bar]")).toHaveCount(0);
+  // Expand the activity/group/tool manually to verify Raw input was restored to closed.
+  const durationBtn = page.locator('[data-turn="t-find-raw"] .duration');
+  if (await durationBtn.isVisible()) {
+    const groupVisible = await page.locator('[data-turn="t-find-raw"] details.group').isVisible();
+    if (!groupVisible) await durationBtn.click();
+  }
+  const groupEl = page.locator('[data-turn="t-find-raw"] details.group').first();
+  if (!(await groupEl.evaluate((el) => (el as HTMLDetailsElement).open))) {
+    await groupEl.locator("> summary").click();
+  }
+  const toolEl = groupEl.locator("[data-tool-row]").first();
+  if (!(await toolEl.evaluate((el) => (el as HTMLDetailsElement).open))) {
+    await toolEl.locator("> summary").click();
+  }
+  expect(await rawInputDetails.evaluate((el) => (el as HTMLDetailsElement).open)).toBe(false);
+
+  // If the user manually opened Raw input before Find, closing Find keeps it open.
+  await rawInputDetails.locator("> summary").click();
+  expect(await rawInputDetails.evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
+  await page.keyboard.press("Meta+f");
+  await page.locator("[data-find-bar] input").fill("secret_raw_input_needle_98765");
+  await expect(page.locator("[data-find-bar]")).toContainText("1 / 1");
+  await page.keyboard.press("Escape");
+  expect(await rawInputDetails.evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
+});
+
+test("Narrow (<730px) topbar padding keeps fixed nav controls from overlapping session title and full-width tabs when sidebar is open", async ({
+  page,
+}) => {
+  await setupAuditMock(page, {
+    turns: [
+      {
+        kind: "turn",
+        turn_id: "t-narrow",
+        generation: 1,
+        prompt_id: "p-narrow",
+        user_prompt: { text: "Hello", images_count: 0 },
+        activity_groups: [],
+        pre_answer_prose: [],
+        final_answer_markdown: "World.",
+        completion: { state: "completed_collapsed", duration_ms: 100 },
+        started_at_ms: Date.now() - 1000,
+        ended_at_ms: Date.now() - 900,
+      },
+    ],
+  });
+
+  await page.setViewportSize({ width: 680, height: 640 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".workbench-bar")).toBeVisible();
+
+  // Ensure sidebar is open below 730px.
+  const shell = page.locator(".shell");
+  if ((await shell.getAttribute("data-sidebar-open")) !== "true") {
+    await page.locator("[data-toggle-sidebar]").click();
+  }
+  await expect(shell).toHaveAttribute("data-sidebar-open", "true");
+
+  const barMetrics = await page.evaluate(() => {
+    const shellEl = document.querySelector(".shell") as HTMLElement;
+    const chromeLeftW = parseFloat(getComputedStyle(shellEl).getPropertyValue("--chrome-left-w"));
+    const bar = document.querySelector(".workbench-bar") as HTMLElement;
+    const head = document.querySelector(".workbench-bar .wb-bar-head") as HTMLElement;
+    return {
+      chromeLeftW,
+      barPadLeft: parseFloat(getComputedStyle(bar).paddingLeft),
+      headLeft: head.getBoundingClientRect().left,
+    };
+  });
+  expect(barMetrics.barPadLeft).toBeGreaterThanOrEqual(barMetrics.chromeLeftW);
+  expect(barMetrics.headLeft).toBeGreaterThanOrEqual(barMetrics.chromeLeftW);
+
+  // Open right sidebar drawer (becomes full-width layout below 730px) while sidebar remains open.
+  await page.locator("[data-toggle-drawer]").click();
+  await expect(page.locator("[data-workbench]")).toHaveAttribute("data-workbench-layout", "full");
+  await expect(shell).toHaveAttribute("data-sidebar-open", "true");
+  const tabbar = page.locator(".rs-tabbar");
+  await expect(tabbar).toBeVisible();
+
+  const tabbarMetrics = await page.evaluate(() => {
+    const shellEl = document.querySelector(".shell") as HTMLElement;
+    const chromeLeftW = parseFloat(getComputedStyle(shellEl).getPropertyValue("--chrome-left-w"));
+    const tb = document.querySelector(".rs-tabbar") as HTMLElement;
+    return {
+      chromeLeftW,
+      tabbarPadLeft: parseFloat(getComputedStyle(tb).paddingLeft),
+    };
+  });
+  expect(tabbarMetrics.tabbarPadLeft).toBeGreaterThanOrEqual(tabbarMetrics.chromeLeftW);
 });

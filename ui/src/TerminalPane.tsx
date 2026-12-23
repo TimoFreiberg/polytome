@@ -63,6 +63,10 @@ interface SessionTerminalEntry {
   setErrorDetail: Setter<string>;
   exitDetail: Accessor<string>;
   setExitDetail: Setter<string>;
+  killing: Accessor<boolean>;
+  setKilling: Setter<boolean>;
+  killError: Accessor<string>;
+  setKillError: Setter<string>;
   overflowDropped: Accessor<number>;
   setOverflowDropped: Setter<number>;
   clipboardNotice: Accessor<string>;
@@ -222,6 +226,8 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
     const [rows, setRows] = createSignal(24);
     const [errorDetail, setErrorDetail] = createSignal("");
     const [exitDetail, setExitDetail] = createSignal("");
+    const [killing, setKilling] = createSignal(false);
+    const [killError, setKillError] = createSignal("");
     const [overflowDropped, setOverflowDropped] = createSignal(0);
     const [clipboardNotice, setClipboardNotice] = createSignal("");
     const handle = createTerminalHandle();
@@ -230,6 +236,7 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
       resolvedCwd, setResolvedCwd,
       cols, setCols, rows, setRows,
       errorDetail, setErrorDetail, exitDetail, setExitDetail,
+      killing, setKilling, killError, setKillError,
       overflowDropped, setOverflowDropped, clipboardNotice, setClipboardNotice,
       clipboardTimer: null,
       streamSub: null, generation: 0, exitHandled: false, pendingReattach: false, pendingReattachTerminalId: null, client, disposeRoot,
@@ -290,13 +297,21 @@ function handleTerminalExit(
   if (entry.terminalId() !== expectedTerminalId) return;
   if (entry.exitHandled) return;
   entry.exitHandled = true;
+  const wasKilling = entry.killing();
+  entry.setKilling(false);
+  entry.setKillError("");
   const nonZeroMsg = formatNonZeroExit(reason);
-  if (nonZeroMsg) {
+  if (wasKilling || nonZeroMsg) {
     entry.streamSub?.unsubscribe();
     entry.streamSub = null;
     entry.setTerminalId(null);
-    entry.setExitDetail(nonZeroMsg);
+    entry.setExitDetail(nonZeroMsg ?? "Process terminated");
     entry.setStatus("exited");
+    if (!wasKilling) {
+      void entry.client
+        .call({ type: "terminal_close", terminal_id: expectedTerminalId })
+        .catch(() => {});
+    }
     return;
   }
   const sessionKey = entry.sessionKey;
@@ -427,6 +442,8 @@ async function startTerminal(
   entry.setTerminalId(null);
   entry.setErrorDetail("");
   entry.setExitDetail("");
+  entry.setKilling(false);
+  entry.setKillError("");
   entry.setOverflowDropped(0);
   entry.setStatus("connecting");
   if (prevId) {
@@ -639,6 +656,13 @@ function formatCwdLabel(cwd: string, projectRoot?: string): string {
   return parts.slice(-2).join("/");
 }
 
+function isMacPlatform(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+  );
+}
+
 export function TerminalPane(p: {
   client: Live;
   view: SessionViewSnapshot;
@@ -710,7 +734,11 @@ export function TerminalPane(p: {
     });
     const onPaneKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.defaultPrevented) return;
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.code === "KeyF") {
+      const isMac = isMacPlatform();
+      const isFindShortcut = isMac
+        ? e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyF"
+        : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && e.code === "KeyF";
+      if (isFindShortcut) {
         e.preventDefault();
         e.stopPropagation();
         openFind();
@@ -747,17 +775,53 @@ export function TerminalPane(p: {
     entry.handle.focus();
   };
 
-  const onKill = () => {
+  const onKill = async () => {
     const tid = entry.terminalId();
-    if (!tid || entry.status() !== "running") return;
-    entry.generation += 1;
-    entry.exitHandled = true;
-    entry.streamSub?.unsubscribe();
-    entry.streamSub = null;
-    entry.setTerminalId(null);
-    entry.setExitDetail("Process terminated");
-    entry.setStatus("exited");
-    void p.client.call({ type: "terminal_close", terminal_id: tid }).catch(() => {});
+    if (!tid || entry.status() !== "running" || entry.killing()) return;
+    const gen = entry.generation;
+    entry.setKilling(true);
+    entry.setKillError("");
+    try {
+      await p.client.call({ type: "terminal_close", terminal_id: tid });
+      if (
+        sessionTerminals.get(sessionKey) !== entry ||
+        entry.generation !== gen ||
+        entry.terminalId() !== tid ||
+        entry.exitHandled
+      ) {
+        entry.setKilling(false);
+        return;
+      }
+      entry.exitHandled = true;
+      entry.setKilling(false);
+      entry.streamSub?.unsubscribe();
+      entry.streamSub = null;
+      entry.setTerminalId(null);
+      entry.setExitDetail("Process terminated");
+      entry.setStatus("exited");
+    } catch (err) {
+      if (
+        sessionTerminals.get(sessionKey) !== entry ||
+        entry.generation !== gen ||
+        entry.terminalId() !== tid ||
+        entry.exitHandled
+      ) {
+        entry.setKilling(false);
+        return;
+      }
+      entry.setKilling(false);
+      if (isAuthoritativeTerminalGoneError(err)) {
+        entry.exitHandled = true;
+        entry.streamSub?.unsubscribe();
+        entry.streamSub = null;
+        entry.setTerminalId(null);
+        entry.setExitDetail("Process terminated");
+        entry.setStatus("exited");
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      entry.setKillError(msg ? `Failed to kill terminal: ${msg}` : "Failed to kill terminal");
+    }
   };
 
   const onCloseTab = () => {
@@ -814,7 +878,7 @@ export function TerminalPane(p: {
               class="term-action-btn"
               classList={{ chosen: findOpen() }}
               data-terminal-find-btn
-              title="Find in terminal (⌘F)"
+              title={isMacPlatform() ? "Find in terminal (⌘F)" : "Find in terminal (Ctrl+Shift+F)"}
               aria-label="Find in terminal"
               onClick={() => (findOpen() ? closeFind() : openFind())}
             >
@@ -837,7 +901,8 @@ export function TerminalPane(p: {
                 data-terminal-kill
                 title="Kill terminal"
                 aria-label="Kill terminal"
-                onClick={onKill}
+                disabled={entry.killing()}
+                onClick={() => void onKill()}
               >
                 <Square />
               </button>
@@ -978,6 +1043,19 @@ export function TerminalPane(p: {
               }
               entry.setClipboardNotice("");
             }}
+          >
+            Dismiss
+          </button>
+        </div>
+      </Show>
+
+      <Show when={entry.killError()}>
+        <div class="term-banner error" data-terminal-kill-error role="alert">
+          <span class="truncate">{entry.killError()}</span>
+          <button
+            type="button"
+            data-terminal-kill-error-dismiss
+            onClick={() => entry.setKillError("")}
           >
             Dismiss
           </button>

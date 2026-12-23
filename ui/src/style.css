@@ -816,6 +816,9 @@ small svg.lucide {
   display: flex;
   justify-content: center;
 }
+.mermaid-diagram[hidden] {
+  display: none;
+}
 .mermaid-diagram svg {
   max-width: 100%;
   height: auto;
@@ -965,10 +968,6 @@ pre {
   }
   .sidebar-drag {
     display: none;
-  }
-  .workbench-bar,
-  .workbench[data-workbench-layout="full"] .rs-tabbar {
-    padding-left: calc(var(--chrome-left-w) + 4px);
   }
   .sidebar-resize {
     display: none;
@@ -3539,6 +3538,11 @@ input.jj-rev-input,
 .shell[data-sidebar-open="false"] .workbench-bar {
   padding-left: calc(var(--chrome-left-w) + 4px);
 }
+@media (max-width: 730px) {
+  .workbench-bar {
+    padding-left: calc(var(--chrome-left-w) + 4px);
+  }
+}
 .wb-bar-head {
   flex: 1 1 60px;
   min-width: 0;
@@ -4062,6 +4066,11 @@ input.jj-rev-input,
 }
 .shell[data-sidebar-open="false"] .workbench[data-workbench-layout="full"] .rs-tabbar {
   padding-left: calc(var(--chrome-left-w) + 4px);
+}
+@media (max-width: 730px) {
+  .workbench[data-workbench-layout="full"] .rs-tabbar {
+    padding-left: calc(var(--chrome-left-w) + 4px);
+  }
 }
 .rs-tabs {
   flex: 1;
