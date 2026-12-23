@@ -1,0 +1,486 @@
+import { test, expect, type Page } from "@playwright/test";
+
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+const TINY_PNG_DATA_URL = `data:image/png;base64,${TINY_PNG_BASE64}`;
+
+const BASE_HEADER = {
+  title: "Transcript & Markdown Audit",
+  title_is_manual: false,
+  starred: false,
+  cwd: "/repo",
+  project_cwd: "/repo",
+  active_facet: "execute",
+  active_model: "gpt-5.4",
+  model_options: {},
+  permission_monitor: "ask",
+  notification_autodrain: false,
+};
+
+function makeSummary(turnInFlight = false) {
+  return {
+    session_key: "local:audit",
+    host_id: "local",
+    remote_host_label: null,
+    session_id: "s-audit",
+    project_path: "/repo",
+    project_name: "repo",
+    title: "Transcript & Markdown Audit",
+    starred: false,
+    lifecycle: "live",
+    activity: {
+      turn_in_flight: turnInFlight,
+      active_job_count: 1,
+      active_service_count: 0,
+      waiting_interrogative: null,
+      unread_completion: false,
+      discreet_error: null,
+    },
+    warm_cache: { state: "unknown" },
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+  };
+}
+
+async function setupAuditMock(
+  page: Page,
+  opts: {
+    turns: unknown[];
+    evidence?: unknown[];
+    todos?: unknown[];
+    jobs?: unknown[];
+    turnInFlight?: boolean;
+  },
+) {
+  let emit!: (ev: Record<string, unknown>) => void;
+  const fsReadImageCalls: string[] = [];
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (ev) => ws.send(JSON.stringify({ event: ev }));
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary(!!opts.turnInFlight)],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:audit",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: opts.turns,
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: {
+            jobs: opts.jobs ?? [],
+            todos: opts.todos ?? [],
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:audit", entries: opts.evidence ?? [] };
+      } else if (req.type === "fs_read_image") {
+        fsReadImageCalls.push(String(req.rel_path ?? ""));
+        data = {
+          rel_path: String(req.rel_path ?? ""),
+          mime: "image/png",
+          data_base64: TINY_PNG_BASE64,
+          size: 68,
+        };
+      } else if (req.type === "read_job_output") {
+        data = {
+          handle: String(req.handle ?? ""),
+          stream: "stdout",
+          offset: 0,
+          next_offset: 12,
+          chunk: "job output!\n",
+          eof: true,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  return { emit: (ev: Record<string, unknown>) => emit(ev), fsReadImageCalls };
+}
+
+test("semantic activity summaries, formatted ToolRow with RetainedDiffPreviewView, duration_ms, promoted_job_handle, TurnEditsCard (via tools), and TodoBar token", async ({
+  page,
+}) => {
+  const now = Date.now();
+  const inProgTurn = {
+    kind: "turn",
+    turn_id: "t-live",
+    generation: 1,
+    prompt_id: "p-live",
+    user_prompt: { text: "Edit files and run tests", images_count: 0 },
+    activity_groups: [
+      {
+        group_id: "g-edits",
+        kind: "edit",
+        label: "Edited 3 files",
+        metric: "+12 -3",
+        in_progress: false,
+        items: [
+          {
+            tool_use_id: "tu-e1",
+            tool_name: "file_edit",
+            category: "edit",
+            status: "ok",
+            summary_label: "Edit src/a.ts",
+            duration_ms: 420,
+            input_json: { path: "src/a.ts", old_str: "a", new_str: "b" },
+            diff_preview: {
+              summary: "Updated src/a.ts",
+              added_lines: 1,
+              removed_lines: 1,
+              omitted_line_count: 0,
+              lines: [
+                { kind: "hunk", old_start: 1, old_len: 1, new_start: 1, new_len: 1 },
+                { kind: "removed", text: "const a = 1;" },
+                { kind: "added", text: "const a = 2;" },
+              ],
+            },
+          },
+          {
+            tool_use_id: "tu-e2",
+            tool_name: "file_edit",
+            category: "edit",
+            status: "ok",
+            summary_label: "Edit src/b.ts",
+            duration_ms: 150,
+            input_json: { path: "src/b.ts" },
+          },
+          {
+            tool_use_id: "tu-e3",
+            tool_name: "file_edit",
+            category: "edit",
+            status: "ok",
+            summary_label: "Edit src/c.ts",
+            duration_ms: 110,
+            input_json: { path: "src/c.ts" },
+          },
+        ],
+      },
+      {
+        group_id: "g-shell",
+        kind: "shell",
+        label: "Run cargo test",
+        in_progress: true,
+        items: [
+          {
+            tool_use_id: "tu-s1",
+            tool_name: "shell",
+            category: "shell",
+            status: "backgrounded",
+            summary_label: "cargo test --workspace",
+            duration_ms: 1460,
+            input_json: { command: "cargo test --workspace", cwd: "/repo" },
+            output_text: "running 4 tests\nok",
+            promoted_job_handle: "job-bg-42",
+          },
+          {
+            tool_use_id: "tu-s2",
+            tool_name: "shell",
+            category: "shell",
+            status: "ok",
+            summary_label: "pnpm check",
+            duration_ms: 820,
+            input_json: { command: "pnpm check" },
+          },
+        ],
+      },
+    ],
+    pre_answer_prose: [],
+    final_answer_markdown: "",
+    completion: { state: "in_progress", started_at_ms: now - 3000 },
+    started_at_ms: now - 3000,
+    ended_at_ms: null,
+  };
+
+  const doneTurn = {
+    kind: "turn",
+    turn_id: "t-done",
+    generation: 1,
+    prompt_id: "p-done",
+    user_prompt: { text: "Finish previous edit", images_count: 0 },
+    activity_groups: [],
+    pre_answer_prose: [],
+    final_answer_markdown: "Done.",
+    completion: { state: "completed_collapsed", duration_ms: 1200 },
+    started_at_ms: now - 10_000,
+    ended_at_ms: now - 8800,
+  };
+
+  await setupAuditMock(page, {
+    turns: [doneTurn, inProgTurn],
+    turnInFlight: true,
+    jobs: [
+      {
+        handle: "job-bg-42",
+        job_kind: "shell",
+        label: "cargo test --workspace",
+        status: "running",
+      },
+    ],
+    evidence: [
+      {
+        kind: "edit",
+        abs_path: "/repo/src/a.ts",
+        turn_index: 0,
+        prompt_id: "p-done",
+        call_id: "c-1",
+      },
+    ],
+    todos: [
+      { id: "td-1", title: "Completed task", status: "completed" },
+      { id: "td-2", title: "Active task", status: "in_progress" },
+    ],
+  });
+
+  await page.goto("/?pt_token=test");
+
+  // 1. Semantic activity summary: "Edited 3 files, ran 2 commands" (no "5 tool calls · " prefix).
+  const liveDuration = page.locator('[data-turn="t-live"] .duration.running');
+  await expect(liveDuration).toBeVisible();
+  await expect(liveDuration).toContainText("Edited 3 files, ran 2 commands");
+  await expect(liveDuration).not.toContainText("tool calls ·");
+
+  // Expand live turn activity -> expand groups -> inspect formatted ToolRows.
+  await liveDuration.click();
+  const editGroup = page.locator('[data-turn="t-live"] details.group').nth(0);
+  await editGroup.locator("> summary").click();
+  const firstEditRow = editGroup.locator("[data-tool-row]").first();
+  await expect(firstEditRow.locator("[data-tool-duration]")).toHaveText("420ms");
+  await firstEditRow.locator("> summary").click();
+  await expect(firstEditRow.locator('[data-tool-path="src/a.ts"]')).toBeVisible();
+  await expect(firstEditRow.locator("[data-retained-diff-preview]")).toBeVisible();
+  await expect(firstEditRow.locator("[data-retained-diff-preview]")).toContainText("const a = 2;");
+  // Raw input JSON is collapsed by default.
+  const rawJsonDetails = firstEditRow.locator("[data-tool-raw-json]");
+  await expect(rawJsonDetails).toBeVisible();
+  expect(await rawJsonDetails.evaluate((el) => (el as HTMLDetailsElement).open)).toBe(false);
+
+  // Shell ToolRow shows `$ cmd`, `1.5s`, and clickable `promoted_job_handle`.
+  const shellGroup = page.locator('[data-turn="t-live"] details.group').nth(1);
+  await shellGroup.locator("> summary").click();
+  const shellRow = shellGroup.locator("[data-tool-row]").first();
+  await expect(shellRow.locator("[data-tool-duration]")).toHaveText("1.5s");
+  await shellRow.locator("> summary").click();
+  await expect(shellRow.locator("[data-tool-command]")).toContainText("$cargo test --workspace");
+  const jobBtn = shellRow.locator('[data-tool-promoted-job="job-bg-42"]');
+  await expect(jobBtn).toBeVisible();
+  await jobBtn.click();
+  await expect(page.locator('[data-tab-id="job:job-bg-42"]')).toBeVisible();
+
+  // 2. TurnEditsCard restores "(via tools)" qualifier.
+  const card = page.locator("[data-turn-edits-card]").first();
+  await expect(card).toContainText("Edited 1 file (via tools)");
+
+  // 3. Shimmer pauses when document.hidden becomes true.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.locator('.thread-wrap[data-doc-hidden="true"]')).toHaveCount(1);
+});
+
+test("Lezer syntax highlight + Word Wrap, Mermaid diagram + error fallback, local/data images vs blocked remote images, exact vs search file links, floating Cmd+F, 768px width, and scrollable minimap flash", async ({
+  page,
+}) => {
+  const remoteRequests: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().includes("evil.example.com")) {
+      remoteRequests.push(req.url());
+    }
+  });
+
+  const mdAnswer = [
+    "# Heading One",
+    "## Heading Two",
+    "### Heading Three",
+    "#### Heading Four",
+    "",
+    "Check `/repo/.workspaces/a/src/lib.rs:42` and relative `src/lib.rs` plus `inline_code`.",
+    "",
+    "```ts",
+    "export const answer = 42; // very long comment ".repeat(4),
+    "```",
+    "",
+    "```mermaid",
+    "graph LR",
+    "  A[Start] --> B[End]",
+    "```",
+    "",
+    "```mermaid",
+    "this is not valid mermaid syntax !!! ???",
+    "```",
+    "",
+    `![Inline data image](${TINY_PNG_DATA_URL})`,
+    "",
+    "![Local chart](assets/chart.png)",
+    "",
+    "![Blocked tracker](https://evil.example.com/tracker.png)",
+    "",
+    "| Column One | Column Two | Column Three | Column Four | Column Five | Column Six |",
+    "| --- | --- | --- | --- | --- | --- |",
+    "| wide_cell_value_alpha_123456 | wide_cell_value_beta_123456 | wide_cell_value_gamma_123456 | wide_cell_value_delta_123456 | wide_cell_value_epsilon_123456 | wide_cell_value_zeta_123456 |",
+  ].join("\n");
+
+  // Create 26 turns so minimap has 25+ entries and transcript is scrollable.
+  const turns = Array.from({ length: 26 }, (_, i) => ({
+    kind: "turn",
+    turn_id: `t-${i}`,
+    generation: 1,
+    prompt_id: `p-${i}`,
+    user_prompt: { text: `Prompt number ${i + 1}`, images_count: 0 },
+    activity_groups: [],
+    pre_answer_prose: [],
+    final_answer_markdown:
+      i === 25 ? mdAnswer : `Short answer for turn ${i + 1}.\n\nParagraph two.`,
+    completion: { state: "completed_collapsed", duration_ms: 500 },
+    started_at_ms: Date.now() - (30 - i) * 1000,
+    ended_at_ms: Date.now() - (29 - i) * 1000,
+  }));
+
+  const mock = await setupAuditMock(page, { turns });
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await page.goto("/?pt_token=test");
+
+  const lastTurn = page.locator('[data-turn="t-25"]');
+  await expect(lastTurn).toBeVisible();
+
+  // 1. Thread width is narrowed to 768px and wide table can expand beyond 768px.
+  const layoutMetrics = await page.evaluate(() => {
+    const prose = document.querySelector(".prose") as HTMLElement;
+    const table = document.querySelector('[data-turn="t-25"] .markdown table') as HTMLElement;
+    const h1 = parseFloat(getComputedStyle(document.querySelector('[data-turn="t-25"] h1')!).fontSize);
+    const h2 = parseFloat(getComputedStyle(document.querySelector('[data-turn="t-25"] h2')!).fontSize);
+    const h3 = parseFloat(getComputedStyle(document.querySelector('[data-turn="t-25"] h3')!).fontSize);
+    const h4 = parseFloat(getComputedStyle(document.querySelector('[data-turn="t-25"] h4')!).fontSize);
+    return {
+      proseWidth: prose.getBoundingClientRect().width,
+      tableWidth: table.getBoundingClientRect().width,
+      h1,
+      h2,
+      h3,
+      h4,
+    };
+  });
+  expect(layoutMetrics.proseWidth).toBeLessThanOrEqual(769);
+  expect(layoutMetrics.proseWidth).toBeGreaterThanOrEqual(760);
+  expect(layoutMetrics.tableWidth).toBeGreaterThan(layoutMetrics.proseWidth);
+  expect(layoutMetrics.h1).toBeGreaterThan(layoutMetrics.h2);
+  expect(layoutMetrics.h2).toBeGreaterThan(layoutMetrics.h3);
+  expect(layoutMetrics.h3).toBeGreaterThan(layoutMetrics.h4);
+
+  // 2. Lezer code highlight + Word Wrap toggle.
+  const tsCode = lastTurn.locator('code.language-ts[data-lezer-highlighted="true"]');
+  await expect(tsCode).toBeVisible({ timeout: 10_000 });
+  await expect(tsCode.locator(".tok-keyword").first()).toBeVisible();
+  await expect(tsCode.locator(".tok-number").first()).toBeVisible();
+
+  const wrapBtn = lastTurn.locator("[data-wrap-code]").first();
+  await expect(wrapBtn).toHaveAttribute("aria-pressed", "false");
+  await wrapBtn.click();
+  await expect(wrapBtn).toHaveAttribute("aria-pressed", "true");
+  await expect(lastTurn.locator(".code-block.code-wrapped")).toHaveCount(1);
+
+  // 3. File link distinction: absolute (exact, basename:line, full path tooltip) vs relative (search).
+  const exactLink = lastTurn.locator('[data-file-link="/repo/.workspaces/a/src/lib.rs:42"]');
+  await expect(exactLink).toHaveAttribute("data-file-link-kind", "exact");
+  await expect(exactLink).toHaveText("lib.rs:42");
+  await expect(exactLink).toHaveAttribute("title", "/repo/.workspaces/a/src/lib.rs:42");
+
+  const searchLink = lastTurn.locator('[data-file-link="src/lib.rs"]');
+  await expect(searchLink).toHaveAttribute("data-file-link-kind", "search");
+  await expect(searchLink).toHaveText("src/lib.rs");
+
+  // 4. Mermaid rendering + Source toggle + parse-error fallback.
+  const validMermaid = lastTurn.locator('[data-mermaid-block="true"]').nth(0);
+  await expect(validMermaid).toHaveAttribute("data-mermaid-state", "rendered", {
+    timeout: 15_000,
+  });
+  await expect(validMermaid.locator("[data-mermaid-diagram] svg")).toBeVisible();
+  await validMermaid.locator("[data-mermaid-toggle]").click();
+  await expect(validMermaid.locator("pre")).toBeVisible();
+
+  const brokenMermaid = lastTurn.locator('[data-mermaid-block="true"]').nth(1);
+  await expect(brokenMermaid).toHaveAttribute("data-mermaid-state", "error", {
+    timeout: 15_000,
+  });
+  await expect(brokenMermaid.locator("[data-mermaid-error]")).toBeVisible();
+  await expect(brokenMermaid.locator("pre")).toBeVisible();
+
+  // 5. Images: data:image/* and local path render + open ImageLightbox; remote https:// is blocked!
+  const readyImgs = lastTurn.locator('img.md-img[data-md-image-ready="true"]');
+  await expect(readyImgs).toHaveCount(2, { timeout: 10_000 });
+  expect(mock.fsReadImageCalls).toContain("assets/chart.png");
+  await expect(lastTurn.locator('[data-md-image-blocked="true"]')).toContainText(
+    "External image blocked",
+  );
+  expect(remoteRequests).toEqual([]);
+
+  await readyImgs.first().click();
+  await expect(page.locator("[data-image-lightbox]")).toBeVisible();
+  await page.locator("[data-image-lightbox-close]").click();
+  await expect(page.locator("[data-image-lightbox]")).toHaveCount(0);
+
+  // 6. Floating Cmd+F find bar does NOT shift scrollTop.
+  const thread = page.locator(".thread");
+  const scrollBeforeFind = await thread.evaluate((el) => el.scrollTop);
+  await page.keyboard.press("Meta+f");
+  const findBar = page.locator("[data-find-bar]");
+  await expect(findBar).toBeVisible();
+  const findPos = await findBar.evaluate((el) => getComputedStyle(el).position);
+  expect(findPos).toBe("absolute");
+  const scrollAfterFind = await thread.evaluate((el) => el.scrollTop);
+  expect(Math.abs(scrollAfterFind - scrollBeforeFind)).toBeLessThanOrEqual(1);
+  await page.keyboard.press("Escape");
+  await expect(findBar).toHaveCount(0);
+
+  // 7. Scrollable minimap for 25+ turns + 1.2s highlight flash on jump + centered jump-latest pill.
+  const minimapButtons = page.locator(".minimap button");
+  await expect(minimapButtons).toHaveCount(26);
+  await minimapButtons.first().hover();
+  await expect(page.locator("[data-minimap-preview]")).toBeVisible();
+  await minimapButtons.first().click();
+  await expect(page.locator('[data-turn="t-0"][data-minimap-flash="true"]')).toHaveCount(1);
+
+  const jumpBtn = page.locator("[data-jump-latest]");
+  await expect(jumpBtn).toBeVisible();
+  const centerDelta = await page.evaluate(() => {
+    const wrap = document.querySelector(".thread-wrap")!.getBoundingClientRect();
+    const btn = document.querySelector("[data-jump-latest]")!.getBoundingClientRect();
+    return Math.abs(btn.left + btn.width / 2 - (wrap.left + wrap.width / 2));
+  });
+  expect(centerDelta).toBeLessThan(4);
+});

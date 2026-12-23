@@ -45,6 +45,8 @@ import {
 } from "./ImageLightbox";
 import { openExternalUrl } from "./transport";
 import { fileUriCandidate, linkifyTranscriptElement } from "./links";
+import { highlightCodeElement } from "./codeHighlight";
+import { mountMermaidBlock } from "./mermaidBlock";
 import { writeClipboard } from "./model";
 export { writeClipboard };
 
@@ -118,72 +120,10 @@ const COPY_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
 const CHECK_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><path d="M20 6 9 17l-5-5"/></svg>';
+const WRAP_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><line x1="3" x2="21" y1="6" y2="6"/><path d="M3 12h15a3 3 0 1 1 0 6h-4"/><polyline points="16 16 14 18 16 20"/><line x1="3" x2="10" y1="18" y2="18"/></svg>';
 
-const SYN_KEYWORDS = new Set([
-  "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
-  "crate", "def", "default", "defer", "del", "do", "dyn", "elif", "else", "enum",
-  "export", "extends", "extern", "finally", "fn", "for", "from", "func", "function",
-  "go", "if", "impl", "import", "in", "interface", "is", "lambda", "let", "loop",
-  "match", "mod", "move", "mut", "new", "not", "or", "package", "pass", "pub",
-  "raise", "ref", "return", "select", "self", "Self", "static", "struct", "super",
-  "switch", "throw", "trait", "try", "type", "typeof", "unsafe", "use", "var",
-  "void", "where", "while", "with", "yield",
-]);
-const SYN_LITERALS = new Set([
-  "true", "false", "null", "undefined", "None", "True", "False", "nil", "Some", "Ok", "Err",
-]);
-
-function highlightCodeElement(codeEl: HTMLElement, lang: string) {
-  const src = codeEl.textContent ?? "";
-  if (!src || src.length > 40_000) return;
-  const lowerLang = lang.toLowerCase();
-  const hashComments = new Set([
-    "py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "ruby", "rb", "makefile",
-  ]).has(lowerLang);
-  const re = hashComments
-    ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[+\-*/%=!<>&|^~?:]+|[()[\]{}.,;])/g
-    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[+\-*/%=!<>&|^~?:]+|[()[\]{}.,;])/g;
-  const frag = document.createDocumentFragment();
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(src)) !== null) {
-    if (m.index > last) {
-      frag.append(document.createTextNode(src.slice(last, m.index)));
-    }
-    const tok = m[0];
-    let cls = "";
-    if (tok.startsWith("//") || tok.startsWith("/*") || (hashComments && tok.startsWith("#"))) {
-      cls = "tok-comment";
-    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith("`")) {
-      cls = "tok-string";
-    } else if (/^\d|^0x/i.test(tok)) {
-      cls = "tok-number";
-    } else if (/^[A-Za-z_]/.test(tok)) {
-      if (SYN_KEYWORDS.has(tok)) cls = "tok-keyword";
-      else if (SYN_LITERALS.has(tok)) cls = "tok-literal";
-      else if (/^[A-Z][A-Za-z0-9_]*$/.test(tok)) cls = "tok-type";
-      else if (src[m.index + tok.length] === "(") cls = "tok-function";
-    } else if (/^[()[\]{}.,;]$/.test(tok)) {
-      cls = "tok-punctuation";
-    } else {
-      cls = "tok-operator";
-    }
-    if (cls) {
-      const span = document.createElement("span");
-      span.className = cls;
-      span.textContent = tok;
-      frag.append(span);
-    } else {
-      frag.append(document.createTextNode(tok));
-    }
-    last = m.index + tok.length;
-  }
-  if (last < src.length) {
-    frag.append(document.createTextNode(src.slice(last)));
-  }
-  codeEl.textContent = "";
-  codeEl.append(frag);
-}
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
 
 const MARKDOWN_SANITIZE_CONFIG = {
   ALLOWED_TAGS: [
@@ -212,15 +152,17 @@ const MARKDOWN_SANITIZE_CONFIG = {
     "tr",
     "td",
     "a",
+    "img",
     "del",
     "sup",
     "sub",
     "details",
     "summary",
   ],
-  ALLOWED_ATTR: ["href", "title", "start", "class"],
+  ALLOWED_ATTR: ["href", "title", "start", "class", "src", "alt", "width", "height"],
   ALLOW_DATA_ATTR: false,
-  ALLOWED_URI_REGEXP: /^(?:https?|file):\/\//i,
+  ALLOWED_URI_REGEXP:
+    /^(?:https?:\/\/[^\s]+|file:\/\/[^\s]+|data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+|(?!(?:javascript|vbscript|data|file|blob|about)\s*:)(?:[^:\s]+(?::\d+(?::\d+)?)?(?:#[^\s]*)?|#[^\s]*))$/i,
 };
 
 const TAIL_HIGHLIGHT_MIN_INTERVAL_MS = 120;
@@ -278,7 +220,54 @@ function validateEmbedSrc(src: string): string | null {
 }
 
 function sanitizeMarkdownHtml(rawHtml: string): string {
-  return DOMPurify.sanitize(rawHtml, MARKDOWN_SANITIZE_CONFIG);
+  const frag = DOMPurify.sanitize(rawHtml, {
+    ...MARKDOWN_SANITIZE_CONFIG,
+    RETURN_DOM_FRAGMENT: true,
+  }) as unknown as DocumentFragment;
+
+  // Strip any non-language classes so DOMPurify class allowance stays tightly scoped.
+  for (const elWithClass of Array.from(frag.querySelectorAll("[class]"))) {
+    if (elWithClass.tagName === "CODE") {
+      const langMatch = elWithClass.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
+      elWithClass.className = langMatch ? `language-${langMatch[1]}` : "";
+      if (!elWithClass.className) elWithClass.removeAttribute("class");
+    } else {
+      elWithClass.removeAttribute("class");
+    }
+  }
+
+  // Filter <img> elements before live DOM insertion so remote http(s) images never fetch.
+  for (const img of Array.from(frag.querySelectorAll("img"))) {
+    const rawSrc = (img.getAttribute("src") ?? "").trim();
+    if (!rawSrc || /^https?:\/\//i.test(rawSrc) || rawSrc.startsWith("//")) {
+      const badge = document.createElement("span");
+      badge.className = "md-img-blocked muted";
+      badge.setAttribute("data-md-image-blocked", "true");
+      const alt = img.getAttribute("alt")?.trim();
+      badge.textContent = alt
+        ? `[External image blocked: ${alt}]`
+        : "[External image blocked]";
+      img.replaceWith(badge);
+      continue;
+    }
+    if (SAFE_DATA_IMAGE_RE.test(rawSrc)) {
+      img.className = "md-img";
+      img.setAttribute("data-md-image-ready", "true");
+      img.setAttribute("data-ui-control", "true");
+      img.setAttribute("tabindex", "0");
+      continue;
+    }
+    // Local file path or file:// URI — strip src until resolved via HostFs RPC.
+    img.removeAttribute("src");
+    img.className = "md-img md-img-loading";
+    img.setAttribute("data-md-local-image", rawSrc);
+    img.setAttribute("data-ui-control", "true");
+    img.setAttribute("tabindex", "0");
+  }
+
+  const tmp = document.createElement("div");
+  tmp.append(frag);
+  return tmp.innerHTML;
 }
 
 function lexMarkdownBlocks(
@@ -405,30 +394,32 @@ function makeMarkdownTextWalker(container: Node): TreeWalker {
 
 function decorateMarkdownBlock(
   blockEl: HTMLElement,
-  highlightNow: boolean,
-  enableFileLinks: boolean,
-): boolean {
-  // Strip any non-language classes so DOMPurify class allowance stays tightly scoped.
-  for (const elWithClass of Array.from(blockEl.querySelectorAll("[class]"))) {
-    if (elWithClass.tagName === "CODE") {
-      const langMatch = elWithClass.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
-      elWithClass.className = langMatch ? `language-${langMatch[1]}` : "";
-      if (!elWithClass.className) elWithClass.removeAttribute("class");
-    } else {
-      elWithClass.removeAttribute("class");
-    }
-  }
-  let hasDeferredHighlight = false;
+  opts: {
+    highlightNow: boolean;
+    allowMermaid: boolean;
+    enableFileLinks: boolean;
+    loadLocalImage?: (rawSrc: string) => Promise<string | null>;
+  },
+): { needsHighlight: boolean; needsMermaid: boolean } {
+  let needsHighlight = false;
+  let needsMermaid = false;
   for (const pre of Array.from(blockEl.querySelectorAll("pre"))) {
     if (pre.parentElement?.classList.contains("code-block")) continue;
     const codeEl = pre.querySelector("code");
     const langMatch = codeEl?.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
     const langLabel = langMatch?.[1] || "";
-    if (codeEl && langLabel) {
-      if (highlightNow) {
+    if (codeEl && langLabel.toLowerCase() === "mermaid") {
+      if (opts.allowMermaid) {
+        mountMermaidBlock(pre, codeEl.textContent ?? "");
+        continue;
+      }
+      needsMermaid = true;
+    }
+    if (codeEl && langLabel && langLabel.toLowerCase() !== "mermaid") {
+      if (opts.highlightNow) {
         highlightCodeElement(codeEl, langLabel);
       } else {
-        hasDeferredHighlight = true;
+        needsHighlight = true;
       }
     }
     const wrap = document.createElement("div");
@@ -442,6 +433,30 @@ function decorateMarkdownBlock(
     langSpan.className = "code-lang";
     langSpan.setAttribute("data-code-lang", langLabel);
     langSpan.textContent = langLabel;
+
+    const actions = document.createElement("div");
+    actions.className = "code-head-actions";
+
+    const wrapBtn = document.createElement("button");
+    wrapBtn.type = "button";
+    wrapBtn.className = "code-wrap-btn msg-action";
+    wrapBtn.setAttribute("data-ui-control", "true");
+    wrapBtn.setAttribute("data-wrap-code", "true");
+    wrapBtn.setAttribute("aria-label", "Toggle word wrap");
+    wrapBtn.setAttribute("aria-pressed", "false");
+    wrapBtn.title = "Toggle word wrap";
+    wrapBtn.innerHTML = WRAP_SVG;
+    wrapBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const next = !wrap.classList.toggle("code-wrapped");
+      // toggle returns true if class is now present
+      const wrapped = wrap.classList.contains("code-wrapped");
+      void next;
+      wrapBtn.setAttribute("aria-pressed", wrapped ? "true" : "false");
+      wrapBtn.title = wrapped ? "Disable word wrap" : "Toggle word wrap";
+    });
+
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "code-copy msg-action";
@@ -466,22 +481,66 @@ function decorateMarkdownBlock(
         btn.title = "Copy code";
       }, 1400);
     });
-    head.append(langSpan, btn);
+    actions.append(wrapBtn, btn);
+    head.append(langSpan, actions);
     wrap.append(head, pre);
   }
-  if (enableFileLinks) {
+
+  for (const img of Array.from(
+    blockEl.querySelectorAll<HTMLImageElement>("img[data-md-local-image]"),
+  )) {
+    const rawSrc = img.getAttribute("data-md-local-image") ?? "";
+    if (!rawSrc || !opts.loadLocalImage) {
+      img.classList.remove("md-img-loading");
+      img.setAttribute("data-md-image-error", "true");
+      continue;
+    }
+    void opts
+      .loadLocalImage(rawSrc)
+      .then((dataUrl) => {
+        if (!img.isConnected) return;
+        img.classList.remove("md-img-loading");
+        if (dataUrl) {
+          img.src = dataUrl;
+          img.setAttribute("data-md-image-ready", "true");
+        } else {
+          img.setAttribute("data-md-image-error", "true");
+        }
+      })
+      .catch(() => {
+        if (!img.isConnected) return;
+        img.classList.remove("md-img-loading");
+        img.setAttribute("data-md-image-error", "true");
+      });
+  }
+
+  if (opts.enableFileLinks) {
     linkifyTranscriptElement(blockEl);
   }
-  return hasDeferredHighlight;
+  return { needsHighlight, needsMermaid };
 }
 
 function highlightBlockCodeElements(blockEl: HTMLElement) {
   for (const codeEl of Array.from(blockEl.querySelectorAll<HTMLElement>("pre > code"))) {
     const langMatch = codeEl.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
     const langLabel = langMatch?.[1] || "";
-    if (langLabel) {
+    if (langLabel && langLabel.toLowerCase() !== "mermaid") {
       highlightCodeElement(codeEl, langLabel);
     }
+  }
+}
+
+function upgradeDeferredMermaidBlocks(blockEl: HTMLElement) {
+  for (const pre of Array.from(blockEl.querySelectorAll<HTMLPreElement>("pre"))) {
+    const codeEl = pre.querySelector("code");
+    const langMatch = codeEl?.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
+    if (!codeEl || langMatch?.[1]?.toLowerCase() !== "mermaid") continue;
+    const parent = pre.parentElement;
+    if (parent?.classList.contains("mermaid-block")) continue;
+    if (parent?.classList.contains("code-block")) {
+      parent.replaceWith(pre);
+    }
+    mountMermaidBlock(pre, codeEl.textContent ?? "");
   }
 }
 
@@ -493,6 +552,12 @@ export function Markdown(p: {
   openArtifactTicket?: OpenArtifactTicketFn;
   revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenEmbedInSidebar?: (src: string) => void;
+  loadLocalImage?: (rawSrc: string) => Promise<string | null>;
+  onOpenLightbox?: (
+    images: LightboxImage[],
+    index: number,
+    opener?: HTMLElement | null,
+  ) => void;
 }) {
   let root!: HTMLDivElement;
   type RenderedBlock =
@@ -501,6 +566,7 @@ export function Markdown(p: {
         html: string;
         el: HTMLDivElement;
         needsHighlight: boolean;
+        needsMermaid: boolean;
       }
     | {
         kind: "embed";
@@ -634,7 +700,7 @@ export function Markdown(p: {
         if (existing.html !== next.html) {
           dirtyNodes.push(existing.el);
         } else if (
-          existing.needsHighlight &&
+          (existing.needsHighlight || existing.needsMermaid) &&
           (!isStreaming || i < nextBlocks.length - 1)
         ) {
           dirtyNodes.push(existing.el);
@@ -723,10 +789,15 @@ export function Markdown(p: {
           existing.needsHighlight = false;
           if (isTail) lastTailHighlightAt = performance.now();
         }
+        if (existing.needsMermaid && (!isStreaming || !isTail)) {
+          upgradeDeferredMermaidBlocks(existing.el);
+          existing.needsMermaid = false;
+        }
         continue;
       }
 
       let blockEl: HTMLDivElement;
+      const isNewBlock = !existing;
       if (existing) {
         if (existing.kind === "embed") existing.dispose();
         blockEl = existing.el;
@@ -734,7 +805,8 @@ export function Markdown(p: {
         blockEl = document.createElement("div");
         root.append(blockEl);
       }
-      blockEl.className = "md-block";
+      blockEl.className =
+        isNewBlock && isStreaming ? "md-block md-block-enter" : "md-block";
       blockEl.innerHTML = next.html;
       let highlightNow = true;
       let delayMs = 0;
@@ -749,16 +821,18 @@ export function Markdown(p: {
           delayMs = TAIL_HIGHLIGHT_MIN_INTERVAL_MS - elapsed;
         }
       }
-      const needsHighlight = decorateMarkdownBlock(
-        blockEl,
+      const { needsHighlight, needsMermaid } = decorateMarkdownBlock(blockEl, {
         highlightNow,
-        !!p.onOpenFileLink,
-      );
+        allowMermaid: !(isStreaming && isTail),
+        enableFileLinks: !!p.onOpenFileLink,
+        loadLocalImage: p.loadLocalImage,
+      });
       const entry: RenderedBlock = {
         kind: "html",
         html: next.html,
         el: blockEl,
         needsHighlight,
+        needsMermaid,
       };
       if (existing) {
         blocks[i] = entry;
@@ -783,11 +857,46 @@ export function Markdown(p: {
     }
     blocks.length = 0;
   });
+  const openMarkdownImageLightbox = (img: HTMLImageElement) => {
+    if (!p.onOpenLightbox || !root) return;
+    const readyImgs = Array.from(
+      root.querySelectorAll<HTMLImageElement>('img.md-img[data-md-image-ready="true"]'),
+    );
+    const idx = readyImgs.indexOf(img);
+    if (idx < 0) return;
+    const items: LightboxImage[] = readyImgs.map((el, i) => ({
+      src: el.currentSrc || el.src,
+      alt: el.alt || `Image ${i + 1}`,
+      label: el.alt || el.getAttribute("data-md-local-image") || undefined,
+    }));
+    p.onOpenLightbox(items, idx, img);
+  };
+
   return (
     <div
       class="markdown"
       ref={root}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const img = (e.target as HTMLElement).closest<HTMLImageElement>(
+          'img.md-img[data-md-image-ready="true"]',
+        );
+        if (img && p.onOpenLightbox) {
+          e.preventDefault();
+          e.stopPropagation();
+          openMarkdownImageLightbox(img);
+        }
+      }}
       onClick={(e) => {
+        const img = (e.target as HTMLElement).closest<HTMLImageElement>(
+          'img.md-img[data-md-image-ready="true"]',
+        );
+        if (img && p.onOpenLightbox) {
+          e.preventDefault();
+          e.stopPropagation();
+          openMarkdownImageLightbox(img);
+          return;
+        }
         const fileLink = (e.target as HTMLElement).closest<HTMLElement>(
           "[data-file-link]",
         );
@@ -848,6 +957,12 @@ function SmoothMarkdown(p: {
   openArtifactTicket?: OpenArtifactTicketFn;
   revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenEmbedInSidebar?: (src: string) => void;
+  loadLocalImage?: (rawSrc: string) => Promise<string | null>;
+  onOpenLightbox?: (
+    images: LightboxImage[],
+    index: number,
+    opener?: HTMLElement | null,
+  ) => void;
 }) {
   const initial = p.text();
   const canAnimateMount =
@@ -972,6 +1087,8 @@ function SmoothMarkdown(p: {
       openArtifactTicket={p.openArtifactTicket}
       revokeArtifactTicket={p.revokeArtifactTicket}
       onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
+      loadLocalImage={p.loadLocalImage}
+      onOpenLightbox={p.onOpenLightbox}
     />
   );
 }
@@ -1056,9 +1173,172 @@ function useTemporaryDetailsOpen(
   });
 }
 
+export function RetainedDiffPreviewView(p: { preview: DiffPreviewSummary }) {
+  return (
+    <div class="retained-diff-preview" data-retained-diff-preview>
+      <div class="retained-diff-head">
+        <span class="retained-diff-summary">{p.preview.summary}</span>
+        <span class="retained-diff-counts mono">
+          <span class="diff-add">+{p.preview.added_lines}</span>{" "}
+          <span class="diff-del">−{p.preview.removed_lines}</span>
+        </span>
+      </div>
+      <pre class="retained-diff-lines mono">
+        <For each={p.preview.lines}>
+          {(line) => {
+            if (line.kind === "hunk") {
+              return (
+                <div class="diff-line hunk muted">
+                  @@ -{line.old_start},{line.old_len} +{line.new_start},
+                  {line.new_len} @@
+                </div>
+              );
+            }
+            const cls =
+              line.kind === "added"
+                ? "add"
+                : line.kind === "removed"
+                  ? "del"
+                  : "ctx";
+            const sign =
+              line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
+            return (
+              <div class={`diff-line ${cls}`} data-retained-diff-line={cls}>
+                <span class="sign">{sign}</span>
+                <span class="diff-text">{line.text}</span>
+              </div>
+            );
+          }}
+        </For>
+      </pre>
+      <Show when={p.preview.omitted_line_count > 0}>
+        <p class="muted retained-diff-omitted">
+          … {p.preview.omitted_line_count} more lines omitted
+        </p>
+      </Show>
+    </div>
+  );
+}
+
+function asDiffPreviewSummary(v: unknown): DiffPreviewSummary | null {
+  if (!v || typeof v !== "object") return null;
+  const rec = v as Record<string, unknown>;
+  if (
+    typeof rec.summary === "string" &&
+    typeof rec.added_lines === "number" &&
+    typeof rec.removed_lines === "number" &&
+    typeof rec.omitted_line_count === "number" &&
+    Array.isArray(rec.lines)
+  ) {
+    return rec as unknown as DiffPreviewSummary;
+  }
+  return null;
+}
+
+function formatToolDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${mins}m ${rem}s`;
+}
+
+type ToolInputSummary = {
+  command?: string;
+  cwd?: string;
+  paths: string[];
+  lineRange?: string;
+  pattern?: string;
+  glob?: string;
+};
+
+function extractToolInputSummary(
+  category: ToolInvocationDetail["category"],
+  input: unknown,
+): ToolInputSummary | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const rec = input as Record<string, unknown>;
+  const str = (keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = rec[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const out: ToolInputSummary = { paths: [] };
+
+  if (category === "shell") {
+    const rawCmd = rec.command ?? rec.cmd ?? rec.script;
+    if (typeof rawCmd === "string" && rawCmd.trim()) {
+      out.command = rawCmd.trim();
+    } else if (Array.isArray(rawCmd) && rawCmd.every((x) => typeof x === "string")) {
+      out.command = rawCmd.join(" ").trim();
+    }
+    out.cwd = str(["cwd", "workdir", "working_directory", "dir"]);
+  }
+
+  if (category === "read" || category === "edit" || category === "search") {
+    const singlePath = str([
+      "path",
+      "file_path",
+      "target_path",
+      "filepath",
+      "file",
+      "directory",
+      "dir",
+    ]);
+    if (singlePath) out.paths.push(singlePath);
+    if (Array.isArray(rec.paths)) {
+      for (const p of rec.paths) {
+        if (typeof p === "string" && p.trim() && !out.paths.includes(p.trim())) {
+          out.paths.push(p.trim());
+        }
+      }
+    }
+    const startLine =
+      typeof rec.start_line === "number"
+        ? rec.start_line
+        : typeof rec.offset === "number"
+          ? rec.offset
+          : undefined;
+    const endLine =
+      typeof rec.end_line === "number"
+        ? rec.end_line
+        : typeof rec.limit === "number" && startLine !== undefined
+          ? startLine + rec.limit
+          : undefined;
+    if (startLine !== undefined) {
+      out.lineRange =
+        endLine !== undefined ? `L${startLine}–${endLine}` : `L${startLine}+`;
+    }
+  }
+
+  if (category === "search") {
+    out.pattern = str(["pattern", "query", "regex", "search", "text"]);
+    out.glob = str(["glob", "include", "file_glob", "filter"]);
+  }
+
+  const hasAny =
+    !!out.command ||
+    !!out.cwd ||
+    out.paths.length > 0 ||
+    !!out.pattern ||
+    !!out.glob;
+  return hasAny ? out : null;
+}
+
 function ToolRow(p: {
   item: () => ToolInvocationDetail | undefined;
   findOpen: () => boolean;
+  onOpenFileLink?: (candidate: string) => void;
+  onOpenJob?: (handle: string) => void;
+  onOpenLightbox?: (
+    images: LightboxImage[],
+    index: number,
+    opener?: HTMLElement | null,
+  ) => void;
 }) {
   let detailsEl: HTMLDetailsElement | undefined;
   useTemporaryDetailsOpen(() => detailsEl, p.findOpen);
@@ -1066,9 +1346,20 @@ function ToolRow(p: {
     <Show when={p.item()}>
       {(t) => {
         const rawLabel = () => t().summary_label || t().tool_name;
+        const parsedInput = createMemo(() =>
+          extractToolInputSummary(t().category, t().input_json),
+        );
+        const diffPreview = createMemo(() =>
+          asDiffPreviewSummary(t().diff_preview),
+        );
+        const durText = () =>
+          t().duration_ms != null ? formatToolDuration(t().duration_ms!) : "";
         return (
           <details
             ref={detailsEl}
+            class="tool-row"
+            data-tool-row
+            data-tool-category={t().category}
             data-origin={t().tool_name + " · " + t().tool_use_id}
           >
             <summary
@@ -1080,33 +1371,164 @@ function ToolRow(p: {
               <span class="summary-text truncate">
                 {singleLine(rawLabel())}
               </span>
+              <Show when={durText()}>
+                {(d) => (
+                  <small class="summary-meta tool-duration mono" data-tool-duration>
+                    {d()}
+                  </small>
+                )}
+              </Show>
               <small class="summary-meta">· {t().status}</small>
             </summary>
-            <Show when={t().input_json !== null && t().input_json !== undefined}>
-              <Json value={t().input_json} />
-            </Show>
-            <Show when={t().output_text}>
-              <pre>{t().output_text}</pre>
-            </Show>
-            <Show when={t().diff_preview}>
-              <Json value={t().diff_preview} />
-            </Show>
-            <For each={t().images}>
-              {(x) => (
-                <Show
-                  when={
-                    x.data_base64 &&
-                    /^image\/(png|jpeg|gif|webp)$/.test(x.media_type || "")
-                  }
-                  fallback={<Json value={{ attachment: x.attachment_id }} />}
-                >
-                  <img
-                    alt={t().tool_name}
-                    src={"data:" + x.media_type + ";base64," + x.data_base64}
-                  />
-                </Show>
-              )}
-            </For>
+            <div class="tool-body">
+              <Show when={parsedInput()}>
+                {(info) => (
+                  <div class="tool-formatted-input" data-tool-formatted-input>
+                    <Show when={info().command}>
+                      {(cmd) => (
+                        <div class="tool-cmd mono" data-tool-command>
+                          <span class="tool-cmd-prompt" aria-hidden="true">
+                            $
+                          </span>
+                          <span class="tool-cmd-text">{cmd()}</span>
+                        </div>
+                      )}
+                    </Show>
+                    <Show when={info().cwd}>
+                      {(cwd) => (
+                        <div class="tool-meta-row muted">
+                          <span class="tool-meta-key">cwd</span>
+                          <span class="mono truncate" title={cwd()}>
+                            {cwd()}
+                          </span>
+                        </div>
+                      )}
+                    </Show>
+                    <Show when={info().pattern || info().glob}>
+                      <div class="tool-meta-row" data-tool-search-meta>
+                        <Show when={info().pattern}>
+                          {(pat) => (
+                            <span class="tool-pill mono" data-tool-pattern>
+                              /{pat()}/
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={info().glob}>
+                          {(g) => (
+                            <span class="tool-pill mono muted" data-tool-glob>
+                              {g()}
+                            </span>
+                          )}
+                        </Show>
+                      </div>
+                    </Show>
+                    <Show when={info().paths.length > 0}>
+                      <div class="tool-paths" data-tool-paths>
+                        <For each={info().paths}>
+                          {(path) => (
+                            <button
+                              type="button"
+                              class="tool-path-btn mono"
+                              data-tool-path={path}
+                              title={path}
+                              disabled={!p.onOpenFileLink}
+                              onClick={(ev) => {
+                                ev.preventDefault();
+                                ev.stopPropagation();
+                                p.onOpenFileLink?.(path);
+                              }}
+                            >
+                              {path}
+                            </button>
+                          )}
+                        </For>
+                        <Show when={info().lineRange}>
+                          {(rng) => (
+                            <span class="tool-pill mono muted">{rng()}</span>
+                          )}
+                        </Show>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </Show>
+              <Show when={t().promoted_job_handle}>
+                {(handle) => (
+                  <div class="tool-promoted-job-row">
+                    <button
+                      type="button"
+                      class="tool-promoted-job-btn mono"
+                      data-tool-promoted-job={handle()}
+                      disabled={!p.onOpenJob}
+                      onClick={(ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        p.onOpenJob?.(handle());
+                      }}
+                    >
+                      Open background job · {handle()}
+                    </button>
+                  </div>
+                )}
+              </Show>
+              <Show when={diffPreview()}>
+                {(diff) => <RetainedDiffPreviewView preview={diff()} />}
+              </Show>
+              <Show when={!diffPreview() && t().diff_preview}>
+                <details class="tool-raw-json">
+                  <summary class="tool-summary">
+                    <ChevronRight class="disclosure" />
+                    <span class="summary-text">Raw diff preview</span>
+                  </summary>
+                  <Json value={t().diff_preview} />
+                </details>
+              </Show>
+              <Show when={t().output_text}>
+                <pre class="tool-output">{t().output_text}</pre>
+              </Show>
+              <For each={t().images}>
+                {(x, idx) => (
+                  <Show
+                    when={
+                      x.data_base64 &&
+                      /^image\/(png|jpeg|gif|webp)$/.test(x.media_type || "")
+                    }
+                    fallback={<Json value={{ attachment: x.attachment_id }} />}
+                  >
+                    <img
+                      class="md-img"
+                      alt={t().tool_name}
+                      src={"data:" + x.media_type + ";base64," + x.data_base64}
+                      onClick={(ev) => {
+                        if (!p.onOpenLightbox) return;
+                        const src =
+                          "data:" + x.media_type + ";base64," + x.data_base64;
+                        p.onOpenLightbox(
+                          [
+                            {
+                              src,
+                              alt: t().tool_name || `Tool image ${idx() + 1}`,
+                              label: t().summary_label || t().tool_name,
+                            },
+                          ],
+                          0,
+                          ev.currentTarget,
+                        );
+                      }}
+                    />
+                  </Show>
+                )}
+              </For>
+              <Show when={t().input_json !== null && t().input_json !== undefined}>
+                <details class="tool-raw-json" data-tool-raw-json>
+                  <summary class="tool-summary">
+                    <ChevronRight class="disclosure" />
+                    <span class="summary-text">Raw input</span>
+                  </summary>
+                  <Json value={t().input_json} />
+                </details>
+              </Show>
+            </div>
           </details>
         );
       }}
@@ -1406,6 +1828,13 @@ function MetricBadge(p: { metric?: string | null; inProgress?: boolean }) {
 function Group(p: {
   g: () => DeterministicActivityGroup | undefined;
   findOpenIds: () => ReadonlySet<string>;
+  onOpenFileLink?: (candidate: string) => void;
+  onOpenJob?: (handle: string) => void;
+  onOpenLightbox?: (
+    images: LightboxImage[],
+    index: number,
+    opener?: HTMLElement | null,
+  ) => void;
 }) {
   let detailsEl: HTMLDetailsElement | undefined;
   const groupOpenForFind = () => {
@@ -1447,6 +1876,9 @@ function Group(p: {
                         grp().items.find((x) => x.tool_use_id === tid)
                       }
                       findOpen={() => p.findOpenIds().has("tool:" + tid)}
+                      onOpenFileLink={p.onOpenFileLink}
+                      onOpenJob={p.onOpenJob}
+                      onOpenLightbox={p.onOpenLightbox}
                     />
                   )}
                 </For>
@@ -1639,7 +2071,7 @@ function TurnEditsCard(p: {
           </Show>
           <span class="turn-edits-summary">
             Edited {p.files().length}{" "}
-            {p.files().length === 1 ? "file" : "files"}
+            {p.files().length === 1 ? "file" : "files"} (via tools)
           </span>
           <Show when={totals().hasCounts}>
             <span class="diff-counts mono" data-turn-edits-counts>
@@ -1771,6 +2203,60 @@ function TurnEditsCard(p: {
   );
 }
 
+function summarizeActivityGroups(groups: DeterministicActivityGroup[]): string {
+  const counts = new Map<string, number>();
+  const order: string[] = [];
+  let total = 0;
+
+  for (const g of groups) {
+    for (const item of g.items) {
+      if (item.tool_name === "thinking") continue;
+      total += 1;
+      const cat = item.category || g.kind || "other";
+      if (!counts.has(cat)) order.push(cat);
+      counts.set(cat, (counts.get(cat) ?? 0) + 1);
+    }
+  }
+
+  if (total === 0) return "";
+  if (groups.length === 1) {
+    const latest = singleLine(groups[0].label || "").trim();
+    if (latest) return latest;
+  }
+
+  const formatCat = (cat: string, n: number, first: boolean): string => {
+    const cap = (s: string) => (first ? s[0].toUpperCase() + s.slice(1) : s);
+    switch (cat) {
+      case "edit":
+        return cap(`edited ${n} ${n === 1 ? "file" : "files"}`);
+      case "read":
+        return cap(`read ${n} ${n === 1 ? "file" : "files"}`);
+      case "shell":
+        return cap(`ran ${n} ${n === 1 ? "command" : "commands"}`);
+      case "search":
+        return cap(`ran ${n} ${n === 1 ? "search" : "searches"}`);
+      case "subagent":
+        return cap(`ran ${n} ${n === 1 ? "subagent" : "subagents"}`);
+      case "job":
+        return cap(`managed ${n} ${n === 1 ? "job" : "jobs"}`);
+      case "mcp":
+        return cap(`ran ${n} ${n === 1 ? "MCP call" : "MCP calls"}`);
+      case "plan":
+        return cap("updated plan");
+      case "goal":
+        return cap("updated goal");
+      default:
+        return `${n} ${n === 1 ? "tool call" : "tool calls"}`;
+    }
+  };
+
+  const phrases = order
+    .slice(0, 3)
+    .map((cat, idx) => formatCat(cat, counts.get(cat) ?? 0, idx === 0));
+  if (phrases.length > 0) return phrases.join(", ");
+  return singleLine(groups[groups.length - 1].label);
+}
+
 function TurnView(p: {
   t: () => Turn;
   sessionKey?: string;
@@ -1788,8 +2274,11 @@ function TurnView(p: {
   findRevealPrompt: () => boolean;
   findOpenIds: () => ReadonlySet<string>;
   searchHighlighted?: () => boolean;
+  minimapHighlighted?: () => boolean;
   animateLiveMounts: () => boolean;
   onOpenFileLink?: (candidate: string) => void;
+  onOpenJob?: (handle: string) => void;
+  loadLocalImage?: (rawSrc: string) => Promise<string | null>;
   openArtifactTicket?: OpenArtifactTicketFn;
   revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenEmbedInSidebar?: (src: string) => void;
@@ -1885,14 +2374,7 @@ function TurnView(p: {
         : "";
     let label = "Working";
     if (totalTools > 0) {
-      const latest = singleLine(toolGroups[toolGroups.length - 1].label);
-      if (toolGroups.length === 1 && totalTools > 1) {
-        label = latest;
-      } else if (totalTools === 1) {
-        label = `1 tool call · ${latest}`;
-      } else {
-        label = `${totalTools} tool calls · ${latest}`;
-      }
+      label = summarizeActivityGroups(toolGroups) || "Working";
       if (phaseNote) label += ` · ${phaseNote}`;
     } else if (
       p.t().activity_groups.some((g) =>
@@ -1952,7 +2434,11 @@ function TurnView(p: {
     <article
       data-turn={p.t().turn_id}
       data-search-highlight={p.searchHighlighted?.() ? "true" : undefined}
-      classList={{ "turn-search-highlight": !!p.searchHighlighted?.() }}
+      data-minimap-flash={p.minimapHighlighted?.() ? "true" : undefined}
+      classList={{
+        "turn-search-highlight": !!p.searchHighlighted?.(),
+        "turn-minimap-flash": !!p.minimapHighlighted?.(),
+      }}
     >
       <Show when={p.t().user_prompt}>
         {(q) => {
@@ -2122,6 +2608,8 @@ function TurnView(p: {
                   openArtifactTicket={p.openArtifactTicket}
                   revokeArtifactTicket={p.revokeArtifactTicket}
                   onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
+                  loadLocalImage={p.loadLocalImage}
+                  onOpenLightbox={p.onOpenLightbox}
                 />
               ) : (
                 <Group
@@ -2133,6 +2621,9 @@ function TurnView(p: {
                       )
                   }
                   findOpenIds={p.findOpenIds}
+                  onOpenFileLink={p.onOpenFileLink}
+                  onOpenJob={p.onOpenJob}
+                  onOpenLightbox={p.onOpenLightbox}
                 />
               )
             }
@@ -2174,6 +2665,8 @@ function TurnView(p: {
                   openArtifactTicket={p.openArtifactTicket}
                   revokeArtifactTicket={p.revokeArtifactTicket}
                   onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
+                  loadLocalImage={p.loadLocalImage}
+                  onOpenLightbox={p.onOpenLightbox}
                 />
               )}
             </For>
@@ -2193,6 +2686,8 @@ function TurnView(p: {
                 openArtifactTicket={p.openArtifactTicket}
                 revokeArtifactTicket={p.revokeArtifactTicket}
                 onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
+                loadLocalImage={p.loadLocalImage}
+                onOpenLightbox={p.onOpenLightbox}
               />
             </div>
             <div class="msg-meta answer-meta" data-ui-control>
@@ -2307,11 +2802,13 @@ export function Transcript(p: {
   evidence?: EvidenceEntry[];
   projectPath?: string;
   readAttachment?: ReadAttachmentFn;
+  loadLocalImage?: (rawSrc: string) => Promise<string | null>;
   onResolveFileLink?: (req: {
     candidate: string;
     turnIndex?: number;
     promptId?: string;
   }) => Promise<void> | void;
+  onOpenJob?: (handle: string) => void;
   openArtifactTicket?: OpenArtifactTicketFn;
   revokeArtifactTicket?: (sandboxUrl: string) => void;
   onOpenEmbedInSidebar?: (src: string) => void;
@@ -2323,6 +2820,7 @@ export function Transcript(p: {
   children?: JSX.Element;
 }) {
   let el!: HTMLDivElement,
+    wrapEl!: HTMLDivElement,
     content!: HTMLDivElement,
     findInputEl: HTMLInputElement | undefined,
     follow = true,
@@ -2360,6 +2858,43 @@ export function Transcript(p: {
     hydratedInitialItems || performance.now() - mountedAt > 250;
 
   const [showJumpPill, setShowJumpPill] = createSignal(false);
+  const [jumpPillMounted, setJumpPillMounted] = createSignal(false);
+  const [jumpPillExiting, setJumpPillExiting] = createSignal(false);
+  let jumpPillExitTimer: number | undefined;
+  createEffect(() => {
+    const visible = showJumpPill();
+    if (jumpPillExitTimer !== undefined) {
+      window.clearTimeout(jumpPillExitTimer);
+      jumpPillExitTimer = undefined;
+    }
+    if (visible) {
+      setJumpPillExiting(false);
+      setJumpPillMounted(true);
+    } else if (jumpPillMounted()) {
+      if (prefersReducedMotion()) {
+        setJumpPillExiting(false);
+        setJumpPillMounted(false);
+      } else {
+        setJumpPillExiting(true);
+        jumpPillExitTimer = window.setTimeout(() => {
+          jumpPillExitTimer = undefined;
+          setJumpPillMounted(false);
+          setJumpPillExiting(false);
+        }, 140);
+      }
+    }
+  });
+  onCleanup(() => {
+    if (jumpPillExitTimer !== undefined) window.clearTimeout(jumpPillExitTimer);
+  });
+
+  const [docHidden, setDocHidden] = createSignal(isDocumentHidden());
+  onMount(() => {
+    const onVis = () => setDocHidden(isDocumentHidden());
+    document.addEventListener("visibilitychange", onVis);
+    onCleanup(() => document.removeEventListener("visibilitychange", onVis));
+  });
+
   let minimapRaf = 0;
   const [liveExpanded, setLiveExpanded] = createSignal<Record<string, boolean>>(
     {},
@@ -2369,10 +2904,13 @@ export function Transcript(p: {
   >(p.sessionKey ? { ...(savedTerminalExpanded.get(p.sessionKey) ?? {}) } : {});
   const [activeTurnId, setActiveTurnId] = createSignal("");
   const [searchHighlightTurnId, setSearchHighlightTurnId] = createSignal<string | null>(null);
+  const [minimapFlashTurnId, setMinimapFlashTurnId] = createSignal<string | null>(null);
   let searchHighlightTimer: number | undefined;
+  let minimapFlashTimer: number | undefined;
   let searchJumpRaf: number | undefined;
   onCleanup(() => {
     if (searchHighlightTimer !== undefined) window.clearTimeout(searchHighlightTimer);
+    if (minimapFlashTimer !== undefined) window.clearTimeout(minimapFlashTimer);
     if (searchJumpRaf !== undefined) window.cancelAnimationFrame(searchJumpRaf);
   });
   const [minimapPreview, setMinimapPreview] = createSignal<{
@@ -3215,7 +3753,11 @@ export function Transcript(p: {
   );
 
   return (
-    <div class="thread-wrap fill">
+    <div
+      class="thread-wrap fill"
+      ref={wrapEl}
+      data-doc-hidden={docHidden() ? "true" : undefined}
+    >
       <Show when={findOpen()}>
         <div
           class="find-bar row"
@@ -3425,6 +3967,12 @@ export function Transcript(p: {
                             e() as Extract<DisplayEntry, { kind: "turn" }>
                           ).turn.turn_id
                         }
+                        minimapHighlighted={() =>
+                          minimapFlashTurnId() ===
+                          (
+                            e() as Extract<DisplayEntry, { kind: "turn" }>
+                          ).turn.turn_id
+                        }
                         animateLiveMounts={canAnimateLiveMount}
                         onOpenFileLink={
                           p.onResolveFileLink
@@ -3442,6 +3990,8 @@ export function Transcript(p: {
                               }
                             : undefined
                         }
+                        onOpenJob={p.onOpenJob}
+                        loadLocalImage={p.loadLocalImage}
                         onViewWorkingCopyDiff={p.onViewWorkingCopyDiff}
                         openArtifactTicket={p.openArtifactTicket}
                         revokeArtifactTicket={p.revokeArtifactTicket}
@@ -3498,10 +4048,11 @@ export function Transcript(p: {
           </For>
         </div>
       </div>
-      <Show when={showJumpPill()}>
+      <Show when={jumpPillMounted()}>
         <button
           type="button"
           class="jump-latest"
+          classList={{ "is-exiting": jumpPillExiting() }}
           data-jump-latest
           data-ui-control
           title="Jump to latest"
@@ -3532,7 +4083,7 @@ export function Transcript(p: {
             {(t) => {
               const showPreview = (btn: HTMLElement) => {
                 const r = btn.getBoundingClientRect();
-                const wrapRect = btn.parentElement?.getBoundingClientRect();
+                const wrapRect = wrapEl?.getBoundingClientRect();
                 setMinimapPreview({
                   text: singleLine(t.user_prompt?.text || "").slice(0, 120),
                   top: r.top - (wrapRect?.top ?? 0) + r.height / 2,
@@ -3566,23 +4117,37 @@ export function Transcript(p: {
                       persistScroll();
                     }
                     setActiveTurnId(t.turn_id);
+                    if (minimapFlashTimer !== undefined) {
+                      window.clearTimeout(minimapFlashTimer);
+                    }
+                    // Restart animation cleanly if clicking the same turn twice.
+                    setMinimapFlashTurnId(null);
+                    queueMicrotask(() => {
+                      setMinimapFlashTurnId(t.turn_id);
+                      minimapFlashTimer = window.setTimeout(() => {
+                        minimapFlashTimer = undefined;
+                        setMinimapFlashTurnId((cur) =>
+                          cur === t.turn_id ? null : cur,
+                        );
+                      }, 1200);
+                    });
                   }}
                 />
               );
             }}
           </For>
-          <Show when={minimapPreview()}>
-            {(mp) => (
-              <div
-                class="minimap-preview truncate"
-                data-minimap-preview
-                style={{ top: mp().top + "px" }}
-              >
-                {mp().text}
-              </div>
-            )}
-          </Show>
         </div>
+        <Show when={minimapPreview()}>
+          {(mp) => (
+            <div
+              class="minimap-preview truncate"
+              data-minimap-preview
+              style={{ top: mp().top + "px" }}
+            >
+              {mp().text}
+            </div>
+          )}
+        </Show>
       </Show>
       <Show when={lightbox()}>
         {(lb) => (

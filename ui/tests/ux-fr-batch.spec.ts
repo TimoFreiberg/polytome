@@ -231,8 +231,7 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
     await page.goto("/");
     const card = page.locator("[data-turn-edits-card]").first();
     await expect(card).toBeVisible();
-    await expect(card).toContainText("Edited 2 files");
-    await expect(card).not.toContainText("(via tools)");
+    await expect(card).toContainText("Edited 2 files (via tools)");
     await expect(card).not.toContainText("Shell edits excluded");
 
     const widths = await page.evaluate(() => {
@@ -243,13 +242,15 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
       return { prose, compose, todoBar, foot };
     });
 
-    // All transcript column elements expand past the old 720px/760px cap up to 920px.
-    expect(widths.prose).toBeGreaterThan(800);
-    expect(widths.prose).toBeLessThanOrEqual(921);
-    expect(widths.compose).toBeGreaterThan(800);
-    expect(widths.compose).toBeLessThanOrEqual(921);
-    expect(widths.todoBar).toBeGreaterThan(800);
-    expect(widths.foot).toBeGreaterThan(800);
+    // All transcript column elements share --thread-max-width (768px / 48rem).
+    expect(widths.prose).toBeGreaterThanOrEqual(760);
+    expect(widths.prose).toBeLessThanOrEqual(769);
+    expect(widths.compose).toBeGreaterThanOrEqual(760);
+    expect(widths.compose).toBeLessThanOrEqual(769);
+    expect(widths.todoBar).toBeGreaterThanOrEqual(760);
+    expect(widths.todoBar).toBeLessThanOrEqual(769);
+    expect(widths.foot).toBeGreaterThanOrEqual(720);
+    expect(widths.foot).toBeLessThanOrEqual(769);
   });
 
   test("FR #23: selecting a stopped session auto-fires resume_session once and clears banner when live", async ({

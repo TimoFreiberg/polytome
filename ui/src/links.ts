@@ -1,6 +1,9 @@
 const FILE_ICON_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="lucide"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
 
+const SEARCH_ICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="lucide"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>';
+
 const KNOWN_BARE_NAMES = new Set([
   "Makefile",
   "Dockerfile",
@@ -66,24 +69,41 @@ export function isFileLinkCandidate(raw: string): boolean {
   return KNOWN_EXTENSIONS.has(bareMatch[1].toLowerCase());
 }
 
+function isAbsoluteCandidate(candidate: string): boolean {
+  return candidate.startsWith("/");
+}
+
+function formatAbsoluteDisplay(candidate: string): string {
+  const m = candidate.match(/^(.*?)(:[1-9]\d*(?::[1-9]\d*)?)?$/);
+  const pathPart = m ? m[1] : candidate;
+  const suffix = m?.[2] ?? "";
+  const base = pathPart.split("/").filter(Boolean).pop() || pathPart;
+  return base + suffix;
+}
+
 function makeFileLinkElement(candidate: string, content: Node | string): HTMLAnchorElement {
+  const exact = isAbsoluteCandidate(candidate);
   const a = document.createElement("a");
   a.href = "#";
-  a.className = "file-link";
+  a.className = exact ? "file-link file-link-exact" : "file-link file-link-search";
   a.setAttribute("data-file-link", candidate);
-  a.title = `Open ${candidate}`;
+  a.setAttribute("data-file-link-kind", exact ? "exact" : "search");
+  a.title = exact ? candidate : `Search ${candidate}`;
   const icon = document.createElement("span");
   icon.className = "file-link-icon";
   icon.setAttribute("aria-hidden", "true");
-  icon.innerHTML = FILE_ICON_SVG;
+  icon.innerHTML = exact ? FILE_ICON_SVG : SEARCH_ICON_SVG;
   a.append(icon);
   if (typeof content === "string") {
     const text = document.createElement("span");
     text.className = "file-link-text";
-    text.textContent = content;
+    text.textContent = exact ? formatAbsoluteDisplay(candidate) : content;
     a.append(text);
   } else {
     a.classList.add("file-link-code");
+    if (exact && (content.textContent ?? "").trim() === candidate) {
+      content.textContent = formatAbsoluteDisplay(candidate);
+    }
     a.append(content);
   }
   return a;
@@ -218,11 +238,26 @@ export function linkifyTranscriptElement(root: HTMLElement): void {
   for (const a of Array.from(root.querySelectorAll<HTMLAnchorElement>("a[href]"))) {
     if (a.closest("pre, .code-block, [data-ui-control]")) continue;
     const href = a.getAttribute("href") ?? "";
-    const file = fileUriCandidate(href);
+    const file =
+      fileUriCandidate(href) ??
+      (href.startsWith("/") && isFileLinkCandidate(href) ? href : undefined);
     if (file) {
       a.dataset.fileLink = file;
-      a.classList.add("file-link");
+      a.dataset.fileLinkKind = "exact";
+      a.classList.add("file-link", "file-link-exact");
+      a.title = file;
       a.href = "#";
+      const label = (a.textContent ?? "").trim();
+      if (label === href || label === file) {
+        a.textContent = formatAbsoluteDisplay(file);
+      }
+      if (!a.querySelector(".file-link-icon")) {
+        const icon = document.createElement("span");
+        icon.className = "file-link-icon";
+        icon.setAttribute("aria-hidden", "true");
+        icon.innerHTML = FILE_ICON_SVG;
+        a.prepend(icon);
+      }
     } else if (/^https?:\/\//i.test(href)) {
       a.setAttribute("data-external-url", "true");
       a.classList.add("external-link");

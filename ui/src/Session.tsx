@@ -16,6 +16,9 @@ import { Composer } from "./Composer";
 import { SessionFooter } from "./Controls";
 import { Transcript } from "./Transcript";
 import { openResolvedFileLink } from "./Documents";
+import { fsTarget } from "./FileTree";
+import { fileUriCandidate } from "./links";
+import { normalizeRepoPath } from "./MarkdownView";
 import { Interview } from "./Interview";
 import { Document } from "./Documents";
 import { OverviewPopover } from "./OverviewPopover";
@@ -572,6 +575,45 @@ export function SessionPane(p: {
                   });
                 }}
                 onResolveFileLink={(req) => resolveAndOpenFileLink(req)}
+                onOpenJob={(handle) => {
+                  const job = v().attached.jobs.find((j) => j.handle === handle);
+                  p.api().open({
+                    id: "job:" + handle,
+                    kind: job?.job_kind === "subagent" ? "agent" : "job",
+                    title: job?.label || handle,
+                  });
+                }}
+                loadLocalImage={async (rawSrc) => {
+                  const projectRoot = (
+                    v().header.project_cwd ||
+                    v().header.cwd ||
+                    c.summary(session_key)?.project_path ||
+                    ""
+                  ).replace(/\/+$/, "");
+                  let clean = fileUriCandidate(rawSrc) ?? rawSrc.trim();
+                  if (projectRoot && clean.startsWith(`${projectRoot}/`)) {
+                    clean = clean.slice(projectRoot.length + 1);
+                  }
+                  const relPath = normalizeRepoPath("", clean);
+                  if (!relPath) return null;
+                  try {
+                    const res = await c.call({
+                      type: "fs_read_image",
+                      ...fsTarget(c, v()),
+                      rel_path: relPath,
+                    });
+                    if (
+                      res.mime &&
+                      /^image\/(png|jpe?g|gif|webp)$/i.test(res.mime) &&
+                      res.data_base64
+                    ) {
+                      return `data:${res.mime};base64,${res.data_base64}`;
+                    }
+                  } catch {
+                    // Ignore missing/unreadable local image.
+                  }
+                  return null;
+                }}
                 openArtifactTicket={(path) =>
                   c.call({
                     type: "open_artifact_ticket",

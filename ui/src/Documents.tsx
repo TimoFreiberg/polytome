@@ -22,7 +22,7 @@ import type {
   ResolvedTranscriptPath,
   SessionViewSnapshot,
 } from "./bridge-contract";
-import { Transcript, Markdown, Json } from "./Transcript";
+import { Transcript, Markdown, Json, RetainedDiffPreviewView } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
 import { DiffViewer } from "./DiffViewer";
 import { Code2, Copy, ExternalLink, Eye, RefreshCw, Save, Square, X } from "lucide-solid";
@@ -1295,53 +1295,6 @@ function formatFileReadError(err: unknown, relPath: string): string {
     return msg.replace(/^Error:\s*file_too_large\s*·\s*/, "");
   }
   return msg;
-}
-
-function RetainedDiffPreviewView(p: { preview: DiffPreviewSummary }) {
-  return (
-    <div class="retained-diff-preview" data-retained-diff-preview>
-      <div class="retained-diff-head">
-        <span class="retained-diff-summary">{p.preview.summary}</span>
-        <span class="retained-diff-counts mono">
-          <span class="diff-add">+{p.preview.added_lines}</span>{" "}
-          <span class="diff-del">−{p.preview.removed_lines}</span>
-        </span>
-      </div>
-      <pre class="retained-diff-lines mono">
-        <For each={p.preview.lines}>
-          {(line) => {
-            if (line.kind === "hunk") {
-              return (
-                <div class="diff-line hunk muted">
-                  @@ -{line.old_start},{line.old_len} +{line.new_start},
-                  {line.new_len} @@
-                </div>
-              );
-            }
-            const cls =
-              line.kind === "added"
-                ? "add"
-                : line.kind === "removed"
-                  ? "del"
-                  : "ctx";
-            const sign =
-              line.kind === "added" ? "+" : line.kind === "removed" ? "-" : " ";
-            return (
-              <div class={`diff-line ${cls}`} data-retained-diff-line={cls}>
-                <span class="sign">{sign}</span>
-                <span class="diff-text">{line.text}</span>
-              </div>
-            );
-          }}
-        </For>
-      </pre>
-      <Show when={p.preview.omitted_line_count > 0}>
-        <p class="muted retained-diff-omitted">
-          … {p.preview.omitted_line_count} more lines omitted
-        </p>
-      </Show>
-    </div>
-  );
 }
 
 function FileViewer(
