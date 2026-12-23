@@ -170,18 +170,11 @@ test("F4: turn edits card, shell exclusion, E3 file routing, filtered working-co
     await expect(list).not.toContainText("shell_created.txt");
     await expect(list).not.toContainText("shell_ws.txt");
 
-    // Bounded DiffPreviews are rendered inside the expanded card.
-    await expect(
-      list.locator('[data-turn-edit-preview=".workspaces/a/generated.md"]'),
-    ).toContainText("# Generated in Workspace A");
-    await expect(
-      list.locator('[data-turn-edit-preview=".workspaces/a/notes.md"]'),
-    ).toContainText("Status: updated via scripted edit");
-    await expect(
-      list.locator('[data-turn-edit-preview="src/obsolete.ts"]'),
-    ).toContainText("export const obsolete = true;");
+    // Expanded card shows file stat rows only (no inline diff hunk previews).
+    await expect(list.locator("[data-turn-edit-preview]")).toHaveCount(0);
+    await expect(card.locator("[data-view-wc-diff]")).toHaveText("Review");
 
-    // Click "View working-copy diff" -> opens JJ Diff tab filtered to edited paths with honest label.
+    // Click "Review" -> opens JJ Diff tab filtered to edited paths with honest label.
     await card.locator("[data-view-wc-diff]").click();
     const diffViewer = page.locator("[data-diff-viewer]");
     await expect(diffViewer).toBeVisible({ timeout: 15_000 });
@@ -266,8 +259,11 @@ test("F4: turn edits card, shell exclusion, E3 file routing, filtered working-co
     await expect(
       reopenedCards
         .nth(1)
-        .locator('[data-turn-edit-preview=".workspaces/a/notes.md"]'),
-    ).toContainText("Status: updated via scripted edit");
+        .locator('[data-turn-edit-file=".workspaces/a/notes.md"]'),
+    ).toBeVisible();
+    await expect(
+      reopenedCards.nth(1).locator("[data-turn-edit-preview]"),
+    ).toHaveCount(0);
 
     // Rewind to Turn 2's prompt -> Turn 2 and its edit card are truncated cleanly; Turn 1 stays.
     const secondTurn = page.locator("article[data-turn]").nth(1);
@@ -467,14 +463,14 @@ test("F4 regressions: repeated same-path edits, bounded DiffPreview omission, st
     await expect(list.locator("[data-turn-edit-file]")).toHaveCount(1);
     await expect(list).not.toContainText("stale_rewound.ts");
 
-    // 2) Both distinct previews render, and the bounded preview renders its omitted-lines indicator.
-    const previews = list.locator('[data-turn-edit-preview="src/Dashboard.tsx"]');
-    await expect(previews).toHaveCount(2);
-    await expect(previews.nth(0)).toContainText("const mode = 'stacked';");
-    await expect(previews.nth(1)).toContainText("const legend = true;");
-    await expect(previews.nth(1).locator(".retained-diff-omitted")).toContainText(
-      "… 17 more lines omitted",
-    );
+    // 2) Expanded card shows only the stat row (summed +2 -2) with no inline previews.
+    await expect(list.locator("[data-turn-edit-preview]")).toHaveCount(0);
+    await expect(
+      list.locator('[data-turn-edit-file="src/Dashboard.tsx"]'),
+    ).toContainText("+2");
+    await expect(
+      list.locator('[data-turn-edit-file="src/Dashboard.tsx"]'),
+    ).toContainText("2");
 
     // 3) Repo-root filter path src/Dashboard.tsx matches in repo root,
     //    and MUST NOT match identically named src/Dashboard.tsx inside .workspaces/a.

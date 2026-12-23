@@ -1252,7 +1252,7 @@ test("§1: secret reference insertion (.env / .env.local) via keyboard and point
   await expect(composer).toContainText("@.env");
 });
 
-test("§1: unrelated drop resolution keeps include_ignored off", async ({
+test("§1: browser File drop without native path reads content instead of searching project by basename", async ({
   page,
 }) => {
   const { composer, fileSearches } = await setupIgnoredMock(page);
@@ -1269,10 +1269,9 @@ test("§1: unrelated drop resolution keeps include_ignored off", async ({
     el.dispatchEvent(ev);
   });
 
-  await expect(composer).toContainText("@src/main.rs");
-  expect(fileSearches).toHaveLength(1);
-  expect(fileSearches[0].type).toBe("search_session_files");
-  expect(fileSearches[0].include_ignored).toBeFalsy();
+  await expect(composer).toContainText("fn main() {}");
+  await expect(composer).not.toContainText("@src/main.rs");
+  expect(fileSearches).toHaveLength(0);
 });
 
 test("§1: typing @.env directly with zero tracked matches exposes toggle & Shift+Tab and reveals ignored files", async ({

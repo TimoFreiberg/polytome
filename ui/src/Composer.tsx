@@ -2160,59 +2160,60 @@ export function Composer(p: {
       sel?.addRange(range);
     }
   }
-  async function resolveDroppedProjectRef(
+  function extractDroppedFileUriPaths(dt: DataTransfer): string[] {
+    const uriList = dt.getData("text/uri-list")?.trim();
+    if (!uriList) return [];
+    const out: string[] = [];
+    for (const rawLine of uriList.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      if (!/^file:/i.test(line)) return [];
+      const decoded = fileUriPath(line);
+      if (!decoded) return [];
+      out.push(decoded);
+    }
+    return out;
+  }
+  function resolveDroppedProjectRef(
     f: File,
     source: "drop" | "paste",
-  ): Promise<string | null> {
-    const nativePath = (f as File & { path?: string }).path?.trim();
+    uriPath?: string,
+  ): string | null {
+    const nativePath =
+      (f as File & { path?: string }).path?.trim() || uriPath?.trim();
+    if (!nativePath) return null;
     const pm = projectMeta();
-    if (nativePath) {
-      const rootPrefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
-      if (rootPrefix && nativePath.startsWith(rootPrefix)) {
-        return nativePath.slice(rootPrefix.length);
-      }
-      if (source === "paste") {
-        return null;
-      }
-      return nativePath;
+    const rootPrefix = pm.path ? pm.path.replace(/\/+$/, "") + "/" : "";
+    if (rootPrefix && nativePath.startsWith(rootPrefix)) {
+      return nativePath.slice(rootPrefix.length);
     }
-    if (source === "paste" || !f.name) return null;
-    try {
-      const res = p.client.isDraft(id)
-        ? await call({
-            type: "search_project_files",
-            host_id: pm.hostId,
-            project_path: pm.path,
-            query: f.name,
-            limit: 8,
-          })
-        : await call({
-            type: "search_session_files",
-            session_key: id,
-            query: f.name,
-            limit: 8,
-          });
-      const exact = res.entries.find(
-        (e) => e.path === f.name || e.path.endsWith("/" + f.name),
-      );
-      return exact ? exact.path : null;
-    } catch {
+    if (source === "paste") {
       return null;
     }
+    return nativePath;
   }
   async function processIncomingFiles(
     files: File[],
     source: "drop" | "paste",
+    uriPaths?: string[],
   ) {
     const imageFiles = files.filter((f) => isImageCandidateFile(f));
     const imageErrors = imageFiles.length
       ? await attach(imageFiles, { suppressNotice: true })
       : [];
 
-    const otherFiles = files.filter((f) => !imageFiles.includes(f));
+    const otherEntries = files
+      .map((file, index) => ({
+        file,
+        uriPath:
+          uriPaths && uriPaths.length === files.length
+            ? uriPaths[index]
+            : undefined,
+      }))
+      .filter(({ file }) => !imageFiles.includes(file));
     const unsupported: string[] = [];
-    for (const f of otherFiles) {
-      const matchedPath = await resolveDroppedProjectRef(f, source);
+    for (const { file: f, uriPath } of otherEntries) {
+      const matchedPath = resolveDroppedProjectRef(f, source, uriPath);
       if (matchedPath) {
         const tok = "@" + matchedPath;
         if (!content().split(/\s+/).includes(tok)) {
@@ -2285,7 +2286,8 @@ export function Composer(p: {
       if (plain) insertPastedText(plain);
       return;
     }
-    await processIncomingFiles(files, "drop");
+    const uriPaths = extractDroppedFileUriPaths(dt);
+    await processIncomingFiles(files, "drop", uriPaths);
   }
   createEffect(() => {
     const activeIds = p.view.queued_inputs.map((q) => q.id);
@@ -4548,7 +4550,7 @@ export function Composer(p: {
         aria-multiline="true"
         aria-autocomplete="list"
         aria-haspopup="listbox"
-        aria-expanded={isPickerVisible() && suggestions().length > 0}
+        aria-expanded={isPickerVisible()}
         aria-controls={
           isPickerVisible() && suggestions().length > 0
             ? `${dialogIdPrefix}-suggestions`

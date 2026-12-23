@@ -173,6 +173,57 @@ export function isScratchProject(path?: string, name?: string): boolean {
         lowerPath.startsWith("/private/tmp/")))
   );
 }
+export const CLIPBOARD_FAILURE_MESSAGE = "Couldn't copy to clipboard";
+
+let clipboardNoticeEl: HTMLDivElement | null = null;
+let clipboardNoticeTimer: number | undefined;
+let clipboardFailureListener: ((message: string) => void) | null = null;
+
+export function setClipboardFailureListener(
+  listener: ((message: string) => void) | null,
+): void {
+  clipboardFailureListener = listener;
+}
+
+export function notifyClipboardFailure(
+  message = CLIPBOARD_FAILURE_MESSAGE,
+): void {
+  if (clipboardFailureListener) {
+    clipboardFailureListener(message);
+    return;
+  }
+  if (typeof document === "undefined" || !document.body) return;
+  if (!clipboardNoticeEl || !clipboardNoticeEl.isConnected) {
+    clipboardNoticeEl = document.createElement("div");
+    clipboardNoticeEl.className = "toast clipboard-notice";
+    clipboardNoticeEl.setAttribute("role", "status");
+    clipboardNoticeEl.setAttribute("aria-live", "polite");
+    clipboardNoticeEl.setAttribute("data-clipboard-notice", "true");
+    document.body.append(clipboardNoticeEl);
+  }
+  clipboardNoticeEl.textContent = message;
+  clipboardNoticeEl.hidden = false;
+  if (clipboardNoticeTimer !== undefined) {
+    window.clearTimeout(clipboardNoticeTimer);
+  }
+  clipboardNoticeTimer = window.setTimeout(() => {
+    clipboardNoticeTimer = undefined;
+    if (clipboardNoticeEl) {
+      clipboardNoticeEl.remove();
+      clipboardNoticeEl = null;
+    }
+  }, 4000);
+}
+
+export async function copyTextWithNotice(
+  text: string,
+  failureMessage = CLIPBOARD_FAILURE_MESSAGE,
+): Promise<boolean> {
+  const ok = await writeClipboard(text);
+  if (!ok) notifyClipboardFailure(failureMessage);
+  return ok;
+}
+
 export async function writeClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {

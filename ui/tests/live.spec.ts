@@ -3265,7 +3265,7 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
     "Pasted text · 21 lines",
   );
 
-  // 6. Drop duplicate PNG screenshot (deduplicated to 1!), workspace file main.rs (@src/main.rs), and unsupported archive.zip!
+  // 6. Drop duplicate PNG screenshot (deduplicated to 1!), text file main.rs (content inserted without basename guessing), and unsupported archive.zip!
   await p.locator(".compose").evaluate((el) => {
     const pngBytes = Uint8Array.from(
       atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="),
@@ -3296,7 +3296,8 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
     "Unsupported dropped file: archive.zip",
   );
   await expect(p.locator('.compose img[src^="data:image/png"]')).toHaveCount(1);
-  await expect(p.locator("[data-composer]")).toContainText("@src/main.rs");
+  await expect(p.locator("[data-composer]")).toContainText("fn main() {}");
+  await expect(p.locator("[data-composer]")).not.toContainText("@src/main.rs");
 
   await p.getByTitle("Send", { exact: true }).click();
   await expect
@@ -3305,7 +3306,7 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
         (c) =>
           c.type === "send_prompt" &&
           String(c.text).includes("pasted line 21 added") &&
-          String(c.text).includes("@src/main.rs"),
+          String(c.text).includes("fn main() {}"),
       ),
     )
     .toBeTruthy();

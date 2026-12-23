@@ -48,7 +48,7 @@ import { openExternalUrl } from "./transport";
 import { fileUriPath, linkifyTranscriptElement } from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
-import { writeClipboard } from "./model";
+import { copyTextWithNotice, writeClipboard } from "./model";
 export { writeClipboard };
 
 const [relClock, setRelClock] = createSignal(Date.now());
@@ -104,7 +104,7 @@ function CopyActionButton(p: {
       title={copied() ? "Copied" : p.label}
       aria-label={p.label}
       onClick={async () => {
-        const ok = await writeClipboard(p.getText());
+        const ok = await copyTextWithNotice(p.getText());
         if (!ok) return;
         clearTimeout(timer);
         setCopied(true);
@@ -559,7 +559,7 @@ function decorateMarkdownTables(
       ev.preventDefault();
       ev.stopPropagation();
       const md = serializeTableToMarkdown(table);
-      const ok = await writeClipboard(md);
+      const ok = await copyTextWithNotice(md);
       if (!ok) return;
       clearTimeout(timer);
       copyBtn.classList.add("copied");
@@ -2155,7 +2155,6 @@ export type TurnEditFile = {
   addedLines: number;
   removedLines: number;
   hasCounts: boolean;
-  previews: DiffPreviewSummary[];
 };
 
 function toRepoRelative(
@@ -2210,7 +2209,6 @@ export function buildTurnEdits(
         addedLines: 0,
         removedLines: 0,
         hasCounts: false,
-        previews: [],
       };
       byPath.set(entry.abs_path, item);
     } else {
@@ -2233,7 +2231,6 @@ export function buildTurnEdits(
         }
       }
       if (!dup) {
-        item.previews.push(preview);
         item.addedLines += preview.added_lines;
         item.removedLines += preview.removed_lines;
         item.hasCounts = true;
@@ -2340,7 +2337,7 @@ function TurnEditsCard(p: {
               });
             }}
           >
-            View working-copy diff
+            Review
           </button>
         </Show>
       </div>
@@ -2389,57 +2386,6 @@ function TurnEditsCard(p: {
                       </span>
                     </Show>
                   </div>
-                  <Show when={file.previews.length > 0}>
-                    <div class="turn-edit-previews">
-                      <For each={file.previews}>
-                        {(preview) => (
-                          <div
-                            class="turn-edit-preview"
-                            data-turn-edit-preview={file.relPath}
-                          >
-                            <pre class="retained-diff-lines mono">
-                              <For each={preview.lines}>
-                                {(line) => {
-                                  if (line.kind === "hunk") {
-                                    return (
-                                      <div class="diff-line hunk muted">
-                                        @@ -{line.old_start},{line.old_len} +
-                                        {line.new_start},{line.new_len} @@
-                                      </div>
-                                    );
-                                  }
-                                  const cls =
-                                    line.kind === "added"
-                                      ? "add"
-                                      : line.kind === "removed"
-                                        ? "del"
-                                        : "ctx";
-                                  const sign =
-                                    line.kind === "added"
-                                      ? "+"
-                                      : line.kind === "removed"
-                                        ? "-"
-                                        : " ";
-                                  return (
-                                    <div class={`diff-line ${cls}`}>
-                                      <span class="sign">{sign}</span>
-                                      <span class="diff-text">{line.text}</span>
-                                    </div>
-                                  );
-                                }}
-                              </For>
-                            </pre>
-                            <Show when={preview.omitted_line_count > 0}>
-                              <p class="muted retained-diff-omitted">
-                                … {preview.omitted_line_count} more{" "}
-                                {preview.omitted_line_count === 1 ? "line" : "lines"} omitted
-                              </p>
-                            </Show>
-                          </div>
-                        )}
-                      </For>
-                    </div>
-                  </Show>
                 </li>
               );
             }}
@@ -4534,11 +4480,13 @@ export function Transcript(p: {
         <div class="minimap" data-ui-control>
           <For each={prompts()}>
             {(t) => {
+              const previewText = () =>
+                singleLine(t.user_prompt?.text || "").slice(0, 120);
               const showPreview = (btn: HTMLElement) => {
                 const r = btn.getBoundingClientRect();
                 const wrapRect = wrapEl?.getBoundingClientRect();
                 setMinimapPreview({
-                  text: singleLine(t.user_prompt?.text || "").slice(0, 120),
+                  text: previewText(),
                   top: r.top - (wrapRect?.top ?? 0) + r.height / 2,
                 });
               };
@@ -4549,7 +4497,7 @@ export function Transcript(p: {
                   aria-current={
                     activeTurnId() === t.turn_id ? "true" : undefined
                   }
-                  aria-label={"Jump to " + t.user_prompt?.text}
+                  aria-label={("Jump to " + previewText()).slice(0, 120)}
                   onMouseEnter={(ev) => showPreview(ev.currentTarget)}
                   onMouseLeave={() => setMinimapPreview(null)}
                   onFocus={(ev) => showPreview(ev.currentTarget)}
@@ -4595,7 +4543,7 @@ export function Transcript(p: {
                   aria-label="Copy table"
                   title={modalTableCopied() ? "Copied" : "Copy table"}
                   onClick={async () => {
-                    const ok = await writeClipboard(et().markdown);
+                    const ok = await copyTextWithNotice(et().markdown);
                     if (!ok) return;
                     clearTimeout(modalTableCopyTimer);
                     setModalTableCopied(true);
