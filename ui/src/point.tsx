@@ -1,4 +1,5 @@
 import { createSignal, onMount, onCleanup, Show } from "solid-js";
+import { Portal } from "solid-js/web";
 import { Check } from "lucide-solid";
 import { hasOpenModal } from "./Modal";
 import {
@@ -244,11 +245,15 @@ export function Point(p: { client: Live; sessionKey: string }) {
       afterText,
     };
     const { origin, shortLabel } = buildDiffReferenceLabels(diff);
+    const spansMultipleRows = rawRows.length > 1;
     return {
       uid: crypto.randomUUID(),
       source: "diff",
       title: shortLabel,
-      text: selectedText?.trim() ? selectedText : lineQuote,
+      text:
+        spansMultipleRows || !selectedText?.trim()
+          ? lineQuote
+          : selectedText,
       pane,
       anchor: origin,
       diff,
@@ -544,71 +549,75 @@ export function Point(p: { client: Live; sessionKey: string }) {
   return (
     <Show when={hit()}>
       {(h) => (
-        <div
-          class="pin"
-          classList={{ "pin-editing": h().editing }}
-          data-place-x={h().placeX}
-          data-place-y={h().placeY}
-          style={{ left: h().x + "px", top: h().y + "px" }}
+        <Portal
+          mount={document.querySelector<HTMLElement>(".shell") ?? document.body}
         >
-          <Show when={h().editing}>
-            <div class="pin-body">
-              <div class="truncate">{h().r.title}</div>
-              <textarea
-                aria-label="Reference comment"
-                ref={ta}
-                placeholder="Add a comment…"
-                value={note()}
-                onInput={(e) => edit(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === "Enter" &&
-                    !e.shiftKey &&
-                    !e.isComposing &&
-                    !e.repeat
-                  ) {
-                    e.preventDefault();
+          <div
+            class="pin"
+            classList={{ "pin-editing": h().editing }}
+            data-place-x={h().placeX}
+            data-place-y={h().placeY}
+            style={{ left: h().x + "px", top: h().y + "px" }}
+          >
+            <Show when={h().editing}>
+              <div class="pin-body">
+                <div class="truncate">{h().r.title}</div>
+                <textarea
+                  aria-label="Reference comment"
+                  ref={ta}
+                  placeholder="Add a comment…"
+                  value={note()}
+                  onInput={(e) => edit(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (
+                      e.key === "Enter" &&
+                      !e.shiftKey &&
+                      !e.isComposing &&
+                      !e.repeat
+                    ) {
+                      e.preventDefault();
+                      add();
+                    }
+                  }}
+                />
+              </div>
+            </Show>
+            <div class="row pin-actions">
+              <Show when={h().editing}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    mode(false);
+                    set();
+                  }}
+                >
+                  Cancel
+                </button>
+                <span class="fill" />
+              </Show>
+              <button
+                ref={actionBtn}
+                type="button"
+                class={h().editing ? "primary pin-submit" : "pin-comment"}
+                aria-label={h().editing ? "Add to draft" : "Comment"}
+                title={h().editing ? "Add to draft" : "Comment"}
+                onPointerDown={(e) => e.preventDefault()}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  if (h().editing) {
                     add();
+                  } else {
+                    openEditor(e);
                   }
                 }}
-              />
-            </div>
-          </Show>
-          <div class="row pin-actions">
-            <Show when={h().editing}>
-              <button
-                type="button"
-                onClick={() => {
-                  mode(false);
-                  set();
-                }}
               >
-                Cancel
+                <Show when={h().editing} fallback="Comment">
+                  <Check />
+                </Show>
               </button>
-              <span class="fill" />
-            </Show>
-            <button
-              ref={actionBtn}
-              type="button"
-              class={h().editing ? "primary pin-submit" : "pin-comment"}
-              aria-label={h().editing ? "Add to draft" : "Comment"}
-              title={h().editing ? "Add to draft" : "Comment"}
-              onPointerDown={(e) => e.preventDefault()}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={(e) => {
-                if (h().editing) {
-                  add();
-                } else {
-                  openEditor(e);
-                }
-              }}
-            >
-              <Show when={h().editing} fallback="Comment">
-                <Check />
-              </Show>
-            </button>
+            </div>
           </div>
-        </div>
+        </Portal>
       )}
     </Show>
   );

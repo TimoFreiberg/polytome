@@ -1353,3 +1353,86 @@ test("Parity Check #3: Modal default portal inside .shell, .agent-embed-frame 24
   expect(seqDash.dashed).toBeTruthy();
   expect(seqDash.dashed).not.toBe("none");
 });
+
+test("GFM mixed and nested task lists preserve bullets, inline flow, and vertical nesting", async ({
+  page,
+}) => {
+  const mdAnswer = [
+    "- Regular bullet sibling",
+    "- [x] Done task with **bold** and `code`",
+    "  - [ ] Nested unchecked child",
+    "  - Nested regular bullet",
+    "- [ ] Open task item",
+  ].join("\n");
+
+  await setupAuditMock(page, {
+    turns: [
+      {
+        kind: "turn",
+        turn_id: "t-task-lists",
+        generation: 1,
+        prompt_id: "p-task-lists",
+        user_prompt: { text: "Render mixed and nested task lists", images_count: 0 },
+        activity_groups: [],
+        pre_answer_prose: [],
+        final_answer_markdown: mdAnswer,
+        completion: { state: "completed_collapsed", duration_ms: 150 },
+        started_at_ms: Date.now() - 1000,
+        ended_at_ms: Date.now() - 850,
+      },
+    ],
+  });
+
+  await page.goto("/?pt_token=test");
+  const md = page.locator('[data-turn="t-task-lists"] .markdown');
+  await expect(md).toBeVisible();
+
+  const metrics = await md.evaluate((root) => {
+    const outerUl = root.querySelector("ul");
+    if (!outerUl) throw new Error("Missing outer <ul>");
+    const directLis = Array.from(outerUl.children).filter(
+      (el): el is HTMLLIElement => el.tagName === "LI",
+    );
+    const regularLi = directLis[0]!;
+    const doneTaskLi = directLis[1]!;
+    const nestedUl = doneTaskLi.querySelector("ul");
+    if (!nestedUl) throw new Error("Missing nested <ul>");
+    const nestedLis = Array.from(nestedUl.children).filter(
+      (el): el is HTMLLIElement => el.tagName === "LI",
+    );
+    const checkbox = doneTaskLi.querySelector<HTMLInputElement>(
+      ":scope > input.md-task-checkbox",
+    );
+    const strong = doneTaskLi.querySelector("strong");
+    const code = doneTaskLi.querySelector("code");
+    if (!checkbox || !strong || !code) {
+      throw new Error("Missing checkbox, strong, or code in done task");
+    }
+    const cbRect = checkbox.getBoundingClientRect();
+    const strongRect = strong.getBoundingClientRect();
+    const codeRect = code.getBoundingClientRect();
+    const nestedRect = nestedUl.getBoundingClientRect();
+
+    return {
+      regularListStyle: getComputedStyle(regularLi).listStyleType,
+      doneTaskDisplay: getComputedStyle(doneTaskLi).display,
+      doneTaskListStyle: getComputedStyle(doneTaskLi).listStyleType,
+      nestedTaskListStyle: getComputedStyle(nestedLis[0]!).listStyleType,
+      nestedRegularListStyle: getComputedStyle(nestedLis[1]!).listStyleType,
+      // Nested <ul> must stack below the task line, not sit side-by-side horizontally.
+      nestedBelowCheckbox: nestedRect.top >= cbRect.bottom - 2,
+      // Inline <strong> and <code> must sit on the same horizontal line as the checkbox.
+      strongSameLine: Math.abs(strongRect.top - cbRect.top) < 12,
+      codeSameLine: Math.abs(codeRect.top - cbRect.top) < 12,
+    };
+  });
+
+  expect(metrics.regularListStyle).not.toBe("none");
+  expect(metrics.doneTaskDisplay).toBe("list-item");
+  expect(metrics.doneTaskListStyle).toBe("none");
+  expect(metrics.nestedTaskListStyle).toBe("none");
+  expect(metrics.nestedRegularListStyle).not.toBe("none");
+  expect(metrics.nestedBelowCheckbox).toBe(true);
+  expect(metrics.strongSameLine).toBe(true);
+  expect(metrics.codeSameLine).toBe(true);
+});

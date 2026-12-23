@@ -342,4 +342,60 @@ test.describe("FR #12, #13, #14, #26: Selection comment popup & composer scroll"
     await expect(pin).toHaveCount(0);
     await expect(page.locator("[data-composer]")).toBeFocused();
   });
+
+  test(".pin portals into .shell and stays visible when right sidebar is maximized (layout=full)", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await setupMock(page);
+    await page.goto("/");
+
+    // Verify .pin is portaled inside .shell (outside .workbench-main / .compose).
+    await selectParagraphText(page, 0);
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    const portalPlacement = await pin.evaluate((el) => ({
+      insideShell: Boolean(el.closest(".shell")),
+      insideWorkbenchMain: Boolean(el.closest(".workbench-main")),
+      insideCompose: Boolean(el.closest(".compose")),
+    }));
+    expect(portalPlacement.insideShell).toBe(true);
+    expect(portalPlacement.insideWorkbenchMain).toBe(false);
+    expect(portalPlacement.insideCompose).toBe(false);
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+
+    // Open right sidebar and maximize it to layout="full" (which hides .workbench-main).
+    await page.locator("[data-toggle-drawer]").click();
+    await page.locator("[data-right-sidebar-zoom]").click();
+    await expect(page.locator("[data-workbench]")).toHaveAttribute(
+      "data-workbench-layout",
+      "full",
+    );
+    await expect(page.locator(".workbench-main")).toBeHidden();
+
+    // Activate point mode and click a target inside the maximized right sidebar pane.
+    await page.evaluate(() => window.dispatchEvent(new Event("pt-point")));
+    const sidebar = page.locator("[data-right-sidebar]");
+    await expect(sidebar).toBeVisible();
+    await sidebar.evaluate((el) => {
+      const pane = el.querySelector("[data-pane]") ?? el;
+      const div = document.createElement("div");
+      div.className = "markdown";
+      div.innerHTML = "<p data-test-full-point>Maximized pane target text</p>";
+      pane.appendChild(div);
+    });
+    await sidebar.locator("[data-test-full-point]").click();
+
+    await expect(pin).toBeVisible();
+    await expect(pin).toHaveClass(/pin-editing/);
+    const box = await pin.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.width).toBeGreaterThan(0);
+    expect(box!.height).toBeGreaterThan(0);
+    await page.keyboard.press("Escape");
+    await expect(pin).toHaveCount(0);
+  });
 });

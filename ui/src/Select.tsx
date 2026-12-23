@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Check, ChevronDown } from "lucide-solid";
 
@@ -31,6 +31,9 @@ const MENU_GAP = 4;
 export function Select<T extends string = string>(p: SelectProps<T>) {
   let triggerEl: HTMLButtonElement | undefined;
   let menuEl: HTMLDivElement | undefined;
+  const uid = createUniqueId();
+  const listboxId = `pt-select-listbox-${uid}`;
+  const optionId = (idx: number) => `pt-select-opt-${uid}-${idx}`;
 
   const [open, setOpen] = createSignal(false);
   const [activeIdx, setActiveIdx] = createSignal(0);
@@ -212,6 +215,12 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         classList={{ open: open() }}
         aria-haspopup="listbox"
         aria-expanded={open()}
+        aria-controls={open() ? listboxId : undefined}
+        aria-activedescendant={
+          open() && activeIdx() >= 0 && activeIdx() < p.options.length
+            ? optionId(activeIdx())
+            : undefined
+        }
         aria-label={p.ariaLabel}
         data-value={p.value}
         disabled={p.disabled}
@@ -238,6 +247,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
         <Portal mount={mountTarget()}>
           <div
             ref={menuEl}
+            id={listboxId}
             class={p.menuClass ? `pt-select-menu scroll ${p.menuClass}` : "pt-select-menu scroll"}
             role="listbox"
             aria-label={p.ariaLabel}
@@ -260,6 +270,7 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
                     </Show>
                     <button
                       type="button"
+                      id={optionId(i())}
                       role="option"
                       class="pop-item pt-select-option"
                       classList={{

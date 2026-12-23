@@ -767,4 +767,160 @@ test.describe("P1: Unified Review Comments & DiffViewer Clean-Sweep", () => {
       revLabel: "@",
     });
   });
+
+  test("ctx re-anchoring does not collide with del lines sharing the same line number", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    // Construct a diff where a deletion has old_line === 3 and a context line has new_line === 3.
+    const diffWithDelCtxOverlap = () => ({
+      vcs: "jj",
+      spec_label: "@",
+      resolved_from_commit: "aaa11111",
+      resolved_to_commit: "bbb22222",
+      commits: [],
+      files: [
+        {
+          path: "src/overlap.ts",
+          old_path: null,
+          status: "modified",
+          is_binary: false,
+          too_large: false,
+          additions: 0,
+          deletions: 2,
+          hunks: [
+            {
+              header: "@@ -1,5 +1,3 @@",
+              old_start: 1,
+              old_count: 5,
+              new_start: 1,
+              new_count: 3,
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, text: "const header = 1;" },
+                { kind: "del", old_line: 2, new_line: null, text: "const removedA = 2;" },
+                { kind: "del", old_line: 3, new_line: null, text: "const removedB = 3;" },
+                { kind: "context", old_line: 4, new_line: 2, text: "const mid = 2;" },
+                { kind: "context", old_line: 5, new_line: 3, text: "const targetCtx = 3;" },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    let currentDiff: Record<string, unknown> = diffWithDelCtxOverlap();
+    await setupMock(page, () => currentDiff);
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto("/");
+
+    const diffPane = await openDiffPane(page);
+    const file = diffPane.locator('[data-diff-file="src/overlap.ts"]');
+    await expect(file).toBeVisible();
+
+    // Comment on context line new_line === 3 (old_line === 5), which shares line number 3 with del old_line === 3.
+    const ctxLine3 = file.locator('.diff-line[data-diff-side="ctx"][data-diff-line="3"]');
+    await expect(ctxLine3).toBeVisible();
+    await ctxLine3.locator("[data-diff-comment-btn]").click({ force: true });
+    const form = file.locator("[data-diff-comment-form]");
+    await expect(form).toBeVisible();
+    await form.locator("input").fill("Keep ctx L3 anchored");
+    await form.getByRole("button", { name: "Add to prompt" }).click();
+    await expect(form).toHaveCount(0);
+
+    const tray = diffPane.locator("[data-diff-review-tray]");
+    await expect(tray.locator("[data-review-tray-item]")).toHaveCount(1);
+
+    // Trigger a refresh so reanchorDiffReferences runs against the same diff.
+    currentDiff = diffWithDelCtxOverlap();
+    await diffPane.locator("[data-diff-compare-bar]").evaluate((f) => {
+      (f as HTMLFormElement).requestSubmit();
+    });
+    await expect(tray.locator("[data-review-tray-item]")).toHaveCount(1);
+    await expect(tray.locator("[data-diff-ref-stale]")).toHaveCount(0);
+    await expect(tray.locator("[data-review-tray-location]").first()).toContainText(
+      "src/overlap.ts · ctx L3",
+    );
+  });
+
+  test("point-and-comment multi-row mixed-side selection in DiffViewer uses side-filtered quote for text", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    const currentDiff: Record<string, unknown> = {
+      spec_label: "@",
+      resolved_from_commit: "aaa111",
+      resolved_to_commit: "bbb222",
+      files: [
+        {
+          path: "src/mixed.ts",
+          status: "modified",
+          mode_changed: false,
+          additions: 1,
+          deletions: 1,
+          hunks: [
+            {
+              header: "@@ -1,3 +1,3 @@",
+              lines: [
+                { kind: "context", old_line: 1, new_line: 1, text: "export const header = true;" },
+                { kind: "del", old_line: 2, new_line: null, text: "const a = 1;" },
+                { kind: "add", old_line: null, new_line: 2, text: "const a = 2;" },
+                { kind: "context", old_line: 3, new_line: 3, text: "export const footer = true;" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    await setupMock(page, () => currentDiff);
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto("/");
+
+    const diffPane = await openDiffPane(page);
+    const mixedFile = diffPane.locator('[data-diff-file="src/mixed.ts"]');
+    await expect(mixedFile).toBeVisible();
+
+    // Programmatically create a browser selection spanning a deleted row (old L2) and an added row (new L2).
+    await mixedFile.evaluate((el) => {
+      const delText = el.querySelector('.diff-line[data-diff-side="old"][data-diff-line="2"] .diff-text');
+      const addText = el.querySelector('.diff-line[data-diff-side="new"][data-diff-line="2"] .diff-text');
+      if (!delText || !addText) throw new Error("Missing del/add rows");
+      const range = document.createRange();
+      range.setStart(delText, 0);
+      range.setEnd(addText, addText.childNodes.length);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      const rect = addText.getBoundingClientRect();
+      addText.dispatchEvent(
+        new MouseEvent("mouseup", {
+          bubbles: true,
+          clientX: rect.left + 10,
+          clientY: rect.top + 5,
+        }),
+      );
+    });
+
+    const pin = page.locator(".pin");
+    await expect(pin).toBeVisible();
+    await pin.getByRole("button", { name: "Comment" }).click();
+    await pin.getByLabel("Reference comment").fill("Side-filtered selection");
+    await pin.getByRole("button", { name: "Add to draft" }).click();
+    await expect(pin).toHaveCount(0);
+
+    const refs = await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("pt:references:local:urev") || "[]"),
+    );
+    expect(refs).toHaveLength(1);
+    expect(refs[0].diff.side).toBe("new");
+    // Must match the side-filtered DiffAnchor.quote and NOT contain the deleted line text.
+    expect(refs[0].text).toBe(refs[0].diff.quote);
+    expect(refs[0].text).toContain("const a = 2;");
+    expect(refs[0].text).not.toContain("const a = 1;");
+  });
 });

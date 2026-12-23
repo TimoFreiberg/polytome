@@ -1127,11 +1127,48 @@ test("Round-3: 2-column Settings (swatches, pill Switch, Shortcuts search/unbind
   await expect(modal.locator("select")).toHaveCount(0);
   await expect(modal.locator('input[type="checkbox"]')).toHaveCount(0);
 
-  // Custom <Select> for notification sound opens popover listbox and Escape closes only the popover.
+  // Custom <Select> for notification sound opens popover listbox above modal overlay,
+  // exposes aria-controls / aria-activedescendant, and accepts real clicks on options.
   const soundTrigger = modal.locator('[data-notif-sound][role="combobox"]');
   await expect(soundTrigger).toBeVisible();
   await soundTrigger.click();
   const selectMenu = p.locator('[data-pt-select-menu][role="listbox"]');
+  await expect(selectMenu).toBeVisible();
+  const listboxId = await selectMenu.getAttribute("id");
+  expect(listboxId).toBeTruthy();
+  await expect(soundTrigger).toHaveAttribute("aria-controls", listboxId!);
+  const initialActiveDesc = await soundTrigger.getAttribute("aria-activedescendant");
+  expect(initialActiveDesc).toBeTruthy();
+  await p.keyboard.press("ArrowDown");
+  const nextActiveDesc = await soundTrigger.getAttribute("aria-activedescendant");
+  expect(nextActiveDesc).toBeTruthy();
+  expect(nextActiveDesc).not.toBe(initialActiveDesc);
+  await expect(selectMenu.locator(`[id="${nextActiveDesc}"]`)).toHaveAttribute(
+    "data-kbd-focus",
+    "true",
+  );
+  // Real Playwright click on a portaled <Select> option inside the Settings modal must succeed
+  // (menu sits above .overlay z-index and focus-trap does not yank focus away).
+  const glassOption = selectMenu.locator('[role="option"][data-select-value="Glass"]');
+  await expect(glassOption).toBeVisible();
+  const zCheck = await glassOption.evaluate((opt) => {
+    const menu = opt.closest("[data-pt-select-menu]") as HTMLElement | null;
+    const overlay = document.querySelector(".overlay") as HTMLElement | null;
+    const r = opt.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return {
+      menuZ: menu ? Number.parseInt(getComputedStyle(menu).zIndex, 10) : 0,
+      overlayZ: overlay ? Number.parseInt(getComputedStyle(overlay).zIndex, 10) : 0,
+      hitInsideOption: Boolean(hit && opt.contains(hit)),
+    };
+  });
+  expect(zCheck.menuZ).toBeGreaterThan(zCheck.overlayZ);
+  expect(zCheck.hitInsideOption).toBe(true);
+  await glassOption.click();
+  await expect(selectMenu).toHaveCount(0);
+  await expect(modal).toBeVisible();
+  // Re-open and confirm Escape closes only the popover, not the Settings modal.
+  await soundTrigger.click();
   await expect(selectMenu).toBeVisible();
   await p.keyboard.press("Escape");
   await expect(selectMenu).toHaveCount(0);
@@ -1179,9 +1216,11 @@ test("Round-3: 2-column Settings (swatches, pill Switch, Shortcuts search/unbind
   const hostSelect = pickerDialog.locator('[data-host-select][role="combobox"]');
   await expect(hostSelect).toBeVisible();
   await hostSelect.click();
-  await expect(p.locator('[data-pt-select-menu][role="listbox"]')).toBeVisible();
-  await p.keyboard.press("Escape");
-  await expect(p.locator('[data-pt-select-menu]')).toHaveCount(0);
+  const pickerMenu = p.locator('[data-pt-select-menu][role="listbox"]');
+  await expect(pickerMenu).toBeVisible();
+  await pickerMenu.locator('[role="option"]').first().click();
+  await expect(pickerMenu).toHaveCount(0);
+  await expect(pickerDialog).toBeVisible();
   await p.keyboard.press("Escape");
   await expect(pickerDialog).toHaveCount(0);
 

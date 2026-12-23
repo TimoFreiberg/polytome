@@ -174,6 +174,12 @@ function handleGlobalModalFocusIn(e: FocusEvent) {
   if (!root || !root.isConnected) return;
   const target = e.target instanceof Node ? e.target : null;
   if (target && root.contains(target)) return;
+  if (
+    target instanceof Element &&
+    target.closest("[data-pt-select-menu], .context-menu")
+  ) {
+    return;
+  }
   focusIntoModal(root);
 }
 

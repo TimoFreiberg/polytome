@@ -345,13 +345,15 @@ function extractSideLine(
   if (side === "new") {
     return line.new_line != null ? { num: line.new_line, text: line.text } : null;
   }
-  if (isDeletedFile) {
-    return line.old_line != null ? { num: line.old_line, text: line.text } : null;
+  // For `ctx` anchors, collect only context rows using the same numbering
+  // convention as selection (`new_line ?? old_line`), never including `del` or `add` rows.
+  if (line.kind !== "context") {
+    return null;
   }
-  if (line.new_line != null) {
-    return { num: line.new_line, text: line.text };
-  }
-  return line.old_line != null ? { num: line.old_line, text: line.text } : null;
+  const num = isDeletedFile
+    ? (line.old_line ?? line.new_line)
+    : (line.new_line ?? line.old_line);
+  return num != null ? { num, text: line.text } : null;
 }
 
 function collectSideRuns(
