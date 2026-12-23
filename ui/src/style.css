@@ -1413,8 +1413,15 @@ pre {
 }
 .pin textarea {
   min-height: 84px;
-  resize: vertical;
+  resize: none;
   margin: 0;
+}
+.comment-editor {
+  box-sizing: border-box;
+  font-family: inherit;
+  resize: none;
+  overflow-y: hidden;
+  line-height: 1.4;
 }
 .option {
   width: 100%;
@@ -4055,6 +4062,18 @@ input.jj-rev-input,
   gap: 6px;
   font-family: var(--sans);
   flex-wrap: wrap;
+  align-items: flex-start;
+}
+.diff-comment-form .comment-editor,
+.diff-review-tray-edit-form .comment-editor {
+  min-width: 180px;
+  min-height: 28px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
 }
 .diff-range-badge {
   display: inline-flex;
@@ -4240,6 +4259,7 @@ input.jj-rev-input,
 .diff-review-tray-edit-form {
   gap: 6px;
   margin-top: 2px;
+  align-items: flex-start;
 }
 .diff-stale-badge,
 .chip-stale-badge {

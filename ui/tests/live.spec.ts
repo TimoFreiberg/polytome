@@ -4959,7 +4959,7 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
     .click({ force: true });
   const commentForm = p.locator("[data-diff-comment-form]");
   await expect(commentForm).toBeVisible();
-  await commentForm.locator("input").fill("Why remove old?");
+  await commentForm.locator("textarea").fill("Why remove old?");
   await commentForm.locator('button[type="submit"]').click();
   await expect(commentForm).toHaveCount(0);
 
@@ -4968,7 +4968,7 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
     .first()
     .click({ force: true });
   await expect(commentForm).toBeVisible();
-  await commentForm.locator("input").fill("Use tracing instead of println");
+  await commentForm.locator("textarea").fill("Use tracing instead of println");
   await commentForm.locator('button[type="submit"]').click();
   await expect(commentForm).toHaveCount(0);
 

@@ -242,7 +242,7 @@ test("F1: diff file list with status & counts, click-to-scroll, collapse-all, n/
     await targetLine.locator("[data-diff-comment-btn]").click({ force: true });
     const commentForm = diffPane.locator("[data-diff-comment-form]");
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Check updated constant name");
+    await commentForm.locator("textarea").fill("Check updated constant name");
     await commentForm.getByRole("button", { name: "Add to prompt" }).click();
     await expect(commentForm).toHaveCount(0);
 
@@ -422,14 +422,14 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     const splitDelCell = multiHunk.locator(".diff-split-cell.del").first();
     await splitDelCell.locator("[data-diff-comment-btn]").click({ force: true });
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Keep old constant documented");
+    await commentForm.locator("textarea").fill("Keep old constant documented");
     await commentForm.getByRole("button", { name: "Add to prompt" }).click();
     await expect(commentForm).toHaveCount(0);
 
     const splitAddCell = multiHunk.locator(".diff-split-cell.add").first();
     await splitAddCell.locator("[data-diff-comment-btn]").click({ force: true });
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Verify new constant value");
+    await commentForm.locator("textarea").fill("Verify new constant value");
     await commentForm.getByRole("button", { name: "Add to prompt" }).click();
     await expect(commentForm).toHaveCount(0);
 
@@ -437,7 +437,7 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     await expect(splitExpandedCell).toHaveAttribute("data-diff-line", "6");
     await splitExpandedCell.locator("[data-diff-comment-btn]").click({ force: true });
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Check expanded split context");
+    await commentForm.locator("textarea").fill("Check expanded split context");
     await commentForm.getByRole("button", { name: "Add to prompt" }).click();
     await expect(commentForm).toHaveCount(0);
 
@@ -454,7 +454,7 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     const unifiedExpandedLine = expandedGap1.locator(".diff-line.ctx").first();
     await unifiedExpandedLine.locator("[data-diff-comment-btn]").click({ force: true });
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Check expanded unified context");
+    await commentForm.locator("textarea").fill("Check expanded unified context");
     await commentForm.getByRole("button", { name: "Add to prompt" }).click();
     await expect(commentForm).toHaveCount(0);
 
@@ -759,7 +759,7 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     await wsAddLine.locator("[data-diff-comment-btn]").click({ force: true });
     const commentForm = diffPane.locator("[data-diff-comment-form]");
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Verify workspace a edit");
+    await commentForm.locator("textarea").fill("Verify workspace a edit");
     await commentForm.getByRole("button", { name: "Add to prompt" }).click();
     await expect(commentForm).toHaveCount(0);
     const wsRefChip = page.locator("[data-composer] .chip").first();
@@ -1004,12 +1004,12 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
     await addedLine.locator("[data-diff-comment-btn]").click({ force: true });
     const commentForm = diffPane.locator("[data-diff-comment-form]");
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Keep draft across mode switches");
+    await commentForm.locator("textarea").fill("Keep draft across mode switches");
 
     await diffPane.locator('[data-diff-mode-btn="split"]').click();
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
     await expect(commentForm).toBeVisible();
-    await expect(commentForm.locator("input")).toHaveValue("Keep draft across mode switches");
+    await expect(commentForm.locator("textarea")).toHaveValue("Keep draft across mode switches");
 
     // Verify at 1340x870 maximized that the remounted comment form scrolls cleanly above the
     // floating Compose button so neither "Cancel" nor "Add to prompt" is obscured, and
@@ -1047,18 +1047,18 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     await addedLine.locator("[data-diff-comment-btn]").click({ force: true });
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Keep draft across mode switches");
+    await commentForm.locator("textarea").fill("Keep draft across mode switches");
     await diffPane.locator('[data-diff-mode-btn="split"]').click();
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
     await expect(commentForm).toBeVisible();
-    await expect(commentForm.locator("input")).toHaveValue("Keep draft across mode switches");
+    await expect(commentForm.locator("textarea")).toHaveValue("Keep draft across mode switches");
     await assertCommentActionsHittable();
 
     // Narrow viewport triggers auto-Unified fallback while preserving draft.
     await page.setViewportSize({ width: 760, height: 520 });
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     await expect(commentForm).toBeVisible();
-    await expect(commentForm.locator("input")).toHaveValue("Keep draft across mode switches");
+    await expect(commentForm.locator("textarea")).toHaveValue("Keep draft across mode switches");
     await expect
       .poll(async () => {
         const [formBox, scrollerBox] = await Promise.all([
@@ -1079,7 +1079,7 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
     await page.setViewportSize({ width: 1340, height: 870 });
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
     await expect(commentForm).toBeVisible();
-    await expect(commentForm.locator("input")).toHaveValue("Keep draft across mode switches");
+    await expect(commentForm.locator("textarea")).toHaveValue("Keep draft across mode switches");
 
     await commentForm.getByRole("button", { name: "Add to prompt" }).click();
     await expect(commentForm).toHaveCount(0);
@@ -1260,14 +1260,14 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
     await oldL2Cell.locator("[data-diff-comment-btn]").click({ force: true });
     const commentForm = shiftCard.locator("[data-diff-comment-form]");
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Preserve old L2 anchor across resize");
+    await commentForm.locator("textarea").fill("Preserve old L2 anchor across resize");
 
     // Resize narrow so DiffViewer falls back to Unified mode while form is open.
     await page.setViewportSize({ width: 760, height: 520 });
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
     await expect(commentForm).toBeVisible();
-    await expect(commentForm.locator("input")).toHaveValue("Preserve old L2 anchor across resize");
-    await expect(commentForm.locator("input")).toHaveAttribute(
+    await expect(commentForm.locator("textarea")).toHaveValue("Preserve old L2 anchor across resize");
+    await expect(commentForm.locator("textarea")).toHaveAttribute(
       "aria-label",
       /src\/shifted_ctx\.ts \(old L2 · /,
     );
@@ -1318,7 +1318,7 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
     // A2. Direct side switch on a Split context row (old L2 -> paired new L3 without closing).
     await oldL2Cell.locator("[data-diff-comment-btn]").click({ force: true });
     await expect(commentForm).toBeVisible();
-    const ctxCommentInput = commentForm.locator("input");
+    const ctxCommentInput = commentForm.locator("textarea");
     await expect(ctxCommentInput).toHaveAttribute(
       "aria-label",
       /src\/shifted_ctx\.ts \(old L2 · /,
@@ -1354,7 +1354,7 @@ test("H4: old-side context comment anchor, same-row Split side switching, and Ex
     await expect(gap1AddCell).toContainText("g1_line1 = 1001; // edited");
 
     const gap1Form = gap1Card.locator("[data-diff-comment-form]");
-    const gap1CommentInput = gap1Form.locator("input");
+    const gap1CommentInput = gap1Form.locator("textarea");
     await gap1DelCell.locator("[data-diff-comment-btn]").click({ force: true });
     await expect(gap1Form).toBeVisible();
     await expect(gap1CommentInput).toHaveAttribute(

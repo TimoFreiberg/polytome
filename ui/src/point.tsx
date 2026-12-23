@@ -6,11 +6,13 @@ import {
   executeCommand,
   isEditableEditingKey,
   isEditableTarget,
+  isImeEvent,
   isRecordingShortcut,
   keyAction,
   registerCommandHandlers,
   type CommandContext,
 } from "./keys";
+import { CommentEditor } from "./CommentEditor";
 import type { Live } from "./live";
 import {
   addReference,
@@ -455,7 +457,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
     };
   }
   function key(e: KeyboardEvent) {
-    if (isRecordingShortcut() || hasOpenModal()) return;
+    if (isRecordingShortcut() || hasOpenModal() || isImeEvent(e)) return;
     const a = keyAction(e);
     const isDedicatedPointHotkey =
       (e.metaKey || e.ctrlKey) &&
@@ -562,23 +564,20 @@ export function Point(p: { client: Live; sessionKey: string }) {
             <Show when={h().editing}>
               <div class="pin-body">
                 <div class="truncate">{h().r.title}</div>
-                <textarea
-                  aria-label="Reference comment"
-                  ref={ta}
+                <CommentEditor
+                  ariaLabel="Reference comment"
+                  ref={(el) => {
+                    ta = el;
+                  }}
                   placeholder="Add a comment…"
                   value={note()}
-                  onInput={(e) => edit(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (
-                      e.key === "Enter" &&
-                      !e.shiftKey &&
-                      !e.isComposing &&
-                      !e.repeat
-                    ) {
-                      e.preventDefault();
-                      add();
-                    }
+                  onInput={(val) => edit(val)}
+                  onSubmit={() => add()}
+                  onCancel={() => {
+                    mode(false);
+                    set();
                   }}
+                  maxHeight={220}
                 />
               </div>
             </Show>

@@ -45,6 +45,7 @@ import {
   type DocumentProps,
 } from "./Documents";
 import { Select, type SelectOption } from "./Select";
+import { CommentEditor } from "./CommentEditor";
 import {
   addReference,
   buildDiffReferenceLabels,
@@ -225,6 +226,8 @@ function commentLineKey(
 
 type DiffSelectionDraft = {
   key: string;
+  sessionKey: string;
+  workspace: string | null;
   filePath: string;
   revLabel: string;
   side: "old" | "new" | "ctx";
@@ -234,6 +237,87 @@ type DiffSelectionDraft = {
   beforeText?: string;
   afterText?: string;
 };
+
+const [diffDraftNotes, setDiffDraftNotes] = createSignal<
+  Record<string, string>
+>({});
+
+function diffCommentDraftKey(draft: {
+  sessionKey: string;
+  workspace: string | null;
+  filePath: string;
+  revLabel: string;
+  side: "old" | "new" | "ctx";
+  startLine: number | null;
+  endLine: number | null;
+}): string {
+  return JSON.stringify([
+    draft.sessionKey,
+    draft.workspace ?? "",
+    draft.filePath,
+    draft.revLabel,
+    draft.side,
+    draft.startLine,
+    draft.endLine,
+  ]);
+}
+
+function getDiffDraftNote(key: string): string {
+  return diffDraftNotes()[key] ?? "";
+}
+
+function setDiffDraftNote(key: string, value: string) {
+  setDiffDraftNotes((prev) => {
+    if (value === "") {
+      if (!(key in prev)) return prev;
+      const { [key]: _, ...rest } = prev;
+      return rest;
+    }
+    if (prev[key] === value) return prev;
+    return { ...prev, [key]: value };
+  });
+}
+
+function clearDiffDraftNote(key: string) {
+  setDiffDraftNotes((prev) => {
+    if (!(key in prev)) return prev;
+    const { [key]: _, ...rest } = prev;
+    return rest;
+  });
+}
+
+function draftMatchesDoc(
+  draft: DiffSelectionDraft,
+  sessionKey: string,
+  ws: string | null,
+  doc: VcsDiffDocument,
+): boolean {
+  if (draft.sessionKey !== sessionKey) return false;
+  if ((draft.workspace ?? null) !== (ws ?? null)) return false;
+  if (draft.revLabel !== doc.spec_label) return false;
+  const file = doc.files.find((f) => f.path === draft.filePath);
+  if (!file) return false;
+  for (const h of file.hunks) {
+    for (const l of h.lines) {
+      const keySide: "old" | "new" =
+        l.kind === "del" ? "old" : l.new_line != null ? "new" : "old";
+      const lineNum =
+        l.kind === "del" ? l.old_line : (l.new_line ?? l.old_line);
+      const lineKey = commentLineKey(file.path, keySide, lineNum);
+      const altOldKey =
+        l.kind === "context" && l.old_line != null
+          ? commentLineKey(file.path, "old", l.old_line)
+          : null;
+      if (
+        draft.key === lineKey ||
+        (altOldKey !== null && draft.key === altOldKey)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 type DiffDragState = {
   filePath: string;
@@ -705,7 +789,6 @@ export function DiffViewer(p: DocumentProps) {
   // Unified review selection (single-line or drag-selected multi-line) & Review Tray
   const [selectionDraft, setSelectionDraft] =
     createSignal<DiffSelectionDraft | null>(null);
-  const [draftNote, setDraftNote] = createSignal("");
   const [dragState, setDragState] = createSignal<DiffDragState | null>(null);
   const [reviewTrayOpen, setReviewTrayOpen] = createSignal(true);
   const [editingTrayUid, setEditingTrayUid] = createSignal<string | null>(null);
@@ -1102,6 +1185,7 @@ export function DiffViewer(p: DocumentProps) {
   createEffect(() => {
     diffQuery();
     const res = data();
+    const loading = data.loading;
     const initialCollapsed: Record<string, boolean> = {};
     if (res?.ok) {
       for (const f of res.doc.files) {
@@ -1114,12 +1198,27 @@ export function DiffViewer(p: DocumentProps) {
     setViewedFiles({});
     setActiveHunkIndex(-1);
     setActiveFilePath(null);
-    setSelectionDraft(null);
-    setDraftNote("");
     setDragState(null);
     setExpandedGaps({});
     setVisibleFileLimit(INITIAL_VISIBLE_FILES);
     setExternalOpenError("");
+
+    const curDraft = selectionDraft();
+    if (curDraft) {
+      if (
+        curDraft.sessionKey !== p.view.session_key ||
+        (curDraft.workspace ?? null) !== requestedWorkspace()
+      ) {
+        setSelectionDraft(null);
+      } else if (!loading && res) {
+        if (
+          !res.ok ||
+          !draftMatchesDoc(curDraft, p.view.session_key, res.workspace, res.doc)
+        ) {
+          setSelectionDraft(null);
+        }
+      }
+    }
   });
 
   // Load CodeMirror / Lezer languages asynchronously for all files in the diff.
@@ -2375,6 +2474,8 @@ export function DiffViewer(p: DocumentProps) {
     }
     return {
       key: endKey,
+      sessionKey: p.view.session_key,
+      workspace: loadedWorkspace(),
       filePath,
       revLabel,
       side: effectiveSide,
@@ -2432,17 +2533,12 @@ export function DiffViewer(p: DocumentProps) {
     if (
       allowToggle &&
       cur &&
-      cur.key === draft.key &&
-      cur.side === draft.side &&
-      cur.startLine === draft.startLine &&
-      cur.endLine === draft.endLine
+      diffCommentDraftKey(cur) === diffCommentDraftKey(draft)
     ) {
       setSelectionDraft(null);
-      setDraftNote("");
       return;
     }
     setSelectionDraft(draft);
-    setDraftNote("");
     window.dispatchEvent(
       new CustomEvent("pt-pin-tab", {
         detail: {
@@ -2451,6 +2547,11 @@ export function DiffViewer(p: DocumentProps) {
         },
       }),
     );
+  }
+
+  function cancelSelectionDraft(draft: DiffSelectionDraft) {
+    clearDiffDraftNote(diffCommentDraftKey(draft));
+    setSelectionDraft((cur) => (cur === draft ? null : cur));
   }
 
   function finalizeDragSelection() {
@@ -2512,13 +2613,14 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   function submitReviewSelection(
-    ev: Event,
+    ev: Event | null,
     draft: DiffSelectionDraft,
     mode: "comment" | "quote",
   ) {
-    ev.preventDefault();
+    ev?.preventDefault();
     if (isStale()) return;
-    const note = mode === "quote" ? "" : draftNote().trim();
+    const draftKey = diffCommentDraftKey(draft);
+    const note = mode === "quote" ? "" : getDiffDraftNote(draftKey).trim();
     if (mode === "comment" && !note) return;
     const doc = diffDoc();
     const ws = loadedWorkspace();
@@ -2545,12 +2647,13 @@ export function DiffViewer(p: DocumentProps) {
       anchor: origin,
       diff: anchorObj,
     });
+    clearDiffDraftNote(draftKey);
     setSelectionDraft(null);
-    setDraftNote("");
   }
 
   function renderUnifiedSelectionForm(draft: DiffSelectionDraft) {
     const ws = loadedWorkspace();
+    const draftKey = diffCommentDraftKey(draft);
     const { shortLabel } = buildDiffReferenceLabels({
       filePath: draft.filePath,
       side: draft.side,
@@ -2580,28 +2683,16 @@ export function DiffViewer(p: DocumentProps) {
             {draft.lines.length} lines)
           </span>
         </Show>
-        <input
-          ref={(el) => {
-            queueMicrotask(() => {
-              if (el.isConnected) el.focus({ preventScroll: true });
-            });
-          }}
-          type="text"
+        <CommentEditor
           class="fill"
-          aria-label={`Line comment for ${shortLabel}`}
+          dataDiffCommentInput
+          ariaLabel={`Line comment for ${shortLabel}`}
           placeholder={`Comment on ${shortLabel}…`}
-          value={draftNote()}
-          onInput={(ev) => setDraftNote(ev.currentTarget.value)}
-          onKeyDown={(ev) => {
-            if (ev.defaultPrevented || isImeEvent(ev)) return;
-            if (ev.key === "Escape") {
-              ev.preventDefault();
-              ev.stopPropagation();
-              setSelectionDraft(null);
-              setDraftNote("");
-            }
-          }}
-          autofocus
+          value={getDiffDraftNote(draftKey)}
+          onInput={(val) => setDiffDraftNote(draftKey, val)}
+          onSubmit={() => submitReviewSelection(null, draft, "comment")}
+          onCancel={() => cancelSelectionDraft(draft)}
+          autoFocus
         />
         <button type="submit" class="primary">
           Add to prompt
@@ -2615,10 +2706,7 @@ export function DiffViewer(p: DocumentProps) {
         </button>
         <button
           type="button"
-          onClick={() => {
-            setSelectionDraft(null);
-            setDraftNote("");
-          }}
+          onClick={() => cancelSelectionDraft(draft)}
         >
           Cancel
         </button>
@@ -2879,6 +2967,13 @@ export function DiffViewer(p: DocumentProps) {
                   const a = selectionDraft();
                   if (!a) return null;
                   if (
+                    a.sessionKey !== p.view.session_key ||
+                    (a.workspace ?? null) !== loadedWorkspace() ||
+                    a.revLabel !== revLabel
+                  ) {
+                    return null;
+                  }
+                  if (
                     a.key === lineKey ||
                     (altOldKey !== null && a.key === altOldKey)
                   ) {
@@ -3000,6 +3095,13 @@ export function DiffViewer(p: DocumentProps) {
                 const activeDraft = () => {
                   const a = selectionDraft();
                   if (!a) return null;
+                  if (
+                    a.sessionKey !== p.view.session_key ||
+                    (a.workspace ?? null) !== loadedWorkspace() ||
+                    a.revLabel !== revLabel
+                  ) {
+                    return null;
+                  }
                   if (
                     (row.left && a.key === leftKey) ||
                     (row.right && a.key === rightKey)
@@ -4522,23 +4624,20 @@ export function DiffViewer(p: DocumentProps) {
                           setEditingTrayUid(null);
                         }}
                       >
-                        <input
-                          type="text"
+                        <CommentEditor
                           class="fill"
-                          data-review-tray-edit-input
-                          aria-label="Edit review comment"
+                          dataReviewTrayEditInput
+                          ariaLabel="Edit review comment"
                           value={editingTrayNote()}
-                          onInput={(ev) =>
-                            setEditingTrayNote(ev.currentTarget.value)
-                          }
-                          onKeyDown={(ev) => {
-                            if (ev.key === "Escape") {
-                              ev.preventDefault();
-                              ev.stopPropagation();
-                              setEditingTrayUid(null);
-                            }
+                          onInput={(val) => setEditingTrayNote(val)}
+                          onSubmit={() => {
+                            updateReference(p.view.session_key, item.uid, {
+                              note: editingTrayNote().trim(),
+                            });
+                            setEditingTrayUid(null);
                           }}
-                          autofocus
+                          onCancel={() => setEditingTrayUid(null)}
+                          autoFocus
                         />
                         <button
                           type="submit"

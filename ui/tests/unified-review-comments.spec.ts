@@ -297,7 +297,7 @@ test.describe("P1: Unified Review Comments & DiffViewer Clean-Sweep", () => {
       "3 lines",
     );
 
-    await form.locator("input").fill("Consider guarding against NaN");
+    await form.locator("textarea").fill("Consider guarding against NaN");
     await form.getByRole("button", { name: "Add to prompt" }).click();
     await expect(form).toHaveCount(0);
 
@@ -579,7 +579,7 @@ test.describe("P1: Unified Review Comments & DiffViewer Clean-Sweep", () => {
     await expect(form.locator("[data-diff-range-badge]")).toContainText("new L2–L3");
     await expect(form.locator("[data-diff-range-badge]")).toContainText("2 lines");
 
-    await form.locator("input").fill("Verify new values");
+    await form.locator("textarea").fill("Verify new values");
     await form.getByRole("button", { name: "Add to prompt" }).click();
     await expect(form).toHaveCount(0);
 
@@ -826,7 +826,7 @@ test.describe("P1: Unified Review Comments & DiffViewer Clean-Sweep", () => {
     await ctxLine3.locator("[data-diff-comment-btn]").click({ force: true });
     const form = file.locator("[data-diff-comment-form]");
     await expect(form).toBeVisible();
-    await form.locator("input").fill("Keep ctx L3 anchored");
+    await form.locator("textarea").fill("Keep ctx L3 anchored");
     await form.getByRole("button", { name: "Add to prompt" }).click();
     await expect(form).toHaveCount(0);
 

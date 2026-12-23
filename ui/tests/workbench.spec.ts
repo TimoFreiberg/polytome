@@ -575,8 +575,8 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
       .click({ force: true });
     const commentForm = page.locator("[data-diff-comment-form]");
     await expect(commentForm).toBeVisible();
-    await commentForm.locator("input").fill("Check this hunk");
-    await commentForm.locator("input").press("Enter");
+    await commentForm.locator("textarea").fill("Check this hunk");
+    await commentForm.locator("textarea").press("Enter");
     await expect(composer.locator(".chip")).toHaveCount(1);
 
     // Switch to full mode via zoom button.
@@ -935,7 +935,7 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
         .evaluate((el) => getComputedStyle(el).fontStyle),
     ).toBe("normal");
     // Dismiss comment form via Escape.
-    await page.locator("[data-diff-comment-form] input").press("Escape");
+    await page.locator("[data-diff-comment-form] textarea").press("Escape");
     await expect(page.locator("[data-diff-comment-form]")).toHaveCount(0);
 
     // 6. Opening and pinning the job tab gives 3 pinned tabs.
