@@ -291,6 +291,7 @@ function hydrateClientStore(store: ClientStoreSnapshot | undefined) {
 export async function live(): Promise<Live> {
   const [transportFailure, setTransportFailure] = createSignal("");
   const [recoveryFailure, setRecoveryFailure] = createSignal("");
+  const [bootstrapFailure, setBootstrapFailure] = createSignal("");
   const [historyFailure, setHistoryFailure] = createSignal("");
   const [readySubscription, setReadySubscription] = createSignal<{
     id: string;
@@ -304,7 +305,10 @@ export async function live(): Promise<Live> {
     return recoveryEpoch;
   }
   const failure = () =>
-    recoveryFailure() || historyFailure() || transportFailure();
+    recoveryFailure() ||
+    bootstrapFailure() ||
+    historyFailure() ||
+    transportFailure();
   const [views, set] = createStore<Record<string, SessionViewSnapshot>>({});
   const [rows, update] = createStore<{
     sessions: SessionSummary[];
@@ -935,10 +939,109 @@ export async function live(): Promise<Live> {
     }
   }
 
+  let bootstrapNeededEpoch = 0;
+  let bootstrapSyncedEpoch = 0;
+  let bootstrapRefreshInFlight = false;
+  let bootstrapRetryTimer: number | undefined;
+  let bootstrapRetryDelayMs = 200;
+
+  function scheduleBootstrapRetry(message: string) {
+    setBootstrapFailure(message);
+    const delay = bootstrapRetryDelayMs;
+    bootstrapRetryDelayMs = Math.min(4000, bootstrapRetryDelayMs * 2);
+    clearTimeout(bootstrapRetryTimer);
+    bootstrapRetryTimer = window.setTimeout(() => {
+      bootstrapRetryTimer = undefined;
+      if (
+        bootstrapSyncedEpoch < bootstrapNeededEpoch &&
+        !bootstrapRefreshInFlight
+      ) {
+        void runBootstrapRefreshLoop();
+      }
+    }, delay);
+  }
+
+  function requestBootstrapRefresh() {
+    bootstrapNeededEpoch += 1;
+    clearTimeout(bootstrapRetryTimer);
+    bootstrapRetryTimer = undefined;
+    if (bootstrapRefreshInFlight) {
+      return;
+    }
+    void runBootstrapRefreshLoop();
+  }
+
+  async function runBootstrapRefreshLoop() {
+    if (!rpcRef) return;
+    bootstrapRefreshInFlight = true;
+    try {
+      while (bootstrapSyncedEpoch < bootstrapNeededEpoch) {
+        const targetEpoch = bootstrapNeededEpoch;
+        const fleetStart = fleetEventEpoch;
+        const hostsStart = hostsEventEpoch;
+        const configWatcherStart = configWatcherEventEpoch;
+        try {
+          const res = await rpcRef({ type: "get_bootstrap" });
+          if (targetEpoch < bootstrapNeededEpoch) {
+            continue;
+          }
+          let settled: ArchiveSettledEvent[] = [];
+          batch(() => {
+            if (fleetEventEpoch === fleetStart) {
+              const fleet = reconcileFleetUpdate(
+                res.sessions ?? [],
+                res.archived_recent ?? [],
+              );
+              settled = fleet.settled;
+              observeSessionNotifications(fleet.sessions, false);
+              update(
+                "sessions",
+                reconcile(fleet.sessions, { key: "session_key" }),
+              );
+              update("archive", fleet.archive);
+            }
+            if (hostsEventEpoch === hostsStart) {
+              update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
+            }
+            if (configWatcherEventEpoch === configWatcherStart) {
+              setConfigWatcherStatus(res.config_watcher_status ?? null);
+            }
+          });
+          notifyArchiveSettled(settled);
+          pruneStaleSessionTerminals();
+          bootstrapSyncedEpoch = Math.max(bootstrapSyncedEpoch, targetEpoch);
+          if (
+            bootstrapSyncedEpoch >= bootstrapNeededEpoch &&
+            bootstrapRetryTimer === undefined
+          ) {
+            bootstrapRetryDelayMs = 200;
+            setBootstrapFailure("");
+          }
+        } catch (err) {
+          if (targetEpoch < bootstrapNeededEpoch) {
+            continue;
+          }
+          scheduleBootstrapRetry(
+            "Bridge lagged; retrying sync… " + String(err),
+          );
+          break;
+        }
+      }
+    } finally {
+      bootstrapRefreshInFlight = false;
+    }
+  }
+
   let lagRecoveryInFlight = false;
-  let lagNeedsRerun = false;
+  let lagRerunRequestedEpoch = 0;
   let lagRetryTimer: number | undefined;
   let lagRetryDelayMs = 200;
+
+  function hasPendingLagRerun(): boolean {
+    return (
+      lagRerunRequestedEpoch > 0 && lagRerunRequestedEpoch >= recoveryEpoch
+    );
+  }
 
   function scheduleRecoveryRetry(message: string) {
     setRecoveryFailure(message);
@@ -954,9 +1057,10 @@ export async function live(): Promise<Live> {
   function triggerLagRecovery() {
     clearTimeout(lagRetryTimer);
     lagRetryTimer = undefined;
-    invalidateReadiness();
+    requestBootstrapRefresh();
+    const reqEpoch = invalidateReadiness();
     if (lagRecoveryInFlight) {
-      lagNeedsRerun = true;
+      lagRerunRequestedEpoch = reqEpoch;
       return;
     }
     void runLagRecoveryLoop();
@@ -967,58 +1071,24 @@ export async function live(): Promise<Live> {
     lagRecoveryInFlight = true;
     try {
       do {
-        lagNeedsRerun = false;
+        lagRerunRequestedEpoch = 0;
         let iterEpoch = invalidateReadiness();
-        const fleetStart = fleetEventEpoch;
-        const hostsStart = hostsEventEpoch;
-        const configWatcherStart = configWatcherEventEpoch;
         const target = active();
         const targetGen = generation;
 
         try {
-          const bootPromise = rpcRef({ type: "get_bootstrap" }).then((res) => {
-            if (lagNeedsRerun || iterEpoch !== recoveryEpoch) return;
-            let settled: ArchiveSettledEvent[] = [];
-            batch(() => {
-              if (fleetEventEpoch === fleetStart) {
-                const fleet = reconcileFleetUpdate(
-                  res.sessions ?? [],
-                  res.archived_recent ?? [],
-                );
-                settled = fleet.settled;
-                observeSessionNotifications(fleet.sessions, false);
-                update(
-                  "sessions",
-                  reconcile(fleet.sessions, { key: "session_key" }),
-                );
-                update("archive", fleet.archive);
-              }
-              if (hostsEventEpoch === hostsStart) {
-                update("hosts", reconcile(res.hosts ?? [], { key: "host_id" }));
-              }
-              if (configWatcherEventEpoch === configWatcherStart) {
-                setConfigWatcherStatus(res.config_watcher_status ?? null);
-              }
-            });
-            notifyArchiveSettled(settled);
-            pruneStaleSessionTerminals();
-          });
-
-          const subPromise =
-            target && !target.startsWith("new:")
-              ? subscribeWithEventReplay(
-                  target,
-                  () =>
-                    active() === target &&
-                    generation === targetGen &&
-                    !lagNeedsRerun,
-                  targetGen,
-                )
-              : Promise.resolve();
-
-          await Promise.all([bootPromise, subPromise]);
+          if (target && !target.startsWith("new:")) {
+            await subscribeWithEventReplay(
+              target,
+              () =>
+                active() === target &&
+                generation === targetGen &&
+                !hasPendingLagRerun(),
+              targetGen,
+            );
+          }
           if (
-            !lagNeedsRerun &&
+            !hasPendingLagRerun() &&
             iterEpoch === recoveryEpoch &&
             active() !== target &&
             active() &&
@@ -1033,12 +1103,12 @@ export async function live(): Promise<Live> {
               () =>
                 active() === switched &&
                 generation === switchedGen &&
-                !lagNeedsRerun,
+                !hasPendingLagRerun(),
               switchedGen,
             );
           }
           if (
-            !lagNeedsRerun &&
+            !hasPendingLagRerun() &&
             iterEpoch === recoveryEpoch &&
             lagRetryTimer === undefined
           ) {
@@ -1047,7 +1117,7 @@ export async function live(): Promise<Live> {
             setHistoryFailure("");
           }
         } catch (err) {
-          if (lagNeedsRerun) {
+          if (hasPendingLagRerun()) {
             continue;
           }
           if (iterEpoch === recoveryEpoch) {
@@ -1055,8 +1125,9 @@ export async function live(): Promise<Live> {
           }
           break;
         }
-      } while (lagNeedsRerun);
+      } while (hasPendingLagRerun());
     } finally {
+      lagRerunRequestedEpoch = 0;
       lagRecoveryInFlight = false;
     }
   }

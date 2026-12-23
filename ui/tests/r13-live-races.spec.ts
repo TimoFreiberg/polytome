@@ -366,11 +366,13 @@ test.describe("R13 live recovery race regressions", () => {
     holdLagSub = null;
     holdLagBoot = null;
 
-    // Wait past the 200ms initial retry backoff to confirm no retry timer fired and no false banner appeared.
+    // Wait past the 200ms initial retry backoff: failed bootstrap retries independently
+    // (bootCount -> 3) without re-subscribing the active session (subCount stays 3)
+    // and without leaving a false banner.
     await page.waitForTimeout(350);
     await expect(banner).toHaveCount(0);
     expect(subCount).toBe(3);
-    expect(bootCount).toBe(2);
+    expect(bootCount).toBe(3);
 
     // Fresh reconnectHost subscription readiness must still be intact.
     await page
