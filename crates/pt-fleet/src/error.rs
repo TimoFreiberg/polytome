@@ -35,6 +35,5 @@ pub enum FleetError {
     },
     #[error("environment resolution error: {0}")]
     ShellEnv(String),
-    #[error("diff output exceeds size limit ({bytes} bytes > {limit_bytes} bytes)")]
-    DiffTooLarge { bytes: usize, limit_bytes: usize },
+
 }

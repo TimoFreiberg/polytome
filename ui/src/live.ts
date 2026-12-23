@@ -189,7 +189,7 @@ function attachments(v?: SessionViewSnapshot): Pane[] {
       title: f.surface_id,
     });
   if (a.todos.length) out.push({ id: "todos", kind: "todos", title: "Todos" });
-  out.push({ id: "jj", kind: "diff", title: "JJ diff" });
+  out.push({ id: "jj", kind: "diff", title: "Diff" });
   out.push({ id: "terminal", kind: "terminal", title: "Terminal" });
   return out;
 }

@@ -105,7 +105,7 @@ test("F1: diff file list with status & counts, click-to-scroll, collapse-all, n/
     const composer = page.locator("[data-composer]");
     await expect(composer).toBeVisible();
 
-    // Open JJ diff tab in the right sidebar.
+    // Open Diff tab in the right sidebar.
     await page.locator("[data-toggle-drawer]").click();
     await page.locator('[data-rs-action="review"]').dblclick();
 
@@ -361,7 +361,7 @@ test("F2: side-by-side diff toggle with persistence, narrow auto-Unified fallbac
     await expect(diffViewer).toHaveAttribute("data-diff-preferred-mode", "split");
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "split");
 
-    // 2. Context expansion in src/multi_hunk.ts via get_jj_file_lines.
+    // 2. Context expansion in src/multi_hunk.ts via get_vcs_file_lines.
     // Collapse earlier small files so src/multi_hunk.ts sits directly below the toolbar & file list.
     await diffPane.locator('[data-diff-file-toggle="src/added.ts"]').click();
     await diffPane.locator('[data-diff-file-toggle="src/modified.ts"]').click();
@@ -616,7 +616,7 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     host = started.child;
 
     // Intercept the bridge WebSocket so we can deterministically pause a workspace-switch
-    // `get_jj_diff` RPC and verify stale-document identity & comment guarding while loading.
+    // `get_vcs_diff` RPC and verify stale-document identity & comment guarding while loading.
     let holdNextWorkspaceDiff = false;
     let releaseWorkspaceDiff: (() => void) | null = null;
     await page.routeWebSocket(/\/api\/bridge/, (ws) => {
@@ -625,7 +625,7 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
         if (typeof message === "string" && holdNextWorkspaceDiff) {
           try {
             const parsed = JSON.parse(message);
-            if (parsed?.req?.type === "get_jj_diff" && parsed?.req?.workspace === "a") {
+            if (parsed?.req?.type === "get_vcs_diff" && parsed?.req?.workspace === "a") {
               holdNextWorkspaceDiff = false;
               const held = message;
               releaseWorkspaceDiff = () => server.send(held);
@@ -666,7 +666,7 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     // 2. Preset: Parent..@ (@-..@).
     await presetSelect.selectOption("parent_to_wc");
     await expect(revInput).toHaveValue("@-..@");
-    await expect(diffPane.locator(".diff-spec-label")).toHaveText("@-..@");
+    await expect(diffPane.locator(".diff-spec-label")).toHaveText("--from @- --to @");
     await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
     await expect(diffPane.locator('[data-diff-file-item="src/parent_commit.ts"]')).toHaveCount(0);
 
@@ -679,11 +679,16 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
     await expect(diffPane.locator('[data-diff-file-item="src/upstream_only.ts"]')).toHaveCount(0);
 
-    // 3b. Custom revset (-r) keeps `main..@` as a revset (no spurious upstream deletion).
+    // 3b. Custom revset (-r) keeps `main..@` as a revset (no spurious upstream deletion)
+    //     and marks it snapshot-only since it reads the last JJ snapshot.
     await presetSelect.selectOption("custom");
     await revInput.fill("main..@");
     await diffPane.getByRole("button", { name: "Compare" }).click();
-    await expect(diffPane.locator(".diff-spec-label")).toHaveText("main..@");
+    await expect(diffPane.locator(".diff-spec-label")).toHaveText("-r main..@ · last JJ snapshot");
+    await expect(diffPane.locator("[data-diff-toolbar]")).toHaveAttribute(
+      "data-diff-snapshot-only",
+      "true",
+    );
     await expect(diffPane.locator('[data-diff-file-item="src/parent_commit.ts"]')).toBeVisible();
     await expect(diffPane.locator('[data-diff-file-item="src/upstream_only.ts"]')).toHaveCount(0);
 
@@ -696,7 +701,7 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     await fromInput.fill("trunk()");
     await toInput.fill("@");
     await diffPane.getByRole("button", { name: "Compare" }).click();
-    await expect(diffPane.locator(".diff-spec-label")).toHaveText("trunk()..@");
+    await expect(diffPane.locator(".diff-spec-label")).toHaveText("--from trunk() --to @");
     await expect(diffPane.locator('[data-diff-file-item="src/upstream_only.ts"]')).toBeVisible();
     await expect(
       diffPane.locator('[data-diff-file="src/upstream_only.ts"] [data-diff-status="deleted"]'),
@@ -856,7 +861,7 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
   }
 });
 
-test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic comment draft, and diff_too_large", async ({
+test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic comment draft, and per-file preview limits", async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -1083,19 +1088,17 @@ test("H4: binary file badge/body, >50 file cap, Expand all gap, mode-agnostic co
     await page.locator("[data-right-sidebar-zoom]").click();
     await expect(composer.locator(".chip").first()).toContainText("src/medium_gap.ts");
 
-    // 5. diff_too_large ceiling (>4 MiB) renders clear standalone state and recovers when removed.
-    const hugePath = join(repo.repoDir, "src", "huge_generated.txt");
+    // A generated file must leave the rest of the review available.
+    const hugePath = join(repo.repoDir, "assets", "huge_generated.txt");
     await writeFile(hugePath, `${"x".repeat(1023)}\n`.repeat(4600));
     await diffPane.getByRole("button", { name: "Compare" }).click();
-
-    const tooLargeBanner = diffPane.locator("[data-diff-too-large]");
-    await expect(tooLargeBanner).toBeVisible({ timeout: 15_000 });
-    await expect(tooLargeBanner).toContainText("Diff too large to display");
-    await expect(tooLargeBanner).toContainText("4.0 MiB");
+    const preview = diffPane.locator('[data-diff-truncated="assets/huge_generated.txt"]');
+    await expect(preview).toContainText("256 KiB", { timeout: 15_000 });
+    await expect(diffPane.locator('[data-diff-file-item="assets/pixel.bin"]')).toBeVisible();
 
     await rm(hugePath, { force: true });
     await diffPane.getByRole("button", { name: "Compare" }).click();
-    await expect(tooLargeBanner).toHaveCount(0);
+    await expect(preview).toHaveCount(0);
     await expect(diffPane.locator('[data-diff-file-item="assets/pixel.bin"]')).toBeVisible();
 
     expect(pageErrors).toEqual([]);

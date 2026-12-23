@@ -17,7 +17,7 @@ import {
   ChevronsUpDown,
   UnfoldVertical,
 } from "lucide-solid";
-import type { JjDiffDocument, JjDiffSpec } from "./bridge-contract";
+import type { VcsDiffDocument, VcsDiffSpec } from "./bridge-contract";
 import { RpcCallError } from "./transport";
 import { writeClipboard } from "./model";
 import { isEditableTarget, isImeEvent, isRecordingShortcut } from "./keys";
@@ -27,14 +27,14 @@ import {
   type DocumentProps,
 } from "./Documents";
 
-type DiffFileEntry = JjDiffDocument["files"][number];
+type DiffFileEntry = VcsDiffDocument["files"][number];
 type DiffHunkEntry = DiffFileEntry["hunks"][number];
 type DiffLineEntry = DiffHunkEntry["lines"][number];
 type DiffViewMode = "unified" | "split";
 type BuiltinDiffPresetId = "working_copy" | "parent_to_wc" | "trunk_to_wc";
 type DiffPresetId = BuiltinDiffPresetId | "custom" | "custom_range";
 type DiffFetchResult =
-  | { ok: true; doc: JjDiffDocument; workspace: string | null }
+  | { ok: true; doc: VcsDiffDocument; workspace: string | null }
   | {
       ok: false;
       error: string;
@@ -89,7 +89,7 @@ const DIFF_PRESETS: Array<{
   id: BuiltinDiffPresetId;
   label: string;
   revText: string;
-  spec: JjDiffSpec;
+  spec: VcsDiffSpec;
 }> = [
   {
     id: "working_copy",
@@ -105,11 +105,15 @@ const DIFF_PRESETS: Array<{
   },
   {
     id: "trunk_to_wc",
-    label: "Branch (trunk()..@)",
+    label: "Branch since merge base",
     revText: "trunk()..@",
-    spec: { kind: "range", from: "fork_point(trunk() | @)", to: "@" },
+    spec: { kind: "branch" },
   },
 ];
+
+function workspaceLabel(ws: string) {
+  return ws.startsWith("/") ? ws : `.workspaces/${ws}`;
+}
 
 function matchPresetForText(raw: string): BuiltinDiffPresetId | null {
   const trimmed = raw.trim();
@@ -121,7 +125,7 @@ function matchPresetForText(raw: string): BuiltinDiffPresetId | null {
 
 function resolveRevsetInputSpec(
   raw: string,
-): { preset: BuiltinDiffPresetId | "custom"; spec: JjDiffSpec } | null {
+): { preset: BuiltinDiffPresetId | "custom"; spec: VcsDiffSpec } | null {
   const rev = raw.trim();
   if (!rev) return null;
   const matched = matchPresetForText(rev);
@@ -132,7 +136,7 @@ function resolveRevsetInputSpec(
   return { preset: "custom", spec: { kind: "revision", rev } };
 }
 
-function resolveRangeInputSpec(fromRaw: string, toRaw: string): JjDiffSpec | null {
+function resolveRangeInputSpec(fromRaw: string, toRaw: string): VcsDiffSpec | null {
   const from = fromRaw.trim();
   const to = toRaw.trim();
   if (!from || !to) return null;
@@ -297,7 +301,7 @@ type HunkRef = {
 };
 
 type StatusMeta = {
-  code: "A" | "M" | "D" | "R";
+  code: "A" | "M" | "D" | "R" | "C";
   label: string;
   cls: "added" | "modified" | "deleted" | "renamed";
 };
@@ -308,6 +312,8 @@ function statusMeta(status?: string): StatusMeta {
       return { code: "A", label: "Added", cls: "added" };
     case "deleted":
       return { code: "D", label: "Deleted", cls: "deleted" };
+    case "copied":
+      return { code: "C", label: "Copied", cls: "renamed" };
     case "renamed":
       return { code: "R", label: "Renamed", cls: "renamed" };
     case "modified":
@@ -338,7 +344,7 @@ function fileCounts(file: DiffFileEntry): {
 }
 
 function displayFilePath(file: DiffFileEntry): string {
-  if (file.status === "renamed" && file.old_path && file.old_path !== file.path) {
+  if ((file.status === "renamed" || file.status === "copied") && file.old_path && file.old_path !== file.path) {
     return `${file.old_path} → ${file.path}`;
   }
   return file.path;
@@ -365,7 +371,7 @@ export function DiffViewer(p: DocumentProps) {
   const [revision, edit] = createSignal("@");
   const [fromRev, setFromRev] = createSignal("@-");
   const [toRev, setToRev] = createSignal("@");
-  const [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" });
+  const [spec, apply] = createSignal<VcsDiffSpec>({ kind: "working_copy" });
   const [workspace, setWorkspace] = createSignal<string>("");
   const [workspaces, setWorkspaces] = createSignal<string[]>([]);
   const [filterPaths, setFilterPaths] = createSignal<string[]>([]);
@@ -400,27 +406,12 @@ export function DiffViewer(p: DocumentProps) {
 
   async function refreshWorkspaces() {
     const sessionKey = p.view.session_key;
-    const summary = p.client.summary(sessionKey);
-    if (summary && summary.host_id !== "local") {
-      batch(() => {
-        setWorkspaces([]);
-        if (workspace() !== "") {
-          setWorkspace("");
-        }
-      });
-      return;
-    }
     try {
-      const res = await p.client.call({
-        type: "fs_list",
+      const next = await p.client.call({
+        type: "list_vcs_workspaces",
         session_key: sessionKey,
-        rel_path: ".workspaces",
       });
       if (p.view.session_key !== sessionKey) return;
-      const next = res.entries
-        .filter((e) => e.kind === "dir")
-        .map((e) => e.name)
-        .sort((a, b) => a.localeCompare(b));
       batch(() => {
         setWorkspaces(next);
         const current = workspace();
@@ -493,7 +484,7 @@ export function DiffViewer(p: DocumentProps) {
       const reqWorkspace = q.workspace ?? null;
       try {
         const doc = await p.client.call({
-          type: "get_jj_diff",
+          type: "get_vcs_diff",
           session_key: q.sessionKey,
           spec: q.spec,
           workspace: q.workspace,
@@ -569,7 +560,7 @@ export function DiffViewer(p: DocumentProps) {
 
   const diffWorkspaceRelPath = () => {
     const ws = loadedWorkspace();
-    return ws ? `.workspaces/${ws}` : "";
+    return ws ? `${workspaceLabel(ws)}` : "";
   };
 
   const diffTargetRelPath = () => {
@@ -749,7 +740,7 @@ export function DiffViewer(p: DocumentProps) {
     if (current?.loading) return;
     const requestSpec = spec();
     const requestWorkspace = loadedWorkspace() || undefined;
-    const snapshotOnly = Boolean(loadedDoc.snapshot_only);
+    const { resolved_from_commit, resolved_to_commit, operation_id, live_tree, live_side } = loadedDoc;
 
     setExpandedGaps((prev) => ({
       ...prev,
@@ -762,17 +753,16 @@ export function DiffViewer(p: DocumentProps) {
 
     try {
       const res = await p.client.call({
-        type: "get_jj_file_lines",
+        type: "get_vcs_file_lines",
         session_key: p.view.session_key,
-        spec: requestSpec,
+        resolved_from_commit, resolved_to_commit, operation_id, live_tree, live_side,
         side: gap.side,
         path: gap.path,
         start_line: gap.startLine,
         end_line: gap.endLine,
         workspace: requestWorkspace,
-        snapshot_only: snapshotOnly,
       });
-      if (spec() !== requestSpec || (workspace() || undefined) !== requestWorkspace) {
+      if (diffDoc() !== loadedDoc || spec() !== requestSpec || (workspace() || undefined) !== requestWorkspace) {
         return;
       }
       const fetched: DiffLineEntry[] = res.lines.map((text, idx) => ({
@@ -800,7 +790,7 @@ export function DiffViewer(p: DocumentProps) {
         };
       });
     } catch (err) {
-      if (spec() !== requestSpec || (workspace() || undefined) !== requestWorkspace) {
+      if (diffDoc() !== loadedDoc || spec() !== requestSpec || (workspace() || undefined) !== requestWorkspace) {
         return;
       }
       setExpandedGaps((prev) => ({
@@ -845,7 +835,7 @@ export function DiffViewer(p: DocumentProps) {
       if (!path) return false;
       const norm = normalizeDiffPath(path);
       if (ws) {
-        return filterSet.has(`.workspaces/${ws}/${norm}`);
+        return filterSet.has(`${workspaceLabel(ws)}/${norm}`);
       }
       return filterSet.has(norm);
     };
@@ -1216,11 +1206,11 @@ export function DiffViewer(p: DocumentProps) {
   ) {
     const lnPart = lineNum != null ? ` L${lineNum}` : "";
     const ws = loadedWorkspace();
-    const wsPrefix = ws ? `.workspaces/${ws} · ` : "";
+    const wsPrefix = ws ? `${workspaceLabel(ws)} · ` : "";
     return {
       origin: `${wsPrefix}${revLabel} · ${filePath} ${side}${lnPart}`,
       shortLabel: ws
-        ? `.workspaces/${ws}/${filePath} (${side}${lnPart} · ${revLabel})`
+        ? `${workspaceLabel(ws)}/${filePath} (${side}${lnPart} · ${revLabel})`
         : `${filePath} (${side}${lnPart} · ${revLabel})`,
     };
   }
@@ -1525,7 +1515,7 @@ export function DiffViewer(p: DocumentProps) {
             <For each={DIFF_PRESETS}>
               {(item) => <option value={item.id}>{item.label}</option>}
             </For>
-            <option value="custom">Custom revset (-r)…</option>
+            <option value="custom">Revision or range…</option>
             <option value="custom_range">Custom endpoints (--from / --to)…</option>
           </select>
           <Show when={workspaces().length > 0 || workspace() !== ""}>
@@ -1543,7 +1533,7 @@ export function DiffViewer(p: DocumentProps) {
               <For each={workspaces()}>
                 {(ws) => (
                   <option value={ws} selected={workspace() === ws}>
-                    .workspaces/{ws}
+                    {workspaceLabel(ws)}
                   </option>
                 )}
               </For>
@@ -1562,10 +1552,10 @@ export function DiffViewer(p: DocumentProps) {
                   ref={revInputEl}
                   class="mono jj-rev-input"
                   data-diff-rev-input
-                  aria-label="JJ revset (-r)"
+                  aria-label="Revision or revset"
                   value={revision()}
                   onInput={(e) => onRevInput(e.currentTarget.value)}
-                  placeholder="Revset, e.g. trunk()..@"
+                  placeholder="Commit, revset, A..B or A...B"
                   required
                 />
               }
@@ -1695,7 +1685,11 @@ export function DiffViewer(p: DocumentProps) {
           <Show when={diffDoc()}>
             {(d) => (
               <>
-                <div class="diff-toolbar" data-diff-toolbar>
+                <div
+                  class="diff-toolbar"
+                  data-diff-toolbar
+                  data-diff-snapshot-only={d().snapshot_only ? "true" : "false"}
+                >
                   <div class="diff-toolbar-meta">
                     <span class="diff-spec-label">{d().spec_label}</span>
                     <Show when={files().length > 0}>
@@ -1936,6 +1930,32 @@ export function DiffViewer(p: DocumentProps) {
 
                         <Show when={!collapsed()}>
                           <div class="diff-file-body" data-diff-file-body={f.path}>
+                            <Show when={f.truncated_reason}>
+                              <div class="muted" data-diff-truncated={f.path}>{f.truncated_reason}</div>
+                            </Show>
+                            <Show when={f.mode_changed}>
+                              <div class="muted">File mode changed</div>
+                            </Show>
+                            <Show
+                              when={
+                                !f.hunks.length &&
+                                !f.is_binary &&
+                                !f.truncated_reason &&
+                                (f.status === "renamed" ||
+                                  f.status === "copied" ||
+                                  !f.mode_changed)
+                              }
+                            >
+                              <div class="muted">
+                                {f.status === "renamed"
+                                  ? "File renamed without content changes"
+                                  : f.status === "copied"
+                                    ? "File copied without content changes"
+                                    : f.status === "deleted"
+                                      ? "Empty file deleted"
+                                      : "Empty file added"}
+                              </div>
+                            </Show>
                             <Show
                               when={f.is_binary}
                               fallback={
@@ -2045,7 +2065,7 @@ export function DiffViewer(p: DocumentProps) {
                                           }
                                           data-origin={
                                             loadedWorkspace()
-                                              ? `.workspaces/${loadedWorkspace()}/${f.path} ${h.header}`
+                                              ? `${workspaceLabel(loadedWorkspace()!)}/${f.path} ${h.header}`
                                               : `${f.path} ${h.header}`
                                           }
                                           ref={(el) => {

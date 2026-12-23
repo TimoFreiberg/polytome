@@ -220,7 +220,7 @@ export function RightSidebar(p: {
       p.availablePanes.find((x) => x.id === "jj" || x.kind === "diff") ?? {
         id: "jj",
         kind: "diff",
-        title: "JJ diff",
+        title: "Diff",
       },
   );
   const filesPane = createMemo<Pane>(

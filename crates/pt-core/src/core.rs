@@ -36,8 +36,8 @@ use pt_client::{
     SessionSubscriber, SessionSubscriberConfig, ZeroizingToken,
 };
 use pt_fleet::{
-    expand_tilde_local, get_jj_diff, host_fs_for_host, inspect_local_daemon_presence,
-    jj_file_lines, job_is_active, plural, query_live_archive_risk, resolve_local_jj_workspace,
+    expand_tilde_local, get_vcs_diff, host_fs_for_host, inspect_local_daemon_presence,
+    vcs_file_lines, job_is_active, plural, query_live_archive_risk, resolve_vcs_workspace,
     resolve_polytoken_config_root, terminate_and_verify_daemon, ArchiveDecision, DiscoveredSession,
     FleetError, HostDaemonPresence, HostFsError, LocalHostProvider, LocalTunnel, SessionRecord,
     SshDiscoveredSession, SshHostProvider, SshRunner, SystemSshRunner,
@@ -1218,22 +1218,6 @@ fn fleet_error_to_rpc(error: FleetError) -> RpcError {
             retryable: Some(false),
             raw: None,
         },
-        FleetError::DiffTooLarge { bytes, limit_bytes } => {
-            let limit_mib = limit_bytes as f64 / (1024.0 * 1024.0);
-            let bytes_mib = bytes as f64 / (1024.0 * 1024.0);
-            RpcError {
-                code: "diff_too_large".to_string(),
-                message: format!(
-                    "Diff exceeds the {limit_mib:.1} MiB display limit ({bytes_mib:.1} MiB+)."
-                ),
-                http_status: None,
-                retryable: Some(false),
-                raw: Some(json!({
-                    "bytes": bytes,
-                    "limit_bytes": limit_bytes,
-                })),
-            }
-        }
         FleetError::Io(error) => rpc_error("io_error", error.to_string()),
         FleetError::Json(error) => rpc_error("json_error", error.to_string()),
     }
@@ -4954,7 +4938,20 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             inner.sandbox.revoke_by_url(&sandbox_url);
             encode(AckResponse::default())
         }
-        BridgeRequest::GetJjDiff {
+        BridgeRequest::ListVcsWorkspaces { session_key } => {
+            let runtime = current_runtime(inner, &session_key).await?;
+            let path = &runtime.summary.project_path;
+            let names = if let Some(alias) = &runtime.ssh_alias {
+                let config = ssh_config(inner, alias).await?;
+                SshHostProvider::new(config, inner.ssh_runner.clone())
+                    .list_vcs_workspaces(path)
+                    .await
+            } else {
+                pt_fleet::list_vcs_workspaces(path).await
+            };
+            encode(names.map_err(fleet_error_to_rpc)?)
+        }
+        BridgeRequest::GetVcsDiff {
             session_key,
             spec,
             paths,
@@ -4965,7 +4962,7 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 let config = ssh_config(inner, alias).await?;
                 let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
                 provider
-                    .jj_diff(
+                    .vcs_diff(
                         &runtime.summary.project_path,
                         workspace.as_deref(),
                         &spec,
@@ -4975,33 +4972,33 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .map_err(fleet_error_to_rpc)?
             } else {
                 let repo_cwd =
-                    resolve_local_jj_workspace(&runtime.summary.project_path, workspace.as_deref())
+                    resolve_vcs_workspace(&runtime.summary.project_path, workspace.as_deref()).await
                         .map_err(fleet_error_to_rpc)?;
-                get_jj_diff(&repo_cwd, &spec, paths.as_deref())
+                get_vcs_diff(&repo_cwd, &spec, paths.as_deref())
                     .await
                     .map_err(fleet_error_to_rpc)?
             };
             encode(document)
         }
-        BridgeRequest::GetJjFileLines {
+        BridgeRequest::GetVcsFileLines {
             session_key,
-            spec,
+            snapshot,
             side,
             path,
             start_line,
             end_line,
             workspace,
-            snapshot_only,
+
         } => {
             let runtime = current_runtime(inner, &session_key).await?;
             let response = if let Some(alias) = &runtime.ssh_alias {
                 let config = ssh_config(inner, alias).await?;
                 let provider = SshHostProvider::new(config, inner.ssh_runner.clone());
                 provider
-                    .jj_file_lines(
+                    .vcs_file_lines(
                         &runtime.summary.project_path,
                         workspace.as_deref(),
-                        &spec,
+                        &snapshot,
                         side,
                         &path,
                         start_line..=end_line,
@@ -5010,16 +5007,16 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                     .map_err(fleet_error_to_rpc)?
             } else {
                 let repo_cwd =
-                    resolve_local_jj_workspace(&runtime.summary.project_path, workspace.as_deref())
+                    resolve_vcs_workspace(&runtime.summary.project_path, workspace.as_deref()).await
                         .map_err(fleet_error_to_rpc)?;
-                jj_file_lines(
+                vcs_file_lines(
                     &repo_cwd,
-                    &spec,
+                    &snapshot,
                     side,
                     &path,
                     start_line,
                     end_line,
-                    snapshot_only,
+        
                 )
                 .await
                 .map_err(fleet_error_to_rpc)?
@@ -7410,7 +7407,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssh_get_jj_file_lines_validates_host_config_and_rejects_removed_host() {
+    async fn ssh_get_vcs_file_lines_validates_host_config_and_rejects_removed_host() {
         let base = std::env::temp_dir().join(format!(
             "pt-core-ssh-jj-lines-{}-{}",
             std::process::id(),
@@ -7454,16 +7451,16 @@ mod tests {
         // 1. Valid configured SSH host succeeds via `jj file show`.
         let ok = core
             .rpc(json!({
-                "type": "get_jj_file_lines",
+                "type": "get_vcs_file_lines",
                 "session_key": "ssh:box-jj:0simjj",
-                "spec": { "kind": "working_copy" },
+                "resolved_to_commit": "a".repeat(40), "operation_id":"b".repeat(128),
                 "side": "new",
                 "path": "src/app.rs",
                 "start_line": 2,
                 "end_line": 4
             }))
             .await;
-        assert_eq!(ok["ok"], true, "get_jj_file_lines failed: {ok}");
+        assert_eq!(ok["ok"], true, "get_vcs_file_lines failed: {ok}");
         assert_eq!(ok["data"]["path"], "src/app.rs");
         assert_eq!(ok["data"]["start_line"], 2);
         assert_eq!(ok["data"]["end_line"], 4);
@@ -7484,9 +7481,9 @@ mod tests {
         core.inner.fleet.lock().await.ssh_hosts.clear();
         let err = core
             .rpc(json!({
-                "type": "get_jj_file_lines",
+                "type": "get_vcs_file_lines",
                 "session_key": "ssh:box-jj:0simjj",
-                "spec": { "kind": "working_copy" },
+                "resolved_to_commit": "a".repeat(40), "operation_id":"b".repeat(128),
                 "side": "new",
                 "path": "src/app.rs",
                 "start_line": 1,

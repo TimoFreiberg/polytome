@@ -8,8 +8,8 @@ import type {
   BootstrapSnapshot,
   HistoricalSessionEntry,
   HostSummary,
-  JjDiffDocument,
-  JjFileLinesResponse,
+  VcsDiffDocument,
+  VcsFileLinesResponse,
   JobSummary,
   ProjectCandidateEntry,
   ResolveTranscriptPathsResponse,
@@ -396,8 +396,9 @@ export interface BridgeResponseMap {
   read_attachment: ReadAttachmentResponse;
   open_artifact_ticket: ArtifactSandboxTicket;
   revoke_artifact_ticket: AckResponse;
-  get_jj_diff: JjDiffDocument;
-  get_jj_file_lines: JjFileLinesResponse;
+  list_vcs_workspaces: string[];
+  get_vcs_diff: VcsDiffDocument;
+  get_vcs_file_lines: VcsFileLinesResponse;
   list_feedback_artifacts: FeedbackArtifactListResponse;
   submit_feedback_report: { submitted: true };
   put_client_store_entry: { saved: true };

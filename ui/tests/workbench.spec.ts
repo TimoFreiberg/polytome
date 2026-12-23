@@ -157,7 +157,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     await composer.fill(alphaDraft);
     await expect(composer).toContainText(alphaDraft);
 
-    // 2. Open job, artifact, and JJ diff tabs in the right sidebar (via Overview + shortcut).
+    // 2. Open job, artifact, and Diff tabs in the right sidebar (via Overview + shortcut).
     await expect(page.locator(".workbench-launchers [data-open-pane]")).toHaveCount(0);
     await page.locator("[data-overview-trigger]").click();
     const overview = page.locator("[data-overview-popover]");
@@ -209,7 +209,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
       timeout: 10_000,
     });
 
-    // Scroll the JJ diff pane down so we can verify scroll persistence.
+    // Scroll the Diff pane down so we can verify scroll persistence.
     const diffScroller = page.locator('[data-pane="jj"] .scroll.document');
     await expect(diffScroller).toBeVisible();
     const scrolledTo = await diffScroller.evaluate((el) => {
@@ -342,7 +342,7 @@ test("workbench right sidebar opens job/diff/artifact tabs, isolates per-session
     );
     await expect(betaComposer).toContainText(betaDraft);
 
-    // 4. Switch back to Session Alpha: restore its 3 tabs, active JJ diff, scrollTop, and draft.
+    // 4. Switch back to Session Alpha: restore its 3 tabs, active Diff, scrollTop, and draft.
     await alphaRow.locator("button.fill").click();
     await expect(page.locator(".session.chosen")).toContainText("Session Alpha");
     await expect(page.locator("[data-right-sidebar]")).toBeVisible();
@@ -500,7 +500,7 @@ test("B2 layout cycle (hidden/split/full), resizable split persistence, floating
     await expect(wb).toHaveAttribute("data-workbench-layout", "hidden");
     await expect(page.locator("[data-right-sidebar]")).toHaveCount(0);
 
-    // 2. Open JJ diff tab and test keyboard shortcuts (Alt+KeyZ for zoom, Meta+Shift+KeyB for toggleDrawer).
+    // 2. Open Diff tab and test keyboard shortcuts (Alt+KeyZ for zoom, Meta+Shift+KeyB for toggleDrawer).
     await page.locator("[data-toggle-drawer]").click();
     await page.locator('[data-rs-action="review"]').click();
     await expect(wb).toHaveAttribute("data-workbench-layout", "split");
@@ -894,7 +894,7 @@ test("B3 preview tab replacement, italic styling, double-click & comment-start p
     await expect(jobTab).toHaveClass(/active/);
     await expect(jobTab).toHaveAttribute("data-preview", "true");
 
-    // Opening JJ diff via Overview replaces the preview tab (job) without replacing the pinned tab (artifact).
+    // Opening Diff via Overview replaces the preview tab (job) without replacing the pinned tab (artifact).
     await page.locator("[data-overview-trigger]").click();
     await page.locator("[data-overview-open-diff]").click();
     const diffTab = page.locator('[data-tab-id="jj"]');

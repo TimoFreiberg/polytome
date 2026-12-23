@@ -489,23 +489,32 @@ export interface SessionViewSnapshot {
 }
 
 // ============================================================================
-// 3. JJ DIFFS, ISOLATED ARTIFACT SANDBOX & DURABLE CLIENT STORE
+// 3. VCS DIFFS, ISOLATED ARTIFACT SANDBOX & DURABLE CLIENT STORE
 // ============================================================================
 
-export type JjDiffSpec =
+export type VcsDiffSpec =
+  | { kind: "branch" }
   | { kind: "working_copy" }
   | { kind: "revision"; rev: string }
   | { kind: "range"; from: string; to: string };
 
-export interface JjDiffDocument {
-  spec_label: string;
+export interface VcsSnapshot {
+  operation_id?: string | null;
+  live_tree?: string | null;
+  live_side?: VcsDiffSide | null;
   resolved_from_commit?: string | null;
   resolved_to_commit?: string | null;
+}
+
+export interface VcsDiffDocument extends VcsSnapshot {
+  spec_label: string;
   snapshot_only?: boolean;
   files: Array<{
     path: string;
     old_path?: string | null;
-    status: "added" | "modified" | "deleted" | "renamed";
+    status: "added" | "modified" | "deleted" | "renamed" | "copied";
+    mode_changed: boolean;
+    truncated_reason?: string | null;
     additions: number;
     deletions: number;
     is_binary?: boolean;
@@ -521,9 +530,9 @@ export interface JjDiffDocument {
   }>;
 }
 
-export type JjDiffSide = "old" | "new";
+export type VcsDiffSide = "old" | "new";
 
-export interface JjFileLinesResponse {
+export interface VcsFileLinesResponse {
   path: string;
   start_line: number;
   end_line: number;
@@ -933,24 +942,23 @@ export type BridgeRequest =
       type: "revoke_artifact_ticket";
       sandbox_url: string;
     }
+  | { type: "list_vcs_workspaces"; session_key: SessionKey }
   | {
-      type: "get_jj_diff";
+      type: "get_vcs_diff";
       session_key: SessionKey;
-      spec: JjDiffSpec;
+      spec: VcsDiffSpec;
       paths?: string[];
       workspace?: string;
     }
-  | {
-      type: "get_jj_file_lines";
+  | (VcsSnapshot & {
+      type: "get_vcs_file_lines";
       session_key: SessionKey;
-      spec: JjDiffSpec;
-      side?: JjDiffSide;
+      side?: VcsDiffSide;
       path: string;
       start_line: number;
       end_line: number;
       workspace?: string;
-      snapshot_only?: boolean;
-    }
+    })
   | { type: "list_feedback_artifacts"; session_key: SessionKey }
   | {
       type: "submit_feedback_report";

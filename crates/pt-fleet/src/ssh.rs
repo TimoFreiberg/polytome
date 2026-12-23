@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use pt_bridge::{
-    ArchiveRiskSummary, JjDiffDocument, JjDiffSide, JjDiffSpec, JjFileLinesResponse,
+    ArchiveRiskSummary, VcsDiffDocument, VcsDiffSide, VcsDiffSpec, VcsFileLinesResponse,
     SessionSummary, SshHostConfig,
 };
 use pt_client::{DaemonClient, ZeroizingToken};
@@ -24,7 +24,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::archive::HostDaemonPresence;
 use crate::env::{apply_augmented_path, REMOTE_PATH_EXPORT_PREFIX};
 use crate::error::FleetError;
-use crate::jj::{get_jj_diff_remote, jj_file_lines_remote, shell_quote};
+use crate::jj::shell_quote;
+use crate::vcs::Repo;
+use pt_bridge::VcsSnapshot;
 use crate::local::{
     build_session_summary, parse_credential_json, parse_record_value, parse_session_file,
     SessionRecord,
@@ -53,22 +55,8 @@ pub trait SshRunner: Send + Sync {
         command: &'a str,
     ) -> BoxFuture<'a, Result<SshOutput, FleetError>>;
 
-    fn run_command_bounded<'a>(
-        &'a self,
-        alias: &'a str,
-        command: &'a str,
-        max_stdout_bytes: usize,
-    ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
-        Box::pin(async move {
-            let output = self.run_command(alias, command).await?;
-            if output.stdout.len() > max_stdout_bytes {
-                return Err(FleetError::DiffTooLarge {
-                    bytes: output.stdout.len(),
-                    limit_bytes: max_stdout_bytes,
-                });
-            }
-            Ok(output)
-        })
+    fn run_diff<'a>(&'a self, alias:&'a str, command:&'a str) -> BoxFuture<'a,Result<SshOutput,FleetError>> {
+        self.run_command(alias,command)
     }
 
     fn open_tunnel<'a>(
@@ -160,24 +148,6 @@ impl AsyncWrite for SystemTunnel {
     }
 }
 
-pub(crate) async fn run_ssh_command_bounded(
-    ssh_bin: &std::path::Path,
-    alias: &str,
-    command: &str,
-    max_stdout_bytes: usize,
-) -> Result<SshOutput, FleetError> {
-    validate_ssh_alias(alias)?;
-    let mut cmd = tokio::process::Command::new(ssh_bin);
-    apply_augmented_path(&mut cmd);
-    cmd.args(["-o", "BatchMode=yes", alias, command]);
-    let output = crate::jj::run_command_stdout_bounded(&mut cmd, "ssh", max_stdout_bytes).await?;
-    Ok(SshOutput {
-        status: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
-}
-
 /// Default runner that spawns the system `ssh` client in `BatchMode=yes`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSshRunner;
@@ -205,20 +175,14 @@ impl SshRunner for SystemSshRunner {
         })
     }
 
-    fn run_command_bounded<'a>(
-        &'a self,
-        alias: &'a str,
-        command: &'a str,
-        max_stdout_bytes: usize,
-    ) -> BoxFuture<'a, Result<SshOutput, FleetError>> {
+    fn run_diff<'a>(&'a self, alias:&'a str, command:&'a str) -> BoxFuture<'a,Result<SshOutput,FleetError>> {
         Box::pin(async move {
-            run_ssh_command_bounded(
-                std::path::Path::new("ssh"),
-                alias,
-                command,
-                max_stdout_bytes,
-            )
-            .await
+            validate_ssh_alias(alias)?;
+            let mut cmd=tokio::process::Command::new("ssh");
+            apply_augmented_path(&mut cmd);
+            cmd.args(["-o","BatchMode=yes",alias,command]);
+            let out=crate::jj::run_diff(&mut cmd).await?;
+            Ok(SshOutput{status:out.status.code(),stdout:String::from_utf8_lossy(&out.stdout).into_owned(),stderr:String::from_utf8_lossy(&out.stderr).into_owned()})
         })
     }
 
@@ -321,7 +285,7 @@ impl MockRemoteSession {
 #[derive(Debug, Default)]
 struct MockHostState {
     sessions: Vec<MockRemoteSession>,
-    jj_diff: Option<String>,
+    vcs_diff: Option<String>,
     jj_files: HashMap<String, String>,
     tunnel_map: HashMap<u16, u16>,
     fail_next_tunnels: usize,
@@ -356,8 +320,8 @@ impl MockSshRunner {
         self.with_host(alias, |host| host.sessions.push(session));
     }
 
-    pub fn set_jj_diff(&self, alias: &str, raw_diff: impl Into<String>) {
-        self.with_host(alias, |host| host.jj_diff = Some(raw_diff.into()));
+    pub fn set_vcs_diff(&self, alias: &str, raw_diff: impl Into<String>) {
+        self.with_host(alias, |host| host.vcs_diff = Some(raw_diff.into()));
     }
 
     pub fn set_jj_file(&self, alias: &str, path: impl Into<String>, content: impl Into<String>) {
@@ -570,7 +534,7 @@ impl SshRunner for MockSshRunner {
                     .next()
                     .map(|raw| raw.trim().trim_start_matches('\'').trim_end_matches('\''))
                     .unwrap_or("");
-                if let Some(content) = host.jj_files.get(requested_path) {
+                if let Some(content) = host.jj_files.get(requested_path.trim_start_matches("root-file:")) {
                     return Ok(SshOutput {
                         status: Some(0),
                         stdout: content.clone(),
@@ -583,10 +547,13 @@ impl SshRunner for MockSshRunner {
                     stderr: format!("No such path: {requested_path}"),
                 });
             }
+            if command.contains("'op' 'log'") || command.contains("'log' '--no-graph'") || command.contains("jj '--no-pager'") && command.contains("'root'") {
+                return Ok(SshOutput { status:Some(0),stdout:"a".repeat(40),stderr:String::new() });
+            }
             if command.contains("--no-pager") {
                 return Ok(SshOutput {
                     status: Some(0),
-                    stdout: host.jj_diff.clone().unwrap_or_default(),
+                    stdout: host.vcs_diff.clone().unwrap_or_default(),
                     stderr: String::new(),
                 });
             }
@@ -1156,45 +1123,19 @@ impl SshHostProvider {
             })
     }
 
-    pub async fn jj_diff(
-        &self,
-        repo_cwd: &str,
-        workspace: Option<&str>,
-        spec: &JjDiffSpec,
-        paths: Option<&[String]>,
-    ) -> Result<JjDiffDocument, FleetError> {
-        get_jj_diff_remote(
-            self.runner.as_ref(),
-            &self.config.alias,
-            repo_cwd,
-            workspace,
-            spec,
-            paths,
-        )
-        .await
+    fn repo<'a>(&'a self,path:&str)->Repo<'a> {
+        Repo::remote(self.runner.as_ref(), &self.config.alias,path)
+    }
+    pub async fn list_vcs_workspaces(&self,path:&str)->Result<Vec<String>,FleetError> {
+        self.repo(path).workspaces().await
+    }
+    pub async fn vcs_diff(&self,path:&str,workspace:Option<&str>,spec:&VcsDiffSpec,paths:Option<&[String]>)->Result<VcsDiffDocument,FleetError> {
+        self.repo(path).select(workspace).await?.diff(spec,paths).await
+    }
+    pub async fn vcs_file_lines(&self,repo:&str,workspace:Option<&str>,snapshot:&VcsSnapshot,side:VcsDiffSide,path:&str,range:std::ops::RangeInclusive<u32>)->Result<VcsFileLinesResponse,FleetError> {
+        self.repo(repo).select(workspace).await?.lines(snapshot,side,path,range).await
     }
 
-    pub async fn jj_file_lines(
-        &self,
-        repo_cwd: &str,
-        workspace: Option<&str>,
-        spec: &JjDiffSpec,
-        side: JjDiffSide,
-        path: &str,
-        line_range: std::ops::RangeInclusive<u32>,
-    ) -> Result<JjFileLinesResponse, FleetError> {
-        jj_file_lines_remote(
-            self.runner.as_ref(),
-            &self.config.alias,
-            repo_cwd,
-            workspace,
-            spec,
-            side,
-            path,
-            line_range,
-        )
-        .await
-    }
 }
 
 fn quote_remote_tilde_path(raw: &str) -> String {

@@ -300,7 +300,7 @@ async fn bootstrap_streaming_and_durable_client_store() {
             "value": {
                 "open": true,
                 "active_tab_id": "jj",
-                "tabs": [{ "id": "jj", "kind": "diff", "title": "JJ diff", "scroll_top": 88.0 }]
+                "tabs": [{ "id": "jj", "kind": "diff", "title": "Diff", "scroll_top": 88.0 }]
             }
         }))
         .await;

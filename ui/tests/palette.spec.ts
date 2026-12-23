@@ -1821,7 +1821,7 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
     lifecycle: "live",
   };
 
-  // 15 attachments (Files + Plan + 6 jobs + 4 artifacts + 1 surface + JJ diff + Terminal)
+  // 15 attachments (Files + Plan + 6 jobs + 4 artifacts + 1 surface + Diff + Terminal)
   // + Overview = 16 total workbench launchers.
   const jobs6 = Array.from({ length: 6 }, (_, i) => ({
     handle: `job-${i + 1}`,

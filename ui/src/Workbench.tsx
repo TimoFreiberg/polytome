@@ -508,7 +508,7 @@ export function Workbench(p: {
       });
     }
     openPane(
-      { id: "jj", kind: "diff", title: "JJ diff" },
+      { id: "jj", kind: "diff", title: "Diff" },
       { pin: opts?.pin },
     );
   }

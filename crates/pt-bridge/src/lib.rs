@@ -950,12 +950,13 @@ pub struct SessionViewSnapshot {
 }
 
 // ============================================================================
-// 3. JJ DIFFS, ISOLATED ARTIFACT SANDBOX & DURABLE CLIENT STORE
+// 3. VCS DIFFS, ISOLATED ARTIFACT SANDBOX & DURABLE CLIENT STORE
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum JjDiffSpec {
+pub enum VcsDiffSpec {
+    Branch,
     WorkingCopy,
     Revision { rev: String },
     Range { from: String, to: String },
@@ -968,6 +969,7 @@ pub enum DiffFileStatus {
     Modified,
     Deleted,
     Renamed,
+    Copied,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -979,7 +981,7 @@ pub enum DiffLineKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JjDiffLine {
+pub struct VcsDiffLine {
     pub kind: DiffLineKind,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
@@ -987,13 +989,13 @@ pub struct JjDiffLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JjDiffHunk {
+pub struct VcsDiffHunk {
     pub header: String,
-    pub lines: Vec<JjDiffLine>,
+    pub lines: Vec<VcsDiffLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JjDiffFile {
+pub struct VcsDiffFile {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_path: Option<String>,
@@ -1002,34 +1004,44 @@ pub struct JjDiffFile {
     pub deletions: u32,
     #[serde(default)]
     pub is_binary: bool,
-    pub hunks: Vec<JjDiffHunk>,
+    pub mode_changed: bool,
+    pub truncated_reason: Option<String>,
+    pub hunks: Vec<VcsDiffHunk>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcsSnapshot {
+    pub resolved_from_commit: Option<String>,
+    pub resolved_to_commit: Option<String>,
+    pub operation_id: Option<String>,
+    /// Immutable temporary tree for unsnapshotted files.
+    pub live_tree: Option<String>,
+    pub live_side: Option<VcsDiffSide>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JjDiffDocument {
+pub struct VcsDiffDocument {
     pub spec_label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_from_commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_to_commit: Option<String>,
+    #[serde(flatten)]
+    pub snapshot: VcsSnapshot,
     #[serde(default)]
     pub snapshot_only: bool,
-    pub files: Vec<JjDiffFile>,
+    pub files: Vec<VcsDiffFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum JjDiffSide {
+pub enum VcsDiffSide {
     Old,
     New,
 }
 
-fn default_jj_diff_side_new() -> JjDiffSide {
-    JjDiffSide::New
+fn default_vcs_diff_side_new() -> VcsDiffSide {
+    VcsDiffSide::New
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JjFileLinesResponse {
+pub struct VcsFileLinesResponse {
     pub path: String,
     pub start_line: u32,
     pub end_line: u32,
@@ -1694,26 +1706,27 @@ pub enum BridgeRequest {
     RevokeArtifactTicket {
         sandbox_url: String,
     },
-    GetJjDiff {
+    ListVcsWorkspaces { session_key: SessionKey },
+    GetVcsDiff {
         session_key: SessionKey,
-        spec: JjDiffSpec,
+        spec: VcsDiffSpec,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<String>,
     },
-    GetJjFileLines {
+    GetVcsFileLines {
         session_key: SessionKey,
-        spec: JjDiffSpec,
-        #[serde(default = "default_jj_diff_side_new")]
-        side: JjDiffSide,
+        #[serde(flatten)]
+        snapshot: VcsSnapshot,
+        #[serde(default = "default_vcs_diff_side_new")]
+        side: VcsDiffSide,
         path: String,
         start_line: u32,
         end_line: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<String>,
-        #[serde(default)]
-        snapshot_only: bool,
+
     },
     ListFeedbackArtifacts {
         session_key: SessionKey,
@@ -2759,7 +2772,7 @@ mod tests {
                 "enable_pointing_overlay": true
             }),
             json!({
-                "type": "get_jj_diff",
+                "type": "get_vcs_diff",
                 "session_key": "local:0ge5z3-crate",
                 "spec": { "kind": "range", "from": "1a3f55e2", "to": "@" },
                 "paths": ["crates/pt-wire/src/lib.rs"]
@@ -3018,7 +3031,7 @@ mod tests {
                 "open": true,
                 "active_tab_id": "jj",
                 "tabs": [
-                    { "id": "jj", "kind": "diff", "title": "JJ diff", "scroll_top": 120.5 },
+                    { "id": "jj", "kind": "diff", "title": "Diff", "scroll_top": 120.5 },
                     { "id": "file:art-1", "kind": "artifact", "title": "report.html", "scroll_top": 0.0 }
                 ]
             }

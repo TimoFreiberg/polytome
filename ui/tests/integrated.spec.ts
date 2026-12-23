@@ -233,7 +233,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     );
     await expect(cacheBadge).toBeVisible({ timeout: 15_000 });
 
-    // 2. Real JJ diff opens in the right sidebar split.
+    // 2. Real Diff opens in the right sidebar split.
     await page.locator("[data-toggle-drawer]").click();
     await page.locator('[data-rs-action="review"]').dblclick();
     await expect(page.locator("[data-right-sidebar]")).toBeVisible();
@@ -303,7 +303,7 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(page.locator(".pane")).toHaveCount(2);
     await snap(page, testInfo, "01-split-and-artifact.png");
 
-    // Reopen JJ diff for screenshot 02 and keep conversation + JJ visible.
+    // Reopen Diff for screenshot 02 and keep conversation + JJ visible.
     await page.keyboard.press("Meta+Alt+KeyB");
     await expect(page.locator(".rs-tab")).toHaveCount(2);
     await page.locator('[data-tab-close="file:architecture.html"]').click();

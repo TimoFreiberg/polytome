@@ -2118,7 +2118,7 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
             surfaces: [
               {
                 id: "jj",
-                kind: "jj_diff",
+                kind: "vcs_diff",
                 title: "Working diff",
                 diff_files: [
                   {
@@ -2142,7 +2142,7 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
         });
         return;
       }
-      if (req.type === "get_jj_diff") {
+      if (req.type === "get_vcs_diff") {
         reply({
           available: true,
           summary: "1 file changed",
@@ -2309,7 +2309,7 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
   await p.keyboard.press("Meta+Shift+BracketLeft");
   await expect(p.locator(".session.chosen")).toContainText("Gamma Three");
 
-  // 6. Maximized JJ diff -> clicking floating Compose focuses [data-composer] at end of draft!
+  // 6. Maximized Diff -> clicking floating Compose focuses [data-composer] at end of draft!
   await composer.fill("Existing review note");
   await p.locator("[data-toggle-drawer]").click();
   await p.locator('[data-rs-action="review"]').click();
@@ -3485,7 +3485,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
         });
         return;
       }
-      if (req.type === "get_jj_diff") {
+      if (req.type === "get_vcs_diff") {
         reply({
           spec_label: "Working copy (@)",
           files: [
@@ -3758,7 +3758,7 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
   // Return to Alpha Session for workbench + nested Escape verification!
   await p.locator(".session", { hasText: "Alpha Session" }).click();
 
-  // 6. Workbench: open JJ diff + Job tabs, single-write resizer drag + double-click reset, double-click tabbar maximize/restore, and per-pane scroll memory!
+  // 6. Workbench: open Diff + Job tabs, single-write resizer drag + double-click reset, double-click tabbar maximize/restore, and per-pane scroll memory!
   await p.locator("[data-toggle-drawer]").click();
   await p.locator('[data-rs-action="review"]').click();
   await p.locator('[data-tab-id="jj"] .rs-tab-btn').dblclick();
@@ -4870,7 +4870,7 @@ test("REQ-015: timestamp tooltips, prompt cache pill, right sidebar grouping/tog
         });
         return;
       }
-      if (req.type === "get_jj_diff") {
+      if (req.type === "get_vcs_diff") {
         const isPrev =
           req.spec &&
           typeof req.spec === "object" &&
@@ -5245,7 +5245,7 @@ test("REQ-023: Polytoken themes follow config/variant, support user YAML + sessi
         });
         return;
       }
-      if (req.type === "get_jj_diff") {
+      if (req.type === "get_vcs_diff") {
         reply({
           spec_label: "Working copy (@)",
           files: [

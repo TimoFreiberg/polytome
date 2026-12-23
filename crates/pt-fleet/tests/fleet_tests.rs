@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pt_bridge::{
-    ArchiveSessionResponse, ArtifactKind, DiffFileStatus, DiffLineKind, JjDiffSide, JjDiffSpec,
+    ArchiveSessionResponse, ArtifactKind, DiffFileStatus, DiffLineKind, VcsDiffSide, VcsDiffSpec,
     SessionLifecycleState, SshHostConfig, VfsNodeKind,
 };
 use pt_fleet::{
-    build_remote_jj_command, get_jj_diff, jj_file_lines, resolve_local_jj_workspace,
+    build_remote_jj_command, get_vcs_diff, vcs_file_lines, resolve_local_jj_workspace,
     resolve_remote_jj_workspace, FleetManager, LocalHostProvider, MockRemoteSession,
-    MockSshRunner, SshHostProvider, DEFAULT_POLYTOKEN_BIN, MAX_JJ_FILE_LINES_PER_REQUEST,
+    MockSshRunner, SshHostProvider, DEFAULT_POLYTOKEN_BIN, MAX_VCS_FILE_LINES_PER_REQUEST,
 };
 use pt_sim::{ScriptedInterrogative, ScriptedTurn, SimConfig, SimDaemon};
 use serde_json::json;
@@ -387,12 +387,12 @@ async fn mock_ssh_discovery_keeps_tokens_in_memory_and_forwards_tunnels() {
     tunnel_recovered.close().await;
 
     // Remote jj diff routes through the SshRunner and parses the diff.
-    mock.set_jj_diff(
+    mock.set_vcs_diff(
         "testhost",
         "diff --git a/a.txt b/a.txt\nindex 1111111111..2222222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n line1\n-old\n+new\n",
     );
     let document = provider
-        .jj_diff("/remote/project", None, &JjDiffSpec::WorkingCopy, None)
+        .vcs_diff("/remote/project", None, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("remote jj diff");
     assert_eq!(document.spec_label, "working copy (@) · last JJ snapshot");
@@ -409,11 +409,11 @@ async fn mock_ssh_discovery_keeps_tokens_in_memory_and_forwards_tunnels() {
     // Remote jj file show routes through SshRunner and slices the requested line range.
     mock.set_jj_file("testhost", "a.txt", "line1\nline2\nline3\nline4\nline5\n");
     let slice = provider
-        .jj_file_lines(
+        .vcs_file_lines(
             "/remote/project",
             None,
-            &JjDiffSpec::WorkingCopy,
-            JjDiffSide::New,
+            &document.snapshot,
+            VcsDiffSide::New,
             "a.txt",
             2..=4,
         )
@@ -478,9 +478,9 @@ async fn run_jj(repo: &Path, args: &[&str]) -> String {
 }
 
 fn find_file<'a>(
-    document: &'a pt_bridge::JjDiffDocument,
+    document: &'a pt_bridge::VcsDiffDocument,
     path: &str,
-) -> &'a pt_bridge::JjDiffFile {
+) -> &'a pt_bridge::VcsDiffFile {
     document
         .files
         .iter()
@@ -489,7 +489,7 @@ fn find_file<'a>(
 }
 
 #[tokio::test]
-async fn jj_diff_real_repository_working_copy_revision_and_range() {
+async fn vcs_diff_real_repository_working_copy_revision_and_range() {
     let temp = TempDir::new("jj");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).expect("repo dir");
@@ -526,7 +526,7 @@ async fn jj_diff_real_repository_working_copy_revision_and_range() {
     .expect("modify a.txt");
     std::fs::write(repo.join("b.txt"), "new\n").expect("write b.txt");
 
-    let working = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let working = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("working copy diff");
     assert_eq!(working.spec_label, "working copy (@)");
@@ -596,16 +596,16 @@ async fn jj_diff_real_repository_working_copy_revision_and_range() {
     assert_eq!(b_file.hunks[0].lines[0].new_line, Some(1));
     assert_eq!(b_file.hunks[0].lines[0].text, "new");
 
-    let revision = get_jj_diff(
+    let revision = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Revision {
+        &VcsDiffSpec::Revision {
             rev: first_commit.clone(),
         },
         None,
     )
     .await
     .expect("revision diff");
-    assert_eq!(revision.spec_label, first_commit);
+    assert_eq!(revision.spec_label, format!("-r {first_commit}"));
     assert_eq!(revision.files.len(), 1);
     let rev_a = find_file(&revision, "a.txt");
     assert_eq!(rev_a.status, DiffFileStatus::Added);
@@ -619,9 +619,9 @@ async fn jj_diff_real_repository_working_copy_revision_and_range() {
     assert_eq!(rev_a.hunks[0].lines[2].new_line, Some(3));
     assert_eq!(rev_a.hunks[0].lines[2].text, "line3");
 
-    let range = get_jj_diff(
+    let range = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: first_commit.clone(),
             to: "@".to_string(),
         },
@@ -629,7 +629,7 @@ async fn jj_diff_real_repository_working_copy_revision_and_range() {
     )
     .await
     .expect("range diff");
-    assert_eq!(range.spec_label, format!("{first_commit}..@"));
+    assert_eq!(range.spec_label, format!("--from {first_commit} --to @"));
     assert_eq!(range.files.len(), 2);
     let range_a = find_file(&range, "a.txt");
     assert_eq!(range_a.status, DiffFileStatus::Modified);
@@ -640,9 +640,9 @@ async fn jj_diff_real_repository_working_copy_revision_and_range() {
         DiffFileStatus::Added
     );
 
-    let filtered = get_jj_diff(
+    let filtered = get_vcs_diff(
         &repo,
-        &JjDiffSpec::WorkingCopy,
+        &VcsDiffSpec::WorkingCopy,
         Some(&["a.txt".to_string()]),
     )
     .await
@@ -651,28 +651,28 @@ async fn jj_diff_real_repository_working_copy_revision_and_range() {
     assert_eq!(filtered.files[0].path, "a.txt");
 
     for bad_spec in [
-        JjDiffSpec::Revision {
+        VcsDiffSpec::Revision {
             rev: String::new(),
         },
-        JjDiffSpec::Revision {
+        VcsDiffSpec::Revision {
             rev: "-r".to_string(),
         },
-        JjDiffSpec::Revision {
+        VcsDiffSpec::Revision {
             rev: "bad\0rev".to_string(),
         },
-        JjDiffSpec::Range {
+        VcsDiffSpec::Range {
             from: "ok".to_string(),
             to: "-bad".to_string(),
         },
     ] {
-        let error = get_jj_diff(&repo, &bad_spec, None)
+        let error = get_vcs_diff(&repo, &bad_spec, None)
             .await
             .expect_err("unsafe revision rejected");
         assert!(matches!(error, pt_fleet::FleetError::InvalidArgument(_)));
     }
-    let error = get_jj_diff(
+    let error = get_vcs_diff(
         &repo,
-        &JjDiffSpec::WorkingCopy,
+        &VcsDiffSpec::WorkingCopy,
         Some(&["-bad-path".to_string()]),
     )
     .await
@@ -681,7 +681,7 @@ async fn jj_diff_real_repository_working_copy_revision_and_range() {
 }
 
 #[tokio::test]
-async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
+async fn vcs_file_lines_real_repository_slicing_clamping_and_validation() {
     let temp = TempDir::new("jj-file-lines");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -710,8 +710,10 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
         .collect();
     std::fs::write(repo.join("src/long.txt"), &updated_content).expect("write updated");
 
+    let doc = get_vcs_diff(&repo,&VcsDiffSpec::WorkingCopy,None).await.unwrap();
+    std::fs::write(repo.join("src/long.txt"), "changed after load").unwrap();
     // Happy path: new side working copy slice
-    let slice_new = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 9, 12, false)
+    let slice_new = vcs_file_lines(&repo, &doc.snapshot, VcsDiffSide::New, "src/long.txt", 9, 12)
         .await
         .expect("new slice");
     assert_eq!(slice_new.path, "src/long.txt");
@@ -726,13 +728,13 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
     );
 
     // Old side of working copy reads parent (@-)
-    let slice_old = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::Old, "src/long.txt", 10, 10, false)
+    let slice_old = vcs_file_lines(&repo, &doc.snapshot, VcsDiffSide::Old, "src/long.txt", 10, 10)
         .await
         .expect("old slice");
     assert_eq!(slice_old.lines, vec!["base-line-10"]);
 
     // Clamping at EOF
-    let clamped = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 248, 300, false)
+    let clamped = vcs_file_lines(&repo, &doc.snapshot, VcsDiffSide::New, "src/long.txt", 248, 300)
         .await
         .expect("eof clamp");
     assert_eq!(clamped.start_line, 248);
@@ -742,7 +744,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
     assert!(!clamped.has_more);
 
     // Beyond EOF returns empty slice cleanly
-    let past_eof = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 300, 310, false)
+    let past_eof = vcs_file_lines(&repo, &doc.snapshot, VcsDiffSide::New, "src/long.txt", 300, 310)
         .await
         .expect("past eof");
     assert!(past_eof.lines.is_empty());
@@ -750,36 +752,28 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
     assert!(!past_eof.has_more);
 
     // Per-request line cap (200 lines)
-    let capped = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", 1, 250, false)
+    let capped = vcs_file_lines(&repo, &doc.snapshot, VcsDiffSide::New, "src/long.txt", 1, 250)
         .await
         .expect("capped slice");
-    assert_eq!(capped.lines.len() as u32, MAX_JJ_FILE_LINES_PER_REQUEST);
-    assert_eq!(capped.end_line, MAX_JJ_FILE_LINES_PER_REQUEST);
+    assert_eq!(capped.lines.len() as u32, MAX_VCS_FILE_LINES_PER_REQUEST);
+    assert_eq!(capped.end_line, MAX_VCS_FILE_LINES_PER_REQUEST);
     assert!(capped.truncated);
     assert!(capped.has_more);
 
     // Missing file and invalid revspec return CommandFailed
-    let missing = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/does_not_exist.txt", 1, 5, false)
+    let missing = vcs_file_lines(&repo, &doc.snapshot, VcsDiffSide::New, "src/does_not_exist.txt", 1, 5)
         .await
         .expect_err("missing file error");
     assert!(matches!(missing, pt_fleet::FleetError::CommandFailed { .. }));
 
-    let bad_rev = jj_file_lines(
-        &repo,
-        &JjDiffSpec::Revision { rev: "nonexistent_rev_xyz".to_string() },
-        JjDiffSide::New,
-        "src/long.txt",
-        1,
-        5,
-        false,
-    )
+    let bad_rev = get_vcs_diff(&repo,&VcsDiffSpec::Revision { rev: "nonexistent_rev_xyz".into() },None)
     .await
     .expect_err("bad rev error");
     assert!(matches!(bad_rev, pt_fleet::FleetError::CommandFailed { .. }));
 
     // Path traversal, absolute path, flag-like path, NUL byte, and invalid ranges rejected
     for bad_path in ["../secret.txt", "src/../secret.txt", "/etc/passwd", "-r", "bad\0path", ""] {
-        let err = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, bad_path, 1, 5, false)
+        let err = vcs_file_lines(&repo, &doc.snapshot, VcsDiffSide::New, bad_path, 1, 5)
             .await
             .expect_err("bad path rejected");
         assert!(
@@ -788,7 +782,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
         );
     }
     for (s, e) in [(0, 5), (5, 4)] {
-        let err = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/long.txt", s, e, false)
+        let err = vcs_file_lines(&repo, &doc.snapshot, VcsDiffSide::New, "src/long.txt", s, e)
             .await
             .expect_err("bad range rejected");
         assert!(matches!(err, pt_fleet::FleetError::InvalidArgument(_)));
@@ -796,7 +790,7 @@ async fn jj_file_lines_real_repository_slicing_clamping_and_validation() {
 }
 
 #[tokio::test]
-async fn jj_diff_presets_workspaces_and_invalid_revspec() {
+async fn vcs_diff_presets_workspaces_and_invalid_revspec() {
     let temp = TempDir::new("jj-presets-ws");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -829,14 +823,14 @@ async fn jj_diff_presets_workspaces_and_invalid_revspec() {
     std::fs::write(repo.join("src/base.txt"), "line1\nline2-wc\nline3\n").expect("edit base wc");
 
     // Preset 2: Parent..@ (@-..@) only includes working-copy changes relative to parent.
-    let parent_to_wc = JjDiffSpec::Range {
+    let parent_to_wc = VcsDiffSpec::Range {
         from: "@-".to_string(),
         to: "@".to_string(),
     };
-    let parent_diff = get_jj_diff(&repo, &parent_to_wc, None)
+    let parent_diff = get_vcs_diff(&repo, &parent_to_wc, None)
         .await
         .expect("@-..@ diff");
-    assert_eq!(parent_diff.spec_label, "@-..@");
+    assert_eq!(parent_diff.spec_label, "--from @- --to @");
     let parent_paths: Vec<&str> = parent_diff.files.iter().map(|f| f.path.as_str()).collect();
     assert!(parent_paths.contains(&"src/wc_only.txt"), "{parent_paths:?}");
     assert!(parent_paths.contains(&"src/base.txt"), "{parent_paths:?}");
@@ -846,30 +840,30 @@ async fn jj_diff_presets_workspaces_and_invalid_revspec() {
     );
 
     // Preset 3: Base..@ (trunk()..@) includes both parent commit and working copy.
-    let trunk_to_wc = JjDiffSpec::Range {
+    let trunk_to_wc = VcsDiffSpec::Range {
         from: "trunk()".to_string(),
         to: "@".to_string(),
     };
-    let trunk_diff = get_jj_diff(&repo, &trunk_to_wc, None)
+    let trunk_diff = get_vcs_diff(&repo, &trunk_to_wc, None)
         .await
         .expect("trunk()..@ diff");
-    assert_eq!(trunk_diff.spec_label, "trunk()..@");
+    assert_eq!(trunk_diff.spec_label, "--from trunk() --to @");
     let trunk_paths: Vec<&str> = trunk_diff.files.iter().map(|f| f.path.as_str()).collect();
     assert!(trunk_paths.contains(&"src/parent_only.txt"), "{trunk_paths:?}");
     assert!(trunk_paths.contains(&"src/wc_only.txt"), "{trunk_paths:?}");
     assert!(trunk_paths.contains(&"src/base.txt"), "{trunk_paths:?}");
 
-    // jj_file_lines on Range resolves old=from and new=to cleanly.
-    let trunk_old = jj_file_lines(&repo, &trunk_to_wc, JjDiffSide::Old, "src/base.txt", 2, 2, false)
+    // vcs_file_lines on Range resolves old=from and new=to cleanly.
+    let trunk_old = vcs_file_lines(&repo, &trunk_diff.snapshot, VcsDiffSide::Old, "src/base.txt", 2, 2)
         .await
         .expect("trunk old line");
     assert_eq!(trunk_old.lines, vec!["line2"]);
-    let trunk_new = jj_file_lines(&repo, &trunk_to_wc, JjDiffSide::New, "src/base.txt", 2, 2, false)
+    let trunk_new = vcs_file_lines(&repo, &trunk_diff.snapshot, VcsDiffSide::New, "src/base.txt", 2, 2)
         .await
         .expect("trunk new line");
     assert_eq!(trunk_new.lines, vec!["line2-wc"]);
 
-    // Workspace-scoped jj_diff and jj_file_lines on .workspaces/a.
+    // Workspace-scoped vcs_diff and vcs_file_lines on .workspaces/a.
     let ws_a = repo.join(".workspaces").join("a");
     std::fs::create_dir_all(repo.join(".workspaces")).expect("workspaces dir");
     run_jj(&repo, &["workspace", "add", "--name", "a", ws_a.to_str().unwrap()]).await;
@@ -877,7 +871,7 @@ async fn jj_diff_presets_workspaces_and_invalid_revspec() {
 
     let resolved_ws =
         resolve_local_jj_workspace(&repo, Some("a")).expect("resolve .workspaces/a");
-    let ws_diff = get_jj_diff(&resolved_ws, &JjDiffSpec::WorkingCopy, None)
+    let ws_diff = get_vcs_diff(&resolved_ws, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("workspace diff");
     let ws_paths: Vec<&str> = ws_diff.files.iter().map(|f| f.path.as_str()).collect();
@@ -886,15 +880,13 @@ async fn jj_diff_presets_workspaces_and_invalid_revspec() {
         !ws_paths.contains(&"src/wc_only.txt"),
         "root wc file should not appear in workspace a: {ws_paths:?}"
     );
-    let ws_lines = jj_file_lines(
+    let ws_lines = vcs_file_lines(
         &resolved_ws,
-        &JjDiffSpec::WorkingCopy,
-        JjDiffSide::New,
+        &ws_diff.snapshot,
+        VcsDiffSide::New,
         "src/ws_a_only.txt",
         1,
-        2,
-        false,
-    )
+        2)
     .await
     .expect("workspace file lines");
     assert_eq!(ws_lines.lines, vec!["ws-line-1", "ws-line-2"]);
@@ -921,15 +913,15 @@ async fn jj_diff_presets_workspaces_and_invalid_revspec() {
 
     // Invalid revspecs return an inspectable JJ CommandFailed error.
     for bad_spec in [
-        JjDiffSpec::Range {
+        VcsDiffSpec::Range {
             from: "nonexistent_rev_xyz".to_string(),
             to: "@".to_string(),
         },
-        JjDiffSpec::Revision {
+        VcsDiffSpec::Revision {
             rev: "bad::rev".to_string(),
         },
     ] {
-        let err = get_jj_diff(&repo, &bad_spec, None)
+        let err = get_vcs_diff(&repo, &bad_spec, None)
             .await
             .expect_err("invalid revspec should fail");
         match err {
@@ -942,7 +934,7 @@ async fn jj_diff_presets_workspaces_and_invalid_revspec() {
 }
 
 #[tokio::test]
-async fn jj_diff_advanced_trunk_uses_fork_point_and_separates_revset_from_endpoints() {
+async fn vcs_diff_advanced_trunk_uses_fork_point_and_separates_revset_from_endpoints() {
     let temp = TempDir::new("jj-advanced-trunk");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -992,14 +984,17 @@ async fn jj_diff_advanced_trunk_uses_fork_point_and_separates_revset_from_endpoi
 
     // 1. Branch preset (`fork_point(trunk() | @)..@`):
     //    shows branch changes including live working-copy edits, and NEVER shows upstream_only.txt as deleted.
-    let branch_spec = JjDiffSpec::Range {
+    let branch_spec = VcsDiffSpec::Range {
         from: "fork_point(trunk() | @)".to_string(),
         to: "@".to_string(),
     };
-    let branch_diff = get_jj_diff(&repo, &branch_spec, None)
+    let branch_diff = get_vcs_diff(&repo, &branch_spec, None)
         .await
         .expect("fork_point(trunk() | @)..@ diff");
-    assert_eq!(branch_diff.spec_label, "fork_point(trunk() | @)..@");
+    assert_eq!(
+        branch_diff.spec_label,
+        "--from fork_point(trunk() | @) --to @"
+    );
     let branch_paths: Vec<&str> = branch_diff.files.iter().map(|f| f.path.as_str()).collect();
     assert!(branch_paths.contains(&"src/parent_only.txt"), "{branch_paths:?}");
     assert!(branch_paths.contains(&"src/wc_only.txt"), "{branch_paths:?}");
@@ -1021,40 +1016,40 @@ async fn jj_diff_advanced_trunk_uses_fork_point_and_separates_revset_from_endpoi
         .join("\n");
     assert!(base_text.contains("line2-wc-live"), "{base_text}");
 
-    let branch_old = jj_file_lines(
+    let branch_old = vcs_file_lines(
         &repo,
-        &branch_spec,
-        JjDiffSide::Old,
+        &branch_diff.snapshot,
+        VcsDiffSide::Old,
         "src/base.txt",
         2,
-        2,
-        false,
-    )
+        2)
     .await
     .expect("branch old line");
     assert_eq!(branch_old.lines, vec!["line2"]);
-    let branch_new = jj_file_lines(
+    let branch_new = vcs_file_lines(
         &repo,
-        &branch_spec,
-        JjDiffSide::New,
+        &branch_diff.snapshot,
+        VcsDiffSide::New,
         "src/base.txt",
         2,
-        2,
-        false,
-    )
+        2)
     .await
     .expect("branch new line");
     assert_eq!(branch_new.lines, vec!["line2-wc-live"]);
 
     // 2. Revset (`jj diff -r trunk()..@`):
-    //    also excludes upstream_only.txt and supports jj_file_lines via heads/parents(roots(...)).
-    let revset_spec = JjDiffSpec::Revision {
+    //    also excludes upstream_only.txt and supports vcs_file_lines via heads/parents(roots(...)).
+    let revset_spec = VcsDiffSpec::Revision {
         rev: "trunk()..@".to_string(),
     };
-    let revset_diff = get_jj_diff(&repo, &revset_spec, None)
+    let revset_diff = get_vcs_diff(&repo, &revset_spec, None)
         .await
         .expect("-r trunk()..@ diff");
-    assert_eq!(revset_diff.spec_label, "trunk()..@");
+    assert_eq!(revset_diff.spec_label, "-r trunk()..@ · last JJ snapshot");
+    assert!(
+        revset_diff.snapshot_only,
+        "custom revset referencing `@` must be marked snapshot_only"
+    );
     let revset_paths: Vec<&str> = revset_diff.files.iter().map(|f| f.path.as_str()).collect();
     assert!(revset_paths.contains(&"src/parent_only.txt"), "{revset_paths:?}");
     assert!(revset_paths.contains(&"src/wc_only.txt"), "{revset_paths:?}");
@@ -1062,41 +1057,41 @@ async fn jj_diff_advanced_trunk_uses_fork_point_and_separates_revset_from_endpoi
         !revset_paths.contains(&"src/upstream_only.txt"),
         "revset trunk()..@ must not show upstream additions as deletions: {revset_paths:?}"
     );
-    let revset_old = jj_file_lines(
+    let revset_old = vcs_file_lines(
         &repo,
-        &revset_spec,
-        JjDiffSide::Old,
+        &revset_diff.snapshot,
+        VcsDiffSide::Old,
         "src/base.txt",
         2,
-        2,
-        true,
-    )
+        2)
     .await
     .expect("revset old line");
     assert_eq!(revset_old.lines, vec!["line2"]);
-    let revset_new = jj_file_lines(
+    let revset_new = vcs_file_lines(
         &repo,
-        &revset_spec,
-        JjDiffSide::New,
+        &revset_diff.snapshot,
+        VcsDiffSide::New,
         "src/base.txt",
         2,
-        2,
-        true,
-    )
+        2)
     .await
     .expect("revset new line");
     assert_eq!(revset_new.lines, vec!["line2-wc"]);
 
     // 3. Explicit endpoints (`--from trunk() --to @`):
     //    directly compares the two trees, so upstream_only.txt appears as deleted.
-    let explicit_endpoints = JjDiffSpec::Range {
+    let explicit_endpoints = VcsDiffSpec::Range {
         from: "trunk()".to_string(),
         to: "@".to_string(),
     };
-    let endpoint_diff = get_jj_diff(&repo, &explicit_endpoints, None)
+    let endpoint_diff = get_vcs_diff(&repo, &explicit_endpoints, None)
         .await
         .expect("--from trunk() --to @ diff");
-    assert_eq!(endpoint_diff.spec_label, "trunk()..@");
+    assert_eq!(endpoint_diff.spec_label, "--from trunk() --to @");
+    assert!(
+        !endpoint_diff.snapshot_only,
+        "local live explicit endpoints to `@` should not be snapshot_only"
+    );
     let upstream_entry = endpoint_diff
         .files
         .iter()
@@ -1106,7 +1101,7 @@ async fn jj_diff_advanced_trunk_uses_fork_point_and_separates_revset_from_endpoi
 }
 
 #[tokio::test]
-async fn jj_diff_and_file_lines_never_mutate_op_log_on_dirty_repo() {
+async fn vcs_diff_and_file_lines_never_mutate_op_log_on_dirty_repo() {
     let temp = TempDir::new("jj-ro-op-log");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -1151,7 +1146,7 @@ async fn jj_diff_and_file_lines_never_mutate_op_log_on_dirty_repo() {
     let op_before = op_log(&repo);
 
     // 1. WorkingCopy diff sees all unsnapshotted dirty edits.
-    let wc_diff = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let wc_diff = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("working copy diff");
     let wc_paths: Vec<&str> = wc_diff.files.iter().map(|f| f.path.as_str()).collect();
@@ -1161,23 +1156,23 @@ async fn jj_diff_and_file_lines_never_mutate_op_log_on_dirty_repo() {
     assert!(wc_paths.contains(&"src/rename_dst.txt"), "{wc_paths:?}");
 
     // 2. Range @-..@ also sees all unsnapshotted dirty edits.
-    let range_spec = JjDiffSpec::Range {
+    let range_spec = VcsDiffSpec::Range {
         from: "@-".to_string(),
         to: "@".to_string(),
     };
-    let range_diff = get_jj_diff(&repo, &range_spec, None)
+    let range_diff = get_vcs_diff(&repo, &range_spec, None)
         .await
         .expect("@-..@ diff");
     let range_paths: Vec<&str> = range_diff.files.iter().map(|f| f.path.as_str()).collect();
     assert!(range_paths.contains(&"src/mod.txt"), "{range_paths:?}");
     assert!(range_paths.contains(&"src/added.txt"), "{range_paths:?}");
 
-    // 3. jj_file_lines returns both dirty new-side content and parent old-side content.
-    let new_lines = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::New, "src/mod.txt", 1, 3, false)
+    // 3. vcs_file_lines returns both dirty new-side content and parent old-side content.
+    let new_lines = vcs_file_lines(&repo, &wc_diff.snapshot, VcsDiffSide::New, "src/mod.txt", 1, 3)
         .await
         .expect("new lines");
     assert_eq!(new_lines.lines, vec!["alpha", "beta-dirty", "gamma"]);
-    let old_lines = jj_file_lines(&repo, &JjDiffSpec::WorkingCopy, JjDiffSide::Old, "src/mod.txt", 1, 3, false)
+    let old_lines = vcs_file_lines(&repo, &wc_diff.snapshot, VcsDiffSide::Old, "src/mod.txt", 1, 3)
         .await
         .expect("old lines");
     assert_eq!(old_lines.lines, vec!["alpha", "beta", "gamma"]);
@@ -1191,7 +1186,7 @@ async fn jj_diff_and_file_lines_never_mutate_op_log_on_dirty_repo() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn jj_diff_never_runs_git_hooks_on_temp_index() {
+async fn vcs_diff_never_runs_git_hooks_on_temp_index() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = TempDir::new("jj-ro-no-hooks");
@@ -1225,14 +1220,14 @@ async fn jj_diff_never_runs_git_hooks_on_temp_index() {
     std::fs::write(repo.join("src/file.txt"), "after\n").expect("edit file");
     std::fs::write(repo.join("src/new.txt"), "added\n").expect("add file");
 
-    let wc_diff = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let wc_diff = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("working copy diff");
     assert_eq!(wc_diff.files.len(), 2);
 
-    let rev_diff = get_jj_diff(
+    let rev_diff = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@".to_string(),
             to: "@-".to_string(),
         },
@@ -1250,7 +1245,7 @@ async fn jj_diff_never_runs_git_hooks_on_temp_index() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn jj_diff_working_copy_ignores_repo_git_filters_and_attributes_both_directions() {
+async fn vcs_diff_working_copy_ignores_repo_git_filters_and_attributes_both_directions() {
     let temp = TempDir::new("jj-ro-no-filters");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -1286,12 +1281,12 @@ async fn jj_diff_working_copy_ignores_repo_git_filters_and_attributes_both_direc
     std::fs::write(repo.join("src/file.txt"), "after-unsnapshotted\n").expect("edit file");
     std::fs::write(repo.join("src/new.txt"), "brand-new-unsnapshotted\n").expect("add file");
 
-    let fwd = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let fwd = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("forward working copy diff must ignore repo filters");
-    let rev = get_jj_diff(
+    let rev = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@".to_string(),
             to: "@-".to_string(),
         },
@@ -1339,7 +1334,7 @@ async fn jj_diff_working_copy_ignores_repo_git_filters_and_attributes_both_direc
 }
 
 #[tokio::test]
-async fn jj_diff_self_and_reversed_working_copy_ranges_are_consistent_and_readonly() {
+async fn vcs_diff_self_and_reversed_working_copy_ranges_are_consistent_and_readonly() {
     let temp = TempDir::new("jj-ro-wc-endpoints");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -1387,9 +1382,9 @@ async fn jj_diff_self_and_reversed_working_copy_ranges_are_consistent_and_readon
     let op_before = op_log(&repo);
 
     // 1. `@..@` must return 0 changed files even with unsnapshotted working-copy edits.
-    let self_diff = get_jj_diff(
+    let self_diff = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@".to_string(),
             to: "@".to_string(),
         },
@@ -1397,7 +1392,7 @@ async fn jj_diff_self_and_reversed_working_copy_ranges_are_consistent_and_readon
     )
     .await
     .expect("@..@ diff");
-    assert_eq!(self_diff.spec_label, "@..@");
+    assert_eq!(self_diff.spec_label, "--from @ --to @");
     assert!(
         self_diff.files.is_empty(),
         "expected 0 changed files for @..@, got {:?}",
@@ -1405,9 +1400,9 @@ async fn jj_diff_self_and_reversed_working_copy_ranges_are_consistent_and_readon
     );
 
     // 2. `@..@-` must be the exact reverse of `@-..@`, including unsnapshotted edits.
-    let fwd = get_jj_diff(
+    let fwd = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@-".to_string(),
             to: "@".to_string(),
         },
@@ -1415,9 +1410,9 @@ async fn jj_diff_self_and_reversed_working_copy_ranges_are_consistent_and_readon
     )
     .await
     .expect("@-..@ diff");
-    let rev = get_jj_diff(
+    let rev = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@".to_string(),
             to: "@-".to_string(),
         },
@@ -1479,7 +1474,7 @@ async fn jj_diff_self_and_reversed_working_copy_ranges_are_consistent_and_readon
 }
 
 #[tokio::test]
-async fn jj_diff_working_copy_does_not_leak_ignored_file_removed_since_base_both_directions() {
+async fn vcs_diff_working_copy_does_not_leak_ignored_file_removed_since_base_both_directions() {
     let temp = TempDir::new("jj-ro-ignored-removed-secret");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).expect("repo dir");
@@ -1512,7 +1507,7 @@ async fn jj_diff_working_copy_does_not_leak_ignored_file_removed_since_base_both
         .expect("write local secret private.env");
     std::fs::write(repo.join("app.txt"), "v3-live\n").expect("live edit app.txt");
 
-    let assert_no_secret = |doc: &pt_bridge::JjDiffDocument, label: &str| {
+    let assert_no_secret = |doc: &pt_bridge::VcsDiffDocument, label: &str| {
         for file in &doc.files {
             for hunk in &file.hunks {
                 for line in &hunk.lines {
@@ -1528,9 +1523,9 @@ async fn jj_diff_working_copy_does_not_leak_ignored_file_removed_since_base_both
     };
 
     // Forward: `@--..@`
-    let fwd = get_jj_diff(
+    let fwd = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@--".to_string(),
             to: "@".to_string(),
         },
@@ -1557,9 +1552,9 @@ async fn jj_diff_working_copy_does_not_leak_ignored_file_removed_since_base_both
         .any(|l| l.kind == DiffLineKind::Add && l.text == "v3-live"));
 
     // Reverse: `@..@--`
-    let rev = get_jj_diff(
+    let rev = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@".to_string(),
             to: "@--".to_string(),
         },
@@ -1587,7 +1582,7 @@ async fn jj_diff_working_copy_does_not_leak_ignored_file_removed_since_base_both
 }
 
 #[tokio::test]
-async fn jj_diff_working_copy_preserves_core_excludes_file_both_directions() {
+async fn vcs_diff_working_copy_preserves_core_excludes_file_both_directions() {
     let temp = TempDir::new("jj-ro-core-excludes-file");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).expect("repo dir");
@@ -1625,7 +1620,7 @@ async fn jj_diff_working_copy_preserves_core_excludes_file_both_directions() {
     std::fs::write(repo.join("app.txt"), "v2-live\n").expect("edit app.txt");
 
     // Forward: WorkingCopy (`@-..@`)
-    let fwd = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let fwd = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("WorkingCopy diff");
     assert!(
@@ -1640,9 +1635,9 @@ async fn jj_diff_working_copy_preserves_core_excludes_file_both_directions() {
         .any(|l| l.kind == DiffLineKind::Add && l.text == "v2-live"));
 
     // Reverse: `@..@-`
-    let rev = get_jj_diff(
+    let rev = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@".to_string(),
             to: "@-".to_string(),
         },
@@ -1663,7 +1658,7 @@ async fn jj_diff_working_copy_preserves_core_excludes_file_both_directions() {
 }
 
 #[tokio::test]
-async fn jj_diff_and_file_lines_handle_unicode_filenames() {
+async fn vcs_diff_and_file_lines_handle_unicode_filenames() {
     let temp = TempDir::new("jj-ro-unicode-filename");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).expect("repo dir");
@@ -1683,7 +1678,7 @@ async fn jj_diff_and_file_lines_handle_unicode_filenames() {
     std::fs::write(repo.join(unicode_name), "line1\nline2-edited\nline3\n")
         .expect("edit unicode file");
 
-    let doc = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let doc = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("WorkingCopy unicode diff");
     let file = find_file(&doc, unicode_name);
@@ -1694,31 +1689,27 @@ async fn jj_diff_and_file_lines_handle_unicode_filenames() {
         .iter()
         .any(|l| l.kind == DiffLineKind::Add && l.text == "line2-edited"));
 
-    let new_lines = jj_file_lines(
+    let new_lines = vcs_file_lines(
         &repo,
-        &JjDiffSpec::WorkingCopy,
-        JjDiffSide::New,
+        &doc.snapshot,
+        VcsDiffSide::New,
         unicode_name,
         1,
-        10,
-        false,
-    )
+        10)
     .await
-    .expect("jj_file_lines New for unicode path");
+    .expect("vcs_file_lines New for unicode path");
     assert_eq!(new_lines.path, unicode_name);
     assert_eq!(new_lines.lines, vec!["line1", "line2-edited", "line3"]);
 
-    let old_lines = jj_file_lines(
+    let old_lines = vcs_file_lines(
         &repo,
-        &JjDiffSpec::WorkingCopy,
-        JjDiffSide::Old,
+        &doc.snapshot,
+        VcsDiffSide::Old,
         unicode_name,
         1,
-        10,
-        false,
-    )
+        10)
     .await
-    .expect("jj_file_lines Old for unicode path");
+    .expect("vcs_file_lines Old for unicode path");
     assert_eq!(old_lines.path, unicode_name);
     assert_eq!(old_lines.lines, vec!["line1", "line2"]);
 }
@@ -2110,7 +2101,7 @@ async fn real_polytoken_daemon_endpoints_and_verified_terminate_via_fleet() {
 }
 
 #[tokio::test]
-async fn jj_diff_preserves_git_info_exclude_both_directions() {
+async fn vcs_diff_preserves_git_info_exclude_both_directions() {
     let temp = TempDir::new("jj-ro-info-exclude");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -2141,7 +2132,7 @@ async fn jj_diff_preserves_git_info_exclude_both_directions() {
     std::fs::write(repo.join("src/tracked.txt"), "after\n").expect("edit tracked");
 
     // Forward working-copy diff must include tracked change and omit private.env.
-    let fwd = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let fwd = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("forward diff");
     assert!(!fwd.snapshot_only);
@@ -2153,9 +2144,9 @@ async fn jj_diff_preserves_git_info_exclude_both_directions() {
     );
 
     // Reversed working-copy diff (@..@-) must also omit private.env.
-    let rev = get_jj_diff(
+    let rev = get_vcs_diff(
         &repo,
-        &JjDiffSpec::Range {
+        &VcsDiffSpec::Range {
             from: "@".to_string(),
             to: "@-".to_string(),
         },
@@ -2173,7 +2164,7 @@ async fn jj_diff_preserves_git_info_exclude_both_directions() {
 }
 
 #[tokio::test]
-async fn jj_diff_merge_fallback_sets_snapshot_only_and_binds_jj_file_lines() {
+async fn vcs_diff_merge_fallback_sets_snapshot_only_and_binds_vcs_file_lines() {
     let temp = TempDir::new("jj-ro-merge-snapshot");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -2224,7 +2215,7 @@ async fn jj_diff_merge_fallback_sets_snapshot_only_and_binds_jj_file_lines() {
     std::fs::write(repo.join("src/merge.txt"), &live_lines).expect("write live edit");
 
     // 2-parent merge `@-` resolves to 2 commits -> falls back to `last JJ snapshot`.
-    let doc = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let doc = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("merge working copy diff");
     assert!(
@@ -2237,23 +2228,24 @@ async fn jj_diff_merge_fallback_sets_snapshot_only_and_binds_jj_file_lines() {
         doc.spec_label
     );
 
-    // Passing `snapshot_only = true` to `jj_file_lines` must read from the JJ snapshot, NOT live disk.
-    let snap_line_15 = jj_file_lines(
+    assert!(doc.snapshot.resolved_from_commit.is_none());
+    assert!(doc.snapshot.operation_id.is_some());
+    run_jj(&repo,&["status"]).await;
+    // The pinned operation still refers to the previous merge snapshot.
+    let snap_line_15 = vcs_file_lines(
         &repo,
-        &JjDiffSpec::WorkingCopy,
-        JjDiffSide::New,
+        &doc.snapshot,
+        VcsDiffSide::New,
         "src/merge.txt",
         15,
-        15,
-        doc.snapshot_only,
-    )
+        15)
     .await
     .expect("snapshot_only file lines");
     assert_eq!(snap_line_15.lines, vec!["snapshotted-line-15"]);
 }
 
 #[tokio::test]
-async fn jj_diff_excludes_nested_jj_workspaces_without_gitignore() {
+async fn vcs_diff_excludes_nested_jj_workspaces_without_gitignore() {
     let temp = TempDir::new("jj-nested-ws-no-ignore");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -2281,7 +2273,7 @@ async fn jj_diff_excludes_nested_jj_workspaces_without_gitignore() {
     .await;
 
     // Root working-copy diff must match native `jj diff` (0 files, no staged subproject).
-    let doc = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let doc = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("root diff with nested @- workspaces");
     assert!(!doc.snapshot_only);
@@ -2293,7 +2285,7 @@ async fn jj_diff_excludes_nested_jj_workspaces_without_gitignore() {
 
     // Non-workspace sibling files under `nested-ws/` must NOT be excluded.
     std::fs::write(repo.join("nested-ws/notes.txt"), "keep me\n").expect("write notes");
-    let with_notes = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let with_notes = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("root diff with sibling notes file");
     assert!(!with_notes.snapshot_only);
@@ -2302,7 +2294,7 @@ async fn jj_diff_excludes_nested_jj_workspaces_without_gitignore() {
 }
 
 #[tokio::test]
-async fn jj_diff_handles_nested_jj_workspace_at_root_without_gitignore() {
+async fn vcs_diff_handles_nested_jj_workspace_at_root_without_gitignore() {
     let temp = TempDir::new("jj-nested-ws-root");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -2342,7 +2334,7 @@ async fn jj_diff_handles_nested_jj_workspace_at_root_without_gitignore() {
     .await;
 
     // Root working-copy diff must succeed cleanly (no git add exit 128) and return 0 files.
-    let clean = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let clean = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("root diff with nested root() workspaces");
     assert!(!clean.snapshot_only);
@@ -2354,7 +2346,7 @@ async fn jj_diff_handles_nested_jj_workspace_at_root_without_gitignore() {
 
     // Real edit to a tracked file in root must still be detected cleanly.
     std::fs::write(repo.join("src/base.txt"), "line1\nline2-edited\n").expect("edit base");
-    let dirty = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let dirty = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("root diff after editing tracked file");
     assert!(!dirty.snapshot_only);
@@ -2363,7 +2355,7 @@ async fn jj_diff_handles_nested_jj_workspace_at_root_without_gitignore() {
 }
 
 #[tokio::test]
-async fn jj_diff_excludes_unignored_target_nested_jj_workspace_at_root() {
+async fn vcs_diff_excludes_unignored_target_nested_jj_workspace_at_root() {
     let temp = TempDir::new("jj-nested-ws-unignored-target");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -2383,7 +2375,7 @@ async fn jj_diff_excludes_unignored_target_nested_jj_workspace_at_root() {
     std::fs::create_dir_all(repo.join("target")).expect("target dir");
     run_jj(&repo, &["workspace", "add", "target/empty", "-r", "root()"]).await;
 
-    let clean = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let clean = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("root diff with unignored target/empty workspace");
     assert!(!clean.snapshot_only);
@@ -2395,7 +2387,7 @@ async fn jj_diff_excludes_unignored_target_nested_jj_workspace_at_root() {
 
     // Ordinary sibling files inside unignored `target/` must still be detected.
     std::fs::write(repo.join("target/notes.txt"), "sibling\n").expect("write target sibling");
-    let with_sibling = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let with_sibling = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("root diff with sibling file under target/");
     assert!(!with_sibling.snapshot_only);
@@ -2404,7 +2396,7 @@ async fn jj_diff_excludes_unignored_target_nested_jj_workspace_at_root() {
 }
 
 #[tokio::test]
-async fn jj_diff_excludes_nested_jj_workspace_at_root_with_gitignore_negation() {
+async fn vcs_diff_excludes_nested_jj_workspace_at_root_with_gitignore_negation() {
     let temp = TempDir::new("jj-nested-ws-gitignore-negation");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -2428,7 +2420,7 @@ async fn jj_diff_excludes_nested_jj_workspace_at_root_with_gitignore_negation() 
     )
     .await;
 
-    let clean = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let clean = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("root diff with negated gitignore nested-ws/empty workspace");
     assert!(!clean.snapshot_only);
@@ -2440,7 +2432,7 @@ async fn jj_diff_excludes_nested_jj_workspace_at_root_with_gitignore_negation() 
 
     // Ordinary sibling file under `nested-ws/` must still be detected.
     std::fs::write(repo.join("nested-ws/notes.txt"), "keep me\n").expect("write sibling notes");
-    let with_sibling = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let with_sibling = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("root diff with sibling notes.txt");
     assert!(!with_sibling.snapshot_only);
@@ -2449,7 +2441,7 @@ async fn jj_diff_excludes_nested_jj_workspace_at_root_with_gitignore_negation() 
 }
 
 #[tokio::test]
-async fn jj_diff_sparse_checkout_falls_back_to_snapshot_only() {
+async fn vcs_diff_sparse_checkout_falls_back_to_snapshot_only() {
     let temp = TempDir::new("jj-sparse-checkout");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).expect("src dir");
@@ -2475,7 +2467,7 @@ async fn jj_diff_sparse_checkout_falls_back_to_snapshot_only() {
 
     // 1. Clean sparse workspace: must return 0 files (NOT false deletion of README.md),
     //    with `snapshot_only == true` and "last JJ snapshot" in `spec_label`.
-    let clean = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let clean = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("clean sparse workspace diff");
     assert!(
@@ -2513,7 +2505,7 @@ async fn jj_diff_sparse_checkout_falls_back_to_snapshot_only() {
         .collect();
     std::fs::write(repo.join("src/app.txt"), &live_lines).expect("write unsnapshotted live edit");
 
-    let dirty = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let dirty = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("dirty sparse workspace diff");
     assert!(dirty.snapshot_only);
@@ -2532,23 +2524,21 @@ async fn jj_diff_sparse_checkout_falls_back_to_snapshot_only() {
         .flat_map(|h| &h.lines)
         .any(|l| l.text.contains("live-only-unsnapshotted-line-15")));
 
-    // `jj_file_lines(..., true)` must stay consistent with the JJ snapshot, not live disk.
-    let snap_line_15 = jj_file_lines(
+    // `vcs_file_lines(..., true)` must stay consistent with the JJ snapshot, not live disk.
+    let snap_line_15 = vcs_file_lines(
         &repo,
-        &JjDiffSpec::WorkingCopy,
-        JjDiffSide::New,
+        &dirty.snapshot,
+        VcsDiffSide::New,
         "src/app.txt",
         15,
-        15,
-        dirty.snapshot_only,
-    )
+        15)
     .await
     .expect("snapshot_only file lines in sparse workspace");
     assert_eq!(snap_line_15.lines, vec!["snapshotted-line-15"]);
 }
 
 #[tokio::test]
-async fn jj_diff_sparse_checkout_leading_space_dot_falls_back_to_snapshot_only() {
+async fn vcs_diff_sparse_checkout_leading_space_dot_falls_back_to_snapshot_only() {
     let temp = TempDir::new("jj-sparse-leading-space-dot");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(repo.join(" .")).expect("create leading-space dot dir");
@@ -2571,7 +2561,7 @@ async fn jj_diff_sparse_checkout_leading_space_dot_falls_back_to_snapshot_only()
         "README.md should be absent from sparse checkout on disk"
     );
 
-    let doc = get_jj_diff(&repo, &JjDiffSpec::WorkingCopy, None)
+    let doc = get_vcs_diff(&repo, &VcsDiffSpec::WorkingCopy, None)
         .await
         .expect("sparse workspace diff for leading-space dot dir");
     assert!(
@@ -2583,4 +2573,149 @@ async fn jj_diff_sparse_checkout_leading_space_dot_falls_back_to_snapshot_only()
         "clean sparse workspace with pattern ` .` must not report out-of-sparse files as deleted: {:?}",
         doc.files.iter().map(|f| &f.path).collect::<Vec<_>>()
     );
+}
+
+fn git_fixture(repo: &Path, args: &[&str]) -> String {
+    let output=std::process::Command::new("git")
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL","/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM","1")
+        .args(["-c","user.name=Test","-c","user.email=test@example.com"])
+        .args(args).output().unwrap();
+    assert!(output.status.success(), "git {args:?}: {}",String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+// Run the real POSIX command the SSH provider would send, without network access.
+struct Loopback;
+impl pt_fleet::SshRunner for Loopback {
+    fn run_command<'a>(&'a self,_:&'a str,command:&'a str)->pt_fleet::BoxFuture<'a,Result<pt_fleet::SshOutput,pt_fleet::FleetError>>{
+        Box::pin(async move {
+            let out=tokio::process::Command::new("sh").args(["-c",command]).output().await?;
+            Ok(pt_fleet::SshOutput{status:out.status.code(),stdout:String::from_utf8_lossy(&out.stdout).into_owned(),stderr:String::from_utf8_lossy(&out.stderr).into_owned()})
+        })
+    }
+
+    fn open_tunnel<'a>(&'a self,_:&'a str,_:u16)->pt_fleet::BoxFuture<'a,Result<Box<dyn pt_fleet::TunnelStream>,pt_fleet::FleetError>>{
+        unreachable!()
+    }
+}
+
+fn loopback_provider()->SshHostProvider {
+    SshHostProvider::new(SshHostConfig{alias:"fixture".into(),polytoken_bin:None,data_path:None},Arc::new(Loopback))
+}
+
+#[tokio::test]
+async fn git_worktree_live_snapshot_includes_untracked_and_preserves_index(){
+    use std::fs::{read,write};
+    let temp=TempDir::new("git only");
+    let repo=temp.path().join("repo's root");
+    let other=temp.path().join("other worktree");
+    std::fs::create_dir(&repo).unwrap();
+    git_fixture(&repo,&["init","-b","main"]);
+    write(repo.join(".gitignore"),"ignored\n").unwrap();
+    write(repo.join("with spaces"),"first\nold\n").unwrap();
+    git_fixture(&repo,&["add","."]);
+    git_fixture(&repo,&["commit","-m","base"]);
+    git_fixture(&repo,&["worktree","add","-b","topic",other.to_str().unwrap()]);
+    let key=other.canonicalize().unwrap().to_string_lossy().to_string();
+    assert!(other.join(".git").is_file());
+    let remote=loopback_provider();
+    assert_eq!(pt_fleet::list_vcs_workspaces(&repo).await.unwrap(),vec![key.clone()]);
+    assert_eq!(remote.list_vcs_workspaces(repo.to_str().unwrap()).await.unwrap(),vec![key.clone()]);
+    assert!(pt_fleet::resolve_vcs_workspace(&repo,Some("/tmp")).await.is_err());
+    let selected=pt_fleet::resolve_vcs_workspace(&repo,Some(&key)).await.unwrap();
+    let index=git_fixture(&other,&["rev-parse","--git-path","index"]);
+    write(other.join("with spaces"),"staged\n").unwrap();
+    git_fixture(&other,&["add","."]);
+    let before=read(&index).unwrap();
+    write(other.join("with spaces"),"first\nlive\n").unwrap();
+    write(other.join("new file"),"added\n").unwrap();
+    write(other.join("ignored"),"never show\n").unwrap();
+    let doc=get_vcs_diff(&selected,&VcsDiffSpec::WorkingCopy,None).await.unwrap();
+    assert_eq!(doc.files.len(),2);
+    assert_eq!(find_file(&doc,"new file").status,DiffFileStatus::Added);
+    assert_eq!(find_file(&doc,"with spaces").old_path,None);
+    assert!(doc.snapshot.operation_id.is_none());
+    let ssh=remote.vcs_diff(repo.to_str().unwrap(),Some(&key),&VcsDiffSpec::WorkingCopy,None).await.unwrap();
+    assert_eq!(doc.files,ssh.files);
+    write(other.join("with spaces"),"later\n").unwrap();
+    let lines=vcs_file_lines(&selected,&doc.snapshot,VcsDiffSide::New,"with spaces",2,2).await.unwrap();
+    assert_eq!(lines.lines,["live"]);
+    let lines=vcs_file_lines(&selected,&doc.snapshot,VcsDiffSide::Old,"with spaces",2,2).await.unwrap();
+    assert_eq!(lines.lines,["old"]);
+    assert_eq!(read(index).unwrap(),before);
+}
+
+#[tokio::test]
+async fn git_commit_branch_and_ranges_distinguish_merge_base_from_endpoints(){
+    let temp=TempDir::new("git-branch");
+    let repo=temp.path();
+    git_fixture(repo,&["init","-b","main"]);
+    let add=|name:&str|{
+        std::fs::write(repo.join(name),name).unwrap();
+        git_fixture(repo,&["add",name]);
+        git_fixture(repo,&["commit","-m",name]);
+        git_fixture(repo,&["rev-parse","HEAD"])
+    };
+    let base=add("base");
+    git_fixture(repo,&["checkout","-b","topic"]);
+    let topic=add("topic");
+    git_fixture(repo,&["checkout","main"]);
+    add("upstream");
+    git_fixture(repo,&["checkout","topic"]);
+    std::fs::write(repo.join("dirty"),"dirty").unwrap();
+    let revision=|rev:&str|VcsDiffSpec::Revision{rev:rev.into()};
+    for spec in [revision("topic"),revision("main...topic"),VcsDiffSpec::Branch] {
+        let doc=get_vcs_diff(repo,&spec,None).await.unwrap();
+        assert_eq!(doc.snapshot.resolved_from_commit.as_ref(),Some(&base));
+        assert_eq!(doc.snapshot.resolved_to_commit.as_ref(),Some(&topic));
+        assert_eq!(doc.files.len(),if spec==VcsDiffSpec::Branch {2}else{1});
+        assert_eq!(find_file(&doc,"topic").status,DiffFileStatus::Added);
+    }
+    for spec in [revision("main..topic"),VcsDiffSpec::Range{from:"main".into(),to:"topic".into()}]{
+        let doc=get_vcs_diff(repo,&spec,None).await.unwrap();
+        assert_eq!(doc.files.len(),2);
+        assert_eq!(find_file(&doc,"upstream").status,DiffFileStatus::Deleted);
+    }
+    let root=get_vcs_diff(repo,&revision(&base),None).await.unwrap();
+    assert_eq!(find_file(&root,"base").status,DiffFileStatus::Added);
+}
+
+#[tokio::test]
+async fn jj_pins_operation_and_lists_workspaces_locally_and_over_ssh(){
+    let temp=TempDir::new("jj-pin");
+    let repo=temp.path();
+    run_jj(repo,&["git","init","--colocate"]).await;
+    std::fs::write(repo.join("file name"),"before\n").unwrap();
+    run_jj(repo,&["commit","-m","base"]).await;
+    std::fs::create_dir(repo.join(".workspaces")).unwrap();
+    run_jj(repo,&["workspace","add",".workspaces/second"]).await;
+    let ssh=loopback_provider();
+    assert_eq!(pt_fleet::list_vcs_workspaces(repo).await.unwrap(),["second"]);
+    assert_eq!(ssh.list_vcs_workspaces(repo.to_str().unwrap()).await.unwrap(),["second"]);
+    std::fs::write(repo.join("file name"),"pinned\n").unwrap();
+    run_jj(repo,&["status"]).await;
+    let doc=ssh.vcs_diff(repo.to_str().unwrap(),None,&VcsDiffSpec::WorkingCopy,None).await.unwrap();
+    assert!(doc.snapshot.operation_id.is_some());
+    std::fs::write(repo.join("file name"),"later\n").unwrap();
+    run_jj(repo,&["status"]).await;
+    let lines=ssh.vcs_file_lines(repo.to_str().unwrap(),None,&doc.snapshot,VcsDiffSide::New,"file name",1..=1).await.unwrap();
+    assert_eq!(lines.lines,["pinned"]);
+}
+
+#[test]
+fn diff_preview_preserves_metadata_and_recovers_after_each_limit(){
+    let raw=format!("diff --git a/a file b/a file\nold mode 100644\nnew mode 100755\ndiff --git a/a file \"b/copied file\"\ncopy from a file\ncopy to copied file\ndiff --git a/big b/big\n@@ -0,0 +1 @@\n+{}\ndiff --git a/many b/many\n@@ -0,0 +1,6000 @@\n{}diff --git a/ok b/ok\n@@ -0,0 +1 @@\n+ok\n","x".repeat(5*1024*1024),"+a\n".repeat(6000));
+    let doc=pt_fleet::parse_git_unified_diff("fixture",&raw);
+    let mode=find_file(&doc,"a file");
+    assert!(mode.mode_changed && mode.hunks.is_empty() && mode.old_path.is_none());
+    let copy=find_file(&doc,"copied file");
+    assert_eq!(copy.status,DiffFileStatus::Copied);
+    assert_eq!(copy.old_path.as_deref(),Some("a file"));
+    assert!(find_file(&doc,"big").truncated_reason.as_ref().unwrap().contains("256 KiB"));
+    let many=find_file(&doc,"many");
+    assert!(many.truncated_reason.as_ref().unwrap().contains("5,000"));
+    assert!(many.additions<=5000);
+    assert_eq!(find_file(&doc,"ok").additions,1);
 }

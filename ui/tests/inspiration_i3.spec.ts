@@ -159,7 +159,7 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
         if (req.type === "fs_watch_start") {
           return reply({ watch_id: "w-1", stream_name: "fs:watch:w-1" });
         }
-        if (req.type === "get_jj_diff") {
+        if (req.type === "get_vcs_diff") {
           return fail("diff_too_large", "Diff too large", {
             bytes: 12 * 1024 * 1024,
             limit_bytes: 5 * 1024 * 1024,
@@ -221,7 +221,7 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
         line: 3,
       });
 
-    // Open JJ diff pane -> oversized diff state -> Open in editor + Copy path
+    // Open Diff pane -> oversized diff state -> Open in editor + Copy path
     await p.evaluate(() => {
       const copied: string[] = [];
       (window as unknown as { __i3Copied?: string[] }).__i3Copied = copied;
@@ -329,7 +329,7 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
           return reply(makeSessionView(req.session_key, "/remote/repo"));
         }
         if (req.type === "session_evidence") return reply({ entries: [] });
-        if (req.type === "get_jj_diff") {
+        if (req.type === "get_vcs_diff") {
           return fail("diff_too_large", "Diff too large", {
             bytes: 12 * 1024 * 1024,
             limit_bytes: 5 * 1024 * 1024,
@@ -801,7 +801,7 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
             ],
           });
         }
-        if (req.type === "get_jj_diff") {
+        if (req.type === "get_vcs_diff") {
           return fail("diff_too_large", "Diff too large", {
             bytes: 12 * 1024 * 1024,
             limit_bytes: 5 * 1024 * 1024,
@@ -1210,7 +1210,7 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
             ],
           });
         }
-        if (req.type === "get_jj_diff") {
+        if (req.type === "get_vcs_diff") {
           return fail("diff_too_large", "Diff too large", {
             bytes: 12 * 1024 * 1024,
             limit_bytes: 5 * 1024 * 1024,
@@ -1403,7 +1403,7 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
             ],
           });
         }
-        if (req.type === "get_jj_diff") {
+        if (req.type === "get_vcs_diff") {
           const sendTooLarge = () =>
             fail("diff_too_large", "Diff too large", {
               bytes: 12 * 1024 * 1024,
@@ -1432,7 +1432,7 @@ test.describe("Slice I3: External Open-In & Resilient WS Auto-Reconnect", () => 
     await expect(terminalBtn).toBeEnabled();
     await expect(copyBtn).toBeEnabled();
 
-    // Switch to feature-ws while its get_jj_diff response is withheld -> all 3 actions must be disabled.
+    // Switch to feature-ws while its get_vcs_diff response is withheld -> all 3 actions must be disabled.
     const wsSelect = p.locator("[data-diff-workspace]");
     await expect(wsSelect).toBeVisible();
     await wsSelect.selectOption("feature-ws");

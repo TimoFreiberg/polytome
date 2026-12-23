@@ -484,7 +484,7 @@ test("N5: real pt-sim-fixture session populates OverviewPopover groups and opens
     await expect(popover).toHaveCount(0);
     await expect(page.locator("[data-right-sidebar] iframe")).toBeVisible({ timeout: 15_000 });
 
-    // Clicking Diff action in Changes opens the filtered JJ diff tab.
+    // Clicking Diff action in Changes opens the filtered Diff tab.
     await trigger.click();
     await popover.locator("[data-overview-open-diff]").click();
     await expect(popover).toHaveCount(0);
