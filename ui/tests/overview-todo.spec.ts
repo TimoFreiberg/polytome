@@ -41,7 +41,7 @@ async function nextLine(child: ChildProcess, label: string): Promise<string> {
   }
 }
 
-test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sidebar tabs, and support keyboard/outside-click close", async ({
+test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sidebar tabs, and stay non-modal until explicitly closed", async ({
   page: p,
 }) => {
   const pageErrors: string[] = [];
@@ -280,10 +280,14 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await expect(cancelledItem).toHaveCSS("text-decoration-line", "line-through");
 
   // 0. Main conversation header shows only the Overview trigger; session files/panes live in the overview popover.
+  // Because sessionRich has a subagent, OverviewPopover auto-expanded; dismiss it before testing the right-sidebar menu.
   const launchers = p.locator(".workbench-launchers");
   await expect(launchers.locator("[data-open-pane]")).toHaveCount(0);
   await expect(launchers.locator("[data-wb-launcher-overflow]")).toHaveCount(0);
   await expect(launchers.locator("[data-overview-trigger]")).toBeVisible();
+  await expect(p.locator("[data-overview-popover]")).toBeVisible();
+  await p.locator("[data-overview-close]").click();
+  await expect(p.locator("[data-overview-popover]")).toHaveCount(0);
 
   // 0b. FR #9: Opening right sidebar with zero tabs shows Antigravity-style empty launcher.
   await expect(p.locator("[data-right-sidebar]")).toHaveCount(0);
@@ -362,7 +366,7 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
     await p.setViewportSize({ width: 1340, height: 870 });
   }
 
-  // 3. Escape closes popover and returns focus to trigger; Alt+O reopens; outside click closes.
+  // 3. Escape closes popover and returns focus to trigger; Alt+O reopens; outside click in composer keeps it open (non-modal); Alt+O closes it.
   await p.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
   await expect(trigger).toBeFocused();
@@ -370,6 +374,8 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await p.keyboard.press("Alt+KeyO");
   await expect(popover).toBeVisible();
   await p.locator("[data-composer]").click();
+  await expect(popover).toBeVisible();
+  await p.keyboard.press("Alt+KeyO");
   await expect(popover).toHaveCount(0);
 
   // 4. Clicking an item in OverviewPopover opens its right-sidebar tab and closes the popover.
@@ -1366,6 +1372,394 @@ test("Pointing mode allows commenting on CodeMirror lines with data-origin while
   await expect(p.locator("body")).not.toHaveClass(/pointing/);
   await expect(composer.locator(".chip")).toHaveCount(1);
   await expect(composer.locator(".chip")).toContainText("src/app.ts L2");
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("Overview auto-expands on first subagent, sticks closed after Esc/dismiss, sticks open on explicit open, and shows attention dot when closed with active jobs", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const sessionA = {
+    session_key: "local:auto-a",
+    host_id: "local",
+    remote_host_label: null,
+    session_id: "auto-a",
+    title: "Auto Overview A",
+    project_path: "/repo/demo",
+    project_name: "demo",
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+  const sessionB = {
+    ...sessionA,
+    session_key: "local:auto-b",
+    session_id: "auto-b",
+    title: "Auto Overview B",
+  };
+
+  let attachedA: {
+    jobs: Array<{
+      handle: string;
+      job_kind: string;
+      status: string;
+      label: string;
+    }>;
+    artifacts: unknown[];
+    surfaces: unknown[];
+    flags: unknown[];
+    todos: unknown[];
+  } = { jobs: [], artifacts: [], surfaces: [], flags: [], todos: [] };
+
+  let activeWs: { send: (data: string) => void } | null = null;
+  const pushAttachedA = (
+    jobs: Array<{
+      handle: string;
+      job_kind: string;
+      status: string;
+      label: string;
+    }>,
+  ) => {
+    attachedA = { ...attachedA, jobs };
+    activeWs?.send(
+      JSON.stringify({
+        event: {
+          type: "session_attached_updated",
+          session_key: "local:auto-a",
+          attached: attachedA,
+        },
+      }),
+    );
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    activeWs = ws;
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionA, sessionB],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        const isA = req.session_key === "local:auto-a";
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: isA ? "Auto Overview A" : "Auto Overview B",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: isA
+            ? attachedA
+            : { jobs: [], artifacts: [], surfaces: [], flags: [], todos: [] },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Auto Overview A" })).toBeVisible();
+
+  const trigger = p.locator("[data-overview-trigger]");
+  const popover = p.locator("[data-overview-popover]");
+  const dot = trigger.locator("[data-overview-attention-dot]");
+
+  // 1. Starts closed (undefined pref, no subagents, no active jobs).
+  await expect(trigger).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await expect(popover).toHaveCount(0);
+  await expect(dot).toHaveCount(0);
+
+  // 2. Active non-subagent shell job does NOT auto-expand, but DOES show attention dot.
+  pushAttachedA([
+    { handle: "sh-1", job_kind: "shell", status: "running", label: "cargo test" },
+  ]);
+  await expect(popover).toHaveCount(0);
+  await expect(trigger).toHaveAttribute("data-overview-attention", "true");
+  await expect(dot).toBeVisible();
+
+  // 3. First subagent arrives while pref is undefined -> auto-expands at 320px width, hides dot.
+  pushAttachedA([
+    { handle: "sh-1", job_kind: "shell", status: "running", label: "cargo test" },
+    { handle: "sub-1", job_kind: "subagent", status: "running", label: "Audit agent" },
+  ]);
+  await expect(popover).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+  await expect(dot).toHaveCount(0);
+  const popBox = await popover.boundingBox();
+  expect(popBox).not.toBeNull();
+  expect(Math.round(popBox!.width)).toBe(320);
+
+  // Non-modal: outside clicks in transcript or composer do NOT dismiss the auto-expanded popover.
+  await p.locator("[data-composer]").click();
+  await expect(popover).toBeVisible();
+  await p.locator(".thread").click({ position: { x: 20, y: 20 } });
+  await expect(popover).toBeVisible();
+
+  // 4. Esc dismisses and sets pref=false -> sticks closed and shows attention dot while active.
+  await p.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await expect(trigger).toBeFocused();
+  await expect(dot).toBeVisible();
+
+  // Another subagent arriving must NOT re-open while pref is false.
+  pushAttachedA([
+    { handle: "sh-1", job_kind: "shell", status: "running", label: "cargo test" },
+    { handle: "sub-1", job_kind: "subagent", status: "running", label: "Audit agent" },
+    { handle: "sub-2", job_kind: "subagent", status: "queued", label: "Verify agent" },
+  ]);
+  await expect(popover).toHaveCount(0);
+  await expect(dot).toBeVisible();
+
+  // Switching to session B and back preserves pref=false (sticks closed).
+  await p.locator(".session", { hasText: "Auto Overview B" }).click();
+  await expect(popover).toHaveCount(0);
+  await expect(dot).toHaveCount(0);
+  await p.locator(".session", { hasText: "Auto Overview A" }).click();
+  await expect(popover).toHaveCount(0);
+  await expect(dot).toBeVisible();
+
+  // Completing all jobs clears the attention dot.
+  pushAttachedA([
+    { handle: "sh-1", job_kind: "shell", status: "completed", label: "cargo test" },
+    { handle: "sub-1", job_kind: "subagent", status: "completed", label: "Audit agent" },
+    { handle: "sub-2", job_kind: "subagent", status: "completed", label: "Verify agent" },
+  ]);
+  await expect(dot).toHaveCount(0);
+
+  // 5. Explicit user open sets pref=true -> sticks open across outside clicks & session switches.
+  await trigger.click();
+  await expect(popover).toBeVisible();
+  await p.locator("[data-composer]").click();
+  await expect(popover).toBeVisible();
+  await p.locator(".session", { hasText: "Auto Overview B" }).click();
+  await expect(popover).toHaveCount(0);
+  await p.locator(".session", { hasText: "Auto Overview A" }).click();
+  await expect(popover).toBeVisible();
+
+  // Explicit close via ×, ⌥O, and clicking Overview trigger all close and record pref=false.
+  await popover.locator("[data-overview-close]").click();
+  await expect(popover).toHaveCount(0);
+
+  await p.keyboard.press("Alt+KeyO");
+  await expect(popover).toBeVisible();
+  await p.keyboard.press("Alt+KeyO");
+  await expect(popover).toHaveCount(0);
+
+  await trigger.click();
+  await expect(popover).toBeVisible();
+  await trigger.click();
+  await expect(popover).toHaveCount(0);
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("OverviewPopover renders Uploads section with user prompt attachments at 320px width", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:uploads-only",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "uploads-only",
+              title: "Uploads Session",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Uploads Session",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "turn-up-1",
+              prompt_id: "p-up-1",
+              user_prompt: {
+                text: "Please inspect these two uploads",
+                attachments: [
+                  {
+                    attachment_id: "att-img-1",
+                    media_type: "image/png",
+                    byte_length: 24576,
+                    availability: "available",
+                    text_fallback: "architecture-diagram.png",
+                  },
+                  {
+                    attachment_id: "att-pdf-2",
+                    media_type: "application/pdf",
+                    byte_length: 1572864,
+                    availability: "available",
+                    text_fallback: "spec.pdf",
+                  },
+                ],
+              },
+              pre_answer_prose: [],
+              activity_groups: [],
+              final_answer_markdown: "Reviewed both attachments.",
+              completion: { state: "completed_collapsed", duration_ms: 800 },
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "read_attachment") {
+        data = {
+          artifact_id: req.artifact_id,
+          offset: 0,
+          total_bytes: 68,
+          media_type: "image/png",
+          data_base64:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Uploads Session" })).toBeVisible();
+
+  await p.locator("[data-overview-trigger]").click();
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+  await expect(popover.locator("[data-overview-empty]")).toHaveCount(0);
+
+  const box = await popover.boundingBox();
+  expect(box).not.toBeNull();
+  expect(Math.round(box!.width)).toBe(320);
+
+  const uploadsGroup = popover.locator('[data-overview-group="uploads"]');
+  await expect(uploadsGroup).toBeVisible();
+  await expect(uploadsGroup.locator('[data-overview-count="uploads"]')).toHaveText("2");
+
+  const imgRow = uploadsGroup.locator('[data-overview-item="upload:att-img-1"]');
+  const pdfRow = uploadsGroup.locator('[data-overview-item="upload:att-pdf-2"]');
+  await expect(imgRow).toBeVisible();
+  await expect(imgRow).toContainText("architecture-diagram.png");
+  await expect(imgRow).toContainText("PNG · 24 KB");
+  await expect(pdfRow).toBeVisible();
+  await expect(pdfRow).toContainText("spec.pdf");
+  await expect(pdfRow).toContainText("PDF · 1.5 MB");
+
+  // Clicking an upload row closes the popover.
+  await imgRow.click();
+  await expect(popover).toHaveCount(0);
 
   expect(pageErrors).toEqual([]);
 });

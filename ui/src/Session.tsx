@@ -24,6 +24,21 @@ import { DiagnosticErrorFallback } from "./DiagnosticErrorFallback";
 
 const inFlightResumes = new WeakMap<Live, Map<string, Promise<void>>>();
 
+const [overviewPrefs, setOverviewPrefs] = createSignal<
+  Record<string, boolean | undefined>
+>({});
+
+function getOverviewPref(sessionKey: string): boolean | undefined {
+  return overviewPrefs()[sessionKey];
+}
+
+function setOverviewPref(sessionKey: string, value: boolean | undefined) {
+  setOverviewPrefs((prev) => {
+    if (prev[sessionKey] === value) return prev;
+    return { ...prev, [sessionKey]: value };
+  });
+}
+
 function hasDraggedFiles(dt: DataTransfer | null | undefined): boolean {
   if (!dt) return false;
   if (dt.files && dt.files.length > 0) return true;
@@ -95,11 +110,19 @@ export function SessionPane(p: {
       }),
     );
   }
-  const [overviewOpen, setOverviewOpen] = createSignal(false),
-    [resuming, setResuming] = createSignal(false),
+  const [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal(""),
     [evidenceEntries, setEvidenceEntries] = createSignal<EvidenceEntry[]>([]),
     [dropOverlay, setDropOverlay] = createSignal(false);
+  const hasSubagent = createMemo(() => {
+    const jobs = c.view(session_key)?.attached.jobs ?? [];
+    return jobs.some((j) => j.job_kind === "subagent");
+  });
+  const overviewOpen = createMemo(() => {
+    const pref = getOverviewPref(session_key);
+    if (pref !== undefined) return pref;
+    return hasSubagent();
+  });
   let composerDropHandler: ((e: DragEvent) => Promise<void>) | null = null;
   let dragDepth = 0;
 
@@ -158,12 +181,7 @@ export function SessionPane(p: {
   }
 
   function setOverview(next: boolean, restoreFocus = false) {
-    setOverviewOpen(next);
-    window.dispatchEvent(
-      new CustomEvent("pt-session-overview-state", {
-        detail: { session_key, open: next },
-      }),
-    );
+    setOverviewPref(session_key, next);
     if (!next && restoreFocus) {
       requestAnimationFrame(() => {
         document
@@ -176,6 +194,13 @@ export function SessionPane(p: {
   }
 
   if (p.pane.id === "chat") {
+    createEffect(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-session-overview-state", {
+          detail: { session_key, open: overviewOpen() },
+        }),
+      );
+    });
     const onOverviewEvent = (ev: Event) => {
       const detail = (
         ev as CustomEvent<{
@@ -466,6 +491,15 @@ export function SessionPane(p: {
                     id: "surface:" + surface.plugin + ":" + surface.surface_id,
                     kind: "surface",
                     title: surface.surface_id,
+                  });
+                }}
+                onOpenUpload={({ turnId }) => {
+                  const turnEl = document.querySelector<HTMLElement>(
+                    `[data-pane="chat"] [data-turn="${CSS.escape(turnId)}"]`,
+                  );
+                  turnEl?.scrollIntoView({
+                    behavior: "smooth",
+                    block: "center",
                   });
                 }}
               />

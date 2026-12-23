@@ -2769,6 +2769,16 @@ input.jj-rev-input,
   background: var(--active);
   color: var(--fg);
 }
+.wb-overview-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gold);
+  pointer-events: none;
+}
 .workbench-bar .wb-session-id {
   position: relative;
   flex: 0 1 auto;
@@ -4498,7 +4508,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .diff-filter-clear:hover { border-color: var(--gold); }
 
 /* Overview Popover & Compact Todo Bar (Slice N5) */
-.overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(360px, calc(100% - 28px)); max-height: min(440px, calc(100% - 24px)); display: flex; flex-direction: column; background: var(--popup); border: 1px solid var(--divider); border-radius: var(--panel-radius); box-shadow: var(--shadow); overflow: hidden; }
+.overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(320px, calc(100% - 28px)); max-height: min(440px, calc(100% - 24px)); display: flex; flex-direction: column; background: var(--popup); border: 1px solid var(--divider); border-radius: var(--panel-radius); box-shadow: var(--shadow); overflow: hidden; }
 .overview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px 7px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--rail) 78%, var(--box)); }
 .overview-title { font-size: 12px; font-weight: 600; color: var(--fg); letter-spacing: 0.01em; }
 .overview-close { padding: 3px; border: 0; background: transparent; color: var(--mut); border-radius: 4px; }

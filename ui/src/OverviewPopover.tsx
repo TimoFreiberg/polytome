@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, onCleanup } from "solid-js";
-import { Bot, FileCode2, FileDiff, FileText, Globe, Terminal, X } from "lucide-solid";
+import { Bot, FileCode2, FileDiff, FileText, Globe, Image, Paperclip, Terminal, X } from "lucide-solid";
 import type {
   ArtifactEntry,
   EvidenceEntry,
@@ -46,6 +46,31 @@ type OverviewFileItem =
       entry: PluginSurfaceEntry;
     };
 
+type OverviewUploadItem = {
+  key: string;
+  itemId: string;
+  turnId: string;
+  title: string;
+  subtitle: string;
+  isImage: boolean;
+  unavailable: boolean;
+};
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatMediaType(mediaType: string): string {
+  const clean = mediaType.trim().toLowerCase();
+  if (!clean) return "FILE";
+  const slash = clean.indexOf("/");
+  if (slash >= 0) return clean.slice(slash + 1).toUpperCase();
+  return clean.toUpperCase();
+}
+
 function normalizePathKey(raw: string, projectPath?: string): string {
   if (!raw) return "";
   const isAbsolute = raw.startsWith("/");
@@ -86,11 +111,57 @@ export function OverviewPopover(p: {
   onOpenAttachedArtifact: (artifact: ArtifactEntry) => void;
   onOpenHtmlFile: (relPath: string) => void;
   onOpenSurface: (surface: PluginSurfaceEntry) => void;
+  onOpenUpload?: (upload: { turnId: string; itemId: string }) => void;
 }) {
-  let panelEl: HTMLDivElement | undefined;
   const activePlan = createMemo(() => p.view.attached.active_plan ?? null);
   const reviewItems = createMemo(() => buildTurnEdits(p.evidence ?? [], p.projectPath));
   const jobs = createMemo(() => p.view.attached.jobs ?? []);
+  const uploads = createMemo<OverviewUploadItem[]>(() => {
+    const out: OverviewUploadItem[] = [];
+    for (const item of p.view.transcript ?? []) {
+      if (item.kind !== "turn" || !item.user_prompt) continue;
+      const atts = item.user_prompt.attachments ?? [];
+      if (atts.length > 0) {
+        atts.forEach((att, idx) => {
+          const id = att.attachment_id?.trim() || `${item.turn_id}:${idx}`;
+          const isImage = att.media_type.trim().toLowerCase().startsWith("image/");
+          const title =
+            att.text_fallback?.trim() ||
+            att.attachment_id?.trim() ||
+            (isImage ? `Image ${idx + 1}` : `Attachment ${idx + 1}`);
+          const typePart = formatMediaType(att.media_type);
+          const sizePart =
+            att.byte_length != null && att.byte_length > 0
+              ? formatByteSize(att.byte_length)
+              : "";
+          out.push({
+            key: `${item.turn_id}:${id}:${idx}`,
+            itemId: `upload:${id}`,
+            turnId: item.turn_id,
+            title,
+            subtitle: [typePart, sizePart].filter(Boolean).join(" · "),
+            isImage,
+            unavailable: att.availability === "unavailable",
+          });
+        });
+      } else if ((item.user_prompt.images_count ?? 0) > 0) {
+        const count = item.user_prompt.images_count!;
+        for (let idx = 0; idx < count; idx++) {
+          const id = `${item.turn_id}:legacy:${idx}`;
+          out.push({
+            key: id,
+            itemId: `upload:${id}`,
+            turnId: item.turn_id,
+            title: `Image ${idx + 1}`,
+            subtitle: "IMAGE",
+            isImage: true,
+            unavailable: false,
+          });
+        }
+      }
+    }
+    return out;
+  });
 
   const files = createMemo<OverviewFileItem[]>(() => {
     const out: OverviewFileItem[] = [];
@@ -170,7 +241,12 @@ export function OverviewPopover(p: {
   });
 
   const isEmpty = createMemo(
-    () => !activePlan() && !reviewItems().length && !files().length && !jobs().length,
+    () =>
+      !activePlan() &&
+      !reviewItems().length &&
+      !files().length &&
+      !jobs().length &&
+      !uploads().length,
   );
 
   createEffect(() => {
@@ -183,22 +259,15 @@ export function OverviewPopover(p: {
         p.onClose({ restoreFocus: true });
       }
     };
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Element | null;
-      if (!target || panelEl?.contains(target) || target.closest("[data-overview-trigger]")) return;
-      p.onClose({ restoreFocus: false });
-    };
     window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("pointerdown", onPointerDown, true);
     onCleanup(() => {
       window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("pointerdown", onPointerDown, true);
     });
   });
 
   return (
     <Show when={p.open}>
-      <div ref={panelEl} class="overview-popover" role="dialog" aria-label="Overview" data-overview-popover>
+      <div class="overview-popover" role="dialog" aria-label="Overview" data-overview-popover>
         <div class="overview-head">
           <span class="overview-title">Overview</span>
           <button
@@ -410,6 +479,43 @@ export function OverviewPopover(p: {
                           <span class={`overview-status is-${job.status}`} data-overview-job-status={job.status}>
                             {job.status}
                           </span>
+                        </button>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </section>
+            </Show>
+
+            <Show when={uploads().length > 0}>
+              <section class="overview-group" data-overview-group="uploads">
+                <div class="overview-group-head">
+                  <span class="overview-group-title">
+                    Uploads <span class="overview-count" data-overview-count="uploads">{uploads().length}</span>
+                  </span>
+                </div>
+                <ul class="overview-list">
+                  <For each={uploads()}>
+                    {(upload) => (
+                      <li>
+                        <button
+                          type="button"
+                          class="overview-row"
+                          data-overview-item={upload.itemId}
+                          onClick={() => {
+                            p.onOpenUpload?.({ turnId: upload.turnId, itemId: upload.itemId });
+                            p.onClose({ restoreFocus: false });
+                          }}
+                        >
+                          <Show when={upload.isImage} fallback={<Paperclip class="overview-icon" />}>
+                            <Image class="overview-icon" />
+                          </Show>
+                          <span class="overview-row-main truncate preserve-space">
+                            {formatBoundaryWhitespace(upload.title)}
+                          </span>
+                          <Show when={upload.subtitle}>
+                            <span class="overview-badge mono truncate">{upload.subtitle}</span>
+                          </Show>
                         </button>
                       </li>
                     )}

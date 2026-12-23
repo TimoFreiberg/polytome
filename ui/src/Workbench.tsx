@@ -259,6 +259,31 @@ export function Workbench(p: {
     p.session.sessionId || sessionId.split(":").at(-1) || "";
 
   const availablePanes = createMemo(() => p.session.attachments);
+  const hasActiveOverviewJobs = createMemo(() =>
+    availablePanes().some(
+      (pane) =>
+        (pane.kind === "agent" || pane.kind === "job") &&
+        (pane.status === "running" || pane.status === "queued"),
+    ),
+  );
+  const overviewAttention = createMemo(
+    () => !overviewOpen() && hasActiveOverviewJobs(),
+  );
+
+  const onOverviewStateEvent = (ev: Event) => {
+    const detail = (
+      ev as CustomEvent<{ session_key?: string; open?: boolean }>
+    ).detail;
+    if (detail?.session_key && detail.session_key !== sessionId) return;
+    setOverviewOpen(!!detail?.open);
+  };
+  window.addEventListener("pt-session-overview-state", onOverviewStateEvent);
+  onCleanup(() => {
+    window.removeEventListener(
+      "pt-session-overview-state",
+      onOverviewStateEvent,
+    );
+  });
 
   function buildSnapshot(): SessionWorkbenchState {
     const currentTabs = tabs().map((t) => ({
@@ -906,13 +931,6 @@ export function Workbench(p: {
         resolution: detail.resolution ?? null,
       });
     };
-    const onOverviewStateEvent = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{ session_key?: string; open?: boolean }>
-      ).detail;
-      if (detail?.session_key && detail.session_key !== sessionId) return;
-      setOverviewOpen(!!detail?.open);
-    };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (hasOpenModal()) return;
       if (ev.key === "Escape" && pendingCloseTab() && !closeSaveBusy()) {
@@ -928,7 +946,6 @@ export function Workbench(p: {
     window.addEventListener("pagehide", onPageHide);
     window.addEventListener("pt-pin-tab", onPinTabEvent);
     window.addEventListener("pt-open-file", onOpenFileEvent);
-    window.addEventListener("pt-session-overview-state", onOverviewStateEvent);
     window.addEventListener("keydown", onKeyDown, true);
     p.register({
       open: (pane, opts) => openPane(pane, opts),
@@ -969,7 +986,6 @@ export function Workbench(p: {
       window.removeEventListener("pagehide", onPageHide);
       window.removeEventListener("pt-pin-tab", onPinTabEvent);
       window.removeEventListener("pt-open-file", onOpenFileEvent);
-      window.removeEventListener("pt-session-overview-state", onOverviewStateEvent);
       window.removeEventListener("pt-resize-end", onResizeEnd);
       window.removeEventListener("keydown", onKeyDown, true);
       clearTimeout(copyTimer);
@@ -1197,15 +1213,26 @@ export function Workbench(p: {
               type="button"
               class="wb-launcher wb-overview-trigger"
               data-overview-trigger
+              data-overview-attention={overviewAttention() ? "true" : undefined}
               title="Session overview (⌥O)"
               aria-label="Overview"
               aria-haspopup="dialog"
               aria-expanded={overviewOpen()}
-              classList={{ chosen: overviewOpen() }}
+              classList={{
+                chosen: overviewOpen(),
+                "has-attention": overviewAttention(),
+              }}
               onClick={() => toggleOverview()}
             >
               <Layers />
               <span class="wb-launcher-label">Overview</span>
+              <Show when={overviewAttention()}>
+                <span
+                  class="wb-overview-dot"
+                  data-overview-attention-dot
+                  aria-hidden="true"
+                />
+              </Show>
             </button>
           </div>
         </div>
