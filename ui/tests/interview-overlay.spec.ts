@@ -506,3 +506,194 @@ test("clarification textarea auto-measures on re-expand with multi-line draft", 
   );
   expect(restoredHeight).toBeGreaterThan(initialHeight + 30);
 });
+
+test("keyboard navigation (Esc, arrows, digit Other), Review cues, CTA kbd hints, and non-occluded SessionFooter", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await setupMock(page);
+  await page.goto("/");
+
+  const overlay = page.locator(".interview.interview-overlay");
+  const footer = page.locator(".chat > .foot");
+  await expect(overlay).toBeVisible();
+  await expect(footer).toBeVisible();
+
+  // Overlay must not occlude SessionFooter.
+  const overlayBox = await overlay.boundingBox();
+  const footerBox = await footer.boundingBox();
+  expect(overlayBox).not.toBeNull();
+  expect(footerBox).not.toBeNull();
+  expect(overlayBox!.y + overlayBox!.height).toBeLessThanOrEqual(
+    footerBox!.y + 1,
+  );
+
+  // Esc hint on collapse button, ⏎ hint on primary CTA, and "Other…" framing on free-text.
+  await expect(
+    overlay.locator("[data-interview-collapse] .interview-esc-hint"),
+  ).toHaveText("Esc");
+  await expect(overlay.locator("button.primary .cta-kbd")).toHaveText("⏎");
+  const otherWrap = overlay.locator(".option.option-other");
+  await expect(otherWrap.locator("kbd")).toHaveText("4");
+  const textarea = otherWrap.getByLabel("Your answer");
+  await expect(textarea).toHaveAttribute("placeholder", "Other…");
+  await expect(
+    overlay.locator(".interview-cancel-btn.btn-ghost"),
+  ).toHaveText("Cancel request");
+
+  // Digit options.length + 1 (4) focuses Other without inserting "4".
+  await page.keyboard.press("4");
+  await expect(textarea).toBeFocused();
+  await expect(textarea).toHaveValue("");
+
+  // ArrowUp from start of Other moves focus back to last option (Rolling update).
+  await page.keyboard.press("ArrowUp");
+  await expect(
+    overlay.locator("button.option", { hasText: "Rolling update" }),
+  ).toBeFocused();
+
+  // ArrowDown moves focus back to Other textarea.
+  await page.keyboard.press("ArrowDown");
+  await expect(textarea).toBeFocused();
+
+  // Blur textarea, then ArrowRight steps through Q2 -> Review, ArrowLeft steps back.
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowRight");
+  await expect(overlay).toContainText("Question 2 of 2");
+  await page.keyboard.press("ArrowRight");
+  await expect(overlay.locator("h2")).toHaveText("Review answers");
+
+  // Review screen shows step numbers, Unanswered label, and Edit cue.
+  const step1 = overlay.locator('[data-interview-review-step="1"]');
+  const step2 = overlay.locator('[data-interview-review-step="2"]');
+  await expect(step1.locator(".interview-review-step")).toHaveText("1");
+  await expect(step1.locator(".interview-review-unanswered")).toHaveText(
+    "Unanswered",
+  );
+  await expect(step1.locator(".interview-review-edit")).toHaveText("Edit");
+  await expect(step2.locator(".interview-review-step")).toHaveText("2");
+
+  await page.keyboard.press("ArrowLeft");
+  await expect(overlay).toContainText("Question 2 of 2");
+
+  // Esc minimizes the overlay.
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-interview-collapsed]")).toBeVisible();
+  await expect(overlay).toHaveCount(0);
+});
+
+test("permission request formats tool call and candidate rule and maps scope labels in split popover", async ({
+  page,
+}) => {
+  const submitted: unknown[] = [];
+  const permInterrogative = {
+    id: "req-perm",
+    kind: "permission",
+    question: "Allow running shell command?",
+    payload: {
+      title: "Permission required",
+      question: "Allow running shell command?",
+      permission_tool_call: {
+        tool_use_id: "tu-1",
+        tool_name: "Bash",
+        input: { command: "git status --short", timeout_ms: 5000 },
+      },
+      permission_candidate_rule: {
+        candidate_rule_raw: "Bash(git status *)",
+        candidate_rule_resolved_today: "Bash(git status --short)",
+        keep_targets: ["session", "project_local", "user_local"],
+        default_target: "session",
+        floor_context: {},
+      },
+    },
+  };
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary()],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:iv",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [permInterrogative],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:iv", entries: [] };
+      } else if (req.type === "respond_interrogative") {
+        submitted.push(req.response);
+        data = { applied: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1200, height: 760 });
+  await page.goto("/");
+
+  const overlay = page.locator(".interview.interview-overlay");
+  await expect(overlay).toBeVisible();
+
+  // Structured tool call & rule cards instead of raw JSON <pre data-origin="Request details">.
+  await expect(overlay.locator('[data-origin="Request details"]')).toHaveCount(0);
+  await expect(overlay.locator("[data-permission-tool-call] .permission-tool-name")).toHaveText("Bash");
+  await expect(overlay.locator("[data-permission-tool-call]")).toContainText("git status --short");
+  await expect(overlay.locator("[data-permission-candidate-rule] .permission-rule-value")).toHaveText(
+    "Bash(git status --short)",
+  );
+
+  // Split/popover selector maps wire values to human labels and submits exact wire value.
+  await overlay.locator("[data-permission-scope-toggle]").click();
+  const menu = overlay.locator("[data-permission-scope-menu]");
+  await expect(menu).toBeVisible();
+  await expect(menu.locator('[data-permission-scope="project_local"]')).toContainText("Project (local)");
+  await expect(menu.locator('[data-permission-scope="user_local"]')).toContainText("User (local)");
+  await expect(menu).not.toContainText("project_local");
+
+  await menu.locator('[data-permission-scope="project_local"]').click();
+  await expect(menu).toHaveCount(0);
+  const allowBtn = overlay.locator("[data-permission-allow]");
+  await expect(allowBtn).toHaveText("Allow · Project (local)");
+  await allowBtn.click();
+
+  await expect.poll(() => submitted.length).toBe(1);
+  expect(submitted[0]).toEqual({
+    kind: "permission_answer",
+    granted: true,
+    persistence_target: "project_local",
+  });
+});

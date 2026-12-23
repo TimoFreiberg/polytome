@@ -107,6 +107,18 @@ type ClassifierUnsureReport = {
   user_permissiveness_level?: string;
   explanation?: string;
 };
+type PermissionToolCall = {
+  tool_use_id?: string;
+  tool_name?: string;
+  input?: unknown;
+};
+type PermissionCandidateRule = {
+  candidate_rule_raw?: string;
+  candidate_rule_resolved_today?: string;
+  keep_targets?: string[];
+  default_target?: string;
+  floor_context?: unknown;
+};
 type Props = {
   session: string;
   request: PendingInterrogative;
@@ -114,6 +126,62 @@ type Props = {
   submit: (value: unknown) => Promise<void>;
   saveDraft?: (value: unknown | null) => void;
 };
+
+const PERMISSION_SCOPE_META: Record<string, { label: string; desc: string }> = {
+  "": { label: "Once", desc: "Allow this request only" },
+  session: { label: "This session", desc: "Allow until this session ends" },
+  project_local: {
+    label: "Project (local)",
+    desc: "Save to local project settings",
+  },
+  project: {
+    label: "Project (shared)",
+    desc: "Save to shared project settings",
+  },
+  user_local: {
+    label: "User (local)",
+    desc: "Save to local user settings",
+  },
+  user: {
+    label: "User (global)",
+    desc: "Save to global user settings",
+  },
+};
+
+const DEFAULT_PERMISSION_TARGETS = [
+  "session",
+  "project_local",
+  "project",
+  "user_local",
+  "user",
+] as const;
+
+function permissionScopeInfo(target: string): { label: string; desc: string } {
+  return (
+    PERMISSION_SCOPE_META[target] ?? {
+      label: target.replaceAll("_", " "),
+      desc: `Save to ${target.replaceAll("_", " ")}`,
+    }
+  );
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function formatToolInputValue(v: unknown): {
+  text: string;
+  multiline: boolean;
+} {
+  if (typeof v === "string") {
+    return { text: v, multiline: v.includes("\n") || v.length > 80 };
+  }
+  if (typeof v === "number" || typeof v === "boolean" || v === null) {
+    return { text: String(v), multiline: false };
+  }
+  const text = JSON.stringify(v, null, 2);
+  return { text, multiline: text.includes("\n") || text.length > 80 };
+}
 
 export function Interview(p: Props) {
   const data = p.request.payload as {
@@ -126,10 +194,13 @@ export function Interview(p: Props) {
     question?: string;
     proposed_summary?: string;
     action_labels?: PlanHandoffLabels;
+    permission_tool_call?: PermissionToolCall;
+    permission_candidate_rule?: PermissionCandidateRule;
     permission_classifier_unsure_report?: ClassifierUnsureReport;
   };
   let mirror: number | undefined;
   let rootEl: HTMLDivElement | undefined;
+  let scopeWrapEl: HTMLDivElement | undefined;
   let answerTextarea: HTMLTextAreaElement | undefined;
   let feedbackTextarea: HTMLTextAreaElement | undefined;
 
@@ -146,6 +217,23 @@ export function Interview(p: Props) {
       data.text ||
       JSON.stringify(data, null, 2)
     );
+  }
+  function permissionPromptSummary() {
+    return data.proposed_summary || data.question || p.request.question || data.text || "";
+  }
+  function permissionScopeTargets(): string[] {
+    const raw = data.permission_candidate_rule?.keep_targets?.length
+      ? data.permission_candidate_rule.keep_targets
+      : [...DEFAULT_PERMISSION_TARGETS];
+    const seen = new Set<string>([""]);
+    const out = [""];
+    for (const t of raw) {
+      if (t && !seen.has(t)) {
+        seen.add(t);
+        out.push(t);
+      }
+    }
+    return out;
   }
   function planLabel(
     decision: "implement_new_context" | "implement_current_context",
@@ -166,6 +254,7 @@ export function Interview(p: Props) {
     [error, fail] = createSignal(""),
     [pending, wait] = createSignal(false),
     [scope, setScope] = createSignal(""),
+    [scopeOpen, setScopeOpen] = createSignal(false),
     [feedback, edit] = createSignal(""),
     [collapsed, setCollapsed] = createSignal(false);
 
@@ -223,6 +312,7 @@ export function Interview(p: Props) {
   }
   async function submit(value: unknown) {
     if (pending()) return;
+    setScopeOpen(false);
     wait(true);
     try {
       await p.submit(value);
@@ -246,29 +336,113 @@ export function Interview(p: Props) {
   }
   function keypress(e: KeyboardEvent) {
     if (
-      !list.length ||
       collapsed() ||
       e.isComposing ||
       e.metaKey ||
       e.ctrlKey ||
       e.altKey ||
       document.querySelector(".overlay,.pin") ||
-      document.querySelector(".interview")?.closest("[hidden]")
+      rootEl?.closest("[hidden]")
     )
       return;
-    if ((e.target as Element).closest("textarea,input,[contenteditable=true]"))
+
+    if (e.key === "Escape") {
+      if (scopeOpen()) {
+        e.preventDefault();
+        setScopeOpen(false);
+        return;
+      }
+      if (document.querySelector(".overview-popover, .foot-pop")) return;
+      e.preventDefault();
+      setCollapsed(true);
       return;
+    }
+
+    if (!list.length) return;
+
+    const targetEl = e.target as Element | null;
+    const inEditable = Boolean(
+      targetEl?.closest("textarea,input,[contenteditable=true]"),
+    );
+
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      const navEls = Array.from(
+        rootEl?.querySelectorAll<HTMLElement>(
+          "button.option, .option-other textarea",
+        ) ?? [],
+      );
+      if (!navEls.length) return;
+      const active = document.activeElement as HTMLElement | null;
+      const idx = active ? navEls.indexOf(active) : -1;
+      if (inEditable) {
+        if (
+          active === answerTextarea &&
+          e.key === "ArrowUp" &&
+          answerTextarea.selectionStart === 0 &&
+          answerTextarea.selectionEnd === 0 &&
+          idx > 0
+        ) {
+          e.preventDefault();
+          navEls[idx - 1].focus();
+        }
+        return;
+      }
+      e.preventDefault();
+      if (idx === -1) {
+        (e.key === "ArrowDown" ? navEls[0] : navEls[navEls.length - 1]).focus();
+      } else {
+        const nextIdx =
+          e.key === "ArrowDown"
+            ? (idx + 1) % navEls.length
+            : (idx - 1 + navEls.length) % navEls.length;
+        navEls[nextIdx].focus();
+      }
+      return;
+    }
+
+    if (inEditable) return;
+
+    if (e.key === "ArrowLeft") {
+      if (i() > 0 && !pending()) {
+        e.preventDefault();
+        step(i() - 1);
+      }
+      return;
+    }
+    if (e.key === "ArrowRight") {
+      if (i() < list.length && !pending()) {
+        e.preventDefault();
+        step(i() + 1);
+      }
+      return;
+    }
+
     if (e.key === "Enter") {
       if (e.repeat) {
         e.preventDefault();
         return;
       }
-      if (!(e.target as Element).closest("button, a")) {
+      if (!targetEl?.closest("button, a")) {
         e.preventDefault();
         next();
       }
+      return;
     }
-    if (!e.repeat && /^[1-9]$/.test(e.key)) select(Number(e.key) - 1);
+
+    if (!e.repeat && /^[1-9]$/.test(e.key)) {
+      const cur = q();
+      if (!cur) return;
+      const digit = Number(e.key);
+      const optLen = cur.options?.length ?? 0;
+      const hasFreeText = cur.mode === "text" || Boolean(cur.allow_free_text);
+      if (digit >= 1 && digit <= optLen) {
+        e.preventDefault();
+        select(digit - 1);
+      } else if (hasFreeText && digit === optLen + 1 && answerTextarea) {
+        e.preventDefault();
+        answerTextarea.focus();
+      }
+    }
   }
 
   createEffect(() => {
@@ -288,10 +462,13 @@ export function Interview(p: Props) {
     function onChatMouseDown(e: MouseEvent) {
       if (collapsed() || !rootEl) return;
       if (e.button !== 0) return;
+      if (scopeOpen() && scopeWrapEl && !e.composedPath().includes(scopeWrapEl)) {
+        setScopeOpen(false);
+      }
       if (e.composedPath().includes(rootEl)) return;
       if (
         (e.target as Element | null)?.closest?.(
-          ".overview-popover, .pin, .overlay",
+          ".overview-popover, .pin, .overlay, .foot",
         )
       )
         return;
@@ -347,9 +524,12 @@ export function Interview(p: Props) {
             class="interview-toggle-btn"
             data-interview-collapse
             aria-label="Collapse question"
-            title="Collapse to view transcript"
+            title="Collapse to view transcript (Esc)"
             onClick={() => setCollapsed(true)}
           >
+            <kbd class="interview-esc-hint" aria-hidden="true">
+              Esc
+            </kbd>
             <ChevronDown />
           </button>
         </div>
@@ -363,7 +543,126 @@ export function Interview(p: Props) {
                   <Show
                     when={data.plan_text}
                     fallback={
-                      <pre data-origin="Request details">{promptText()}</pre>
+                      <Show
+                        when={
+                          p.request.kind === "permission" &&
+                          (permissionPromptSummary() ||
+                            data.permission_tool_call ||
+                            data.permission_candidate_rule)
+                        }
+                        fallback={
+                          <pre data-origin="Request details">{promptText()}</pre>
+                        }
+                      >
+                        <div class="permission-details" data-permission-details>
+                          <Show when={permissionPromptSummary()}>
+                            {(summary) => (
+                              <p class="interview-prompt-text">{summary()}</p>
+                            )}
+                          </Show>
+                          <Show when={data.permission_tool_call}>
+                            {(tc) => (
+                              <div
+                                class="permission-card"
+                                data-permission-tool-call
+                                data-origin="Tool call"
+                              >
+                                <div class="permission-card-head">
+                                  <span class="permission-card-label">
+                                    Tool
+                                  </span>
+                                  <code class="permission-tool-name">
+                                    {tc().tool_name || "unknown"}
+                                  </code>
+                                </div>
+                                <Show
+                                  when={
+                                    isPlainRecord(tc().input) &&
+                                    Object.keys(tc().input as Record<string, unknown>).length > 0
+                                  }
+                                  fallback={
+                                    <Show
+                                      when={
+                                        tc().input !== undefined &&
+                                        tc().input !== null &&
+                                        tc().input !== ""
+                                      }
+                                    >
+                                      <pre class="permission-code">
+                                        {formatToolInputValue(tc().input).text}
+                                      </pre>
+                                    </Show>
+                                  }
+                                >
+                                  <dl class="permission-kv">
+                                    <For
+                                      each={Object.entries(
+                                        tc().input as Record<string, unknown>,
+                                      )}
+                                    >
+                                      {([k, v]) => {
+                                        const fmt = formatToolInputValue(v);
+                                        return (
+                                          <div
+                                            class="permission-kv-row"
+                                            classList={{
+                                              "is-multiline": fmt.multiline,
+                                            }}
+                                          >
+                                            <dt>{k}</dt>
+                                            <dd>
+                                              <Show
+                                                when={fmt.multiline}
+                                                fallback={<code>{fmt.text}</code>}
+                                              >
+                                                <pre class="permission-code">
+                                                  {fmt.text}
+                                                </pre>
+                                              </Show>
+                                            </dd>
+                                          </div>
+                                        );
+                                      }}
+                                    </For>
+                                  </dl>
+                                </Show>
+                              </div>
+                            )}
+                          </Show>
+                          <Show when={data.permission_candidate_rule}>
+                            {(rule) => (
+                              <div
+                                class="permission-rule"
+                                data-permission-candidate-rule
+                                data-origin="Candidate rule"
+                              >
+                                <div class="permission-card-head">
+                                  <span class="permission-card-label">
+                                    Rule
+                                  </span>
+                                  <code class="permission-rule-value">
+                                    {rule().candidate_rule_resolved_today ||
+                                      rule().candidate_rule_raw}
+                                  </code>
+                                </div>
+                                <Show
+                                  when={
+                                    rule().candidate_rule_raw &&
+                                    rule().candidate_rule_resolved_today &&
+                                    rule().candidate_rule_raw !==
+                                      rule().candidate_rule_resolved_today
+                                  }
+                                >
+                                  <small class="permission-rule-raw muted">
+                                    Pattern:{" "}
+                                    <code>{rule().candidate_rule_raw}</code>
+                                  </small>
+                                </Show>
+                              </div>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
                     }
                   >
                     {(text) => (
@@ -376,6 +675,8 @@ export function Interview(p: Props) {
                     <For each={data.clarification_options}>
                       {(o) => (
                         <button
+                          type="button"
+                          class="option"
                           onClick={() =>
                             submit({
                               kind: "clarification_choice",
@@ -383,7 +684,7 @@ export function Interview(p: Props) {
                             })
                           }
                         >
-                          {o.label}
+                          <span class="option-label">{o.label}</span>
                         </button>
                       )}
                     </For>
@@ -391,20 +692,25 @@ export function Interview(p: Props) {
                       ref={feedbackTextarea}
                       rows={2}
                       aria-label="Clarification"
+                      placeholder="Type your clarification…"
                       value={feedback()}
                       onInput={(e) => edit(e.currentTarget.value)}
                     />
-                    <button
-                      disabled={!feedback().trim()}
-                      onClick={() =>
-                        submit({
-                          kind: "clarification_text",
-                          text: feedback(),
-                        })
-                      }
-                    >
-                      Reply
-                    </button>
+                    <div class="row interview-actions">
+                      <button
+                        type="button"
+                        class="primary"
+                        disabled={!feedback().trim() || pending()}
+                        onClick={() =>
+                          submit({
+                            kind: "clarification_text",
+                            text: feedback(),
+                          })
+                        }
+                      >
+                        Reply
+                      </button>
+                    </div>
                   </Show>
                   <Show
                     when={
@@ -412,24 +718,42 @@ export function Interview(p: Props) {
                       p.request.kind === "capability"
                     }
                   >
-                    <For each={[false, true]}>
-                      {(yes) => (
-                        <button
-                          onClick={() =>
-                            submit(
-                              p.request.kind === "confirmation"
-                                ? {
-                                    kind: "confirmation_answer",
-                                    confirmed: yes,
-                                  }
-                                : { kind: "capability_answer", granted: yes },
-                            )
-                          }
-                        >
-                          {yes ? "Yes" : "No"}
-                        </button>
-                      )}
-                    </For>
+                    <div class="row interview-actions">
+                      <button
+                        type="button"
+                        class="btn-outline"
+                        disabled={pending()}
+                        onClick={() =>
+                          submit(
+                            p.request.kind === "confirmation"
+                              ? {
+                                  kind: "confirmation_answer",
+                                  confirmed: false,
+                                }
+                              : { kind: "capability_answer", granted: false },
+                          )
+                        }
+                      >
+                        No
+                      </button>
+                      <button
+                        type="button"
+                        class="primary"
+                        disabled={pending()}
+                        onClick={() =>
+                          submit(
+                            p.request.kind === "confirmation"
+                              ? {
+                                  kind: "confirmation_answer",
+                                  confirmed: true,
+                                }
+                              : { kind: "capability_answer", granted: true },
+                          )
+                        }
+                      >
+                        Yes
+                      </button>
+                    </div>
                   </Show>
                   <Show when={p.request.kind === "permission"}>
                     <Show when={data.permission_classifier_unsure_report}>
@@ -450,68 +774,120 @@ export function Interview(p: Props) {
                         </div>
                       )}
                     </Show>
-                    <select
-                      aria-label="Permission scope"
-                      value={scope()}
-                      onChange={(e) => setScope(e.currentTarget.value)}
-                    >
-                      <option value="">Once</option>
-                      <For
-                        each={[
-                          "session",
-                          "project_local",
-                          "project",
-                          "user_local",
-                          "user",
-                        ]}
-                      >
-                        {(t) => <option>{t}</option>}
-                      </For>
-                    </select>
-                    <div class="row">
+                    <div class="row interview-actions">
                       <button
+                        type="button"
+                        class="btn-outline"
+                        disabled={pending()}
                         onClick={() =>
                           submit({ kind: "permission_answer", granted: false })
                         }
                       >
                         Deny
                       </button>
-                      <button
-                        class="primary"
-                        onClick={() =>
-                          submit({
-                            kind: "permission_answer",
-                            granted: true,
-                            persistence_target: scope() || null,
-                          })
-                        }
-                      >
-                        Allow
-                      </button>
+                      <div class="permission-split" ref={scopeWrapEl}>
+                        <button
+                          type="button"
+                          class="primary permission-split-main"
+                          data-permission-allow
+                          disabled={pending()}
+                          onClick={() =>
+                            submit({
+                              kind: "permission_answer",
+                              granted: true,
+                              persistence_target: scope() || null,
+                            })
+                          }
+                        >
+                          {scope()
+                            ? `Allow · ${permissionScopeInfo(scope()).label}`
+                            : "Allow"}
+                        </button>
+                        <button
+                          type="button"
+                          class="primary permission-split-caret"
+                          data-permission-scope-toggle
+                          aria-label="Permission scope"
+                          aria-haspopup="listbox"
+                          aria-expanded={scopeOpen()}
+                          disabled={pending()}
+                          onClick={() => setScopeOpen((prev) => !prev)}
+                        >
+                          <ChevronDown />
+                        </button>
+                        <Show when={scopeOpen()}>
+                          <div
+                            class="permission-scope-popover"
+                            role="listbox"
+                            aria-label="Permission scope"
+                            data-permission-scope-menu
+                          >
+                            <For each={permissionScopeTargets()}>
+                              {(target) => {
+                                const info = permissionScopeInfo(target);
+                                const active = () => scope() === target;
+                                return (
+                                  <button
+                                    type="button"
+                                    role="option"
+                                    class="permission-scope-option"
+                                    classList={{ chosen: active() }}
+                                    aria-selected={active()}
+                                    data-permission-scope={target || "once"}
+                                    onClick={() => {
+                                      setScope(target);
+                                      setScopeOpen(false);
+                                    }}
+                                  >
+                                    <span class="permission-scope-option-body">
+                                      <span class="permission-scope-option-label">
+                                        {info.label}
+                                      </span>
+                                      <small class="permission-scope-option-desc">
+                                        {info.desc}
+                                      </small>
+                                    </span>
+                                    <Show when={active()}>
+                                      <Check class="permission-scope-check" />
+                                    </Show>
+                                  </button>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </Show>
+                      </div>
                     </div>
                   </Show>
                   <Show when={p.request.kind === "goal_proposal"}>
-                    <button
-                      onClick={() =>
-                        submit({
-                          kind: "goal_proposal_answer",
-                          accepted: false,
-                        })
-                      }
-                    >
-                      Decline
-                    </button>
-                    <button
-                      class="primary"
-                      onClick={() =>
-                        submit({
-                          kind: "goal_proposal_answer",
-                          accepted: true,
-                        })
-                      }
-                    >
-                      Accept goal
-                    </button>
+                    <div class="row interview-actions">
+                      <button
+                        type="button"
+                        class="btn-outline"
+                        disabled={pending()}
+                        onClick={() =>
+                          submit({
+                            kind: "goal_proposal_answer",
+                            accepted: false,
+                          })
+                        }
+                      >
+                        Decline
+                      </button>
+                      <button
+                        type="button"
+                        class="primary"
+                        disabled={pending()}
+                        onClick={() =>
+                          submit({
+                            kind: "goal_proposal_answer",
+                            accepted: true,
+                          })
+                        }
+                      >
+                        Accept goal
+                      </button>
+                    </div>
                   </Show>
                   <Show when={p.request.kind === "plan_handoff"}>
                     <textarea
@@ -521,47 +897,65 @@ export function Interview(p: Props) {
                       value={feedback()}
                       onInput={(e) => edit(e.currentTarget.value)}
                     />
-                    <button
-                      disabled={!feedback().trim()}
-                      onClick={() =>
-                        submit({
-                          kind: "plan_handoff_answer",
-                          decision: { refuse: { feedback: feedback() } },
-                        })
-                      }
-                    >
-                      {data.action_labels?.refuse || "Request changes"}
-                    </button>
-                    <For
-                      each={
-                        p.contextClearDisabled
-                          ? (["implement_current_context"] as const)
-                          : ([
-                              "implement_current_context",
-                              "implement_new_context",
-                            ] as const)
-                      }
-                    >
-                      {(decision) => (
-                        <button
-                          onClick={() =>
-                            submit({ kind: "plan_handoff_answer", decision })
-                          }
-                        >
-                          {planLabel(decision)}
-                        </button>
-                      )}
-                    </For>
-                    <button
-                      onClick={() =>
-                        submit({
-                          kind: "plan_handoff_answer",
-                          decision: "cancel",
-                        })
-                      }
-                    >
-                      {data.action_labels?.cancel || "Cancel handoff"}
-                    </button>
+                    <div class="row interview-actions interview-actions-wrap">
+                      <button
+                        type="button"
+                        class="btn-outline"
+                        disabled={!feedback().trim() || pending()}
+                        onClick={() =>
+                          submit({
+                            kind: "plan_handoff_answer",
+                            decision: { refuse: { feedback: feedback() } },
+                          })
+                        }
+                      >
+                        {data.action_labels?.refuse || "Request changes"}
+                      </button>
+                      <For
+                        each={
+                          p.contextClearDisabled
+                            ? (["implement_current_context"] as const)
+                            : ([
+                                "implement_current_context",
+                                "implement_new_context",
+                              ] as const)
+                        }
+                      >
+                        {(decision) => {
+                          const isPrimary = p.contextClearDisabled
+                            ? decision === "implement_current_context"
+                            : decision === "implement_new_context";
+                          return (
+                            <button
+                              type="button"
+                              class={isPrimary ? "primary" : "btn-outline"}
+                              disabled={pending()}
+                              onClick={() =>
+                                submit({
+                                  kind: "plan_handoff_answer",
+                                  decision,
+                                })
+                              }
+                            >
+                              {planLabel(decision)}
+                            </button>
+                          );
+                        }}
+                      </For>
+                      <button
+                        type="button"
+                        class="btn-ghost"
+                        disabled={pending()}
+                        onClick={() =>
+                          submit({
+                            kind: "plan_handoff_answer",
+                            decision: "cancel",
+                          })
+                        }
+                      >
+                        {data.action_labels?.cancel || "Cancel handoff"}
+                      </button>
+                    </div>
                   </Show>
                 </>
               }
@@ -575,28 +969,43 @@ export function Interview(p: Props) {
                     <For each={list}>
                       {(item, index) => {
                         const r = draft().answers[index()];
+                        const summary = [
+                          ...(item.options || [])
+                            .filter((o) =>
+                              r.selected_option_ids.includes(o.id),
+                            )
+                            .map((o) => o.label),
+                          r.free_text?.trim(),
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
                         return (
                           <button
-                            class="option"
+                            type="button"
+                            class="option interview-review-row"
+                            classList={{ "is-unanswered": !summary }}
+                            data-interview-review-step={index() + 1}
                             onClick={() => step(index())}
                           >
+                            <span class="interview-review-step mono">
+                              {index() + 1}
+                            </span>
                             <span class="option-body">
                               <b>
                                 <InlineMarkdown text={item.question} />
                               </b>
-                              <small class="option-meta">
-                                {[
-                                  ...(item.options || [])
-                                    .filter((o) =>
-                                      r.selected_option_ids.includes(o.id),
-                                    )
-                                    .map((o) => o.label),
-                                  r.free_text,
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · ")}
-                              </small>
+                              <Show
+                                when={summary}
+                                fallback={
+                                  <small class="option-meta interview-review-unanswered">
+                                    Unanswered
+                                  </small>
+                                }
+                              >
+                                <small class="option-meta">{summary}</small>
+                              </Show>
                             </span>
+                            <span class="interview-review-edit">Edit</span>
                           </button>
                         );
                       }}
@@ -622,6 +1031,7 @@ export function Interview(p: Props) {
                           a().selected_option_ids.includes(o.id);
                         return (
                           <button
+                            type="button"
                             class="option"
                             aria-pressed={selected()}
                             classList={{
@@ -663,43 +1073,77 @@ export function Interview(p: Props) {
                       }}
                     </For>
                     <Show when={item.mode === "text" || item.allow_free_text}>
-                      <textarea
-                        ref={answerTextarea}
-                        rows={2}
-                        aria-label="Your answer"
-                        value={a().free_text || ""}
-                        onInput={(e) =>
-                          answer({ free_text: e.currentTarget.value })
-                        }
-                      />
+                      <div
+                        class="option option-other"
+                        classList={{
+                          chosen: Boolean(a().free_text?.trim()),
+                        }}
+                        onClick={() => answerTextarea?.focus()}
+                      >
+                        <Show when={(item.options?.length ?? 0) > 0}>
+                          <kbd>{(item.options?.length ?? 0) + 1}</kbd>
+                        </Show>
+                        <textarea
+                          ref={answerTextarea}
+                          rows={2}
+                          aria-label="Your answer"
+                          placeholder={
+                            (item.options?.length ?? 0) > 0
+                              ? "Other…"
+                              : "Your answer…"
+                          }
+                          value={a().free_text || ""}
+                          onInput={(e) =>
+                            answer({ free_text: e.currentTarget.value })
+                          }
+                        />
+                      </div>
                     </Show>
                   </>
                 )}
               </Show>
               <div class="row">
                 <button
+                  type="button"
+                  class="btn-outline"
                   disabled={i() === 0 || pending()}
                   onClick={() => step(i() - 1)}
                 >
                   Previous
                 </button>
                 <span class="fill" />
-                <button class="primary" disabled={pending()} onClick={next}>
-                  {!q()
-                    ? "Submit answers"
-                    : i() === list.length - 1
-                      ? "Review answers"
-                      : "Next"}
+                <button
+                  type="button"
+                  class="primary"
+                  disabled={pending()}
+                  onClick={next}
+                >
+                  <span>
+                    {!q()
+                      ? "Submit answers"
+                      : i() === list.length - 1
+                        ? "Review answers"
+                        : "Next"}
+                  </span>
+                  <kbd class="cta-kbd" aria-hidden="true">
+                    ⏎
+                  </kbd>
                 </button>
               </div>
             </Show>
-            <div class="error">{error()}</div>
-            <button
-              disabled={pending()}
-              onClick={() => submit({ kind: "cancel" })}
-            >
-              Cancel request
-            </button>
+            <Show when={error()}>
+              <div class="error">{error()}</div>
+            </Show>
+            <div class="interview-footer">
+              <button
+                type="button"
+                class="btn-ghost interview-cancel-btn"
+                disabled={pending()}
+                onClick={() => submit({ kind: "cancel" })}
+              >
+                Cancel request
+              </button>
+            </div>
           </div>
         </div>
       </div>

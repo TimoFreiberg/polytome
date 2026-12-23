@@ -388,9 +388,15 @@ test("H5: ResizeObserver scroll-pinning, jump-pill threshold, history prepend st
   );
   expect(distAfterPrepend).toBeGreaterThan(100);
 
-  // 4. TodoBar surfaces unknown status explicitly and stops stale spinner when turn goes idle.
+  // 4. TodoBar renders circular progress donut, surfaces unknown status explicitly, hides active title when expanded, shimmers while in-flight, and stops stale spinner when turn goes idle.
   const todoBar = page.locator("[data-todo-bar]");
+  await expect(todoBar.locator("[data-todo-progress-ring]")).toBeVisible();
+  const activeCollapsed = todoBar.locator("[data-todo-bar-active]");
+  await expect(activeCollapsed).toBeVisible();
+  await expect(activeCollapsed).toHaveClass(/\bis-shimmer\b/);
+
   await todoBar.locator("[data-todo-bar-toggle]").click();
+  await expect(todoBar.locator("[data-todo-bar-active]")).toHaveCount(0);
   const weirdItem = todoBar.locator('[data-todo-item="td-weird"]');
   await expect(weirdItem).toHaveAttribute("data-todo-status", "unknown");
   await expect(
@@ -400,7 +406,7 @@ test("H5: ResizeObserver scroll-pinning, jump-pill threshold, history prepend st
   const liveTodo = todoBar.locator('[data-todo-item="td-live"]');
   await expect(liveTodo.locator("svg.spin")).toHaveCount(1);
 
-  // Finish the turn and mark session idle -> spinner stops!
+  // Finish the turn and mark session idle -> spinner and shimmer stop!
   mock.emit({
     type: "session_turn_delta",
     session_key: "local:h5",
@@ -413,6 +419,8 @@ test("H5: ResizeObserver scroll-pinning, jump-pill threshold, history prepend st
     sessions: [makeSummary(false)],
   });
   await expect(liveTodo.locator("svg.spin")).toHaveCount(0);
+  await todoBar.locator("[data-todo-bar-toggle]").click();
+  await expect(todoBar.locator("[data-todo-bar-active]")).not.toHaveClass(/\bis-shimmer\b/);
 });
 
 test("FR #3: Enter submit keeps composer focused with no transcript highlight border", async ({

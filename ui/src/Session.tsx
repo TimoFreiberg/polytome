@@ -443,6 +443,7 @@ export function SessionPane(p: {
                   <div class="chat-drop-card">Drop files or images to attach</div>
                 </div>
               </Show>
+              <div class="chat-stage">
               <OverviewPopover
                 open={overviewOpen()}
                 view={v()}
@@ -733,6 +734,7 @@ export function SessionPane(p: {
                   );
                 }}
               </Show>
+              </div>
               <Show when={v().interrogatives[0]}>
                 <SessionFooter
                   view={v()}

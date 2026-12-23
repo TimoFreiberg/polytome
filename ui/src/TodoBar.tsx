@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
-  ListTodo,
   LoaderCircle,
   PauseCircle,
   XCircle,
@@ -43,6 +42,45 @@ const STATUS_LABELS: Record<NormalizedTodoStatus, string> = {
   unknown: "Unknown status",
 };
 
+function TodoProgressRing(p: { pct: number; complete: boolean }) {
+  const r = 5.5;
+  const circ = 2 * Math.PI * r;
+  const dash = () => (Math.min(100, Math.max(0, p.pct)) / 100) * circ;
+  return (
+    <svg
+      class="todo-progress-ring"
+      classList={{ "is-complete": p.complete }}
+      viewBox="0 0 16 16"
+      width="14"
+      height="14"
+      aria-hidden="true"
+      data-todo-progress-ring
+    >
+      <circle
+        cx="8"
+        cy="8"
+        r={r}
+        fill="none"
+        stroke="currentColor"
+        stroke-opacity="0.24"
+        stroke-width="2"
+      />
+      <circle
+        class="todo-progress-ring-fill"
+        cx="8"
+        cy="8"
+        r={r}
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-dasharray={`${dash()} ${circ}`}
+        transform="rotate(-90 8 8)"
+      />
+    </svg>
+  );
+}
+
 export function TodoBar(p: { todos: TodoEntry[]; turnInFlight?: boolean }) {
   const [expanded, setExpanded] = createSignal(false);
   const items = createMemo(() =>
@@ -68,18 +106,20 @@ export function TodoBar(p: { todos: TodoEntry[]; turnInFlight?: boolean }) {
           aria-expanded={expanded()}
           onClick={() => setExpanded((prev) => !prev)}
         >
-          <Show when={completedCount() === totalCount()} fallback={<ListTodo class="todo-bar-icon" />}>
-            <CheckCircle2 class="todo-bar-icon todo-status-completed" />
-          </Show>
-          <span class="todo-progress-track" aria-hidden="true">
-            <span class="todo-progress-fill" style={{ width: `${progressPct()}%` }} />
-          </span>
+          <TodoProgressRing
+            pct={progressPct()}
+            complete={completedCount() === totalCount()}
+          />
           <span class="todo-bar-count mono" data-todo-bar-count>
             {completedCount()}/{totalCount()} steps
           </span>
-          <Show when={activeStep()}>
+          <Show when={!expanded() && activeStep()}>
             {(step) => (
-              <span class="todo-bar-active truncate" data-todo-bar-active>
+              <span
+                class="todo-bar-active truncate"
+                classList={{ "is-shimmer": !!p.turnInFlight }}
+                data-todo-bar-active
+              >
                 {step().title}
               </span>
             )}
