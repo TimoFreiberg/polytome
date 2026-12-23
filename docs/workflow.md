@@ -38,7 +38,6 @@ Run from the default checkout after each milestone group converges. Close the te
 ```sh
 set -e
 export CARGO_TARGET_DIR="$PWD/target"
-export PT_GUI_FEEDBACK=1
 pnpm --dir ui build
 cargo test --workspace --exclude pt-tauri
 cargo clippy --workspace --all-targets --features pt-wire/cli -- -D warnings

@@ -82,7 +82,7 @@ Share Polytoken's per-project `prompt_history` files safely (re-read + atomic te
 
 Select text or point at an object. Pointing opens a small comment editor at the target. Keep each comment paired with its own reference in the draft and outgoing prompt, even when collecting many comments. Add to prompt inserts an inline reference at the caret. Click to revisit, hover to preview the outgoing content, remove with a hover control or keyboard. Keep both source identity and a snapshot. Preserve the snapshot when an origin disappears. Serialize understandable plain text and supported attachments. No LLM-generated summaries.
 
-Support conversation passages, commands, tool results, jobs and output lines, subagent messages, files, source ranges, JJ hunks, isolated HTML artifact elements and text, images, and regions. Use the same gesture for GUI feedback in development builds. Allow multiple comments before sending. Keep agent-authored HTML isolated from application privileges. Support plugin surfaces and local artifacts.
+Support conversation passages, commands, tool results, jobs and output lines, subagent messages, files, source ranges, JJ hunks, isolated HTML artifact elements and text, images, and regions. Allow multiple comments before sending. Keep agent-authored HTML isolated from application privileges. Support plugin surfaces and local artifacts.
 
 ## Review
 

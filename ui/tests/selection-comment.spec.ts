@@ -49,7 +49,6 @@ async function setupMock(page: Page) {
           slash_commands: [],
           hosts: [],
           themes: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},

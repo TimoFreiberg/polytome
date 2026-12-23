@@ -285,7 +285,6 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
             archived_recent: [],
             slash_commands: [],
             hosts: [],
-            dev_ui_feedback_enabled: true,
           };
         } else if (req.type === "subscribe_session") {
           data = {
@@ -587,7 +586,6 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
             archived_recent: [],
             slash_commands: [],
             hosts: [],
-            dev_ui_feedback_enabled: true,
           };
         } else if (req.type === "subscribe_session") {
           data = {

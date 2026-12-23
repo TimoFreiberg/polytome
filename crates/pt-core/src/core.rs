@@ -25,7 +25,7 @@ use pt_bridge::{
     SessionHeaderState, SessionLifecycleState, SessionReloadPhase, SessionReloadStatus,
     SessionSearchEntry,
     SessionSearchEntryKind, SessionSummary, SessionViewSnapshot, ShowDesktopNotificationResponse,
-    SnapshotReplaceReason, SshHostConfig, SubmitGuiFeedbackResponse, TerminalListResponse,
+    SnapshotReplaceReason, SshHostConfig, TerminalListResponse,
     UndoArchiveSessionResponse, UnsubscribeSessionResponse, WaitingInterrogativeSummary,
     WarmCacheStatus,
 };
@@ -64,22 +64,6 @@ use crate::stream_hub::StreamHub;
 use crate::themes;
 use crate::watcher::{FsWatcherManager, WatcherError};
 
-fn default_dev_ui_feedback_enabled() -> bool {
-    if let Ok(value) = std::env::var("PT_GUI_FEEDBACK") {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return trimmed != "0" && !trimmed.eq_ignore_ascii_case("false");
-        }
-    }
-    if let Some(value) = option_env!("PT_GUI_FEEDBACK") {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
-            return trimmed != "0" && !trimmed.eq_ignore_ascii_case("false");
-        }
-    }
-    true
-}
-
 /// Payload passed to the host-registered native desktop notification handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopNotificationRequest {
@@ -98,7 +82,6 @@ pub type BadgeCountHandler = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 #[derive(Clone)]
 pub struct CoreOptions {
     pub app_mode: AppMode,
-    pub dev_ui_feedback_enabled: bool,
     pub state_dir_override: Option<PathBuf>,
     pub polytoken_data_dir_override: Option<PathBuf>,
     pub polytoken_config_dir_override: Option<PathBuf>,
@@ -113,7 +96,6 @@ impl std::fmt::Debug for CoreOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CoreOptions")
             .field("app_mode", &self.app_mode)
-            .field("dev_ui_feedback_enabled", &self.dev_ui_feedback_enabled)
             .field("state_dir_override", &self.state_dir_override)
             .field(
                 "polytoken_data_dir_override",
@@ -145,7 +127,6 @@ impl Default for CoreOptions {
     fn default() -> Self {
         Self {
             app_mode: AppMode::Desktop,
-            dev_ui_feedback_enabled: default_dev_ui_feedback_enabled(),
             state_dir_override: None,
             polytoken_data_dir_override: None,
             polytoken_config_dir_override: None,
@@ -534,7 +515,6 @@ impl Core {
             .unwrap_or(DEFAULT_QUEUED_RELOAD_TIMEOUT);
         let inner = Arc::new(Inner {
             app_mode: options.app_mode,
-            dev_ui_feedback_enabled: options.dev_ui_feedback_enabled,
             state_dir,
             polytoken_data_dir: data_dir,
             polytoken_config_dir: config_dir,
@@ -736,7 +716,6 @@ pub type ExternalLauncher = Arc<dyn Fn(&str, &[String]) -> Result<(), String> + 
 
 pub(crate) struct Inner {
     app_mode: AppMode,
-    dev_ui_feedback_enabled: bool,
     state_dir: PathBuf,
     polytoken_data_dir: PathBuf,
     polytoken_config_dir: Option<PathBuf>,
@@ -5096,48 +5075,6 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             }
             encode(SavedAckResponse { saved: true })
         }
-        BridgeRequest::SubmitGuiFeedback { text, context } => {
-            if !inner.dev_ui_feedback_enabled {
-                return Err(rpc_error(
-                    "forbidden",
-                    "GUI feedback mode is disabled in this build",
-                ));
-            }
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return Err(rpc_error("invalid_argument", "feedback text must not be empty"));
-            }
-            let target_path = std::env::var_os("PT_GUI_FEEDBACK_FILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    let msgboard = PathBuf::from(
-                        "/Users/timo/src/polytoken-gui/.workspaces/msgboard/USER_FEEDBACK.md",
-                    );
-                    if msgboard.parent().is_some_and(Path::is_dir) {
-                        msgboard
-                    } else {
-                        inner.state_dir.join("USER_FEEDBACK.md")
-                    }
-                });
-            if let Some(parent) = target_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| rpc_error("io_error", format!("create feedback dir: {e}")))?;
-            }
-            let ctx = context.as_deref().unwrap_or("gui");
-            let entry = format!("\n## Feedback · {} · {}\n\n{}\n", now_ms(), ctx, trimmed);
-            use std::io::Write as _;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&target_path)
-                .map_err(|e| rpc_error("io_error", format!("open feedback inbox: {e}")))?;
-            file.write_all(entry.as_bytes())
-                .map_err(|e| rpc_error("io_error", format!("write feedback inbox: {e}")))?;
-            let _ = file.sync_all();
-            encode(SubmitGuiFeedbackResponse {
-                saved_path: target_path.to_string_lossy().into_owned(),
-            })
-        }
         BridgeRequest::FsList { target, rel_path } => {
             let (fs, root) = resolve_fs_target(inner, &target).await?;
             encode(fs.list(&root, &rel_path).await.map_err(host_fs_error_to_rpc)?)
@@ -5495,7 +5432,6 @@ async fn build_bootstrap(inner: &Arc<Inner>) -> Result<BootstrapSnapshot, RpcErr
     let polytoken_binary_version = polytoken_binary_version(&inner.polytoken_bin).await;
     Ok(BootstrapSnapshot {
         app_mode: inner.app_mode,
-        dev_ui_feedback_enabled: inner.dev_ui_feedback_enabled,
         polytoken_binary_version,
         hosts,
         sessions,

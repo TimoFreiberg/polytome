@@ -76,7 +76,6 @@ function makeBootstrap(opts: {
 } = {}) {
   return {
     app_mode: "headless_dev",
-    dev_ui_feedback_enabled: false,
     polytoken_binary_version: "0.10.4",
     hosts: opts.hosts ?? [
       {

@@ -4,8 +4,6 @@ From ui/ run `pnpm install --frozen-lockfile`, then `pnpm build` for type checks
 
 Run `pnpm exec playwright install webkit` once. The browser suite uses installed Chrome and the Playwright WebKit build. Run `pnpm test`. Desktop and headless hosts consume dist/.
 
-Set PT_GUI_FEEDBACK=1 before building to add source labels to rendered JSX controls. The dev server always includes them. Interactive app annotation additionally requires the host's dev_ui_feedback_enabled flag.
-
 After building pt-headless-host and ui/dist, set PT_HOST to the absolute path of the host executable for the Playwright host suite. Each host runs with fresh temporary state and data roots. Launch manually from the repository root with:
 
     cargo run -p pt-headless-host -- --state-dir /path/to/isolated-state --data-dir /path/to/isolated-data

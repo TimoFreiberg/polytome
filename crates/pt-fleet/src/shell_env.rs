@@ -1026,7 +1026,7 @@ mod tests {
             "POLYTOKEN_DATA_PATH",
             "POLYTOKEN_DATA_DIR",
             "POLYTOKEN_CONFIG_PATH",
-            "PT_GUI_FEEDBACK",
+            "PT_HOST",
             "TMPDIR",
             "SHELL",
             "ZDOTDIR",

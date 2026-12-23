@@ -568,7 +568,6 @@ test("FR #6 & FR #7: no cwd dropdown, PTY closed frame disposes and closes tab, 
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -703,7 +702,6 @@ test("FR #7: terminal startup error still displays error notice without closing 
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -830,7 +828,6 @@ test("Terminal EOF ownership: collapse, session switch, repeated EOF, late EOF a
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -1051,7 +1048,6 @@ test("Terminal EOF reconciliation: missed exit on reload/reconnect closes persis
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},
@@ -1200,7 +1196,6 @@ test("Terminal attach disconnect: transient bridge disconnect during terminal_at
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},
@@ -1377,7 +1372,6 @@ test("Terminal attach Retry: transient attach error while connected retries reat
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},
@@ -1506,7 +1500,6 @@ test("Terminal pinned reattach ID: if original PTY exits while another PTY is al
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},

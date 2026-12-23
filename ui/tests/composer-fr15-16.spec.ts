@@ -135,7 +135,6 @@ async function setupComposerMock(page: Page) {
             { canonical: "/goal", aliases: [], description: "Set session goal" },
           ],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         };
       } else if (req.type === "subscribe_session") {
         data = makeSnapshot(String(req.session_key));

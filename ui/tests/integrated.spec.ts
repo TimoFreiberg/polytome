@@ -291,24 +291,6 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await artifactChip.locator("button").first().click();
     await expect(artifactPane).toHaveClass(/target/, { timeout: 3000 });
 
-    // 4. Point and comment on a GUI element captures data-pt-source + bbox.
-    await page.evaluate(() => window.dispatchEvent(new Event("pt-point")));
-    await page
-      .getByRole("button", { name: "New session", exact: true })
-      .click();
-    await expect(page.getByLabel("Reference comment")).toBeVisible();
-    await page.getByLabel("Reference comment").fill("Change the inset");
-    await page.getByRole("button", { name: "Add to draft", exact: true }).click();
-    const guiChip = page
-      .locator(".chip")
-      .filter({ hasText: "Change the inset" });
-    await expect(guiChip).toBeVisible();
-    await guiChip.locator("button").first().hover();
-    await expect(preview).toContainText(/Shell\.tsx:\d+/);
-    const previewText = await preview.innerText();
-    expect(previewText).toMatch(/\d+,\d+,\d+,\d+/);
-    await expect(page.locator(".chip")).toHaveCount(2);
-
     // Screenshot 01: conversation split beside the artifact (JJ tab closed).
     await page.locator('[data-tab-close="jj"]').click();
     await expect(page.locator(".rs-tab")).toHaveCount(1);
@@ -398,17 +380,6 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     expect(bgToken).toBe("#191724");
     await appearance.getByTitle("Close").click();
     await expect(appearance).toHaveCount(0);
-
-    // Dev UI pointing on sidebar chrome produces a data-pt-source reference chip.
-    await page.evaluate(() => window.dispatchEvent(new Event("pt-point")));
-    await page.locator(".sidebar .session").first().click();
-    await page.getByLabel("Reference comment").fill("polish sidebar row");
-    await page.getByRole("button", { name: "Add to draft" }).click();
-    const lastChip = page.locator("[data-composer] .chip").last();
-    await expect(lastChip).toContainText("polish sidebar row");
-    await lastChip.locator("button").first().hover();
-    await expect(page.locator("pre.preview")).toContainText("Shell.tsx:");
-    await lastChip.locator('button[title="Remove reference"]').click();
 
     expect(pageErrors).toEqual([]);
   } finally {

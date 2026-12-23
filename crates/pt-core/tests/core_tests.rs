@@ -38,7 +38,6 @@ impl Drop for TempDir {
 fn core_options(state_dir: &Path, data_dir: &Path) -> CoreOptions {
     CoreOptions {
         app_mode: AppMode::Desktop,
-        dev_ui_feedback_enabled: true,
         state_dir_override: Some(state_dir.to_path_buf()),
         polytoken_data_dir_override: Some(data_dir.to_path_buf()),
         polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
@@ -157,7 +156,6 @@ async fn bootstrap_streaming_and_durable_client_store() {
         .expect("create core");
     let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
     assert_eq!(boot["app_mode"], "desktop");
-    assert_eq!(boot["dev_ui_feedback_enabled"], true);
     assert_eq!(
         boot["polytoken_binary_version"],
         pt_wire::TARGET_POLYTOKEN_VERSION
@@ -1988,16 +1986,6 @@ async fn durable_archive_membership_across_restart_historical_search_and_externa
 
     drop(core3);
     relaunched.shutdown().await;
-}
-
-#[test]
-fn default_core_options_enables_ui_feedback_by_default() {
-    if std::env::var("PT_GUI_FEEDBACK")
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true)
-    {
-        assert!(CoreOptions::default().dev_ui_feedback_enabled);
-    }
 }
 
 #[tokio::test]

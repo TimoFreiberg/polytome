@@ -149,7 +149,6 @@ async function setupReloadHarness(page: Page) {
         case "get_bootstrap":
           replyOk({
             app_mode: "desktop",
-            dev_ui_feedback_enabled: true,
             polytoken_binary_version: "0.10.4",
             sessions: [
               makeSessionSummary("sess-a", "Session Alpha"),

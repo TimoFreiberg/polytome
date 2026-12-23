@@ -335,7 +335,6 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
             slash_commands: [],
             hosts: [],
             themes: [],
-            dev_ui_feedback_enabled: false,
             client_store: {
               prompt_drafts: {},
               interview_drafts: {},

@@ -28,7 +28,6 @@ export interface ConfigWatcherStatus {
 
 export interface BootstrapSnapshot {
   app_mode: "desktop" | "headless_dev";
-  dev_ui_feedback_enabled: boolean;
   polytoken_binary_version: string;
   hosts: HostSummary[];
   sessions: SessionSummary[];
@@ -964,11 +963,6 @@ export type BridgeRequest =
   | {
       type: "save_preferences";
       preferences: Partial<ClientStoreSnapshot["preferences"]>;
-    }
-  | {
-      type: "submit_gui_feedback";
-      text: string;
-      context?: string | null;
     }
   | {
       type: "fs_list";

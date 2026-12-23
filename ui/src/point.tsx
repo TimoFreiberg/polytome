@@ -74,29 +74,21 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   }
   function element(t: EventTarget | null, allowInteractive = false) {
     if (!(t instanceof HTMLElement || t instanceof SVGElement)) return;
-    if (allowInteractive) {
-      if (t.closest(".pin,[data-point]")) return;
-      return (
-        t.closest<HTMLElement>(
-          'button,a,[role="button"],[role="option"],[role="radio"],summary,.foot-pill,.pop-item,[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3,.bar,.session,.right-sidebar,.sidebar,.thread,.modal,.foot-pop',
-        ) ?? (t instanceof HTMLElement ? t : t.parentElement) ?? undefined
-      );
-    }
     if (
       t.closest(
-        ".pin,.compose,.overlay,[data-point],[data-ui-control],[data-find-bar],[data-jump-latest],input,textarea,[contenteditable]",
+        ".pin,.compose,.overlay,[data-ui-control],[data-find-bar],[data-jump-latest],input,textarea,[contenteditable]",
       )
     )
       return;
-    return (
-      t.closest<HTMLElement>(
-        "[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3",
-      ) ??
-      (p.client.boot.dev_ui_feedback_enabled
-        ? t.closest<HTMLElement>(
-            "button,.bar,.session,.right-sidebar,.sidebar,.thread",
-          )
-        : null)
+    if (allowInteractive) {
+      return (
+        t.closest<HTMLElement>(
+          "summary,[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3",
+        ) ?? undefined
+      );
+    }
+    return t.closest<HTMLElement>(
+      "[data-origin],.markdown p,.markdown li,pre,td,h1,h2,h3",
     );
   }
   function computeSubpath(
@@ -120,8 +112,6 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   function inspect(el: HTMLElement, text?: string): Reference {
     const parent = el.closest<HTMLElement>("[data-origin]"),
       pane = el.closest<HTMLElement>("[data-pane]")?.dataset.pane || "chat";
-    const ui = !parent && p.client.boot.dev_ui_feedback_enabled;
-    const rect = el.getBoundingClientRect();
     return {
       uid: crypto.randomUUID(),
       title: parent?.dataset.origin || el.title || el.tagName.toLowerCase(),
@@ -131,17 +121,6 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
       anchor: parent?.dataset.origin,
       subpath: computeSubpath(parent, el),
       inActivity: !!el.closest(".activity"),
-      selector: ui
-        ? [
-            el.dataset.ptSource,
-            el.tagName.toLowerCase() +
-              "." +
-              [...el.classList].filter((x) => x !== "target").join("."),
-            [rect.x, rect.y, rect.width, rect.height].map(Math.round).join(","),
-          ]
-            .filter(Boolean)
-            .join(" · ")
-        : undefined,
       note: "",
     };
   }
@@ -228,12 +207,12 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   }
   function blockPointerWhilePointing(e: Event) {
     if (!enabled() && !hit()?.editing) return;
-    if ((e.target as Element | null)?.closest(".pin,[data-point]")) return;
+    if ((e.target as Element | null)?.closest(".pin")) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   }
   function click(e: MouseEvent) {
-    if ((e.target as Element | null)?.closest(".pin,[data-point]")) return;
+    if ((e.target as Element | null)?.closest(".pin")) return;
     if (hit()?.editing) {
       e.stopImmediatePropagation();
       e.preventDefault();
@@ -251,7 +230,7 @@ export function Point(p: { client: Live; insert: (r: Reference) => void }) {
   function dismissOnOutsideMouseDown(e: MouseEvent) {
     const h = hit();
     if (!h || h.editing || enabled()) return;
-    if ((e.target as Element | null)?.closest(".pin,[data-point]")) return;
+    if ((e.target as Element | null)?.closest(".pin")) return;
     cancelPendingSelect();
     set();
   }

@@ -469,7 +469,6 @@ test("N1 regression: failed fetchHistory surfaces inspectable error notice while
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -596,7 +595,6 @@ test("N1 regression: delayed historical sessions preserve explicitly selected ac
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -711,7 +709,6 @@ test("N1 regression: ArrowDown after programmatic focus on a result button retur
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -818,7 +815,6 @@ test("N1 regression: hovering another action after programmatic focus on a resul
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -957,7 +953,6 @@ async function setupN2Mock(
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -1172,7 +1167,6 @@ test("REQ-126 regression: 40 search schema warnings stay bounded so input and re
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -1327,7 +1321,6 @@ test("REQ-126 regression: jumpToSearchHit matches host-qualified local session_k
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         subscribedKeys.push(req.session_key);
@@ -1460,7 +1453,6 @@ test("REQ-129 regression: single long search warning provides Show details toggl
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -1708,7 +1700,6 @@ test("REQ-132 regression: combined bounded palette diagnostics keep results and 
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -1854,7 +1845,6 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -2100,7 +2090,6 @@ test("H6: CommandPalette shows Searching… while FTS5 search is in flight and h
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -2265,7 +2254,6 @@ test("H6: Escape cancels shortcut recording without closing Shortcuts modal and 
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -2366,7 +2354,6 @@ test("H6: keyboard session navigation scrolls active sidebar row into view", asy
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -2489,7 +2476,6 @@ test("H6: palette shows [data-palette-searching] alongside matching local sessio
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {
@@ -2575,7 +2561,6 @@ test("H6: [data-palette-searching] stays visible outside overflowing 20-match lo
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {

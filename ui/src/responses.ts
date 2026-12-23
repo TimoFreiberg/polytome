@@ -401,7 +401,6 @@ export interface BridgeResponseMap {
   submit_feedback_report: { submitted: true };
   put_client_store_entry: { saved: true };
   save_preferences: { saved: true };
-  submit_gui_feedback: { saved_path: string };
   fs_list: FsListResponse;
   fs_read: FsReadResponse;
   fs_write: FsWriteResponse;

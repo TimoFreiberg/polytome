@@ -84,7 +84,6 @@ async function setupMockBridge(
           archived_recent: opts.archivedRecent ?? [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: false,
         };
       } else if (req.type === "subscribe_session") {
         data = {

@@ -149,7 +149,6 @@ impl ConfigWatcherStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BootstrapSnapshot {
     pub app_mode: AppMode,
-    pub dev_ui_feedback_enabled: bool,
     pub polytoken_binary_version: String,
     pub hosts: Vec<HostSummary>,
     pub sessions: Vec<SessionSummary>,
@@ -1729,11 +1728,6 @@ pub enum BridgeRequest {
     SavePreferences {
         preferences: PartialClientPreferences,
     },
-    SubmitGuiFeedback {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        context: Option<String>,
-    },
     FsList {
         #[serde(flatten)]
         target: FsTarget,
@@ -2422,11 +2416,6 @@ pub struct SubmitFeedbackReportResponse {
 pub struct SavedAckResponse {
     #[serde(default = "bool_true")]
     pub saved: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitGuiFeedbackResponse {
-    pub saved_path: String,
 }
 
 // ============================================================================

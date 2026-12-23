@@ -81,7 +81,6 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
           slash_commands: [],
           hosts: [],
           themes: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},
@@ -534,7 +533,6 @@ test("FR 7–10 Search: RightSidebar seeds CommandPalette with trimmed one-time 
           slash_commands: [],
           hosts: [],
           themes: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},
@@ -707,7 +705,6 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
           slash_commands: [],
           hosts: [],
           themes: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},
@@ -861,7 +858,6 @@ test("OverviewPopover & Workbench: preserves significant leading/trailing filena
           slash_commands: [],
           hosts: [],
           themes: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},
@@ -1010,7 +1006,6 @@ test("OverviewPopover layout: long external paths and flag modes remain unclippe
           slash_commands: [],
           hosts: [],
           themes: [],
-          dev_ui_feedback_enabled: false,
           client_store: {
             prompt_drafts: {},
             interview_drafts: {},

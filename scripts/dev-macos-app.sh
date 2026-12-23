@@ -3,7 +3,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-FEEDBACK_FLAG="${PT_GUI_FEEDBACK:-1}"
 
 VITE_PID=""
 cleanup() {
@@ -22,8 +21,8 @@ if (command -v lsof >/dev/null 2>&1 && lsof -nP -iTCP:5173 -sTCP:LISTEN >/dev/nu
   exit 1
 fi
 
-echo "==> Starting owned Vite dev server for $ROOT on http://127.0.0.1:5173 (PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
-PT_GUI_FEEDBACK="$FEEDBACK_FLAG" pnpm --dir "$ROOT/ui" dev --port 5173 --strictPort &
+echo "==> Starting owned Vite dev server for $ROOT on http://127.0.0.1:5173..."
+pnpm --dir "$ROOT/ui" dev --port 5173 --strictPort &
 VITE_PID=$!
 
 READY=0
@@ -52,9 +51,8 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-echo "==> Launching Tauri app in dev HMR mode (PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
+echo "==> Launching Tauri app in dev HMR mode..."
 cd "$ROOT"
-PT_GUI_FEEDBACK="$FEEDBACK_FLAG" \
-  TAURI_CONFIG="$(cat "$ROOT/crates/pt-tauri/tauri.dev.json")" \
+TAURI_CONFIG="$(cat "$ROOT/crates/pt-tauri/tauri.dev.json")" \
   CARGO_TARGET_DIR="$TARGET_DIR" \
   cargo run --manifest-path "$ROOT/Cargo.toml" -p pt-tauri --no-default-features

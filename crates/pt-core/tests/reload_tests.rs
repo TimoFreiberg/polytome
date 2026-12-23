@@ -39,7 +39,6 @@ impl Drop for TempDir {
 fn core_options(state_dir: &Path, data_dir: &Path) -> CoreOptions {
     CoreOptions {
         app_mode: AppMode::Desktop,
-        dev_ui_feedback_enabled: true,
         state_dir_override: Some(state_dir.to_path_buf()),
         polytoken_data_dir_override: Some(data_dir.to_path_buf()),
         polytoken_bin_override: Some(PathBuf::from("/nonexistent/polytoken")),
@@ -468,7 +467,6 @@ mod auto_reload_tests {
     ) -> CoreOptions {
         CoreOptions {
             app_mode: AppMode::Desktop,
-            dev_ui_feedback_enabled: true,
             state_dir_override: Some(state_dir.to_path_buf()),
             polytoken_data_dir_override: Some(data_dir.to_path_buf()),
             polytoken_config_dir_override: config_dir.map(Path::to_path_buf),

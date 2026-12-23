@@ -64,7 +64,6 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         if (req.type === "get_bootstrap") {
           reply({
             app_mode: "headless_dev",
-            dev_ui_feedback_enabled: false,
             polytoken_binary_version: "0.10.4",
             hosts: [
               {
@@ -199,7 +198,6 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         if (req.type === "get_bootstrap") {
           reply({
             app_mode: "headless_dev",
-            dev_ui_feedback_enabled: false,
             polytoken_binary_version: "0.10.4",
             hosts: [
               {
@@ -285,7 +283,6 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         if (req.type === "get_bootstrap") {
           reply({
             app_mode: "headless_dev",
-            dev_ui_feedback_enabled: false,
             polytoken_binary_version: "0.10.4",
             hosts: [
               {
@@ -493,7 +490,6 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         if (req.type === "get_bootstrap") {
           reply({
             app_mode: "headless_dev",
-            dev_ui_feedback_enabled: false,
             polytoken_binary_version: "0.10.4",
             hosts: [
               {
@@ -822,7 +818,6 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         if (req.type === "get_bootstrap") {
           reply({
             app_mode: "headless_dev",
-            dev_ui_feedback_enabled: false,
             polytoken_binary_version: "0.10.4",
             hosts: [
               {

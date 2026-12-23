@@ -69,7 +69,6 @@ async function host(page: Page, questions = false) {
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         };
       if (req.type === "subscribe_session")
         data = {
@@ -187,26 +186,6 @@ test("live stream collapses at completion and surfaces diagnostics", async ({
   });
   await expect(p.getByText("Unhandled wire message / field")).toBeVisible();
 });
-test("developer annotation pairs two comments with source and content", async ({
-  page: p,
-}) => {
-  const { requests } = await host(p);
-  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
-  await p.getByRole("button", { name: "New session" }).click();
-  await p.getByLabel("Reference comment").fill("Change the inset");
-  await p.getByRole("button", { name: "Add to draft", exact: true }).click();
-  await p.evaluate(() => window.dispatchEvent(new Event("pt-point")));
-  await p.locator(".operator").click();
-  await p.getByLabel("Reference comment").fill("Keep this aligned");
-  await p.getByRole("button", { name: "Add to draft", exact: true }).click();
-  await expect(p.locator(".chip")).toHaveCount(2);
-  await p.getByTitle("Send", { exact: true }).click();
-  await expect
-    .poll(() => String(requests.find((x) => x.type === "send_prompt")?.text))
-    .toMatch(
-      /Shell.tsx:\d+[\s\S]*Change the inset[\s\S]*What changed[\s\S]*Keep this aligned/,
-    );
-});
 test("concurrent fleet updates preserve composer and avoid resubscription", async ({
   page: p,
 }) => {
@@ -249,7 +228,6 @@ test("accepted prompt clears persisted draft after leaving session while preserv
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         };
       if (req.type === "subscribe_session")
         data = { ...view, session_key: req.session_key };
@@ -322,7 +300,6 @@ test("job stream switch, refresh, and annotation bind strictly to displayed stre
             },
           ],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         };
       if (req.type === "subscribe_session")
         data = {
@@ -382,107 +359,6 @@ test("job stream switch, refresh, and annotation bind strictly to displayed stre
   expect(sent.text).toContain("[Job a1 stderr L1]");
   expect(sent.text).toContain("> OUTPUT-stderr-v1");
   expect(sent.text).not.toContain("stdout");
-});
-test("gui feedback button, hotkey, and slash command preserve multiline annotations, guard images, and handle errors/edits", async ({
-  page: p,
-}) => {
-  const feedbackCalls: Array<{ text: string; context?: string }> = [];
-  let failFeedback = false;
-  let feedbackDelayMs = 0;
-  p.on("pageerror", (err) => {
-    throw err;
-  });
-  await p.routeWebSocket("**/api/bridge*", (ws) => {
-    ws.onMessage(async (m) => {
-      const { req, id } = JSON.parse(String(m));
-      let data: unknown = { applied: true, saved: true };
-      if (req.type === "get_bootstrap")
-        data = {
-          sessions: [session],
-          archived_recent: [],
-          slash_commands: [],
-          hosts: [],
-          dev_ui_feedback_enabled: true,
-        };
-      if (req.type === "subscribe_session") data = view;
-      if (req.type === "submit_gui_feedback") {
-        if (feedbackDelayMs > 0)
-          await new Promise((r) => setTimeout(r, feedbackDelayMs));
-        if (failFeedback) {
-          ws.send(
-            JSON.stringify({
-              id,
-              res: {
-                ok: false,
-                error: { code: "io_error", message: "disk full" },
-              },
-            }),
-          );
-          return;
-        }
-        feedbackCalls.push({ text: req.text, context: req.context });
-        data = { saved_path: "/tmp/test-feedback.md" };
-      }
-      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
-    });
-  });
-  await p.goto("/?pt_token=test");
-  const edit = p.locator("[data-composer]");
-
-  // 1. Slash command preserves multiline annotation boundaries and code indentation.
-  const multiline =
-    "/gui-feedback [Shell.tsx:12]\n> sidebar row\n  keep 2-space indent\n\n[Composer.tsx:88]\n> button";
-  await edit.fill(multiline);
-  await p.getByTitle("Send", { exact: true }).click();
-  expect(feedbackCalls.length).toBe(1);
-  expect(feedbackCalls[0].text).toBe(
-    "[Shell.tsx:12]\n> sidebar row\n  keep 2-space indent\n\n[Composer.tsx:88]\n> button",
-  );
-  await expect(edit).toHaveText("");
-
-  // 2. Attached image rejects feedback write and preserves both draft text and image.
-  const png1x1 = Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-    "base64",
-  );
-  await p.locator('input[type="file"]').setInputFiles({
-    name: "shot.png",
-    mimeType: "image/png",
-    buffer: png1x1,
-  });
-  await edit.fill("Note with screenshot");
-  await edit.focus();
-  await p.keyboard.press("Meta+Shift+Enter");
-  expect(feedbackCalls.length).toBe(1);
-  await expect(p.locator(".notice")).toContainText("Remove attached images");
-  await expect(edit).toHaveText("Note with screenshot");
-  await expect(p.getByTitle("Remove image")).toHaveCount(1);
-  await p.getByTitle("Remove image").click();
-
-  // 3. Failed write keeps draft intact; recovery via hotkey succeeds.
-  failFeedback = true;
-  await edit.focus();
-  await p.keyboard.press("Meta+Shift+Enter");
-  await expect(p.locator(".notice")).toContainText("disk full");
-  await expect(edit).toHaveText("Note with screenshot");
-
-  failFeedback = false;
-  await edit.focus();
-  await p.keyboard.press("Meta+Shift+Enter");
-  await expect(edit).toHaveText("");
-  expect(feedbackCalls.length).toBe(2);
-  expect(feedbackCalls[1].text).toBe("Note with screenshot");
-
-  // 4. Editing a newer draft while feedback write is in flight preserves the newer draft.
-  feedbackDelayMs = 450;
-  await edit.fill("Batch one");
-  await edit.focus();
-  await p.keyboard.press("Meta+Shift+Enter");
-  await edit.fill("Batch two still typing");
-  await p.waitForTimeout(600);
-  expect(feedbackCalls.length).toBe(3);
-  expect(feedbackCalls[2].text).toBe("Batch one");
-  await expect(edit).toHaveText("Batch two still typing");
 });
 
 test("system_notice markers fold into turn summary with readable body and persist expansion across snapshot replace", async ({
@@ -1904,7 +1780,6 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -2207,7 +2082,6 @@ test("REQ-008 composer @file & /slash completion, visual-line history, Back/Forw
             },
           ],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -2485,7 +2359,6 @@ test("REQ-009 Cmd+F fixes (refresh stability, Istanbul Unicode, inline Markdown)
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -2658,7 +2531,6 @@ test("REQ-009 lazy new session (Opt+N & group +), Cmd+P project picker, destinat
               connection_state: "connected",
             },
           ],
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -2968,7 +2840,6 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
           slash_commands: [],
           hosts: [],
           client_store: { prompt_drafts: mirroredStore },
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -3568,7 +3439,6 @@ test("REQ-010 sidebar draft badge, notifications, double-click rename, project c
               connection_state: "connected",
             },
           ],
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -4024,7 +3894,6 @@ test("REQ-012: delayed first-send ack, explicit effort/title on create, and send
           slash_commands: [{ canonical: "/model", aliases: [] }],
           hosts: [],
           client_store: { prompt_drafts: mirroredDrafts },
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -4728,7 +4597,6 @@ test("REQ-014: rejected first prompt preserved alongside second draft and partia
           slash_commands: [],
           hosts: [],
           client_store: { prompt_drafts: mirroredDrafts },
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -5462,7 +5330,6 @@ test("REQ-024: point-and-comment hotkey intercepts buttons inside open popups, a
           archived_recent: [],
           slash_commands: [],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         });
         return;
       }

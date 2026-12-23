@@ -98,7 +98,6 @@ async function setupDialogHarness(
       slash_commands: [
         { canonical: "/clear", aliases: [], description: "Clear working context" },
         { canonical: "/feedback", aliases: [], description: "Send feedback to Polytoken" },
-        { canonical: "/gui-feedback", aliases: [], description: "Send GUI feedback" },
       ],
     },
     has_older_history: false,
@@ -152,10 +151,8 @@ async function setupDialogHarness(
           slash_commands: [
             { canonical: "/clear", aliases: [], description: "Clear working context" },
             { canonical: "/feedback", aliases: [], description: "Send feedback to Polytoken" },
-            { canonical: "/gui-feedback", aliases: [], description: "Send GUI feedback" },
           ],
           hosts: [],
-          dev_ui_feedback_enabled: true,
         });
         return;
       }
@@ -165,10 +162,6 @@ async function setupDialogHarness(
       }
       if (req.type === "submit_feedback_report") {
         respondOk({ submitted: true });
-        return;
-      }
-      if (req.type === "submit_gui_feedback") {
-        respondOk({ saved_path: "/tmp/gui-feedback/note.md" });
         return;
       }
       respondOk({ applied: true });
@@ -577,27 +570,4 @@ test("global shortcuts are suppressed while composer dialog is open", async ({
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(composer).toBeFocused();
-});
-
-test("/gui-feedback path remains unchanged and bypasses the /feedback modal", async ({
-  page,
-}) => {
-  const h = await setupDialogHarness(page);
-  const composer = page.locator("[data-composer]");
-
-  await typeInComposer(page, "/gui-feedback Sidebar spacing looks tight");
-  await composer.press("Enter");
-
-  await expect(page.locator("[data-composer-dialog]")).toHaveCount(0);
-  expect(h.callsOf("submit_feedback_report")).toHaveLength(0);
-  expect(h.callsOf("submit_gui_feedback")).toHaveLength(1);
-  expect(h.callsOf("submit_gui_feedback")[0]).toMatchObject({
-    type: "submit_gui_feedback",
-    text: "Sidebar spacing looks tight",
-  });
-  await expect(composer).toHaveText("");
-  await expect(page.locator(".compose .notice")).toContainText(
-    "/tmp/gui-feedback/note.md",
-  );
-  expect(h.wasNativeDialogFired()).toBe(false);
 });

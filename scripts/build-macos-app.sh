@@ -12,20 +12,19 @@ elif [[ -n "${1:-}" ]]; then
   exit 1
 fi
 
-FEEDBACK_FLAG="${PT_GUI_FEEDBACK:-1}"
 if [[ "$FAST" -eq 1 ]]; then
-  echo "==> Building SolidJS frontend bundle (fast; PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
-  PT_GUI_FEEDBACK="$FEEDBACK_FLAG" pnpm --dir "$ROOT/ui" run build:fast
+  echo "==> Building SolidJS frontend bundle (fast)..."
+  pnpm --dir "$ROOT/ui" run build:fast
 
-  echo "==> Building fast-app Rust binary (pt-tauri; PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
-  PT_GUI_FEEDBACK="$FEEDBACK_FLAG" CARGO_TARGET_DIR="$TARGET_DIR" cargo build --profile fast-app -p pt-tauri
+  echo "==> Building fast-app Rust binary (pt-tauri)..."
+  CARGO_TARGET_DIR="$TARGET_DIR" cargo build --profile fast-app -p pt-tauri
   TAURI_BIN="$TARGET_DIR/fast-app/pt-tauri"
 else
-  echo "==> Building SolidJS frontend bundle (PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
-  PT_GUI_FEEDBACK="$FEEDBACK_FLAG" pnpm --dir "$ROOT/ui" build
+  echo "==> Building SolidJS frontend bundle..."
+  pnpm --dir "$ROOT/ui" build
 
-  echo "==> Building release Rust binary (pt-tauri; PT_GUI_FEEDBACK=$FEEDBACK_FLAG)..."
-  PT_GUI_FEEDBACK="$FEEDBACK_FLAG" CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p pt-tauri
+  echo "==> Building release Rust binary (pt-tauri)..."
+  CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p pt-tauri
   TAURI_BIN="$TARGET_DIR/release/pt-tauri"
 fi
 

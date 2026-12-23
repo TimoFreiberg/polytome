@@ -4,7 +4,7 @@
   "identifier": "dev.timo.polytoken-gui",
   "build": {
     "frontendDist": "../../ui/dist",
-    "beforeBuildCommand": "PT_GUI_FEEDBACK=1 pnpm --dir ../../ui build"
+    "beforeBuildCommand": "pnpm --dir ../../ui build"
   },
   "app": {
     "windows": [{

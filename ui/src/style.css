@@ -2207,10 +2207,6 @@ article img {
 .notice button {
   float: right;
 }
-.pointing [data-point] {
-  color: var(--gold);
-  background: var(--active);
-}
 .stopped-banner {
   display: flex;
   align-items: center;

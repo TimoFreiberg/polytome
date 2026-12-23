@@ -2648,36 +2648,10 @@ export function Composer(p: {
     }
     dismissSuggestions();
   }
-  async function deliverGuiFeedback(rawBody: string): Promise<boolean> {
-    if (!p.client.boot.dev_ui_feedback_enabled) {
-      throw Error("GUI feedback mode is disabled in this build.");
-    }
-    if (images().length > 0) {
-      info(
-        "Remove attached images before sending UI feedback, or send as a session prompt.",
-      );
-      return false;
-    }
-    const preserved = rawBody.replace(/^\n+|\s+$/g, "");
-    if (!preserved) {
-      info(
-        `Point at UI elements (${pretty(binding("annotate"))}) or type notes first, then press ⌘⇧↵.`,
-      );
-      return false;
-    }
-    const saved = await call({
-      type: "submit_gui_feedback",
-      text: preserved,
-      context: id + " (" + (p.view.header.title || "session") + ")",
-    });
-    info("Sent to GUI builder inbox · " + saved.saved_path);
-    return true;
-  }
   async function command(rawText: string) {
     const trimmed = rawText.trim(),
       [raw, ...words] = trimmed.split(/\s+/),
       arg = words.join(" "),
-      rawBody = rawText.replace(/^\s*\S+[ \t]*\n?/, ""),
       cmd =
         p.client.boot.slash_commands.find(
           (s) => s.canonical === raw || s.aliases.includes(raw),
@@ -2703,7 +2677,6 @@ export function Composer(p: {
           "/theme",
           "/quit",
           "/inputdebug",
-          "/gui-feedback",
           "/facet",
           "/model",
         ].includes(cmd)
@@ -2872,8 +2845,6 @@ export function Composer(p: {
       case "/rewind":
         info("Use Rewind on the prompt to return to.");
         break;
-      case "/gui-feedback":
-        return await deliverGuiFeedback(rawBody);
       default:
         throw Error("Unsupported command " + raw);
     }
@@ -2961,31 +2932,6 @@ export function Composer(p: {
       setDialogError(
         err instanceof Error && err.message ? err.message : String(err),
       );
-    }
-  }
-  async function sendGuiFeedback() {
-    if (sending() || activeDialog() || !p.client.boot.dev_ui_feedback_enabled)
-      return;
-    resetReverseSearchState();
-    syncContent();
-    const raw = content();
-    const draft = crypto.randomUUID();
-    recordDraftSubmission(id, draft);
-    wait(true);
-    info("");
-    try {
-      if (!(await deliverGuiFeedback(raw))) {
-        cancelDraftSubmission(id, draft);
-        return;
-      }
-      historyIdx = -1;
-      stashedDraft = null;
-      reconcileAcceptedDraft(id, draft, writeDraftStore);
-    } catch (e) {
-      cancelDraftSubmission(id, draft);
-      info(String(e));
-    } finally {
-      wait(false);
     }
   }
   async function send() {
@@ -3093,7 +3039,7 @@ export function Composer(p: {
           );
         }
       }
-      if (text && !/^\/gui-feedback(?:\s|$)/.test(text)) {
+      if (text) {
         const prevHist =
           targetHistKey === histKey
             ? localSent()
@@ -3911,16 +3857,6 @@ export function Composer(p: {
                 return;
               }
             }
-          }
-          if (
-            e.key === "Enter" &&
-            (e.metaKey || e.ctrlKey) &&
-            e.shiftKey &&
-            p.client.boot.dev_ui_feedback_enabled
-          ) {
-            e.preventDefault();
-            if (!e.repeat) void sendGuiFeedback();
-            return;
           }
           if (e.key === "Enter" && !e.shiftKey && e.target === el) {
             e.preventDefault();
