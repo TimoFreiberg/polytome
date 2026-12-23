@@ -203,6 +203,7 @@ function row(x: SessionSummary, v?: SessionViewSnapshot): Session {
     host: x.remote_host_label || x.host_id.replace(/^ssh:/, "") || "local",
     hostId: x.host_id,
     running: x.lifecycle === "live",
+    disconnected: x.lifecycle === "disconnected",
     starred: !!x.starred,
     waiting: !!x.activity?.waiting_interrogative,
     risk: x.archive_risk?.at_risk_items,

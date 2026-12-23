@@ -10,7 +10,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import { TooltipHost } from "./Tooltip";
-import { hasOpenModal } from "./Modal";
+import { Modal, hasOpenModal } from "./Modal";
 import {
   Archive,
   FolderPlus,
@@ -24,21 +24,19 @@ import {
   Maximize2,
   ArrowLeft,
   ArrowRight,
-  ChevronRight,
-  ChevronDown,
+  Ellipsis,
+  WifiOff,
+  RotateCw,
   LoaderCircle,
   CircleHelp,
   CircleAlert,
-  Keyboard,
-  Palette,
+  Settings,
   Plus,
   Zap,
   X,
   ArchiveRestore,
   Copy,
   Pin,
-  Star,
-  Server,
   SlidersHorizontal,
   ListFilter,
   Bell,
@@ -146,6 +144,12 @@ type ThemeOption = {
 const fallbackThemes: ThemeOption[] = [
   { id: "default", title: "Polytoken Default", source: "polytoken_builtin", tokens: {} },
 ];
+function hostTint(id: string) {
+  let hash = 0;
+  for (const ch of id) hash = (Math.imul(hash, 31) + ch.charCodeAt(0)) | 0;
+  return `hsl(${(Math.imul(hash, 137) >>> 0) % 360} 58% 50%)`;
+}
+
 function Cache(p: { until: number }) {
   const [now, set] = createSignal(Date.now()),
     left = () => Math.ceil((p.until - now()) / 1000);
@@ -163,7 +167,7 @@ function Cache(p: { until: number }) {
   };
   return (
     <Show when={left() > 0}>
-      <small title={`Estimated prompt cache warm until ${exactExpiry()}`}>
+      <small class="session-cache" title={`Estimated prompt cache warm until ${exactExpiry()}`}>
         <Zap />
         {left() > 599
           ? Math.ceil(left() / 60) + "m"
@@ -179,7 +183,7 @@ const LEFT_SIDEBAR_MAX = 420;
 const WORKBENCH_MIN_WIDTH = 280;
 const RIGHT_SIDEBAR_MIN_WIDTH = 240;
 const LEFT_SIDEBAR_STORAGE_KEY = "left-sidebar-width";
-const HOVER_PREVIEW_DELAY_MS = 200;
+const HOVER_PREVIEW_DELAY_MS = 450;
 const HOVER_PREVIEW_CLOSE_DELAY_MS = 160;
 const HOVER_PREVIEW_WIDTH = 304;
 const FILTER_MENU_MARGIN = 8;
@@ -233,6 +237,7 @@ function clampLeftSidebarWidth(
 }
 
 function sessionStatusBadge(x: Session): { label: string; tone: string } {
+  if (x.disconnected) return { label: "Disconnected", tone: "error" };
   if (x.error) return { label: "Error", tone: "error" };
   if (x.waiting) return { label: "Waiting", tone: "waiting" };
   if (x.busy) return { label: "Working", tone: "busy" };
@@ -389,8 +394,9 @@ export function Shell(p: {
     [projectRoots, setProjectRoots] = createSignal<string[]>(["~/src"]),
     [rootsOpen, setRootsOpen] = createSignal(false),
     [rootsDraft, setRootsDraft] = createSignal("~/src"),
-    [pickerHost, setPickerHost] = createSignal("all"),
-    [addingHost, setAddingHost] = createSignal(false),
+    [pickerHost, setPickerHost] = createSignal("local"),
+    [editingHost, setEditingHost] = createSignal(""),
+    [returnToPicker, setReturnToPicker] = createSignal(false),
     [savingHosts, setSavingHosts] = createSignal(false),
     [recentFilesByKey, setRecentFilesByKey] = createSignal<
       Record<string, string[]>
@@ -572,13 +578,15 @@ export function Shell(p: {
       return style;
     }),
     sshHosts = createMemo(() => {
-      const configs = c.preferences?.().ssh_hosts ?? [];
-      return (c.hosts?.() ?? [])
-        .filter((h) => !h.is_local)
-        .map((h) => {
-          const alias = h.ssh_target || h.host_id.replace(/^ssh:/, "");
-          return configs.find((config) => config.alias === alias) ?? { alias };
-        });
+      const configs = new Map(
+        (c.preferences?.().ssh_hosts ?? []).map(config => [config.alias, config]),
+      );
+      for (const host of c.hosts?.() ?? []) {
+        if (host.is_local) continue;
+        const alias = host.ssh_target || host.host_id.replace(/^ssh:/, "");
+        if (!configs.has(alias)) configs.set(alias, { alias });
+      }
+      return [...configs.values()];
     });
   const storedLeftWidth = local<number | null>(LEFT_SIDEBAR_STORAGE_KEY, null);
   const [leftSidebarWidth, setLeftSidebarWidth] = createSignal<number | null>(
@@ -911,11 +919,28 @@ export function Shell(p: {
     window.dispatchEvent(new CustomEvent("pt-resize-end"));
   }
 
-  function hostState(host: HostSummary) {
-    if (host.connection_state === "connected") return "connected";
-    if (host.connection_state === "connecting") return "connecting";
-    if (host.connection_state === "reconnecting") return "reconnecting";
-    return host.last_error ? "error · " + host.last_error : "error";
+  function hostState(host?: HostSummary) {
+    return [host?.connection_state ?? "disconnected", host?.last_error]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  function manageHosts(alias = "", fromPicker = false) {
+    if (fromPicker) {
+      setReturnToPicker(true);
+      setModal("Manage SSH hosts");
+    } else dialog("Manage SSH hosts");
+    setHostNote("");
+    setEditingHost(alias);
+    setHostAlias(alias);
+    queueMicrotask(() =>
+      shellEl?.querySelector<HTMLInputElement>("[data-host-select] input")?.select(),
+    );
+  }
+  function resumePicker(host = pickerHost()) {
+    setReturnToPicker(false);
+    setHostNote("");
+    setModal("Open project");
+    selectPickerHost(sshHosts().some(h => "ssh:" + h.alias === host) ? host : "local");
   }
   function fetchHistory(text: string) {
     const seq = ++historySeq;
@@ -963,7 +988,7 @@ export function Shell(p: {
       setSavingHosts(false);
     }
   }
-  function AddHostForm() {
+  function HostForm() {
     let mounted = true;
     onCleanup(() => {
       mounted = false;
@@ -978,13 +1003,17 @@ export function Shell(p: {
             const alias = hostAlias().trim();
             if (!alias || savingHosts()) return;
             const hosts = sshHosts();
-            if (!hosts.some((h) => h.alias === alias)) {
-              if (!(await saveHosts([...hosts, { alias }]))) return;
+            const original = editingHost();
+            if (alias !== original && hosts.some(h => h.alias === alias)) {
+              setHostNote("This SSH host already exists.");
+              return;
             }
-            if (mounted && addingHost()) {
-              setAddingHost(false);
-              selectPickerHost("ssh:" + alias);
-            }
+            const next = original && hosts.some(h => h.alias === original)
+              ? hosts.map(h => h.alias === original ? { ...h, alias } : h)
+              : [...hosts, { alias }];
+            if (!(await saveHosts(next)) || !mounted) return;
+            setEditingHost("");
+            if (returnToPicker()) resumePicker("ssh:" + alias);
           }}
         >
           <input
@@ -996,7 +1025,7 @@ export function Shell(p: {
             onInput={(e) => setHostAlias(e.currentTarget.value)}
           />
           <button type="submit" disabled={savingHosts() || !hostAlias().trim()}>
-            {savingHosts() ? "Connecting…" : "Add host"}
+            {savingHosts() ? "Connecting…" : editingHost() ? "Save connection" : "Add host"}
           </button>
         </form>
         <Show when={hostNote()}>
@@ -1045,9 +1074,7 @@ export function Shell(p: {
   }
   const [navStack, setNavStack] = createSignal<string[]>([]),
     [navIndex, setNavIndex] = createSignal(-1);
-  let modalReturnEl: HTMLElement | null = null,
-    modalReturnRange: Range | null = null,
-    api: StripActions,
+  let api: StripActions,
     timer: number | undefined,
     armedAt = 0;
   function recentVisited(accept: (sid: string) => boolean): string | undefined {
@@ -1109,23 +1136,10 @@ export function Shell(p: {
     notify(t);
     timer = window.setTimeout(clear, ms);
   }
+  let skipRestore = false;
+  const settings = () => modal() === "Appearance" || modal() === "Shortcuts";
   function dialog(t = "", restoreFocus = true) {
-    const prevModal = modal();
-    const wasOpen = !!prevModal;
-    if (t && !wasOpen) {
-      modalReturnEl =
-        document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
-      const sel = getSelection();
-      modalReturnRange =
-        modalReturnEl &&
-        sel?.rangeCount &&
-        modalReturnEl.contains(sel.anchorNode) &&
-        modalReturnEl.contains(sel.focusNode)
-          ? sel.getRangeAt(0).cloneRange()
-          : null;
-    }
+    skipRestore = !restoreFocus;
     setModal(t);
     if (t !== "Search sessions") setPaletteInitialQuery("");
     setRecordingAction(undefined);
@@ -1133,55 +1147,13 @@ export function Shell(p: {
     search("");
     setModalKbdIdx(0);
     setHostNote("");
-    setAddingHost(false);
+    setEditingHost("");
+    setReturnToPicker(false);
     setHostAlias("");
     setRootsOpen(false);
     clear();
     if (t === "Archive") fetchHistory("");
     if (t === "Open project") loadProjectsForPicker();
-    if (t) {
-      requestAnimationFrame(() =>
-        document
-          .querySelector<HTMLInputElement>(".modal input[data-modal-primary], .modal input")
-          ?.focus(),
-      );
-      return;
-    }
-    const targetEl = restoreFocus && wasOpen ? modalReturnEl : null;
-    const targetRange = restoreFocus && wasOpen ? modalReturnRange : null;
-    modalReturnEl = null;
-    modalReturnRange = null;
-    if (restoreFocus && prevModal === "Search sessions") {
-      if (targetEl && targetEl.isConnected && targetEl.matches("[data-composer]")) {
-        targetEl.focus();
-        if (targetRange && targetEl.contains(targetRange.startContainer)) {
-          const sel = getSelection();
-          sel?.removeAllRanges();
-          sel?.addRange(targetRange);
-        }
-        return;
-      }
-      if (current()) {
-        const composerEl = document.querySelector<HTMLElement>(
-          '.pane.floating [data-composer], [data-pane="chat"]:not([hidden]) [data-composer], [data-composer]',
-        );
-        if (composerEl) {
-          focusActiveComposer();
-          return;
-        }
-      }
-    }
-    if (targetEl) {
-      requestAnimationFrame(() => {
-        if (!targetEl.isConnected) return;
-        targetEl.focus();
-        if (targetRange && targetEl.contains(targetRange.startContainer)) {
-          const sel = getSelection();
-          sel?.removeAllRanges();
-          sel?.addRange(targetRange);
-        }
-      });
-    }
   }
   async function archiveBatch(targetIds: string[]) {
     setCtxMenu(null);
@@ -1504,12 +1476,14 @@ export function Shell(p: {
       note(String(e));
     }
   }
+  function activeComposer() {
+    return shellEl?.querySelector<HTMLElement>(
+      '.pane.floating [data-composer], [data-pane="chat"]:not([hidden]) [data-composer], [data-composer]',
+    );
+  }
   function focusActiveComposer() {
     const applyFocus = () => {
-      const target =
-        document.querySelector<HTMLElement>(
-          '.pane.floating [data-composer], [data-pane="chat"]:not([hidden]) [data-composer], [data-composer]',
-        ) ?? null;
+      const target = activeComposer();
       if (!target) return false;
       target.focus();
       if (target.isContentEditable) {
@@ -1634,11 +1608,11 @@ export function Shell(p: {
       return;
     }
     const cleanCur = cur.projectPath.replace(/\/+$/, "");
-    const idx = items.findIndex(
-      (p) =>
-        p.host_id === cur.hostId &&
-        p.project_path.replace(/\/+$/, "") === cleanCur,
-    );
+    const idx = items
+      .filter((p) => p.host_id === pickerHost())
+      .findIndex((p) =>
+        p.host_id === cur.hostId && p.project_path.replace(/\/+$/, "") === cleanCur,
+      );
     setModalKbdIdx(idx >= 0 ? idx : 0);
   }
   function selectPickerHost(host: string) {
@@ -1651,7 +1625,9 @@ export function Shell(p: {
   const pickerHostError = () =>
     c.hosts?.().find((host) => host.host_id === pickerHost())?.last_error;
   function loadProjectsForPicker() {
-    setPickerHost("all");
+    const activeHost = destinationFromSession(current())?.hostId;
+    setPickerHost(activeHost && sshHosts().some(h => "ssh:" + h.alias === activeHost)
+      ? activeHost : "local");
     const seeded = seedProjectsFromSessions();
     setProjectRows(seeded);
     selectCurrentProjectIndex(seeded);
@@ -1664,7 +1640,7 @@ export function Shell(p: {
         setProjectRows(res.projects);
         setProjectRoots(res.roots);
         setRootsDraft(res.roots.join(", "));
-        if (!query().trim() && pickerHost() === "all") {
+        if (!query().trim()) {
           selectCurrentProjectIndex(res.projects);
         } else {
           setModalKbdIdx(0);
@@ -1693,7 +1669,7 @@ export function Shell(p: {
     };
     const scored: Array<{ opt: PickerOption; score: number; idx: number }> = [];
     projectRows().forEach((item, idx) => {
-      if (pickerHost() !== "all" && item.host_id !== pickerHost()) return;
+      if (item.host_id !== pickerHost()) return;
       const hostLabel = hostLabelOf(
         item.host_id,
         item.remote_host_label ?? undefined,
@@ -1732,20 +1708,10 @@ export function Shell(p: {
       rawQ.startsWith("/") ||
       rawQ.startsWith("~/") ||
       rawQ.startsWith("./") ||
-      rawQ.startsWith("../") ||
-      /^ssh:[^:\s]+:\/.+/.test(rawQ);
+      rawQ.startsWith("../");
     if (looksLikePath) {
-      let manualHost =
-        pickerHost() === "all"
-          ? (destinationFromSession(current())?.hostId ?? "local")
-          : pickerHost();
-      let manualPath = rawQ;
-      const sshMatch = rawQ.match(/^ssh:([^:\s]+):(\/.*)$/);
-      if (sshMatch) {
-        manualHost = "ssh:" + sshMatch[1];
-        if (pickerHost() !== "all" && manualHost !== pickerHost()) return [];
-        manualPath = sshMatch[2];
-      }
+      const manualHost = pickerHost();
+      const manualPath = rawQ;
       const cleanManual = manualPath.replace(/\/+$/, "") || "/";
       const dup = list.some(
         (x) =>
@@ -1808,6 +1774,79 @@ export function Shell(p: {
   function act(a: Action) {
     executeCommand(a, commandContext());
   }
+  function closeShellModal() {
+    const action = record();
+    if (returnToPicker()) return resumePicker();
+    if (!action) return dialog();
+    setRecordingAction(undefined);
+    setRecordError("");
+    document.querySelector<HTMLButtonElement>(
+      `.modal .result[data-command-id="${CSS.escape(action)}"]`,
+    )?.focus();
+  }
+  function modalKey(e: KeyboardEvent) {
+    if (isImeEvent(e)) return;
+    const a = record();
+    if (a) {
+      e.preventDefault();
+      let k = chordOf(e);
+      if (k && !e.repeat) {
+        if (rebind(a, k)) {
+          setRecordingAction(undefined);
+          setRecordError("");
+        } else {
+          const conflictId = findBindingConflict(a, k);
+          const reserved = isReservedChord(k);
+          const conflictTitle = reserved
+            ? reservedChordTitle(k) || conflictId || ""
+            : conflictId
+              ? getCommand(conflictId)?.title || conflictId
+              : "";
+          setRecordError(
+            conflictTitle
+              ? reserved
+                ? `${pretty(k)} is reserved for “${conflictTitle}”.`
+                : `${pretty(k)} is already bound to “${conflictTitle}”.`
+              : `${pretty(k)} cannot be bound.`,
+          );
+        }
+      }
+      return;
+    }
+    if (e.target instanceof Element && e.target.matches(".settings-tabs [role=tab]") &&
+        (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault();
+      dialog(modal() === "Appearance" ? "Shortcuts" : "Appearance");
+      shellEl?.querySelector<HTMLElement>(".settings-tabs [aria-selected=true]")?.focus();
+      return;
+    }
+    if (e.key === "Enter" && e.target instanceof Element && e.target.matches("[data-modal-primary]")) {
+      e.preventDefault();
+      const opts = document.querySelectorAll<HTMLButtonElement>(".modal .result");
+      (opts[modalKbdIdx()] ?? opts[0])?.click();
+      return;
+    }
+    if (modal() === "Open project" || modal() === "Archive") {
+      const inSecondaryInput =
+        e.target instanceof HTMLElement &&
+        !!e.target.closest("[data-roots-editor], [data-host-select]");
+      if (!inSecondaryInput && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        const opts = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(".modal .result"),
+        );
+        if (opts.length) {
+          e.preventDefault();
+          const curIdx = Math.max(0, Math.min(modalKbdIdx(), opts.length - 1));
+          const nextIdx =
+            (curIdx + (e.key === "ArrowDown" ? 1 : -1) + opts.length) %
+            opts.length;
+          setModalKbdIdx(nextIdx);
+          opts[nextIdx]?.scrollIntoView({ block: "nearest" });
+        }
+      }
+      return;
+    }
+  }
   function key(e: KeyboardEvent) {
     if (e.defaultPrevented || isImeEvent(e) || hasOpenModal()) return;
     if (e.key === "Escape") {
@@ -1838,20 +1877,7 @@ export function Shell(p: {
         setRenamingId("");
         return;
       }
-      const recordingId = record();
-      if (recordingId) {
-        e.preventDefault();
-        e.stopPropagation();
-        setRecordingAction(undefined);
-        setRecordError("");
-        document
-          .querySelector<HTMLButtonElement>(
-            `.modal .result[data-command-id="${CSS.escape(recordingId)}"]`,
-          )
-          ?.focus();
-        return;
-      }
-      if (confirm() || confirmBatch() || modal() || alert()) {
+      if (confirm() || confirmBatch() || alert()) {
         e.preventDefault();
         e.stopPropagation();
         dialog("", true);
@@ -1878,54 +1904,6 @@ export function Shell(p: {
       if (selected().length > 0) {
         e.preventDefault();
         setSelected([]);
-      }
-      return;
-    }
-    const a = record();
-    if (a) {
-      e.preventDefault();
-      let k = chordOf(e);
-      if (k && !e.repeat) {
-        if (rebind(a, k)) {
-          setRecordingAction(undefined);
-          setRecordError("");
-        } else {
-          const conflictId = findBindingConflict(a, k);
-          const reserved = isReservedChord(k);
-          const conflictTitle = reserved
-            ? reservedChordTitle(k) || conflictId || ""
-            : conflictId
-              ? getCommand(conflictId)?.title || conflictId
-              : "";
-          setRecordError(
-            conflictTitle
-              ? reserved
-                ? `${pretty(k)} is reserved for “${conflictTitle}”.`
-                : `${pretty(k)} is already bound to “${conflictTitle}”.`
-              : `${pretty(k)} cannot be bound.`,
-          );
-        }
-      }
-      return;
-    }
-    if (modal()) {
-      if (modal() === "Search sessions") return;
-      const inSecondaryInput =
-        e.target instanceof HTMLElement &&
-        !!e.target.closest("[data-roots-editor], [data-host-select]");
-      if (!inSecondaryInput && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-        const opts = Array.from(
-          document.querySelectorAll<HTMLButtonElement>(".modal .result"),
-        );
-        if (opts.length) {
-          e.preventDefault();
-          const curIdx = Math.max(0, Math.min(modalKbdIdx(), opts.length - 1));
-          const nextIdx =
-            (curIdx + (e.key === "ArrowDown" ? 1 : -1) + opts.length) %
-            opts.length;
-          setModalKbdIdx(nextIdx);
-          opts[nextIdx]?.scrollIntoView({ block: "nearest" });
-        }
       }
       return;
     }
@@ -2097,13 +2075,6 @@ export function Shell(p: {
 
   const paletteExtraActions = createMemo<readonly PaletteExtraAction[]>(() => {
     const actions: PaletteExtraAction[] = [
-      {
-        id: "hosts",
-        title: "Manage hosts",
-        category: "General",
-        keywords: "ssh remote server connection",
-        onSelect: () => dialog("Hosts"),
-      },
       {
         id: "archiveHistory",
         title: "Archived sessions & history",
@@ -2462,8 +2433,9 @@ export function Shell(p: {
     const hostId = hostIdOfSession(first);
     const actualPath = first.projectPath || first.project;
     if (!actualPath) return;
-    const x = Math.max(8, Math.min(e.clientX, innerWidth - 230));
-    const y = Math.max(8, Math.min(e.clientY, innerHeight - 130));
+    const anchor = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const x = Math.max(8, Math.min(e.clientX || anchor.left, innerWidth - 230));
+    const y = Math.max(8, Math.min(e.clientY || anchor.bottom, innerHeight - 190));
     setProjMenu({ x, y, path: actualPath, groupKey, canReveal: false });
     if (hostId === "local") {
       if (c.checkLocalPath) {
@@ -3059,6 +3031,31 @@ export function Shell(p: {
                         Mark all as read
                       </button>
                     </Show>
+                    <div class="sidebar-filter-sep" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      tabIndex={-1}
+                      class="sidebar-filter-item sidebar-filter-action"
+                      data-filter-archived
+                      onClick={() => {
+                        setFilterMenu(null);
+                        dialog("Archive");
+                      }}
+                    >
+                      <span class="sidebar-filter-check" aria-hidden="true">
+                        <Archive />
+                      </span>
+                      <span class="fill truncate">Archived sessions…</span>
+                      <Show when={c.archived().length > 0}>
+                        <small
+                          class="sidebar-filter-count"
+                          data-filter-count="archived"
+                        >
+                          {c.archived().length}
+                        </small>
+                      </Show>
+                    </button>
                   </div>
                 )}
               </Show>
@@ -3103,6 +3100,12 @@ export function Shell(p: {
                 const hostId = () => g.split("\0")[0];
                 const hostBadge = () =>
                   hostLabelOf(hostId(), firstSession()?.host);
+                const remote = () => hostId() !== "local";
+                const host = () => c.hosts?.().find(h => h.host_id === hostId());
+                const state = () => host()?.connection_state ?? "disconnected";
+                const failed = () => state() === "error" || state() === "disconnected";
+                const offline = () => remote() && state() !== "connected";
+                const detail = () => `SSH · ${hostBadge()} · ${hostState(host())}`;
                 const projectLabel = () =>
                   hostId() === "local"
                     ? projName()
@@ -3121,6 +3124,8 @@ export function Shell(p: {
                     >
                       <button
                         class="project fill"
+                        aria-expanded={!closed()}
+                        style={{ "--folder-tint": remote() ? hostTint(hostId()) : undefined }}
                         title={`${hostId() === "local" ? "Local" : "SSH · " + hostBadge()} · ${firstSession()?.projectPath || projName()}`}
                         onClick={() => {
                           let f = closed()
@@ -3132,57 +3137,52 @@ export function Shell(p: {
                       >
                         {closed() ? <Folder /> : <FolderOpen />}
                         <span class="fill truncate">{projName()}</span>
-                        <Show when={hostId() !== "local"}>
-                          <small
-                            class="project-host"
-                            aria-label={"SSH · " + hostBadge()}
-                          >
-                            <Server />
-                            <span class="truncate">{hostBadge()}</span>
-                          </small>
-                        </Show>
-                        {closed() ? <ChevronRight /> : <ChevronDown />}
                       </button>
-                      <Show when={c.setPinnedProjects}>
+                      <Show when={remote()}>
                         <button
-                          type="button"
-                          class="project-pin"
-                          classList={{ pinned: pinned() }}
-                          data-project-pin={projPinId()}
-                          aria-pressed={pinned()}
-                          title={
-                            pinned()
-                              ? "Unpin " + projectLabel()
-                              : "Pin " + projectLabel()
-                          }
-                          aria-label={
-                            pinned()
-                              ? "Unpin " + projectLabel()
-                              : "Pin " + projectLabel()
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            togglePinProject(g);
-                          }}
+                          class="project-host"
+                          data-state={state()}
+                          classList={{ failed: failed() }}
+                          title={detail() + (failed() ? " · Reconnect" : "")}
+                          aria-label={detail() + (failed() ? " · Reconnect" : "")}
+                          disabled={!failed()}
+                          onClick={() => c.reconnectNow?.()}
                         >
-                          <Pin />
+                          {failed() ? (
+                            <WifiOff />
+                          ) : offline() ? (
+                            <LoaderCircle class="spin" />
+                          ) : (
+                            <Check />
+                          )}
+                          <span class="truncate">{hostBadge()}</span>
                         </button>
                       </Show>
-                      <button
-                        type="button"
-                        class="project-add"
-                        data-project-new
-                        title={"New conversation in " + projectLabel()}
-                        aria-label={"New conversation in " + projectLabel()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const dest = destinationFromSession(firstSession());
-                          if (dest) startConversationInProject(dest);
-                          else dialog("Open project");
-                        }}
-                      >
-                        <Plus />
-                      </button>
+                      <div class="project-actions row">
+                        <button
+                          aria-haspopup="menu"
+                          aria-label={"Project menu for " + projectLabel()}
+                          onClick={(e) => onProjectContextMenu(e, g, firstSession())}
+                        >
+                          <Ellipsis />
+                        </button>
+                        <button
+                          type="button"
+                          class="project-add"
+                          data-project-new
+                          disabled={offline()}
+                          title={offline() ? detail() : "New conversation in " + projectLabel()}
+                          aria-label={"New conversation in " + projectLabel()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const dest = destinationFromSession(firstSession());
+                            if (dest) startConversationInProject(dest);
+                            else dialog("Open project");
+                          }}
+                        >
+                          <Plus />
+                        </button>
+                      </div>
                     </div>
                     <Show when={!closed()}>
                       <For each={groupSessions()}>
@@ -3196,9 +3196,13 @@ export function Shell(p: {
                               selected: selected().includes(x.id),
                               pinned: !!x.starred,
                             }}
-                            onMouseEnter={(e) =>
-                              scheduleHoverPreview(x.id, e.currentTarget)
-                            }
+                            onMouseOver={(e) => {
+                              if ((e.target as Element).closest(".session-pin, .archive, .session-cache")) {
+                                scheduleHoverPreviewDismiss();
+                              } else if (!hoverPreviewTimer) {
+                                scheduleHoverPreview(x.id, e.currentTarget);
+                              }
+                            }}
                             onMouseLeave={(e) => {
                               const next = e.relatedTarget as Node | null;
                               if (
@@ -3228,17 +3232,23 @@ export function Shell(p: {
                                     beginRenameSession(x);
                                   }}
                                 >
-                                  <span class="state">
-                                    {x.waiting ? (
-                                      <CircleHelp class="gold" />
+                                  <span class="state" role="img"
+                                    aria-label={offline() ? detail() : sessionStatusBadge(x).label}>
+                                    {offline() || x.disconnected ? (
+                                      <WifiOff />
                                     ) : x.error ? (
                                       <CircleAlert class="error" />
+                                    ) : x.waiting ? (
+                                      <CircleHelp class="gold" />
                                     ) : x.busy ? (
                                       <LoaderCircle class="spin" />
                                     ) : x.unread ? (
                                       <i />
                                     ) : null}
                                   </span>
+                                  <Show when={x.warmUntil}>
+                                    {(t) => <Cache until={t()} />}
+                                  </Show>
                                   <span class="fill truncate session-title">
                                     {x.title}
                                   </span>
@@ -3252,9 +3262,6 @@ export function Shell(p: {
                                     >
                                       Draft
                                     </small>
-                                  </Show>
-                                  <Show when={x.warmUntil}>
-                                    {(t) => <Cache until={t()} />}
                                   </Show>
                                 </button>
                               }
@@ -3307,7 +3314,7 @@ export function Shell(p: {
                                   togglePinSession(x);
                                 }}
                               >
-                                <Star />
+                                <Pin />
                               </button>
                             </Show>
                             <button
@@ -3377,23 +3384,9 @@ export function Shell(p: {
             )}
           </Show>
           <div class="row sidebar-footer">
-            <button
-              title="Archive"
-              aria-label="Archive"
-              onClick={() => dialog("Archive")}
-            >
-              <Archive />
-              <span class="truncate">Archive</span>
-            </button>
-            <span class="fill" />
-            <button title="Hosts" onClick={() => dialog("Hosts")}>
-              <Server />
-            </button>
-            <button title="Appearance" onClick={() => dialog("Appearance")}>
-              <Palette />
-            </button>
-            <button title="Shortcuts" onClick={() => dialog("Shortcuts")}>
-              <Keyboard />
+            <button title="Settings" aria-label="Settings" onClick={() => dialog("Appearance")}>
+              <Settings />
+              <span class="truncate">Settings</span>
             </button>
           </div>
         </aside>
@@ -3416,11 +3409,15 @@ export function Shell(p: {
         when={current()?.id}
         keyed
         fallback={
-          <div class="empty">
-            <button onClick={() => act("newSession")}>
-              <SquarePen />
-              New session
-            </button>
+          <div class="empty session-empty">
+            <div>
+              <button onClick={() => act("newSession")}>
+                <SquarePen /> New session <kbd>{pretty(binding("newSession"))}</kbd>
+              </button>
+              <button onClick={() => act("projectPicker")}>
+                <FolderOpen /> Open project <kbd>{pretty(binding("projectPicker"))}</kbd>
+              </button>
+            </div>
           </div>
         }
       >
@@ -3504,24 +3501,41 @@ export function Shell(p: {
             api?.openFile(relPath, { pin: opts?.pin })
           }
           onSelectSearchHit={(hit) => void jumpToSearchHit(hit)}
-          onClose={(restoreFocus) => dialog("", restoreFocus)}
+          mount={shellEl}
+          restoreFocus={activeComposer}
+          onClose={() => dialog()}
         />
       </Show>
       <Show when={modal() && modal() !== "Search sessions"}>
-        <div class="overlay" onClick={() => dialog()}>
-          <div
-            class="modal"
-            classList={{ appearance: modal() === "Appearance" }}
-            role="dialog"
-            aria-label={modal()}
-            onClick={(e) => e.stopPropagation()}
-          >
+        <Modal
+          mount={shellEl}
+          backdropClass="overlay"
+          dialogClass={modal() === "Appearance" ? "modal appearance" : "modal"}
+          ariaLabel={settings() ? "Settings" : modal()}
+          initialFocus={() => shellEl?.querySelector<HTMLElement>(
+            ".modal [data-modal-primary], .settings-tabs [aria-selected=true], .modal [data-host-select] input",
+          )}
+          skipRestore={() => skipRestore}
+          onClose={closeShellModal}
+          onKeyDown={modalKey}
+        >
             <div class="row">
-              <strong class="fill">{modal()}</strong>
-              <button title="Close" onClick={() => dialog()}>
+              <strong class="fill">{settings() ? "Settings" : modal()}</strong>
+              <button title="Close" aria-label="Close" onClick={() => dialog()}>
                 <X />
               </button>
             </div>
+            <Show when={settings()}>
+              <div class="settings-tabs row" role="tablist" aria-label="Settings">
+                <For each={["Appearance", "Shortcuts"]}>
+                  {(tab) => (
+                    <button role="tab" aria-selected={modal() === tab}
+                      tabIndex={modal() === tab ? 0 : -1}
+                      onClick={() => dialog(tab)}>{tab}</button>
+                  )}
+                </For>
+              </div>
+            </Show>
             <Show when={modal() === "Appearance"}>
               <div class="row font-size-bar" role="group" aria-label="Font size">
                 <small class="muted fill">Font size</small>
@@ -3691,10 +3705,10 @@ export function Shell(p: {
                 </label>
               </div>
             </Show>
-            <Show when={modal() === "Hosts"}>
-              <p class="muted">
-                Connection state for configured local and SSH hosts.
-              </p>
+            <Show when={modal() === "Manage SSH hosts"}>
+              <Show when={returnToPicker()}>
+                <button onClick={() => resumePicker()}><ArrowLeft /> Open project</button>
+              </Show>
               <For each={c.hosts?.() ?? []}>
                 {(h) => (
                   <div class="row host-row">
@@ -3705,6 +3719,11 @@ export function Shell(p: {
                     <small>{hostState(h)}</small>
                     <Show when={!h.is_local}>
                       <button
+                        disabled={savingHosts()}
+                        onClick={() => manageHosts(h.host_id.replace(/^ssh:/, ""), returnToPicker())}
+                      >Edit</button>
+                      <button
+                        disabled={savingHosts() || !!editingHost()}
                         title={"Remove host " + h.label}
                         onClick={() =>
                           void saveHosts(
@@ -3720,7 +3739,10 @@ export function Shell(p: {
                   </div>
                 )}
               </For>
-              <AddHostForm />
+              <HostForm />
+              <Show when={editingHost()}>
+                <button onClick={() => manageHosts("", returnToPicker())}>Cancel edit</button>
+              </Show>
             </Show>
             <Show when={modal() === "Shortcuts"}>
               <Show when={recordError()}>
@@ -3765,9 +3787,7 @@ export function Shell(p: {
                 Reset shortcuts
               </button>
             </Show>
-            <Show
-              when={modal() === "Open project" || modal() === "New session"}
-            >
+            <Show when={modal() === "Open project"}>
               <div class="row picker-toolbar">
                 <input
                   class="fill"
@@ -3783,36 +3803,27 @@ export function Shell(p: {
                     search(e.currentTarget.value);
                     setModalKbdIdx(0);
                   }}
-                  onKeyDown={(e) => {
-                    if (e.defaultPrevented || isImeEvent(e)) return;
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      const opts = Array.from(
-                        document.querySelectorAll<HTMLButtonElement>(
-                          ".modal .result",
-                        ),
-                      );
-                      const target = opts[modalKbdIdx()] ?? opts[0];
-                      target?.click();
-                    }
-                  }}
                 />
-                <Show when={sshHosts().length > 0}>
-                  <select
-                    data-host-select
-                    aria-label="Target host"
-                    value={pickerHost()}
-                    onChange={(e) => selectPickerHost(e.currentTarget.value)}
-                  >
-                    <option value="all">All hosts</option>
-                    <option value="local">Local</option>
-                    <For each={sshHosts()}>
-                      {({ alias }) => (
-                        <option value={"ssh:" + alias}>SSH · {alias}</option>
-                      )}
-                    </For>
-                  </select>
-                </Show>
+                <select
+                  data-host-select
+                  aria-label="Device or host"
+                  value={pickerHost()}
+                  onChange={(e) => {
+                    const value = e.currentTarget.value;
+                    if (value === "manage") manageHosts("", true);
+                    else selectPickerHost(value);
+                  }}
+                >
+                  <option value="local">This Mac</option>
+                  <For each={sshHosts()}>
+                    {({ alias }) => (
+                      <option value={"ssh:" + alias}>SSH · {alias}</option>
+                    )}
+                  </For>
+                  <Show when={c.configure}>
+                    <option value="manage">Manage SSH hosts…</option>
+                  </Show>
+                </select>
                 <Show when={c.pickFolder && !remotePicker()}>
                   <button
                     type="button"
@@ -3883,11 +3894,8 @@ export function Shell(p: {
                   )}
                 </For>
               </div>
-              <Show when={addingHost()}>
-                <AddHostForm />
-              </Show>
-              <div class="row picker-foot">
-                <Show when={!remotePicker()}>
+              <Show when={!remotePicker()}>
+                <div class="row picker-foot">
                   <button
                     type="button"
                     data-toggle-roots
@@ -3899,30 +3907,8 @@ export function Shell(p: {
                     <SlidersHorizontal />
                     Roots ({projectRoots().join(", ") || "~/src"})
                   </button>
-                </Show>
-                <span class="fill" />
-                <Show when={c.configure}>
-                  <button
-                    type="button"
-                    disabled={savingHosts()}
-                    aria-expanded={addingHost()}
-                    onClick={() => {
-                      setHostNote("");
-                      setAddingHost(!addingHost());
-                      document
-                        .querySelector<HTMLInputElement>(
-                          addingHost()
-                            ? "form[data-host-select] input"
-                            : ".picker-toolbar input",
-                        )
-                        ?.focus();
-                    }}
-                  >
-                    <Server />
-                    {addingHost() ? "Cancel" : "Add SSH host"}
-                  </button>
-                </Show>
-              </div>
+                </div>
+              </Show>
               <Show when={rootsOpen()}>
                 <form
                   class="row"
@@ -3966,18 +3952,6 @@ export function Shell(p: {
                   setModalKbdIdx(0);
                   if (modal() === "Archive")
                     fetchHistory(e.currentTarget.value);
-                }}
-                onKeyDown={(e) => {
-                  if (e.defaultPrevented || isImeEvent(e)) return;
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    const opts = Array.from(
-                      document.querySelectorAll<HTMLButtonElement>(
-                        ".modal .result",
-                      ),
-                    );
-                    (opts[modalKbdIdx()] ?? opts[0])?.click();
-                  }
                 }}
               />
               <Show when={modal() === "Archive"}>
@@ -4050,8 +4024,7 @@ export function Shell(p: {
                 }}
               </For>
             </Show>
-          </div>
-        </div>
+        </Modal>
       </Show>
       <Show when={hoverPreview() && hoveredPreviewSession()}>
         {(_) => {
@@ -4200,6 +4173,21 @@ export function Shell(p: {
                 {isProjectPinned(menu().groupKey)
                   ? "Unpin project"
                   : "Pin project"}
+              </button>
+            </Show>
+            <Show when={menu().groupKey.startsWith("ssh:")}>
+              <button role="menuitem" onClick={() => {
+                const alias = menu().groupKey.split("\0")[0].slice(4);
+                setProjMenu(null);
+                manageHosts(alias);
+              }}>
+                <Settings /> Edit connection…
+              </button>
+              <button role="menuitem" onClick={() => {
+                setProjMenu(null);
+                c.reconnectNow?.();
+              }}>
+                <RotateCw /> Reconnect
               </button>
             </Show>
             <Show when={menu().canReveal && c.revealInFinder}>

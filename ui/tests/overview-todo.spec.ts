@@ -304,16 +304,13 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   await expect(rsEmpty.locator('[data-rs-bg-task="job:sub-audit"]')).toBeVisible();
   await expect(rsEmpty.locator('[data-rs-bg-task="job:shell-test"]')).toBeVisible();
 
-  // Search pill filters actions & tasks; ⋮ menu opens and closes with Escape.
+  // Search filters actions and tasks.
   await rsSearch.fill("term");
   await expect(rsEmpty.locator('[data-rs-action="terminal"]')).toBeVisible();
   await expect(rsEmpty.locator('[data-rs-action="review"]')).toHaveCount(0);
   await rsSearch.fill("");
   await expect(rsEmpty.locator('[data-rs-action="review"]')).toBeVisible();
-  await rsEmpty.locator("[data-rs-empty-menu]").click();
-  await expect(rsEmpty.locator("[data-rs-empty-menu-list]")).toBeVisible();
-  await p.keyboard.press("Escape");
-  await expect(rsEmpty.locator("[data-rs-empty-menu-list]")).toHaveCount(0);
+  await expect(rsEmpty.locator("[data-rs-empty-menu]")).toHaveCount(0);
 
   // Clicking each quick action and background task opens the corresponding tab.
   await rsEmpty.locator('[data-rs-action="review"]').click();
@@ -661,12 +658,11 @@ test("FR 7–10 Search: RightSidebar seeds CommandPalette with trimmed one-time 
   await p.keyboard.press("Escape");
   await expect(paletteInput).toHaveCount(0);
 
-  // 4. Blank whitespace does not show palette action or seed junk when opening search from menu.
+  // 4. Blank whitespace does not show palette action or seed junk when opening search via shortcut.
   const histBeforeBlank = historyQueries.length;
   await rsSearch.fill("   ");
   await expect(p.locator('[data-rs-action="palette"]')).toHaveCount(0);
-  await p.locator("[data-rs-empty-menu]").click();
-  await p.locator("[data-rs-empty-menu-search]").click();
+  await p.keyboard.press("Meta+k");
   await expect(paletteInput).toBeVisible();
   await expect(paletteInput).toHaveValue("");
   await expect.poll(() => historyQueries.length).toBeGreaterThan(histBeforeBlank);

@@ -60,9 +60,9 @@ test("Codex default shortcuts toggle sidebars, panes, activity view, appearance,
 
   // 6. Primary+, opens Appearance modal.
   await p.keyboard.press(`${pressMod}+Comma`);
-  await expect(p.getByRole("dialog", { name: "Appearance" })).toBeVisible();
+  await expect(p.getByRole("dialog", { name: "Settings" })).toBeVisible();
   await p.keyboard.press("Escape");
-  await expect(p.getByRole("dialog", { name: "Appearance" })).toHaveCount(0);
+  await expect(p.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
 
   // 7. Primary+Alt+R opens inline rename for the active session, even if its
   // project group is collapsed or hidden by Activity view.
@@ -76,20 +76,20 @@ test("Codex default shortcuts toggle sidebars, panes, activity view, appearance,
   await expect(p.locator("[data-rename-session]")).toHaveCount(0);
 });
 
-test("RightSidebar persistent Files button works when Terminal is open and Ctrl+` toggles Terminal", async ({
+test("Files shortcut works when Terminal is open and Ctrl+` toggles Terminal", async ({
   page: p,
 }) => {
   const wb = p.locator("[data-workbench]");
 
+  const { pressMod } = await platformMod(p);
   // Open Terminal via secondary binding Ctrl+`.
   await p.keyboard.press("Control+Backquote");
   await expect(wb).toHaveAttribute("data-workbench-layout", "split");
   await expect(p.locator('[data-tab-id="terminal"]')).toHaveClass(/active/);
 
-  // Persistent Files button in the tab bar opens/focuses Files even while Terminal is open.
-  const filesBtn = p.locator("[data-right-sidebar-files]");
-  await expect(filesBtn).toBeVisible();
-  await filesBtn.click();
+  // Files remains accessible while Terminal is open.
+  await expect(p.locator("[data-right-sidebar-files]")).toHaveCount(0);
+  await p.keyboard.press(`${pressMod}+Shift+KeyE`);
   await expect(p.locator('[data-tab-id="files"]')).toHaveClass(/active/);
 
   // Ctrl+` focuses Terminal again and then collapses it when pressed while Terminal is active.

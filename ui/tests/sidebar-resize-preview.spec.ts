@@ -117,14 +117,17 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
     await p.mouse.move(targetX, startY, { steps: 6 });
 
     await expect(workbench).toHaveAttribute("data-resizing", "true");
-    const cssWidth = await workbench.evaluate((el) =>
+    // Width updates are coalesced into animation frames during a drag.
+    const readWidth = () => workbench.evaluate((el) =>
       (el as HTMLElement).style
         .getPropertyValue("--right-sidebar-width")
         .trim(),
     );
+    await expect.poll(async () => Number.parseInt(await readWidth(), 10))
+      .toBeGreaterThan(initialRightBox!.width + 60);
+    const cssWidth = await readWidth();
     expect(cssWidth).toMatch(/^\d+px$/);
     const parsedCssWidth = Number.parseInt(cssWidth, 10);
-    expect(parsedCssWidth).toBeGreaterThan(initialRightBox!.width + 60);
 
     // localStorage must not be rewritten during pointermove.
     const duringStorage = await p.evaluate(

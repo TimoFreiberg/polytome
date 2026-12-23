@@ -1,6 +1,7 @@
 import { createSignal } from "solid-js";
 import { type Session, type Client, local, persist } from "./model";
 export function demo(): Client {
+  const [aliases, setAliases] = createSignal(["mini"]);
   const base = {
     project: "atlas",
     host: "local",
@@ -91,6 +92,13 @@ export function demo(): Client {
     persist("demo-archive", ids);
   }
   return {
+    hosts: () => aliases().map(alias => ({
+      host_id: "ssh:" + alias, label: alias, is_local: false, connection_state: "connected" as const,
+    })),
+    configure: async hosts => {
+      setAliases(hosts.map(host => host.alias));
+    },
+    reconnectNow: () => setAliases([...new Set([...aliases(), "mini"])]),
     sessions: () =>
       rows()
         .filter((x) => !hidden().includes(x.id))

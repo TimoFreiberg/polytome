@@ -177,6 +177,10 @@ export interface ModalProps {
   ariaDescribedBy?: string;
   backdropClass?: string;
   dialogClass?: string;
+  mount?: HTMLElement;
+  dialogRef?: (el: HTMLDivElement) => void;
+  onDialogMouseDown?: JSX.EventHandler<HTMLDivElement, MouseEvent>;
+  skipRestore?: () => boolean;
   backdropDataAttr?: string;
   closeOnBackdropClick?: boolean;
   initialFocus?: () => HTMLElement | null | undefined;
@@ -201,6 +205,11 @@ export function Modal(p: ModalProps) {
         ? document.activeElement
         : null;
     const prevFocus = explicitOpener ?? activeEl;
+
+    const selection = window.getSelection();
+    const range = prevFocus?.isContentEditable && selection?.rangeCount &&
+      prevFocus.contains(selection.anchorNode) && prevFocus.contains(selection.focusNode)
+      ? selection.getRangeAt(0).cloneRange() : null;
 
     const layer: ModalLayer = {
       id: layerId,
@@ -243,10 +252,15 @@ export function Modal(p: ModalProps) {
         return;
       }
 
+      if (p.skipRestore?.()) return;
       const restoreTo =
         prevFocus && isElementFocusable(prevFocus) ? prevFocus : null;
       if (restoreTo) {
         restoreTo.focus({ preventScroll: true });
+        if (range && restoreTo.contains(range.commonAncestorContainer)) {
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        }
       } else {
         const fallback = findSafeFallbackFocus(p.fallbackFocus);
         fallback?.focus({ preventScroll: true });
@@ -282,7 +296,7 @@ export function Modal(p: ModalProps) {
 
   if (p.dialogClass) {
     return (
-      <Portal>
+      <Portal mount={p.mount}>
         <div
           ref={backdropEl}
           class={p.backdropClass}
@@ -291,7 +305,11 @@ export function Modal(p: ModalProps) {
           onKeyDown={stopBubbleKeyDown}
         >
           <div
-            ref={dialogEl}
+            ref={(el) => {
+              dialogEl = el;
+              p.dialogRef?.(el);
+            }}
+            onMouseDown={p.onDialogMouseDown}
             class={p.dialogClass}
             role="dialog"
             aria-modal="true"
@@ -308,7 +326,7 @@ export function Modal(p: ModalProps) {
   }
 
   return (
-    <Portal>
+    <Portal mount={p.mount}>
       <div
         ref={(el) => {
           backdropEl = el;

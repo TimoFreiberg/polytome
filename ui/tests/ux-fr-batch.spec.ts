@@ -427,7 +427,8 @@ test.describe("UX FR batch (#11, #21, #22, #23)", () => {
     expect(rpcCalls.filter((r) => r.type === "resume_session")).toHaveLength(0);
 
     // Restoring an archived session selects it without auto-resuming.
-    await page.getByRole("button", { name: "Archive", exact: true }).click();
+    await page.locator("[data-sidebar-filter-trigger]").click();
+    await page.locator("[data-filter-archived]").click();
     const dialog = page.getByRole("dialog", { name: "Archive" });
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: /Restored Stopped Session/ }).click();

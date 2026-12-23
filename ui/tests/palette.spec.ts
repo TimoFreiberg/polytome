@@ -147,9 +147,9 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
   ).toBeVisible();
   await p.keyboard.press("Enter");
   await expect(palette).toHaveCount(0);
-  await expect(p.getByRole("dialog", { name: "Appearance" })).toBeVisible();
+  await expect(p.getByRole("dialog", { name: "Settings" })).toBeVisible();
   await p.keyboard.press("Escape");
-  await expect(p.getByRole("dialog", { name: "Appearance" })).toHaveCount(0);
+  await expect(p.getByRole("dialog", { name: "Settings" })).toHaveCount(0);
 
   // 6. Pressing Enter on a Session switches to that session.
   await p.keyboard.press("Meta+KeyK");

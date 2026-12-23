@@ -359,13 +359,13 @@ test("D1: CodeMirror 6 read-only viewer (10k lines virtualized, lazy languages, 
         return { bg: cs.backgroundColor, fg: cs.color };
       });
 
-    await page.locator('button[title="Appearance"]').click();
+    await page.locator('button[title="Settings"]').click();
     await page.locator('[data-theme-variant="dark"]').click();
     await page.locator('.modal button[title="Close"]').click();
     const darkColors = await readEditorColors();
     expect(darkColors).not.toBeNull();
 
-    await page.locator('button[title="Appearance"]').click();
+    await page.locator('button[title="Settings"]').click();
     await page.locator('[data-theme-variant="light"]').click();
     await page.locator('.modal button[title="Close"]').click();
 

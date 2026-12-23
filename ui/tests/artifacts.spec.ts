@@ -352,7 +352,7 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
     await expect(composer).toBeVisible();
 
     // Ensure starting in dark mode
-    await page.locator('button[title="Appearance"]').click();
+    await page.locator('button[title="Settings"]').click();
     await page.locator('[data-theme-variant="dark"]').click();
     await page.locator('.modal button[title="Close"]').click();
 
@@ -411,7 +411,7 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
     expect(afterForge.bg).not.toBe("#ff0000");
 
     // Live switch to light mode pushes updated tokens, adds .light, and dispatches themechange
-    await page.locator('button[title="Appearance"]').click();
+    await page.locator('button[title="Settings"]').click();
     await page.locator('[data-theme-variant="light"]').click();
     await page.locator('.modal button[title="Close"]').click();
 
@@ -428,7 +428,7 @@ test("HTML artifact theme bridge injects semantic variables at load, pushes live
 
     // Live switch back to dark mode removes .light and dispatches themechange again
     const eventsAfterLight = Number(await frame.locator("#theme-events").textContent());
-    await page.locator('button[title="Appearance"]').click();
+    await page.locator('button[title="Settings"]').click();
     await page.locator('[data-theme-variant="dark"]').click();
     await page.locator('.modal button[title="Close"]').click();
 

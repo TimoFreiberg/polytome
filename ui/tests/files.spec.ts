@@ -82,6 +82,20 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
     host = started.child;
 
     await page.setViewportSize({ width: 1340, height: 870 });
+    // Expose an isolated remote destination without attempting an SSH connection.
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      const server = ws.connectToServer();
+      server.onMessage((raw) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.res?.data?.hosts) {
+          msg.res.data.hosts.push({
+            host_id: "ssh:mac-mini", label: "mac-mini", is_local: false,
+            connection_state: "connected",
+          });
+          ws.send(JSON.stringify(msg));
+        } else ws.send(raw);
+      });
+    });
     await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
 
     // Create a draft session pointed at the temp jj fixture repo.
@@ -272,7 +286,8 @@ test("C2: draft session file tree, workspaces, keyboard nav, jump-to-line, image
     // SSH draft session displays "Not available over SSH yet".
     await page.keyboard.press("Meta+p");
     await expect(pickerInput).toBeVisible();
-    await pickerInput.fill("ssh:mac-mini:/srv/project");
+    await page.getByLabel("Device or host").selectOption("ssh:mac-mini");
+    await pickerInput.fill("/srv/project");
     await pickerInput.press("Enter");
     await page.locator("[data-toggle-drawer]").click();
     await page.locator('[data-rs-action="files"]').click();

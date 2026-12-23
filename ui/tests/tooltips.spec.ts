@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 test.describe("FR #20: fast, larger custom hover tooltips", () => {
-  test("opens after ~150ms with Codex typography, box metrics, and inline <kbd> shortcut pill", async ({
+  test("opens after ~300ms with Codex typography, box metrics, and inline <kbd> shortcut pill", async ({
     page: p,
   }) => {
     p.on("pageerror", (err) => {
@@ -21,15 +21,15 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     const start = Date.now();
     await p.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
 
-    // Should NOT appear immediately on cold hover (150ms delay).
+    // Should NOT appear immediately on cold hover (300ms delay).
     await p.waitForTimeout(50);
     await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
 
-    // Should appear shortly after ~150ms (far faster than native ~1000ms OS delay).
+    // Should appear shortly after ~300ms (far faster than native ~1000ms OS delay).
     const tooltip = p.locator("[data-pt-tooltip]");
     await expect(tooltip).toBeVisible({ timeout: 500 });
     const elapsed = Date.now() - start;
-    expect(elapsed).toBeGreaterThanOrEqual(120);
+    expect(elapsed).toBeGreaterThanOrEqual(270);
     expect(elapsed).toBeLessThan(600);
 
     await expect(tooltip).toHaveAttribute("role", "tooltip");
@@ -135,18 +135,17 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await expect(firstRow).toBeVisible();
     await firstRow.hover();
 
-    // Wait long enough for both FR #29 preview card (~350ms) and FR #20 tooltip (150ms).
+    // Wait long enough for both FR #29 preview card (450ms) and FR #20 tooltip (300ms).
     await expect(p.locator("[data-session-preview-card]")).toBeVisible({
       timeout: 1200,
     });
     await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
 
-    // Even hovering an action button with title inside .session should not double up.
-    const archiveBtn = firstRow.locator("button.archive");
-    if (await archiveBtn.isVisible()) {
-      await archiveBtn.hover();
-      await p.waitForTimeout(250);
-      await expect(p.locator("[data-pt-tooltip]")).toHaveCount(0);
+    for (const selector of [".archive", ".session-pin", ".session-cache"]) {
+      const action = p.locator("aside.sidebar .session " + selector).first();
+      await action.hover();
+      await expect(p.locator("[data-pt-tooltip]")).toBeVisible();
+      await expect(p.locator("[data-session-preview-card]")).toHaveCount(0);
     }
   });
 
@@ -234,7 +233,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await expect(tooltip).toHaveCount(0);
 
     // 3. Bottom edge: sidebar footer button should place above and clamp inside viewport.
-    const footerBtn = p.locator('aside.sidebar .sidebar-footer button[title="Hosts"]');
+    const footerBtn = p.locator('aside.sidebar .sidebar-footer button[title="Settings"]');
     await expect(footerBtn).toBeVisible();
     await footerBtn.hover();
     await expect(tooltip).toBeVisible({ timeout: 500 });
@@ -773,7 +772,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     const boxB = (await b.boundingBox())!;
     const boxC = (await c.boundingBox())!;
 
-    // 1. Rapid retarget while pending: A -> B -> C before 150ms delay completes.
+    // 1. Rapid retarget while pending: A -> B -> C before 300ms delay completes.
     await p.mouse.move(boxA.x + boxA.width / 2, boxA.y + boxA.height / 2);
     await p.waitForTimeout(30);
     await p.mouse.move(boxB.x + boxB.width / 2, boxB.y + boxB.height / 2);

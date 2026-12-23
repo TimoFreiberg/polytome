@@ -397,10 +397,7 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         b.textContent?.includes("Search sessions"),
       )!;
       const searchKbd = searchBtn.querySelector("kbd")!;
-      const archiveBtn = Array.from(sidebar.querySelectorAll("button")).find((b) =>
-        b.textContent?.includes("Archive"),
-      )!;
-      const hostsBtn = sidebar.querySelector<HTMLElement>('button[title="Hosts"]')!;
+      const settingsBtn = sidebar.querySelector<HTMLElement>('button[title="Settings"]')!;
       const controls = Array.from(
         sidebar.querySelectorAll<HTMLElement>(":scope > button, :scope > .row button, :scope kbd"),
       )
@@ -422,8 +419,7 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
         sidebarRight: sidebarRect.right,
         searchBtnRight: searchBtn.getBoundingClientRect().right,
         searchKbdRight: searchKbd.getBoundingClientRect().right,
-        archiveBtnRight: archiveBtn.getBoundingClientRect().right,
-        hostsBtnLeft: hostsBtn.getBoundingClientRect().left,
+        settingsBtnRight: settingsBtn.getBoundingClientRect().right,
         controls,
       };
     });
@@ -439,11 +435,8 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
     expect(overflowMetrics.searchKbdRight).toBeLessThanOrEqual(
       overflowMetrics.sidebarRight + 0.5,
     );
-    expect(overflowMetrics.archiveBtnRight).toBeLessThanOrEqual(
+    expect(overflowMetrics.settingsBtnRight).toBeLessThanOrEqual(
       overflowMetrics.sidebarRight + 0.5,
-    );
-    expect(overflowMetrics.archiveBtnRight).toBeLessThanOrEqual(
-      overflowMetrics.hostsBtnLeft + 0.5,
     );
     for (const ctrl of overflowMetrics.controls) {
       expect(ctrl.left, `sidebar control ${ctrl.label} left`).toBeGreaterThanOrEqual(
@@ -469,7 +462,7 @@ test.describe("Slice I1: Codex Desktop inspiration wins", () => {
     expect(await getRootFontSize()).toBe("14px");
 
     // Verify Appearance modal Font Size controls
-    await p.locator('button[title="Appearance"]').click();
+    await p.locator('button[title="Settings"]').click();
     await expect(p.locator("[data-font-size-value]")).toHaveText("14px");
     await p.locator("[data-font-size-inc]").click();
     await expect(p.locator("[data-font-size-value]")).toHaveText("15px");

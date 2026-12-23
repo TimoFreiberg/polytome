@@ -1,3 +1,4 @@
+import { Modal } from "./Modal";
 import {
   batch,
   createEffect,
@@ -103,7 +104,9 @@ export interface CommandPaletteProps {
   readonly onResumeHistory?: (entry: HistoricalSessionEntry) => void;
   readonly onOpenFile?: (relPath: string, opts?: { pin?: boolean }) => void;
   readonly onSelectSearchHit?: (hit: ConversationSearchHit) => void;
-  readonly onClose: (restoreFocus: boolean) => void;
+  readonly mount?: HTMLElement;
+  readonly restoreFocus?: () => HTMLElement | null | undefined;
+  readonly onClose: () => void;
 }
 
 interface SearchField {
@@ -403,6 +406,11 @@ export function CommandPalette(props: CommandPaletteProps) {
   const [textError, setTextError] = createSignal<string | null>(null);
   const [warningsExpanded, setWarningsExpanded] = createSignal(false);
 
+  let skipRestore = false;
+  function closeAfterSelection() {
+    skipRestore = true;
+    props.onClose();
+  }
   let dialogEl: HTMLDivElement | undefined;
   let inputEl: HTMLInputElement | undefined;
   let listEl: HTMLDivElement | undefined;
@@ -561,7 +569,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     lastPointerY = null;
     keyboardNavigating = false;
     window.addEventListener("mousemove", handlePointerMove, { passive: true });
-    inputEl?.focus();
     if (initialQuery && inputEl) {
       inputEl.setSelectionRange(initialQuery.length, initialQuery.length);
     }
@@ -725,11 +732,11 @@ export function CommandPalette(props: CommandPaletteProps) {
               filePath: file.relPath,
               workspace: file.workspace ?? undefined,
               onSelect: () => {
-                props.onClose(false);
+                closeAfterSelection();
                 props.onOpenFile?.(file.relPath, { pin: false });
               },
               onPinSelect: () => {
-                props.onClose(false);
+                closeAfterSelection();
                 props.onOpenFile?.(file.relPath, { pin: true });
               },
             };
@@ -766,7 +773,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         score,
         commandId: cmd.id,
         onSelect: () => {
-          props.onClose(false);
+          closeAfterSelection();
           executeCommand(cmd.id, execCtx);
         },
       });
@@ -789,7 +796,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         score,
         commandId: extra.id,
         onSelect: () => {
-          props.onClose(false);
+          closeAfterSelection();
           extra.onSelect();
         },
       });
@@ -821,7 +828,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         turnIndex: hit.turn_index,
         highlightRanges: hit.highlight_ranges,
         onSelect: () => {
-          props.onClose(false);
+          closeAfterSelection();
           props.onSelectSearchHit?.(hit);
         },
       }));
@@ -906,15 +913,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     return idx >= 0 ? flatItems()[idx] : undefined;
   };
 
-  const getTabbables = (): HTMLElement[] => {
-    if (!dialogEl) return [];
-    return Array.from(
-      dialogEl.querySelectorAll<HTMLElement>(
-        'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      ),
-    ).filter((el) => el.tabIndex >= 0 && !el.hasAttribute("disabled"));
-  };
-
   const toggleWarningsExpanded = () => {
     const next = !warningsExpanded();
     setWarningsExpanded(next);
@@ -950,29 +948,6 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || isImeEvent(e)) return;
-    if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      e.stopPropagation();
-      const tabbables = getTabbables();
-      if (tabbables.length === 0) return;
-      const active = document.activeElement as HTMLElement | null;
-      const currentIdx = active ? tabbables.indexOf(active) : -1;
-      const nextIdx =
-        currentIdx < 0
-          ? e.shiftKey
-            ? tabbables.length - 1
-            : 0
-          : (currentIdx + (e.shiftKey ? -1 : 1) + tabbables.length) %
-            tabbables.length;
-      tabbables[nextIdx]?.focus();
-      return;
-    }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      props.onClose(true);
-      return;
-    }
     const targetEl = e.target as HTMLElement | null;
     const inDiagnostics = Boolean(
       targetEl?.closest?.("[data-palette-diagnostics]"),
@@ -1066,17 +1041,21 @@ export function CommandPalette(props: CommandPaletteProps) {
   };
 
   return (
-    <div
-      class="overlay palette-overlay"
-      onClick={() => props.onClose(true)}
-    >
-      <div
-        ref={dialogEl}
-        class="modal palette"
-        role="dialog"
-        aria-label="Search sessions"
-        data-command-palette
-        onMouseDown={(e) => {
+    <Modal
+      mount={props.mount}
+      backdropClass="overlay palette-overlay"
+      dialogClass="modal palette"
+      ariaLabel="Search sessions"
+      onClose={props.onClose}
+      initialFocus={() => inputEl}
+      restoreFocus={props.restoreFocus}
+      skipRestore={() => skipRestore}
+      dialogRef={(el) => {
+        dialogEl = el;
+        el.setAttribute("data-command-palette", "");
+      }}
+      onKeyDown={handleKeyDown}
+      onDialogMouseDown={(e) => {
           const target = e.target as HTMLElement | null;
           if (
             target === inputEl ||
@@ -1089,9 +1068,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           e.preventDefault();
           inputEl?.focus();
         }}
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={handleKeyDown}
-      >
+    >
         <div class="palette-head">
           <span class="sr-only">Search sessions</span>
           <Search class="palette-search-icon" aria-hidden="true" />
@@ -1115,7 +1092,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             class="palette-close"
             title="Close"
             aria-label="Close"
-            onClick={() => props.onClose(true)}
+            onClick={() => props.onClose()}
           >
             <X />
           </button>
@@ -1376,7 +1353,6 @@ export function CommandPalette(props: CommandPaletteProps) {
             <kbd>⎋</kbd> close
           </span>
         </div>
-      </div>
-    </div>
+    </Modal>
   );
 }

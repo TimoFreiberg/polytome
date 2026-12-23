@@ -32,7 +32,7 @@ test("right sidebar tabs, toggle, keyboard cycling, close, and restore layout", 
   await expect(wb).toHaveAttribute("data-workbench-layout", "split");
 
   // Open a second tab; main conversation stays center and right sidebar hosts tabs.
-  await p.locator("[data-right-sidebar-files]").click();
+  await p.keyboard.press("Meta+Shift+KeyE");
   await expect(p.locator(".rs-tab")).toHaveCount(2);
   await expect(p.locator('[data-tab-id="files"]')).toHaveClass(/active/);
   await expect(p.locator('[data-pane="files"]')).toBeVisible();
@@ -90,7 +90,11 @@ test("sidebar archive targets hovered row and changing session disarms", async (
   await expect(p.getByText("Cold start regression", { exact: true })).toHaveCount(
     0,
   );
-  await p.getByRole("button", { name: "Archive", exact: true }).click();
+  await expect(
+    p.locator("aside.sidebar .sidebar-footer button"),
+  ).toHaveCount(1);
+  await p.locator("[data-sidebar-filter-trigger]").click();
+  await p.locator("[data-filter-archived]").click();
   await p.getByText("Cold start regression", { exact: true }).click();
   await expect(p.locator(".session.chosen")).toContainText("Cold start");
 });
@@ -101,7 +105,8 @@ test("switch session via fuzzy search and persist shortcut", async ({
   await p.getByRole("textbox", { name: "Search" }).fill("rcvy");
   await p.keyboard.press("Enter");
   await expect(p.locator(".session.chosen")).toContainText("Session recovery");
-  await p.getByTitle("Shortcuts").click();
+  await p.getByTitle("Settings").click();
+  await p.getByRole("tab", { name: "Shortcuts" }).click();
   await p.locator(".result").first().click();
   await p.keyboard.press("Alt+KeyS");
   await p.reload();
@@ -767,4 +772,19 @@ test("theme selection colors stay independent of session and tab fills", async (
       el.style.removeProperty("--prompt-sel");
     });
   }
+});
+
+test("Settings tabs share the modal focus trap and return focus to the opener", async ({ page }) => {
+  const opener = page.getByRole("button", { name: "Settings" });
+  await opener.focus();
+  await opener.press("Enter");
+  const modal = page.getByRole("dialog", { name: "Settings" });
+  await expect(modal).toHaveAttribute("aria-modal", "true");
+  await expect(modal.getByRole("tab", { name: "Appearance" })).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(modal.getByRole("tab", { name: "Shortcuts" })).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(modal.getByRole("button", { name: "Close", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(opener).toBeFocused();
 });

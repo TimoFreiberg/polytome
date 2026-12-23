@@ -19,7 +19,6 @@ import {
   ListChecks,
   Maximize2,
   Minimize2,
-  MoreVertical,
   PanelRightClose,
   Search,
   SquareTerminal,
@@ -33,7 +32,6 @@ import type {
   WorkbenchTabState,
 } from "./bridge-contract";
 import type { Pane, PaneKind } from "./model";
-import { binding, pretty } from "./keys";
 import { formatBoundaryWhitespace } from "./OverviewPopover";
 
 const VALID_TAB_KINDS = new Set<WorkbenchTabKind>([
@@ -213,10 +211,6 @@ export function RightSidebar(p: {
   onCollapse: () => void;
 }) {
   const [emptyQuery, setEmptyQuery] = createSignal("");
-  const [emptyMenuOpen, setEmptyMenuOpen] = createSignal(false);
-  let emptyMenuEl: HTMLDivElement | undefined;
-  let emptyMenuBtnEl: HTMLButtonElement | undefined;
-
   const activeTab = createMemo(() =>
     p.tabs.find((t) => t.id === p.activeTabId) ?? null,
   );
@@ -312,33 +306,6 @@ export function RightSidebar(p: {
     );
   });
 
-  createEffect(() => {
-    if (!emptyMenuOpen()) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      const target = ev.target as Node | null;
-      if (
-        target &&
-        (emptyMenuEl?.contains(target) || emptyMenuBtnEl?.contains(target))
-      ) {
-        return;
-      }
-      setEmptyMenuOpen(false);
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        setEmptyMenuOpen(false);
-        emptyMenuBtnEl?.focus();
-      }
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    onCleanup(() => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    });
-  });
   const tabIds = createMemo(
     () => p.tabs.map((t) => t.id),
     undefined,
@@ -474,15 +441,6 @@ export function RightSidebar(p: {
                   >
                     <Icon />
                     <span class="truncate preserve-space">{formatBoundaryWhitespace(tab.title)}</span>
-                    <Show when={isDirty()}>
-                      <span
-                        class="rs-tab-dirty-dot"
-                        data-tab-dirty-dot
-                        aria-label="Unsaved changes"
-                      >
-                        •
-                      </span>
-                    </Show>
                   </button>
                   <button
                     type="button"
@@ -495,6 +453,9 @@ export function RightSidebar(p: {
                       p.onCloseTab(tab.id);
                     }}
                   >
+                    <Show when={isDirty()}>
+                      <span class="rs-tab-dirty-dot" data-tab-dirty-dot aria-label="Unsaved changes">•</span>
+                    </Show>
                     <X />
                   </button>
                 </div>
@@ -502,35 +463,6 @@ export function RightSidebar(p: {
             }}
           </For>
         </div>
-        <button
-          type="button"
-          class="rs-files-btn"
-          data-right-sidebar-files
-          title={`Open Files (${pretty(binding("openFiles"))})`}
-          aria-label="Open Files"
-          onClick={(e) => {
-            if (e.detail >= 2 && performance.now() - mountedAt < 600) return;
-            p.onOpenPane(filesPane(), { pin: true });
-          }}
-        >
-          <FolderTree />
-        </button>
-        <button
-          type="button"
-          class="rs-terminal-btn"
-          data-right-sidebar-terminal
-          title={`Open Terminal (${pretty(binding("toggleTerminal"))})`}
-          aria-label="Open Terminal"
-          onClick={(e) => {
-            if (e.detail >= 2 && performance.now() - mountedAt < 600) return;
-            p.onOpenPane(
-              { id: "terminal", kind: "terminal", title: "Terminal" },
-              { pin: true },
-            );
-          }}
-        >
-          <SquareTerminal />
-        </button>
         <Show when={!p.narrow}>
           <button
             type="button"
@@ -652,68 +584,6 @@ export function RightSidebar(p: {
                     }
                   }}
                 />
-              </div>
-              <div class="rs-empty-menu-wrap">
-                <button
-                  ref={emptyMenuBtnEl}
-                  type="button"
-                  class="rs-empty-menu-btn"
-                  data-rs-empty-menu
-                  title="Sidebar actions"
-                  aria-label="Sidebar actions"
-                  aria-haspopup="menu"
-                  aria-expanded={emptyMenuOpen()}
-                  onClick={() => setEmptyMenuOpen((v) => !v)}
-                >
-                  <MoreVertical />
-                </button>
-                <Show when={emptyMenuOpen()}>
-                  <div
-                    ref={emptyMenuEl}
-                    class="rs-empty-menu"
-                    role="menu"
-                    data-rs-empty-menu-list
-                    aria-label="Sidebar actions"
-                  >
-                    <Show when={p.onOpenSearch}>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        class="rs-empty-menu-item"
-                        data-rs-empty-menu-search
-                        onClick={() => {
-                          setEmptyMenuOpen(false);
-                          const trimmed = emptyQuery().trim();
-                          setEmptyQuery("");
-                          p.onOpenSearch?.(trimmed || undefined);
-                        }}
-                      >
-                        <Search />
-                        <span>Search files &amp; commands</span>
-                      </button>
-                    </Show>
-                    <For each={quickActions()}>
-                      {(action) => {
-                        const Icon = action.icon;
-                        return (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            class="rs-empty-menu-item"
-                            onClick={() => {
-                              setEmptyMenuOpen(false);
-                              setEmptyQuery("");
-                              action.run();
-                            }}
-                          >
-                            <Icon />
-                            <span>{action.label}</span>
-                          </button>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </Show>
               </div>
             </div>
 

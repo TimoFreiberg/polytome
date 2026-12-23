@@ -68,7 +68,8 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     expect(await sessionIds()).toEqual(["a", "b", "c", "d", "e", "f"]);
 
     // Pin the second project ("rex") -> moves to the top.
-    await p.locator('[data-project-pin="ssh:mini:rex"]').click();
+    await p.locator('[data-project-group="ssh:mini:rex"] [aria-haspopup="menu"]').click();
+    await p.locator("[data-toggle-pin-project]").click();
     await expect(
       p.locator('[data-project-group="ssh:mini:rex"]'),
     ).toHaveAttribute("data-project-pinned", "true");
@@ -101,7 +102,8 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     expect(await sessionIds()).toEqual(["e", "f", "c", "d", "a", "b"]);
 
     // Unpin project and sessions -> restores original order.
-    await p.locator('[data-project-pin="ssh:mini:rex"]').click();
+    await p.locator('[data-project-group="ssh:mini:rex"] [aria-haspopup="menu"]').click();
+    await p.locator("[data-toggle-pin-project]").click();
     await p.locator('[data-session-pin="c"]').click();
     await p.locator('[data-session-pin="d"]').click();
     expect(await projectGroups()).toEqual(["local:atlas", "ssh:mini:rex"]);
@@ -342,10 +344,10 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     expect(clampInfo.overflowY).toBe("auto");
     expect(clampInfo.scrollHeight).toBeGreaterThan(clampInfo.clientHeight);
 
-    // End jumps to the last enabled option ("Mark all as read" since demo has 1 unread)
+    // End jumps to the last enabled option ("Archived sessions…")
     // and scrolls it into view inside the clamped menu.
     await p.keyboard.press("End");
-    const lastOption = menu.locator("[data-clear-all-unreads]");
+    const lastOption = menu.locator("[data-filter-archived]");
     await expect(lastOption).toBeFocused();
     const lastVisible = await menu.evaluate((el) => {
       const active = document.activeElement as HTMLElement | null;
@@ -389,6 +391,9 @@ test.describe("N4 sidebar pinning and activity filters", () => {
     await expect(menu).toBeVisible();
     await expect(menu.locator('[data-filter-option="running"]')).toBeFocused();
     await p.keyboard.press("End");
+    await expect(menu.locator("[data-filter-archived]")).toBeFocused();
+    await p.keyboard.press("ArrowUp");
+    await expect(menu.locator("[data-clear-all-unreads]")).toBeFocused();
     await p.keyboard.press("ArrowUp");
     await expect(menu.locator("[data-filter-clear]")).toBeFocused();
     await p.keyboard.press("Space");
@@ -500,7 +505,8 @@ test.describe("N4 sidebar pinning and activity filters", () => {
       const secondGroup = initialGroups[1]!;
 
       // Pin the second project group -> moves to top.
-      await p.locator(`[data-project-pin="${secondGroup}"]`).click();
+      await p.locator(`[data-project-group="${secondGroup}"] [aria-haspopup="menu"]`).click();
+      await p.locator("[data-toggle-pin-project]").click();
       await expect
         .poll(projectGroups)
         .toEqual([secondGroup, initialGroups[0]!]);

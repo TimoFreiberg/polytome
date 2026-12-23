@@ -14,6 +14,7 @@ import {
   Check,
   Copy,
   Layers,
+  Server,
   MessageSquare,
   X,
 } from "lucide-solid";
@@ -1081,6 +1082,13 @@ export function Workbench(p: {
         </Show>
         <div class="bar workbench-bar">
           <div class="wb-bar-head">
+            <Show when={p.session.host && p.session.host !== "local"}>
+              <span class="wb-host" role="img"
+                aria-label={`SSH · ${p.session.host.replace(/^ssh:/, "")}`}
+                title={`SSH · ${p.session.host.replace(/^ssh:/, "")}`}>
+                <Server />
+              </span>
+            </Show>
             <span class="truncate">{p.session.title}</span>
             <Show when={rawSessionId()}>
               {(sid) => (

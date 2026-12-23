@@ -53,6 +53,7 @@ export type Session = {
   isDraft?: boolean;
   launching?: boolean;
   running: boolean;
+  disconnected?: boolean;
   starred?: boolean;
   waiting?: boolean;
   busy?: boolean;
@@ -122,6 +123,7 @@ export interface Client {
   ) => Promise<SearchConversationsResponse>;
   resume?: (host_id: string, session_id: string) => Promise<string>;
   hosts?: () => HostSummary[];
+  reconnectNow?: () => void;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
   configure?: (hosts: SshHostInput[]) => Promise<void>;
   themes?: () => ThemeCatalogEntry[];

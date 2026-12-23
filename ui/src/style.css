@@ -335,11 +335,13 @@ small svg.lucide {
   z-index: 4;
   position: relative;
   background: transparent;
-  transition: background 0.12s ease;
 }
-.sidebar-resize:hover,
-.sidebar-resize.dragging {
-  background: color-mix(in srgb, var(--gold) 35%, transparent);
+.sidebar-resize:hover::after,
+.sidebar-resize.dragging::after {
+  content: "";
+  position: absolute;
+  inset: 0 2px;
+  background: var(--accent);
 }
 @container sidebar (max-width: 175px) {
   .sidebar kbd {
@@ -366,7 +368,7 @@ small svg.lucide {
     width: 14px;
     height: 14px;
   }
-  .sidebar-footer > button:first-child .truncate {
+  .sidebar-footer > button .truncate {
     display: none;
   }
   .session button {
@@ -558,7 +560,7 @@ small svg.lucide {
   position: absolute;
   right: 30px;
   opacity: 0;
-  background: inherit;
+  background: transparent;
   color: var(--mut);
   padding: 5px;
 }
@@ -578,7 +580,7 @@ small svg.lucide {
 .session:focus-within .session-pin,
 .session .session-pin:focus-visible {
   opacity: 1;
-  background: inherit;
+  background: transparent;
 }
 .session .session-pin:hover {
   color: var(--gold, var(--accent));
@@ -587,7 +589,7 @@ small svg.lucide {
   position: absolute;
   right: 2px;
   opacity: 0;
-  background: inherit;
+  background: transparent;
   padding: 6px;
 }
 .session:hover .archive,
@@ -600,9 +602,33 @@ small svg.lucide {
 .session.pinned button.fill {
   padding-right: 54px;
 }
-.session:hover button.fill,
-.session:focus-within button.fill {
-  padding-right: 56px;
+.session:is(:hover, :focus-within) button.fill {
+  mask-image: linear-gradient(to left, transparent 53px, black 68px);
+}
+.session-empty {
+  flex: 1;
+}
+.session-empty button {
+  width: 100%;
+  gap: 12px;
+  padding: 10px 14px;
+}
+.session-empty kbd {
+  margin-left: auto;
+  color: var(--mut);
+}
+.settings-tabs {
+  padding: 3px;
+  border-radius: var(--radius);
+  background: var(--hover);
+}
+.settings-tabs button {
+  flex: 1;
+  justify-content: center;
+}
+.settings-tabs [aria-selected="true"] {
+  background: var(--popup);
+  box-shadow: 0 1px 3px #0002;
 }
 .empty {
   display: grid;
@@ -828,7 +854,7 @@ small svg.lucide {
   position: fixed;
   z-index: 20;
   bottom: 15px;
-  left: 15px;
+  right: 15px;
   max-width: min(360px, 92vw);
   font-size: calc(13px * var(--pt-font-scale, 1));
 }
@@ -1761,38 +1787,45 @@ article img {
   margin: 12px 0 2px;
   gap: 2px;
   padding-right: 4px;
+  position: relative;
 }
-.project-head .project-pin,
-.project-head .project-add {
-  opacity: 0;
-  padding: 4px;
-  color: var(--mut);
+.project > svg.lucide {
+  color: color-mix(in srgb, var(--folder-tint, var(--mut)) 75%, var(--fg));
   flex: none;
 }
-.project-head .project-pin svg.lucide {
-  width: 13px;
-  height: 13px;
+.project-actions {
+  position: absolute;
+  right: 2px;
+  gap: 0;
+  opacity: 0;
 }
-.project-head .project-pin.pinned {
-  opacity: 1;
-  color: var(--gold, var(--accent));
+.project-actions button {
+  padding: 4px;
+  color: var(--mut);
 }
-.project-head .project-pin.pinned svg.lucide {
-  fill: currentColor;
-}
-.project-head:hover .project-pin,
-.project-head:focus-within .project-pin,
-.project-head .project-pin:focus-visible,
-.project-head:hover .project-add,
-.project-head:focus-within .project-add,
-.project-head .project-add:focus-visible {
+.project-head:is(:hover, :focus-within) .project-actions {
   opacity: 1;
 }
-.project-head .project-pin:hover {
-  color: var(--gold, var(--accent));
+.project-head:is(:hover, :focus-within) .project-host:not(.failed) {
+  opacity: 0;
+  pointer-events: none;
 }
-.project-head .project-add:hover {
-  color: var(--fg);
+.project-head:is(:hover, :focus-within) .project {
+  mask-image: linear-gradient(to left, transparent 48px, black 60px);
+}
+.project-head:has(.failed) {
+  padding-right: 50px;
+}
+.project-head:has(.failed) .project {
+  mask-image: none;
+}
+.wb-host {
+  display: inline-flex;
+  color: var(--mut);
+}
+.wb-host svg.lucide {
+  width: 14px;
+  height: 14px;
 }
 .sidebar-head {
   align-items: center;
@@ -1898,6 +1931,9 @@ article img {
   font-size: 12.5px;
   color: var(--mut);
 }
+.sidebar-filter-action .sidebar-filter-check {
+  color: currentColor;
+}
 .sidebar-filter-action:hover {
   color: var(--fg);
 }
@@ -1968,7 +2004,21 @@ article img {
   font-size: 11px;
   color: var(--mut);
 }
+.project-host[data-state="connected"] svg {
+  color: var(--success);
+}
+.project-host.failed {
+  color: var(--error);
+}
+.project-host:disabled {
+  opacity: 1;
+  cursor: default;
+}
 .project-host {
+  padding: 3px 5px;
+  border-radius: 6px;
+  background: var(--hover);
+  color: var(--mut);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -2276,6 +2326,10 @@ article img {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--mut);
+}
+.host-row > small {
+  max-width: 45%;
+  overflow-wrap: anywhere;
 }
 .host-row {
   justify-content: space-between;
@@ -3320,11 +3374,21 @@ input.jj-rev-input,
   font-style: italic;
 }
 .rs-tab-close {
+  position: relative;
   flex: none;
   padding: 4px;
   margin-right: 2px;
   color: var(--mut);
   border-radius: 4px;
+}
+.rs-tab:not(:hover, .active, :focus-within) .rs-tab-close svg {
+  opacity: 0;
+}
+.rs-tab:not(:hover, .active, :focus-within) .rs-tab-close {
+  pointer-events: none;
+}
+.rs-tab:is(:hover, .active, :focus-within) .rs-tab-dirty-dot {
+  opacity: 0;
 }
 .rs-tab-close svg.lucide {
   width: 12.5px;
@@ -3334,8 +3398,6 @@ input.jj-rev-input,
   color: var(--fg);
   background: var(--active);
 }
-.rs-files-btn,
-.rs-terminal-btn,
 .rs-zoom,
 .rs-collapse {
   flex: none;
@@ -3486,70 +3548,6 @@ input.jj-rev-input,
   padding: 0;
 }
 .rs-search-input::placeholder {
-  color: var(--mut);
-}
-.rs-empty-menu-wrap {
-  position: relative;
-  flex: none;
-}
-.rs-empty-menu-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--mut);
-}
-.rs-empty-menu-btn:hover,
-.rs-empty-menu-btn:focus-visible {
-  color: var(--fg);
-  background: var(--hover);
-}
-.rs-empty-menu-btn svg.lucide {
-  width: 15px;
-  height: 15px;
-}
-.rs-empty-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  z-index: 50;
-  min-width: 190px;
-  padding: 4px;
-  border-radius: var(--panel-radius);
-  border: 1px solid var(--divider);
-  background: var(--popup);
-  box-shadow: var(--shadow);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.rs-empty-menu-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 9px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--fg);
-  font-size: 12.5px;
-  text-align: left;
-  white-space: nowrap;
-}
-.rs-empty-menu-item:hover,
-.rs-empty-menu-item:focus-visible {
-  background: var(--hover);
-}
-.rs-empty-menu-item svg.lucide {
-  width: 14px;
-  height: 14px;
-  flex: none;
   color: var(--mut);
 }
 .rs-action-list {
@@ -3867,7 +3865,7 @@ input.jj-rev-input,
 .file-external-btn { padding: 2px 7px; font-size: 11.5px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--fg); display: inline-flex; align-items: center; gap: 4px; }
 .file-external-btn:hover { border-color: color-mix(in srgb, var(--gold) 60%, var(--line)); }
 .file-external-btn svg.lucide { width: 12px; height: 12px; }
-.rs-tab-dirty-dot { flex: none; color: var(--gold); font-weight: 700; line-height: 1; }
+.rs-tab-dirty-dot { position: absolute; inset: 0; display: grid; place-items: center; color: var(--gold); font-weight: 700; line-height: 1; }
 .rs-dirty-confirm, .file-conflict-banner, .file-error-banner { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid color-mix(in srgb, var(--warning, var(--gold)) 55%, var(--line)); background: color-mix(in srgb, var(--warning, var(--gold)) 14%, var(--rail)); font-size: 12px; color: var(--fg); }
 .file-error-banner { border-bottom-color: color-mix(in srgb, var(--error) 55%, var(--line)); background: color-mix(in srgb, var(--error) 12%, var(--rail)); }
 .file-conflict-overwrite { border-color: color-mix(in srgb, var(--error) 55%, var(--line)); color: var(--error); }

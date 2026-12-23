@@ -366,16 +366,17 @@ test("full live flow on pt-headless-host + pt-core + pt-sim-fixture", async ({
     await expect(handoff).toHaveCount(0, { timeout: 10_000 });
 
     // Hosts modal exposes connection states and SSH alias configuration.
-    await page.getByTitle("Hosts").click();
-    const hostsDialog = page.getByRole("dialog", { name: "Hosts" });
+    await page.getByTitle("Add project").click();
+    await page.getByLabel("Device or host").selectOption("manage");
+    const hostsDialog = page.getByRole("dialog", { name: "Manage SSH hosts" });
     await expect(hostsDialog).toContainText("Local");
     await expect(hostsDialog.getByLabel("SSH host alias")).toBeVisible();
     await hostsDialog.getByTitle("Close").click();
     await expect(hostsDialog).toHaveCount(0);
 
     // Appearance applies dynamic tokens from pt-core as CSS custom properties.
-    await page.getByTitle("Appearance").click();
-    const appearance = page.getByRole("dialog", { name: "Appearance" });
+    await page.getByTitle("Settings").click();
+    const appearance = page.getByRole("dialog", { name: "Settings" });
     await appearance.getByRole("radio", { name: "Dark" }).click();
     await appearance.getByRole("button", { name: /Rose Pine/ }).click();
     const bgToken = await page
@@ -626,9 +627,8 @@ test("real polytoken 0.10.3 daemon lifecycle through the GUI", async ({
     ).toBeVisible();
 
     // Archive modal opens cleanly with searchable stopped history.
-    await page
-      .getByRole("button", { name: "Archive", exact: true })
-      .click();
+    await page.locator("[data-sidebar-filter-trigger]").click();
+    await page.locator("[data-filter-archived]").click();
     const dialog = page.getByRole("dialog", { name: "Archive" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("textbox", { name: "Search" })).toBeVisible();

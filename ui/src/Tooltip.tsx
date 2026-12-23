@@ -1,7 +1,7 @@
 import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 
-export const TOOLTIP_OPEN_DELAY_MS = 150;
+export const TOOLTIP_OPEN_DELAY_MS = 300;
 export const TOOLTIP_SKIP_DELAY_MS = 300;
 const VIEWPORT_MARGIN = 8;
 const ANCHOR_GAP = 8;
@@ -9,7 +9,7 @@ const ANCHOR_GAP = 8;
 const TOOLTIP_TARGET_SELECTOR =
   "[data-tooltip], [title], [data-pt-title-stash]";
 const EXCLUDED_ANCESTOR_SELECTOR =
-  ".session, .chip, [data-tooltip-ignore], [data-pt-tooltip], [data-summary-tooltip], .summary-tooltip";
+  ".chip, [data-tooltip-ignore], [data-pt-tooltip], [data-summary-tooltip], .summary-tooltip";
 
 const MODIFIER_GLYPH_RE = /[⌘⇧⌥⌃]/;
 const MODIFIER_WORD_CHORD_RE =
@@ -75,6 +75,7 @@ function findTooltipTarget(node: EventTarget | null): HTMLElement | null {
   const target = node.closest<HTMLElement>(TOOLTIP_TARGET_SELECTOR);
   if (!target) return null;
   if (target.closest(EXCLUDED_ANCESTOR_SELECTOR)) return null;
+  if (target.closest(".session") && !target.matches(".session-pin, .archive, .session-cache")) return null;
   return target;
 }
 

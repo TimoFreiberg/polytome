@@ -113,7 +113,7 @@ test.describe("FR #25: Cmd+W closes active tab or transcript", () => {
 
     // Shortcuts modal lists closeTab with expected shortcut badge.
     await p.keyboard.press("Meta+Slash");
-    const shortcutsDialog = p.getByRole("dialog", { name: "Shortcuts" });
+    const shortcutsDialog = p.getByRole("dialog", { name: "Settings" });
     await expect(shortcutsDialog).toBeVisible();
     const shortcutRow = shortcutsDialog.locator('[data-command-id="closeTab"]');
     await expect(shortcutRow).toBeVisible();

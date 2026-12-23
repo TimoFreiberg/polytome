@@ -2663,9 +2663,8 @@ test("REQ-009 lazy new session (Opt+N & group +), Cmd+P project picker, destinat
   );
   const pickerInput = p.getByLabel("Search projects or enter path");
   await pickerInput.fill("shared");
-  // Both local and ssh:prod entries for /srv/shared-svc appear distinctly!
-  await expect(p.locator(".modal .project-result")).toHaveCount(2);
-  await p.keyboard.press("ArrowDown"); // select ssh:prod entry
+  await expect(p.locator(".modal .project-result")).toHaveCount(1);
+  await p.getByLabel("Device or host").selectOption("ssh:prod");
   await expect(p.locator('.modal .result[data-kbd-focus="true"]')).toContainText(
     "prod",
   );
@@ -5302,7 +5301,7 @@ test("REQ-023: Polytoken themes follow config/variant, support user YAML + sessi
   );
   expect(roseDarkBg).toBe("#191724");
 
-  await p.getByRole("button", { name: "Appearance" }).click();
+  await p.getByRole("button", { name: "Settings" }).click();
   await expect(p.locator("[data-theme-reset]")).toBeVisible();
   await p.locator("[data-theme-reset]").click();
   await expect(shell).toHaveAttribute("data-theme", "quiet-alloy");
@@ -5901,7 +5900,8 @@ test("REQ-031: archive failure update before stopping reply keeps restored row a
   await expect(p.locator(".toast").getByRole("button", { name: "Undo" })).toHaveCount(
     0,
   );
-  await p.getByRole("button", { name: "Archive", exact: true }).click();
+  await p.locator("[data-sidebar-filter-trigger]").click();
+  await p.locator("[data-filter-archived]").click();
   await expect(p.getByRole("dialog")).toBeVisible();
   await expect(p.getByRole("dialog")).not.toContainText("Recently archived");
   await expect(p.getByRole("dialog")).not.toContainText("Flaky Shell");
@@ -6152,7 +6152,8 @@ test("REQ-031: mixed batch archive surfaces the failed session instead of a blan
   expect(toasts.some((t) => t.includes("Stopping and archiving 2 sessions"))).toBe(
     true,
   );
-  await p.getByRole("button", { name: "Archive", exact: true }).click();
+  await p.locator("[data-sidebar-filter-trigger]").click();
+  await p.locator("[data-filter-archived]").click();
   await expect(p.getByRole("dialog")).toBeVisible();
   await expect(p.getByRole("dialog")).toContainText("Recently archived");
   await expect(p.getByRole("dialog")).toContainText("Good Shell");
@@ -7872,13 +7873,13 @@ test("sidebar adds an SSH project and switches hosts at the same path", async ({
   });
   await page.goto("/?pt_token=test");
   const add = page.getByRole("button", { name: "Add project", exact: true });
-  const machine = page.getByLabel("Target host");
+  const machine = page.getByLabel("Device or host");
   const input = page.getByLabel("Search projects or enter path");
   const local = page.locator('[data-project-group="local:/work/atlas"]');
   const remote = page.locator('[data-project-group="ssh:dev:/work/atlas"]');
   await add.click();
   await input.fill(path);
-  await page.getByRole("button", { name: "Add SSH host" }).click();
+  await machine.selectOption("manage");
   await page.getByLabel("SSH host alias").fill("dev");
   await page.getByRole("button", { name: "Add host", exact: true }).click();
   await expect(machine).toHaveValue("ssh:dev");
@@ -7922,4 +7923,61 @@ test("sidebar adds an SSH project and switches hosts at the same path", async ({
   await expect(page.locator("[data-composer-project]")).toHaveText(
     "atlas · dev",
   );
+});
+
+test("remote project status follows host updates and retries through bootstrap", async ({ page }) => {
+  const host = {
+    host_id: "ssh:dev", label: "dev", ssh_target: "dev",
+    is_local: false, connection_state: "connected",
+  };
+  const remote = {
+    ...session, session_key: "ssh:dev:a", host_id: host.host_id,
+    remote_host_label: "dev", project_path: "/work/atlas",
+  };
+  let refreshes = 0;
+  let disconnect = () => {};
+  let loseSession = () => {};
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    loseSession = () => ws.send(JSON.stringify({ event: {
+      type: "sessions_updated",
+      sessions: [{ ...remote, lifecycle: "disconnected" }],
+      archived_recent: [],
+    } }));
+    disconnect = () => ws.send(JSON.stringify({ event: {
+      type: "hosts_updated",
+      hosts: [{ ...host, connection_state: "error", last_error: "Connection refused" }],
+    } }));
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        refreshes++;
+        data = { sessions: [remote], archived_recent: [], slash_commands: [], hosts: [host] };
+      }
+      if (req.type === "subscribe_session") data = { ...view, session_key: remote.session_key };
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+  await page.goto("/?pt_token=test");
+  const project = page.locator('[data-project-host="ssh:dev"]');
+  const badge = project.locator(".project-host");
+  const add = project.locator("[data-project-new]");
+  await expect(page.locator(".wb-host")).toHaveAttribute("aria-label", "SSH · dev");
+  await expect(badge).toHaveAttribute("data-state", "connected");
+  disconnect();
+  await expect(badge).toHaveAccessibleName(/Connection refused.*Reconnect/);
+  await expect(add).toBeDisabled();
+  await expect(add).toHaveAttribute("title", /Connection refused/);
+  await add.hover();
+  await expect(page.getByRole("tooltip")).toContainText("Connection refused");
+  await badge.click();
+  await expect.poll(() => refreshes).toBeGreaterThan(1);
+  await expect(add).toBeEnabled();
+  loseSession();
+  await expect(page.locator(".session .state")).toHaveAccessibleName("Disconnected");
+  await project.hover();
+  await project.getByRole("button", { name: /Project menu/ }).click();
+  await expect(page.getByRole("menuitem", { name: "Reconnect" })).toBeVisible();
+  await page.getByRole("menuitem", { name: "Edit connection…" }).click();
+  await expect(page.getByLabel("SSH host alias")).toHaveValue("dev");
 });

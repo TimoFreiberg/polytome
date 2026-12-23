@@ -113,7 +113,7 @@ test("I2: notification & prevent-sleep prefs persist across reload and suppressi
     });
 
     await page.goto(started.bootUrl);
-    await expect(page.locator('button[title="Appearance"]')).toBeVisible();
+    await expect(page.locator('button[title="Settings"]')).toBeVisible();
 
     // 0. Appearance modal geometry at 1340x870 and 760x520:
     // no checkbox/select overlaps its caption, sound selector fits horizontally,
@@ -123,7 +123,7 @@ test("I2: notification & prevent-sleep prefs persist across reload and suppressi
       { width: 760, height: 520 },
     ]) {
       await page.setViewportSize(vp);
-      await page.locator('button[title="Appearance"]').click();
+      await page.locator('button[title="Settings"]').click();
       const modal = page.locator(".modal.appearance");
       await expect(modal).toBeVisible();
 
@@ -205,7 +205,7 @@ test("I2: notification & prevent-sleep prefs persist across reload and suppressi
     await page.setViewportSize({ width: 1340, height: 870 });
 
     // 1. Open Appearance modal and verify defaults + update all I2 prefs.
-    await page.locator('button[title="Appearance"]').click();
+    await page.locator('button[title="Settings"]').click();
     await expect(page.locator("[data-notifications-settings]")).toBeVisible();
     await expect(page.locator('[data-notif-turn-mode="unfocused"]')).toHaveAttribute(
       "aria-checked",
@@ -224,8 +224,8 @@ test("I2: notification & prevent-sleep prefs persist across reload and suppressi
     // Wait for save_preferences RPCs to flush, then reload and verify persistence.
     await page.waitForTimeout(250);
     await page.reload();
-    await expect(page.locator('button[title="Appearance"]')).toBeVisible();
-    await page.locator('button[title="Appearance"]').click();
+    await expect(page.locator('button[title="Settings"]')).toBeVisible();
+    await page.locator('button[title="Settings"]').click();
 
     await expect(page.locator('[data-notif-turn-mode="always"]')).toHaveAttribute(
       "aria-checked",
@@ -737,7 +737,7 @@ test("I2: seeded in-flight error suppresses same-turn text changes and terminal 
   });
 
   await page.goto("/");
-  await expect(page.locator('button[title="Appearance"]')).toBeVisible();
+  await expect(page.locator('button[title="Settings"]')).toBeVisible();
 
   const pushSessions = (sessions: unknown[]) => {
     activeWs!.send(
