@@ -65,7 +65,7 @@ function readThemeOptions(anchor: HTMLElement | null): {
   const root = themeRootOf(anchor);
   const s = getComputedStyle(root);
   const light = root.dataset.variant === "light";
-  const bg = cssVar(s, "--bg") || (light ? "#ffffff" : "#0e0f12");
+  const bg = cssVar(s, "--bg") || (light ? "#ffffff" : "#181818");
   const fg = cssVar(s, "--fg", "--ink") || (light ? "#1e1e1e" : "#dcdcdc");
   const accent = cssVar(s, "--accent", "--gold") || (light ? "#0064dc" : "#78c8ff");
   const red = cssVar(s, "--error") || (light ? "#b40000" : "#ff6464");

@@ -73,6 +73,13 @@ pub(crate) fn load_themes(
         }
     }
 
+    // Lift Polytoken Default's pure-black dark surfaces to a softer dark grey ramp
+    // before user YAML themes load, so a user's themes/default.yaml still takes precedence
+    // and default_dark_tokens() does not leak into other themes.
+    if let Some(entry) = by_id.get_mut("default") {
+        apply_polytome_default_dark_overrides(entry);
+    }
+
     // 2. User YAML themes in <config_dir>/themes/*.yaml / *.yml.
     if let Some(dir) = config_dir {
         let themes_dir = dir.join("themes");
@@ -504,6 +511,26 @@ fn resolve_json_pointer<'a>(doc: &'a Value, ptr: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+const POLYTOME_DEFAULT_DARK_OVERRIDES: &[(&str, &str)] = &[
+    ("bg", "#181818"),
+    ("rail", "#212121"),
+    ("box", "#2d2d2d"),
+    ("status-bg", "#303030"),
+    ("mut", "#afafaf"),
+    ("dim", "#9b9b9b"),
+    ("line", "#414141"),
+    ("line-focus", "#5d5d5d"),
+    ("muted-emph", "#afafaf"),
+    ("syn-comment", "#9b9b9b"),
+];
+
+fn apply_polytome_default_dark_overrides(entry: &mut ThemeCatalogEntry) {
+    for &(key, value) in POLYTOME_DEFAULT_DARK_OVERRIDES {
+        entry.dark_tokens.insert(key.to_string(), value.to_string());
+    }
+    entry.tokens = entry.dark_tokens.clone();
+}
+
 fn token_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
         .iter()
@@ -777,6 +804,167 @@ light:
             default_polytoken_config_dir_with_env(Some(&data_dir), Some("/theme/config-dir"), &ambient),
             Some(sibling_cfg)
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_themes_fallback_applies_soft_dark_overrides_to_default() {
+        let resolved = load_themes(None, None);
+        let def = resolved
+            .themes
+            .iter()
+            .find(|t| t.id == "default")
+            .expect("fallback default theme");
+        assert_eq!(def.source, ThemeSource::PolytokenBuiltin);
+        for &(key, expected) in POLYTOME_DEFAULT_DARK_OVERRIDES {
+            assert_eq!(
+                def.dark_tokens.get(key).map(String::as_str),
+                Some(expected),
+                "dark_tokens[{key}]"
+            );
+            assert_eq!(
+                def.tokens.get(key).map(String::as_str),
+                Some(expected),
+                "tokens[{key}]"
+            );
+        }
+        // Foreground, accents, and light theme remain unchanged.
+        assert_eq!(def.dark_tokens.get("fg").map(String::as_str), Some("#dcdcdc"));
+        assert_eq!(def.dark_tokens.get("accent").map(String::as_str), Some("#78c8ff"));
+        assert_eq!(def.dark_tokens.get("code-inline").map(String::as_str), Some("#ff8cb4"));
+        assert_eq!(def.light_tokens.get("bg").map(String::as_str), Some("#ffffff"));
+        assert_eq!(def.light_tokens.get("fg").map(String::as_str), Some("#1e1e1e"));
+        assert_eq!(def.tokens, def.dark_tokens);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_themes_binary_path_applies_soft_dark_overrides_only_to_default() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-themes-bin-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let bin = tmp.join("polytoken-fake");
+        let script = r##"#!/bin/sh
+if [ "$1" = "theme" ] && [ "$2" = "list" ]; then
+  printf '[{"identity":"default","source":"built-in"},{"identity":"other","source":"built-in"}]\n'
+  exit 0
+fi
+if [ "$1" = "vfs" ] && [ "$2" = "cat" ] && [ "$3" = "polytoken://themes/default.yaml" ]; then
+  cat <<'EOF'
+version: 1
+title: Polytoken Default
+dark:
+  app_background:
+    bg: { rgb: "#000000" }
+  floating_window_background:
+    bg: { rgb: "#121212" }
+  body:
+    fg: { rgb: "#dcdcdc" }
+  accent:
+    fg: { rgb: "#78c8ff" }
+light:
+  app_background:
+    bg: { rgb: "#ffffff" }
+EOF
+  exit 0
+fi
+if [ "$1" = "vfs" ] && [ "$2" = "cat" ] && [ "$3" = "polytoken://themes/other.yaml" ]; then
+  cat <<'EOF'
+version: 1
+title: Other Builtin
+dark:
+  body:
+    fg: { rgb: "#eeeeee" }
+light:
+  app_background:
+    bg: { rgb: "#fafafa" }
+EOF
+  exit 0
+fi
+exit 1
+"##;
+        std::fs::write(&bin, script).expect("write fake binary");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake binary");
+
+        let resolved = load_themes(Some(&bin), None);
+        let def = resolved
+            .themes
+            .iter()
+            .find(|t| t.id == "default")
+            .expect("binary default theme");
+        assert_eq!(def.source, ThemeSource::PolytokenBuiltin);
+        for &(key, expected) in POLYTOME_DEFAULT_DARK_OVERRIDES {
+            assert_eq!(
+                def.dark_tokens.get(key).map(String::as_str),
+                Some(expected),
+                "binary default dark_tokens[{key}]"
+            );
+            assert_eq!(
+                def.tokens.get(key).map(String::as_str),
+                Some(expected),
+                "binary default tokens[{key}]"
+            );
+        }
+        assert_eq!(def.dark_tokens.get("accent").map(String::as_str), Some("#78c8ff"));
+        assert_eq!(def.light_tokens.get("bg").map(String::as_str), Some("#ffffff"));
+
+        // Non-default built-in themes must not receive POLYTOME_DEFAULT_DARK_OVERRIDES.
+        let other = resolved
+            .themes
+            .iter()
+            .find(|t| t.id == "other")
+            .expect("other builtin theme");
+        assert_eq!(other.dark_tokens.get("bg").map(String::as_str), Some("#000000"));
+        assert_eq!(other.dark_tokens.get("rail").map(String::as_str), Some("#121212"));
+        assert_eq!(other.dark_tokens.get("fg").map(String::as_str), Some("#eeeeee"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_themes_user_default_yaml_takes_precedence_over_soft_dark_overrides() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-themes-user-default-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let themes_dir = tmp.join("themes");
+        std::fs::create_dir_all(&themes_dir).expect("mkdir themes");
+        let user_yaml = r##"
+version: 1
+title: Custom Default
+dark:
+  app_background:
+    bg: { rgb: "#050505" }
+  floating_window_background:
+    bg: { rgb: "#0a0a0a" }
+  body:
+    fg: { rgb: "#f0f0f0" }
+light:
+  app_background:
+    bg: { rgb: "#fcfcfc" }
+"##;
+        std::fs::write(themes_dir.join("default.yaml"), user_yaml).expect("write user default.yaml");
+
+        let resolved = load_themes(None, Some(&tmp));
+        let def = resolved
+            .themes
+            .iter()
+            .find(|t| t.id == "default")
+            .expect("user default theme");
+        assert_eq!(def.source, ThemeSource::PolytokenUser);
+        assert_eq!(def.title, "Custom Default");
+        assert_eq!(def.dark_tokens.get("bg").map(String::as_str), Some("#050505"));
+        assert_eq!(def.dark_tokens.get("rail").map(String::as_str), Some("#0a0a0a"));
+        assert_eq!(def.tokens.get("bg").map(String::as_str), Some("#050505"));
+        // Unspecified tokens in user YAML inherit Polytoken's default_dark_tokens(), not Polytome's overrides.
+        assert_eq!(def.dark_tokens.get("box").map(String::as_str), Some("#1b1b1b"));
+        assert_eq!(def.light_tokens.get("bg").map(String::as_str), Some("#fcfcfc"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

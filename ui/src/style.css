@@ -15,19 +15,19 @@ body {
   font-size: calc(14px * var(--pt-font-scale, 1));
   line-height: 1.5;
   color: #dcdcdc;
-  background: #0e0f12;
+  background: #181818;
   overflow-x: hidden;
 }
 .shell {
-  --bg: #0e0f12;
-  --rail: #141519;
-  --box: #1b1c21;
-  --status-bg: #26282f;
+  --bg: #181818;
+  --rail: #212121;
+  --box: #2d2d2d;
+  --status-bg: #303030;
   --fg: #dcdcdc;
-  --mut: #969696;
-  --dim: #7c7c82;
-  --line: #34363d;
-  --line-focus: #505462;
+  --mut: #afafaf;
+  --dim: #9b9b9b;
+  --line: #414141;
+  --line-focus: #5d5d5d;
   --accent: #78c8ff;
   --gold: var(--accent);
   --error: #ff6464;
@@ -40,14 +40,14 @@ body {
   --prompt-sel: #2c3d59;
   --link: #64b4ff;
   --code-inline: #ff8cb4;
-  --muted-emph: #969696;
+  --muted-emph: #afafaf;
   --diff-add: #50dc50;
   --diff-del: #ff6464;
   --diff-ctx: #b4b4b4;
   --diff-hunk: #64b4ff;
   --syn-keyword: #78a0ff;
   --syn-string: #64dc64;
-  --syn-comment: #8c8c8c;
+  --syn-comment: #9b9b9b;
   --syn-literal: #ffa550;
   --syn-type: #50c8dc;
   --syn-function: #dcc850;
