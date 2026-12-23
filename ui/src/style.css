@@ -3872,6 +3872,11 @@ input.jj-rev-input,
   padding: 0 7px;
   font-size: 12px;
 }
+.diff-range-sep {
+  flex: none;
+  font-size: 11.5px;
+  user-select: none;
+}
 .diff-custom-group button {
   flex: none;
   margin: 0;

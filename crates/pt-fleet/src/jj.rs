@@ -1420,10 +1420,17 @@ fn resolve_file_show_rev(spec: &JjDiffSpec, side: JjDiffSide) -> Result<String, 
     match (spec, side) {
         (JjDiffSpec::WorkingCopy, JjDiffSide::New) => Ok("@".to_string()),
         (JjDiffSpec::WorkingCopy, JjDiffSide::Old) => Ok("@-".to_string()),
-        (JjDiffSpec::Revision { rev }, JjDiffSide::New) => validate_operand(rev, "revision"),
+        (JjDiffSpec::Revision { rev }, JjDiffSide::New) => {
+            let valid = validate_operand(rev, "revision")?;
+            if valid.trim() == "@" {
+                Ok("@".to_string())
+            } else {
+                Ok(format!("heads({valid})"))
+            }
+        }
         (JjDiffSpec::Revision { rev }, JjDiffSide::Old) => {
             let valid = validate_operand(rev, "revision")?;
-            Ok(format!("parents({valid})"))
+            Ok(format!("parents(roots({valid}))"))
         }
         (JjDiffSpec::Range { to, .. }, JjDiffSide::New) => {
             validate_operand(to, "range end revision")

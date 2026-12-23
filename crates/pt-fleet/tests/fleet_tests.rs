@@ -942,6 +942,170 @@ async fn jj_diff_presets_workspaces_and_invalid_revspec() {
 }
 
 #[tokio::test]
+async fn jj_diff_advanced_trunk_uses_fork_point_and_separates_revset_from_endpoints() {
+    let temp = TempDir::new("jj-advanced-trunk");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).expect("src dir");
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2\nline3\n").expect("base file");
+
+    run_jj(&repo, &["git", "init", "--colocate"]).await;
+    run_jj(&repo, &["config", "set", "--repo", "user.name", "Test"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", "user.email", "test@example.com"],
+    )
+    .await;
+    run_jj(&repo, &["describe", "-m", "base"]).await;
+    run_jj(&repo, &["bookmark", "create", "main", "-r", "@"]).await;
+    run_jj(
+        &repo,
+        &["config", "set", "--repo", r#"revset-aliases."trunk()""#, "main"],
+    )
+    .await;
+
+    // Branch off main: commit 1 (parent of working copy) + commit 2 (working copy).
+    run_jj(&repo, &["new", "main", "-m", "branch parent"]).await;
+    std::fs::write(repo.join("src/parent_only.txt"), "from parent\n").expect("parent file");
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2-parent\nline3\n").expect("edit base");
+
+    run_jj(&repo, &["new", "-m", "branch wc"]).await;
+    std::fs::write(repo.join("src/wc_only.txt"), "from wc\n").expect("wc file");
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2-wc\nline3\n").expect("edit base wc");
+    // Snapshot the branch working copy and record its change ID before advancing trunk.
+    let wc_change_id = run_jj(
+        &repo,
+        &["log", "--no-graph", "-r", "@", "-T", "change_id"],
+    )
+    .await
+    .trim()
+    .to_string();
+
+    // Advance trunk (`main`) with a new upstream commit after branch-off.
+    run_jj(&repo, &["new", "main", "-m", "upstream advance"]).await;
+    std::fs::write(repo.join("src/upstream_only.txt"), "from upstream\n").expect("upstream file");
+    run_jj(&repo, &["bookmark", "set", "main", "-r", "@"]).await;
+
+    // Return to the feature branch working copy and add an unsnapshotted edit.
+    run_jj(&repo, &["edit", &wc_change_id]).await;
+    std::fs::write(repo.join("src/base.txt"), "line1\nline2-wc-live\nline3\n")
+        .expect("live edit base wc");
+
+    // 1. Branch preset (`fork_point(trunk() | @)..@`):
+    //    shows branch changes including live working-copy edits, and NEVER shows upstream_only.txt as deleted.
+    let branch_spec = JjDiffSpec::Range {
+        from: "fork_point(trunk() | @)".to_string(),
+        to: "@".to_string(),
+    };
+    let branch_diff = get_jj_diff(&repo, &branch_spec, None)
+        .await
+        .expect("fork_point(trunk() | @)..@ diff");
+    assert_eq!(branch_diff.spec_label, "fork_point(trunk() | @)..@");
+    let branch_paths: Vec<&str> = branch_diff.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(branch_paths.contains(&"src/parent_only.txt"), "{branch_paths:?}");
+    assert!(branch_paths.contains(&"src/wc_only.txt"), "{branch_paths:?}");
+    assert!(branch_paths.contains(&"src/base.txt"), "{branch_paths:?}");
+    assert!(
+        !branch_paths.contains(&"src/upstream_only.txt"),
+        "upstream additions after branch-off must not appear as deletions: {branch_paths:?}"
+    );
+    let base_file = branch_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/base.txt")
+        .expect("src/base.txt in branch diff");
+    let base_text: String = base_file
+        .hunks
+        .iter()
+        .flat_map(|h| h.lines.iter().map(|l| l.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(base_text.contains("line2-wc-live"), "{base_text}");
+
+    let branch_old = jj_file_lines(
+        &repo,
+        &branch_spec,
+        JjDiffSide::Old,
+        "src/base.txt",
+        2,
+        2,
+        false,
+    )
+    .await
+    .expect("branch old line");
+    assert_eq!(branch_old.lines, vec!["line2"]);
+    let branch_new = jj_file_lines(
+        &repo,
+        &branch_spec,
+        JjDiffSide::New,
+        "src/base.txt",
+        2,
+        2,
+        false,
+    )
+    .await
+    .expect("branch new line");
+    assert_eq!(branch_new.lines, vec!["line2-wc-live"]);
+
+    // 2. Revset (`jj diff -r trunk()..@`):
+    //    also excludes upstream_only.txt and supports jj_file_lines via heads/parents(roots(...)).
+    let revset_spec = JjDiffSpec::Revision {
+        rev: "trunk()..@".to_string(),
+    };
+    let revset_diff = get_jj_diff(&repo, &revset_spec, None)
+        .await
+        .expect("-r trunk()..@ diff");
+    assert_eq!(revset_diff.spec_label, "trunk()..@");
+    let revset_paths: Vec<&str> = revset_diff.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(revset_paths.contains(&"src/parent_only.txt"), "{revset_paths:?}");
+    assert!(revset_paths.contains(&"src/wc_only.txt"), "{revset_paths:?}");
+    assert!(
+        !revset_paths.contains(&"src/upstream_only.txt"),
+        "revset trunk()..@ must not show upstream additions as deletions: {revset_paths:?}"
+    );
+    let revset_old = jj_file_lines(
+        &repo,
+        &revset_spec,
+        JjDiffSide::Old,
+        "src/base.txt",
+        2,
+        2,
+        true,
+    )
+    .await
+    .expect("revset old line");
+    assert_eq!(revset_old.lines, vec!["line2"]);
+    let revset_new = jj_file_lines(
+        &repo,
+        &revset_spec,
+        JjDiffSide::New,
+        "src/base.txt",
+        2,
+        2,
+        true,
+    )
+    .await
+    .expect("revset new line");
+    assert_eq!(revset_new.lines, vec!["line2-wc"]);
+
+    // 3. Explicit endpoints (`--from trunk() --to @`):
+    //    directly compares the two trees, so upstream_only.txt appears as deleted.
+    let explicit_endpoints = JjDiffSpec::Range {
+        from: "trunk()".to_string(),
+        to: "@".to_string(),
+    };
+    let endpoint_diff = get_jj_diff(&repo, &explicit_endpoints, None)
+        .await
+        .expect("--from trunk() --to @ diff");
+    assert_eq!(endpoint_diff.spec_label, "trunk()..@");
+    let upstream_entry = endpoint_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/upstream_only.txt")
+        .expect("explicit --from trunk() --to @ should include upstream_only.txt");
+    assert_eq!(upstream_entry.status, DiffFileStatus::Deleted);
+}
+
+#[tokio::test]
 async fn jj_diff_and_file_lines_never_mutate_op_log_on_dirty_repo() {
     let temp = TempDir::new("jj-ro-op-log");
     let repo = temp.path().join("repo");

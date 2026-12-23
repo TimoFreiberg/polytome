@@ -532,7 +532,19 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
 
   try {
     repo = await createFixtureRepo();
-    // Anchor trunk() to the fixture base commit (@-), create a parent commit, then a fresh working copy (@).
+    // Anchor trunk() to a real local `origin` remote (`main@origin`), create a parent commit,
+    // advance trunk with an upstream commit after branch-off, then create a fresh working copy (@)
+    // on top of parent commit.
+    const originDir = join(runtimeDir, "origin.git");
+    await mkdir(originDir, { recursive: true });
+    const gitInit = spawnSync("git", ["init", "--bare", originDir], {
+      env: repo.jjEnv,
+      encoding: "utf8",
+    });
+    if (gitInit.status !== 0) {
+      throw new Error(`git init --bare failed: ${gitInit.stderr || gitInit.stdout}`);
+    }
+    runJj(["git", "remote", "add", "origin", originDir], repo.repoDir, repo.jjEnv);
     runJj(["bookmark", "create", "main", "-r", "@-"], repo.repoDir, repo.jjEnv);
     runJj(
       ["config", "set", "--repo", 'revset-aliases."trunk()"', "main"],
@@ -544,6 +556,23 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
       "export const fromParent = true;\n",
     );
     runJj(["commit", "-m", "parent commit"], repo.repoDir, repo.jjEnv);
+    const parentChangeId = spawnSync(
+      "jj",
+      ["--no-pager", "log", "--no-graph", "-r", "@-", "-T", "change_id"],
+      { cwd: repo.repoDir, env: repo.jjEnv, encoding: "utf8" },
+    ).stdout.trim();
+
+    // Advance trunk (`main` / `main@origin`) with an upstream file after branch-off so trunk()..@ regression is tested.
+    runJj(["new", "main", "-m", "upstream advance"], repo.repoDir, repo.jjEnv);
+    await writeFile(
+      join(repo.repoDir, "src", "upstream_only.ts"),
+      "export const fromUpstream = true;\n",
+    );
+    runJj(["bookmark", "set", "main", "-r", "@"], repo.repoDir, repo.jjEnv);
+    runJj(["git", "push", "--bookmark", "main"], repo.repoDir, repo.jjEnv);
+
+    // Return to a working copy on top of parent commit and add an unsnapshotted file.
+    runJj(["new", parentChangeId], repo.repoDir, repo.jjEnv);
     await writeFile(
       join(repo.repoDir, "src", "wc_latest.ts"),
       "export const fromWorkingCopy = true;\n",
@@ -641,12 +670,37 @@ test("F3: preset comparison menu, .workspaces/* selector with context expansion,
     await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
     await expect(diffPane.locator('[data-diff-file-item="src/parent_commit.ts"]')).toHaveCount(0);
 
-    // 3. Preset: Base..@ (trunk()..@) includes both parent_commit.ts and wc_latest.ts.
+    // 3. Preset: Branch (trunk()..@) diffs from fork_point(trunk() | @) to @,
+    //    including both parent_commit.ts and wc_latest.ts WITHOUT showing upstream_only.ts as deleted.
     await presetSelect.selectOption("trunk_to_wc");
     await expect(revInput).toHaveValue("trunk()..@");
-    await expect(diffPane.locator(".diff-spec-label")).toHaveText("trunk()..@");
+    await expect(diffPane.locator(".diff-spec-label")).toHaveText("fork_point(trunk() | @)..@");
     await expect(diffPane.locator('[data-diff-file-item="src/parent_commit.ts"]')).toBeVisible();
     await expect(diffPane.locator('[data-diff-file-item="src/wc_latest.ts"]')).toBeVisible();
+    await expect(diffPane.locator('[data-diff-file-item="src/upstream_only.ts"]')).toHaveCount(0);
+
+    // 3b. Custom revset (-r) keeps `main..@` as a revset (no spurious upstream deletion).
+    await presetSelect.selectOption("custom");
+    await revInput.fill("main..@");
+    await diffPane.getByRole("button", { name: "Compare" }).click();
+    await expect(diffPane.locator(".diff-spec-label")).toHaveText("main..@");
+    await expect(diffPane.locator('[data-diff-file-item="src/parent_commit.ts"]')).toBeVisible();
+    await expect(diffPane.locator('[data-diff-file-item="src/upstream_only.ts"]')).toHaveCount(0);
+
+    // 3c. Custom explicit endpoints (--from / --to) compares trees directly, showing upstream_only.ts as deleted.
+    await presetSelect.selectOption("custom_range");
+    const fromInput = diffPane.locator("[data-diff-from-input]");
+    const toInput = diffPane.locator("[data-diff-to-input]");
+    await expect(fromInput).toBeVisible();
+    await expect(toInput).toBeVisible();
+    await fromInput.fill("trunk()");
+    await toInput.fill("@");
+    await diffPane.getByRole("button", { name: "Compare" }).click();
+    await expect(diffPane.locator(".diff-spec-label")).toHaveText("trunk()..@");
+    await expect(diffPane.locator('[data-diff-file-item="src/upstream_only.ts"]')).toBeVisible();
+    await expect(
+      diffPane.locator('[data-diff-file="src/upstream_only.ts"] [data-diff-status="deleted"]'),
+    ).toBeVisible();
 
     // 4. Switch to .workspaces/a while holding the RPC in flight:
     //    verify stale repo-root content NEVER adopts .workspaces/a identity or allows commenting.

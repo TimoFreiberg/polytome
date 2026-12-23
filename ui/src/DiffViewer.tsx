@@ -31,7 +31,8 @@ type DiffFileEntry = JjDiffDocument["files"][number];
 type DiffHunkEntry = DiffFileEntry["hunks"][number];
 type DiffLineEntry = DiffHunkEntry["lines"][number];
 type DiffViewMode = "unified" | "split";
-type DiffPresetId = "working_copy" | "parent_to_wc" | "trunk_to_wc" | "custom";
+type BuiltinDiffPresetId = "working_copy" | "parent_to_wc" | "trunk_to_wc";
+type DiffPresetId = BuiltinDiffPresetId | "custom" | "custom_range";
 type DiffFetchResult =
   | { ok: true; doc: JjDiffDocument; workspace: string | null }
   | {
@@ -85,7 +86,7 @@ function normalizeDiffPath(raw: string): string {
 }
 
 const DIFF_PRESETS: Array<{
-  id: Exclude<DiffPresetId, "custom">;
+  id: BuiltinDiffPresetId;
   label: string;
   revText: string;
   spec: JjDiffSpec;
@@ -104,18 +105,38 @@ const DIFF_PRESETS: Array<{
   },
   {
     id: "trunk_to_wc",
-    label: "Base..@ (trunk()..@)",
+    label: "Branch (trunk()..@)",
     revText: "trunk()..@",
-    spec: { kind: "range", from: "trunk()", to: "@" },
+    spec: { kind: "range", from: "fork_point(trunk() | @)", to: "@" },
   },
 ];
 
-function matchPresetForText(raw: string): Exclude<DiffPresetId, "custom"> | null {
+function matchPresetForText(raw: string): BuiltinDiffPresetId | null {
   const trimmed = raw.trim();
   for (const preset of DIFF_PRESETS) {
     if (preset.revText === trimmed) return preset.id;
   }
   return null;
+}
+
+function resolveRevsetInputSpec(
+  raw: string,
+): { preset: BuiltinDiffPresetId | "custom"; spec: JjDiffSpec } | null {
+  const rev = raw.trim();
+  if (!rev) return null;
+  const matched = matchPresetForText(rev);
+  if (matched) {
+    const found = DIFF_PRESETS.find((item) => item.id === matched)!;
+    return { preset: matched, spec: { ...found.spec } };
+  }
+  return { preset: "custom", spec: { kind: "revision", rev } };
+}
+
+function resolveRangeInputSpec(fromRaw: string, toRaw: string): JjDiffSpec | null {
+  const from = fromRaw.trim();
+  const to = toRaw.trim();
+  if (!from || !to) return null;
+  return { kind: "range", from, to };
 }
 
 function formatDiffError(err: unknown): string {
@@ -337,10 +358,13 @@ function isInNonNavigableContext(target: EventTarget | null): boolean {
 export function DiffViewer(p: DocumentProps) {
   let scroller: HTMLDivElement | undefined;
   let revInputEl: HTMLInputElement | undefined;
+  let fromInputEl: HTMLInputElement | undefined;
   let commentFormEl: HTMLFormElement | undefined;
   let commentScrollRaf = 0;
   const [preset, setPreset] = createSignal<DiffPresetId>("working_copy");
   const [revision, edit] = createSignal("@");
+  const [fromRev, setFromRev] = createSignal("@-");
+  const [toRev, setToRev] = createSignal("@");
   const [spec, apply] = createSignal<JjDiffSpec>({ kind: "working_copy" });
   const [workspace, setWorkspace] = createSignal<string>("");
   const [workspaces, setWorkspaces] = createSignal<string[]>([]);
@@ -1413,9 +1437,29 @@ export function DiffViewer(p: DocumentProps) {
   function selectPreset(next: DiffPresetId) {
     setPreset(next);
     if (next === "custom") {
-      requestAnimationFrame(() => {
+      queueMicrotask(() => {
         revInputEl?.focus();
         revInputEl?.select();
+      });
+      return;
+    }
+    if (next === "custom_range") {
+      const cur = spec();
+      if (cur.kind === "range") {
+        setFromRev(cur.from);
+        setToRev(cur.to);
+      } else if (cur.kind === "working_copy") {
+        setFromRev("@-");
+        setToRev("@");
+      }
+      queueMicrotask(() => {
+        if (
+          fromInputEl &&
+          document.activeElement?.getAttribute("data-diff-to-input") === null
+        ) {
+          fromInputEl.focus();
+          fromInputEl.select();
+        }
       });
       return;
     }
@@ -1442,26 +1486,16 @@ export function DiffViewer(p: DocumentProps) {
 
   function submit(e: Event) {
     e.preventDefault();
-    const rev = revision().trim();
-    if (!rev) return;
-    const matched = matchPresetForText(rev);
-    if (matched) {
-      const found = DIFF_PRESETS.find((item) => item.id === matched)!;
-      setPreset(matched);
-      apply({ ...found.spec });
+    if (preset() === "custom_range") {
+      const rangeSpec = resolveRangeInputSpec(fromRev(), toRev());
+      if (!rangeSpec) return;
+      apply(rangeSpec);
       return;
     }
-    setPreset("custom");
-    const parts = rev.split("..");
-    if (parts.length === 2 && parts[0]!.trim() && parts[1]!.trim()) {
-      apply({
-        kind: "range",
-        from: parts[0]!.trim(),
-        to: parts[1]!.trim(),
-      });
-    } else {
-      apply({ kind: "revision", rev });
-    }
+    const resolved = resolveRevsetInputSpec(revision());
+    if (!resolved) return;
+    setPreset(resolved.preset);
+    apply(resolved.spec);
   }
 
   return (
@@ -1491,7 +1525,8 @@ export function DiffViewer(p: DocumentProps) {
             <For each={DIFF_PRESETS}>
               {(item) => <option value={item.id}>{item.label}</option>}
             </For>
-            <option value="custom">Custom rev/range…</option>
+            <option value="custom">Custom revset (-r)…</option>
+            <option value="custom_range">Custom endpoints (--from / --to)…</option>
           </select>
           <Show when={workspaces().length > 0 || workspace() !== ""}>
             <select
@@ -1514,16 +1549,50 @@ export function DiffViewer(p: DocumentProps) {
               </For>
             </select>
           </Show>
-          <div class="diff-custom-group">
-            <input
-              ref={revInputEl}
-              class="mono jj-rev-input"
-              aria-label="JJ revision or range"
-              value={revision()}
-              onInput={(e) => onRevInput(e.currentTarget.value)}
-              placeholder="@ or base..tip"
-              required
-            />
+          <div
+            class="diff-custom-group"
+            data-diff-custom-mode={
+              preset() === "custom_range" ? "range" : "revset"
+            }
+          >
+            <Show
+              when={preset() === "custom_range"}
+              fallback={
+                <input
+                  ref={revInputEl}
+                  class="mono jj-rev-input"
+                  data-diff-rev-input
+                  aria-label="JJ revset (-r)"
+                  value={revision()}
+                  onInput={(e) => onRevInput(e.currentTarget.value)}
+                  placeholder="Revset, e.g. trunk()..@"
+                  required
+                />
+              }
+            >
+              <input
+                ref={fromInputEl}
+                class="mono jj-rev-input jj-range-input"
+                data-diff-from-input
+                aria-label="From revision (--from)"
+                value={fromRev()}
+                onInput={(e) => setFromRev(e.currentTarget.value)}
+                placeholder="from"
+                required
+              />
+              <span class="diff-range-sep muted" aria-hidden="true">
+                →
+              </span>
+              <input
+                class="mono jj-rev-input jj-range-input"
+                data-diff-to-input
+                aria-label="To revision (--to)"
+                value={toRev()}
+                onInput={(e) => setToRev(e.currentTarget.value)}
+                placeholder="to"
+                required
+              />
+            </Show>
             <button type="submit" class="primary">
               Compare
             </button>
