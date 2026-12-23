@@ -932,17 +932,37 @@ test("FR #18: composer thumbnail opens fullscreen lightbox, traps focus, isolate
   const closeBtn = page.locator("[data-image-lightbox-close]");
   const prevBtn = page.locator("[data-image-lightbox-prev]");
   const nextBtn = page.locator("[data-image-lightbox-next]");
+  const zoomOutBtn = page.locator("[data-lightbox-zoom-out]");
+  const zoomInBtn = page.locator("[data-lightbox-zoom-in]");
+  const resetBtn = page.locator("[data-lightbox-reset]");
+  const checkerBtn = page.locator("[data-lightbox-checker]");
   await expect(closeBtn).toBeFocused();
 
-  // Tab wraps forward through Close -> Prev -> Next -> Close without ever reaching underlying Remove button.
+  // Tab wraps forward through all lightbox controls without ever reaching underlying Remove button.
   await page.keyboard.press("Tab");
   await expect(prevBtn).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(nextBtn).toBeFocused();
   await page.keyboard.press("Tab");
+  await expect(zoomOutBtn).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(zoomInBtn).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(resetBtn).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(checkerBtn).toBeFocused();
+  await page.keyboard.press("Tab");
   await expect(closeBtn).toBeFocused();
 
-  // Shift+Tab wraps backward: Close -> Next -> Prev -> Close.
+  // Shift+Tab wraps backward from Close to last lightbox control and back.
+  await page.keyboard.press("Shift+Tab");
+  await expect(checkerBtn).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(resetBtn).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(zoomInBtn).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(zoomOutBtn).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(nextBtn).toBeFocused();
   await page.keyboard.press("Shift+Tab");
@@ -1313,4 +1333,187 @@ test("FR #18: image format validation shares safe MIME list, normalizes aliases,
   await expect(notice).toContainText("bad-utf8.svg");
   await expect(notice).toContainText("zero-width.svg");
   await expect(notice).toContainText("zero-height.svg");
+});
+
+test("ImageLightbox & ImageViewer: checkerboard toggle, keyboard/wheel zoom, min/max disabled states, click-to-toggle 1:1/fit, and drag-to-pan", async ({
+  page,
+}) => {
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [makeSummary()],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {
+              "local:img": {
+                open: true,
+                layout: "split",
+                active_tab_id: "fs:assets/pixel.png",
+                tabs: [
+                  {
+                    id: "fs:assets/pixel.png",
+                    kind: "file",
+                    title: "pixel.png",
+                    scroll_top: 0,
+                  },
+                ],
+                closed_tabs: [],
+              },
+            },
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:img",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: BASE_HEADER,
+          transcript: [
+            makeTurnWithAttachments("turn-lb-1", [
+              {
+                attachment_id: "att-red",
+                media_type: "image/png",
+                byte_length: 68,
+                availability: "available",
+                text_fallback: "red.png",
+              },
+            ]),
+          ],
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "read_attachment") {
+        data = {
+          artifact_id: req.artifact_id,
+          offset: 0,
+          total_bytes: Buffer.from(RED_PNG_B64, "base64").length,
+          media_type: "image/png",
+          data_base64: RED_PNG_B64,
+        };
+      } else if (req.type === "fs_read_image") {
+        data = {
+          rel_path: req.rel_path,
+          mime: "image/png",
+          size: Buffer.from(RED_PNG_B64, "base64").length,
+          data_base64: RED_PNG_B64,
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:img", entries: [] };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.goto("/");
+
+  // --- ImageViewer checks ---
+  const viewer = page.locator("[data-image-viewer]");
+  await expect(viewer).toBeVisible({ timeout: 10_000 });
+  const imgEl = page.locator("[data-image-el]");
+  await expect(imgEl).toBeVisible();
+  await expect(imgEl).toHaveAttribute("draggable", "false");
+  await expect(imgEl).toHaveClass(/checker/);
+  expect(await page.locator("[data-image-viewer] svg").count()).toBe(0);
+
+  // Checkerboard toggle
+  const checkerToggle = page.locator("[data-img-checker]");
+  await expect(checkerToggle).toHaveAttribute("aria-pressed", "true");
+  await checkerToggle.click();
+  await expect(checkerToggle).toHaveAttribute("aria-pressed", "false");
+  await expect(imgEl).not.toHaveClass(/checker/);
+  await checkerToggle.click();
+  await expect(imgEl).toHaveClass(/checker/);
+
+  // Keyboard zoom (+ / - / 0) and min/max disabled states
+  await viewer.focus();
+  await page.keyboard.press("+");
+  await expect(page.locator("[data-img-zoom-label]")).toHaveText("125%");
+  await expect(page.locator("[data-image-stage]")).toHaveClass(/cursor-grab/);
+
+  // Zoom all the way to max (400%) -> zoom-in button disabled
+  for (let i = 0; i < 6; i += 1) {
+    await page.keyboard.press("+");
+  }
+  await expect(page.locator("[data-img-zoom-label]")).toHaveText("400%");
+  await expect(page.locator("[data-img-zoom-in]")).toBeDisabled();
+  await expect(page.locator("[data-img-zoom-out]")).toBeEnabled();
+
+  // Reset to Fit via "0"
+  await page.keyboard.press("0");
+  await expect(page.locator("[data-img-zoom-label]")).toHaveText("Fit");
+
+  // Zoom all the way to min (25%) -> zoom-out button disabled
+  for (let i = 0; i < 5; i += 1) {
+    await page.keyboard.press("-");
+  }
+  await expect(page.locator("[data-img-zoom-label]")).toHaveText("25%");
+  await expect(page.locator("[data-img-zoom-out]")).toBeDisabled();
+
+  // Wheel zoom up from 25% -> 50%
+  const stageBox = await page.locator("[data-image-stage]").boundingBox();
+  expect(stageBox).not.toBeNull();
+  await page.mouse.move(stageBox!.x + stageBox!.width / 2, stageBox!.y + stageBox!.height / 2);
+  await page.mouse.wheel(0, -120);
+  await expect(page.locator("[data-img-zoom-label]")).toHaveText("50%");
+
+  // --- ImageLightbox checks ---
+  await page.locator("[data-prompt-image-thumb]").first().click();
+  const lightbox = page.locator("[data-image-lightbox]");
+  await expect(lightbox).toBeVisible();
+  const lbImg = page.locator("[data-image-lightbox-img]");
+  await expect(lbImg).toHaveAttribute("draggable", "false");
+  await expect(lbImg).toHaveClass(/checker/);
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("Fit");
+
+  // Click image to toggle 1:1 / Fit
+  await lbImg.click();
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("100%");
+  await expect(lbImg).toHaveClass(/cursor-grab/);
+  await lbImg.click();
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("Fit");
+
+  // Keyboard + / - / 0 in lightbox
+  await page.keyboard.press("+");
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("125%");
+  await page.keyboard.press("-");
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("100%");
+  await page.keyboard.press("0");
+  await expect(page.locator("[data-lightbox-zoom-label]")).toHaveText("Fit");
+
+  // Checkerboard toggle in lightbox
+  const lbChecker = page.locator("[data-lightbox-checker]");
+  await expect(lbChecker).toHaveAttribute("aria-pressed", "true");
+  await lbChecker.click();
+  await expect(lbChecker).toHaveAttribute("aria-pressed", "false");
+  await expect(lbImg).not.toHaveClass(/checker/);
+
+  await page.keyboard.press("Escape");
+  await expect(lightbox).toHaveCount(0);
 });

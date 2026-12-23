@@ -1,10 +1,12 @@
-import { createResource, createSignal, Show } from "solid-js";
+import { createResource, createSignal, onCleanup, Show } from "solid-js";
 import type { SessionViewSnapshot } from "./bridge-contract";
 import type { Live } from "./live";
 import { fsTarget } from "./FileTree";
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]);
 const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+const MIN_ZOOM = ZOOM_STEPS[0]!;
+const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1]!;
 
 export function isImageRelPath(relPath: string): boolean {
   const clean = relPath.split(/[?#]/)[0] ?? "";
@@ -29,7 +31,17 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
   const [scale, setScale] = createSignal(1);
   const [dims, setDims] = createSignal<{ w: number; h: number } | null>(null);
   const [imgError, setImgError] = createSignal(false);
+  const [checker, setChecker] = createSignal(true);
+  const [panning, setPanning] = createSignal(false);
   let loadGen = 0;
+  let viewerEl: HTMLDivElement | undefined;
+  let stageEl: HTMLDivElement | undefined;
+  let stopPanListeners: (() => void) | null = null;
+
+  onCleanup(() => {
+    stopPanListeners?.();
+    stopPanListeners = null;
+  });
 
   const [data, { refetch }] = createResource(
     () => ({ ...fsTarget(p.client, p.view), rel_path: p.relPath }),
@@ -37,6 +49,8 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
       const gen = ++loadGen;
       setDims(null);
       setImgError(false);
+      setMode("fit");
+      setScale(1);
       const res = await p.client.call({ type: "fs_read_image", ...req });
       if (gen === loadGen) setImgError(false);
       return res;
@@ -44,13 +58,89 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
   );
 
   const loadedData = () => (data.state === "ready" ? data() : undefined);
+  const atMinZoom = () => mode() === "zoom" && scale() <= MIN_ZOOM + 0.001;
+  const atMaxZoom = () => mode() === "zoom" && scale() >= MAX_ZOOM - 0.001;
 
   function stepZoom(dir: 1 | -1) {
     const cur = mode() === "fit" ? 1 : scale();
     const list = dir > 0 ? ZOOM_STEPS : [...ZOOM_STEPS].reverse();
     const next = list.find((z) => (dir > 0 ? z > cur + 0.001 : z < cur - 0.001));
-    setScale(next ?? (dir > 0 ? Math.min(8, +(cur * 1.25).toFixed(2)) : Math.max(0.1, +(cur / 1.25).toFixed(2))));
+    setScale(next ?? (dir > 0 ? MAX_ZOOM : MIN_ZOOM));
     setMode("zoom");
+  }
+
+  function resetToFit() {
+    setMode("fit");
+    setScale(1);
+  }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target;
+    if (
+      target instanceof HTMLElement &&
+      (target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.tagName === "SELECT" ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+    if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      if (!atMaxZoom()) stepZoom(1);
+    } else if (e.key === "-" || e.key === "_") {
+      e.preventDefault();
+      if (!atMinZoom()) stepZoom(-1);
+    } else if (e.key === "0") {
+      e.preventDefault();
+      resetToFit();
+    } else if (e.key === "1") {
+      e.preventDefault();
+      setScale(1);
+      setMode("zoom");
+    }
+  }
+
+  function handleWheel(e: WheelEvent) {
+    if (!loadedData() || imgError()) return;
+    if (e.deltaY === 0) return;
+    e.preventDefault();
+    if (e.deltaY < 0) {
+      if (!atMaxZoom()) stepZoom(1);
+    } else {
+      if (!atMinZoom()) stepZoom(-1);
+    }
+  }
+
+  function handleStagePointerDown(e: PointerEvent) {
+    if (e.button !== 0 || mode() !== "zoom" || !stageEl) return;
+    if (!loadedData() || imgError()) return;
+    e.preventDefault();
+    viewerEl?.focus({ preventScroll: true });
+    const el = stageEl;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startLeft = el.scrollLeft;
+    const startTop = el.scrollTop;
+    setPanning(true);
+
+    const onMove = (ev: PointerEvent) => {
+      el.scrollLeft = startLeft - (ev.clientX - startX);
+      el.scrollTop = startTop - (ev.clientY - startY);
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      stopPanListeners = null;
+      setPanning(false);
+    };
+    stopPanListeners?.();
+    stopPanListeners = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   }
 
   const imgStyle = () => {
@@ -63,7 +153,14 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
   };
 
   return (
-    <div class="image-viewer" data-image-viewer data-image-path={p.relPath}>
+    <div
+      ref={viewerEl}
+      class="image-viewer"
+      tabIndex={0}
+      data-image-viewer
+      data-image-path={p.relPath}
+      onKeyDown={handleKeyDown}
+    >
       <div class="file-bar img-bar">
         <span class="file-path mono truncate" title={p.relPath}>{p.relPath}</span>
         <Show when={loadedData()}>
@@ -75,11 +172,29 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
           )}
         </Show>
         <div class="img-controls" role="toolbar" aria-label="Image zoom controls">
-          <button type="button" data-img-zoom-out title="Zoom out" aria-label="Zoom out" onClick={() => stepZoom(-1)}>−</button>
+          <button
+            type="button"
+            data-img-zoom-out
+            title="Zoom out (−)"
+            aria-label="Zoom out"
+            disabled={atMinZoom()}
+            onClick={() => stepZoom(-1)}
+          >
+            −
+          </button>
           <span class="img-zoom-label mono" data-img-zoom-label>
             {mode() === "fit" ? "Fit" : `${Math.round(scale() * 100)}%`}
           </span>
-          <button type="button" data-img-zoom-in title="Zoom in" aria-label="Zoom in" onClick={() => stepZoom(1)}>+</button>
+          <button
+            type="button"
+            data-img-zoom-in
+            title="Zoom in (+)"
+            aria-label="Zoom in"
+            disabled={atMaxZoom()}
+            onClick={() => stepZoom(1)}
+          >
+            +
+          </button>
           <button
             type="button"
             classList={{ chosen: mode() === "zoom" && Math.abs(scale() - 1) < 0.001 }}
@@ -93,14 +208,37 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
             type="button"
             classList={{ chosen: mode() === "fit" }}
             data-img-fit
-            title="Fit to view"
-            onClick={() => setMode("fit")}
+            title="Fit to view (0)"
+            onClick={resetToFit}
           >
             Fit
           </button>
+          <button
+            type="button"
+            class="img-checker-btn"
+            classList={{ chosen: checker() }}
+            data-img-checker
+            aria-pressed={checker()}
+            title="Toggle transparency checkerboard"
+            aria-label="Toggle transparency checkerboard"
+            onClick={() => setChecker((v) => !v)}
+          >
+            <span class="img-checker-swatch" aria-hidden="true" />
+          </button>
         </div>
       </div>
-      <div class="img-stage scroll" data-image-stage data-zoom-mode={mode()}>
+      <div
+        ref={stageEl}
+        class="img-stage scroll"
+        classList={{
+          "cursor-grab": mode() === "zoom" && !panning(),
+          "cursor-grabbing": panning(),
+        }}
+        data-image-stage
+        data-zoom-mode={mode()}
+        onWheel={handleWheel}
+        onPointerDown={handleStagePointerDown}
+      >
         <Show
           when={!data.error}
           fallback={
@@ -137,9 +275,10 @@ export function ImageViewer(p: { client: Live; view: SessionViewSnapshot; relPat
                 >
                   <img
                     class="img-preview"
-                    classList={{ fit: mode() === "fit" }}
+                    classList={{ fit: mode() === "fit", checker: checker() }}
                     src={`data:${res().mime};base64,${res().data_base64}`}
                     alt={p.relPath}
+                    draggable={false}
                     style={imgStyle()}
                     data-image-el
                     onLoad={(e) => {

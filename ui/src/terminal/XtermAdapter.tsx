@@ -1,5 +1,6 @@
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
@@ -21,6 +22,11 @@ export interface TerminalSize {
   rows: number;
 }
 
+export interface TerminalSearchResults {
+  resultIndex: number;
+  resultCount: number;
+}
+
 export interface TerminalHandle {
   mount(container: HTMLElement): void;
   unmount(): void;
@@ -29,6 +35,11 @@ export interface TerminalHandle {
   fit(): TerminalSize | null;
   updateTheme(): void;
   clear(): void;
+  clearScrollback(): void;
+  findNext(query: string, opts?: { caseSensitive?: boolean; incremental?: boolean }): boolean;
+  findPrevious(query: string, opts?: { caseSensitive?: boolean }): boolean;
+  clearSearch(): void;
+  onSearchResults(cb: (res: TerminalSearchResults) => void): () => void;
   getText(): string;
   getSize(): TerminalSize;
   onData(cb: (data: string) => void): () => void;
@@ -48,6 +59,20 @@ function cssVar(styles: CSSStyleDeclaration, ...names: string[]): string {
   return "";
 }
 
+function shiftLuminance(color: string, amount: number): string {
+  const m = /^#([0-9a-f]{6})$/i.exec(color.trim());
+  if (!m) return color;
+  const n = Number.parseInt(m[1]!, 16);
+  const r = (n >> 16) & 0xff;
+  const g = (n >> 8) & 0xff;
+  const b = n & 0xff;
+  const target = amount >= 0 ? 255 : 0;
+  const t = Math.min(1, Math.abs(amount));
+  const mix = (c: number) => Math.round(c + (target - c) * t);
+  const hex = (c: number) => Math.max(0, Math.min(255, c)).toString(16).padStart(2, "0");
+  return `#${hex(mix(r))}${hex(mix(g))}${hex(mix(b))}`;
+}
+
 function themeRootOf(anchor: HTMLElement | null): HTMLElement {
   return (
     anchor?.closest<HTMLElement>(".shell") ??
@@ -61,6 +86,7 @@ function readThemeOptions(anchor: HTMLElement | null): {
   theme: ITheme;
   fontFamily: string;
   fontSize: number;
+  light: boolean;
 } {
   const root = themeRootOf(anchor);
   const s = getComputedStyle(root);
@@ -72,10 +98,12 @@ function readThemeOptions(anchor: HTMLElement | null): {
   const green = cssVar(s, "--success", "--ok") || (light ? "#008200" : "#50dc50");
   const yellow = cssVar(s, "--warning", "--syn-function") || (light ? "#b45a00" : "#ffb432");
   const blue = cssVar(s, "--info", "--link") || (light ? "#005ac8" : "#64b4ff");
-  const magenta = cssVar(s, "--syn-number", "--ask-chrome") || (light ? "#9a348e" : "#dc78dc");
+  const magenta = cssVar(s, "--syn-number") || (light ? "#9a348e" : "#dc78dc");
   const cyan = cssVar(s, "--syn-type", "--accent") || (light ? "#007c91" : "#50c8dc");
+  const brightDelta = light ? -0.14 : 0.22;
   const rawSize = Number.parseFloat(cssVar(s, "--mono-size", "--font-mono-size"));
   return {
+    light,
     fontFamily: cssVar(s, "--mono", "--font-mono") || DEFAULT_MONO,
     fontSize: Number.isFinite(rawSize) && rawSize >= 10 && rawSize <= 24 ? rawSize : 13,
     theme: {
@@ -84,7 +112,7 @@ function readThemeOptions(anchor: HTMLElement | null): {
       cursor: accent,
       cursorAccent: bg,
       selectionBackground: cssVar(s, "--sel") || (light ? "#ffe696" : "#2c3d59"),
-      black: light ? "#1e1e1e" : "#1b1c21",
+      black: light ? fg : (cssVar(s, "--rail", "--bg") || "#212121"),
       red,
       green,
       yellow,
@@ -92,24 +120,28 @@ function readThemeOptions(anchor: HTMLElement | null): {
       magenta,
       cyan,
       white: fg,
-      brightBlack: cssVar(s, "--mut", "--muted", "--dim") || (light ? "#6e6e73" : "#7c7c82"),
-      brightRed: cssVar(s, "--ref-err") || red,
-      brightGreen: cssVar(s, "--ref-ok") || green,
-      brightYellow: cssVar(s, "--facet-chrome") || yellow,
+      brightBlack: cssVar(s, "--dim", "--mut", "--muted") || (light ? "#6e6e73" : "#9b9b9b"),
+      brightRed: shiftLuminance(red, brightDelta),
+      brightGreen: shiftLuminance(green, brightDelta),
+      brightYellow: shiftLuminance(yellow, brightDelta),
       brightBlue: accent,
-      brightMagenta: cssVar(s, "--goal-accent") || magenta,
-      brightCyan: cssVar(s, "--subagent-chrome") || cyan,
+      brightMagenta: shiftLuminance(magenta, brightDelta),
+      brightCyan: shiftLuminance(cyan, brightDelta),
       brightWhite: light ? "#000000" : "#ffffff",
     },
   };
 }
 
 export function createTerminalHandle(): TerminalHandle {
+  let currentLight = false;
   const init = readThemeOptions(null);
+  currentLight = init.light;
   const term = new Terminal({
+    allowProposedApi: true,
     cursorBlink: true,
     scrollback: 10_000,
     convertEol: false,
+    minimumContrastRatio: 4.5,
     fontFamily: init.fontFamily,
     fontSize: init.fontSize,
     lineHeight: 1.35,
@@ -118,17 +150,82 @@ export function createTerminalHandle(): TerminalHandle {
   });
 
   const fitAddon = new FitAddon();
+  const searchAddon = new SearchAddon();
   term.loadAddon(fitAddon);
+  term.loadAddon(searchAddon);
+
+  let linkTooltipEl: HTMLDivElement | null = null;
+
+  function hideLinkTooltip() {
+    if (linkTooltipEl) {
+      linkTooltipEl.remove();
+      linkTooltipEl = null;
+    }
+  }
+
+  function showLinkTooltip(clientX: number, clientY: number) {
+    if (!linkTooltipEl) {
+      linkTooltipEl = document.createElement("div");
+      linkTooltipEl.className = "pt-tooltip term-link-tooltip";
+      linkTooltipEl.setAttribute("data-terminal-link-tooltip", "");
+      linkTooltipEl.setAttribute("role", "tooltip");
+      linkTooltipEl.textContent = "⌘+click to open";
+      document.body.appendChild(linkTooltipEl);
+    }
+    const pad = 10;
+    const rect = linkTooltipEl.getBoundingClientRect();
+    const x = Math.min(Math.max(pad, clientX + 12), Math.max(pad, window.innerWidth - rect.width - pad));
+    const y = clientY - rect.height - 10 >= pad ? clientY - rect.height - 10 : clientY + 16;
+    linkTooltipEl.style.left = `${Math.round(x)}px`;
+    linkTooltipEl.style.top = `${Math.round(y)}px`;
+  }
+
   term.loadAddon(
-    new WebLinksAddon((event, uri) => {
-      if (!(event.metaKey || event.ctrlKey)) return;
-      if (!isSafeExternalUrl(uri)) return;
-      event.preventDefault();
-      openExternalUrl(uri);
-    }),
+    new WebLinksAddon(
+      (event, uri) => {
+        if (!(event.metaKey || event.ctrlKey)) return;
+        if (!isSafeExternalUrl(uri)) return;
+        event.preventDefault();
+        hideLinkTooltip();
+        openExternalUrl(uri);
+      },
+      {
+        hover(event, uri) {
+          if (disposed || !isSafeExternalUrl(uri)) {
+            hideLinkTooltip();
+            return;
+          }
+          showLinkTooltip(event.clientX, event.clientY);
+        },
+        leave() {
+          hideLinkTooltip();
+        },
+      },
+    ),
   );
 
   const clipboardErrorCbs = new Set<(message: string) => void>();
+  const searchResultCbs = new Set<(res: TerminalSearchResults) => void>();
+  const searchDisp = searchAddon.onDidChangeResults((ev) => {
+    searchResultCbs.forEach((cb) => cb({ resultIndex: ev.resultIndex, resultCount: ev.resultCount }));
+  });
+
+  function searchDecorations(): NonNullable<ISearchOptions["decorations"]> {
+    if (currentLight) {
+      return {
+        matchBackground: "#ffe696",
+        matchOverviewRuler: "#d4a72c",
+        activeMatchBackground: "#f59e0b",
+        activeMatchColorOverviewRuler: "#b45309",
+      };
+    }
+    return {
+      matchBackground: "#4b3f1d",
+      matchOverviewRuler: "#d4a72c",
+      activeMatchBackground: "#9a6700",
+      activeMatchColorOverviewRuler: "#ffb432",
+    };
+  }
 
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== "keydown") return true;
@@ -148,7 +245,7 @@ export function createTerminalHandle(): TerminalHandle {
       }
       return false;
     }
-    // Let macOS copy/paste and app Meta shortcuts (⌘J, ⌘K, ⌘P, ⇧⌘B, ⌘1-9) bubble.
+    // Let macOS copy/paste and app Meta shortcuts (⌘F, ⌘J, ⌘K, ⌘P, ⇧⌘B, ⌘1-9) bubble.
     if (ev.metaKey && !ev.ctrlKey) {
       if (!ev.altKey && !ev.shiftKey && ev.code === "KeyC" && !term.hasSelection()) {
         return true;
@@ -218,6 +315,7 @@ export function createTerminalHandle(): TerminalHandle {
   function updateTheme() {
     if (disposed) return;
     const opts = readThemeOptions(containerEl ?? hostEl);
+    currentLight = opts.light;
     term.options.theme = opts.theme;
     term.options.fontFamily = opts.fontFamily;
     term.options.fontSize = opts.fontSize;
@@ -313,6 +411,7 @@ export function createTerminalHandle(): TerminalHandle {
     },
     unmount() {
       stopObservers();
+      hideLinkTooltip();
       unloadWebgl();
       containerEl = null;
       hostEl.remove();
@@ -327,6 +426,39 @@ export function createTerminalHandle(): TerminalHandle {
     updateTheme,
     clear() {
       if (!disposed) term.reset();
+    },
+    clearScrollback() {
+      if (!disposed) term.clear();
+    },
+    findNext(query, opts) {
+      if (disposed) return false;
+      if (!query) {
+        searchAddon.clearDecorations();
+        return false;
+      }
+      return searchAddon.findNext(query, {
+        caseSensitive: !!opts?.caseSensitive,
+        incremental: !!opts?.incremental,
+        decorations: searchDecorations(),
+      });
+    },
+    findPrevious(query, opts) {
+      if (disposed) return false;
+      if (!query) {
+        searchAddon.clearDecorations();
+        return false;
+      }
+      return searchAddon.findPrevious(query, {
+        caseSensitive: !!opts?.caseSensitive,
+        decorations: searchDecorations(),
+      });
+    },
+    clearSearch() {
+      if (!disposed) searchAddon.clearDecorations();
+    },
+    onSearchResults(cb) {
+      searchResultCbs.add(cb);
+      return () => searchResultCbs.delete(cb);
     },
     getText() {
       if (disposed) return "";
@@ -356,11 +488,14 @@ export function createTerminalHandle(): TerminalHandle {
       if (disposed) return;
       disposed = true;
       stopObservers();
+      hideLinkTooltip();
       dataCbs.clear();
       resizeCbs.clear();
       clipboardErrorCbs.clear();
+      searchResultCbs.clear();
       dataDisp.dispose();
       resizeDisp.dispose();
+      searchDisp.dispose();
       unloadWebgl();
       hostEl.remove();
       term.dispose();

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, ExitStatus, MasterPty, PtySize};
 use pt_bridge::{TerminalAttachResponse, TerminalInfo};
 use thiserror::Error;
 
@@ -53,6 +53,7 @@ pub enum PtyError {
 struct ChildHandle {
     child: Box<dyn Child + Send + Sync>,
     reaped: bool,
+    exit_status: Option<ExitStatus>,
 }
 
 struct ScrollbackRing {
@@ -265,8 +266,9 @@ impl PtySession {
         if handle.reaped {
             return true;
         }
-        if matches!(handle.child.try_wait(), Ok(Some(_))) {
+        if let Ok(Some(status)) = handle.child.try_wait() {
             handle.reaped = true;
+            handle.exit_status = Some(status);
             return true;
         }
         false
@@ -558,7 +560,7 @@ impl PtyManager {
         let alive = Arc::new(AtomicBool::new(true));
         let terminating = Arc::new(AtomicBool::new(false));
         let child_arc: Arc<StdMutex<ChildHandle>> =
-            Arc::new(StdMutex::new(ChildHandle { child, reaped: false }));
+            Arc::new(StdMutex::new(ChildHandle { child, reaped: false, exit_status: None }));
         let scrollback = Arc::new(StdMutex::new(ScrollbackRing::new(DEFAULT_SCROLLBACK_BYTES)));
 
         let session = {
@@ -638,14 +640,27 @@ impl PtyManager {
                 let _ = handle.join();
             }
             alive_r.store(false, Ordering::SeqCst);
-            streams_r.close(&stream_r, Some("eof".to_string()));
-            if !terminating_r.load(Ordering::SeqCst) {
+            let close_reason = if !terminating_r.load(Ordering::SeqCst) {
                 let mut handle = child_r.lock().expect("pty child lock");
                 if !handle.reaped {
-                    let _ = handle.child.wait();
+                    handle.exit_status = handle.child.wait().ok();
                     handle.reaped = true;
                 }
-            }
+                match handle.exit_status.as_ref() {
+                    Some(st) if st.success() => "eof".to_string(),
+                    Some(st) => {
+                        if let Some(sig) = st.signal() {
+                            format!("signal:{sig}")
+                        } else {
+                            format!("exit:{}", st.exit_code())
+                        }
+                    }
+                    None => "eof".to_string(),
+                }
+            } else {
+                "eof".to_string()
+            };
+            streams_r.close(&stream_r, Some(close_reason));
         });
 
         Ok(session.info())

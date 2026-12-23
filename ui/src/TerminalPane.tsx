@@ -7,7 +7,16 @@ import {
   type Accessor,
   type Setter,
 } from "solid-js";
-import { RotateCw, TerminalSquare } from "lucide-solid";
+import {
+  ChevronDown,
+  ChevronUp,
+  Eraser,
+  RotateCw,
+  Search,
+  Square,
+  TerminalSquare,
+  X,
+} from "lucide-solid";
 import type {
   SessionViewSnapshot,
   SessionWorkbenchState,
@@ -33,6 +42,7 @@ type TerminalStatus =
   | "idle"
   | "connecting"
   | "running"
+  | "exited"
   | "unsupported_remote"
   | "error";
 
@@ -51,6 +61,8 @@ interface SessionTerminalEntry {
   setRows: Setter<number>;
   errorDetail: Accessor<string>;
   setErrorDetail: Setter<string>;
+  exitDetail: Accessor<string>;
+  setExitDetail: Setter<string>;
   overflowDropped: Accessor<number>;
   setOverflowDropped: Setter<number>;
   clipboardNotice: Accessor<string>;
@@ -209,13 +221,15 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
     const [cols, setCols] = createSignal(80);
     const [rows, setRows] = createSignal(24);
     const [errorDetail, setErrorDetail] = createSignal("");
+    const [exitDetail, setExitDetail] = createSignal("");
     const [overflowDropped, setOverflowDropped] = createSignal(0);
     const [clipboardNotice, setClipboardNotice] = createSignal("");
     const handle = createTerminalHandle();
     const created: SessionTerminalEntry = {
       sessionKey, handle, status, setStatus, terminalId, setTerminalId,
-      resolvedCwd, setResolvedCwd, cols, setCols, rows, setRows,
-      errorDetail, setErrorDetail,
+      resolvedCwd, setResolvedCwd,
+      cols, setCols, rows, setRows,
+      errorDetail, setErrorDetail, exitDetail, setExitDetail,
       overflowDropped, setOverflowDropped, clipboardNotice, setClipboardNotice,
       clipboardTimer: null,
       streamSub: null, generation: 0, exitHandled: false, pendingReattach: false, pendingReattachTerminalId: null, client, disposeRoot,
@@ -248,16 +262,43 @@ function getOrCreateEntry(client: Live, sessionKey: string): SessionTerminalEntr
   return entry;
 }
 
+function formatNonZeroExit(reason?: string | null): string | null {
+  if (!reason || reason === "eof" || reason === "exit:0") return null;
+  if (reason.startsWith("exit:")) {
+    const code = reason.slice("exit:".length).trim();
+    if (code === "0") return null;
+    return `Process exited with code ${code}`;
+  }
+  if (reason.startsWith("signal:")) {
+    const sig = reason.slice("signal:".length).trim();
+    return `Process terminated by signal ${sig}`;
+  }
+  if (reason === "killed" || reason === "closed") {
+    return "Process terminated";
+  }
+  return `Process exited (${reason})`;
+}
+
 function handleTerminalExit(
   entry: SessionTerminalEntry,
   expectedTerminalId: string,
   expectedGen: number,
+  reason?: string | null,
 ) {
   if (sessionTerminals.get(entry.sessionKey) !== entry) return;
   if (entry.generation !== expectedGen) return;
   if (entry.terminalId() !== expectedTerminalId) return;
   if (entry.exitHandled) return;
   entry.exitHandled = true;
+  const nonZeroMsg = formatNonZeroExit(reason);
+  if (nonZeroMsg) {
+    entry.streamSub?.unsubscribe();
+    entry.streamSub = null;
+    entry.setTerminalId(null);
+    entry.setExitDetail(nonZeroMsg);
+    entry.setStatus("exited");
+    return;
+  }
   const sessionKey = entry.sessionKey;
   const client = entry.client;
   entry.setTerminalId(null);
@@ -283,7 +324,7 @@ function applyTerminalFrame(
   } else if (frame.kind === "overflow") {
     entry.setOverflowDropped((prev) => prev + frame.dropped);
   } else if (frame.kind === "closed") {
-    handleTerminalExit(entry, expectedTerminalId, gen);
+    handleTerminalExit(entry, expectedTerminalId, gen, frame.reason);
   }
 }
 
@@ -385,6 +426,7 @@ async function startTerminal(
   entry.streamSub = null;
   entry.setTerminalId(null);
   entry.setErrorDetail("");
+  entry.setExitDetail("");
   entry.setOverflowDropped(0);
   entry.setStatus("connecting");
   if (prevId) {
@@ -577,6 +619,26 @@ async function startTerminal(
   }
 }
 
+function pathBasename(p: string): string {
+  const trimmed = p.replace(/\/+$/, "");
+  if (!trimmed) return "/";
+  const idx = trimmed.lastIndexOf("/");
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+function formatCwdLabel(cwd: string, projectRoot?: string): string {
+  const cleanCwd = cwd.replace(/\/+$/, "");
+  const cleanRoot = (projectRoot ?? "").replace(/\/+$/, "");
+  if (!cleanCwd) return cleanRoot ? pathBasename(cleanRoot) : ".";
+  if (cleanRoot && cleanCwd === cleanRoot) return pathBasename(cleanRoot);
+  if (cleanRoot && cleanCwd.startsWith(cleanRoot + "/")) {
+    return cleanCwd.slice(cleanRoot.length + 1);
+  }
+  const parts = cleanCwd.split("/").filter(Boolean);
+  if (parts.length <= 2) return cleanCwd;
+  return parts.slice(-2).join("/");
+}
+
 export function TerminalPane(p: {
   client: Live;
   view: SessionViewSnapshot;
@@ -584,7 +646,20 @@ export function TerminalPane(p: {
 }) {
   const sessionKey = p.view.session_key;
   const entry = getOrCreateEntry(p.client, sessionKey);
+  let paneEl!: HTMLDivElement;
   let viewportEl!: TerminalViewportEl;
+  let findInputEl: HTMLInputElement | undefined;
+
+  const [findOpen, setFindOpen] = createSignal(false);
+  const [findQuery, setFindQuery] = createSignal("");
+  const [findCaseSensitive, setFindCaseSensitive] = createSignal(false);
+  const [findIndex, setFindIndex] = createSignal(-1);
+  const [findCount, setFindCount] = createSignal(0);
+
+  const projectRoot = () => {
+    const summary = p.client.summary(sessionKey);
+    return summary?.project_path || p.view.header.project_cwd || p.view.header.cwd || "";
+  };
 
   const isArchived = () => {
     const active = p.client.sessions().some((s) => s.id === sessionKey);
@@ -592,9 +667,57 @@ export function TerminalPane(p: {
     return p.client.archived().some((s) => s.id === sessionKey);
   };
 
+  const openFind = () => {
+    setFindOpen(true);
+    queueMicrotask(() => {
+      findInputEl?.focus({ preventScroll: true });
+      findInputEl?.select();
+    });
+  };
+
+  const closeFind = () => {
+    setFindOpen(false);
+    setFindIndex(-1);
+    setFindCount(0);
+    entry.handle.clearSearch();
+    entry.handle.focus();
+  };
+
+  const runSearch = (query: string, dir: "next" | "prev", incremental: boolean) => {
+    if (!query) {
+      setFindIndex(-1);
+      setFindCount(0);
+      entry.handle.clearSearch();
+      return;
+    }
+    const opts = { caseSensitive: findCaseSensitive(), incremental };
+    const matched =
+      dir === "prev"
+        ? entry.handle.findPrevious(query, opts)
+        : entry.handle.findNext(query, opts);
+    if (!matched) {
+      setFindIndex(-1);
+      setFindCount(0);
+    }
+  };
+
   onMount(() => {
     entry.handle.mount(viewportEl);
     viewportEl.__ptGetTerminalText = () => entry.handle.getText();
+    const unsubSearch = entry.handle.onSearchResults((res) => {
+      setFindIndex(res.resultIndex);
+      setFindCount(res.resultCount);
+    });
+    const onPaneKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented) return;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.code === "KeyF") {
+        e.preventDefault();
+        e.stopPropagation();
+        openFind();
+      }
+    };
+    paneEl.addEventListener("keydown", onPaneKeyDown, true);
+
     if (entry.status() === "idle") {
       const allowSpawn = explicitOpenSessions.delete(sessionKey);
       void startTerminal(entry, { attachExisting: true, spawnIfMissing: allowSpawn });
@@ -606,13 +729,42 @@ export function TerminalPane(p: {
       });
     }
     onCleanup(() => {
+      paneEl.removeEventListener("keydown", onPaneKeyDown, true);
+      unsubSearch();
       delete viewportEl.__ptGetTerminalText;
       entry.handle.unmount();
     });
   });
 
   const onRestart = () => {
-    if (!isArchived()) void startTerminal(entry, { spawnIfMissing: true });
+    if (!isArchived()) {
+      void startTerminal(entry, { spawnIfMissing: true });
+    }
+  };
+
+  const onClear = () => {
+    entry.handle.clearScrollback();
+    entry.handle.focus();
+  };
+
+  const onKill = () => {
+    const tid = entry.terminalId();
+    if (!tid || entry.status() !== "running") return;
+    entry.generation += 1;
+    entry.exitHandled = true;
+    entry.streamSub?.unsubscribe();
+    entry.streamSub = null;
+    entry.setTerminalId(null);
+    entry.setExitDetail("Process terminated");
+    entry.setStatus("exited");
+    void p.client.call({ type: "terminal_close", terminal_id: tid }).catch(() => {});
+  };
+
+  const onCloseTab = () => {
+    disposeSessionTerminal(sessionKey, undefined, {
+      closeTab: true,
+      client: p.client,
+    });
   };
 
   const onRetry = () => {
@@ -630,6 +782,7 @@ export function TerminalPane(p: {
 
   return (
     <div
+      ref={paneEl}
       class="terminal-pane"
       data-terminal-pane
       data-terminal-session-key={sessionKey}
@@ -641,22 +794,154 @@ export function TerminalPane(p: {
     >
       <div class="term-bar">
         <TerminalSquare />
+        <Show when={entry.status() !== "unsupported_remote"}>
+          <span
+            class="term-cwd mono truncate"
+            data-terminal-cwd-label
+            title={entry.resolvedCwd() || projectRoot()}
+          >
+            {formatCwdLabel(entry.resolvedCwd(), projectRoot())}
+          </span>
+        </Show>
         <span class="fill" />
         <span class="term-size mono muted" data-terminal-size>
           {entry.cols()}×{entry.rows()}
         </span>
         <Show when={entry.status() !== "unsupported_remote" && !isArchived()}>
-          <button
-            type="button"
-            class="term-restart-icon"
-            title="Restart terminal"
-            aria-label="Restart terminal"
-            onClick={onRestart}
-          >
-            <RotateCw />
-          </button>
+          <div class="term-actions">
+            <button
+              type="button"
+              class="term-action-btn"
+              classList={{ chosen: findOpen() }}
+              data-terminal-find-btn
+              title="Find in terminal (⌘F)"
+              aria-label="Find in terminal"
+              onClick={() => (findOpen() ? closeFind() : openFind())}
+            >
+              <Search />
+            </button>
+            <button
+              type="button"
+              class="term-action-btn"
+              data-terminal-clear
+              title="Clear terminal"
+              aria-label="Clear terminal"
+              onClick={onClear}
+            >
+              <Eraser />
+            </button>
+            <Show when={entry.status() === "running"}>
+              <button
+                type="button"
+                class="term-action-btn term-kill-btn"
+                data-terminal-kill
+                title="Kill terminal"
+                aria-label="Kill terminal"
+                onClick={onKill}
+              >
+                <Square />
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="term-action-btn term-restart-icon"
+              data-terminal-restart
+              title="Restart terminal"
+              aria-label="Restart terminal"
+              onClick={onRestart}
+            >
+              <RotateCw />
+            </button>
+          </div>
         </Show>
       </div>
+
+      <Show when={findOpen()}>
+        <div
+          class="term-find-bar"
+          data-terminal-find-bar
+          role="search"
+          aria-label="Find in terminal"
+        >
+          <input
+            ref={findInputEl}
+            type="text"
+            class="term-find-input mono"
+            data-terminal-find-input
+            placeholder="Find in terminal…"
+            value={findQuery()}
+            onInput={(e) => {
+              const q = e.currentTarget.value;
+              setFindQuery(q);
+              runSearch(q, "next", true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                runSearch(findQuery(), e.shiftKey ? "prev" : "next", false);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                closeFind();
+              }
+            }}
+          />
+          <Show when={findQuery().length > 0}>
+            <span class="term-find-count mono muted" data-terminal-find-count>
+              {findCount() > 0
+                ? `${Math.max(1, findIndex() + 1)} / ${findCount()}`
+                : "0 / 0"}
+            </span>
+          </Show>
+          <button
+            type="button"
+            class="term-find-btn"
+            classList={{ chosen: findCaseSensitive() }}
+            data-terminal-find-case
+            title="Match case"
+            aria-label="Match case"
+            aria-pressed={findCaseSensitive()}
+            onClick={() => {
+              setFindCaseSensitive((v) => !v);
+              if (findQuery()) runSearch(findQuery(), "next", false);
+            }}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            class="term-find-btn"
+            data-terminal-find-prev
+            title="Previous match (Shift+Enter)"
+            aria-label="Previous match"
+            disabled={!findQuery()}
+            onClick={() => runSearch(findQuery(), "prev", false)}
+          >
+            <ChevronUp />
+          </button>
+          <button
+            type="button"
+            class="term-find-btn"
+            data-terminal-find-next
+            title="Next match (Enter)"
+            aria-label="Next match"
+            disabled={!findQuery()}
+            onClick={() => runSearch(findQuery(), "next", false)}
+          >
+            <ChevronDown />
+          </button>
+          <button
+            type="button"
+            class="term-find-btn"
+            data-terminal-find-close
+            title="Close find (Esc)"
+            aria-label="Close find"
+            onClick={closeFind}
+          >
+            <X />
+          </button>
+        </div>
+      </Show>
 
       <Show when={entry.status() === "unsupported_remote"}>
         <div class="term-notice muted" data-terminal-unsupported>
@@ -696,6 +981,30 @@ export function TerminalPane(p: {
           >
             Dismiss
           </button>
+        </div>
+      </Show>
+
+      <Show when={entry.status() === "exited"}>
+        <div class="term-banner exited" data-terminal-exited role="status">
+          <span class="truncate">{entry.exitDetail() || "Process exited"}</span>
+          <div class="term-banner-actions">
+            <Show when={!isArchived()}>
+              <button
+                type="button"
+                data-terminal-exited-restart
+                onClick={onRestart}
+              >
+                Restart
+              </button>
+            </Show>
+            <button
+              type="button"
+              data-terminal-exited-close
+              onClick={onCloseTab}
+            >
+              Close
+            </button>
+          </div>
         </div>
       </Show>
 

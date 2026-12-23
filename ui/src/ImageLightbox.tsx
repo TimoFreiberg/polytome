@@ -1,4 +1,4 @@
-import { Show, createEffect, createMemo } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { ChevronLeft, ChevronRight, X } from "lucide-solid";
 import { Modal } from "./Modal";
 export { normalizeSafeImageMime } from "./imageAttachments";
@@ -9,6 +9,10 @@ export interface LightboxImage {
   label?: string;
 }
 
+const ZOOM_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+const MIN_ZOOM = ZOOM_STEPS[0]!;
+const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1]!;
+
 export function ImageLightbox(p: {
   images: LightboxImage[];
   index: number;
@@ -17,6 +21,18 @@ export function ImageLightbox(p: {
   onClose: () => void;
 }) {
   let closeBtnEl: HTMLButtonElement | undefined;
+  let stopPanListeners: (() => void) | null = null;
+
+  const [mode, setMode] = createSignal<"fit" | "zoom">("fit");
+  const [scale, setScale] = createSignal(1);
+  const [pan, setPan] = createSignal({ x: 0, y: 0 });
+  const [panning, setPanning] = createSignal(false);
+  const [checker, setChecker] = createSignal(true);
+
+  onCleanup(() => {
+    stopPanListeners?.();
+    stopPanListeners = null;
+  });
 
   const clampedIndex = createMemo(() => {
     const len = p.images.length;
@@ -30,6 +46,32 @@ export function ImageLightbox(p: {
   });
 
   const hasMultiple = () => p.images.length > 1;
+  const atMinZoom = () => mode() === "zoom" && scale() <= MIN_ZOOM + 0.001;
+  const atMaxZoom = () => mode() === "zoom" && scale() >= MAX_ZOOM - 0.001;
+
+  const resetToFit = () => {
+    setMode("fit");
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const stepZoom = (dir: 1 | -1) => {
+    const cur = mode() === "fit" ? 1 : scale();
+    const list = dir > 0 ? ZOOM_STEPS : [...ZOOM_STEPS].reverse();
+    const next = list.find((z) => (dir > 0 ? z > cur + 0.001 : z < cur - 0.001));
+    setScale(next ?? (dir > 0 ? MAX_ZOOM : MIN_ZOOM));
+    setMode("zoom");
+  };
+
+  const toggleActualOrFit = () => {
+    if (mode() === "fit") {
+      setScale(1);
+      setPan({ x: 0, y: 0 });
+      setMode("zoom");
+    } else {
+      resetToFit();
+    }
+  };
 
   const goPrev = () => {
     const len = p.images.length;
@@ -46,10 +88,74 @@ export function ImageLightbox(p: {
   };
 
   createEffect(() => {
+    clampedIndex();
+    resetToFit();
+  });
+
+  createEffect(() => {
     if (p.images.length === 0) {
       p.onClose();
     }
   });
+
+  const handleImgPointerDown = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startPan = pan();
+    const isZoomed = mode() === "zoom";
+    let moved = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) > 4) {
+        moved = true;
+        if (isZoomed) setPanning(true);
+      }
+      if (moved && isZoomed) {
+        setPan({ x: startPan.x + dx, y: startPan.y + dy });
+      }
+    };
+    const cleanup = (ev?: PointerEvent) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      stopPanListeners = null;
+      setPanning(false);
+      if (!moved && ev?.type === "pointerup") {
+        toggleActualOrFit();
+      }
+    };
+    stopPanListeners?.();
+    stopPanListeners = () => cleanup();
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+
+  const handleWheel = (e: WheelEvent) => {
+    if (e.deltaY === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.deltaY < 0) {
+      if (!atMaxZoom()) stepZoom(1);
+    } else {
+      if (!atMinZoom()) stepZoom(-1);
+    }
+  };
+
+  const imgStyle = () => {
+    if (mode() === "fit") return undefined;
+    const offset = pan();
+    return {
+      transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale()})`,
+      "max-width": "none",
+      "max-height": "none",
+    };
+  };
 
   return (
     <Show when={current()}>
@@ -68,6 +174,22 @@ export function ImageLightbox(p: {
             } else if (e.key === "ArrowRight" && p.images.length > 1) {
               e.preventDefault();
               goNext();
+            } else if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+              if (e.key === "+" || e.key === "=") {
+                e.preventDefault();
+                if (!atMaxZoom()) stepZoom(1);
+              } else if (e.key === "-" || e.key === "_") {
+                e.preventDefault();
+                if (!atMinZoom()) stepZoom(-1);
+              } else if (e.key === "0") {
+                e.preventDefault();
+                resetToFit();
+              } else if (e.key === "1") {
+                e.preventDefault();
+                setScale(1);
+                setPan({ x: 0, y: 0 });
+                setMode("zoom");
+              }
             }
           }}
         >
@@ -106,28 +228,98 @@ export function ImageLightbox(p: {
             </button>
           </Show>
 
-          <div class="image-lightbox-stage">
+          <div
+            class="image-lightbox-stage"
+            data-lightbox-zoom-mode={mode()}
+            onWheel={handleWheel}
+          >
             <img
               class="image-lightbox-img"
+              classList={{
+                checker: checker(),
+                "cursor-zoom-in": mode() === "fit",
+                "cursor-grab": mode() === "zoom" && !panning(),
+                "cursor-grabbing": panning(),
+              }}
               data-image-lightbox-img
               src={img().src}
               alt={img().alt}
+              draggable={false}
+              style={imgStyle()}
+              onPointerDown={handleImgPointerDown}
+              onClick={(e) => e.stopPropagation()}
             />
-            <Show when={hasMultiple() || img().label}>
-              <div class="image-lightbox-caption">
-                <Show when={hasMultiple()}>
-                  <span
-                    class="image-lightbox-counter"
-                    data-image-lightbox-counter
-                  >
-                    {clampedIndex() + 1} / {p.images.length}
-                  </span>
-                </Show>
-                <Show when={img().label}>
-                  <span class="image-lightbox-label">{img().label}</span>
-                </Show>
+            <div
+              class="image-lightbox-footer"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div
+                class="image-lightbox-controls"
+                role="toolbar"
+                aria-label="Image preview zoom controls"
+                data-image-lightbox-controls
+              >
+                <button
+                  type="button"
+                  data-lightbox-zoom-out
+                  title="Zoom out (−)"
+                  aria-label="Zoom out"
+                  disabled={atMinZoom()}
+                  onClick={() => stepZoom(-1)}
+                >
+                  −
+                </button>
+                <span class="image-lightbox-zoom-label mono" data-lightbox-zoom-label>
+                  {mode() === "fit" ? "Fit" : `${Math.round(scale() * 100)}%`}
+                </span>
+                <button
+                  type="button"
+                  data-lightbox-zoom-in
+                  title="Zoom in (+)"
+                  aria-label="Zoom in"
+                  disabled={atMaxZoom()}
+                  onClick={() => stepZoom(1)}
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  classList={{ chosen: mode() === "fit" }}
+                  data-lightbox-reset
+                  title="Fit to screen (0)"
+                  onClick={resetToFit}
+                >
+                  Fit
+                </button>
+                <button
+                  type="button"
+                  class="img-checker-btn"
+                  classList={{ chosen: checker() }}
+                  data-lightbox-checker
+                  aria-pressed={checker()}
+                  title="Toggle transparency checkerboard"
+                  aria-label="Toggle transparency checkerboard"
+                  onClick={() => setChecker((v) => !v)}
+                >
+                  <span class="img-checker-swatch" aria-hidden="true" />
+                </button>
               </div>
-            </Show>
+              <Show when={hasMultiple() || img().label}>
+                <div class="image-lightbox-caption">
+                  <Show when={hasMultiple()}>
+                    <span
+                      class="image-lightbox-counter"
+                      data-image-lightbox-counter
+                    >
+                      {clampedIndex() + 1} / {p.images.length}
+                    </span>
+                  </Show>
+                  <Show when={img().label}>
+                    <span class="image-lightbox-label">{img().label}</span>
+                  </Show>
+                </div>
+              </Show>
+            </div>
           </div>
         </Modal>
       )}

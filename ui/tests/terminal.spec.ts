@@ -1609,3 +1609,160 @@ test("Terminal pinned reattach ID: if original PTY exits while another PTY is al
   expect(createCalls).toHaveLength(0);
   expect(pageErrors).toEqual([]);
 });
+
+test("Integrated Terminal polish: cwd label, Clear/Kill/Restart controls, Cmd+F find bar, and non-zero exit banner", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const streamIds = new Map<string, number>();
+  const closeCalls: string[] = [];
+  let nextTermSeq = 0;
+  let sendFrame: ((streamName: string, frame: Record<string, unknown>) => void) | null = null;
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    sendFrame = (streamName, frame) => {
+      const sid = streamIds.get(streamName);
+      if (sid === undefined) throw new Error(`No stream ${streamName}`);
+      ws.send(JSON.stringify({ stream_id: sid, frame }));
+    };
+
+    ws.onMessage((raw) => {
+      const parsed = JSON.parse(String(raw));
+      if (parsed.stream_sub) {
+        streamIds.set(parsed.stream_sub.stream, parsed.stream_sub.id);
+        return;
+      }
+      if (parsed.stream_unsub) {
+        for (const [name, id] of streamIds.entries()) {
+          if (id === parsed.stream_unsub.id) streamIds.delete(name);
+        }
+        return;
+      }
+      const { req, id } = parsed;
+      if (!req || typeof req.type !== "string") return;
+
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:sess-polish",
+              host_id: "local",
+              session_id: "sess-polish",
+              title: "Terminal Polish",
+              project_path: "/tmp/my-project",
+              lifecycle: "live",
+              activity: "idle",
+              active_model: "Model",
+              active_facet: "execute",
+              updated_at: "2026-12-23T00:00:00Z",
+              unread: false,
+              pinned: false,
+              pending_interrogatives: 0,
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          header: {
+            active_model: "Model",
+            permission_monitor: "ask",
+            active_facet: "execute",
+            project_cwd: "/tmp/my-project",
+            cwd: "/tmp/my-project",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "terminal_list") {
+        data = { terminals: [] };
+      } else if (req.type === "terminal_create") {
+        nextTermSeq += 1;
+        data = {
+          terminal_id: `term-${nextTermSeq}`,
+          stream_name: `term-stream-${nextTermSeq}`,
+          cwd: "/tmp/my-project",
+          cols: req.cols ?? 80,
+          rows: req.rows ?? 24,
+          alive: true,
+        };
+      } else if (req.type === "terminal_close") {
+        closeCalls.push(String(req.terminal_id));
+        data = { ok: true };
+      } else if (req.type === "terminal_resize" || req.type === "terminal_write") {
+        data = { ok: true };
+      } else if (req.type === "put_client_store_entry") {
+        data = { saved: true };
+      } else if (req.type === "get_prompt_history") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/?pt_token=test");
+  await expect(page.locator(".session", { hasText: "Terminal Polish" })).toBeVisible({ timeout: 10_000 });
+  await page.locator(".session", { hasText: "Terminal Polish" }).locator("button.fill").click();
+
+  await page.keyboard.press("Meta+j");
+  const pane = page.locator("[data-terminal-pane]");
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(page.locator("[data-terminal-cwd-label]")).toHaveText("my-project");
+  await expect(page.locator("[data-terminal-clear]")).toBeVisible();
+  await expect(page.locator("[data-terminal-kill]")).toBeVisible();
+  await expect(page.locator("[data-terminal-restart]")).toBeVisible();
+  await expect.poll(() => streamIds.has("term-stream-1")).toBe(true);
+
+  // Stream output into terminal and test Cmd+F find bar.
+  sendFrame!("term-stream-1", {
+    kind: "bytes",
+    seq: 1,
+    data_base64: Buffer.from("first line needle alpha\r\nsecond line needle beta\r\n", "utf8").toString("base64"),
+  });
+  await expect.poll(() => terminalText(page), { timeout: 5_000 }).toContain("needle beta");
+
+  await page.locator("[data-terminal-viewport]").click();
+  await page.keyboard.press("Meta+KeyF");
+  const findInput = page.locator("[data-terminal-find-input]");
+  await expect(findInput).toBeVisible();
+  await expect(findInput).toBeFocused();
+  await findInput.fill("needle");
+  await expect(page.locator("[data-terminal-find-count]")).toContainText("/ 2");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-terminal-find-bar]")).toHaveCount(0);
+
+  // Non-zero exit keeps tab open & scrollback readable with subtle exit-code banner + Restart/Close.
+  sendFrame!("term-stream-1", { kind: "closed", seq: 2, reason: "exit:137" });
+  await expect(pane).toHaveAttribute("data-terminal-status", "exited");
+  await expect(page.locator("[data-terminal-exited]")).toContainText("Process exited with code 137");
+  expect(await terminalText(page)).toContain("needle beta");
+
+  // Restart from exited banner spawns term-2.
+  await page.locator("[data-terminal-exited-restart]").click();
+  await expect(pane).toHaveAttribute("data-terminal-status", "running", { timeout: 10_000 });
+  await expect(pane).toHaveAttribute("data-terminal-id", "term-2");
+  await expect(page.locator("[data-terminal-exited]")).toHaveCount(0);
+
+  // Kill button closes PTY and shows exited banner with Close button.
+  await page.locator("[data-terminal-kill]").click();
+  await expect(pane).toHaveAttribute("data-terminal-status", "exited");
+  expect(closeCalls).toContain("term-2");
+  await expect(page.locator("[data-terminal-exited]")).toContainText("Process terminated");
+
+  // Close button on exited banner closes the terminal tab.
+  await page.locator("[data-terminal-exited-close]").click();
+  await expect(pane).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+});
