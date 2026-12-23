@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Check, ChevronDown } from "lucide-solid";
-import { getTopModalId, useModalId } from "./Modal";
+import { getTopModalId, registerModalPopover, useModalId } from "./Modal";
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -193,12 +193,21 @@ export function Select<T extends string = string>(p: SelectProps<T>) {
 
     const onResize = () => computePosition();
 
+    const ownerId = ownerModalId();
+    const unregisterPopover = ownerId
+      ? registerModalPopover(ownerId, {
+          close: () => closeMenu(false),
+          getAnchor: () => triggerEl,
+        })
+      : undefined;
+
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onResize);
 
     onCleanup(() => {
+      unregisterPopover?.();
       cancelAnimationFrame(rafId);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);

@@ -136,6 +136,7 @@ export interface Client {
   reconnectNow?: () => void;
   reconnectHost?: (hostId: string) => Promise<void>;
   view?: (id: string) => SessionViewSnapshot | undefined;
+  isSubscriptionReady?: (id: string) => boolean;
   loadOlder?: (id: string) => Promise<void>;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
   configure?: (hosts: SshHostInput[]) => Promise<void>;

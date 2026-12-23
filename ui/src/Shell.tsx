@@ -2715,11 +2715,29 @@ export function Shell(p: {
     if (ok) note(`Copied session ID: ${sid}`);
     else note("Could not copy session ID.");
   }
+  function isMarkdownCopyReady(x?: Session): boolean {
+    if (!x || x.isDraft) return false;
+    if (!c.view) return true;
+    if (current()?.id !== x.id) return false;
+    if (c.isSubscriptionReady) return c.isSubscriptionReady(x.id);
+    return !!c.view(x.id);
+  }
   async function copyConversationAsMarkdown(x?: Session) {
     if (!x) return;
-    if (c.view && (current()?.id !== x.id || !c.view(x.id))) {
-      note("Open this session first to copy it as Markdown.");
-      return;
+    if (c.view) {
+      if (current()?.id !== x.id) {
+        note("Open this session first to copy it as Markdown.");
+        return;
+      }
+      if (
+        !x.isDraft &&
+        (c.isSubscriptionReady
+          ? !c.isSubscriptionReady(x.id)
+          : !c.view(x.id))
+      ) {
+        note("Session transcript is not ready to copy yet.");
+        return;
+      }
     }
     let view = c.view?.(x.id);
     if (view?.has_older_history && view.oldest_history_token && c.loadOlder) {
@@ -5717,10 +5735,7 @@ export function Shell(p: {
                 );
               }
             }
-            const showCopyMarkdown =
-              !!single &&
-              !single.isDraft &&
-              (!c.view || (current()?.id === single.id && !!c.view(single.id)));
+            const showCopyMarkdown = isMarkdownCopyReady(single);
             const showCopySessionId = !!rawSessionIdOf(single);
             if (showCopyMarkdown || showCopySessionId) {
               list.push({ kind: "separator" });

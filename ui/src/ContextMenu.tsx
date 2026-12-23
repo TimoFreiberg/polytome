@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
-import { getTopModalId, useModalId } from "./Modal";
+import { getTopModalId, registerModalPopover, useModalId } from "./Modal";
 
 export type ContextMenuItem =
   | {
@@ -151,6 +151,13 @@ export function ContextMenu(p: ContextMenuProps) {
     const onResize = () => clampPosition(rawX, rawY);
     const onBlur = () => p.onClose();
 
+    const ownerId = ownerModalId();
+    const unregisterPopover = ownerId
+      ? registerModalPopover(ownerId, {
+          close: () => p.onClose(),
+        })
+      : undefined;
+
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onScroll, true);
@@ -158,6 +165,7 @@ export function ContextMenu(p: ContextMenuProps) {
     window.addEventListener("blur", onBlur);
 
     onCleanup(() => {
+      unregisterPopover?.();
       cancelAnimationFrame(rafId);
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);

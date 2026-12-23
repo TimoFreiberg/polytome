@@ -121,6 +121,7 @@ export interface Live extends Client {
   call: Rpc;
   boot: BootstrapSnapshot;
   view: (id: string) => SessionViewSnapshot | undefined;
+  isSubscriptionReady: (id: string) => boolean;
   summary: (id: string) => SessionSummary | undefined;
   isDraft: (id: string) => boolean;
   launchDraft: (
@@ -291,6 +292,10 @@ export async function live(): Promise<Live> {
   const [transportFailure, setTransportFailure] = createSignal("");
   const [recoveryFailure, setRecoveryFailure] = createSignal("");
   const [historyFailure, setHistoryFailure] = createSignal("");
+  const [readySubscription, setReadySubscription] = createSignal<{
+    id: string;
+    gen: number;
+  } | null>(null);
   const failure = () =>
     recoveryFailure() || historyFailure() || transportFailure();
   const [views, set] = createStore<Record<string, SessionViewSnapshot>>({});
@@ -879,6 +884,7 @@ export async function live(): Promise<Live> {
   async function subscribeWithEventReplay(
     targetId: string,
     shouldApply: () => boolean,
+    targetGen: number,
   ): Promise<void> {
     if (!rpcRef || !targetId || targetId.startsWith("new:")) return;
     const buffer: BridgeEvent[] = [];
@@ -901,6 +907,7 @@ export async function live(): Promise<Live> {
             applySessionEvent(targetId, ev, true);
           }
         }
+        setReadySubscription({ id: targetId, gen: targetGen });
       });
       if (!lagRecoveryInFlight) {
         setRecoveryFailure("");
@@ -974,6 +981,7 @@ export async function live(): Promise<Live> {
             ? subscribeWithEventReplay(
                 target,
                 () => active() === target && generation === targetGen && !lagNeedsRerun,
+                targetGen,
               )
             : Promise.resolve();
 
@@ -990,6 +998,7 @@ export async function live(): Promise<Live> {
           await subscribeWithEventReplay(
             switched,
             () => active() === switched && generation === switchedGen && !lagNeedsRerun,
+            switchedGen,
           );
         }
         lagRetryDelayMs = 200;
@@ -1125,6 +1134,7 @@ export async function live(): Promise<Live> {
       await subscribeWithEventReplay(
         cur,
         () => cur === active() && curGen === generation,
+        curGen,
       );
     }
   }
@@ -1646,9 +1656,12 @@ export async function live(): Promise<Live> {
           await subscribeWithEventReplay(
             realKey,
             () => active() === realKey && generation === curGen,
+            curGen,
           );
         } catch (subErr) {
-          setRecoveryFailure(String(subErr));
+          if (active() === realKey && generation === curGen) {
+            setRecoveryFailure(String(subErr));
+          }
         }
       }
       return {
@@ -1762,6 +1775,17 @@ export async function live(): Promise<Live> {
       }
       return views[id];
     },
+    isSubscriptionReady: (id) => {
+      if (!id || id.startsWith("new:")) return false;
+      const ready = readySubscription();
+      return (
+        ready !== null &&
+        ready.id === id &&
+        ready.gen === generation &&
+        active() === id &&
+        !!views[id]
+      );
+    },
     summary: (id) => {
       if (id.startsWith("new:")) {
         const d = drafts().find((x) => x.id === id);
@@ -1775,6 +1799,7 @@ export async function live(): Promise<Live> {
       await subscribeWithEventReplay(
         id,
         () => id === active() && curGen === generation,
+        curGen,
       );
     },
     async older(id) {
@@ -1823,25 +1848,34 @@ export async function live(): Promise<Live> {
     subscribe(id) {
       if (id.startsWith("new:")) {
         ++generation;
+        setReadySubscription(null);
         select(id);
         return () => {
           if (active() === id) select("");
+          setReadySubscription(null);
           pruneEmptyDraft(id);
         };
       }
-      let rev = ++generation;
+      const rev = ++generation;
+      setReadySubscription(null);
       select(id);
       void subscribeWithEventReplay(
         id,
         () => rev === generation && active() === id,
+        rev,
       ).catch((e) => {
         if (rev === generation) setRecoveryFailure(String(e));
       });
       return () => {
-        ++generation;
+        const cleanupGen = ++generation;
+        setReadySubscription(null);
         select("");
-        void call({ type: "unsubscribe_session", session_key: id }).catch((e) =>
-          setRecoveryFailure(String(e)),
+        void call({ type: "unsubscribe_session", session_key: id }).catch(
+          (e) => {
+            if (cleanupGen === generation && active() === "") {
+              setRecoveryFailure(String(e));
+            }
+          },
         );
       };
     },

@@ -56,7 +56,7 @@ function isElementFocusable(el: HTMLElement): boolean {
 
 function getTabbableElements(root: HTMLElement): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => el.tabIndex >= 0 && isElementVisible(el),
+    (el) => el.tabIndex >= 0 && isElementFocusable(el),
   );
 }
 
@@ -100,12 +100,39 @@ export function getTopModalId(): string | null {
   return topModal()?.modalId ?? null;
 }
 
+interface OwnedPopover {
+  id: symbol;
+  modalId: string;
+  close: () => void;
+  getAnchor?: () => HTMLElement | null | undefined;
+}
+
+const ownedPopovers: OwnedPopover[] = [];
+
+export function registerModalPopover(
+  modalId: string,
+  popover: {
+    close: () => void;
+    getAnchor?: () => HTMLElement | null | undefined;
+  },
+): () => void {
+  const id = Symbol("modal-popover");
+  ownedPopovers.push({ id, modalId, ...popover });
+  return () => {
+    const idx = ownedPopovers.findIndex((entry) => entry.id === id);
+    if (idx >= 0) ownedPopovers.splice(idx, 1);
+  };
+}
+
 function isPopoverOwnedByModal(el: Element, modalId: string): boolean {
   const menu = el.closest(POPOVER_MENU_SELECTOR);
   return menu?.getAttribute("data-pt-owner-modal-id") === modalId;
 }
 
 function hasOpenPopoverOwnedByModal(modalId: string): boolean {
+  if (ownedPopovers.some((entry) => entry.modalId === modalId)) {
+    return true;
+  }
   const menus = document.querySelectorAll(POPOVER_MENU_SELECTOR);
   for (const menu of menus) {
     if (menu.getAttribute("data-pt-owner-modal-id") === modalId) {
@@ -113,6 +140,20 @@ function hasOpenPopoverOwnedByModal(modalId: string): boolean {
     }
   }
   return false;
+}
+
+function dismissPopoversOwnedByModal(modalId: string): HTMLElement | null {
+  const matching = ownedPopovers.filter((entry) => entry.modalId === modalId);
+  let anchor: HTMLElement | null = null;
+  for (let i = matching.length - 1; i >= 0; i -= 1) {
+    const entry = matching[i]!;
+    if (!anchor) {
+      const candidate = entry.getAnchor?.() ?? null;
+      if (candidate) anchor = candidate;
+    }
+    entry.close();
+  }
+  return anchor;
 }
 
 function focusIntoModal(
@@ -139,9 +180,24 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
   const root = top.getRoot();
   if (!root || !root.isConnected) return;
 
-  // Let an open floating select/context-menu popover owned by the topmost modal handle Escape & navigation keys first.
+  const isPlainTab =
+    e.key === "Tab" &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !isRecordingShortcut();
+
+  // Let an open floating select/context-menu popover owned by the topmost modal handle
+  // Escape and menu navigation keys first, but keep plain Tab cycling under modal control
+  // so focus wraps cleanly at dialog boundaries while closing the popover.
+  let hadOwnedPopover = false;
+  let closedPopoverAnchor: HTMLElement | null = null;
   if (hasOpenPopoverOwnedByModal(top.modalId)) {
-    return;
+    if (!isPlainTab) {
+      return;
+    }
+    hadOwnedPopover = true;
+    closedPopoverAnchor = dismissPopoversOwnedByModal(top.modalId);
   }
 
   if (e.key === "Escape") {
@@ -153,20 +209,16 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  top.onKeyDown?.(e);
-  if (e.defaultPrevented) {
-    e.stopPropagation();
-    e.stopImmediatePropagation();
-    return;
+  if (!hadOwnedPopover) {
+    top.onKeyDown?.(e);
+    if (e.defaultPrevented) {
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      return;
+    }
   }
 
-  if (
-    e.key === "Tab" &&
-    !e.ctrlKey &&
-    !e.metaKey &&
-    !e.altKey &&
-    !isRecordingShortcut()
-  ) {
+  if (isPlainTab) {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
@@ -176,7 +228,10 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
       return;
     }
     const active = document.activeElement as HTMLElement | null;
-    const currentIdx = active ? tabbables.indexOf(active) : -1;
+    let currentIdx = active ? tabbables.indexOf(active) : -1;
+    if (currentIdx < 0 && closedPopoverAnchor) {
+      currentIdx = tabbables.indexOf(closedPopoverAnchor);
+    }
     if (currentIdx < 0) {
       const target = e.shiftKey
         ? tabbables[tabbables.length - 1]

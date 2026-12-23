@@ -798,14 +798,19 @@ export function DiffViewer(p: DocumentProps) {
 
   const scrollKey = () => `${p.view.session_key}\0${p.pane.id}`;
 
+  let workspaceRefreshGen = 0;
+
   async function refreshWorkspaces() {
     const sessionKey = p.view.session_key;
+    const gen = ++workspaceRefreshGen;
     try {
       const next = await p.client.call({
         type: "list_vcs_workspaces",
         session_key: sessionKey,
       });
-      if (p.view.session_key !== sessionKey) return;
+      if (gen !== workspaceRefreshGen || p.view.session_key !== sessionKey) {
+        return;
+      }
       batch(() => {
         setWorkspaces(next);
         setWorkspacesLoaded(true);
@@ -815,7 +820,7 @@ export function DiffViewer(p: DocumentProps) {
         }
       });
     } catch {
-      if (p.view.session_key === sessionKey) {
+      if (gen === workspaceRefreshGen && p.view.session_key === sessionKey) {
         batch(() => {
           setWorkspaces([]);
           setWorkspacesLoaded(true);
@@ -834,6 +839,7 @@ export function DiffViewer(p: DocumentProps) {
     const sessionKey = p.view.session_key;
     if (sessionKey !== lastWorkspacesSessionKey) {
       lastWorkspacesSessionKey = sessionKey;
+      workspaceRefreshGen += 1;
       setWorkspacesLoaded(false);
       setPendingJumpRef(null);
       setJumpNotice(null);
