@@ -306,9 +306,12 @@ export function Modal(p: ModalProps) {
     e.stopPropagation();
   };
 
+  const portalMount = () =>
+    p.mount ?? document.querySelector<HTMLElement>(".shell") ?? document.body;
+
   if (p.dialogClass) {
     return (
-      <Portal mount={p.mount}>
+      <Portal mount={portalMount()}>
         <div
           ref={backdropEl}
           class={p.backdropClass}
@@ -338,7 +341,7 @@ export function Modal(p: ModalProps) {
   }
 
   return (
-    <Portal mount={p.mount}>
+    <Portal mount={portalMount()}>
       <div
         ref={(el) => {
           backdropEl = el;

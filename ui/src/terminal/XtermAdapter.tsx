@@ -172,7 +172,7 @@ export function createTerminalHandle(): TerminalHandle {
       linkTooltipEl.setAttribute("data-terminal-link-tooltip", "");
       linkTooltipEl.setAttribute("role", "tooltip");
       linkTooltipEl.textContent = "⌘+click to open";
-      document.body.appendChild(linkTooltipEl);
+      themeRootOf(containerEl ?? hostEl).appendChild(linkTooltipEl);
     }
     const pad = 10;
     const rect = linkTooltipEl.getBoundingClientRect();

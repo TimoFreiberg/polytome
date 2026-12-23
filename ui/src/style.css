@@ -1039,6 +1039,21 @@ details.unknown-wire-card > pre {
   stroke: color-mix(in srgb, var(--fg) 55%, var(--line));
   stroke-width: 1.5px;
 }
+.mermaid-diagram svg .edge-pattern-dotted,
+.mermaid-diagram svg .flowchart-link.edge-pattern-dotted,
+.mermaid-diagram svg .relation.dotted {
+  stroke-dasharray: 2 2;
+}
+.mermaid-diagram svg .edge-pattern-dashed,
+.mermaid-diagram svg .flowchart-link.edge-pattern-dashed,
+.mermaid-diagram svg .relation.dashed,
+.mermaid-diagram svg .note-edge {
+  stroke-dasharray: 5 5;
+}
+.mermaid-diagram svg .messageLine1,
+.mermaid-diagram svg .loopLine {
+  stroke-dasharray: 3 3;
+}
 .mermaid-diagram svg .marker,
 .mermaid-diagram svg .arrowheadPath,
 .mermaid-diagram svg marker path {
@@ -5432,16 +5447,11 @@ input.jj-rev-input,
 .agent-embed-frame {
   display: block;
   width: 100%;
-  max-height: 800px;
+  max-height: 2400px;
   border: 0;
   margin: 0;
   padding: 0;
   background: transparent;
-}
-@media (max-width: 900px) {
-  .agent-embed-frame {
-    max-height: 450px;
-  }
 }
 .agent-embed-loading {
   display: flex;

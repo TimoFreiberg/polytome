@@ -1244,3 +1244,112 @@ test("Parity Check #2: .code-block overflow clip, GFM task-list checkboxes + non
   );
   expect(openedUrls).toContain("https://example.com/docs");
 });
+
+test("Parity Check #3: Modal default portal inside .shell, .agent-embed-frame 2400px max-height, and Mermaid dotted/dashed connector stroke-dasharray", async ({
+  page,
+}) => {
+  const mdAnswer = [
+    "| Col A | Col B |",
+    "| --- | --- |",
+    "| one | two |",
+    "",
+    "```mermaid",
+    "flowchart LR",
+    "  A[Solid] --> B[Next]",
+    "  B -.-> C[Dotted]",
+    "```",
+    "",
+    "```mermaid",
+    "sequenceDiagram",
+    "  Alice->>Bob: Solid request",
+    "  Bob-->>Alice: Dashed reply",
+    "```",
+  ].join("\n");
+
+  await setupAuditMock(page, {
+    turns: [
+      {
+        kind: "turn",
+        turn_id: "t-parity-3",
+        generation: 1,
+        prompt_id: "p-parity-3",
+        user_prompt: { text: "Verify Parity Check #3 fixes", images_count: 0 },
+        activity_groups: [],
+        pre_answer_prose: [],
+        final_answer_markdown: mdAnswer,
+        completion: { state: "completed_collapsed", duration_ms: 200 },
+        started_at_ms: Date.now() - 2000,
+        ended_at_ms: Date.now() - 1800,
+      },
+    ],
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/?pt_token=test");
+  const turn = page.locator('[data-turn="t-parity-3"]');
+  await expect(turn).toBeVisible();
+
+  // 1. Expanded table modal portals inside .shell by default and resolves theme tokens.
+  const tableBlock = turn.locator('[data-table-block="true"]').first();
+  await tableBlock.hover();
+  await tableBlock.locator('[data-expand-table="true"]').click();
+  const tableModal = page.locator('[data-table-modal="true"]');
+  await expect(tableModal).toBeVisible();
+  const modalTheme = await tableModal.evaluate((el) => {
+    const shell = document.querySelector(".shell");
+    const cs = getComputedStyle(el);
+    return {
+      insideShell: Boolean(shell && shell.contains(el)),
+      popupVar: cs.getPropertyValue("--popup").trim(),
+      fgVar: cs.getPropertyValue("--fg").trim(),
+    };
+  });
+  expect(modalTheme.insideShell).toBe(true);
+  expect(modalTheme.popupVar).not.toBe("");
+  expect(modalTheme.fgVar).not.toBe("");
+  await page.keyboard.press("Escape");
+  await expect(tableModal).toHaveCount(0);
+
+  // 2. .agent-embed-frame computes max-height: 2400px at wide and narrow (<=900px) viewports.
+  const probeEmbedMaxHeight = async () =>
+    page.evaluate(() => {
+      const iframe = document.createElement("iframe");
+      iframe.className = "agent-embed-frame";
+      document.querySelector(".shell")!.appendChild(iframe);
+      const maxHeight = getComputedStyle(iframe).maxHeight;
+      iframe.remove();
+      return maxHeight;
+    });
+  expect(await probeEmbedMaxHeight()).toBe("2400px");
+  await page.setViewportSize({ width: 800, height: 700 });
+  expect(await probeEmbedMaxHeight()).toBe("2400px");
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // 3. Mermaid solid, dotted, and dashed connectors have distinct stroke-dasharray styles.
+  const diagrams = turn.locator('[data-mermaid-block="true"][data-mermaid-state="rendered"] [data-mermaid-diagram] svg');
+  await expect(diagrams).toHaveCount(2, { timeout: 15_000 });
+
+  const flowDash = await diagrams.nth(0).evaluate((svg) => {
+    const solid = svg.querySelector(".edge-pattern-solid");
+    const dotted = svg.querySelector(".edge-pattern-dotted");
+    return {
+      solid: solid ? getComputedStyle(solid).strokeDasharray : null,
+      dotted: dotted ? getComputedStyle(dotted).strokeDasharray : null,
+    };
+  });
+  expect(flowDash.solid).toBe("none");
+  expect(flowDash.dotted).toBeTruthy();
+  expect(flowDash.dotted).not.toBe("none");
+
+  const seqDash = await diagrams.nth(1).evaluate((svg) => {
+    const solid = svg.querySelector(".messageLine0");
+    const dashed = svg.querySelector(".messageLine1");
+    return {
+      solid: solid ? getComputedStyle(solid).strokeDasharray : null,
+      dashed: dashed ? getComputedStyle(dashed).strokeDasharray : null,
+    };
+  });
+  expect(seqDash.solid).toBe("none");
+  expect(seqDash.dashed).toBeTruthy();
+  expect(seqDash.dashed).not.toBe("none");
+});

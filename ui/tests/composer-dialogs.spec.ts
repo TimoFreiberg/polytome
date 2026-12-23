@@ -571,3 +571,32 @@ test("global shortcuts are suppressed while composer dialog is open", async ({
   await expect(dialog).toHaveCount(0);
   await expect(composer).toBeFocused();
 });
+
+test("Modal portals inside .shell by default so theme tokens resolve", async ({
+  page,
+}) => {
+  await setupDialogHarness(page);
+  const composer = page.locator("[data-composer]");
+
+  await typeInComposer(page, "/clear");
+  await composer.press("Enter");
+
+  const dialog = page.locator('[role="dialog"][aria-modal="true"]');
+  await expect(dialog).toBeVisible();
+
+  const portalInfo = await dialog.evaluate((el) => {
+    const shell = document.querySelector(".shell");
+    const cs = getComputedStyle(el);
+    return {
+      insideShell: Boolean(shell && shell.contains(el)),
+      popupVar: cs.getPropertyValue("--popup").trim(),
+      fgVar: cs.getPropertyValue("--fg").trim(),
+    };
+  });
+  expect(portalInfo.insideShell).toBe(true);
+  expect(portalInfo.popupVar).not.toBe("");
+  expect(portalInfo.fgVar).not.toBe("");
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+});
