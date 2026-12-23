@@ -237,9 +237,19 @@ interface SessionDraftState {
     value: DraftPayload,
     opts?: { notice?: string; preserveDom?: boolean },
   ) => void;
+  readMounted?: () => DraftPayload | null;
 }
 
 const registry = new Map<string, SessionDraftState>();
+
+function readCurrentDraft(sessionKey: string): DraftPayload | null {
+  const state = registry.get(sessionKey);
+  if (state?.readMounted) {
+    const live = state.readMounted();
+    if (live) return live;
+  }
+  return local<DraftPayload | null>("draft:" + sessionKey, null);
+}
 
 function stateFor(sessionKey: string): SessionDraftState {
   let state = registry.get(sessionKey);
@@ -260,17 +270,21 @@ export function registerMountedDraftEditor(
     value: DraftPayload,
     opts?: { notice?: string; preserveDom?: boolean },
   ) => void,
+  readFn?: () => DraftPayload | null,
 ): () => void {
   const state = stateFor(sessionKey);
   state.clearMounted = clearFn;
   state.restoreMounted = restoreFn;
+  state.readMounted = readFn;
   if (state.pendingNotice && restoreFn) {
     const notice = state.pendingNotice;
     state.pendingNotice = undefined;
-    const current = local<DraftPayload>("draft:" + sessionKey, {
-      parts: [],
-      images: [],
-    });
+    const current =
+      readFn?.() ??
+      local<DraftPayload>("draft:" + sessionKey, {
+        parts: [],
+        images: [],
+      });
     restoreFn(current, { notice, preserveDom: true });
   }
   return () => {
@@ -279,6 +293,9 @@ export function registerMountedDraftEditor(
     }
     if (state.restoreMounted === restoreFn) {
       state.restoreMounted = undefined;
+    }
+    if (state.readMounted === readFn) {
+      state.readMounted = undefined;
     }
   };
 }
@@ -289,7 +306,7 @@ export function recordRejectedFirstPrompt(
   errorMsg: string,
   writeStore: DraftStoreWriter,
 ): void {
-  const existing = local<DraftPayload | null>("draft:" + sessionKey, null);
+  const existing = readCurrentDraft(sessionKey);
   const hasExisting =
     hasUnsentDraft(sessionKey) || isDraftPayloadNonEmpty(existing);
   const clonedFallback = cloneDraftBasePayload(fallbackBase);
@@ -339,7 +356,7 @@ export function restoreRecoveredPrompt(
   notice?: string,
 ): void {
   const restoredCopy = cloneDraftBasePayload(restored);
-  const existing = local<DraftPayload | null>("draft:" + sessionKey, null);
+  const existing = readCurrentDraft(sessionKey);
   const currentStash = existing?.recall_stash
     ? cloneDraftBasePayload(existing.recall_stash)
     : null;
@@ -424,7 +441,7 @@ export function reconcileAcceptedDraft(
   }
   clearTimeout(state.mirrorTimer);
   state.mirrorTimer = undefined;
-  const current = local<DraftPayload | null>("draft:" + sessionKey, null);
+  const current = readCurrentDraft(sessionKey);
   const preservedFailed = current?.failed_prompt
     ? {
         payload: cloneDraftBasePayload(current.failed_prompt.payload),

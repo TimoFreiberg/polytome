@@ -7568,7 +7568,7 @@ test("A2 point: refer only consumes Alt+KeyR when a selection or handler handles
 
   // 1. Open Search (Cmd+K), focus search input with no selection -> Alt+KeyR must NOT preventDefault.
   await p.keyboard.press("Meta+KeyK");
-  const searchDialog = p.getByRole("dialog", { name: "Search sessions" });
+  const searchDialog = p.getByRole("dialog", { name: "Command palette" });
   await expect(searchDialog).toBeVisible();
   const searchInput = searchDialog.locator("input").first();
   await searchInput.focus();

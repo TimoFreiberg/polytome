@@ -1484,17 +1484,22 @@ export function Composer(p: {
         syncContent();
       }
     };
-    const unregister = registerMountedDraftEditor(
-      id,
-      clearMounted,
-      restoreMounted,
-    );
-    p.onRegisterDropHandler?.(handleDrop);
-    onCleanup(() => {
-      isMounted = false;
-      p.onRegisterDropHandler?.(null);
-      unregister();
-    });
+    const readMounted = (): DraftPayload | null => {
+      if (!isMounted || !el) return null;
+      const stash = stashedForRecall();
+      const failed = rejectedFirstPrompt();
+      return {
+        parts: parts(),
+        images: images().map((img) => ({ ...img })),
+        recall_stash: stash ? cloneDraftBasePayload(stash) : null,
+        failed_prompt: failed
+          ? {
+              payload: cloneDraftBasePayload(failed.payload),
+              error: failed.error,
+            }
+          : null,
+      };
+    };
     const current = local<DraftPayload>(key, { parts: [], images: [] });
     setImages(current.images ?? []);
     setStashedForRecall(
@@ -1510,6 +1515,18 @@ export function Composer(p: {
     );
     appendDraftPartsToDom(current.parts ?? []);
     syncContent();
+    const unregister = registerMountedDraftEditor(
+      id,
+      clearMounted,
+      restoreMounted,
+      readMounted,
+    );
+    p.onRegisterDropHandler?.(handleDrop);
+    onCleanup(() => {
+      isMounted = false;
+      p.onRegisterDropHandler?.(null);
+      unregister();
+    });
     if (p.client.isDraft(id)) {
       requestAnimationFrame(() => {
         if (el && el.isConnected && !document.querySelector(".overlay")) {

@@ -647,3 +647,46 @@ test("failed Send now after switching sessions and returning updates the newly m
   await page.locator("[data-restore-stashed-draft]").click();
   await expect(page.locator("[data-composer]")).toHaveText("Newer draft typed after return");
 });
+
+test("queue recovery reads live mounted editor when localStorage persistence fails (quota exceeded)", async ({
+  page,
+}) => {
+  const { heldRpcs } = await setupStopHarness(page, {
+    queue: [queued],
+    holdTypes: ["dequeue_newest_prompt"],
+  });
+
+  // Simulate QuotaExceededError whenever persisting draft payloads to localStorage.
+  await page.evaluate(() => {
+    const origSetItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      if (this === window.localStorage && key.startsWith("pt:draft:")) {
+        throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      }
+      return origSetItem.call(this, key, value);
+    };
+  });
+
+  // Type a newer draft that fails to persist to localStorage (only exists in the live mounted editor).
+  await setComposerText(page, "Unsaved live editor draft");
+  await expect(page.locator("[data-composer]")).toHaveText("Unsaved live editor draft");
+
+  // Confirm localStorage does NOT have the newer draft.
+  const storedRaw = await page.evaluate(() =>
+    window.localStorage.getItem("pt:draft:local:stop-1"),
+  );
+  expect(storedRaw ?? "").not.toContain("Unsaved live editor draft");
+
+  // Withdraw queued prompt via Edit queued prompt.
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+
+  // Editor shows the withdrawn prompt, and the live unsaved draft is preserved in recall stash.
+  await expect(page.locator("[data-composer]")).toHaveText(removed.content);
+  await expect(page.locator("[data-stashed-draft]")).toBeVisible();
+
+  // Restoring the stashed draft recovers the newer draft that never reached localStorage.
+  await page.locator("[data-restore-stashed-draft]").click();
+  await expect(page.locator("[data-composer]")).toHaveText("Unsaved live editor draft");
+});

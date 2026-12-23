@@ -530,4 +530,64 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     expect(effBox.x).toBeGreaterThanOrEqual(popBox.x);
     expect(effBox.x + effBox.width).toBeLessThanOrEqual(popBox.x + popBox.width + 1);
   });
+
+  test("effort pills render directly beneath the targeted model row so moving pointer straight down never switches models, cache-pill is non-interactive, and MCP rows show status dots", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    // Cache pill is non-interactive (does not share interactive .foot-pill class).
+    const cachePill = page.locator("[data-cache-status]");
+    await expect(cachePill).toBeVisible();
+    await expect(cachePill).not.toHaveClass(/foot-pill/);
+    await expect(cachePill).toHaveClass(/cache-pill/);
+
+    // MCP server rows render status dots inside Session settings popover.
+    await page.locator('[data-popup-trigger="settings"]').click();
+    const settingsPop = page.locator("[data-settings-popover]");
+    await expect(settingsPop).toBeVisible();
+    const mcpDot = settingsPop.locator(".mcp-item .mcp-status-dot").first();
+    await expect(mcpDot).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    // Open model popup: anthropic/claude-4 is first row, openai/gpt-5.4 is second row.
+    await page.locator('[data-popup-trigger="model"]').click();
+    const modelPop = page.locator('[data-session-popup="model"]');
+    await expect(modelPop).toBeVisible();
+
+    const firstRow = modelPop.locator(".pop-item", { hasText: "anthropic/claude-4" });
+    const secondRow = modelPop.locator(".pop-item", { hasText: "openai/gpt-5.4" });
+    const effortSection = modelPop.locator("[data-effort-section]");
+    const highPill = effortSection.locator('[data-effort-option="high"]');
+
+    await expect(effortSection).toHaveAttribute("data-effort-model", "anthropic/claude-4");
+
+    // Verify geometry: effort section sits directly beneath firstRow and ABOVE secondRow.
+    const firstBox = (await firstRow.boundingBox())!;
+    const effBox = (await effortSection.boundingBox())!;
+    const secondBox = (await secondRow.boundingBox())!;
+    const pillBox = (await highPill.boundingBox())!;
+
+    expect(effBox.y).toBeGreaterThanOrEqual(firstBox.y + firstBox.height - 1);
+    expect(effBox.y + effBox.height).toBeLessThanOrEqual(secondBox.y + 1);
+
+    // Move pointer in small steps from firstRow down to highPill: target model never switches.
+    await page.mouse.move(firstBox.x + firstBox.width / 2, firstBox.y + firstBox.height / 2);
+    await page.mouse.move(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2, {
+      steps: 10,
+    });
+    await expect(effortSection).toHaveAttribute("data-effort-model", "anthropic/claude-4");
+
+    await page.mouse.click(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2);
+    await expect(modelPop).toHaveCount(0);
+
+    const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(setModelCall?.model).toBe("anthropic/claude-4");
+    expect(setModelCall?.reasoning_effort).toBe("high");
+  });
 });

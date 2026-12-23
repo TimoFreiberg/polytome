@@ -10,7 +10,20 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import { Search, X } from "lucide-solid";
+import {
+  Command,
+  File,
+  FileCode2,
+  FileImage,
+  FileJson,
+  FileText,
+  History,
+  LoaderCircle,
+  MessageSquare,
+  Search,
+  TextSearch,
+  X,
+} from "lucide-solid";
 import type { HistoricalSessionEntry } from "./bridge-contract";
 import type {
   ConversationSearchHit,
@@ -118,6 +131,20 @@ const WORD_BOUNDARY = /[\s/._:-]/;
 const MAX_CATALOG_CACHE_PROJECTS = 12;
 const MAX_EMPTY_FILE_RESULTS = 12;
 const MAX_SEARCH_FILE_RESULTS = 32;
+const MAX_EMPTY_ACTION_RESULTS = 8;
+const EMPTY_ACTION_PRIORITY: readonly string[] = [
+  "newSession",
+  "projectPicker",
+  "toggleTerminal",
+  "toggleSidebar",
+  "openFiles",
+  "openReview",
+  "restoreArchived",
+  "openAppearance",
+];
+const EMPTY_ACTION_PRIORITY_INDEX = new Map(
+  EMPTY_ACTION_PRIORITY.map((id, i) => [id, i]),
+);
 const catalogCache = new Map<string, readonly IndexedCatalogFile[]>();
 
 function scoreTokenInLowerString(token: string, target: string): number | null {
@@ -355,6 +382,108 @@ function sessionBadges(
 interface SnippetPart {
   readonly text: string;
   readonly match: boolean;
+}
+
+const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|ico|bmp|avif)$/i;
+const JSON_FILE_EXT_RE = /\.(json|jsonc|ya?ml|toml|lock)$/i;
+const CODE_FILE_EXT_RE =
+  /\.(ts|tsx|js|jsx|mjs|cjs|rs|py|go|java|c|cc|cpp|h|hpp|css|scss|less|html|htm|sh|bash|zsh|sql|rb|swift|kt|vue|svelte|zig|lua)$/i;
+const TEXT_FILE_EXT_RE = /\.(md|mdx|txt|rst|adoc|csv|log)$/i;
+
+function computeFuzzyHighlightRanges(
+  text: string,
+  query: string,
+): [number, number][] {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed || !text) return [];
+  const lower = text.toLowerCase();
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const raw: [number, number][] = [];
+
+  for (const token of tokens) {
+    const subIdx = lower.indexOf(token);
+    if (subIdx >= 0) {
+      raw.push([subIdx, subIdx + token.length]);
+      continue;
+    }
+    let pos = 0;
+    const chars: [number, number][] = [];
+    let matched = true;
+    for (let i = 0; i < token.length; i += 1) {
+      const idx = lower.indexOf(token[i]!, pos);
+      if (idx < 0) {
+        matched = false;
+        break;
+      }
+      chars.push([idx, idx + 1]);
+      pos = idx + 1;
+    }
+    if (matched) {
+      raw.push(...chars);
+    }
+  }
+
+  if (raw.length === 0) return [];
+  raw.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: [number, number][] = [raw[0]!];
+  for (let i = 1; i < raw.length; i += 1) {
+    const [start, end] = raw[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (start <= prev[1]) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      merged.push([start, end]);
+    }
+  }
+  return merged;
+}
+
+function paletteItemIconKind(item: PaletteItem): string {
+  if (item.section === "sessions") {
+    return item.id.startsWith("history:") ? "history" : "session";
+  }
+  if (item.section === "actions") return "action";
+  if (item.section === "text") return "text";
+  const path = item.filePath ?? item.title;
+  if (IMAGE_FILE_EXT_RE.test(path)) return "file-image";
+  if (JSON_FILE_EXT_RE.test(path)) return "file-json";
+  if (CODE_FILE_EXT_RE.test(path)) return "file-code";
+  if (TEXT_FILE_EXT_RE.test(path)) return "file-text";
+  return "file";
+}
+
+function PaletteItemIcon(p: { item: PaletteItem }) {
+  const kind = () => paletteItemIconKind(p.item);
+  return (
+    <span
+      class="palette-item-icon"
+      data-palette-icon={kind()}
+      aria-hidden="true"
+    >
+      {(() => {
+        switch (kind()) {
+          case "history":
+            return <History />;
+          case "session":
+            return <MessageSquare />;
+          case "action":
+            return <Command />;
+          case "text":
+            return <TextSearch />;
+          case "file-image":
+            return <FileImage />;
+          case "file-json":
+            return <FileJson />;
+          case "file-code":
+            return <FileCode2 />;
+          case "file-text":
+            return <FileText />;
+          default:
+            return <File />;
+        }
+      })()}
+    </span>
+  );
 }
 
 function buildSnippetParts(
@@ -596,7 +725,6 @@ export function CommandPalette(props: CommandPaletteProps) {
     batch(() => {
       setActiveItemId(null);
       setQuery(value);
-      if (textHits().length > 0) setTextHits([]);
     });
     if (props.fetchHistory) {
       setHistoryError(null);
@@ -615,6 +743,8 @@ export function CommandPalette(props: CommandPaletteProps) {
       }
     }
   };
+
+  const isTextStale = () => textSearching() && textHits().length > 0;
 
   const sections = createMemo<readonly PaletteSection[]>(() => {
     const q = query();
@@ -645,6 +775,9 @@ export function CommandPalette(props: CommandPaletteProps) {
         badges: sessionBadges(s, props.currentSessionId),
         score,
         sessionId: s.id,
+        highlightRanges: q.trim()
+          ? computeFuzzyHighlightRanges(s.title, q)
+          : undefined,
         onSelect: () => {
           props.onSelectSession(s.id);
         },
@@ -675,6 +808,9 @@ export function CommandPalette(props: CommandPaletteProps) {
           badges: [{ label: "Stopped", tone: "neutral" }],
           score,
           sessionId: `${entry.host_id}:${entry.session_id}`,
+          highlightRanges: q.trim()
+            ? computeFuzzyHighlightRanges(entry.title, q)
+            : undefined,
           onSelect: () => {
             props.onResumeHistory?.(entry);
           },
@@ -731,6 +867,9 @@ export function CommandPalette(props: CommandPaletteProps) {
               score,
               filePath: file.relPath,
               workspace: file.workspace ?? undefined,
+              highlightRanges: q.trim()
+                ? computeFuzzyHighlightRanges(file.basename, q)
+                : undefined,
               onSelect: () => {
                 closeAfterSelection();
                 props.onOpenFile?.(file.relPath, { pin: false });
@@ -772,6 +911,9 @@ export function CommandPalette(props: CommandPaletteProps) {
         shortcut,
         score,
         commandId: cmd.id,
+        highlightRanges: q.trim()
+          ? computeFuzzyHighlightRanges(cmd.title, q)
+          : undefined,
         onSelect: () => {
           closeAfterSelection();
           executeCommand(cmd.id, execCtx);
@@ -795,6 +937,9 @@ export function CommandPalette(props: CommandPaletteProps) {
         shortcut: extra.shortcut,
         score,
         commandId: extra.id,
+        highlightRanges: q.trim()
+          ? computeFuzzyHighlightRanges(extra.title, q)
+          : undefined,
         onSelect: () => {
           closeAfterSelection();
           extra.onSelect();
@@ -804,6 +949,19 @@ export function CommandPalette(props: CommandPaletteProps) {
 
     if (q.trim()) {
       actionItems.sort((a, b) => b.score - a.score);
+    } else if (actionItems.length > MAX_EMPTY_ACTION_RESULTS) {
+      actionItems.sort((a, b) => {
+        const pa =
+          a.commandId !== undefined
+            ? (EMPTY_ACTION_PRIORITY_INDEX.get(a.commandId) ?? Infinity)
+            : Infinity;
+        const pb =
+          b.commandId !== undefined
+            ? (EMPTY_ACTION_PRIORITY_INDEX.get(b.commandId) ?? Infinity)
+            : Infinity;
+        return pa - pb;
+      });
+      actionItems.length = MAX_EMPTY_ACTION_RESULTS;
     }
     if (actionItems.length > 0) {
       out.push({ id: "actions", title: "Actions", items: actionItems });
@@ -996,6 +1154,29 @@ export function CommandPalette(props: CommandPaletteProps) {
         }
       }
     }
+    if (!inDiagnostics && e.key === "Tab") {
+      e.preventDefault();
+      e.stopPropagation();
+      keyboardNavigating = true;
+      inputEl?.focus();
+      const secs = sections();
+      if (secs.length > 1) {
+        const cur = activeItem();
+        const curSecIdx = cur
+          ? secs.findIndex((s) => s.id === cur.section)
+          : 0;
+        const nextSecIdx =
+          ((curSecIdx < 0 ? 0 : curSecIdx) + (e.shiftKey ? -1 : 1) + secs.length) %
+          secs.length;
+        const nextFirst = secs[nextSecIdx]?.items[0];
+        if (nextFirst) {
+          setActiveItemId(nextFirst.id);
+          const nextFlatIdx = indexById().get(nextFirst.id);
+          if (nextFlatIdx !== undefined) scrollActiveIntoView(nextFlatIdx);
+        }
+      }
+      return;
+    }
     if (
       !inDiagnostics &&
       (e.key === "ArrowDown" ||
@@ -1045,7 +1226,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       mount={props.mount}
       backdropClass="overlay palette-overlay"
       dialogClass="modal palette"
-      ariaLabel="Search sessions"
+      ariaLabel="Command palette"
       onClose={props.onClose}
       initialFocus={() => inputEl}
       restoreFocus={props.restoreFocus}
@@ -1087,8 +1268,20 @@ export function CommandPalette(props: CommandPaletteProps) {
             value={query()}
             onInput={(e) => handleInput(e.currentTarget.value)}
           />
+          <Show when={textSearching()}>
+            <span
+              class="palette-head-spinner"
+              role="status"
+              aria-live="polite"
+              data-palette-searching
+            >
+              <LoaderCircle class="spin" aria-hidden="true" />
+              <span class="sr-only">Searching…</span>
+            </span>
+          </Show>
           <button
             type="button"
+            tabIndex={-1}
             class="palette-close"
             title="Close"
             aria-label="Close"
@@ -1202,11 +1395,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             fallback={
               <Show
                 when={!textSearching()}
-                fallback={
-                  <p class="palette-empty muted" data-palette-searching>
-                    Searching…
-                  </p>
-                }
+                fallback={<p class="palette-empty muted">Searching…</p>}
               >
                 <p class="palette-empty muted">
                   {props.fetchFiles
@@ -1220,7 +1409,14 @@ export function CommandPalette(props: CommandPaletteProps) {
               {(section) => (
                 <div
                   class="palette-section"
+                  classList={{
+                    "palette-section-stale":
+                      section.id === "text" && isTextStale(),
+                  }}
                   data-palette-section={section.id}
+                  data-palette-stale={
+                    section.id === "text" && isTextStale() ? "true" : undefined
+                  }
                 >
                   <div class="palette-section-head" role="presentation">
                     {section.title}
@@ -1257,29 +1453,25 @@ export function CommandPalette(props: CommandPaletteProps) {
                             }
                           }}
                         >
+                          <PaletteItemIcon item={item} />
                           <span class="palette-item-main">
                             <span class="palette-item-title truncate">
-                              <Show
-                                when={item.section === "text"}
-                                fallback={item.title}
+                              <For
+                                each={buildSnippetParts(
+                                  item.title,
+                                  item.highlightRanges,
+                                )}
                               >
-                                <For
-                                  each={buildSnippetParts(
-                                    item.title,
-                                    item.highlightRanges,
-                                  )}
-                                >
-                                  {(part) =>
-                                    part.match ? (
-                                      <mark class="palette-match">
-                                        {part.text}
-                                      </mark>
-                                    ) : (
-                                      part.text
-                                    )
-                                  }
-                                </For>
-                              </Show>
+                                {(part) =>
+                                  part.match ? (
+                                    <mark class="palette-match">
+                                      {part.text}
+                                    </mark>
+                                  ) : (
+                                    part.text
+                                  )
+                                }
+                              </For>
                             </span>
                             <Show when={item.subtitle}>
                               <span
@@ -1324,17 +1516,6 @@ export function CommandPalette(props: CommandPaletteProps) {
             </For>
           </Show>
         </div>
-
-        <Show when={textSearching() && sections().length > 0}>
-          <div
-            class="palette-searching-inline muted"
-            role="status"
-            aria-live="polite"
-            data-palette-searching
-          >
-            Searching conversations…
-          </div>
-        </Show>
 
         <div class="palette-foot">
           <span>

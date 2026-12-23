@@ -55,6 +55,36 @@ function permissionLabel(mode: string): string {
   return PERMISSION_MODES.find((m) => m.id === mode)?.label ?? mode;
 }
 
+function mcpStatusTone(s: {
+  enabled: boolean;
+  state: string;
+  oauth_required?: boolean;
+}): "ok" | "warn" | "err" | "off" {
+  if (!s.enabled) return "off";
+  const st = (s.state || "").toLowerCase();
+  if (st === "connected" || st === "ready" || st === "running") return "ok";
+  if (
+    st === "error" ||
+    st === "failed" ||
+    st === "disconnected" ||
+    st === "crashed"
+  ) {
+    return "err";
+  }
+  if (
+    s.oauth_required ||
+    st === "connecting" ||
+    st === "reconnecting" ||
+    st === "starting" ||
+    st === "auth_required" ||
+    st === "oauth_required" ||
+    st === "degraded"
+  ) {
+    return "warn";
+  }
+  return "off";
+}
+
 function fmtTokens(n: number): string {
   return Math.max(0, Math.round(n)).toLocaleString("en-US");
 }
@@ -481,10 +511,13 @@ export function SessionFooter(p: {
           e.stopPropagation();
           const next = (activeModelIdx() + delta + list.length) % list.length;
           setActiveModelIdx(next);
+          const group = popEl.querySelector<HTMLElement>(
+            `[data-model-group="${next}"]`,
+          );
           const row = popEl.querySelector<HTMLElement>(
             `[data-model-idx="${next}"]`,
           );
-          row?.scrollIntoView({ block: "nearest" });
+          (group ?? row)?.scrollIntoView({ block: "nearest" });
           if (
             document.activeElement instanceof HTMLButtonElement &&
             (document.activeElement.classList.contains("pop-item") ||
@@ -914,79 +947,79 @@ export function SessionFooter(p: {
             >
               {(m, idx) => {
                 const isActive = () => isModelActive(m);
+                const isTargeted = () => idx() === activeModelIdx();
+                const showEffort = () =>
+                  isTargeted() && (m.reasoning_efforts?.length ?? 0) > 0;
                 const activateRow = () => {
                   setActiveModelIdx(idx());
                 };
                 return (
-                  <button
-                    type="button"
-                    class="pop-item"
-                    data-model-idx={idx()}
-                    classList={{
-                      chosen: isActive(),
-                      "kbd-active": idx() === activeModelIdx(),
-                    }}
-                    disabled={off()}
-                    onFocus={activateRow}
-                    onMouseEnter={activateRow}
-                    onClick={() => selectModel(m)}
-                  >
-                    <span class="fill truncate">{m.locator}</span>
-                    <Show when={m.provider && !isActive()}>
-                      <small class="muted">{m.provider}</small>
+                  <div class="model-row-group" data-model-group={idx()}>
+                    <button
+                      type="button"
+                      class="pop-item"
+                      data-model-idx={idx()}
+                      classList={{
+                        chosen: isActive(),
+                        "kbd-active": isTargeted(),
+                      }}
+                      disabled={off()}
+                      onFocus={activateRow}
+                      onMouseEnter={activateRow}
+                      onClick={() => selectModel(m)}
+                    >
+                      <span class="fill truncate">{m.locator}</span>
+                      <Show when={m.provider && !isActive()}>
+                        <small class="muted">{m.provider}</small>
+                      </Show>
+                      <Show when={isActive()}>
+                        <Check />
+                      </Show>
+                    </button>
+                    <Show when={showEffort()}>
+                      <div
+                        class="model-effort-section"
+                        data-effort-section
+                        data-effort-model={m.locator}
+                        role="radiogroup"
+                        aria-label="Thinking effort"
+                      >
+                        <div class="model-effort-head row">
+                          <span class="model-effort-title">Thinking effort</span>
+                        </div>
+                        <div class="model-effort-pills">
+                          <For each={effortOptions()}>
+                            {(opt, oidx) => {
+                              const isCurrent = () =>
+                                isActive() &&
+                                (opt.value === null
+                                  ? !h().reasoning_effort
+                                  : h().reasoning_effort === opt.value);
+                              return (
+                                <button
+                                  type="button"
+                                  class="effort-pill"
+                                  role="radio"
+                                  aria-checked={isCurrent()}
+                                  data-effort-idx={oidx()}
+                                  data-effort-option={opt.value ?? "default"}
+                                  classList={{ chosen: isCurrent() }}
+                                  disabled={off()}
+                                  onClick={() => selectModelEffort(m, opt.value)}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            }}
+                          </For>
+                        </div>
+                      </div>
                     </Show>
-                    <Show when={isActive()}>
-                      <Check />
-                    </Show>
-                  </button>
+                  </div>
                 );
               }}
             </For>
           </div>
-          <Show when={effortTargetModel()}>
-            {(em) => (
-              <div
-                class="model-effort-section"
-                data-effort-section
-                data-effort-model={em().locator}
-                role="radiogroup"
-                aria-label="Thinking effort"
-              >
-                <div class="model-effort-head row">
-                  <span class="model-effort-title">Thinking effort</span>
-                  <Show when={!isModelActive(em())}>
-                    <small class="muted truncate">{em().locator}</small>
-                  </Show>
-                </div>
-                <div class="model-effort-pills">
-                  <For each={effortOptions()}>
-                    {(opt, oidx) => {
-                      const isCurrent = () =>
-                        isModelActive(em()) &&
-                        (opt.value === null
-                          ? !h().reasoning_effort
-                          : h().reasoning_effort === opt.value);
-                      return (
-                        <button
-                          type="button"
-                          class="effort-pill"
-                          role="radio"
-                          aria-checked={isCurrent()}
-                          data-effort-idx={oidx()}
-                          data-effort-option={opt.value ?? "default"}
-                          classList={{ chosen: isCurrent() }}
-                          disabled={off()}
-                          onClick={() => selectModelEffort(em(), opt.value)}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    }}
-                  </For>
-                </div>
-              </div>
-            )}
-          </Show>
           <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
         </div>
       </Show>
@@ -1344,6 +1377,11 @@ export function SessionFooter(p: {
                   {(s) => (
                     <div class="mcp-item">
                       <div class="row">
+                        <span
+                          class="mcp-status-dot"
+                          data-mcp-status={mcpStatusTone(s)}
+                          aria-hidden="true"
+                        />
                         <span class="fill truncate">
                           {s.name}{" "}
                           <small class="muted">
@@ -1704,7 +1742,7 @@ export function SessionFooter(p: {
         <Show when={cacheInfo()}>
           {(ci) => (
             <span
-              class="foot-pill cache-pill"
+              class="cache-pill"
               classList={{
                 gold: ci().state === "warm",
                 muted: ci().state !== "warm",

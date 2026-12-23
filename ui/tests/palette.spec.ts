@@ -29,7 +29,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
   await p.keyboard.press("Meta+KeyK");
   const palette = p.locator("[data-command-palette]");
   await expect(palette).toBeVisible();
-  await expect(p.getByRole("dialog", { name: "Search sessions" })).toBeVisible();
+  await expect(p.getByRole("dialog", { name: "Command palette" })).toBeVisible();
 
   const input = palette.getByRole("textbox", { name: "Search" });
   await expect(input).toBeFocused();
@@ -294,7 +294,7 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
     await expect(p.locator(".sidebar")).toHaveCount(0);
   });
 
-  test("N1 regression: Tab and Shift+Tab trap focus inside the palette dialog without leaking to composer", async ({
+  test("N1 regression: Tab and Shift+Tab cycle palette sections while keeping focus in input (never Close button or composer)", async ({
     page: p,
   }) => {
     const composer = p.locator("[data-composer]");
@@ -311,20 +311,36 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
     const closeBtn = palette.getByRole("button", { name: "Close" });
     await expect(input).toBeFocused();
 
-    // Shift+Tab from search input wraps to Close button, never escaping to the composer.
-    await p.keyboard.press("Shift+Tab");
-    await expect(closeBtn).toBeFocused();
+    // Initially active item is in the first section (sessions).
+    await expect(
+      palette.locator('.palette-item[aria-selected="true"]'),
+    ).toHaveAttribute("data-palette-kind", "sessions");
+
+    // Forward Tab jumps selection to the Actions section while keeping focus on the search input.
+    await p.keyboard.press("Tab");
+    await expect(input).toBeFocused();
+    await expect(closeBtn).not.toBeFocused();
     await expect(composer).not.toBeFocused();
+    await expect(
+      palette.locator('.palette-item[aria-selected="true"]'),
+    ).toHaveAttribute("data-palette-kind", "actions");
 
-    // Second Shift+Tab returns focus to the search input.
+    // Another Tab wraps back to Sessions, still keeping focus in the input.
+    await p.keyboard.press("Tab");
+    await expect(input).toBeFocused();
+    await expect(closeBtn).not.toBeFocused();
+    await expect(
+      palette.locator('.palette-item[aria-selected="true"]'),
+    ).toHaveAttribute("data-palette-kind", "sessions");
+
+    // Shift+Tab cycles backwards to Actions without focusing Close or leaking to composer.
     await p.keyboard.press("Shift+Tab");
     await expect(input).toBeFocused();
-
-    // Forward Tab also stays trapped within the dialog controls.
-    await p.keyboard.press("Tab");
-    await expect(closeBtn).toBeFocused();
-    await p.keyboard.press("Tab");
-    await expect(input).toBeFocused();
+    await expect(closeBtn).not.toBeFocused();
+    await expect(composer).not.toBeFocused();
+    await expect(
+      palette.locator('.palette-item[aria-selected="true"]'),
+    ).toHaveAttribute("data-palette-kind", "actions");
 
     // Typing goes to the palette search input and leaves the composer draft intact.
     await p.keyboard.type("trm");
@@ -2581,4 +2597,193 @@ test("H6: [data-palette-searching] stays visible outside overflowing 20-match lo
     await p.keyboard.press("Escape");
     await expect(palette).toHaveCount(0);
   }
+});
+
+test("Command Palette polish: leading icons, match highlights across all sections, empty-query action cap, head spinner, and stale text dimming during debounce", async ({
+  page: p,
+}) => {
+  p.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const pendingSearches: Array<{
+    query: string;
+    resolve: (hits: Array<Record<string, unknown>>) => void;
+  }> = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((m) => {
+      const { req, id } = JSON.parse(String(m));
+      if (req.type === "search_conversations") {
+        pendingSearches.push({
+          query: String(req.query ?? ""),
+          resolve: (hits) => {
+            ws.send(
+              JSON.stringify({
+                id,
+                res: { ok: true, data: { hits, warnings: [] } },
+              }),
+            );
+          },
+        });
+        return;
+      }
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:pol-1",
+              session_id: "pol-1",
+              host_id: "local",
+              remote_host_label: null,
+              title: "Terminal layout work",
+              project_path: "/tmp/polytome",
+              project_name: "polytome",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          header: {
+            active_model: "Model",
+            permission_monitor: "standard",
+            active_facet: "execute",
+          },
+          catalog: { models: [], facets: [], mcp_servers: [] },
+          transcript: [],
+          interrogatives: [],
+          attached: { jobs: [], todos: [], surfaces: [], flags: [], artifacts: [] },
+          queued_inputs: [],
+          fyi_updates: [],
+        };
+      } else if (req.type === "list_historical_sessions") {
+        data = {
+          entries: [
+            {
+              host_id: "local",
+              session_id: "hist-1",
+              title: "Old terminal session",
+              project_name: "polytome",
+              is_live: false,
+            },
+          ],
+        };
+      } else if (req.type === "fs_catalog") {
+        data = {
+          entries: [
+            { rel_path: "src/terminal.ts", workspace: null },
+            { rel_path: "package.json", workspace: null },
+            { rel_path: "docs/notes.md", workspace: null },
+            { rel_path: "assets/logo.png", workspace: null },
+          ],
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Terminal layout work" })).toBeVisible();
+
+  await p.keyboard.press("Meta+KeyK");
+  const palette = p.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+  await expect(p.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+
+  // Empty-query Actions are capped at 8.
+  const actionsItems = palette.locator('[data-palette-section="actions"] .palette-item');
+  await expect(actionsItems).toHaveCount(8);
+
+  // Leading icons render for session, history, file-types, and actions.
+  await expect(
+    palette.locator('[data-palette-section="sessions"] [data-palette-icon="session"]').first(),
+  ).toBeVisible();
+  await expect(
+    palette.locator('[data-palette-section="sessions"] [data-palette-icon="history"]').first(),
+  ).toBeVisible();
+  await expect(
+    palette.locator('[data-palette-section="files"] [data-palette-icon="file-code"]'),
+  ).toBeVisible();
+  await expect(
+    palette.locator('[data-palette-section="files"] [data-palette-icon="file-json"]'),
+  ).toBeVisible();
+  await expect(
+    palette.locator('[data-palette-section="files"] [data-palette-icon="file-text"]'),
+  ).toBeVisible();
+  await expect(
+    palette.locator('[data-palette-section="files"] [data-palette-icon="file-image"]'),
+  ).toBeVisible();
+  await expect(
+    palette.locator('[data-palette-section="actions"] [data-palette-icon="action"]').first(),
+  ).toBeVisible();
+
+  // Typing "term" highlights matches with <mark class="palette-match"> across sessions, files, and actions.
+  const input = palette.getByRole("textbox", { name: "Search" });
+  await input.fill("term");
+
+  await expect(
+    palette.locator('[data-palette-section="sessions"] mark.palette-match').first(),
+  ).toHaveText(/term/i);
+  await expect(
+    palette.locator('[data-palette-section="files"] mark.palette-match').first(),
+  ).toHaveText(/term/i);
+  await expect(
+    palette.locator('[data-palette-section="actions"] mark.palette-match').first(),
+  ).toHaveText(/term/i);
+
+  // Inline spinner renders inside .palette-head (no bottom searching bar).
+  await expect(palette.locator(".palette-head [data-palette-searching]")).toBeVisible();
+  await expect(palette.locator(".palette-searching-inline")).toHaveCount(0);
+
+  // Resolve first text search with a hit.
+  await expect.poll(() => pendingSearches.length).toBe(1);
+  pendingSearches[0]!.resolve([
+    {
+      session_key: "local:pol-1",
+      title: "Terminal layout work",
+      turn_index: 0,
+      role: "assistant",
+      snippet: "Updated terminal pane sizing",
+      highlight_ranges: [[8, 16]],
+    },
+  ]);
+
+  const textSection = palette.locator('[data-palette-section="text"]');
+  await expect(textSection).toBeVisible();
+  await expect(textSection.locator('[data-palette-icon="text"]')).toBeVisible();
+  await expect(textSection.locator("mark.palette-match")).toHaveText("terminal");
+  await expect(textSection).not.toHaveAttribute("data-palette-stale", "true");
+
+  // Typing another character keeps the previous text hit visible and dimmed while debouncing/searching.
+  await input.fill("termin");
+  await expect(textSection).toBeVisible();
+  await expect(textSection).toHaveAttribute("data-palette-stale", "true");
+  await expect(palette.locator(".palette-head [data-palette-searching]")).toBeVisible();
+
+  // Resolving the second search clears the stale dimming and replaces the hit.
+  await expect.poll(() => pendingSearches.length).toBe(2);
+  pendingSearches[1]!.resolve([
+    {
+      session_key: "local:pol-1",
+      title: "Terminal layout work",
+      turn_index: 1,
+      role: "user",
+      snippet: "Check terminfo settings",
+      highlight_ranges: [[6, 12]],
+    },
+  ]);
+  await expect(textSection).not.toHaveAttribute("data-palette-stale", "true");
+  await expect(textSection.locator("mark.palette-match")).toHaveText("termin");
+  await expect(palette.locator("[data-palette-searching]")).toHaveCount(0);
 });

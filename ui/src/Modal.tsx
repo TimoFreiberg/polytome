@@ -112,6 +112,13 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
     return;
   }
 
+  top.onKeyDown?.(e);
+  if (e.defaultPrevented) {
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    return;
+  }
+
   if (e.key === "Tab") {
     e.preventDefault();
     e.stopPropagation();
@@ -134,13 +141,6 @@ function handleGlobalModalKeyDown(e: KeyboardEvent) {
       ? (currentIdx - 1 + tabbables.length) % tabbables.length
       : (currentIdx + 1) % tabbables.length;
     tabbables[nextIdx].focus({ preventScroll: true });
-    return;
-  }
-
-  top.onKeyDown?.(e);
-  if (e.defaultPrevented) {
-    e.stopPropagation();
-    e.stopImmediatePropagation();
     return;
   }
 
