@@ -37,7 +37,8 @@ import {
   attachmentCache,
   type ReadAttachmentFn,
 } from "./attachmentCache";
-import { hasOpenModal } from "./Modal";
+import { Modal, hasOpenModal } from "./Modal";
+import { registerCommandHandlers } from "./keys";
 import {
   ImageLightbox,
   normalizeSafeImageMime,
@@ -97,6 +98,7 @@ function CopyActionButton(p: {
     <button
       type="button"
       class="msg-action copy-btn"
+      classList={{ copied: copied() }}
       data-ui-control
       data-copy-kind={p.kind}
       title={copied() ? "Copied" : p.label}
@@ -391,6 +393,171 @@ function makeMarkdownTextWalker(container: Node): TreeWalker {
   });
 }
 
+const TABLE_COPY_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+const TABLE_CHECK_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><path d="M20 6 9 17l-5-5"/></svg>';
+const TABLE_EXPAND_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>';
+
+export interface ExpandedTablePayload {
+  readonly table: HTMLTableElement;
+  readonly markdown: string;
+  readonly opener?: HTMLElement | null;
+}
+
+export function serializeTableToMarkdown(table: HTMLTableElement): string {
+  const escapeCell = (cell: Element): string =>
+    (cell.textContent ?? "")
+      .replace(/\r?\n/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/\|/g, "\\|");
+
+  const extractRow = (tr: HTMLTableRowElement): string[] =>
+    Array.from(tr.children)
+      .filter((el) => el.tagName === "TH" || el.tagName === "TD")
+      .map(escapeCell);
+
+  const theadRows = Array.from(table.tHead?.rows ?? []);
+  const tbodyRows = Array.from(table.tBodies).flatMap((tb) =>
+    Array.from(tb.rows),
+  );
+  const directRows =
+    theadRows.length === 0 && tbodyRows.length === 0
+      ? Array.from(table.rows)
+      : [];
+
+  let headerRowEl: HTMLTableRowElement | undefined;
+  let bodyRowEls: HTMLTableRowElement[];
+
+  if (theadRows.length > 0) {
+    headerRowEl = theadRows[0];
+    bodyRowEls = [...theadRows.slice(1), ...tbodyRows];
+  } else {
+    const all = tbodyRows.length > 0 ? tbodyRows : directRows;
+    if (all.length === 0) return "";
+    headerRowEl = all[0];
+    bodyRowEls = all.slice(1);
+  }
+
+  const headerCells = extractRow(headerRowEl);
+  const bodyRows = bodyRowEls.map(extractRow);
+  const colCount = Math.max(
+    headerCells.length,
+    ...bodyRows.map((r) => r.length),
+  );
+  if (colCount === 0) return "";
+
+  const pad = (cells: string[]): string[] => {
+    const out = cells.slice(0, colCount);
+    while (out.length < colCount) out.push("");
+    return out;
+  };
+
+  const headerDomCells = Array.from(headerRowEl.children).filter(
+    (el) => el.tagName === "TH" || el.tagName === "TD",
+  );
+  const alignments = Array.from({ length: colCount }, (_, i) => {
+    const cell = headerDomCells[i] as HTMLElement | undefined;
+    const align = (
+      cell?.style?.textAlign ||
+      cell?.getAttribute("align") ||
+      ""
+    )
+      .trim()
+      .toLowerCase();
+    if (align === "center") return ":---:";
+    if (align === "right") return "---:";
+    if (align === "left") return ":---";
+    return "---";
+  });
+
+  const formatRow = (cells: string[]) => `| ${pad(cells).join(" | ")} |`;
+  const lines = [
+    formatRow(headerCells),
+    `| ${alignments.join(" | ")} |`,
+    ...bodyRows.map(formatRow),
+  ];
+  return lines.join("\n");
+}
+
+function decorateMarkdownTables(
+  container: ParentNode,
+  opts?: {
+    onExpandTable?: (payload: ExpandedTablePayload) => void;
+  },
+) {
+  for (const table of Array.from(container.querySelectorAll("table"))) {
+    if (table.closest(".table-block")) continue;
+
+    const wrap = document.createElement("div");
+    wrap.className = "table-block";
+    wrap.setAttribute("data-table-block", "true");
+
+    const actions = document.createElement("div");
+    actions.className = "table-actions";
+    actions.setAttribute("data-ui-control", "true");
+    actions.setAttribute("data-table-actions", "true");
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "msg-action table-action-btn table-copy-btn";
+    copyBtn.setAttribute("data-ui-control", "true");
+    copyBtn.setAttribute("data-copy-table", "true");
+    copyBtn.setAttribute("aria-label", "Copy table");
+    copyBtn.title = "Copy table";
+    copyBtn.innerHTML = TABLE_COPY_SVG;
+    let timer: number | undefined;
+    copyBtn.addEventListener("click", async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const md = serializeTableToMarkdown(table);
+      const ok = await writeClipboard(md);
+      if (!ok) return;
+      clearTimeout(timer);
+      copyBtn.classList.add("copied");
+      copyBtn.innerHTML = TABLE_CHECK_SVG;
+      copyBtn.title = "Copied";
+      timer = window.setTimeout(() => {
+        copyBtn.classList.remove("copied");
+        copyBtn.innerHTML = TABLE_COPY_SVG;
+        copyBtn.title = "Copy table";
+      }, 1400);
+    });
+    actions.append(copyBtn);
+
+    if (opts?.onExpandTable) {
+      const expandBtn = document.createElement("button");
+      expandBtn.type = "button";
+      expandBtn.className = "msg-action table-action-btn table-expand-btn";
+      expandBtn.setAttribute("data-ui-control", "true");
+      expandBtn.setAttribute("data-expand-table", "true");
+      expandBtn.setAttribute("aria-label", "Expand table");
+      expandBtn.title = "Expand table";
+      expandBtn.innerHTML = TABLE_EXPAND_SVG;
+      expandBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const cloned = table.cloneNode(true) as HTMLTableElement;
+        opts.onExpandTable?.({
+          table: cloned,
+          markdown: serializeTableToMarkdown(table),
+          opener: expandBtn,
+        });
+      });
+      actions.append(expandBtn);
+    }
+
+    const scroll = document.createElement("div");
+    scroll.className = "table-scroll";
+
+    table.replaceWith(wrap);
+    scroll.append(table);
+    wrap.append(actions, scroll);
+  }
+}
+
 function decorateMarkdownBlock(
   blockEl: HTMLElement,
   opts: {
@@ -398,6 +565,7 @@ function decorateMarkdownBlock(
     allowMermaid: boolean;
     enableFileLinks: boolean;
     loadLocalImage?: (rawSrc: string) => Promise<string | null>;
+    onExpandTable?: (payload: ExpandedTablePayload) => void;
   },
 ): { needsHighlight: boolean; needsMermaid: boolean } {
   const { needsHighlight, needsMermaid } = decorateFencedCodeBlocks(blockEl, {
@@ -407,6 +575,10 @@ function decorateMarkdownBlock(
       mountMermaidBlock(pre, source);
       return true;
     },
+  });
+
+  decorateMarkdownTables(blockEl, {
+    onExpandTable: opts.onExpandTable,
   });
 
   for (const img of Array.from(
@@ -481,6 +653,7 @@ export function Markdown(p: {
     index: number,
     opener?: HTMLElement | null,
   ) => void;
+  onExpandTable?: (payload: ExpandedTablePayload) => void;
 }) {
   let root!: HTMLDivElement;
   type RenderedBlock =
@@ -749,6 +922,7 @@ export function Markdown(p: {
         allowMermaid: !(isStreaming && isTail),
         enableFileLinks: !!p.onOpenFileLink,
         loadLocalImage: p.loadLocalImage,
+        onExpandTable: p.onExpandTable,
       });
       const entry: RenderedBlock = {
         kind: "html",
@@ -886,6 +1060,7 @@ function SmoothMarkdown(p: {
     index: number,
     opener?: HTMLElement | null,
   ) => void;
+  onExpandTable?: (payload: ExpandedTablePayload) => void;
 }) {
   const initial = p.text();
   const canAnimateMount =
@@ -1012,6 +1187,7 @@ function SmoothMarkdown(p: {
       onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
       loadLocalImage={p.loadLocalImage}
       onOpenLightbox={p.onOpenLightbox}
+      onExpandTable={p.onExpandTable}
     />
   );
 }
@@ -2270,6 +2446,7 @@ function TurnView(p: {
     index: number,
     opener?: HTMLElement | null,
   ) => void;
+  onExpandTable?: (payload: ExpandedTablePayload) => void;
   notices: () => Marker[];
   editedFiles: () => TurnEditFile[];
   expanded: () => boolean;
@@ -2302,6 +2479,26 @@ function TurnView(p: {
     [error, fail] = createSignal(""),
     [nowMs, setNowMs] = createSignal(Date.now()),
     [promptExpanded, setPromptExpanded] = createSignal(false);
+  let cancelRewindBtn: HTMLButtonElement | undefined;
+  let rewindTriggerBtn: HTMLButtonElement | undefined;
+
+  function dismissRewindConfirm() {
+    setAsk(false);
+    queueMicrotask(() => rewindTriggerBtn?.focus({ preventScroll: true }));
+  }
+
+  createEffect(() => {
+    if (!ask()) return;
+    queueMicrotask(() => cancelRewindBtn?.focus({ preventScroll: true }));
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing || hasOpenModal()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dismissRewindConfirm();
+    };
+    window.addEventListener("keydown", onEsc, true);
+    onCleanup(() => window.removeEventListener("keydown", onEsc, true));
+  });
 
   createEffect(() => {
     if (!inProg()) return;
@@ -2458,7 +2655,9 @@ function TurnView(p: {
                 classList={{ "prompt-folded": isFolded() }}
                 data-origin="Your prompt"
               >
-                {q().text}
+                <Show when={q().text}>
+                  <div class="operator-text">{q().text}</div>
+                </Show>
                 <Show
                   when={(q().attachments?.length ?? 0) > 0}
                   fallback={
@@ -2497,7 +2696,13 @@ function TurnView(p: {
                     aria-expanded={!isFolded()}
                     onClick={() => setPromptExpanded(isFolded())}
                   >
-                    {!isFolded() ? "Show less" : "Show full prompt"}
+                    <Show
+                      when={isFolded()}
+                      fallback={<ChevronUp class="prompt-toggle-chevron" />}
+                    >
+                      <ChevronDown class="prompt-toggle-chevron" />
+                    </Show>
+                    <span>{!isFolded() ? "Show less" : "Show full prompt"}</span>
                   </button>
                 </Show>
                 <CopyActionButton
@@ -2507,11 +2712,15 @@ function TurnView(p: {
                 />
                 <Show when={p.rewind && p.t().rewind_target_id}>
                   <button
+                    ref={rewindTriggerBtn}
                     type="button"
                     class="msg-action rewind"
                     title="Rewind to this prompt"
                     aria-label="Rewind to this prompt"
-                    onClick={() => setAsk(true)}
+                    onClick={() => {
+                      fail("");
+                      setAsk(true);
+                    }}
                   >
                     <RotateCcw />
                   </button>
@@ -2522,26 +2731,53 @@ function TurnView(p: {
         }}
       </Show>
       <Show when={ask()}>
-        <div class="row" data-ui-control>
-          <span class="fill">Discard the conversation after this point?</span>
-          <button onClick={() => setAsk(false)}>Cancel</button>
-          <button
-            class="danger"
-            onClick={async () => {
-              setAsk(false);
-              try {
-                await p.rewind!(p.t().rewind_target_id!);
-              } catch (e) {
-                fail(String(e));
-              }
-            }}
-          >
-            Rewind
-          </button>
+        <div
+          class="rewind-confirm"
+          role="alertdialog"
+          aria-label="Confirm rewind"
+          data-rewind-confirm
+          data-ui-control
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              dismissRewindConfirm();
+            }
+          }}
+        >
+          <span class="rewind-confirm-copy">
+            Rewind conversation to here? Files on disk stay untouched.
+          </span>
+          <div class="rewind-confirm-actions">
+            <button
+              ref={cancelRewindBtn}
+              type="button"
+              onClick={dismissRewindConfirm}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="danger"
+              onClick={async () => {
+                setAsk(false);
+                fail("");
+                try {
+                  await p.rewind!(p.t().rewind_target_id!);
+                } catch (e) {
+                  fail(String(e));
+                }
+              }}
+            >
+              Rewind
+            </button>
+          </div>
         </div>
       </Show>
       <Show when={error()}>
-        <div class="error">{error()}</div>
+        <div class="rewind-error error" role="alert" data-rewind-error>
+          {error()}
+        </div>
       </Show>
       <button
         type="button"
@@ -2614,6 +2850,7 @@ function TurnView(p: {
                   onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                   loadLocalImage={p.loadLocalImage}
                   onOpenLightbox={p.onOpenLightbox}
+                  onExpandTable={p.onExpandTable}
                 />
               ) : (
                 <Group
@@ -2671,6 +2908,7 @@ function TurnView(p: {
                   onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                   loadLocalImage={p.loadLocalImage}
                   onOpenLightbox={p.onOpenLightbox}
+                  onExpandTable={p.onExpandTable}
                 />
               )}
             </For>
@@ -2692,6 +2930,7 @@ function TurnView(p: {
                 onOpenEmbedInSidebar={p.onOpenEmbedInSidebar}
                 loadLocalImage={p.loadLocalImage}
                 onOpenLightbox={p.onOpenLightbox}
+                onExpandTable={p.onExpandTable}
               />
             </div>
             <div class="msg-meta answer-meta" data-ui-control>
@@ -2847,6 +3086,11 @@ export function Transcript(p: {
     if (images.length === 0) return;
     setLightbox({ images, index, opener: opener ?? null });
   };
+  const [expandedTable, setExpandedTable] =
+    createSignal<ExpandedTablePayload | null>(null);
+  const [modalTableCopied, setModalTableCopied] = createSignal(false);
+  let modalTableCopyTimer: number | undefined;
+  onCleanup(() => clearTimeout(modalTableCopyTimer));
   const mountedAt = performance.now();
   createEffect(() => {
     const len = p.items.length;
@@ -3099,6 +3343,72 @@ export function Transcript(p: {
     if (!el) return;
     resumeFollow();
     el.focus({ preventScroll: true });
+  }
+
+  function jumpToTurn(turnId: string) {
+    if (!el || !content) return;
+    lockedRestoreTop = null;
+    const target = content.querySelector<HTMLElement>(
+      `article[data-turn="${CSS.escape(turnId)}"]`,
+    );
+    if (target) {
+      target.scrollIntoView({ block: "start" });
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      follow = dist <= FOLLOW_SNAP_PX;
+      setShowJumpPill(!follow && dist > JUMP_PILL_PX);
+      lastScrollTop = el.scrollTop;
+      if (!follow) captureReadingAnchor();
+      persistScroll();
+    }
+    setActiveTurnId(turnId);
+    if (minimapFlashTimer !== undefined) {
+      window.clearTimeout(minimapFlashTimer);
+    }
+    // Restart animation cleanly if jumping to the same turn twice.
+    setMinimapFlashTurnId(null);
+    queueMicrotask(() => {
+      setMinimapFlashTurnId(turnId);
+      minimapFlashTimer = window.setTimeout(() => {
+        minimapFlashTimer = undefined;
+        setMinimapFlashTurnId((cur) => (cur === turnId ? null : cur));
+      }, 1200);
+    });
+  }
+
+  function jumpPrompt(delta: -1 | 1) {
+    const promptList = prompts();
+    if (!promptList.length || !el || !content) return;
+    if (minimapRaf) {
+      cancelAnimationFrame(minimapRaf);
+      minimapRaf = 0;
+      updateActiveMinimapTurn();
+    }
+    let activeIdx = promptList.findIndex((t) => t.turn_id === activeTurnId());
+    if (activeIdx < 0) {
+      updateActiveMinimapTurn();
+      activeIdx = promptList.findIndex((t) => t.turn_id === activeTurnId());
+    }
+    if (activeIdx < 0) {
+      activeIdx = delta < 0 ? promptList.length - 1 : 0;
+    }
+    if (delta < 0) {
+      const curTurn = promptList[activeIdx];
+      const curEl = content.querySelector<HTMLElement>(
+        `article[data-turn="${CSS.escape(curTurn.turn_id)}"]`,
+      );
+      const relTop = curEl
+        ? curEl.getBoundingClientRect().top - el.getBoundingClientRect().top
+        : 0;
+      if (relTop < -12) {
+        jumpToTurn(curTurn.turn_id);
+        return;
+      }
+      const prevIdx = Math.max(0, activeIdx - 1);
+      jumpToTurn(promptList[prevIdx].turn_id);
+      return;
+    }
+    const nextIdx = Math.min(promptList.length - 1, activeIdx + 1);
+    jumpToTurn(promptList[nextIdx].turn_id);
   }
 
   const entryIndex = createMemo(() => {
@@ -3754,7 +4064,22 @@ export function Transcript(p: {
       }
     };
     window.addEventListener("keydown", onWindowKey, true);
+    const paneEl = el.closest("[data-pane]");
+    const isMainChat = !paneEl || paneEl.getAttribute("data-pane") === "chat";
+    const disposePromptNav = isMainChat
+      ? registerCommandHandlers({
+          prevPrompt: () => {
+            if (paneEl?.hasAttribute("hidden")) return false;
+            jumpPrompt(-1);
+          },
+          nextPrompt: () => {
+            if (paneEl?.hasAttribute("hidden")) return false;
+            jumpPrompt(1);
+          },
+        })
+      : undefined;
     onCleanup(() => {
+      disposePromptNav?.();
       observer.disconnect();
       el.removeEventListener("load", onImgLoad, true);
       content.removeEventListener("toggle", onDetailsToggle, true);
@@ -3934,6 +4259,10 @@ export function Transcript(p: {
                         sessionKey={p.sessionKey}
                         readAttachment={p.readAttachment}
                         onOpenLightbox={openLightbox}
+                        onExpandTable={(payload) => {
+                          setModalTableCopied(false);
+                          setExpandedTable(payload);
+                        }}
                         t={() =>
                           (
                             e() as Extract<DisplayEntry, { kind: "turn" }>
@@ -4071,8 +4400,16 @@ export function Transcript(p: {
                         }
                       />
                     ) : (
-                      <details class="error">
-                        <summary>Unhandled wire message / field</summary>
+                      <details
+                        class="unknown-wire-card error"
+                        data-unknown-wire-card
+                      >
+                        <summary class="tool-summary">
+                          <ChevronRight class="disclosure" />
+                          <span class="summary-text">
+                            Unhandled wire message / field
+                          </span>
+                        </summary>
                         <Json
                           value={
                             (
@@ -4142,37 +4479,7 @@ export function Transcript(p: {
                   onMouseLeave={() => setMinimapPreview(null)}
                   onFocus={(ev) => showPreview(ev.currentTarget)}
                   onBlur={() => setMinimapPreview(null)}
-                  onClick={() => {
-                    lockedRestoreTop = null;
-                    const target = content.querySelector(
-                      '[data-turn="' + CSS.escape(t.turn_id) + '"]',
-                    );
-                    if (target) {
-                      target.scrollIntoView({ block: "start" });
-                      const dist =
-                        el.scrollHeight - el.scrollTop - el.clientHeight;
-                      follow = dist <= FOLLOW_SNAP_PX;
-                      setShowJumpPill(!follow && dist > JUMP_PILL_PX);
-                      lastScrollTop = el.scrollTop;
-                      if (!follow) captureReadingAnchor();
-                      persistScroll();
-                    }
-                    setActiveTurnId(t.turn_id);
-                    if (minimapFlashTimer !== undefined) {
-                      window.clearTimeout(minimapFlashTimer);
-                    }
-                    // Restart animation cleanly if clicking the same turn twice.
-                    setMinimapFlashTurnId(null);
-                    queueMicrotask(() => {
-                      setMinimapFlashTurnId(t.turn_id);
-                      minimapFlashTimer = window.setTimeout(() => {
-                        minimapFlashTimer = undefined;
-                        setMinimapFlashTurnId((cur) =>
-                          cur === t.turn_id ? null : cur,
-                        );
-                      }, 1200);
-                    });
-                  }}
+                  onClick={() => jumpToTurn(t.turn_id)}
                 />
               );
             }}
@@ -4189,6 +4496,67 @@ export function Transcript(p: {
             </div>
           )}
         </Show>
+      </Show>
+      <Show when={expandedTable()}>
+        {(et) => (
+          <Modal
+            backdropClass="overlay table-modal-overlay"
+            dialogClass="modal table-modal"
+            ariaLabel="Expanded table"
+            restoreFocus={() => et().opener ?? null}
+            onClose={() => setExpandedTable(null)}
+            dialogRef={(dlg) => {
+              dlg.setAttribute("data-table-modal", "true");
+            }}
+          >
+            <div class="table-modal-head">
+              <span class="table-modal-title">Table</span>
+              <div class="table-modal-actions">
+                <button
+                  type="button"
+                  class="msg-action table-modal-copy"
+                  classList={{ copied: modalTableCopied() }}
+                  data-table-modal-copy
+                  aria-label="Copy table"
+                  title={modalTableCopied() ? "Copied" : "Copy table"}
+                  onClick={async () => {
+                    const ok = await writeClipboard(et().markdown);
+                    if (!ok) return;
+                    clearTimeout(modalTableCopyTimer);
+                    setModalTableCopied(true);
+                    modalTableCopyTimer = window.setTimeout(
+                      () => setModalTableCopied(false),
+                      1400,
+                    );
+                  }}
+                >
+                  <Show when={modalTableCopied()} fallback={<Copy />}>
+                    <Check />
+                  </Show>
+                  <span>{modalTableCopied() ? "Copied" : "Copy table"}</span>
+                </button>
+                <button
+                  type="button"
+                  class="table-modal-close"
+                  data-table-modal-close
+                  aria-label="Close expanded table"
+                  title="Close"
+                  onClick={() => setExpandedTable(null)}
+                >
+                  <X />
+                </button>
+              </div>
+            </div>
+            <div
+              class="table-modal-body"
+              data-table-modal-body
+              ref={(host) => {
+                host.textContent = "";
+                host.append(et().table);
+              }}
+            />
+          </Modal>
+        )}
       </Show>
       <Show when={lightbox()}>
         {(lb) => (

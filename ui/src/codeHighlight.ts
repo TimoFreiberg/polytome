@@ -357,9 +357,11 @@ export function decorateFencedCodeBlocks(
       const ok = await writeClipboard(rawCode);
       if (!ok) return;
       clearTimeout(timer);
+      btn.classList.add("copied");
       btn.innerHTML = CHECK_SVG;
       btn.title = "Copied";
       timer = window.setTimeout(() => {
+        btn.classList.remove("copied");
         btn.innerHTML = COPY_SVG;
         btn.title = "Copy code";
       }, 1400);

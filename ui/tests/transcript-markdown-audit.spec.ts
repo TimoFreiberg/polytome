@@ -49,6 +49,7 @@ async function setupAuditMock(
     todos?: unknown[];
     jobs?: unknown[];
     turnInFlight?: boolean;
+    rewindError?: string;
   },
 ) {
   let emit!: (ev: Record<string, unknown>) => void;
@@ -115,6 +116,25 @@ async function setupAuditMock(
           data_base64: TINY_PNG_BASE64,
           size: 68,
         };
+      } else if (req.type === "read_attachment") {
+        data = {
+          artifact_id: String(req.artifact_id ?? ""),
+          offset: 0,
+          total_bytes: Buffer.from(TINY_PNG_BASE64, "base64").length,
+          media_type: "image/png",
+          data_base64: TINY_PNG_BASE64,
+        };
+      } else if (req.type === "rewind_session" && opts.rewindError) {
+        ws.send(
+          JSON.stringify({
+            id,
+            res: {
+              ok: false,
+              error: { code: "rewind_failed", message: opts.rewindError },
+            },
+          }),
+        );
+        return;
       } else if (req.type === "read_job_output") {
         data = {
           handle: String(req.handle ?? ""),
@@ -786,4 +806,301 @@ test("Global z-index scale (.overlay above .overview-popover/.find-bar) and Tran
   await expect(countEl).toHaveText("0 / 0");
   await expect(countEl).toHaveAttribute("data-find-unmatched", "true");
   await expect(findInput).toHaveClass(/find-unmatched/);
+});
+
+test("Round-3 transcript ergonomics: prevPrompt/nextPrompt shortcuts, Markdown table Copy & Expand modal with sticky headers, rewind-confirm alertdialog, copied action visibility, folded prompt images, and unknown-wire-card framing", async ({
+  page,
+}) => {
+  const longPromptText = Array.from(
+    { length: 24 },
+    (_, i) => `Line ${i + 1}: This is a very long operator prompt explaining the architecture and constraints in detail.`,
+  ).join("\n");
+
+  const tableRows = Array.from(
+    { length: 28 },
+    (_, i) => `| Row ${i + 1} | Val ${i + 1} | Cell ${i + 1} with pipe \\| ok |`,
+  ).join("\n");
+
+  const tallMarkdown = [
+    "Intro paragraph before a tall table.",
+    "",
+    "| Name | Value | Notes |",
+    "| --- | --- | --- |",
+    tableRows,
+    "",
+    ...Array.from({ length: 18 }, (_, i) => `Trailing paragraph ${i + 1} to make this turn tall enough to scroll partway through.\n`),
+  ].join("\n");
+
+  const turns: unknown[] = [
+    {
+      kind: "turn",
+      turn_id: "t-r3-0",
+      generation: 1,
+      prompt_id: "p-r3-0",
+      rewind_target_id: "rw-0",
+      user_prompt: {
+        text: longPromptText,
+        images_count: 1,
+        attachments: [
+          {
+            attachment_id: "att-1",
+            media_type: "image/png",
+            availability: "available",
+            text_fallback: "attached screenshot",
+          },
+        ],
+      },
+      activity_groups: [],
+      pre_answer_prose: [],
+      final_answer_markdown: Array.from(
+        { length: 16 },
+        (_, i) => `Turn 0 paragraph ${i + 1} providing enough vertical height for prompt jumping.`,
+      ).join("\n\n"),
+      completion: { state: "completed_collapsed", duration_ms: 400 },
+      started_at_ms: Date.now() - 30_000,
+      ended_at_ms: Date.now() - 29_000,
+    },
+    {
+      kind: "turn",
+      turn_id: "t-r3-1",
+      generation: 1,
+      prompt_id: "p-r3-1",
+      rewind_target_id: "rw-1",
+      user_prompt: { text: "Second prompt with table", images_count: 0 },
+      activity_groups: [],
+      pre_answer_prose: [],
+      final_answer_markdown: tallMarkdown,
+      completion: { state: "completed_collapsed", duration_ms: 600 },
+      started_at_ms: Date.now() - 20_000,
+      ended_at_ms: Date.now() - 19_000,
+    },
+    {
+      kind: "turn",
+      turn_id: "t-r3-2",
+      generation: 1,
+      prompt_id: "p-r3-2",
+      rewind_target_id: "rw-2",
+      user_prompt: { text: "Third prompt at end", images_count: 0 },
+      activity_groups: [],
+      pre_answer_prose: [],
+      final_answer_markdown: "Final short answer for turn 2.",
+      completion: { state: "completed_collapsed", duration_ms: 300 },
+      started_at_ms: Date.now() - 10_000,
+      ended_at_ms: Date.now() - 9_000,
+    },
+    {
+      kind: "unknown_wire",
+      diagnostic: {
+        id: "unk-1",
+        raw_type: "mystery_event",
+        payload: { foo: "bar" },
+      },
+    },
+  ];
+
+  // Intercept clipboard writes so Copy table & Copy answer can be verified deterministically in WebKit.
+  await page.addInitScript(() => {
+    const win = window as unknown as { __copiedTexts?: string[] };
+    win.__copiedTexts = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          win.__copiedTexts!.push(text);
+        },
+      },
+    });
+  });
+
+  await setupAuditMock(page, {
+    turns,
+    rewindError: "Cannot rewind active checkpoint",
+  });
+
+  await page.setViewportSize({ width: 1280, height: 760 });
+  await page.goto("/?pt_token=test");
+
+  const turn0 = page.locator('[data-turn="t-r3-0"]');
+  const turn1 = page.locator('[data-turn="t-r3-1"]');
+  const turn2 = page.locator('[data-turn="t-r3-2"]');
+  await expect(turn2).toBeVisible();
+
+  // 1. Folded long prompt clamps only .operator-text so .prompt-images stay visible + chevron on .prompt-toggle.
+  await page.locator(".minimap button").nth(0).click();
+  await expect(turn0.locator(".operator.prompt-folded")).toBeVisible();
+  const promptImgThumb = turn0.locator("[data-prompt-image-thumb]");
+  await expect(promptImgThumb).toBeVisible();
+  const foldMetrics = await page.evaluate(() => {
+    const op = document.querySelector('[data-turn="t-r3-0"] .operator.prompt-folded') as HTMLElement;
+    const text = op.querySelector(".operator-text") as HTMLElement;
+    const imgWrap = op.querySelector(".prompt-images") as HTMLElement;
+    const opRect = op.getBoundingClientRect();
+    const imgRect = imgWrap.getBoundingClientRect();
+    return {
+      opOverflow: getComputedStyle(op).overflow,
+      textOverflow: getComputedStyle(text).overflow,
+      textScrollH: text.scrollHeight,
+      textClientH: text.clientHeight,
+      imgVisibleInsideOp: imgRect.height > 20 && imgRect.bottom <= opRect.bottom + 2,
+    };
+  });
+  expect(foldMetrics.opOverflow).not.toBe("hidden");
+  expect(foldMetrics.textOverflow).toBe("hidden");
+  expect(foldMetrics.textScrollH).toBeGreaterThan(foldMetrics.textClientH + 20);
+  expect(foldMetrics.imgVisibleInsideOp).toBe(true);
+  await expect(turn0.locator(".prompt-toggle svg.lucide")).toHaveCount(1);
+
+  // 2. prevPrompt / nextPrompt shortcuts sharing jumpToTurn ("Previous" goes to top of current turn first if partway through).
+  // Jump to turn 1 via nextPrompt from turn 0.
+  await page.keyboard.press("Meta+Alt+BracketRight");
+  await expect(page.locator('.minimap button.current')).toHaveAttribute("aria-label", /Second prompt with table/);
+  await expect(turn1).toHaveAttribute("data-minimap-flash", "true");
+
+  // Scroll partway down into turn 1 so its top is well above the scroll viewport top.
+  const scrollMetricsBeforePrev = await page.evaluate(() => {
+    const thread = document.querySelector(".thread") as HTMLElement;
+    const t1 = document.querySelector('[data-turn="t-r3-1"]') as HTMLElement;
+    thread.scrollTop += 320;
+    return {
+      relTop: t1.getBoundingClientRect().top - thread.getBoundingClientRect().top,
+    };
+  });
+  expect(scrollMetricsBeforePrev.relTop).toBeLessThan(-100);
+
+  // First prevPrompt goes to top of turn 1 (current turn), NOT turn 0.
+  await page.keyboard.press("Meta+Alt+BracketLeft");
+  await expect(page.locator('.minimap button.current')).toHaveAttribute("aria-label", /Second prompt with table/);
+  const relTopAfterFirstPrev = await page.evaluate(() => {
+    const thread = document.querySelector(".thread") as HTMLElement;
+    const t1 = document.querySelector('[data-turn="t-r3-1"]') as HTMLElement;
+    return t1.getBoundingClientRect().top - thread.getBoundingClientRect().top;
+  });
+  expect(Math.abs(relTopAfterFirstPrev)).toBeLessThan(20);
+
+  // Second prevPrompt (now at top of turn 1) jumps to turn 0.
+  await page.keyboard.press("Meta+Alt+BracketLeft");
+  await expect(page.locator('.minimap button.current')).toHaveAttribute("aria-label", /Line 1:/);
+
+  // nextPrompt twice reaches turn 2.
+  await page.keyboard.press("Meta+Alt+BracketRight");
+  await expect(page.locator('.minimap button.current')).toHaveAttribute("aria-label", /Second prompt with table/);
+  await page.keyboard.press("Meta+Alt+BracketRight");
+  await expect(page.locator('.minimap button.current')).toHaveAttribute("aria-label", /Third prompt at end/);
+
+  // 3. Markdown table actions: Copy table (clean Markdown serialization) + Expand table modal with sticky headers.
+  await page.keyboard.press("Meta+Alt+BracketLeft"); // back to turn 1
+  const tableBlock = turn1.locator('[data-table-block="true"]').first();
+  await expect(tableBlock).toBeVisible();
+  const tableActions = tableBlock.locator('[data-table-actions="true"]');
+  await expect(tableActions).toHaveAttribute("data-ui-control", "true");
+
+  const copyTableBtn = tableBlock.locator('[data-copy-table="true"]');
+  const expandTableBtn = tableBlock.locator('[data-expand-table="true"]');
+  await expect(copyTableBtn).toHaveAttribute("data-ui-control", "true");
+  await expect(expandTableBtn).toHaveAttribute("data-ui-control", "true");
+
+  await tableBlock.hover();
+  await copyTableBtn.click();
+  await expect(copyTableBtn).toHaveClass(/copied/);
+  // Move pointer away; .msg-action.copied must stay visible (opacity: 1) with --success color.
+  await page.mouse.move(10, 10);
+  await expect(copyTableBtn).toHaveCSS("opacity", "1");
+  const copiedTableStyle = await copyTableBtn.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const successToken = cs.getPropertyValue("--success").trim();
+    const probe = document.createElement("span");
+    probe.style.color = successToken;
+    el.parentElement!.append(probe);
+    const expectedColor = getComputedStyle(probe).color;
+    probe.remove();
+    return {
+      color: cs.color,
+      expectedColor,
+    };
+  });
+  expect(copiedTableStyle.color).toBe(copiedTableStyle.expectedColor);
+
+  const copiedMarkdown = await page.evaluate(
+    () => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1) ?? "",
+  );
+  expect(copiedMarkdown).toContain("| Name | Value | Notes |");
+  expect(copiedMarkdown).toContain("| --- | --- | --- |");
+  expect(copiedMarkdown).toContain("| Row 1 | Val 1 | Cell 1 with pipe \\| ok |");
+
+  // Expand table opens Modal.tsx with sticky headers.
+  await tableBlock.hover();
+  await expandTableBtn.click();
+  const tableModal = page.locator('[data-table-modal="true"]');
+  await expect(tableModal).toBeVisible();
+  await expect(tableModal).toHaveAttribute("role", "dialog");
+  const stickyMetrics = await page.evaluate(() => {
+    const body = document.querySelector("[data-table-modal-body]") as HTMLElement;
+    const th = body.querySelector("thead th") as HTMLElement;
+    const pos = getComputedStyle(th).position;
+    body.scrollTop = 300;
+    const bodyTop = body.getBoundingClientRect().top;
+    const thTop = th.getBoundingClientRect().top;
+    return {
+      position: pos,
+      scrollTop: body.scrollTop,
+      deltaTop: Math.abs(thTop - bodyTop),
+    };
+  });
+  expect(stickyMetrics.position).toBe("sticky");
+  expect(stickyMetrics.scrollTop).toBeGreaterThan(100);
+  expect(stickyMetrics.deltaTop).toBeLessThan(3);
+
+  await page.keyboard.press("Escape");
+  await expect(tableModal).toHaveCount(0);
+
+  // 4. .msg-action.copied visibility on answer CopyActionButton even after pointer leaves.
+  const copyAnswerBtn = turn2.locator('[data-copy-kind="answer"]');
+  await turn2.scrollIntoViewIfNeeded();
+  await turn2.locator(".answer-wrap").hover();
+  await copyAnswerBtn.click();
+  await expect(copyAnswerBtn).toHaveClass(/copied/);
+  await page.mouse.move(10, 10);
+  await expect(copyAnswerBtn).toHaveCSS("opacity", "1");
+
+  // 5. .rewind-confirm card: role="alertdialog", exact copy, focuses Cancel, Esc dismisses, and rewind error framing.
+  const rewindBtn = turn2.locator("button.msg-action.rewind");
+  await turn2.locator(".operator-wrap").hover();
+  await rewindBtn.click();
+
+  const rewindConfirm = turn2.locator(".rewind-confirm");
+  await expect(rewindConfirm).toBeVisible();
+  await expect(rewindConfirm).toHaveAttribute("role", "alertdialog");
+  await expect(rewindConfirm).toContainText(
+    "Rewind conversation to here? Files on disk stay untouched.",
+  );
+  const cancelBtn = rewindConfirm.getByRole("button", { name: "Cancel" });
+  await expect(cancelBtn).toBeFocused();
+
+  // Escape dismisses .rewind-confirm.
+  await page.keyboard.press("Escape");
+  await expect(rewindConfirm).toHaveCount(0);
+
+  // Confirming rewind triggers framed rewind error card.
+  await rewindBtn.click();
+  await expect(rewindConfirm).toBeVisible();
+  await rewindConfirm.getByRole("button", { name: "Rewind" }).click();
+  const rewindError = turn2.locator("[data-rewind-error]");
+  await expect(rewindError).toBeVisible();
+  await expect(rewindError).toContainText("Cannot rewind active checkpoint");
+
+  // 6. details.unknown-wire-card has error tint and neutral --fg <Json> pre.
+  const unknownCard = page.locator("details.unknown-wire-card");
+  await expect(unknownCard).toBeVisible();
+  await unknownCard.locator("> summary").click();
+  const unknownStyles = await unknownCard.evaluate((el) => {
+    const pre = el.querySelector("pre") as HTMLElement;
+    const summary = el.querySelector("summary") as HTMLElement;
+    return {
+      summaryColor: getComputedStyle(summary).color,
+      preColor: getComputedStyle(pre).color,
+      borderWidth: parseFloat(getComputedStyle(el).borderTopWidth),
+    };
+  });
+  expect(unknownStyles.borderWidth).toBeGreaterThan(0);
+  expect(unknownStyles.preColor).not.toBe(unknownStyles.summaryColor);
 });
