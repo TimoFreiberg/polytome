@@ -585,6 +585,9 @@ export function Shell(p: {
     if (pref === "dark" || pref === "light") return pref;
     return systemLight() ? "light" : "dark";
   });
+  createEffect(() => {
+    persist("theme-variant", themeVariantPref());
+  });
   const [modal, setModal] = createSignal(""),
     [paletteInitialQuery, setPaletteInitialQuery] = createSignal(""),
     [query, search] = createSignal(""),
@@ -3591,6 +3594,54 @@ export function Shell(p: {
     window.removeEventListener("blur", blur);
     window.removeEventListener("pointerdown", closeMenu);
   });
+  function renderConnectionBanner() {
+    return (
+      <Show when={connectionBanner()}>
+        {(banner) => (
+          <div
+            class="connection-banner"
+            data-connection-banner
+            data-connection-kind={banner().kind}
+            role="status"
+            aria-live="polite"
+          >
+            <Show
+              when={banner().reconnecting || reconnectingBanner()}
+              fallback={
+                <WifiOff class="connection-banner-icon" aria-hidden="true" />
+              }
+            >
+              <LoaderCircle
+                class="spin connection-banner-icon"
+                aria-hidden="true"
+              />
+            </Show>
+            <span class="connection-banner-text">{banner().text}</span>
+            <button
+              type="button"
+              class="connection-banner-btn"
+              data-connection-reconnect
+              disabled={reconnectingBanner()}
+              onClick={() => {
+                const b = banner();
+                if (b.kind === "host" && b.hostId) {
+                  setReconnectingBanner(true);
+                  void triggerHostReconnect(b.hostId)
+                    .catch((err) => note(String(err)))
+                    .finally(() => setReconnectingBanner(false));
+                } else {
+                  c.reconnectNow?.();
+                }
+              }}
+            >
+              {reconnectingBanner() ? "Reconnecting…" : "Reconnect"}
+            </button>
+          </div>
+        )}
+      </Show>
+    );
+  }
+
   return (
     <div
       ref={shellEl}
@@ -4414,54 +4465,13 @@ export function Shell(p: {
         />
       </Show>
       <div class="shell-main">
-        <Show when={connectionBanner()}>
-          {(banner) => (
-            <div
-              class="connection-banner"
-              data-connection-banner
-              data-connection-kind={banner().kind}
-              role="status"
-              aria-live="polite"
-            >
-              <Show
-                when={banner().reconnecting || reconnectingBanner()}
-                fallback={
-                  <WifiOff class="connection-banner-icon" aria-hidden="true" />
-                }
-              >
-                <LoaderCircle
-                  class="spin connection-banner-icon"
-                  aria-hidden="true"
-                />
-              </Show>
-              <span class="connection-banner-text">{banner().text}</span>
-              <button
-                type="button"
-                class="connection-banner-btn"
-                data-connection-reconnect
-                disabled={reconnectingBanner()}
-                onClick={() => {
-                  const b = banner();
-                  if (b.kind === "host" && b.hostId) {
-                    setReconnectingBanner(true);
-                    void triggerHostReconnect(b.hostId)
-                      .catch((err) => note(String(err)))
-                      .finally(() => setReconnectingBanner(false));
-                  } else {
-                    c.reconnectNow?.();
-                  }
-                }}
-              >
-                {reconnectingBanner() ? "Reconnecting…" : "Reconnect"}
-              </button>
-            </div>
-          )}
-        </Show>
         <Show
           when={current()?.id}
           keyed
           fallback={
-            <div class="empty session-empty" data-session-empty>
+            <>
+              {renderConnectionBanner()}
+              <div class="empty session-empty" data-session-empty>
               <div class="session-empty-card">
                 <h2 class="session-empty-title">No open sessions</h2>
                 <p class="session-empty-sub muted">
@@ -4503,12 +4513,14 @@ export function Shell(p: {
                 </div>
               </div>
             </div>
+            </>
           }
         >
           {(sid) => (
             <Workbench
               session={c.sessions().find((x) => x.id === sid)!}
               client={c}
+              banner={renderConnectionBanner()}
               register={(a) => (api = a)}
               renderPane={(pane, opts) =>
                 p.render(current()!, pane, () => api, {

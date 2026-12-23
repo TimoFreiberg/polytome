@@ -114,6 +114,7 @@ function isActiveJobStatus(status: string | undefined): boolean {
 export function Workbench(p: {
   session: Session;
   client?: Client;
+  banner?: JSX.Element;
   register: (api: StripActions) => void;
   renderPane: (
     pane: Pane,
@@ -1428,6 +1429,7 @@ export function Workbench(p: {
             </Show>
           </div>
         </div>
+        {p.banner}
         {untrack(() => p.renderPane(conversation))}
       </section>
       <Show when={effectiveLayout() === "split"}>

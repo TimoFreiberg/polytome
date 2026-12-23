@@ -20,6 +20,12 @@ body {
   background: #181818;
   overflow-x: hidden;
 }
+@media (prefers-color-scheme: light) {
+  body {
+    color: #1e1e1e;
+    background: #ffffff;
+  }
+}
 .shell {
   --bg: #181818;
   --rail: #212121;
@@ -4805,6 +4811,7 @@ input.jj-rev-input,
   max-height: min(68vh, 520px);
 }
 .workbench-main.floating .workbench-bar,
+.workbench-main.floating .connection-banner,
 .workbench-main.floating .thread-wrap,
 .workbench-main.floating .thread,
 .workbench-main.floating .empty-session-landing,
@@ -8663,6 +8670,9 @@ button.danger-ghost:hover:not(:disabled) {
   position: relative;
 }
 .shell-main > .connection-banner {
+  margin: calc(var(--chromeH) + 8px) auto 0;
+}
+.workbench-main > .connection-banner {
   margin: 8px auto 0;
 }
 .connection-banner-icon,
@@ -8869,6 +8879,7 @@ button.danger-ghost:hover:not(:disabled) {
   gap: 12px;
 }
 .pt-skeleton-card.is-user {
+  align-self: flex-end;
   height: 52px;
   width: 68%;
   border-radius: 12px;

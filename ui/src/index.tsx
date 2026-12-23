@@ -9,11 +9,24 @@ const root = document.getElementById("app")!;
 import { live } from "./live";
 import { SessionPane } from "./Session";
 
+function initialBootVariant(): "dark" | "light" {
+  const pref = local<string>("theme-variant", "auto").toLowerCase();
+  if (pref === "light" || pref === "dark") return pref;
+  if (
+    typeof window !== "undefined" &&
+    window.matchMedia?.("(prefers-color-scheme: light)").matches
+  ) {
+    return "light";
+  }
+  return "dark";
+}
+
 function AppBootSkeleton() {
   return (
     <div
       class="shell boot-skeleton"
       data-boot-skeleton
+      data-variant={initialBootVariant()}
       role="status"
       aria-label="Loading Polytome"
     >
