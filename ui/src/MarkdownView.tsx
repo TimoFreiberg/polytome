@@ -4,6 +4,7 @@ import { marked } from "marked";
 import type { SessionViewSnapshot } from "./bridge-contract";
 import type { Live } from "./live";
 import { fsTarget } from "./FileTree";
+import { decorateFencedCodeBlocks } from "./codeHighlight";
 import { openExternalUrl } from "./transport";
 
 export type MarkdownViewProps = {
@@ -194,6 +195,7 @@ export function MarkdownView(p: MarkdownViewProps) {
     }
 
     enhanceCallouts(fragment);
+    decorateFencedCodeBlocks(fragment, { highlightNow: true });
 
     // Strip raw image src before DOM attachment to block external fetches & tracking.
     const baseDir = dirOf(relPath);

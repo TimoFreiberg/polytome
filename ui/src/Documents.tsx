@@ -25,8 +25,8 @@ import type {
 import { Transcript, Markdown, Json, RetainedDiffPreviewView } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
 import { DiffViewer } from "./DiffViewer";
-import { Code2, Copy, ExternalLink, Eye, RefreshCw, Save, Square, X } from "lucide-solid";
-import { FileTree, fsTarget } from "./FileTree";
+import { Check, Code2, Copy, ExternalLink, Eye, RefreshCw, Save, Square, WrapText, X } from "lucide-solid";
+import { FileTree, fsTarget, revealTreeDir } from "./FileTree";
 import { CodeEditor, type CodeEditorHandle } from "./CodeEditor";
 import {
   MarkdownView,
@@ -1309,6 +1309,8 @@ function FileViewer(
   const [mdMode, setMdMode] = createSignal<"read" | "live" | "source">("live");
   const [activeLine, setActiveLine] = createSignal<number | null>(null);
   const [gotoInput, setGotoInput] = createSignal("");
+  const [gotoOpen, setGotoOpen] = createSignal(false);
+  const [wordWrap, setWordWrap] = createSignal(false);
   const [externalChange, setExternalChange] = createSignal(false);
   const [saveError, setSaveError] = createSignal("");
   const [compareOpen, setCompareOpen] = createSignal(false);
@@ -1319,6 +1321,8 @@ function FileViewer(
   const [copiedPath, setCopiedPath] = createSignal(false);
   let viewerEl: HTMLDivElement | undefined;
   let altsWrapEl: HTMLDivElement | undefined;
+  let gotoPopoverEl: HTMLFormElement | undefined;
+  let gotoInputEl: HTMLInputElement | undefined;
   let syncSeq = 0;
   let lastEditAt = 0;
   let deferredSyncTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1340,11 +1344,62 @@ function FileViewer(
   const alternatives = () => resolution()?.alternatives ?? [];
   const isMarkdown = () => isMarkdownRelPath(p.relPath);
   const isReadMode = () => isMarkdown() && mdMode() === "read";
+  const pathBreadcrumbs = createMemo(() => {
+    const parts = p.relPath.split("/").filter(Boolean);
+    if (parts.length === 0) {
+      return { dirs: [] as Array<{ label: string; path: string }>, file: p.relPath };
+    }
+    const file = parts[parts.length - 1];
+    const dirs = parts.slice(0, -1).map((label, idx) => ({
+      label,
+      path: parts.slice(0, idx + 1).join("/"),
+    }));
+    return { dirs, file };
+  });
+
+  function openBreadcrumbDir(dirPath: string) {
+    revealTreeDir(p.view.session_key, dirPath);
+    p.api?.().action("openFiles");
+  }
 
   createEffect(() => {
     if (!isActive()) {
       setAltsOpen(false);
+      setGotoOpen(false);
     }
+  });
+
+  createEffect(() => {
+    if (isReadMode()) {
+      setGotoOpen(false);
+    }
+  });
+
+  createEffect(() => {
+    if (!gotoOpen()) return;
+    requestAnimationFrame(() => {
+      gotoInputEl?.focus();
+      gotoInputEl?.select();
+    });
+    const onPointerDown = (ev: MouseEvent) => {
+      if (gotoPopoverEl && !gotoPopoverEl.contains(ev.target as Node)) {
+        setGotoOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setGotoOpen(false);
+        editorHandle()?.view.focus();
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    onCleanup(() => {
+      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    });
   });
 
   createEffect(() => {
@@ -1791,31 +1846,38 @@ function FileViewer(
         !untrack(isActive) ||
         !(ev.metaKey || ev.ctrlKey) ||
         ev.shiftKey ||
-        ev.altKey ||
-        ev.code !== "KeyS"
+        ev.altKey
       ) {
         return;
       }
       const target = ev.target as Node | null;
-      if (
-        target &&
-        target !== document.body &&
-        target !== document.documentElement &&
-        !(viewerEl && viewerEl.contains(target))
-      ) {
-        return;
+      const inScope =
+        !target ||
+        target === document.body ||
+        target === document.documentElement ||
+        !!(viewerEl && viewerEl.contains(target));
+      if (!inScope) return;
+
+      if (ev.code === "KeyS") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void handleSave();
+      } else if (ev.code === "KeyG" && !untrack(isReadMode) && !untrack(isMissingFile)) {
+        if (target instanceof HTMLElement && target.closest(".cm-panel.cm-search")) {
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        setGotoOpen(true);
       }
-      ev.preventDefault();
-      ev.stopPropagation();
-      void handleSave();
     };
     window.addEventListener("pt-set-file-dirty", onDirtyEvent);
     window.addEventListener("pt-save-active-file", onSaveActiveFile);
-    window.addEventListener("keydown", onWindowKeyDown);
+    window.addEventListener("keydown", onWindowKeyDown, true);
     onCleanup(() => {
       window.removeEventListener("pt-set-file-dirty", onDirtyEvent);
       window.removeEventListener("pt-save-active-file", onSaveActiveFile);
-      window.removeEventListener("keydown", onWindowKeyDown);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
     });
   });
 
@@ -1987,7 +2049,9 @@ function FileViewer(
     e.preventDefault();
     const n = Number(gotoInput().trim());
     if (!Number.isFinite(n) || n < 1) return;
+    setGotoOpen(false);
     setFileJumpLine(p.view.session_key, p.pane.id, n);
+    editorHandle()?.view.focus();
   }
 
   return (
@@ -2000,9 +2064,32 @@ function FileViewer(
     >
       <div class="file-bar file-toolbar">
         <div class="file-head">
-          <span class="file-path mono truncate" title={p.relPath}>
-            {p.relPath}
-          </span>
+          <nav
+            class="file-breadcrumbs mono"
+            aria-label="File path"
+            data-file-breadcrumbs
+            title={p.relPath}
+          >
+            <For each={pathBreadcrumbs().dirs}>
+              {(dir) => (
+                <>
+                  <button
+                    type="button"
+                    class="file-crumb-dir"
+                    data-file-crumb-dir={dir.path}
+                    title={`Reveal ${dir.path} in file tree`}
+                    onClick={() => openBreadcrumbDir(dir.path)}
+                  >
+                    {dir.label}
+                  </button>
+                  <span class="file-crumb-sep" aria-hidden="true">/</span>
+                </>
+              )}
+            </For>
+            <span class="file-crumb-name" data-file-crumb-name>
+              {pathBreadcrumbs().file}
+            </span>
+          </nav>
           <Show when={alternatives().length > 0}>
             <div class="file-alts" ref={altsWrapEl}>
               <button
@@ -2106,23 +2193,6 @@ function FileViewer(
                 </button>
               </div>
             </Show>
-            <Show when={!isReadMode()}>
-              <form class="file-goto" data-file-goto-form onSubmit={submitGoto}>
-                <input
-                  type="number"
-                  min="1"
-                  class="mono file-goto-input"
-                  data-file-goto-input
-                  aria-label="Go to line"
-                  placeholder="Line"
-                  value={gotoInput()}
-                  onInput={(e) => setGotoInput(e.currentTarget.value)}
-                />
-                <button type="submit" title="Jump to line">
-                  Go
-                </button>
-              </form>
-            </Show>
             <Show when={p.onPreviewArtifact}>
               <button
                 type="button"
@@ -2149,30 +2219,46 @@ function FileViewer(
                 <span>{saving() ? "Saving…" : "Save"}</span>
               </button>
             </Show>
+            <Show when={!isReadMode()}>
+              <button
+                type="button"
+                class="file-icon-btn"
+                classList={{ active: wordWrap() }}
+                data-file-word-wrap
+                aria-pressed={wordWrap()}
+                title={wordWrap() ? "Disable word wrap" : "Enable word wrap"}
+                aria-label="Toggle word wrap"
+                onClick={() => setWordWrap((v) => !v)}
+              >
+                <WrapText />
+              </button>
+            </Show>
             <button
               type="button"
-              class="file-tool-btn"
+              class="file-icon-btn"
               data-copy-file-path
-              title="Copy path"
+              title={copiedPath() ? "Copied path" : "Copy path"}
+              aria-label="Copy path"
               onClick={() => void copyFilePath()}
             >
-              <Copy />
-              <span>{copiedPath() ? "Copied" : "Copy path"}</span>
+              <Show when={copiedPath()} fallback={<Copy />}>
+                <Check />
+              </Show>
             </button>
             <button
               type="button"
-              class="file-tool-btn"
+              class="file-icon-btn"
               data-open-in-editor
               disabled={isRemote() || !projectRoot()}
               title={isRemote() ? "Not available over SSH yet" : "Open in editor"}
+              aria-label="Open in editor"
               onClick={() => void openInExternalEditor()}
             >
               <ExternalLink />
-              <span>Open in editor</span>
             </button>
             <button
               type="button"
-              class="ft-refresh"
+              class="file-icon-btn ft-refresh"
               title="Refresh file"
               aria-label="Refresh file"
               onClick={() => {
@@ -2189,6 +2275,34 @@ function FileViewer(
           </div>
         </Show>
       </div>
+      <Show when={gotoOpen() && !isReadMode() && !isMissingFile()}>
+        <form
+          ref={gotoPopoverEl}
+          class="file-goto-popover"
+          data-file-goto-popover
+          onSubmit={submitGoto}
+        >
+          <label class="file-goto-label" for={`goto-${p.pane.id}`}>
+            Go to line
+          </label>
+          <input
+            id={`goto-${p.pane.id}`}
+            ref={gotoInputEl}
+            type="number"
+            min="1"
+            max={lineCount() || undefined}
+            class="mono file-goto-input"
+            data-file-goto-input
+            aria-label="Go to line"
+            placeholder={lineCount() ? `1–${lineCount()}` : "Line"}
+            value={gotoInput()}
+            onInput={(e) => setGotoInput(e.currentTarget.value)}
+          />
+          <button type="submit" class="file-goto-submit" title="Jump to line">
+            Go
+          </button>
+        </form>
+      </Show>
       <Show
         when={
           !isMissingFile() &&
@@ -2226,38 +2340,39 @@ function FileViewer(
         </div>
       </Show>
       <Show when={saveConflict()}>
-        <div class="file-conflict-banner" data-save-conflict-banner role="alert">
-          <span class="file-external-msg">Changed on disk</span>
-          <span class="muted">·</span>
-          <button
-            type="button"
-            class="file-external-btn"
-            data-conflict-reload
-            disabled={saving()}
-            onClick={() => void handleExternalReload()}
-          >
-            Reload
-          </button>
-          <span class="muted">·</span>
-          <button
-            type="button"
-            class="file-external-btn"
-            data-conflict-compare-btn
-            onClick={() => setCompareOpen((v) => !v)}
-          >
-            Compare
-          </button>
-          <span class="muted">·</span>
-          <button
-            type="button"
-            class="file-external-btn file-conflict-overwrite"
-            data-conflict-overwrite
-            disabled={saving()}
-            onClick={() => void handleConflictOverwrite()}
-          >
-            Overwrite
-          </button>
-        </div>
+        {(conflict) => (
+          <div class="file-conflict-banner" data-save-conflict-banner role="alert">
+            <span class="file-external-msg">
+              {conflict().deleted ? "Deleted on disk" : "Changed on disk"}
+            </span>
+            <button
+              type="button"
+              class="file-external-btn"
+              data-conflict-reload
+              disabled={saving()}
+              onClick={() => void handleExternalReload()}
+            >
+              Reload
+            </button>
+            <button
+              type="button"
+              class="file-external-btn"
+              data-conflict-compare-btn
+              onClick={() => setCompareOpen((v) => !v)}
+            >
+              Compare
+            </button>
+            <button
+              type="button"
+              class="file-external-btn file-conflict-overwrite"
+              data-conflict-overwrite
+              disabled={saving()}
+              onClick={() => void handleConflictOverwrite()}
+            >
+              Overwrite
+            </button>
+          </div>
+        )}
       </Show>
       <Show when={saveConflict() && compareOpen()}>
         <div class="file-conflict-compare" data-conflict-compare>
@@ -2289,7 +2404,6 @@ function FileViewer(
       <Show when={!isMissingFile() && watchPaused()}>
         <div class="watch-paused-notice" data-watch-paused-notice role="status">
           <span class="muted">Watch paused</span>
-          <span class="muted">·</span>
           <button
             type="button"
             class="file-external-btn"
@@ -2306,9 +2420,7 @@ function FileViewer(
       <Show when={!isMissingFile() && externalChange() && !saveConflict()}>
         <div class="file-external-banner" data-external-change-banner role="status">
           <span class="file-external-msg">Changed on disk</span>
-          <span class="muted">·</span>
           <button type="button" class="file-external-btn" data-external-reload onClick={() => void handleExternalReload()}>Reload</button>
-          <span class="muted">·</span>
           <button type="button" class="file-external-btn" data-external-keep onClick={() => setExternalChange(false)}>Keep mine</button>
         </div>
       </Show>
@@ -2423,6 +2535,7 @@ function FileViewer(
               readOnly={false}
               activeLine={activeLine()}
               reloadRevision={reloadRev()}
+              wordWrap={wordWrap()}
               markdownMode={mdMode() === "live" ? "live" : "source"}
               onOpenFile={(href) => void openMarkdownRelativeLink(href)}
               onOpenExternalUrl={(url) => openExternalUrl(url)}

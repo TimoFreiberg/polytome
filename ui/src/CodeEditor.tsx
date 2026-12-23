@@ -17,6 +17,8 @@ import {
   ViewPlugin,
   type ViewUpdate,
   drawSelection,
+  highlightActiveLine,
+  highlightActiveLineGutter,
   highlightSpecialChars,
   keymap,
   lineNumbers,
@@ -31,7 +33,7 @@ import {
   syntaxHighlighting,
   syntaxTreeAvailable,
 } from "@codemirror/language";
-import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
+import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
 import { tags } from "@lezer/highlight";
 
@@ -50,6 +52,7 @@ export type CodeEditorProps = {
   visible?: boolean;
   activeLine?: number | null;
   reloadRevision?: number;
+  wordWrap?: boolean;
   markdownMode?: "live" | "source";
   onOpenFile?: (href: string) => void;
   onOpenExternalUrl?: (url: string) => void;
@@ -138,7 +141,7 @@ const polytokenEditorTheme = EditorView.theme({
     height: "100%", flex: "1 1 auto", minHeight: "0",
     backgroundColor: "var(--bg)", color: "var(--fg)",
     fontFamily: 'var(--mono, "JetBrains Mono Variable", ui-monospace, monospace)',
-    fontSize: "12.5px", lineHeight: "1.5",
+    fontSize: "calc(12.5px * var(--pt-font-scale, 1))", lineHeight: "1.5",
   },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { overflow: "auto", fontFamily: "inherit", lineHeight: "inherit" },
@@ -152,7 +155,15 @@ const polytokenEditorTheme = EditorView.theme({
     padding: "0 10px 0 8px", minWidth: "3.2em", fontVariantNumeric: "tabular-nums",
   },
   ".cm-foldGutter .cm-gutterElement": { padding: "0 4px", color: "var(--dim)", cursor: "pointer" },
-  ".cm-activeLineGutter": { backgroundColor: "transparent" },
+  ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--hover) 62%, transparent)" },
+  ".cm-activeLineGutter": {
+    backgroundColor: "color-mix(in srgb, var(--hover) 78%, transparent)",
+    color: "var(--fg)",
+  },
+  ".cm-selectionMatch": {
+    backgroundColor: "color-mix(in srgb, var(--accent) 20%, transparent)",
+    borderRadius: "2px",
+  },
   ".cm-jump-line": {
     backgroundColor: "color-mix(in srgb, var(--gold) 18%, transparent)",
     boxShadow: "inset 3px 0 0 var(--gold)",
@@ -571,6 +582,7 @@ export function CodeEditor(props: CodeEditorProps) {
   const markdownModeCompartment = new Compartment();
   const readOnlyCompartment = new Compartment();
   const historyCompartment = new Compartment();
+  const wordWrapCompartment = new Compartment();
   const [loadedLang, setLoadedLang] = createSignal("plain");
 
   function readOnlyExtensions(readOnly: boolean): Extension {
@@ -700,10 +712,14 @@ export function CodeEditor(props: CodeEditorProps) {
         }),
         historyCompartment.of(history()),
         lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
         highlightSpecialChars(),
         drawSelection(),
         foldGutter(),
         bracketMatching(),
+        highlightSelectionMatches(),
+        wordWrapCompartment.of(props.wordWrap ? EditorView.lineWrapping : []),
         search({ top: true }),
         keymap.of([
           {
@@ -883,6 +899,14 @@ export function CodeEditor(props: CodeEditorProps) {
     const readOnly = !!props.readOnly;
     if (!view) return;
     view.dispatch({ effects: readOnlyCompartment.reconfigure(readOnlyExtensions(readOnly)) });
+  });
+
+  createEffect(() => {
+    const wrap = !!props.wordWrap;
+    if (!view) return;
+    view.dispatch({
+      effects: wordWrapCompartment.reconfigure(wrap ? EditorView.lineWrapping : []),
+    });
   });
 
   createEffect(() => {

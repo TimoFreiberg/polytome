@@ -45,7 +45,7 @@ import {
 } from "./ImageLightbox";
 import { openExternalUrl } from "./transport";
 import { fileUriCandidate, linkifyTranscriptElement } from "./links";
-import { highlightCodeElement } from "./codeHighlight";
+import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import { writeClipboard } from "./model";
 export { writeClipboard };
@@ -115,13 +115,6 @@ function CopyActionButton(p: {
     </button>
   );
 }
-
-const COPY_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
-const CHECK_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><path d="M20 6 9 17l-5-5"/></svg>';
-const WRAP_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="lucide"><line x1="3" x2="21" y1="6" y2="6"/><path d="M3 12h15a3 3 0 1 1 0 6h-4"/><polyline points="16 16 14 18 16 20"/><line x1="3" x2="10" y1="18" y2="18"/></svg>';
 
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
 
@@ -401,90 +394,14 @@ function decorateMarkdownBlock(
     loadLocalImage?: (rawSrc: string) => Promise<string | null>;
   },
 ): { needsHighlight: boolean; needsMermaid: boolean } {
-  let needsHighlight = false;
-  let needsMermaid = false;
-  for (const pre of Array.from(blockEl.querySelectorAll("pre"))) {
-    if (pre.parentElement?.classList.contains("code-block")) continue;
-    const codeEl = pre.querySelector("code");
-    const langMatch = codeEl?.className.match(/\blanguage-([a-zA-Z0-9_+-]+)/);
-    const langLabel = langMatch?.[1] || "";
-    if (codeEl && langLabel.toLowerCase() === "mermaid") {
-      if (opts.allowMermaid) {
-        mountMermaidBlock(pre, codeEl.textContent ?? "");
-        continue;
-      }
-      needsMermaid = true;
-    }
-    if (codeEl && langLabel && langLabel.toLowerCase() !== "mermaid") {
-      if (opts.highlightNow) {
-        highlightCodeElement(codeEl, langLabel);
-      } else {
-        needsHighlight = true;
-      }
-    }
-    const wrap = document.createElement("div");
-    wrap.className = "code-block";
-    pre.replaceWith(wrap);
-    const head = document.createElement("div");
-    head.className = "code-head";
-    head.setAttribute("data-ui-control", "true");
-    head.setAttribute("data-code-head", "true");
-    const langSpan = document.createElement("span");
-    langSpan.className = "code-lang";
-    langSpan.setAttribute("data-code-lang", langLabel);
-    langSpan.textContent = langLabel;
-
-    const actions = document.createElement("div");
-    actions.className = "code-head-actions";
-
-    const wrapBtn = document.createElement("button");
-    wrapBtn.type = "button";
-    wrapBtn.className = "code-wrap-btn msg-action";
-    wrapBtn.setAttribute("data-ui-control", "true");
-    wrapBtn.setAttribute("data-wrap-code", "true");
-    wrapBtn.setAttribute("aria-label", "Toggle word wrap");
-    wrapBtn.setAttribute("aria-pressed", "false");
-    wrapBtn.title = "Toggle word wrap";
-    wrapBtn.innerHTML = WRAP_SVG;
-    wrapBtn.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const next = !wrap.classList.toggle("code-wrapped");
-      // toggle returns true if class is now present
-      const wrapped = wrap.classList.contains("code-wrapped");
-      void next;
-      wrapBtn.setAttribute("aria-pressed", wrapped ? "true" : "false");
-      wrapBtn.title = wrapped ? "Disable word wrap" : "Toggle word wrap";
-    });
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "code-copy msg-action";
-    btn.setAttribute("data-ui-control", "true");
-    btn.setAttribute("data-copy-code", "true");
-    btn.setAttribute("aria-label", "Copy code");
-    btn.title = "Copy code";
-    btn.innerHTML = COPY_SVG;
-    let timer: number | undefined;
-    btn.addEventListener("click", async (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const innerCode = pre.querySelector("code") ?? pre;
-      const rawCode = (innerCode.textContent ?? "").replace(/\n$/, "");
-      const ok = await writeClipboard(rawCode);
-      if (!ok) return;
-      clearTimeout(timer);
-      btn.innerHTML = CHECK_SVG;
-      btn.title = "Copied";
-      timer = window.setTimeout(() => {
-        btn.innerHTML = COPY_SVG;
-        btn.title = "Copy code";
-      }, 1400);
-    });
-    actions.append(wrapBtn, btn);
-    head.append(langSpan, actions);
-    wrap.append(head, pre);
-  }
+  const { needsHighlight, needsMermaid } = decorateFencedCodeBlocks(blockEl, {
+    highlightNow: opts.highlightNow,
+    onMermaid: (pre, source) => {
+      if (!opts.allowMermaid) return false;
+      mountMermaidBlock(pre, source);
+      return true;
+    },
+  });
 
   for (const img of Array.from(
     blockEl.querySelectorAll<HTMLImageElement>("img[data-md-local-image]"),

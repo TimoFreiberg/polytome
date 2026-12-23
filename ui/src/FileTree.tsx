@@ -1,7 +1,8 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack, type JSX } from "solid-js";
 import {
-  ChevronDown, ChevronRight, Copy, ExternalLink, FileCode2, Folder, FolderOpen, GitBranch,
-  Image as ImageIcon, RefreshCw, Terminal,
+  ChevronDown, ChevronRight, ChevronsDownUp, Copy, Database, ExternalLink, File,
+  FileArchive, FileCode2, FileJson, FileSpreadsheet, FileTerminal, FileText, Folder,
+  FolderOpen, GitBranch, Image as ImageIcon, Lock, RefreshCw, Search, Settings, Terminal, X,
 } from "lucide-solid";
 import type { FsWatchEvent, SessionViewSnapshot } from "./bridge-contract";
 import type { FsEntry } from "./responses";
@@ -11,6 +12,82 @@ import { isImageRelPath, isUnsupportedRemoteError } from "./ImageViewer";
 import { subscribeStream, type StreamSubscription } from "./transport";
 
 export type FsRpcTarget = { session_key?: string; host_id?: string; project_root?: string };
+
+export type VcsBadgeCode = "M" | "A" | "U" | "D";
+
+type TreeRevealRequest = { sessionKey: string; dirPath: string; seq: number };
+const [treeRevealReq, setTreeRevealReq] = createSignal<TreeRevealRequest | null>(null);
+let treeRevealSeq = 0;
+
+export function revealTreeDir(sessionKey: string, dirPath: string) {
+  setTreeRevealReq({ sessionKey, dirPath, seq: ++treeRevealSeq });
+}
+
+const CODE_EXTS = new Set([
+  "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs", "py", "go",
+  "c", "cc", "cpp", "cxx", "h", "hpp", "java", "rb", "swift", "kt", "kts",
+  "css", "scss", "sass", "less", "html", "htm", "xhtml", "vue", "svelte",
+  "php", "lua", "zig", "ex", "exs", "elm", "clj", "scala", "dart", "r",
+  "graphql", "gql", "proto", "nix", "tf", "hcl", "wasm", "wat", "xml",
+]);
+const TEXT_EXTS = new Set(["md", "markdown", "mdx", "txt", "rst", "adoc", "log"]);
+const CONFIG_EXTS = new Set(["toml", "yaml", "yml", "ini", "cfg", "conf", "env", "properties"]);
+const SHELL_EXTS = new Set(["sh", "bash", "zsh", "fish", "ps1", "bat", "cmd"]);
+const DB_EXTS = new Set(["sql", "sqlite", "sqlite3", "db"]);
+const SHEET_EXTS = new Set(["csv", "tsv"]);
+const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar"]);
+
+export function fileIconFor(relPath: string): { kind: string; render: () => JSX.Element } {
+  if (isImageRelPath(relPath)) {
+    return { kind: "image", render: () => <ImageIcon /> };
+  }
+  const base = (relPath.split("/").pop() ?? relPath).toLowerCase();
+  if (
+    base.endsWith(".lock") ||
+    base === "package-lock.json" ||
+    base === "pnpm-lock.yaml" ||
+    base === "yarn.lock" ||
+    base === "cargo.lock"
+  ) {
+    return { kind: "lock", render: () => <Lock /> };
+  }
+  if (base === "dockerfile" || base === "makefile" || base === "justfile") {
+    return { kind: "code", render: () => <FileCode2 /> };
+  }
+  if (base === "license" || base === "readme" || base === "changelog") {
+    return { kind: "text", render: () => <FileText /> };
+  }
+  if (base.startsWith(".env") || base === ".gitignore" || base === ".editorconfig" || base === ".npmrc") {
+    return { kind: "config", render: () => <Settings /> };
+  }
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot + 1) : "";
+  if (ext === "json" || ext === "jsonc" || ext === "json5") {
+    return { kind: "json", render: () => <FileJson /> };
+  }
+  if (TEXT_EXTS.has(ext)) {
+    return { kind: ext === "md" || ext === "markdown" || ext === "mdx" ? "markdown" : "text", render: () => <FileText /> };
+  }
+  if (CONFIG_EXTS.has(ext)) {
+    return { kind: "config", render: () => <Settings /> };
+  }
+  if (SHELL_EXTS.has(ext)) {
+    return { kind: "shell", render: () => <FileTerminal /> };
+  }
+  if (DB_EXTS.has(ext)) {
+    return { kind: "database", render: () => <Database /> };
+  }
+  if (SHEET_EXTS.has(ext)) {
+    return { kind: "spreadsheet", render: () => <FileSpreadsheet /> };
+  }
+  if (ARCHIVE_EXTS.has(ext)) {
+    return { kind: "archive", render: () => <FileArchive /> };
+  }
+  if (CODE_EXTS.has(ext)) {
+    return { kind: "code", render: () => <FileCode2 /> };
+  }
+  return { kind: "file", render: () => <File /> };
+}
 
 export function fsTarget(client: Live, view: SessionViewSnapshot): FsRpcTarget {
   const summary = client.summary(view.session_key);
@@ -88,6 +165,8 @@ export function FileTree(p: {
   const [watchId, setWatchId] = createSignal<string | null>(null);
   const [watchPaused, setWatchPaused] = createSignal(false);
   const [watchRetrySeq, setWatchRetrySeq] = createSignal(0);
+  const [filterQuery, setFilterQuery] = createSignal("");
+  const [vcsStatusByPath, setVcsStatusByPath] = createSignal<Record<string, VcsBadgeCode>>({});
   const [ctxMenu, setCtxMenu] = createSignal<{
     x: number;
     y: number;
@@ -96,8 +175,10 @@ export function FileTree(p: {
   } | null>(null);
 
   let treeEl: HTMLDivElement | undefined;
+  let filterInputEl: HTMLInputElement | undefined;
   let ctxMenuEl: HTMLDivElement | undefined;
   let loadSeq = 0;
+  let vcsSeq = 0;
 
   const targetSig = createMemo(getTargetInfo);
   const isRemote = () => targetSig().hostId !== "local";
@@ -233,6 +314,38 @@ export function FileTree(p: {
     }
   }
 
+  async function fetchVcsStatus() {
+    if (p.client.isDraft(p.view.session_key) || remoteUnsupported()) {
+      setVcsStatusByPath({});
+      return;
+    }
+    const seq = ++vcsSeq;
+    try {
+      const doc = await p.client.call({
+        type: "get_vcs_diff",
+        session_key: p.view.session_key,
+        spec: { kind: "working_copy" },
+      });
+      if (seq !== vcsSeq) return;
+      const next: Record<string, VcsBadgeCode> = {};
+      for (const f of doc.files ?? []) {
+        const rawStatus = String(f.status ?? "").toLowerCase();
+        const code: VcsBadgeCode =
+          rawStatus === "added"
+            ? "A"
+            : rawStatus === "deleted"
+              ? "D"
+              : rawStatus === "untracked"
+                ? "U"
+                : "M";
+        if (f.path) next[f.path] = code;
+      }
+      setVcsStatusByPath(next);
+    } catch {
+      if (seq === vcsSeq) setVcsStatusByPath({});
+    }
+  }
+
   async function loadRoot(preserveExpanded = false) {
     const seq = ++loadSeq;
     const saved = savedTreeState.get(targetSig().sig);
@@ -252,6 +365,7 @@ export function FileTree(p: {
       setSelectedKey(saved?.selectedKey ?? null);
       setHasWorkspaces(false);
     }
+    void fetchVcsStatus();
     const rootEntries = await fetchDir("", seq);
     if (seq !== loadSeq || !rootEntries) return;
     const wsDir = rootEntries.find((e) => e.name === ".workspaces" && e.kind === "dir");
@@ -263,6 +377,30 @@ export function FileTree(p: {
       if (isOpen && key !== WORKSPACES_KEY && key !== ".workspaces") void fetchDir(key, seq);
     }
   }
+
+  createEffect(() => {
+    const req = treeRevealReq();
+    if (!req || req.sessionKey !== p.view.session_key || !req.dirPath) return;
+    const parts = req.dirPath.split("/").filter(Boolean);
+    if (!parts.length) return;
+    const seq = loadSeq;
+    const prefixes: string[] = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      prefixes.push(parts.slice(0, i + 1).join("/"));
+    }
+    setExpanded((prev) => {
+      const next = { ...prev };
+      if (parts[0] === ".workspaces") next[WORKSPACES_KEY] = true;
+      for (const pref of prefixes) next[pref] = true;
+      return next;
+    });
+    for (const pref of prefixes) {
+      if (!untrack(() => entriesByDir())[pref] && !untrack(() => loadingDirs())[pref]) {
+        void fetchDir(pref, seq);
+      }
+    }
+    selectRow(req.dirPath);
+  });
 
   createEffect(() => {
     targetSig().sig;
@@ -278,6 +416,7 @@ export function FileTree(p: {
     const seq = loadSeq;
     const entries = await fetchDir(dir, seq);
     if (seq !== loadSeq || !entries) return;
+    void fetchVcsStatus();
     if (dir === "") {
       const wsDir = entries.find((e) => e.name === ".workspaces" && e.kind === "dir");
       setHasWorkspaces(!!wsDir);
@@ -334,6 +473,20 @@ export function FileTree(p: {
     }
   });
 
+  const vcsDirtyDirs = createMemo<Set<string>>(() => {
+    const dirs = new Set<string>();
+    for (const rel of Object.keys(vcsStatusByPath())) {
+      let slash = rel.lastIndexOf("/");
+      while (slash > 0) {
+        const parent = rel.slice(0, slash);
+        dirs.add(parent);
+        if (parent === ".workspaces") dirs.add(WORKSPACES_KEY);
+        slash = parent.lastIndexOf("/");
+      }
+    }
+    return dirs;
+  });
+
   const rows = createMemo<TreeRow[]>(() => {
     const map = entriesByDir(), exp = expanded(), loading = loadingDirs(), errors = dirErrors();
     const out: TreeRow[] = [];
@@ -384,8 +537,30 @@ export function FileTree(p: {
         }
       }
     }
-    return out;
+
+    const q = filterQuery().trim().toLowerCase();
+    if (!q) return out;
+
+    const byKey = new Map<string, TreeRow>();
+    for (const r of out) byKey.set(r.key, r);
+    const keep = new Set<string>();
+    for (const r of out) {
+      if (r.kind === "error") continue;
+      if (r.label.toLowerCase().includes(q) || r.relPath.toLowerCase().includes(q)) {
+        keep.add(r.key);
+        let parent = r.parentKey;
+        while (parent) {
+          keep.add(parent);
+          parent = byKey.get(parent)?.parentKey ?? null;
+        }
+      }
+    }
+    return out.filter((r) => keep.has(r.key));
   });
+
+  function collapseAll() {
+    setExpanded({});
+  }
 
   function selectRow(key: string) {
     setSelectedKey(key);
@@ -451,9 +626,21 @@ export function FileTree(p: {
     <div class="file-tree-pane" data-files-pane>
       <div class="file-bar ft-head">
         <span class="file-path mono truncate" title={targetSig().projectRoot}>{rootName()}</span>
-        <button type="button" class="ft-refresh" title="Refresh files" aria-label="Refresh files" onClick={() => void loadRoot(true)}>
-          <RefreshCw />
-        </button>
+        <div class="ft-head-actions">
+          <button
+            type="button"
+            class="ft-refresh"
+            data-ft-collapse-all
+            title="Collapse all folders"
+            aria-label="Collapse all folders"
+            onClick={collapseAll}
+          >
+            <ChevronsDownUp />
+          </button>
+          <button type="button" class="ft-refresh" title="Refresh files" aria-label="Refresh files" onClick={() => void loadRoot(true)}>
+            <RefreshCw />
+          </button>
+        </div>
       </div>
       <Show
         when={!remoteUnsupported()}
@@ -463,10 +650,44 @@ export function FileTree(p: {
           when={!rootError()}
           fallback={<div class="fs-notice" data-fs-error><p class="error">{rootError()}</p><button type="button" onClick={() => void loadRoot(false)}>Retry</button></div>}
         >
+          <div class="ft-filter-bar">
+            <Search class="ft-filter-icon" aria-hidden="true" />
+            <input
+              ref={filterInputEl}
+              type="text"
+              class="ft-filter-input"
+              data-ft-filter
+              placeholder="Filter files…"
+              aria-label="Filter files"
+              value={filterQuery()}
+              onInput={(e) => setFilterQuery(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && filterQuery()) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setFilterQuery("");
+                }
+              }}
+            />
+            <Show when={filterQuery().length > 0}>
+              <button
+                type="button"
+                class="ft-filter-clear"
+                data-ft-filter-clear
+                title="Clear filter"
+                aria-label="Clear filter"
+                onClick={() => {
+                  setFilterQuery("");
+                  filterInputEl?.focus();
+                }}
+              >
+                <X />
+              </button>
+            </Show>
+          </div>
           <Show when={watchPaused()}>
             <div class="watch-paused-notice" data-watch-paused-notice role="status">
               <span class="muted">Watch paused</span>
-              <span class="muted">·</span>
               <button
                 type="button"
                 class="file-external-btn"
@@ -494,11 +715,34 @@ export function FileTree(p: {
             </div>
           </Show>
           <div class="file-tree scroll" ref={treeEl} role="tree" tabIndex={0} aria-label="Project files" data-file-tree onKeyDown={onTreeKeyDown}>
-            <Show when={rows().length > 0} fallback={<p class="muted fs-notice">{loadingDirs()[""] ? "Loading files…" : "No files"}</p>}>
+            <Show
+              when={rows().length > 0}
+              fallback={
+                <p class="muted fs-notice">
+                  {loadingDirs()[""]
+                    ? "Loading files…"
+                    : filterQuery().trim()
+                      ? "No matching files"
+                      : "No files"}
+                </p>
+              }
+            >
               <For each={rows()}>
                 {(row) => {
                   const isSelected = () => selectedKey() === row.key;
                   const isExpandable = row.kind === "dir" || row.kind === "group";
+                  const guideDepths = () =>
+                    row.depth > 0 ? Array.from({ length: row.depth }, (_, i) => i) : [];
+                  const fileIcon = () =>
+                    row.kind === "file" || row.kind === "symlink"
+                      ? fileIconFor(row.relPath)
+                      : null;
+                  const vcsStatus = () =>
+                    row.kind === "file" || row.kind === "symlink"
+                      ? vcsStatusByPath()[row.relPath]
+                      : undefined;
+                  const dirHasVcsChanges = () =>
+                    isExpandable && vcsDirtyDirs().has(row.key);
                   return (
                     <Show
                       when={row.kind !== "error"}
@@ -518,6 +762,15 @@ export function FileTree(p: {
                             setSelectedKey(row.key);
                           }}
                         >
+                          <For each={guideDepths()}>
+                            {(d) => (
+                              <span
+                                class="ft-guide"
+                                aria-hidden="true"
+                                style={{ left: `${10 + d * 14 + 7}px` }}
+                              />
+                            )}
+                          </For>
                           <span class="error truncate" title={row.errorMessage}>{row.label}</span>
                           <button
                             type="button"
@@ -572,18 +825,31 @@ export function FileTree(p: {
                           });
                         }}
                       >
+                        <For each={guideDepths()}>
+                          {(d) => (
+                            <span
+                              class="ft-guide"
+                              aria-hidden="true"
+                              style={{ left: `${10 + d * 14 + 7}px` }}
+                            />
+                          )}
+                        </For>
                         <span class="ft-chev">
                           <Show when={isExpandable}>
                             <Show when={row.expanded} fallback={<ChevronRight />}><ChevronDown /></Show>
                           </Show>
                         </span>
-                        <span class="ft-icon">
+                        <span
+                          class="ft-icon"
+                          classList={{ [`ft-icon-${fileIcon()?.kind ?? ""}`]: !!fileIcon() }}
+                          data-file-icon={fileIcon()?.kind ?? (row.kind === "dir" ? "dir" : row.kind)}
+                        >
                           <Show
                             when={row.kind === "group" || row.isWorkspaceRoot}
                             fallback={
                               <Show
                                 when={row.kind === "dir"}
-                                fallback={<Show when={isImageRelPath(row.relPath)} fallback={<FileCode2 />}><ImageIcon /></Show>}
+                                fallback={fileIcon()!.render()}
                               >
                                 <Show when={row.expanded} fallback={<Folder />}><FolderOpen /></Show>
                               </Show>
@@ -593,7 +859,35 @@ export function FileTree(p: {
                           </Show>
                         </span>
                         <span class="truncate">{row.label}</span>
-                        <Show when={row.loading}><span class="muted ft-loading">…</span></Show>
+                        <Show when={row.loading}>
+                          <span class="ft-spinner" data-ft-loading-spinner aria-label="Loading" />
+                        </Show>
+                        <Show when={!row.loading && vcsStatus()}>
+                          {(code) => (
+                            <span
+                              class={`ft-vcs-badge ft-vcs-${code().toLowerCase()} mono`}
+                              data-ft-vcs-status={code()}
+                              title={
+                                code() === "A"
+                                  ? "Added"
+                                  : code() === "D"
+                                    ? "Deleted"
+                                    : code() === "U"
+                                      ? "Untracked"
+                                      : "Modified"
+                              }
+                            >
+                              {code()}
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={!row.loading && !vcsStatus() && dirHasVcsChanges()}>
+                          <span
+                            class="ft-vcs-dir-dot"
+                            data-ft-vcs-dir-dot="true"
+                            aria-hidden="true"
+                          />
+                        </Show>
                       </div>
                     </Show>
                   );
@@ -668,6 +962,7 @@ export function FileTree(p: {
               type="button"
               role="menuitem"
               data-ft-copy-path
+              data-ft-copy-rel-path
               onClick={() => {
                 const rel = menu().relPath;
                 setCtxMenu(null);
@@ -675,7 +970,21 @@ export function FileTree(p: {
               }}
             >
               <Copy />
-              Copy path
+              Copy relative path
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-ft-copy-abs-path
+              disabled={!targetSig().projectRoot}
+              onClick={() => {
+                const abs = absPathFor(menu().relPath);
+                setCtxMenu(null);
+                void writeClipboard(abs);
+              }}
+            >
+              <Copy />
+              Copy absolute path
             </button>
             <Show when={p.client.revealInFinder}>
               <button
