@@ -1210,6 +1210,9 @@ details.unknown-wire-card > pre {
 .duration.terminal-error {
   color: var(--error);
 }
+.duration.terminal-cancelled {
+  color: var(--mut);
+}
 .duration {
   font-size: calc(12px * var(--pt-font-scale, 1));
   color: var(--mut);
@@ -6777,19 +6780,19 @@ mark.diff-find-hit.diff-find-hit-current {
   margin-bottom: 4px;
 }
 .diff-viewer.is-stacked-sidebar .diff-toolbar {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
+  overflow-x: visible;
   padding: 2px 0 4px;
-  gap: 6px;
-}
-.diff-viewer.is-stacked-sidebar .diff-toolbar::-webkit-scrollbar {
-  display: none;
+  gap: 4px 6px;
 }
 .diff-viewer.is-stacked-sidebar .diff-toolbar-meta,
 .diff-viewer.is-stacked-sidebar .diff-toolbar-actions {
-  flex: none;
-  flex-wrap: nowrap;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.diff-viewer.is-stacked-sidebar .diff-options-btn-label {
+  display: none;
 }
 .diff-viewer.is-stacked-sidebar .diff-tool-btn kbd {
   display: none;
@@ -6799,6 +6802,7 @@ mark.diff-find-hit.diff-find-hit-current {
 }
 .diff-viewer.is-stacked-sidebar .diff-sidebar {
   width: 100%;
+  max-height: min(35%, 240px);
   border-right: 0;
   border-bottom: 1px solid var(--line);
 }
@@ -6811,11 +6815,25 @@ mark.diff-find-hit.diff-find-hit-current {
   flex: 1;
 }
 .diff-viewer.is-stacked-sidebar .diff-file-list {
-  max-height: 76px;
+  max-height: none;
   padding: 2px 6px;
 }
 .diff-viewer.is-stacked-sidebar .diff-main {
   padding: 4px 8px;
+}
+.diff-viewer.is-stacked-sidebar .diff-file-head {
+  gap: 4px;
+  padding-right: 6px;
+}
+.diff-viewer.is-stacked-sidebar .diff-file-head-toggle {
+  gap: 5px;
+  padding: 0 4px 0 6px;
+}
+.diff-viewer.is-stacked-sidebar .diff-file-head-actions {
+  gap: 4px;
+}
+.diff-viewer.is-stacked-sidebar [data-diff-open-file] span {
+  display: none;
 }
 .workbench[data-workbench-layout="full"] .diff-main {
   padding-bottom: 84px;
@@ -6990,7 +7008,29 @@ mark.diff-find-hit.diff-find-hit-current {
   color: var(--mut);
 }
 .diff-file-chevron svg.lucide { width: 14px; height: 14px; }
-.diff-file-path { flex: 1; min-width: 0; font-weight: 500; }
+.diff-file-path {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  overflow: hidden;
+  font-weight: 500;
+}
+.diff-dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mut);
+  font-weight: 400;
+}
+.diff-name {
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .diff-file-body { padding: 0; }
 .diff-binary-badge {
   flex: none;

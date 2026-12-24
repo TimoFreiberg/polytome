@@ -1821,7 +1821,7 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
   await failBtn.click();
 
   const cancelBtn = p.locator(
-    '[data-turn="t-cancel"] .duration.terminal-error',
+    '[data-turn="t-cancel"] .duration.terminal-cancelled',
   );
   await expect(cancelBtn).toContainText("Turn cancelled");
   await expect(p.getByText("Starting cancelled work")).toHaveCount(0);

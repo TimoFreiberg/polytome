@@ -2626,16 +2626,25 @@ function TurnView(p: {
                 </Show>
               </div>
               <div class="msg-meta operator-meta" data-ui-control>
-                <Show when={promptTimestamp()}>
-                  {(ts) => (
-                    <time
-                      class="msg-time"
-                      dateTime={ts().iso}
-                      title={ts().full}
-                    >
-                      {ts().rel}
-                    </time>
-                  )}
+                <CopyActionButton
+                  label="Copy prompt"
+                  kind="prompt"
+                  getText={() => q().text}
+                />
+                <Show when={p.rewind && p.t().rewind_target_id}>
+                  <button
+                    ref={rewindTriggerBtn}
+                    type="button"
+                    class="msg-action rewind"
+                    title="Rewind to this prompt"
+                    aria-label="Rewind to this prompt"
+                    onClick={() => {
+                      fail("");
+                      setAsk(true);
+                    }}
+                  >
+                    <RotateCcw />
+                  </button>
                 </Show>
                 <Show when={isLong()}>
                   <button
@@ -2657,25 +2666,16 @@ function TurnView(p: {
                     <span>{!isFolded() ? "Show less" : "Show full prompt"}</span>
                   </button>
                 </Show>
-                <CopyActionButton
-                  label="Copy prompt"
-                  kind="prompt"
-                  getText={() => q().text}
-                />
-                <Show when={p.rewind && p.t().rewind_target_id}>
-                  <button
-                    ref={rewindTriggerBtn}
-                    type="button"
-                    class="msg-action rewind"
-                    title="Rewind to this prompt"
-                    aria-label="Rewind to this prompt"
-                    onClick={() => {
-                      fail("");
-                      setAsk(true);
-                    }}
-                  >
-                    <RotateCcw />
-                  </button>
+                <Show when={promptTimestamp()}>
+                  {(ts) => (
+                    <time
+                      class="msg-time"
+                      dateTime={ts().iso}
+                      title={ts().full}
+                    >
+                      {ts().rel}
+                    </time>
+                  )}
                 </Show>
               </div>
             </div>
@@ -2737,7 +2737,8 @@ function TurnView(p: {
         class="duration"
         classList={{
           running: inProg(),
-          "terminal-error": failedOrCancelled(),
+          "terminal-error": state() === "failed",
+          "terminal-cancelled": state() === "cancelled",
         }}
         data-turn-activity-toggle
         disabled={!canToggleActivity()}

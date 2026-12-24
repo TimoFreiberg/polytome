@@ -41,6 +41,7 @@ import type {
   VcsDiffSpec,
 } from "./bridge-contract";
 import { RetainedDiffPreviewView, editKindBadge } from "./Transcript";
+import { displayDiffFilePath, splitDiffDisplayPath } from "./diffHelpers";
 import {
   resolveTurnScope,
   shouldClearTurnFilterForSpec,
@@ -963,14 +964,7 @@ function fileCounts(file: DiffFileEntry): {
 }
 
 function displayFilePath(file: DiffFileEntry): string {
-  if (
-    (file.status === "renamed" || file.status === "copied") &&
-    file.old_path &&
-    file.old_path !== file.path
-  ) {
-    return `${file.old_path} → ${file.path}`;
-  }
-  return file.path;
+  return displayDiffFilePath(file);
 }
 
 function isInNonNavigableContext(target: EventTarget | null): boolean {
@@ -5004,9 +4998,10 @@ export function DiffViewer(p: DocumentProps) {
                     <button
                       ref={optionsBtnEl}
                       type="button"
-                      class="diff-tool-btn"
+                      class="diff-tool-btn diff-options-btn"
                       classList={{ active: optionsOpen() }}
                       data-diff-options-btn
+                      aria-label="Changes options"
                       aria-haspopup="menu"
                       aria-expanded={optionsOpen()}
                       title="Diff display and review options"
@@ -5030,7 +5025,7 @@ export function DiffViewer(p: DocumentProps) {
                       }}
                     >
                       <SlidersHorizontal />
-                      <span>Changes options</span>
+                      <span class="diff-options-btn-label">Changes options</span>
                     </button>
                     <Show when={optionsOpen()}>
                       <Portal mount={optionsMenuMount()}>
@@ -5613,7 +5608,7 @@ export function DiffViewer(p: DocumentProps) {
                         const displayHunks = () => displayInfo()?.hunks ?? [];
                         const hiddenWsHunks = () =>
                           displayInfo()?.hiddenWhitespaceHunkCount ?? 0;
-                        const label = displayFilePath(f);
+                        const pathParts = splitDiffDisplayPath(f);
                         const collapsed = () => isFileCollapsed(f.path);
                         const viewed = () => isFileViewed(f.path);
                         const autoCollapsed = isAutoCollapsedFile(f.path);
@@ -5670,10 +5665,13 @@ export function DiffViewer(p: DocumentProps) {
                                   {meta.code}
                                 </span>
                                 <span
-                                  class="diff-file-path mono truncate"
-                                  title={label}
+                                  class="diff-file-path mono"
+                                  title={pathParts.full}
                                 >
-                                  {label}
+                                  <Show when={pathParts.dir}>
+                                    <span class="diff-dir">{pathParts.dir}</span>
+                                  </Show>
+                                  <span class="diff-name">{pathParts.name}</span>
                                 </span>
                                 <Show when={autoCollapsed}>
                                   <span

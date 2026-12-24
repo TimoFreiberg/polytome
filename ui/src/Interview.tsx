@@ -224,6 +224,7 @@ export function Interview(p: Props) {
   let scopeToggleEl: HTMLButtonElement | undefined;
   let answerTextarea: HTMLTextAreaElement | undefined;
   let feedbackTextarea: HTMLTextAreaElement | undefined;
+  let submittedWithFocus = false;
   function promptText() {
     return (
       data.proposed_summary ||
@@ -409,6 +410,10 @@ export function Interview(p: Props) {
   }
   async function submit(value: unknown) {
     if (pending()) return;
+    const active = document.activeElement;
+    if (rootEl && active instanceof Node && rootEl.contains(active)) {
+      submittedWithFocus = true;
+    }
     setScopeOpen(false);
     wait(true);
     try {
@@ -416,6 +421,7 @@ export function Interview(p: Props) {
       clearInterviewDraft(p.session, p.request.id);
       p.saveDraft?.(null);
     } catch (e) {
+      submittedWithFocus = false;
       wait(false);
       fail(String(e));
     }
@@ -734,6 +740,44 @@ export function Interview(p: Props) {
       window.removeEventListener("keydown", keypress);
       chatEl?.removeEventListener("mousedown", onChatMouseDown);
       flushPendingDraftWrites();
+      const active = document.activeElement;
+      const stillFocusedInPrompt = Boolean(
+        rootEl && active instanceof Node && rootEl.contains(active),
+      );
+      const focusDroppedToBody =
+        !active ||
+        active === document.body ||
+        active === document.documentElement;
+      if (stillFocusedInPrompt || (submittedWithFocus && focusDroppedToBody)) {
+        const targetChat = chatEl;
+        requestAnimationFrame(() => {
+          const curActive = document.activeElement;
+          if (
+            curActive &&
+            curActive !== document.body &&
+            curActive !== document.documentElement
+          ) {
+            return;
+          }
+          const comp =
+            targetChat?.querySelector<HTMLElement>(
+              "[data-composer], [data-composer-input], .compose-input",
+            ) ??
+            document.querySelector<HTMLElement>(
+              "[data-composer], [data-composer-input], .compose-input",
+            );
+          if (!comp || comp.closest("[hidden]")) return;
+          comp.focus();
+          const sel = getSelection();
+          if (sel && (!sel.rangeCount || !comp.contains(sel.anchorNode))) {
+            const r = document.createRange();
+            r.selectNodeContents(comp);
+            r.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(r);
+          }
+        });
+      }
     });
   });
 

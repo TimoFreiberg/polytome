@@ -660,6 +660,18 @@ export function Workbench(p: {
     targetIds: string[],
     preferredActiveId?: string,
   ): boolean {
+    const activeBeforeClose = document.activeElement;
+    const closedTerminal = targetIds.some(
+      (id) =>
+        id === TERMINAL_PANE.id ||
+        tabs().some((t) => t.id === id && t.kind === "terminal"),
+    );
+    const focusWasInSidebar = Boolean(
+      activeBeforeClose instanceof Node &&
+        workbenchEl
+          ?.querySelector("[data-right-sidebar]")
+          ?.contains(activeBeforeClose),
+    );
     const next = closeWorkbenchTabs({
       tabs: tabs(),
       closedTabs: closedTabs(),
@@ -687,6 +699,18 @@ export function Workbench(p: {
       setPendingCloseTab(null);
     }
     flushPersistNow();
+    const sidebarClosed = next.tabs.length === 0 || next.layout === "hidden";
+    const activeAfterClose = document.activeElement;
+    const focusDroppedToBody =
+      !activeAfterClose ||
+      activeAfterClose === document.body ||
+      activeAfterClose === document.documentElement;
+    if (
+      (sidebarClosed && (focusWasInSidebar || closedTerminal || focusDroppedToBody)) ||
+      (closedTerminal && (focusWasInSidebar || focusDroppedToBody))
+    ) {
+      focusChatComposer();
+    }
     return true;
   }
 
@@ -926,6 +950,7 @@ export function Workbench(p: {
         lastOpenLayout = layout() === "full" ? "full" : "split";
       }
       applyLayout("hidden");
+      focusChatComposer();
       return;
     }
     openPane(TERMINAL_PANE, { pin: true });
@@ -1131,7 +1156,9 @@ export function Workbench(p: {
 
   function focusChatComposer() {
     requestAnimationFrame(() => {
-      const comp = mainEl?.querySelector<HTMLElement>("[data-composer]");
+      const comp = mainEl?.querySelector<HTMLElement>(
+        "[data-composer], [data-composer-input], .compose-input",
+      );
       if (!comp) return;
       comp.focus();
       const sel = getSelection();
@@ -1141,6 +1168,29 @@ export function Workbench(p: {
         r.collapse(false);
         sel.removeAllRanges();
         sel.addRange(r);
+      }
+    });
+  }
+
+  function focusSidebarTarget(selector: string, fallbackSelector?: string) {
+    const tryFocus = () => {
+      const sidebar =
+        workbenchEl?.querySelector<HTMLElement>("[data-right-sidebar]");
+      if (!sidebar) return false;
+      const target =
+        sidebar.querySelector<HTMLElement>(selector) ??
+        (fallbackSelector
+          ? sidebar.querySelector<HTMLElement>(fallbackSelector)
+          : null);
+      if (!target) return false;
+      target.focus({ preventScroll: true });
+      return document.activeElement === target;
+    };
+    requestAnimationFrame(() => {
+      if (!tryFocus()) {
+        requestAnimationFrame(() => {
+          tryFocus();
+        });
       }
     });
   }
@@ -1235,8 +1285,16 @@ export function Workbench(p: {
         if (a === "toggleDrawer") toggleSidebar();
         else if (a === "newTab") openLauncher();
         else if (a === "toggleTerminal") toggleTerminal();
-        else if (a === "openFiles") openPane(FILES_PANE, { pin: true });
-        else if (a === "openReview") openDiff({ pin: true });
+        else if (a === "openFiles") {
+          openPane(FILES_PANE, { pin: true });
+          focusSidebarTarget(
+            "[data-files-pane] [data-ft-filter]",
+            "[data-files-pane] [data-file-tree]",
+          );
+        } else if (a === "openReview") {
+          openDiff({ pin: true });
+          focusSidebarTarget("[data-diff-viewer]");
+        }
         else if (a === "mcpMenu") openPane(SESSION_INFO_PANE, { pin: true });
         else if (a === "overview") toggleOverview();
         else if (a === "zoom") toggleZoom();
