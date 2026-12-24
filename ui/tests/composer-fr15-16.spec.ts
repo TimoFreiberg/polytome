@@ -262,14 +262,19 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const projectBtn = page.locator("[data-composer-project]");
     await expect(projectBtn).toBeVisible();
     await expect(compose.locator('[data-popup-trigger="permissions"]')).toHaveCount(0);
-    const draftPositions = {
-      attach: (await attachBtn.boundingBox())!.x,
-      facet: (await facetBtn.boundingBox())!.x,
-      model: (await modelBtn.boundingBox())!.x,
+    const draftBoxes = {
+      attach: (await attachBtn.boundingBox())!,
+      facet: (await facetBtn.boundingBox())!,
+      model: (await modelBtn.boundingBox())!,
     };
-    expect(Math.abs(draftPositions.attach - activePositions.attach)).toBeLessThanOrEqual(1);
-    expect(Math.abs(draftPositions.facet - activePositions.facet)).toBeLessThanOrEqual(1);
-    expect(Math.abs(draftPositions.model - activePositions.model)).toBeLessThanOrEqual(1);
+    expect(Math.abs(draftBoxes.attach.x - activePositions.attach)).toBeLessThanOrEqual(1);
+    expect(Math.abs(draftBoxes.facet.x - activePositions.facet)).toBeLessThanOrEqual(1);
+    expect(draftBoxes.model.x).toBeGreaterThanOrEqual(
+      draftBoxes.facet.x + draftBoxes.facet.width - 1,
+    );
+    expect(
+      draftBoxes.model.x - (draftBoxes.facet.x + draftBoxes.facet.width),
+    ).toBeLessThan(24);
     const projectBox = (await projectBtn.boundingBox())!;
     const composeBox = (await compose.boundingBox())!;
     expect(projectBox.y + projectBox.height).toBeLessThanOrEqual(composeBox.y + 2);
@@ -599,6 +604,44 @@ test.describe("FR #15 & FR #16: Unified composer card, model/effort flyout, and 
     const effBox = (await activeStrip.boundingBox())!;
     expect(effBox.x).toBeGreaterThanOrEqual(popBox.x);
     expect(effBox.x + effBox.width).toBeLessThanOrEqual(popBox.x + popBox.width + 1);
+  });
+
+  test("keyboard ArrowDown from an inactive model's effort segment keeps focus on the next model row and Enter commits", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { rpcCalls } = await setupComposerMock(page);
+    await page.goto("/?pt_token=test");
+
+    const modelBtn = page.locator('[data-popup-trigger="model"]');
+    await modelBtn.click();
+    const modelPop = page.locator('[data-session-popup="model"]');
+    await expect(modelPop).toBeVisible();
+
+    // Active model is anthropic/claude-4 (idx 0). ArrowDown to inactive openai/gpt-5.4 (idx 1),
+    // ArrowRight onto its effort segment ("high"), ArrowDown to google/gemini-flash (idx 2), Enter to commit.
+    await page.keyboard.press("ArrowDown");
+    const gptStrip = modelPop.locator(
+      '[data-model-locator="openai/gpt-5.4"] [data-effort-strip]',
+    );
+    await expect(gptStrip).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(gptStrip.locator('[data-effort-option="high"]')).toBeFocused();
+
+    await page.keyboard.press("ArrowDown");
+    await expect(
+      modelPop.locator(
+        '[data-model-locator="google/gemini-flash"] .model-row-main',
+      ),
+    ).toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await expect(modelPop).toHaveCount(0);
+    const setModelCall = rpcCalls.filter((c) => c.type === "set_model").at(-1);
+    expect(setModelCall?.model).toBe("google/gemini-flash");
   });
 
   test("effort strip renders inline on the same row as the targeted model, cache-pill is non-interactive, and MCP rows show status dots", async ({

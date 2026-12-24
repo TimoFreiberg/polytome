@@ -32,6 +32,9 @@ export type SessionPopupKind =
   | "goal"
   | "context";
 
+const FACET_CONTEXT_WARNING =
+  "Sending a prompt after changing the facet resets conversation context.";
+
 const PERMISSION_MODES = [
   { id: "standard", label: "Standard", desc: "Prompt for each permission" },
   { id: "bypass", label: "Bypass", desc: "Auto-approve all permissions" },
@@ -276,6 +279,7 @@ export function SessionFooter(p: {
     top: number;
     left: number;
   } | null>(null);
+  const [facetHelpOpen, setFacetHelpOpen] = createSignal(false);
   const modelHover = createPointerHoverGuard();
   const [kbdIdx, setKbdIdx] = createSignal(0);
   const [goalDraft, setGoalDraft] = createSignal("");
@@ -419,6 +423,7 @@ export function SessionFooter(p: {
   createEffect(() => {
     if (popup() !== "facet") {
       setHoveredFacet(null);
+      setFacetHelpOpen(false);
     }
     if (popup() === "permissions" && isDraft()) {
       setPopup("");
@@ -499,6 +504,7 @@ export function SessionFooter(p: {
     setPopupSeq(popupInstanceSeq);
     disarmContext();
     setHoveredFacet(null);
+    setFacetHelpOpen(false);
     setErr(null);
     if (!next) {
       setPopup("");
@@ -585,7 +591,7 @@ export function SessionFooter(p: {
         targetEl === document.documentElement;
       if (focusOnDocument && targetOnDocument) {
         if (e.key === "Escape") return true;
-        if (popEl.querySelector("[data-kbd-focus]")) return true;
+        if (popEl.querySelector("[data-kbd-focus], .kbd-active")) return true;
       }
       return false;
     };
@@ -620,7 +626,11 @@ export function SessionFooter(p: {
           return;
         }
         if (e.key === "Tab") {
-          const items = getPopupControls(popEl, ".pop-item:not([disabled])");
+          const tabSelector =
+            kind === "facet"
+              ? "button:not([disabled])"
+              : ".pop-item:not([disabled])";
+          const items = getPopupControls(popEl, tabSelector);
           if (items.length === 0) {
             const trigger = rootEl?.querySelector<HTMLElement>(
               `[data-popup-trigger="${kind}"]`,
@@ -631,16 +641,20 @@ export function SessionFooter(p: {
           }
           e.preventDefault();
           e.stopPropagation();
-          cyclePopupFocus(
-            popEl,
-            e.shiftKey ? -1 : 1,
-            ".pop-item:not([disabled])",
-          );
+          cyclePopupFocus(popEl, e.shiftKey ? -1 : 1, tabSelector);
           return;
         }
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           e.stopPropagation();
+          if (
+            document.activeElement instanceof HTMLButtonElement &&
+            popEl.contains(document.activeElement) &&
+            document.activeElement.hasAttribute("data-facet-help")
+          ) {
+            document.activeElement.click();
+            return;
+          }
           const items = getPopupControls(
             popEl,
             ".pop-item:not([disabled])",
@@ -651,7 +665,8 @@ export function SessionFooter(p: {
             ) ??
             items[kbdIdx()] ??
             (document.activeElement instanceof HTMLButtonElement &&
-            popEl.contains(document.activeElement)
+            popEl.contains(document.activeElement) &&
+            document.activeElement.classList.contains("pop-item")
               ? document.activeElement
               : (popEl.querySelector<HTMLButtonElement>(
                   ".pop-item.chosen:not([disabled])",
@@ -682,6 +697,10 @@ export function SessionFooter(p: {
           if (!list.length) return;
           e.preventDefault();
           e.stopPropagation();
+          const wasOnModelControl =
+            document.activeElement instanceof HTMLButtonElement &&
+            (document.activeElement.classList.contains("model-row-main") ||
+              focusedEffortIdx >= 0);
           const next = (activeModelIdx() + delta + list.length) % list.length;
           modelHover.reset();
           setActiveModelIdx(next);
@@ -690,11 +709,7 @@ export function SessionFooter(p: {
             `[data-model-idx="${next}"]`,
           );
           row?.scrollIntoView({ block: "nearest" });
-          if (
-            document.activeElement instanceof HTMLButtonElement &&
-            (document.activeElement.classList.contains("model-row-main") ||
-              focusedEffortIdx >= 0)
-          ) {
+          if (wasOnModelControl) {
             row?.querySelector<HTMLButtonElement>(".model-row-main")?.focus();
           }
           return;
@@ -828,12 +843,8 @@ export function SessionFooter(p: {
       }
     }
   };
-  const resolvedFacet = createMemo(
-    () => (h().active_facet || "").trim() || c().facets[0]?.name || "",
-  );
-  const resolvedModel = createMemo(
-    () => (h().active_model || "").trim() || c().models[0]?.locator || "",
-  );
+  const resolvedFacet = createMemo(() => (h().active_facet || "").trim());
+  const resolvedModel = createMemo(() => (h().active_model || "").trim());
   const isModelActive = (m: CatalogModelEntry) => {
     const cur = resolvedModel();
     if (!cur) return false;
@@ -959,6 +970,7 @@ export function SessionFooter(p: {
           class="foot-pop left"
           role="dialog"
           aria-label="Switch facet"
+          aria-describedby={`${popupId}-facet-warning`}
           data-session-popup="facet"
           id={`${popupId}-facet`}
         >
@@ -967,13 +979,29 @@ export function SessionFooter(p: {
             <button
               type="button"
               class="pop-help-btn"
+              classList={{ active: facetHelpOpen() }}
               data-facet-help
               aria-label="Facet context reset info"
-              title="Sending a prompt after changing the facet resets conversation context."
+              aria-expanded={facetHelpOpen()}
+              aria-controls={`${popupId}-facet-warning`}
+              title={FACET_CONTEXT_WARNING}
+              onClick={() => setFacetHelpOpen((v) => !v)}
             >
               ?
             </button>
           </div>
+          <div
+            id={`${popupId}-facet-warning`}
+            class={facetHelpOpen() ? "pop-help-banner" : "sr-only"}
+            data-facet-help-text
+          >
+            {FACET_CONTEXT_WARNING}
+          </div>
+          <Show when={isDraft() && !resolvedFacet() && c().facets.length > 0}>
+            <div class="muted pop-inherit-note" data-draft-inherit-note="facet">
+              Inherits project settings until selected.
+            </div>
+          </Show>
           <For
             each={c().facets}
             fallback={
@@ -984,47 +1012,65 @@ export function SessionFooter(p: {
               </div>
             }
           >
-            {(f) => (
-              <button
-                type="button"
-                class="pop-item"
-                classList={{ chosen: f.name === resolvedFacet() }}
-                data-facet-item={f.name}
-                disabled={off()}
-                onMouseEnter={(e) =>
-                  showFacetDesc(f.name, f.description, e.currentTarget)
-                }
-                onMouseLeave={() =>
-                  setHoveredFacet((cur) => (cur?.name === f.name ? null : cur))
-                }
-                onFocus={(e) =>
-                  showFacetDesc(f.name, f.description, e.currentTarget)
-                }
-                onBlur={() =>
-                  setHoveredFacet((cur) => (cur?.name === f.name ? null : cur))
-                }
-                onClick={() => {
-                  if (f.name === resolvedFacet()) {
-                    openPopup("", true);
-                    return;
-                  }
-                  void run(
-                    "facet",
-                    {
-                      type: "set_facet",
-                      session_key: key(),
-                      facet: f.name,
-                    },
-                    true,
-                  );
-                }}
-              >
-                <span class="fill truncate">{f.name}</span>
-                <Show when={f.name === resolvedFacet()}>
-                  <Check />
-                </Show>
-              </button>
-            )}
+            {(f, idx) => {
+              const descId = () =>
+                f.description ? `${popupId}-facet-desc-${idx()}` : undefined;
+              return (
+                <>
+                  <button
+                    type="button"
+                    class="pop-item"
+                    classList={{ chosen: f.name === resolvedFacet() }}
+                    data-facet-item={f.name}
+                    aria-describedby={descId()}
+                    disabled={off()}
+                    onMouseEnter={(e) =>
+                      showFacetDesc(f.name, f.description, e.currentTarget)
+                    }
+                    onMouseLeave={() =>
+                      setHoveredFacet((cur) =>
+                        cur?.name === f.name ? null : cur,
+                      )
+                    }
+                    onFocus={(e) =>
+                      showFacetDesc(f.name, f.description, e.currentTarget)
+                    }
+                    onBlur={() =>
+                      setHoveredFacet((cur) =>
+                        cur?.name === f.name ? null : cur,
+                      )
+                    }
+                    onClick={() => {
+                      if (!isDraft() && f.name === resolvedFacet()) {
+                        openPopup("", true);
+                        return;
+                      }
+                      void run(
+                        "facet",
+                        {
+                          type: "set_facet",
+                          session_key: key(),
+                          facet: f.name,
+                        },
+                        true,
+                      );
+                    }}
+                  >
+                    <span class="fill truncate">{f.name}</span>
+                    <Show when={f.name === resolvedFacet()}>
+                      <Check />
+                    </Show>
+                  </button>
+                  <Show when={f.description}>
+                    {(desc) => (
+                      <span class="sr-only" id={descId()}>
+                        {desc()}
+                      </span>
+                    )}
+                  </Show>
+                </>
+              );
+            }}
           </For>
           <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
         </div>
@@ -1033,7 +1079,7 @@ export function SessionFooter(p: {
             <Portal mount={widePopMount()}>
               <div
                 class="facet-desc-card"
-                role="tooltip"
+                aria-hidden="true"
                 data-facet-desc-card={info().name}
                 style={{
                   top: `${info().top}px`,
@@ -1090,6 +1136,14 @@ export function SessionFooter(p: {
                 setActiveEffortIdx(null);
               }}
             />
+            <Show when={isDraft() && !resolvedModel() && c().models.length > 0}>
+              <div
+                class="muted pop-inherit-note"
+                data-draft-inherit-note="model"
+              >
+                Inherits project settings until selected.
+              </div>
+            </Show>
             <div class="pop-list scroll">
               <For
                 each={filteredModels()}
@@ -1525,7 +1579,13 @@ export function SessionFooter(p: {
           aria-haspopup="dialog"
           aria-expanded={popup() === "facet"}
           aria-controls={`${popupId}-facet`}
-          aria-label={`Facet: ${resolvedFacet() || "Facet"}`}
+          aria-label={
+            resolvedFacet()
+              ? `Facet: ${resolvedFacet()}`
+              : isDraft()
+                ? "Facet: inherits project settings"
+                : "Facet"
+          }
           title={shortcutTitle("Switch facet", pretty(binding("facetMenu")))}
           onClick={() => togglePopup("facet")}
         >
@@ -1543,7 +1603,13 @@ export function SessionFooter(p: {
           aria-haspopup="dialog"
           aria-expanded={popup() === "model"}
           aria-controls={`${popupId}-model`}
-          aria-label={`Model: ${resolvedModel() || "Model"}${resolvedEffort() ? ", " + resolvedEffort() : ""}`}
+          aria-label={
+            resolvedModel()
+              ? `Model: ${resolvedModel()}${resolvedEffort() ? ", " + resolvedEffort() : ""}`
+              : isDraft()
+                ? "Model: inherits project settings"
+                : "Model"
+          }
           title={shortcutTitle(
             "Switch model & effort",
             pretty(binding("modelMenu")),

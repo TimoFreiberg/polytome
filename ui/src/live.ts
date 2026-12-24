@@ -890,14 +890,6 @@ export async function live(): Promise<Live> {
   const [projectCatalogs, setProjectCatalogs] = createStore<
     Record<string, SessionViewSnapshot["catalog"]>
   >({});
-  type ProjectDefaultSettings = {
-    facet?: string;
-    model?: string;
-    reasoningEffort?: string | null;
-  };
-  const [projectDefaults, setProjectDefaults] = createStore<
-    Record<string, ProjectDefaultSettings>
-  >({});
 
   function resolveSessionHostAndPath(
     sessionKey: string,
@@ -955,64 +947,6 @@ export async function live(): Promise<Live> {
       key,
       reconcile(cloneJsonValue(catalog), { key: null, merge: true }),
     );
-    if (snapshot?.header) {
-      cacheProjectDefaults(sessionKey, snapshot.header, snapshot);
-    }
-  }
-
-  function cacheProjectDefaults(
-    sessionKey: string,
-    header: SessionViewSnapshot["header"] | undefined,
-    snapshot?: SessionViewSnapshot,
-  ) {
-    if (!header) return;
-    if (isStoppedSnapshot(snapshot)) return;
-    if (
-      !snapshot &&
-      rows.sessions.find((s) => s.session_key === sessionKey)?.lifecycle ===
-        "stopped"
-    ) {
-      return;
-    }
-    const target = resolveSessionHostAndPath(sessionKey, snapshot);
-    if (!target) return;
-    const key = projectCatalogKey(target.hostId, target.projectPath);
-    if (!key) return;
-    const facet = (header.active_facet || "").trim();
-    const model = (header.active_model || "").trim();
-    const reasoningEffort = header.reasoning_effort ?? null;
-    if (!facet && !model && reasoningEffort == null) return;
-    setProjectDefaults(key, {
-      ...(facet ? { facet } : {}),
-      ...(model ? { model } : {}),
-      reasoningEffort,
-    });
-  }
-
-  function findProjectDefaults(
-    hostId: string,
-    projectPath: string,
-  ): ProjectDefaultSettings | undefined {
-    const key = projectCatalogKey(hostId, projectPath);
-    if (!key) return undefined;
-    const cached = projectDefaults[key];
-    if (cached) return cached;
-    const canonical = canonicalProjectPath(projectPath);
-    const matching = rows.sessions.find(
-      (s) =>
-        s.host_id === hostId &&
-        canonicalProjectPath(s.project_path) === canonical &&
-        s.lifecycle !== "stopped" &&
-        !!views[s.session_key]?.header &&
-        !isStoppedSnapshot(views[s.session_key]),
-    );
-    const h = matching ? views[matching.session_key]?.header : undefined;
-    if (!h) return undefined;
-    return {
-      facet: (h.active_facet || "").trim() || undefined,
-      model: (h.active_model || "").trim() || undefined,
-      reasoningEffort: h.reasoning_effort ?? null,
-    };
   }
 
   function findProjectCatalog(
@@ -2680,41 +2614,16 @@ export async function live(): Promise<Live> {
   }
   function draftView(d: RuntimeDraftSession): SessionViewSnapshot {
     const cachedCatalog = findProjectCatalog(d.hostId, d.projectPath);
-    const cachedDefaults = findProjectDefaults(d.hostId, d.projectPath);
-    const defaultFacet =
-      cachedDefaults?.facet &&
-      (!cachedCatalog?.facets.length ||
-        cachedCatalog.facets.some((f) => f.name === cachedDefaults.facet))
-        ? cachedDefaults.facet
-        : cachedCatalog?.facets[0]?.name || "";
-    const defaultModel =
-      cachedDefaults?.model &&
-      (!cachedCatalog?.models.length ||
-        cachedCatalog.models.some((m) =>
-          modelMatchesLocator(m, cachedDefaults.model!),
-        ))
-        ? cachedDefaults.model
-        : cachedCatalog?.models[0]?.locator || "";
-    const resolvedFacet = d.explicitFacet || defaultFacet;
-    const resolvedModel = d.explicitModel || defaultModel;
+    const resolvedFacet = d.explicitFacet || "";
+    const resolvedModel = d.explicitModel || "";
     const matchedModel = resolvedModel
       ? cachedCatalog?.models.find((m) => modelMatchesLocator(m, resolvedModel))
       : undefined;
-    let resolvedEffort: string | null = null;
-    if (d.explicitEffort) {
-      resolvedEffort = d.explicitEffort;
-    } else if (d.explicitModel) {
-      resolvedEffort = matchedModel?.default_reasoning ?? null;
-    } else if (
-      cachedDefaults?.reasoningEffort &&
-      (!matchedModel ||
-        !matchedModel.reasoning_efforts?.length ||
-        matchedModel.reasoning_efforts.includes(cachedDefaults.reasoningEffort))
-    ) {
-      resolvedEffort = cachedDefaults.reasoningEffort;
-    } else {
-      resolvedEffort = matchedModel?.default_reasoning ?? null;
-    }
+    const resolvedEffort = d.explicitEffort
+      ? d.explicitEffort
+      : d.explicitModel
+        ? (matchedModel?.default_reasoning ?? null)
+        : null;
     return {
       session_key: d.id,
       daemon_epoch: "draft",

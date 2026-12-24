@@ -4283,10 +4283,23 @@ article img {
   flex-shrink: 0;
 }
 .pop-help-btn:hover,
-.pop-help-btn:focus-visible {
+.pop-help-btn:focus-visible,
+.pop-help-btn.active {
   color: var(--fg);
   border-color: var(--line-focus);
   background: var(--active);
+}
+.pop-help-banner {
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background: var(--active);
+  color: var(--mut);
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  line-height: 1.35;
+}
+.pop-inherit-note {
+  padding: 2px 6px 4px;
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
 }
 .facet-desc-card {
   position: fixed;

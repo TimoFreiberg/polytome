@@ -149,6 +149,18 @@ async function setupHarness(
         case "set_permission_monitor":
           headerState.permission_monitor = req.mode;
           return reply({ applied: true });
+        case "create_session":
+          return reply({
+            session: makeSession("created-draft", "Created Draft", {
+              project_path: req.project_path ?? "/tmp/polytome",
+              project_name: "polytome",
+            }),
+          });
+        case "send_prompt":
+          return reply({
+            client_draft_id: req.client_draft_id,
+            disposition: "accepted",
+          });
         case "read_vfs":
           return reply({ content: "default.yaml" });
         default:
@@ -269,19 +281,20 @@ test("unbound shortcuts omit trailing () in Controls tooltips and .session-unsno
   await expect(customTooltip).toContainText(/unsnooze/i);
 });
 
-test("draft popups pre-select project defaults, omit permissions button, and expose facet help and description cards", async ({
+test("draft popups inherit project settings without guessing, expose accessible facet warning/descriptions, and send explicit selections on launch", async ({
   page,
 }) => {
   const { rpcCalls } = await setupHarness(page);
   await page.getByRole("button", { name: "New session in polytome" }).click();
-  const facet = page.getByRole("button", { name: "Facet: execute" });
+  const facet = page.getByRole("button", {
+    name: "Facet: inherits project settings",
+  });
   const model = page.getByRole("button", {
-    name: "Model: anthropic/claude-4, medium",
+    name: "Model: inherits project settings",
   });
   const context = page.getByRole("button", { name: "Context window" });
-  await expect(facet).toHaveText("execute");
-  await expect(model).toContainText("anthropic/claude-4");
-  await expect(model).toContainText("medium");
+  await expect(facet).toHaveText("Facet");
+  await expect(model).toContainText("Model");
   // Permission mode button is omitted in draft view; cache pill is hidden when cache state is unknown.
   await expect(page.locator('[data-popup-trigger="permissions"]')).toHaveCount(0);
   await expect(page.locator("[data-cache-status]")).toHaveCount(0);
@@ -313,16 +326,43 @@ test("draft popups pre-select project defaults, omit permissions button, and exp
     await expect(trigger).toHaveAttribute("aria-controls", id!);
   }
 
-  // Facet popup: no "Project default", compact "?" help tooltip, single-line rows, and floating description on hover/focus.
+  // Facet popup: no "Project default" list item, no guessed checked row, accessible warning & descriptions, keyboard-reachable "?" help.
   await facet.click();
   const facetPop = page.locator('[data-session-popup="facet"]');
   await expect(facetPop).not.toContainText("Project default");
   await expect(facetPop).not.toContainText("Resets context on next prompt");
   await expect(facetPop.locator(".pop-item")).toHaveCount(2);
-  await expect(facetPop.locator('[data-facet-item="plan"]')).toHaveText("plan");
+  await expect(facetPop.locator(".pop-item.chosen")).toHaveCount(0);
+  await expect(facetPop.locator('[data-draft-inherit-note="facet"]')).toBeVisible();
+  await expect(facetPop).toHaveAttribute("aria-describedby", /.+/);
+  await expect(facetPop).toHaveAccessibleDescription(
+    /Sending a prompt after changing the facet resets conversation context\./,
+  );
 
+  const executeItem = facetPop.locator('[data-facet-item="execute"]');
+  const planItem = facetPop.locator('[data-facet-item="plan"]');
+  await expect(planItem).toHaveText("plan");
+  await expect(executeItem).toHaveAttribute("aria-describedby", /.+/);
+  await expect(executeItem).toHaveAccessibleDescription("Execute changes");
+  await expect(planItem).toHaveAttribute("aria-describedby", /.+/);
+  await expect(planItem).toHaveAccessibleDescription("Plan only");
+
+  // "?" help button is keyboard-reachable via Tab and operable via Enter/Space without closing dialog or selecting a facet.
   const helpBtn = facetPop.locator("[data-facet-help]");
   await expect(helpBtn).toBeVisible();
+  await expect(helpBtn).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Shift+Tab");
+  await expect(helpBtn).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(helpBtn).toHaveAttribute("aria-expanded", "true");
+  await expect(facetPop.locator("[data-facet-help-text]")).toHaveClass(
+    /pop-help-banner/,
+  );
+  await expect(facetPop).toBeVisible();
+  await page.keyboard.press("Space");
+  await expect(helpBtn).toHaveAttribute("aria-expanded", "false");
+  await expect(facetPop).toBeVisible();
+
   await helpBtn.hover();
   const helpTooltip = page.locator("[data-pt-tooltip]");
   await expect(helpTooltip).toBeVisible({ timeout: 2_000 });
@@ -331,7 +371,6 @@ test("draft popups pre-select project defaults, omit permissions button, and exp
   );
 
   // Hovering "plan" reveals its description in a floating card without changing row height.
-  const planItem = facetPop.locator('[data-facet-item="plan"]');
   const beforeBox = (await planItem.boundingBox())!;
   await planItem.hover();
   const descCard = page.locator('[data-facet-desc-card="plan"]');
@@ -343,16 +382,32 @@ test("draft popups pre-select project defaults, omit permissions button, and exp
   await planItem.click();
   await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
 
-  // Model popup: no "Project default", no "default" effort option, inline effort strip works.
+  // Model popup: no "Project default", no guessed checked row, no "default" effort option, inline effort strip works.
   await model.click();
   const modelPop = page.locator('[data-session-popup="model"]');
   await expect(modelPop).not.toContainText("Project default");
+  await expect(modelPop.locator(".model-row.chosen")).toHaveCount(0);
+  await expect(modelPop.locator('[data-draft-inherit-note="model"]')).toBeVisible();
   await expect(modelPop.locator('[data-effort-option="default"]')).toHaveCount(0);
   await expect(modelPop.locator("[data-model-idx] .model-row-main")).toBeEnabled();
   await modelPop.locator('[data-effort-option="high"]').click();
   await expect(
     page.locator('[data-popup-trigger="model"]'),
   ).toHaveAccessibleName(/claude-4, high/);
+
+  // Sending the first prompt includes the explicitly selected facet, model, and effort in create_session.
+  const composer = page.locator("[data-composer]");
+  await composer.click();
+  await composer.fill("Launch with explicit plan and high effort");
+  await composer.press("Enter");
+  await expect
+    .poll(() => rpcCalls.find((r) => r.type === "create_session"))
+    .toBeTruthy();
+  const createReq = rpcCalls.find((r) => r.type === "create_session")!;
+  expect(createReq.facet).toBe("plan");
+  expect(createReq.model).toBe("anthropic/claude-4");
+  expect(createReq.reasoning_effort).toBe("high");
+
   expect(
     rpcCalls.filter((r) =>
       ["set_permission_monitor", "compact_context", "clear_context"].includes(

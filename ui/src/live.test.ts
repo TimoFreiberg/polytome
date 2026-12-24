@@ -763,14 +763,14 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       });
 
       const dv = client.view(draftId);
-      // Catalog is cached for exact (local, /work/proj-a): draftView pre-selects the project's
-      // resolved defaults for display, while launchDraft still omits unset explicit settings.
+      // Catalog is cached for exact (local, /work/proj-a), while untouched draftView keeps
+      // model/facet/effort unset (inheriting project settings) instead of guessing from a sibling session.
       expect(dv?.catalog.models.map((m) => m.locator)).toEqual([
         "anthropic/claude-opus-4-6",
       ]);
-      expect(dv?.header.active_model).toBe("anthropic/claude-opus-4-6");
-      expect(dv?.header.active_facet).toBe("plan");
-      expect(dv?.header.reasoning_effort).toBe("high");
+      expect(dv?.header.active_model).toBe("");
+      expect(dv?.header.active_facet).toBe("");
+      expect(dv?.header.reasoning_effort).toBeNull();
 
       rpcCallMock.mockClear();
       await client.launchDraft(draftId, {
@@ -1074,12 +1074,12 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
         }),
       ).toBe(true);
 
-      // Draft content preserved; model kept; unsupported effort & facet cleared (display falls back to project B's default facet).
+      // Draft content preserved; model kept; unsupported effort & facet cleared (inheriting project B settings).
       expect(getPromptDraft(draftId)?.parts).toEqual(["Keep this draft text"]);
       const viewInB = client.view(draftId);
       expect(viewInB?.header.active_model).toBe("anthropic/claude-opus-4-6");
       expect(viewInB?.header.reasoning_effort).toBeNull();
-      expect(viewInB?.header.active_facet).toBe("execute");
+      expect(viewInB?.header.active_facet).toBe("");
       const persistedInB = getStoredDraftSessions().find((d) => d.id === draftId);
       expect(persistedInB?.explicitFacet).toBeUndefined();
       expect(persistedInB?.explicitEffort).toBeUndefined();
@@ -1125,7 +1125,7 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
         projectName: "b",
       });
       const viewInBAgain = client.view(draftId);
-      expect(viewInBAgain?.header.active_model).toBe("anthropic/claude-opus-4-6");
+      expect(viewInBAgain?.header.active_model).toBe("");
       expect(viewInBAgain?.header.reasoning_effort).toBeNull();
       expect(viewInBAgain?.header.active_facet).toBe("plan");
       expect(
@@ -1137,14 +1137,14 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
     }
   });
 
-  it("draftView resolves default facet, model, and default_reasoning reactively when project catalog arrives asynchronously", async () => {
+  it("draftView does not guess defaults from sibling sessions or catalog order, resolves model default_reasoning reactively, and sends explicit selections on launch", async () => {
     const sessA = makeSessionSummary("local:s-async", "local", "/work/async", "async");
     const snapA = makeSnapshot("local:s-async", {
       cwd: "/work/async",
       project_cwd: "/work/async",
-      active_model: "",
-      active_facet: "",
-      reasoning_effort: null,
+      active_model: "openai/gpt-5.4",
+      active_facet: "plan",
+      reasoning_effort: "high",
     });
     snapA.catalog = {
       ...snapA.catalog,
@@ -1159,9 +1159,16 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
           reasoning_efforts: ["low", "medium", "high"],
           default_reasoning: "medium",
         },
+        {
+          locator: "openai/gpt-5.4",
+          provider: "openai",
+          reasoning_efforts: ["low", "medium", "high"],
+          default_reasoning: "high",
+        },
       ],
     };
 
+    const createCalls: Array<Record<string, unknown>> = [];
     rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
       if (req.type === "get_bootstrap") {
         return {
@@ -1183,6 +1190,20 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       if (req.type === "subscribe_session") {
         return snapA;
       }
+      if (req.type === "create_session") {
+        createCalls.push(req);
+        return {
+          session: makeSessionSummary(
+            `local:created-${createCalls.length}`,
+            "local",
+            "/work/async",
+            "async",
+          ),
+        };
+      }
+      if (req.type === "send_prompt") {
+        return { client_draft_id: req.client_draft_id, disposition: "accepted" };
+      }
       return { ok: true };
     });
 
@@ -1199,15 +1220,59 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       expect(client.view(draftId)?.header.active_model).toBe("");
       expect(client.view(draftId)?.header.reasoning_effort).toBeNull();
 
-      // Now load the project's session snapshot asynchronously; draftView resolves defaults cleanly.
+      // Load sibling session switched to plan / openai/gpt-5.4 / high.
+      // Untouched draft must NOT copy sibling's active settings OR catalog[0] entries.
       const unsub = client.subscribe("local:s-async");
       await vi.waitFor(() => {
-        expect(client.view(draftId)?.header.active_facet).toBe("execute");
-        expect(client.view(draftId)?.header.active_model).toBe(
-          "anthropic/claude-sonnet-4-6",
-        );
-        expect(client.view(draftId)?.header.reasoning_effort).toBe("medium");
+        expect(client.view(draftId)?.catalog.facets.map((f) => f.name)).toEqual([
+          "execute",
+          "plan",
+        ]);
       });
+      expect(client.view(draftId)?.header.active_facet).toBe("");
+      expect(client.view(draftId)?.header.active_model).toBe("");
+      expect(client.view(draftId)?.header.reasoning_effort).toBeNull();
+
+      // Selecting a model explicitly resolves that model's default_reasoning from the catalog.
+      client.setDraftControl(draftId, { model: "anthropic/claude-sonnet-4-6" });
+      expect(client.view(draftId)?.header.active_model).toBe(
+        "anthropic/claude-sonnet-4-6",
+      );
+      expect(client.view(draftId)?.header.reasoning_effort).toBe("medium");
+
+      // Explicitly selecting "plan" (matching sibling) sends both facet & model on launch.
+      client.setDraftControl(draftId, { facet: "plan" });
+      expect(client.view(draftId)?.header.active_facet).toBe("plan");
+      await client.launchDraft!(draftId, {
+        text: "Run in plan",
+        images: [],
+        client_draft_id: "draft-explicit-1",
+      });
+      expect(createCalls).toHaveLength(1);
+      expect(createCalls[0]).toMatchObject({
+        type: "create_session",
+        host_id: "local",
+        project_path: "/work/async",
+        facet: "plan",
+        model: "anthropic/claude-sonnet-4-6",
+      });
+
+      // A fresh untouched draft in the same project omits facet/model/reasoning_effort on launch.
+      const untouchedId = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/async",
+        projectName: "async",
+      });
+      await client.launchDraft!(untouchedId, {
+        text: "Inherit defaults",
+        images: [],
+        client_draft_id: "draft-untouched-1",
+      });
+      expect(createCalls).toHaveLength(2);
+      expect("facet" in createCalls[1]).toBe(false);
+      expect("model" in createCalls[1]).toBe(false);
+      expect("reasoning_effort" in createCalls[1]).toBe(false);
       unsub();
     } finally {
       client.dispose();

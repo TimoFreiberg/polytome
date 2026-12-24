@@ -8344,13 +8344,16 @@ test("Slice 5 (#9): new draft shows Project default on unknown destination and o
   await page.goto("/?pt_token=test");
   await expect(page.locator("[data-composer]")).toBeVisible();
 
-  // Open new draft in alpha (catalog is cached -> pre-selects alpha's resolved defaults for display).
+  // Open new draft in alpha: sibling session is switched to plan / claude-opus-4-6,
+  // but untouched draft must NOT treat sibling state or catalog order as project defaults.
   await page.getByRole("button", { name: "New session in alpha" }).click();
   await expect(page.locator("[data-composer-project]")).toHaveText("alpha");
   await expect(page.locator('[data-popup-trigger="model"]')).toContainText(
-    "anthropic/claude-opus-4-6",
+    "Model",
   );
-  await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
+  await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText(
+    "Facet",
+  );
 
   // Retarget to /work/beta (unknown catalog) -> must NOT seed alpha's catalog or model/facet.
   await page.locator("[data-composer-project]").click();
