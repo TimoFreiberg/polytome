@@ -2278,6 +2278,178 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
     }
   });
 
+  it("R58: non-terminal ModelError while turn_in_flight does not emit or suppress subsequent terminal failure notification", async () => {
+    let onEvent: ((ev: Record<string, unknown>) => void) | undefined;
+    connectMock.mockImplementationOnce((events?: unknown) => {
+      onEvent = events as ((ev: Record<string, unknown>) => void) | undefined;
+      return rpcCallMock;
+    });
+
+    const makeSession = (
+      sessionKey: string,
+      activityOverrides: Record<string, unknown> = {},
+    ) => ({
+      session_key: sessionKey,
+      host_id: "local",
+      remote_host_label: null,
+      session_id: sessionKey.split(":").at(-1) ?? sessionKey,
+      project_path: "/work/notif",
+      project_name: "notif",
+      title: `Session ${sessionKey}`,
+      starred: false,
+      lifecycle: "live",
+      activity: {
+        turn_in_flight: false,
+        active_job_count: 0,
+        active_service_count: 0,
+        waiting_interrogative: null,
+        unread_completion: false,
+        unread_error: false,
+        discreet_error: null,
+        ...activityOverrides,
+      },
+      warm_cache: { state: "unknown_or_cold" },
+      archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    });
+
+    rpcCallMock.mockImplementationOnce(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 7,
+          sessions: [
+            makeSession("local:notif-live", { turn_in_flight: true }),
+            makeSession("local:notif-seeded", {
+              turn_in_flight: true,
+              discreet_error: "Rate limit retrying",
+              error_domains: { turn: "Rate limit retrying" },
+            }),
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: { notifications_turn_mode: "always" },
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const emitted: Array<{
+      sessionKey: string;
+      kind: string;
+      subtitle?: string;
+      body: string;
+    }> = [];
+    const win = window as Window & {
+      __PT_NOTIFICATION_SINK__?: (item: {
+        sessionKey: string;
+        kind: string;
+        subtitle?: string;
+        body: string;
+      }) => void;
+    };
+    const prevSink = win.__PT_NOTIFICATION_SINK__;
+    win.__PT_NOTIFICATION_SINK__ = (item) => {
+      emitted.push({
+        sessionKey: item.sessionKey,
+        kind: item.kind,
+        subtitle: item.subtitle,
+        body: item.body,
+      });
+    };
+
+    const client = await live();
+    try {
+      expect(onEvent).toBeTypeOf("function");
+
+      // 1. Non-terminal ModelError while turn_in_flight is true must NOT emit a failure notification.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("local:notif-live", {
+            turn_in_flight: true,
+            discreet_error: "Model overloaded, retrying",
+            error_domains: { turn: "Model overloaded, retrying" },
+          }),
+          makeSession("local:notif-seeded", {
+            turn_in_flight: true,
+            discreet_error: "Rate limit retrying",
+            error_domains: { turn: "Rate limit retrying" },
+          }),
+        ],
+        archived_recent: [],
+      });
+      expect(emitted).toHaveLength(0);
+
+      // 2. When the turn finishes in failure (turn_in_flight: false), the notification fires
+      // even when the terminal error message matches the earlier non-terminal error, and also
+      // for a session that was initially seeded mid-turn with a non-terminal error.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("local:notif-live", {
+            turn_in_flight: false,
+            unread_error: true,
+            discreet_error: "Model overloaded, retrying",
+            error_domains: { turn: "Model overloaded, retrying" },
+          }),
+          makeSession("local:notif-seeded", {
+            turn_in_flight: false,
+            unread_error: true,
+            discreet_error: "Rate limit retrying",
+            error_domains: { turn: "Rate limit retrying" },
+          }),
+        ],
+        archived_recent: [],
+      });
+
+      expect(emitted).toEqual([
+        {
+          sessionKey: "local:notif-live",
+          kind: "failure",
+          subtitle: "Turn failed",
+          body: "Model overloaded, retrying",
+        },
+        {
+          sessionKey: "local:notif-seeded",
+          kind: "failure",
+          subtitle: "Turn failed",
+          body: "Rate limit retrying",
+        },
+      ]);
+
+      // 3. Repeated updates with the same terminal failure do not emit duplicate notifications.
+      onEvent!({
+        type: "sessions_updated",
+        sessions: [
+          makeSession("local:notif-live", {
+            turn_in_flight: false,
+            unread_error: true,
+            discreet_error: "Model overloaded, retrying",
+            error_domains: { turn: "Model overloaded, retrying" },
+          }),
+          makeSession("local:notif-seeded", {
+            turn_in_flight: false,
+            unread_error: true,
+            discreet_error: "Rate limit retrying",
+            error_domains: { turn: "Rate limit retrying" },
+          }),
+        ],
+        archived_recent: [],
+      });
+      expect(emitted).toHaveLength(2);
+    } finally {
+      win.__PT_NOTIFICATION_SINK__ = prevSink;
+      client.dispose();
+    }
+  });
+
   it("R56 Fix 1: coalesces concurrent subscribe, refresh, and reconnect recovery into one subscribe_session RPC", async () => {
     let hooks: { onReconnected?: () => void } | undefined;
     connectMock.mockImplementationOnce(

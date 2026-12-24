@@ -1207,10 +1207,9 @@ export async function live(): Promise<Live> {
       if (!unread || (!isInitialSeed && inFlight)) {
         completionNotified = false;
       }
-      const turnStarted = !isInitialSeed && inFlight && !prev?.inFlight;
       let failureNotified =
-        prev?.failureNotified ?? (isInitialSeed && !!turnError);
-      if ((!turnError && !inFlight) || turnStarted) {
+        prev?.failureNotified ?? (isInitialSeed && !inFlight && !!turnError);
+      if (!turnError || inFlight) {
         failureNotified = false;
       }
 
@@ -1238,10 +1237,10 @@ export async function live(): Promise<Live> {
             });
           }
         } else if (
+          !inFlight &&
           turnError &&
           !failureNotified &&
-          (turnError !== (prev?.error || "") ||
-            (!inFlight && !!prev?.inFlight))
+          (turnError !== (prev?.error || "") || !!prev?.inFlight)
         ) {
           failureNotified = true;
           failureSeq += 1;
