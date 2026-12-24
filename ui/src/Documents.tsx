@@ -25,6 +25,7 @@ import type {
   TranscriptItem,
 } from "./bridge-contract";
 import { fetchSubagentHistoryPages } from "./subagentHistory";
+import { isActiveJobStatus } from "./jobStatus";
 import { Transcript, Markdown, Json, RetainedDiffPreviewView } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
 import { DiffViewer } from "./DiffViewer";
@@ -777,47 +778,65 @@ function Job(p: DocumentProps) {
   let subagentItems: TranscriptItem[] = [];
   let subagentNextOffset = 0;
   let subagentFetchSeq = 0;
+  let disposed = false;
+  let activeFetches = 0;
+  let pendingTerminalRefetch = false;
+  onCleanup(() => {
+    disposed = true;
+    pendingTerminalRefetch = false;
+  });
   const [data, { refetch }] = createResource(
     () => (p.pane.kind === "agent" ? ("agent" as const) : stream()),
     async (source) => {
-      if (source === "agent") {
-        const seq = ++subagentFetchSeq;
-        const page = await fetchSubagentHistoryPages(
-          (offset) =>
-            call({
-              type: "get_subagent_history",
-              session_key,
-              handle,
-              ...(offset > 0 ? { offset } : {}),
-            }),
-          {
-            initialItems: subagentItems,
-            startOffset: subagentNextOffset,
-          },
-        );
-        if (seq === subagentFetchSeq) {
-          subagentItems = page.items;
-          subagentNextOffset = page.nextOffset;
+      activeFetches += 1;
+      try {
+        if (source === "agent") {
+          const seq = ++subagentFetchSeq;
+          const page = await fetchSubagentHistoryPages(
+            (offset) =>
+              call({
+                type: "get_subagent_history",
+                session_key,
+                handle,
+                ...(offset > 0 ? { offset } : {}),
+              }),
+            {
+              initialItems: subagentItems,
+              startOffset: subagentNextOffset,
+            },
+          );
+          if (seq === subagentFetchSeq) {
+            subagentItems = page.items;
+            subagentNextOffset = page.nextOffset;
+          }
+          return {
+            kind: "agent" as const,
+            items: page.items,
+            truncated: page.truncated,
+            nonAdvancing: page.nonAdvancing,
+            nextOffset: page.nextOffset,
+          };
         }
+        const res = await call({
+          type: "get_job_output",
+          session_key,
+          handle,
+          stream: source,
+        });
         return {
-          kind: "agent" as const,
-          items: page.items,
-          truncated: page.truncated,
-          nonAdvancing: page.nonAdvancing,
-          nextOffset: page.nextOffset,
+          kind: "job" as const,
+          stream: res.stream ?? source,
+          content: res.content,
         };
+      } finally {
+        activeFetches -= 1;
+        if (!disposed && activeFetches === 0 && pendingTerminalRefetch) {
+          pendingTerminalRefetch = false;
+          queueMicrotask(() => {
+            if (!disposed) void refetch();
+          });
+        }
       }
-      const res = await call({
-        type: "get_job_output",
-        session_key,
-        handle,
-        stream: source,
-      });
-      return {
-        kind: "job" as const,
-        stream: res.stream ?? source,
-        content: res.content,
-      };
     },
   );
   const pendingStreamSwitch = () => {
@@ -826,7 +845,7 @@ function Job(p: DocumentProps) {
     return !!cur && cur.kind === "job" && cur.stream !== stream();
   };
   const job = () => p.view.attached.jobs.find((j) => j.handle === handle);
-  const running = () => ["running", "queued"].includes(job()?.status ?? "");
+  const running = () => isActiveJobStatus(job()?.status);
   const titleText = () => (job()?.label || "").trim() || handle;
   const elapsedLabel = createMemo(() => {
     const j = job();
@@ -854,6 +873,22 @@ function Job(p: DocumentProps) {
       clearInterval(poll);
       clearInterval(tick);
     });
+  });
+
+  let wasActive = false;
+  createEffect(() => {
+    const currentJob = job();
+    const active = isActiveJobStatus(currentJob?.status);
+    if (wasActive && !active && currentJob) {
+      if (activeFetches > 0 || untrack(() => data.loading)) {
+        pendingTerminalRefetch = true;
+      } else {
+        void refetch();
+      }
+    } else if (active) {
+      pendingTerminalRefetch = false;
+    }
+    wasActive = active;
   });
 
   createEffect(() => {
@@ -1005,6 +1040,7 @@ function Job(p: DocumentProps) {
               title="Refresh job"
               aria-label="Refresh job"
               onClick={() => {
+                pendingTerminalRefetch = false;
                 if (p.pane.kind === "agent") {
                   subagentItems = [];
                   subagentNextOffset = 0;

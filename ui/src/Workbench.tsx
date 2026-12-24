@@ -108,20 +108,8 @@ const SESSION_INFO_PANE: Pane = {
   title: "Session Info",
 };
 
-const ACTIVE_JOB_STATUSES = new Set([
-  "running",
-  "queued",
-  "reserved",
-  "pending",
-  "starting",
-  "reconnecting",
-  "in_progress",
-  "stopping",
-]);
-
-function isActiveJobStatus(status: string | undefined): boolean {
-  return !!status && ACTIVE_JOB_STATUSES.has(status.toLowerCase());
-}
+import { isActiveJobStatus } from "./jobStatus";
+export { isActiveJobStatus };
 
 export function Workbench(p: {
   session: Session;
@@ -656,11 +644,28 @@ export function Workbench(p: {
     flushPersistNow();
   }
 
+  type CloseTabOptions = {
+    initiator?: Element | null;
+    activeBeforeClose?: Element | null;
+  };
+
   function applyCloseTabs(
     targetIds: string[],
     preferredActiveId?: string,
+    opts?: CloseTabOptions,
   ): boolean {
-    const activeBeforeClose = document.activeElement;
+    const activeBeforeClose =
+      opts?.activeBeforeClose &&
+      opts.activeBeforeClose !== document.body &&
+      opts.activeBeforeClose !== document.documentElement
+        ? opts.activeBeforeClose
+        : document.activeElement;
+    const ownershipEl =
+      activeBeforeClose &&
+      activeBeforeClose !== document.body &&
+      activeBeforeClose !== document.documentElement
+        ? activeBeforeClose
+        : (opts?.initiator ?? activeBeforeClose);
     const closingTerminalIds = new Set(
       targetIds.filter(
         (id) =>
@@ -669,15 +674,15 @@ export function Workbench(p: {
       ),
     );
     const activePaneEl =
-      activeBeforeClose instanceof Element
-        ? activeBeforeClose.closest<HTMLElement>("[data-pane]")
+      ownershipEl instanceof Element
+        ? ownershipEl.closest<HTMLElement>("[data-pane]")
         : null;
     const activePaneId = activePaneEl?.dataset.pane;
     const activeTabControlId =
-      activeBeforeClose instanceof Element
-        ? (activeBeforeClose.closest<HTMLElement>("[data-tab-close]")?.dataset
+      ownershipEl instanceof Element
+        ? (ownershipEl.closest<HTMLElement>("[data-tab-close]")?.dataset
             .tabClose ??
-          activeBeforeClose.closest<HTMLElement>("[data-tab-id]")?.dataset
+          ownershipEl.closest<HTMLElement>("[data-tab-id]")?.dataset
             .tabId)
         : undefined;
     const focusWasInClosedTerminal = Boolean(
@@ -685,15 +690,15 @@ export function Workbench(p: {
         closingTerminalIds.has(activePaneId) &&
         (activePaneEl?.dataset.tabPane === "terminal" ||
           activePaneId === TERMINAL_PANE.id ||
-          (activeBeforeClose instanceof Element &&
-            Boolean(activeBeforeClose.closest("[data-terminal-pane]"))))) ||
+          (ownershipEl instanceof Element &&
+            Boolean(ownershipEl.closest("[data-terminal-pane]"))))) ||
         (activeTabControlId && closingTerminalIds.has(activeTabControlId)),
     );
     const focusWasInSidebar = Boolean(
-      activeBeforeClose instanceof Node &&
+      ownershipEl instanceof Node &&
         workbenchEl
           ?.querySelector("[data-right-sidebar]")
-          ?.contains(activeBeforeClose),
+          ?.contains(ownershipEl),
     );
     const next = closeWorkbenchTabs({
       tabs: tabs(),
@@ -739,8 +744,8 @@ export function Workbench(p: {
     return true;
   }
 
-  function forceCloseTab(tabId: string) {
-    applyCloseTabs([tabId]);
+  function forceCloseTab(tabId: string, opts?: CloseTabOptions) {
+    applyCloseTabs([tabId], undefined, opts);
   }
 
   let pendingCloseQueue: string[] = [];
@@ -767,7 +772,7 @@ export function Workbench(p: {
     }
   }
 
-  function closeTab(tabId: string) {
+  function closeTab(tabId: string, opts?: CloseTabOptions) {
     const closing = tabs().find((t) => t.id === tabId);
     if (!closing) return;
     if (isTabDirty(sessionId, tabId)) {
@@ -778,7 +783,7 @@ export function Workbench(p: {
     pendingCloseQueue = pendingCloseQueue.filter((id) => id !== tabId);
     if (pendingCloseTab()?.id === tabId) setPendingCloseTab(null);
     clearFileBuffer(sessionId, tabId);
-    forceCloseTab(tabId);
+    forceCloseTab(tabId, opts);
   }
 
   function closeActiveTab(): boolean {

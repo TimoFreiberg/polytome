@@ -328,7 +328,13 @@ export function RightSidebar(p: {
   ) => JSX.Element;
   onSelectTab: (tabId: string) => void;
   onPinTab: (tabId: string) => void;
-  onCloseTab: (tabId: string) => void;
+  onCloseTab: (
+    tabId: string,
+    opts?: {
+      initiator?: Element | null;
+      activeBeforeClose?: Element | null;
+    },
+  ) => void;
   onCloseOtherTabs?: (tabId: string) => void;
   onCloseTabsToRight?: (tabId: string) => void;
   onReorderTab?: (fromId: string, toIndex: number) => void;
@@ -510,6 +516,11 @@ export function RightSidebar(p: {
   let dirtySaveBtnEl: HTMLButtonElement | undefined;
   let stopTabDrag: (() => void) | undefined;
   let suppressTabClick = false;
+  let pendingCloseInitiator: {
+    tabId: string;
+    activeBeforePointerDown: Element | null;
+    initiatorEl: Element;
+  } | null = null;
   const mountedAt = performance.now();
 
   createEffect(() => {
@@ -797,7 +808,10 @@ export function RightSidebar(p: {
                     e.preventDefault();
                     e.stopPropagation();
                     setTabCtxMenu(null);
-                    p.onCloseTab(tab.id);
+                    p.onCloseTab(tab.id, {
+                      initiator: e.currentTarget,
+                      activeBeforeClose: document.activeElement,
+                    });
                   }}
                   onContextMenu={(e) => {
                     e.preventDefault();
@@ -886,9 +900,36 @@ export function RightSidebar(p: {
                     data-tab-close={tab.id}
                     title={`Close ${tab.title}`}
                     aria-label={`Close ${tab.title}`}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      if (e.button === 0) e.preventDefault();
+                      pendingCloseInitiator = {
+                        tabId: tab.id,
+                        activeBeforePointerDown: document.activeElement,
+                        initiatorEl: e.currentTarget,
+                      };
+                    }}
+                    onMouseDown={(e) => {
+                      if (e.button === 0) e.preventDefault();
+                    }}
+                    onPointerCancel={() => {
+                      if (pendingCloseInitiator?.tabId === tab.id) {
+                        pendingCloseInitiator = null;
+                      }
+                    }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      p.onCloseTab(tab.id);
+                      const captured =
+                        pendingCloseInitiator?.tabId === tab.id
+                          ? pendingCloseInitiator
+                          : null;
+                      pendingCloseInitiator = null;
+                      p.onCloseTab(tab.id, {
+                        initiator: captured?.initiatorEl ?? e.currentTarget,
+                        activeBeforeClose:
+                          captured?.activeBeforePointerDown ??
+                          document.activeElement,
+                      });
                     }}
                   >
                     <Show when={isDirty()}>

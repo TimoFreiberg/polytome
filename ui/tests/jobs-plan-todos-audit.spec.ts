@@ -638,3 +638,367 @@ test("RetainedDiffPreviewView shows line numbers and readable foreground over ad
   expect(colors.addSignColor).not.toBe(colors.fg);
   expect(colors.delSignColor).not.toBe(colors.fg);
 });
+
+for (const { initialStatus, terminalStatus, finalLine } of [
+  {
+    initialStatus: "starting",
+    terminalStatus: "completed",
+    finalLine: "FINAL_COMPLETED_LINE",
+  },
+  {
+    initialStatus: "stopping",
+    terminalStatus: "failed",
+    finalLine: "FINAL_FAILED_LINE",
+  },
+  {
+    initialStatus: "running",
+    terminalStatus: "cancelled",
+    finalLine: "FINAL_CANCELLED_LINE",
+  },
+]) {
+  test(`Job pane performs final fetch on ${initialStatus} -> ${terminalStatus} transition (even queued behind an in-flight poll)`, async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    let activeWs: { send: (data: string) => void } | null = null;
+    let outputCalls = 0;
+    let releaseInFlightPoll: (() => void) | null = null;
+    let currentContent = "initial line\n";
+    let currentJob = {
+      handle: "j-term",
+      kind: "shell",
+      label: "Build script",
+      command_or_model: "make test",
+      status: initialStatus,
+      started_at: new Date(Date.now() - 1000).toISOString(),
+    };
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      activeWs = ws;
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || !id) return;
+        let data: unknown = { applied: true };
+        if (req.type === "get_bootstrap") {
+          data = {
+            sessions: [makeSummary(false)],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            themes: [],
+            client_store: {
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {
+                "local:r2": {
+                  open: true,
+                  layout: "split",
+                  active_tab_id: "job:j-term",
+                  tabs: [
+                    {
+                      id: "job:j-term",
+                      kind: "job",
+                      title: "Build script",
+                      scroll_top: 0,
+                    },
+                  ],
+                  closed_tabs: [],
+                },
+              },
+              preferences: { keymap_overrides: {}, ssh_hosts: [] },
+            },
+          };
+        } else if (req.type === "subscribe_session") {
+          data = {
+            session_key: "local:r2",
+            daemon_epoch: "epoch-1",
+            cursor: "1",
+            header: BASE_HEADER,
+            transcript: [],
+            has_older_history: false,
+            oldest_history_token: null,
+            interrogatives: [],
+            fyi_updates: [],
+            queued_inputs: [],
+            attached: {
+              jobs: [currentJob],
+              todos: [],
+              active_plan: null,
+              surfaces: [],
+              flags: [],
+              artifacts: [],
+            },
+            catalog: {
+              catalog_revision: "1",
+              context_clear_disabled: false,
+              models: [],
+              model_groups: [],
+              facets: [],
+              skills: [],
+              subagents: [],
+              mcp_servers: [],
+              plugins: [],
+            },
+          };
+        } else if (req.type === "get_job_output") {
+          outputCalls += 1;
+          const snapshot = currentContent;
+          const payload = {
+            handle: req.handle,
+            stream: req.stream ?? "stdout",
+            content: snapshot,
+          };
+          // Hold the 2nd fetch (first background poll) in flight so we can
+          // transition the job to terminal while a poll is actively running.
+          if (outputCalls === 2) {
+            releaseInFlightPoll = () =>
+              ws.send(JSON.stringify({ id, res: { ok: true, data: payload } }));
+            return;
+          }
+          data = payload;
+        } else if (req.type === "fs_list") {
+          data = { rel_path: "", entries: [] };
+        }
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      });
+    });
+
+    await page.goto("/?live");
+    await page.locator(".session", { hasText: "Jobs Plan Todos Audit" }).click();
+
+    const pane = page.locator('[data-job-pane="j-term"]');
+    await expect(pane).toBeVisible();
+    await expect(pane.locator("[data-job-status]")).toHaveText(initialStatus);
+    await expect(pane.locator("[data-job-scroller='stdout']")).toContainText(
+      "initial line",
+    );
+
+    // Wait for the periodic poll (which proves non-running/queued statuses like
+    // starting/stopping are actively polled too) to be in flight.
+    await expect.poll(() => outputCalls, { timeout: 5000 }).toBe(2);
+
+    // Backend finishes the job and writes the final output while poll #2 is in flight.
+    currentContent = `initial line\n${finalLine}\n`;
+    currentJob = { ...currentJob, status: terminalStatus };
+    activeWs!.send(
+      JSON.stringify({
+        event: {
+          type: "session_attached_updated",
+          session_key: "local:r2",
+          attached: {
+            jobs: [currentJob],
+            todos: [],
+            active_plan: null,
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+        },
+      }),
+    );
+
+    await expect(pane.locator("[data-job-status]")).toHaveText(terminalStatus);
+    // Release the stale in-flight poll (which carried only "initial line\n").
+    releaseInFlightPoll!();
+
+    // Queued final fetch must fire automatically and render the final line.
+    await expect(pane.locator("[data-job-scroller='stdout']")).toContainText(
+      finalLine,
+    );
+    expect(outputCalls).toBe(3);
+  });
+}
+
+for (const { initialStatus, terminalStatus, finalAnswer } of [
+  {
+    initialStatus: "in_progress",
+    terminalStatus: "completed",
+    finalAnswer: "Subagent completed final answer.",
+  },
+  {
+    initialStatus: "reconnecting",
+    terminalStatus: "failed",
+    finalAnswer: "Subagent failed final summary.",
+  },
+  {
+    initialStatus: "running",
+    terminalStatus: "cancelled",
+    finalAnswer: "Subagent cancelled final summary.",
+  },
+]) {
+  test(`Subagent pane performs final history fetch on ${initialStatus} -> ${terminalStatus} transition`, async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    let activeWs: { send: (data: string) => void } | null = null;
+    let historyCalls = 0;
+    let releaseInFlightPoll: (() => void) | null = null;
+    let includeFinalTurn = false;
+    let currentJob = {
+      handle: "sub-term",
+      job_kind: "subagent",
+      label: "Research agent",
+      command_or_model: "gpt-5.4",
+      status: initialStatus,
+      started_at: new Date(Date.now() - 1000).toISOString(),
+    };
+
+    const initialTurn = {
+      kind: "turn",
+      turn_id: "st-1",
+      prompt_id: "sp-1",
+      prompt: { text: "Investigate issue", images: [] },
+      activity_groups: [],
+      pre_answer_prose: ["Working on it..."],
+      final_answer_markdown: "",
+      completion: { state: "in_progress", started_at_ms: Date.now() - 1000 },
+      started_at_ms: Date.now() - 1000,
+    };
+
+    const finalTurn = {
+      ...initialTurn,
+      final_answer_markdown: finalAnswer,
+      completion: { state: "completed_collapsed", duration_ms: 1500 },
+      ended_at_ms: Date.now(),
+    };
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      activeWs = ws;
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || !id) return;
+        let data: unknown = { applied: true };
+        if (req.type === "get_bootstrap") {
+          data = {
+            sessions: [makeSummary(false)],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+            themes: [],
+            client_store: {
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {
+                "local:r2": {
+                  open: true,
+                  layout: "split",
+                  active_tab_id: "job:sub-term",
+                  tabs: [
+                    {
+                      id: "job:sub-term",
+                      kind: "agent",
+                      title: "Research agent",
+                      scroll_top: 0,
+                    },
+                  ],
+                  closed_tabs: [],
+                },
+              },
+              preferences: { keymap_overrides: {}, ssh_hosts: [] },
+            },
+          };
+        } else if (req.type === "subscribe_session") {
+          data = {
+            session_key: "local:r2",
+            daemon_epoch: "epoch-1",
+            cursor: "1",
+            header: BASE_HEADER,
+            transcript: [],
+            has_older_history: false,
+            oldest_history_token: null,
+            interrogatives: [],
+            fyi_updates: [],
+            queued_inputs: [],
+            attached: {
+              jobs: [currentJob],
+              todos: [],
+              active_plan: null,
+              surfaces: [],
+              flags: [],
+              artifacts: [],
+            },
+            catalog: {
+              catalog_revision: "1",
+              context_clear_disabled: false,
+              models: [],
+              model_groups: [],
+              facets: [],
+              skills: [],
+              subagents: [],
+              mcp_servers: [],
+              plugins: [],
+            },
+          };
+        } else if (req.type === "get_subagent_history") {
+          historyCalls += 1;
+          const payload = includeFinalTurn
+            ? {
+                handle: req.handle,
+                items: [finalTurn],
+                has_more: false,
+                next_offset: 2,
+              }
+            : {
+                handle: req.handle,
+                items: [initialTurn],
+                has_more: false,
+                next_offset: 1,
+              };
+          if (historyCalls === 2) {
+            releaseInFlightPoll = () =>
+              ws.send(JSON.stringify({ id, res: { ok: true, data: payload } }));
+            return;
+          }
+          data = payload;
+        } else if (req.type === "fs_list") {
+          data = { rel_path: "", entries: [] };
+        }
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      });
+    });
+
+    await page.goto("/?live");
+    await page.locator(".session", { hasText: "Jobs Plan Todos Audit" }).click();
+    await page.locator('[data-rs-bg-task="job:sub-term"]').click();
+
+    const pane = page.locator('[data-job-pane="sub-term"]');
+    await expect(pane).toBeVisible();
+    await expect(pane.locator("[data-job-status]")).toHaveText(initialStatus);
+    await expect(pane).toContainText("Working on it...");
+
+    await expect.poll(() => historyCalls, { timeout: 5000 }).toBe(2);
+
+    includeFinalTurn = true;
+    currentJob = { ...currentJob, status: terminalStatus };
+    activeWs!.send(
+      JSON.stringify({
+        event: {
+          type: "session_attached_updated",
+          session_key: "local:r2",
+          attached: {
+            jobs: [currentJob],
+            todos: [],
+            active_plan: null,
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+        },
+      }),
+    );
+
+    await expect(pane.locator("[data-job-status]")).toHaveText(terminalStatus);
+    releaseInFlightPoll!();
+
+    await expect(pane).toContainText(finalAnswer);
+    expect(historyCalls).toBe(3);
+  });
+}
