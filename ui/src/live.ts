@@ -1326,6 +1326,7 @@ export async function live(): Promise<Live> {
   type PendingPrefWrite = {
     version: number;
     value: unknown;
+    writeId?: number;
   };
   type FailedPrefWrite =
     | {
@@ -1346,6 +1347,15 @@ export async function live(): Promise<Live> {
   const pendingPrefWrites = new Map<PrefKey, PendingPrefWrite[]>();
   const prefWriteFailures = new Map<PrefKey, FailedPrefWrite>();
   const cancelledPrefWriteIds = new Map<PrefKey, Set<number>>();
+  function isPrefWriteCancelled(
+    field: PrefKey,
+    writeId: number | undefined,
+  ): boolean {
+    return (
+      writeId !== undefined &&
+      Boolean(cancelledPrefWriteIds.get(field)?.has(writeId))
+    );
+  }
   let nextPrefVersion = 0;
   let prefWriteTail: Promise<void> = Promise.resolve();
   function enqueuePrefWrite<T>(task: () => Promise<T>): Promise<T> {
@@ -1409,6 +1419,9 @@ export async function live(): Promise<Live> {
     opts?: { writeId?: number },
   ) {
     const writeId = opts?.writeId;
+    if (isPrefWriteCancelled("ssh_hosts", writeId)) {
+      return;
+    }
     const v = ++nextPrefVersion;
     if (!committedPrefs.has("ssh_hosts")) {
       const cur = preferences();
@@ -1423,7 +1436,7 @@ export async function live(): Promise<Live> {
       list = [];
       pendingPrefWrites.set("ssh_hosts", list);
     }
-    list.push({ version: v, value: hosts });
+    list.push({ version: v, value: hosts, writeId });
     syncPrefFields(["ssh_hosts"]);
     const removePending = () => {
       const pending = pendingPrefWrites.get("ssh_hosts");
@@ -1433,9 +1446,19 @@ export async function live(): Promise<Live> {
       if (pending.length === 0) pendingPrefWrites.delete("ssh_hosts");
     };
     try {
-      const res = await enqueuePrefWrite(() =>
-        call({ type: "configure_ssh_hosts", hosts }),
-      );
+      const res = await enqueuePrefWrite(async () => {
+        if (isPrefWriteCancelled("ssh_hosts", writeId)) {
+          removePending();
+          syncPrefFields(["ssh_hosts"]);
+          return null;
+        }
+        return await call({ type: "configure_ssh_hosts", hosts });
+      });
+      if (res === null) {
+        removePending();
+        syncPrefFields(["ssh_hosts"]);
+        return;
+      }
       prefWriteFailures.delete("ssh_hosts");
       removePending();
       const committed = committedPrefs.get("ssh_hosts");
@@ -1455,10 +1478,7 @@ export async function live(): Promise<Live> {
         err instanceof Error
           ? err.message
           : String(err ?? "Preference write failed");
-      const isCancelled =
-        writeId !== undefined &&
-        Boolean(cancelledPrefWriteIds.get("ssh_hosts")?.has(writeId));
-      if (isCancelled) {
+      if (isPrefWriteCancelled("ssh_hosts", writeId)) {
         const existing = prefWriteFailures.get("ssh_hosts");
         if (existing?.kind === "ssh_hosts" && existing.writeId === writeId) {
           prefWriteFailures.delete("ssh_hosts");
@@ -2602,6 +2622,18 @@ export async function live(): Promise<Live> {
         cancelledPrefWriteIds.set(field, cancelled);
       }
       cancelled.add(writeId);
+      const pending = pendingPrefWrites.get(field);
+      if (pending) {
+        let removed = false;
+        for (let i = pending.length - 1; i >= 0; i -= 1) {
+          if (pending[i]!.writeId === writeId) {
+            pending.splice(i, 1);
+            removed = true;
+          }
+        }
+        if (pending.length === 0) pendingPrefWrites.delete(field);
+        if (removed) syncPrefFields([field]);
+      }
       const failed = prefWriteFailures.get(field);
       if (failed?.kind === "ssh_hosts" && failed.writeId === writeId) {
         prefWriteFailures.delete(field);

@@ -1013,4 +1013,138 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
     expect(configureCalls).toHaveLength(2);
     expect(pageErrors).toEqual([]);
   });
+
+  test("cancelling a queued SSH host edit behind a blocked preference write never dispatches configure_ssh_hosts", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let bridgeWs: WebSocketRoute | null = null;
+    let releaseSlowPrefWrite: (() => void) | null = null;
+    const configureCalls: Array<{ hosts: Array<{ alias: string }> }> = [];
+    const confirmedProbeGens: Array<number | undefined> = [];
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      bridgeWs = ws;
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [makeSessionSummary("s1", "SSH Cancel Queued Behind Pref")],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [
+              {
+                host_id: "ssh:prod-box",
+                label: "prod-box",
+                is_local: false,
+                connection_state: "connected",
+                last_error: null,
+              },
+            ],
+            client_store: {
+              preferences: {
+                theme_id: "polytome-dark",
+                ssh_hosts: [{ alias: "prod-box" }],
+              },
+              prompt_drafts: {},
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(
+            makeView(req.session_key, "SSH Cancel Queued Behind Pref"),
+          );
+        }
+        if (req.type === "save_preferences") {
+          releaseSlowPrefWrite = () => reply({ applied: true });
+          return;
+        }
+        if (req.type === "configure_ssh_hosts") {
+          configureCalls.push({ hosts: req.hosts });
+          return reply({
+            hosts: (req.hosts as Array<{ alias: string }>).map((h) => ({
+              host_id: `ssh:${h.alias}`,
+              label: h.alias,
+              is_local: false,
+              connection_state: "connected",
+              last_error: null,
+            })),
+          });
+        }
+        if (req.type === "ack_quit_probe") {
+          return reply({ acknowledged: true, probe_gen: req.probe_gen ?? 54 });
+        }
+        if (req.type === "confirm_quit") {
+          confirmedProbeGens.push(req.probe_gen);
+          return reply({ applied: true });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(
+      page.getByText("Transcript answer for SSH Cancel Queued Behind Pref."),
+    ).toBeVisible();
+
+    // 1. Start a slow save_preferences write so prefWriteTail is blocked.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-ui-command", {
+          detail: { cmd: "theme", arg: "light" },
+        }),
+      );
+    });
+    await expect.poll(() => releaseSlowPrefWrite !== null).toBe(true);
+
+    // 2. Open Settings -> SSH Hosts, edit prod-box -> prod-renamed, and submit (queued behind prefWriteTail).
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settingsModal = page.getByRole("dialog", { name: "Settings" });
+    await settingsModal.getByRole("tab", { name: "SSH Hosts" }).click();
+    await settingsModal.locator('[data-host-edit="prod-box"]').click();
+    const aliasInput = settingsModal.locator("[data-host-select-form] input");
+    await aliasInput.fill("prod-renamed");
+    const submitBtn = settingsModal.locator(
+      '[data-host-select-form] button[type="submit"]',
+    );
+    await submitBtn.click();
+    await expect(submitBtn).toHaveText("Connecting…");
+    expect(configureCalls).toHaveLength(0);
+
+    // 3. Click Cancel BEFORE the preceding save_preferences write settles.
+    await settingsModal.locator("[data-host-cancel-edit]").click();
+    await expect(settingsModal.locator("[data-host-cancel-edit]")).toHaveCount(0);
+
+    // 4. Release the preceding save_preferences write -> queued SSH write must be skipped.
+    releaseSlowPrefWrite!();
+    await expect(settingsModal.locator('[data-host-edit="prod-box"]')).toBeEnabled();
+    await expect(settingsModal.locator(".host-form-note")).toHaveCount(0);
+    expect(configureCalls).toHaveLength(0);
+
+    // 5. Visible preferences stay at the committed value ("prod-box", not "prod-renamed").
+    await aliasInput.fill("prod-box");
+    await submitBtn.click();
+    await expect(settingsModal.locator(".host-form-note")).toContainText(
+      "This SSH host already exists.",
+    );
+    expect(configureCalls).toHaveLength(0);
+
+    // 6. Quit drains cleanly without dispatching configure_ssh_hosts.
+    bridgeWs!.send(
+      JSON.stringify({
+        event: { type: "menu_action", action: "requestQuit", probe_gen: 54 },
+      }),
+    );
+    await expect.poll(() => confirmedProbeGens.length).toBe(1);
+    expect(confirmedProbeGens).toEqual([54]);
+    await expect(page.locator("[data-quit-confirm-modal]")).toHaveCount(0);
+    expect(configureCalls).toHaveLength(0);
+    expect(pageErrors).toEqual([]);
+  });
 });
