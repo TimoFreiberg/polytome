@@ -314,9 +314,16 @@ export function parseTimestampMs(iso?: string | null): number | undefined {
 export function formatRelativeTime(
   ms: number | null | undefined,
   nowMs: number,
+  opts?: { style?: "compact" | "ago" },
 ): string {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "";
   const diff = Math.max(0, nowMs - ms);
+  if (opts?.style === "ago") {
+    if (diff < 45_000) return "just now";
+    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
+    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
+    return `${Math.floor(diff / 86_400_000)}d ago`;
+  }
   if (diff < 60_000) return "now";
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;

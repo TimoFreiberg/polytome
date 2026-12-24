@@ -2009,7 +2009,12 @@ export function Composer(p: {
         return;
       }
       dismissSuggestions({ rememberToken: true });
-      if (document.querySelector("[data-overview-popover]")) {
+      const active = document.activeElement;
+      if (
+        document.querySelector("[data-overview-popover]") &&
+        active instanceof Element &&
+        active.closest("[data-overview-popover], [data-overview-trigger]")
+      ) {
         return;
       }
       if (cancellableTurn()) {
@@ -5089,7 +5094,10 @@ export function Composer(p: {
               type="button"
               class="compose-attach"
               data-composer-attach
-              title={`Attach image (${pretty(binding("attachImage"))})`}
+              title={(() => {
+                const chord = pretty(binding("attachImage"));
+                return chord ? `Attach image (${chord})` : "Attach image";
+              })()}
               aria-label="Attach image"
               onClick={() => file.click()}
             >

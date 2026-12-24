@@ -48,7 +48,7 @@ import { openExternalUrl } from "./transport";
 import { fileUriPath, linkifyTranscriptElement } from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
-import { copyTextWithNotice, writeClipboard } from "./model";
+import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model";
 export { writeClipboard };
 
 const [relClock, setRelClock] = createSignal(Date.now());
@@ -1301,15 +1301,6 @@ function formatFullTimestamp(atMs: number | null): string {
   } catch {
     return new Date(atMs).toISOString();
   }
-}
-
-function formatRelativeTime(atMs: number | null, nowMs: number): string {
-  if (atMs === null) return "";
-  const diff = Math.max(0, nowMs - atMs);
-  if (diff < 45_000) return "just now";
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`;
-  return `${Math.floor(diff / 86_400_000)}d ago`;
 }
 
 function singleLine(raw: string): string {
@@ -2630,14 +2621,14 @@ function TurnView(p: {
       p.t().user_prompt?.submitted_at,
       p.t().started_at_ms,
     );
-    const rel = formatRelativeTime(ms, relClock());
+    const rel = formatRelativeTime(ms, relClock(), { style: "ago" });
     if (!rel || ms === null) return null;
     return { rel, full: formatFullTimestamp(ms), iso: new Date(ms).toISOString() };
   });
 
   const answerTimestamp = createMemo(() => {
     const ms = parseTimestampMs(null, p.t().ended_at_ms);
-    const rel = formatRelativeTime(ms, relClock());
+    const rel = formatRelativeTime(ms, relClock(), { style: "ago" });
     if (!rel || ms === null) return null;
     return { rel, full: formatFullTimestamp(ms), iso: new Date(ms).toISOString() };
   });
@@ -2671,17 +2662,7 @@ function TurnView(p: {
                 <Show when={q().text}>
                   <div class="operator-text">{q().text}</div>
                 </Show>
-                <Show
-                  when={(q().attachments?.length ?? 0) > 0}
-                  fallback={
-                    <Show when={(q().images_count ?? 0) > 0}>
-                      <div class="operator-images-legacy" data-prompt-images-legacy>
-                        {q().images_count}{" "}
-                        {q().images_count === 1 ? "image" : "images"}
-                      </div>
-                    </Show>
-                  }
-                >
+                <Show when={(q().attachments?.length ?? 0) > 0}>
                   <UserPromptAttachments
                     sessionKey={p.sessionKey}
                     attachments={q().attachments!}
@@ -3969,7 +3950,6 @@ export function Transcript(p: {
           turn_id?: string;
           attachment_id?: string;
           attachment_index?: number;
-          legacy?: boolean;
         }>
       ).detail;
       if (!detail?.turn_id) return;
@@ -4009,9 +3989,6 @@ export function Transcript(p: {
               )
             : null) ??
           (idxAttr ? turnEl.querySelector<HTMLElement>(idxAttr) : null) ??
-          (detail.legacy
-            ? turnEl.querySelector<HTMLElement>("[data-prompt-images-legacy]")
-            : null) ??
           turnEl.querySelector<HTMLElement>("[data-prompt-images]") ??
           turnEl;
         target.scrollIntoView({ block: "center" });
@@ -4029,6 +4006,21 @@ export function Transcript(p: {
       }
     };
     window.addEventListener("pt-reveal-upload", onRevealUpload);
+    const onPaneFind = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          pane?: Element | null;
+          session_key?: string;
+        }>
+      ).detail;
+      const myPane = el.closest("[data-pane]");
+      if (!myPane || myPane.hasAttribute("hidden")) return;
+      if (myPane.getAttribute("data-pane") !== "chat") return;
+      if (detail?.pane && detail.pane !== myPane) return;
+      if (detail?.session_key && detail.session_key !== p.sessionKey) return;
+      openFindBar();
+    };
+    window.addEventListener("pt-pane-find", onPaneFind);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.defaultPrevented || hasOpenModal()) return;
@@ -4057,6 +4049,27 @@ export function Transcript(p: {
         e.preventDefault();
         e.stopPropagation();
         openFindBar();
+        return;
+      }
+      if (
+        findOpen() &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        e.code === "KeyG"
+      ) {
+        const myPane = el.closest("[data-pane]");
+        if (!myPane || myPane.hasAttribute("hidden")) return;
+        if (myPane.getAttribute("data-pane") !== "chat") return;
+        const active = document.activeElement;
+        if (active instanceof HTMLIFrameElement) return;
+        if (active instanceof Element) {
+          const activePane = active.closest("[data-pane]");
+          if (activePane && activePane !== myPane) return;
+          if (active.closest(".cm-editor")) return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        stepFind(e.shiftKey ? -1 : 1);
         return;
       }
       if (e.key === "Escape" && findOpen()) {
@@ -4099,6 +4112,7 @@ export function Transcript(p: {
       window.removeEventListener("pt-resume-follow", onResumeFollow);
       window.removeEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
       window.removeEventListener("pt-reveal-upload", onRevealUpload);
+      window.removeEventListener("pt-pane-find", onPaneFind);
       window.removeEventListener("keydown", onWindowKey, true);
     });
   });

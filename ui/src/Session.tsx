@@ -204,7 +204,15 @@ export function SessionPane(p: {
 
   function setOverview(next: boolean, restoreFocus = false) {
     setOverviewPref(session_key, next);
-    if (!next && restoreFocus) {
+    if (next) {
+      requestAnimationFrame(() => {
+        document
+          .querySelector<HTMLElement>(
+            '[data-pane="chat"] [data-overview-popover]',
+          )
+          ?.focus({ preventScroll: true });
+      });
+    } else if (restoreFocus) {
       requestAnimationFrame(() => {
         document
           .querySelector<HTMLElement>(
@@ -515,7 +523,10 @@ export function SessionPane(p: {
                   </div>
                 </div>
               </Show>
-              <div class="chat-stage">
+              <div
+                class="chat-stage"
+                classList={{ "has-overview-open": overviewOpen() }}
+              >
               <OverviewPopover
                 open={overviewOpen()}
                 view={v()}
@@ -575,7 +586,6 @@ export function SessionPane(p: {
                   turnId,
                   attachmentId,
                   attachmentIndex,
-                  legacy,
                 }) => {
                   window.dispatchEvent(
                     new CustomEvent("pt-reveal-upload", {
@@ -584,7 +594,6 @@ export function SessionPane(p: {
                         turn_id: turnId,
                         attachment_id: attachmentId,
                         attachment_index: attachmentIndex,
-                        legacy,
                       },
                     }),
                   );

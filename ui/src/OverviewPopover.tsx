@@ -52,7 +52,6 @@ type OverviewUploadItem = {
   turnId: string;
   attachmentId?: string;
   attachmentIndex: number;
-  legacy?: boolean;
   title: string;
   subtitle: string;
   isImage: boolean;
@@ -119,7 +118,6 @@ export function OverviewPopover(p: {
     itemId: string;
     attachmentId?: string;
     attachmentIndex: number;
-    legacy?: boolean;
   }) => void;
 }) {
   const activePlan = createMemo(() => p.view.attached.active_plan ?? null);
@@ -149,29 +147,12 @@ export function OverviewPopover(p: {
             turnId: item.turn_id,
             attachmentId: att.attachment_id?.trim() || undefined,
             attachmentIndex: idx,
-            legacy: false,
             title,
             subtitle: [typePart, sizePart].filter(Boolean).join(" · "),
             isImage,
             unavailable: att.availability === "unavailable",
           });
         });
-      } else if ((item.user_prompt.images_count ?? 0) > 0) {
-        const count = item.user_prompt.images_count!;
-        for (let idx = 0; idx < count; idx++) {
-          const id = `${item.turn_id}:legacy:${idx}`;
-          out.push({
-            key: id,
-            itemId: `upload:${id}`,
-            turnId: item.turn_id,
-            attachmentIndex: idx,
-            legacy: true,
-            title: `Image ${idx + 1}`,
-            subtitle: "IMAGE",
-            isImage: true,
-            unavailable: false,
-          });
-        }
       }
     }
     return out;
@@ -275,6 +256,14 @@ export function OverviewPopover(p: {
       ) {
         return;
       }
+      const active = document.activeElement;
+      if (
+        !(active instanceof Element) ||
+        (!active.closest("[data-overview-popover]") &&
+          !active.closest("[data-overview-trigger]"))
+      ) {
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       p.onClose({ restoreFocus: true });
@@ -287,7 +276,7 @@ export function OverviewPopover(p: {
 
   return (
     <Show when={p.open}>
-      <div class="overview-popover" role="dialog" aria-label="Overview" data-overview-popover>
+      <div class="overview-popover" role="dialog" aria-label="Overview" data-overview-popover tabIndex={-1}>
         <div class="overview-head">
           <span class="overview-title">Overview</span>
           <button
@@ -523,7 +512,6 @@ export function OverviewPopover(p: {
                               itemId: upload.itemId,
                               attachmentId: upload.attachmentId,
                               attachmentIndex: upload.attachmentIndex,
-                              legacy: upload.legacy,
                             });
                           }}
                         >

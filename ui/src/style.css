@@ -311,6 +311,7 @@ small svg.lucide {
   height: 100%;
   padding: 22px clamp(16px, 4%, 48px) 44px;
   overflow-anchor: none;
+  transition: padding-right 160ms ease;
 }
 .thread:focus,
 .thread:focus-visible {
@@ -420,6 +421,8 @@ small svg.lucide {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  container-type: inline-size;
+  container-name: chat-stage;
 }
 .chat > .foot {
   flex: none;
@@ -2429,6 +2432,7 @@ article img {
   border-radius: 10px;
   box-shadow: var(--shadow);
   gap: 4px;
+  transition: right 160ms ease;
 }
 .find-bar input {
   flex: 1;
@@ -6926,7 +6930,15 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .diff-filter-clear:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 
 /* Overview Popover & Compact Todo Bar (Slice N5) */
-.overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(320px, calc(100% - 28px)); max-height: min(440px, calc(100% - 24px)); display: flex; flex-direction: column; background: var(--popup); border: 1px solid var(--divider); border-radius: var(--panel-radius); box-shadow: var(--shadow); overflow: hidden; }
+.overview-popover { position: absolute; top: 8px; right: 14px; z-index: 40; width: min(320px, calc(100% - 28px)); max-height: min(440px, calc(100% - 24px)); display: flex; flex-direction: column; background: var(--popup); border: 1px solid var(--divider); border-radius: var(--panel-radius); box-shadow: var(--shadow); overflow: hidden; transition: top 160ms ease; }
+.overview-popover:focus { outline: none; }
+@container chat-stage (min-width: 720px) {
+  .chat:not(.is-empty-session) .chat-stage.has-overview-open .thread { padding-right: 348px; }
+  .chat-stage.has-overview-open .find-bar { right: 348px; width: min(360px, calc(100% - 366px)); }
+}
+@container chat-stage (max-width: 719px) {
+  .chat-stage.has-overview-open:has(.find-bar) .overview-popover { top: 62px; max-height: min(440px, calc(100% - 76px)); }
+}
 .overview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px 7px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--rail) 78%, var(--box)); }
 .overview-title { font-size: calc(12px * var(--pt-font-scale, 1)); font-weight: 600; color: var(--fg); letter-spacing: 0.01em; }
 .overview-close { padding: 3px; border: 0; background: transparent; color: var(--mut); border-radius: 4px; }
@@ -7190,11 +7202,6 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.operator-images-legacy {
-  margin-top: 4px;
-  font-size: calc(12px * var(--pt-font-scale, 1));
-  color: var(--mut);
 }
 
 @keyframes pt-lightbox-fade {

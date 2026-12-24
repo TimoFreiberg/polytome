@@ -1536,17 +1536,20 @@ test("Overview auto-expands on first subagent, sticks closed after Esc/dismiss, 
   await expect(popover).toBeVisible();
   await expect(trigger).toHaveAttribute("aria-expanded", "true");
   await expect(dot).toHaveCount(0);
-  const popBox = await popover.boundingBox();
-  expect(popBox).not.toBeNull();
-  expect(Math.round(popBox!.width)).toBe(320);
+  await expect
+    .poll(async () => Math.round((await popover.boundingBox())?.width ?? 0))
+    .toBe(320);
 
-  // Non-modal: outside clicks in transcript or composer do NOT dismiss the auto-expanded popover.
+  // Non-modal: outside clicks in chat stage or composer do NOT dismiss the auto-expanded popover.
   await p.locator("[data-composer]").click();
   await expect(popover).toBeVisible();
-  await p.locator(".thread").click({ position: { x: 20, y: 20 } });
+  await p.locator(".chat-stage").click({ position: { x: 20, y: 20 } });
   await expect(popover).toBeVisible();
 
-  // 4. Esc dismisses and sets pref=false -> sticks closed and shows attention dot while active.
+  // 4. Esc while focus is outside Overview does NOT dismiss it; Esc when focused inside Overview dismisses and sets pref=false -> sticks closed and shows attention dot while active.
+  await p.keyboard.press("Escape");
+  await expect(popover).toBeVisible();
+  await popover.locator("[data-overview-close]").focus();
   await p.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
   await expect(trigger).toHaveAttribute("aria-expanded", "false");
@@ -1742,9 +1745,9 @@ test("OverviewPopover renders Uploads section with user prompt attachments at 32
   await expect(popover).toBeVisible();
   await expect(popover.locator("[data-overview-empty]")).toHaveCount(0);
 
-  const box = await popover.boundingBox();
-  expect(box).not.toBeNull();
-  expect(Math.round(box!.width)).toBe(320);
+  await expect
+    .poll(async () => Math.round((await popover.boundingBox())?.width ?? 0))
+    .toBe(320);
 
   const uploadsGroup = popover.locator('[data-overview-group="uploads"]');
   await expect(uploadsGroup).toBeVisible();
@@ -1759,9 +1762,9 @@ test("OverviewPopover renders Uploads section with user prompt attachments at 32
   await expect(pdfRow).toContainText("spec.pdf");
   await expect(pdfRow).toContainText("PDF · 1.5 MB");
 
-  // Clicking an upload row closes the popover.
+  // Clicking an upload row keeps the popover open (non-modal).
   await imgRow.click();
-  await expect(popover).toHaveCount(0);
+  await expect(popover).toBeVisible();
 
   expect(pageErrors).toEqual([]);
 });
@@ -2269,11 +2272,350 @@ test("OverviewPopover lets composer slash picker consume Escape before dismissin
   await expect(popover).toBeVisible();
   await expect(trigger).toHaveAttribute("aria-expanded", "true");
 
-  // Next Escape (with no composer picker open) dismisses Overview and restores focus to Overview trigger.
+  // Next Escape while focus stays in the composer leaves Overview open (focus-scoped Escape).
+  await p.keyboard.press("Escape");
+  await expect(popover).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+  // Focusing inside Overview and pressing Escape dismisses Overview and restores focus to Overview trigger.
+  await popover.locator("[data-overview-close]").focus();
   await p.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
   await expect(trigger).toHaveAttribute("aria-expanded", "false");
   await expect(trigger).toBeFocused();
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("OverviewPopover and find-bar never overlap in wide or narrow panes, and Transcript find supports Cmd+G / Shift+Cmd+G", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:find-overview",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "find-overview",
+              title: "Find & Overview Geometry",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: {},
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Find & Overview Geometry",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "t-1",
+              generation: 1,
+              prompt_id: "p-1",
+              rewind_target_id: "rw-1",
+              user_prompt: {
+                text: "Find needle alpha right-aligned prompt text",
+                attachments: [],
+              },
+              activity_groups: [],
+              pre_answer_prose: [],
+              final_answer_markdown:
+                "First needle match here.\n\nSecond needle match here.\n\nThird needle match here.",
+              completion: { state: "completed_collapsed", duration_ms: 200 },
+              started_at_ms: Date.now() - 20_000,
+              ended_at_ms: Date.now() - 18_000,
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [
+              {
+                handle: "sub-1",
+                job_kind: "subagent",
+                status: "running",
+                label: "Audit subagent",
+              },
+            ],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  const boxesOverlap = (
+    a: { x: number; y: number; width: number; height: number },
+    b: { x: number; y: number; width: number; height: number },
+  ) =>
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y;
+
+  // Wide chat pane (~1040px chat stage).
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Find & Overview Geometry" })).toBeVisible();
+
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+
+  // Open find bar via Cmd+F and verify non-overlap in wide pane.
+  await p.locator(".thread").click();
+  await p.keyboard.press("Meta+KeyF");
+  const findBar = p.locator("[data-find-bar]");
+  const findInput = p.locator("[data-find-input]");
+  const findCount = p.locator("[data-find-count]");
+  await expect(findBar).toBeVisible();
+
+  await expect
+    .poll(async () => {
+      const fb = await findBar.boundingBox();
+      const ov = await popover.boundingBox();
+      if (!fb || !ov) return true;
+      return boxesOverlap(fb, ov);
+    })
+    .toBe(false);
+
+  // Right-aligned user prompt must not overlap Overview in wide pane.
+  const operatorBox = await p.locator(".operator").first().boundingBox();
+  const wideOverviewBox = await popover.boundingBox();
+  expect(operatorBox).not.toBeNull();
+  expect(wideOverviewBox).not.toBeNull();
+  expect(boxesOverlap(operatorBox!, wideOverviewBox!)).toBe(false);
+
+  // Cmd+G / Shift+Cmd+G navigate through matches.
+  await findInput.fill("needle");
+  await expect(findCount).toHaveText("1 / 4");
+  await p.keyboard.press("Meta+KeyG");
+  await expect(findCount).toHaveText("2 / 4");
+  await p.keyboard.press("Meta+KeyG");
+  await expect(findCount).toHaveText("3 / 4");
+  await p.keyboard.press("Meta+Shift+KeyG");
+  await expect(findCount).toHaveText("2 / 4");
+
+  // Narrow chat pane (< 720px chat stage): find bar and Overview stack cleanly without overlapping.
+  await p.setViewportSize({ width: 680, height: 760 });
+  await expect
+    .poll(async () => {
+      const fb = await findBar.boundingBox();
+      const ov = await popover.boundingBox();
+      if (!fb || !ov) return true;
+      return boxesOverlap(fb, ov);
+    })
+    .toBe(false);
+
+  // Also verify pt-pane-find reopens find bar after closing.
+  await p.keyboard.press("Escape");
+  await expect(findBar).toHaveCount(0);
+  await p.evaluate(() => {
+    window.dispatchEvent(new CustomEvent("pt-pane-find", { detail: {} }));
+  });
+  await expect(findBar).toBeVisible();
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("Escape stops a running turn when Overview is open and focus is outside Overview, while Escape inside Overview closes Overview", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+  const cancelRequests: string[] = [];
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [
+            {
+              session_key: "local:esc-stop",
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "esc-stop",
+              title: "Escape Stop Turn",
+              project_path: "/repo/demo",
+              project_name: "demo",
+              starred: false,
+              lifecycle: "live",
+              activity: { busy: true },
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+              warm_cache: { state: "unknown_or_cold" },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: "Escape Stop Turn",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "t-run",
+              generation: 1,
+              prompt_id: "p-run",
+              rewind_target_id: "rw-run",
+              user_prompt: {
+                text: "Run long audit",
+                attachments: [],
+              },
+              activity_groups: [],
+              pre_answer_prose: [],
+              final_answer_markdown: "",
+              completion: { state: "in_progress", started_at_ms: Date.now() - 3_000 },
+              started_at_ms: Date.now() - 3_000,
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: {
+            jobs: [
+              {
+                handle: "sub-run",
+                job_kind: "subagent",
+                status: "running",
+                label: "Audit helper",
+              },
+            ],
+            artifacts: [],
+            surfaces: [],
+            flags: [],
+            todos: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: req.session_key, entries: [] };
+      } else if (req.type === "cancel_turn") {
+        cancelRequests.push(req.session_key);
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Escape Stop Turn" })).toBeVisible();
+
+  const popover = p.locator("[data-overview-popover]");
+  const trigger = p.locator("[data-overview-trigger]");
+  const composer = p.locator("[data-composer]");
+  await expect(popover).toBeVisible();
+  await expect(p.locator("[data-composer-stop]")).toBeVisible();
+
+  // Focus composer (outside Overview) and press Escape -> cancels running turn, Overview stays open.
+  await composer.click();
+  await p.keyboard.press("Escape");
+  await expect.poll(() => cancelRequests.length).toBe(1);
+  expect(cancelRequests[0]).toBe("local:esc-stop");
+  await expect(popover).toBeVisible();
+
+  // Now focus inside Overview and press Escape -> closes Overview without triggering another cancel_turn.
+  await popover.locator("[data-overview-close]").focus();
+  await p.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  expect(cancelRequests.length).toBe(1);
 
   expect(pageErrors).toEqual([]);
 });
