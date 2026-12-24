@@ -230,6 +230,68 @@ impl DraftNamespace {
     }
 }
 
+fn validate_record_payload(ns: DraftNamespace, key: &str, value: &Value) -> Result<()> {
+    match ns {
+        DraftNamespace::DirtyBuffer => {
+            let obj = value.as_object().ok_or_else(|| {
+                anyhow::anyhow!("dirty buffer payload must be a JSON object")
+            })?;
+            let session_key = obj
+                .get("sessionKey")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("dirty buffer payload missing valid sessionKey")
+                })?;
+            let pane_id = obj
+                .get("paneId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("dirty buffer payload missing valid paneId"))?;
+            let _rel_path = obj
+                .get("relPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("dirty buffer payload missing valid relPath"))?;
+            if !obj.get("content").is_some_and(Value::is_string) {
+                anyhow::bail!("dirty buffer payload missing string content");
+            }
+            if !obj.get("baseSha256").is_some_and(Value::is_string) {
+                anyhow::bail!("dirty buffer payload missing string baseSha256");
+            }
+            if let Some(target_key) = obj.get("targetKey") {
+                if !target_key.as_str().is_some_and(|s| !s.is_empty()) {
+                    anyhow::bail!("dirty buffer payload has invalid targetKey");
+                }
+            }
+            let expected_key = format!("{session_key}\0{pane_id}");
+            if key != expected_key {
+                anyhow::bail!(
+                    "dirty buffer payload identity ({expected_key:?}) does not match record key ({key:?})"
+                );
+            }
+            Ok(())
+        }
+        DraftNamespace::Comment => {
+            if key.is_empty() {
+                anyhow::bail!("comment draft key must not be empty");
+            }
+            let obj = value.as_object().ok_or_else(|| {
+                anyhow::anyhow!("comment draft payload must be a JSON object")
+            })?;
+            if !obj
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                anyhow::bail!("comment draft payload missing non-empty string text");
+            }
+            Ok(())
+        }
+        DraftNamespace::Prompt | DraftNamespace::Interview => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DraftRecordFile {
     schema_version: u64,
@@ -448,6 +510,10 @@ impl DraftRecordStore {
                 } else {
                     record.value
                 };
+                if validate_record_payload(ns, &record.key, &hydrated).is_err() {
+                    Self::quarantine_record(path, quarantine, recovery_warnings)?;
+                    return Ok(RecordLoadOutcome::Quarantined);
+                }
                 match ns {
                     DraftNamespace::Prompt => {
                         self.prompt_drafts.insert(record.key.clone(), hydrated);
@@ -592,6 +658,7 @@ impl DraftRecordStore {
 
         match value {
             Some(hydrated_val) => {
+                validate_record_payload(ns, &key, &hydrated_val)?;
                 let mut new_digests = BTreeSet::new();
                 let mut created_blobs = BTreeSet::new();
                 let externalized = if ns.uses_attachment_blobs() {
@@ -4323,6 +4390,235 @@ mod tests {
         assert_eq!(reloaded.recovery_warnings().len(), 1);
         assert_eq!(reloaded.recovery_warnings()[0].affected_data, "dirty_buffer");
         assert!(!corrupt_path.exists(), "corrupt file must be quarantined");
+        let quarantine_path = PathBuf::from(&reloaded.recovery_warnings()[0].quarantine_path);
+        assert!(quarantine_path.is_file(), "quarantine file must exist");
+        #[cfg(unix)]
+        assert_mode_0600(&quarantine_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_buffer_structurally_corrupt_payload_is_quarantined_and_rejected_on_put() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-dirty-buffer-bad-schema-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut store = ClientStore::load(&dir).expect("load empty store");
+
+        let valid_key = "local:s1\0fs:valid.ts".to_string();
+        let valid_snap = json!({
+            "sessionKey": "local:s1",
+            "paneId": "fs:valid.ts",
+            "relPath": "valid.ts",
+            "content": "const ok = true;",
+            "baseSha256": "sha-valid"
+        });
+        store
+            .put_entry(
+                ClientStoreNamespace::DirtyBuffers,
+                valid_key.clone(),
+                Some(valid_snap.clone()),
+            )
+            .expect("put valid dirty buffer");
+
+        // put_entry must reject structurally invalid dirty buffer payloads.
+        let bad_key = "local:s1\0fs:broken.ts".to_string();
+        assert!(
+            store
+                .put_entry(
+                    ClientStoreNamespace::DirtyBuffers,
+                    bad_key.clone(),
+                    Some(json!({
+                        "sessionKey": "local:s1",
+                        "paneId": "fs:broken.ts",
+                        "relPath": "broken.ts",
+                        "baseSha256": "sha-broken"
+                        // missing required "content"
+                    })),
+                )
+                .is_err(),
+            "put_entry must reject dirty buffer missing content"
+        );
+        assert!(
+            store
+                .put_entry(
+                    ClientStoreNamespace::DirtyBuffers,
+                    bad_key.clone(),
+                    Some(json!({
+                        "sessionKey": "local:s1",
+                        "paneId": "fs:broken.ts",
+                        "relPath": "broken.ts",
+                        "targetKey": 42,
+                        "content": "oops",
+                        "baseSha256": "sha-broken"
+                    })),
+                )
+                .is_err(),
+            "put_entry must reject dirty buffer with non-string targetKey"
+        );
+
+        // Write a valid envelope with a structurally corrupt payload directly to disk.
+        let corrupt_path = dir
+            .join("drafts")
+            .join(format!("buffer-{}.json", sha256_hex(bad_key.as_bytes())));
+        let corrupt_envelope = json!({
+            "schema_version": CURRENT_STORE_SCHEMA_VERSION,
+            "namespace": "dirty_buffers",
+            "key": bad_key,
+            "value": {
+                "sessionKey": "local:s1",
+                "paneId": "fs:broken.ts",
+                "relPath": "broken.ts",
+                "content": 12345,
+                "baseSha256": "sha-broken"
+            }
+        });
+        std::fs::write(
+            &corrupt_path,
+            serde_json::to_vec_pretty(&corrupt_envelope).expect("serialize envelope"),
+        )
+        .expect("write corrupt dirty buffer envelope");
+
+        let reloaded = ClientStore::load(&dir).expect("reload store");
+        assert_eq!(reloaded.dirty_buffers().len(), 1);
+        assert_eq!(reloaded.get_dirty_buffer(&valid_key), Some(&valid_snap));
+        assert_eq!(reloaded.get_dirty_buffer(&bad_key), None);
+        assert_eq!(reloaded.recovery_warnings().len(), 1);
+        assert_eq!(reloaded.recovery_warnings()[0].affected_data, "dirty_buffer");
+        assert!(!corrupt_path.exists(), "corrupt file must be quarantined");
+        let quarantine_path = PathBuf::from(&reloaded.recovery_warnings()[0].quarantine_path);
+        assert!(quarantine_path.is_file(), "quarantine file must exist");
+        #[cfg(unix)]
+        assert_mode_0600(&quarantine_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_buffer_identity_mismatch_is_quarantined_and_rejected_on_put() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-dirty-buffer-mismatch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut store = ClientStore::load(&dir).expect("load empty store");
+
+        let record_key = "local:s1\0fs:file-a.ts".to_string();
+        let mismatched_payload = json!({
+            "sessionKey": "local:s2",
+            "paneId": "fs:file-b.ts",
+            "relPath": "file-b.ts",
+            "content": "wrong session edits",
+            "baseSha256": "sha-b"
+        });
+
+        assert!(
+            store
+                .put_entry(
+                    ClientStoreNamespace::DirtyBuffers,
+                    record_key.clone(),
+                    Some(mismatched_payload.clone()),
+                )
+                .is_err(),
+            "put_entry must reject dirty buffer whose payload identity mismatches record key"
+        );
+
+        let drafts_dir = dir.join("drafts");
+        std::fs::create_dir_all(&drafts_dir).expect("create drafts dir");
+        let mismatch_path = drafts_dir.join(format!(
+            "buffer-{}.json",
+            sha256_hex(record_key.as_bytes())
+        ));
+        let envelope = json!({
+            "schema_version": CURRENT_STORE_SCHEMA_VERSION,
+            "namespace": "dirty_buffers",
+            "key": record_key,
+            "value": mismatched_payload
+        });
+        std::fs::write(
+            &mismatch_path,
+            serde_json::to_vec_pretty(&envelope).expect("serialize envelope"),
+        )
+        .expect("write mismatched dirty buffer");
+
+        let reloaded = ClientStore::load(&dir).expect("reload store");
+        assert!(reloaded.dirty_buffers().is_empty());
+        assert_eq!(reloaded.recovery_warnings().len(), 1);
+        assert_eq!(reloaded.recovery_warnings()[0].affected_data, "dirty_buffer");
+        assert!(!mismatch_path.exists(), "mismatched file must be quarantined");
+        let quarantine_path = PathBuf::from(&reloaded.recovery_warnings()[0].quarantine_path);
+        assert!(quarantine_path.is_file(), "quarantine file must exist");
+        #[cfg(unix)]
+        assert_mode_0600(&quarantine_path);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comment_draft_structurally_corrupt_payload_is_quarantined_and_rejected_on_put() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-comment-draft-corrupt-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut store = ClientStore::load(&dir).expect("load empty store");
+
+        let valid_key = "diff:[\"local:s1\",\"\",\"src/app.ts\",\"@\",\"new\",10,10]".to_string();
+        let valid_val = json!({ "text": "keep this comment" });
+        store
+            .put_entry(
+                ClientStoreNamespace::CommentDrafts,
+                valid_key.clone(),
+                Some(valid_val.clone()),
+            )
+            .expect("put valid comment draft");
+
+        let bad_key = "diff:[\"local:s1\",\"\",\"src/bad.ts\",\"@\",\"new\",20,20]".to_string();
+        for invalid in [
+            json!("bare string"),
+            json!({}),
+            json!({ "text": "" }),
+            json!({ "text": 42 }),
+            json!([]),
+        ] {
+            assert!(
+                store
+                    .put_entry(
+                        ClientStoreNamespace::CommentDrafts,
+                        bad_key.clone(),
+                        Some(invalid),
+                    )
+                    .is_err(),
+                "put_entry must reject structurally invalid comment draft"
+            );
+        }
+
+        // Write a valid envelope with a structurally corrupt comment draft payload to disk.
+        let corrupt_path = dir
+            .join("drafts")
+            .join(format!("comment-{}.json", sha256_hex(bad_key.as_bytes())));
+        let corrupt_envelope = json!({
+            "schema_version": CURRENT_STORE_SCHEMA_VERSION,
+            "namespace": "comment_drafts",
+            "key": bad_key,
+            "value": { "text": 999 }
+        });
+        std::fs::write(
+            &corrupt_path,
+            serde_json::to_vec_pretty(&corrupt_envelope).expect("serialize envelope"),
+        )
+        .expect("write corrupt comment draft");
+
+        let reloaded = ClientStore::load(&dir).expect("reload store");
+        let snapshot = reloaded.snapshot();
+        assert_eq!(snapshot.comment_drafts.len(), 1);
+        assert_eq!(snapshot.comment_drafts.get(&valid_key), Some(&valid_val));
+        assert_eq!(snapshot.comment_drafts.get(&bad_key), None);
+        assert_eq!(reloaded.recovery_warnings().len(), 1);
+        assert_eq!(reloaded.recovery_warnings()[0].affected_data, "draft_record");
+        assert!(!corrupt_path.exists(), "corrupt comment draft must be quarantined");
         let quarantine_path = PathBuf::from(&reloaded.recovery_warnings()[0].quarantine_path);
         assert!(quarantine_path.is_file(), "quarantine file must exist");
         #[cfg(unix)]
