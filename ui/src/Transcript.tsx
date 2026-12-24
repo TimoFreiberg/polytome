@@ -2499,7 +2499,14 @@ function TurnView(p: {
     if (!ask()) return;
     queueMicrotask(() => cancelRewindBtn?.focus({ preventScroll: true }));
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isImeEvent(e) || hasOpenModal()) return;
+      if (
+        e.defaultPrevented ||
+        e.key !== "Escape" ||
+        isImeEvent(e) ||
+        hasOpenModal()
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       dismissRewindConfirm();
@@ -2736,6 +2743,7 @@ function TurnView(p: {
           data-rewind-confirm
           data-ui-control
           onKeyDown={(e) => {
+            if (e.defaultPrevented || isImeEvent(e)) return;
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
@@ -4088,11 +4096,31 @@ export function Transcript(p: {
       if (e.key === "Escape" && findOpen()) {
         const myPane = el.closest("[data-pane]");
         if (!myPane || myPane.hasAttribute("hidden")) return;
+        if (myPane.querySelector("[data-rewind-confirm], .rewind-confirm")) {
+          return;
+        }
         const shouldYieldEscape = (node: EventTarget | null) => {
           if (!(node instanceof Element)) return false;
           if (
             node.closest(
-              ".cm-editor, [data-overview-popover], [data-overview-trigger]",
+              ".cm-editor, [data-overview-popover], .suggestions-popover, [data-prompt-history-search], .prompt-history-search, [data-history-search], .history-search, .foot-pop, .context-menu, [data-rewind-confirm], .rewind-confirm",
+            )
+          ) {
+            return true;
+          }
+          const overviewTrigger = node.closest("[data-overview-trigger]");
+          if (
+            overviewTrigger &&
+            (overviewTrigger.getAttribute("aria-expanded") === "true" ||
+              !!document.querySelector("[data-overview-popover]"))
+          ) {
+            return true;
+          }
+          const composeWrap = node.closest(".compose-wrap");
+          if (
+            composeWrap &&
+            composeWrap.querySelector(
+              '.suggestions-popover, .suggestions, [data-prompt-history-search], .prompt-history-search, [data-history-search], .history-search, .foot-pop, [role="listbox"], [role="menu"], [role="dialog"]',
             )
           ) {
             return true;
@@ -4169,6 +4197,7 @@ export function Transcript(p: {
             value={findQuery()}
             onInput={(e) => setFindQuery(e.currentTarget.value)}
             onKeyDown={(e) => {
+              if (e.defaultPrevented || isImeEvent(e)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
                 stepFind(e.shiftKey ? -1 : 1);
