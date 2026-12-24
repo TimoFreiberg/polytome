@@ -3486,6 +3486,15 @@ impl SessionReducer {
             .iter()
             .map(|(id, _)| id.as_str())
             .collect();
+        let use_reconcile = reason != SnapshotReplaceReason::Initial || self.activity_seeded;
+        let is_turn_already_finalized = |id: &str| {
+            if use_reconcile {
+                self.activity_machine
+                    .is_turn_finalized_in_baseline(id, &confirmed_outcome_ids)
+            } else {
+                confirmed_outcome_ids.contains(id)
+            }
+        };
         let active_turn_state = sync_value.turn.as_ref().filter(|t| t.phase != "idle");
         let raw_active_turn_id = active_turn_state.map(|turn_state| {
             turn_state
@@ -3495,7 +3504,7 @@ impl SessionReducer {
         });
         let active_turn_already_finalized = raw_active_turn_id
             .as_deref()
-            .is_some_and(|id| confirmed_outcome_ids.contains(id));
+            .is_some_and(&is_turn_already_finalized);
         let active_turn_id = if active_turn_already_finalized {
             None
         } else {
@@ -3505,7 +3514,6 @@ impl SessionReducer {
         let anonymous_turn_in_flight =
             state_value.turn_in_flight && active_turn_id.is_none() && !active_turn_already_finalized;
         let systemic_error = summarize_systemic_failure(&state_value.systemic_failure);
-        let use_reconcile = reason != SnapshotReplaceReason::Initial || self.activity_seeded;
         if use_reconcile {
             let finalized_turn_ids: Vec<String> = self
                 .slots
@@ -3513,8 +3521,7 @@ impl SessionReducer {
                 .filter_map(|slot| match slot {
                     TranscriptSlot::Turn(id)
                         if active_turn_id.as_deref() != Some(id.as_str())
-                            && (confirmed_outcome_ids.contains(id.as_str())
-                                || self.activity_machine.is_turn_finalized(id)) =>
+                            && is_turn_already_finalized(id.as_str()) =>
                     {
                         Some(id.clone())
                     }
@@ -3535,7 +3542,9 @@ impl SessionReducer {
                 .iter()
                 .filter_map(|slot| match slot {
                     TranscriptSlot::Turn(id)
-                        if active_turn_id.as_deref() != Some(id.as_str()) =>
+                        if active_turn_id.as_deref() != Some(id.as_str())
+                            && (!anonymous_turn_in_flight
+                                || is_turn_already_finalized(id.as_str())) =>
                     {
                         Some(id.clone())
                     }
@@ -3659,8 +3668,7 @@ impl SessionReducer {
             .activity_machine
             .pending_outcome_turn_id()
             .map(str::to_string);
-        let anonymous_pending =
-            self.activity_machine.is_outcome_pending() && machine_pending.is_none();
+        let anonymous_active_or_pending = self.activity_machine.has_anonymous_activity();
         let mut finalized = Vec::new();
         for slot in &self.slots {
             let TranscriptSlot::Turn(turn_id) = slot else {
@@ -3672,7 +3680,7 @@ impl SessionReducer {
             {
                 continue;
             }
-            if (require_machine_finalized || anonymous_pending)
+            if (require_machine_finalized || anonymous_active_or_pending)
                 && !self.activity_machine.is_turn_finalized(turn_id)
             {
                 continue;
@@ -8036,5 +8044,194 @@ mod tests {
         assert!(!r.activity().turn_in_flight);
         assert!(r.activity().unread_completion);
         assert_eq!(r.activity_machine().active_turn_id(), None);
+    }
+
+    #[test]
+    fn initial_anonymous_in_flight_turn_does_not_seed_unresolved_prompt_as_finalized() {
+        fn make_user_item(raw_index: u64, prompt_id: &str) -> PublicHistoryItemV1 {
+            serde_json::from_value(serde_json::json!({
+                "raw_index": raw_index,
+                "lineage": "main",
+                "prompt_id": prompt_id,
+                "emitted_at": "2026-12-20T12:00:00Z",
+                "attribution": { "provenance": "user", "secret_coverage": "none" },
+                "body": {
+                    "type": "user_message",
+                    "content": { "text": format!("Prompt {prompt_id}"), "truncated": false },
+                    "attachments": []
+                }
+            }))
+            .expect("user history item")
+        }
+        fn make_outcome_item(raw_index: u64, prompt_id: &str, outcome: &str) -> PublicHistoryItemV1 {
+            PublicHistoryItemV1 {
+                raw_index,
+                lineage: "main".into(),
+                attribution: pt_wire::PublicAttributionV1 {
+                    facet: None,
+                    model: None,
+                    provenance: "assistant".into(),
+                    secret_coverage: "none".into(),
+                    unknown_fields: BTreeMap::new(),
+                },
+                prompt_id: Some(prompt_id.into()),
+                emitted_at: Some("2026-12-20T12:00:05Z".into()),
+                body: PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                    prompt_id: prompt_id.into(),
+                    outcome: outcome.into(),
+                    ended_at: "2026-12-20T12:00:05Z".into(),
+                    superseded_by: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            }
+        }
+
+        // Initial baseline where /state reports turn_in_flight=true, /sync has no active turn
+        // (anonymous in-flight), and /history has completed t1 plus unresolved candidate t2.
+        let mut r = test_reducer();
+        let mut initial = make_idle_baseline(0, serde_json::Value::Null);
+        initial.state.value.turn_in_flight = true;
+        initial.history_items.push(make_user_item(0, "t1"));
+        initial
+            .history_items
+            .push(make_outcome_item(1, "t1", "completed"));
+        initial.history_items.push(make_user_item(2, "t2"));
+        let _ = r.replace_baseline(initial, SnapshotReplaceReason::Initial);
+
+        assert!(r.activity().turn_in_flight);
+        assert!(r.activity_machine().is_turn_finalized("t1"));
+        assert!(
+            !r.activity_machine().is_turn_finalized("t2"),
+            "unresolved candidate t2 must not be seeded as finalized while anonymous turn is in flight"
+        );
+        let t2_initial = r
+            .snapshot()
+            .transcript
+            .into_iter()
+            .find_map(|item| match item {
+                TranscriptItem::Turn(t) if t.turn_id == "t2" => Some(t),
+                _ => None,
+            })
+            .expect("t2 in transcript");
+        assert!(
+            matches!(t2_initial.completion, TurnCompletionState::InProgress { .. }),
+            "unresolved candidate t2 must stay InProgress, got {:?}",
+            t2_initial.completion
+        );
+
+        // When t2's TurnOutcomeV1 arrives, the anonymous in-flight turn must settle cleanly.
+        let page = pt_wire::PublicHistoryPageV1 {
+            checkpoint_id: "cp-anon".into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            items: vec![make_outcome_item(3, "t2", "completed")],
+            total_items: 4,
+            next_page: None,
+            truncated: false,
+            unknown_fields: BTreeMap::new(),
+        };
+        let _ = r.apply_history_page_incremental(&page, &[]);
+
+        assert!(!r.activity().turn_in_flight);
+        assert!(!r.activity_machine().is_outcome_pending());
+        assert!(r.activity().unread_completion);
+        assert!(r.activity_machine().is_turn_finalized("t2"));
+    }
+
+    #[test]
+    fn resync_with_stale_sync_does_not_recreate_already_finalized_turn_as_in_progress() {
+        fn make_user_item(raw_index: u64, prompt_id: &str) -> PublicHistoryItemV1 {
+            serde_json::from_value(serde_json::json!({
+                "raw_index": raw_index,
+                "lineage": "main",
+                "prompt_id": prompt_id,
+                "emitted_at": "2026-12-20T12:00:00Z",
+                "attribution": { "provenance": "user", "secret_coverage": "none" },
+                "body": {
+                    "type": "user_message",
+                    "content": { "text": format!("Prompt {prompt_id}"), "truncated": false },
+                    "attachments": []
+                }
+            }))
+            .expect("user history item")
+        }
+        fn make_outcome_item(raw_index: u64, prompt_id: &str, outcome: &str) -> PublicHistoryItemV1 {
+            PublicHistoryItemV1 {
+                raw_index,
+                lineage: "main".into(),
+                attribution: pt_wire::PublicAttributionV1 {
+                    facet: None,
+                    model: None,
+                    provenance: "assistant".into(),
+                    secret_coverage: "none".into(),
+                    unknown_fields: BTreeMap::new(),
+                },
+                prompt_id: Some(prompt_id.into()),
+                emitted_at: Some("2026-12-20T12:00:05Z".into()),
+                body: PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                    prompt_id: prompt_id.into(),
+                    outcome: outcome.into(),
+                    ended_at: "2026-12-20T12:00:05Z".into(),
+                    superseded_by: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            }
+        }
+
+        let mut r = test_reducer();
+        let _ = r.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r, "2", 1, "t1");
+        let page = pt_wire::PublicHistoryPageV1 {
+            checkpoint_id: "cp-1".into(),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+            items: vec![
+                make_user_item(0, "t1"),
+                make_outcome_item(1, "t1", "completed"),
+            ],
+            total_items: 2,
+            next_page: None,
+            truncated: false,
+            unknown_fields: BTreeMap::new(),
+        };
+        let _ = r.apply_history_page_incremental(&page, &[]);
+        assert!(r.activity_machine().is_turn_finalized("t1"));
+        assert!(!r.activity().turn_in_flight);
+
+        // Stale resync: /sync still claims t1 is streaming, while fetched history lacks t1's
+        // TurnOutcomeV1 (e.g. stale/truncated snapshot). Both activity and transcript must agree
+        // that t1 is already finalized and NOT in-progress.
+        let mut stale_resync = make_idle_baseline(0, serde_json::Value::Null);
+        stale_resync.sync.value.turn = Some(pt_wire::PublicTurnStateV1 {
+            generation: 1,
+            phase: "streaming".into(),
+            prompt_id: Some("t1".into()),
+            cancel_requested: false,
+            retry: None,
+            unknown_fields: BTreeMap::new(),
+        });
+        stale_resync.state.value.turn_in_flight = true;
+        stale_resync.history_items.push(make_user_item(0, "t1"));
+        let _ = r.replace_baseline(stale_resync, SnapshotReplaceReason::Resync);
+
+        assert!(!r.activity().turn_in_flight);
+        assert_eq!(r.activity_machine().active_turn_id(), None);
+        let t1 = r
+            .snapshot()
+            .transcript
+            .into_iter()
+            .find_map(|item| match item {
+                TranscriptItem::Turn(t) if t.turn_id == "t1" => Some(t),
+                _ => None,
+            })
+            .expect("t1 in transcript");
+        assert!(
+            !matches!(t1.completion, TurnCompletionState::InProgress { .. }),
+            "stale /sync must not recreate already-finalized turn as InProgress, got {:?}",
+            t1.completion
+        );
     }
 }

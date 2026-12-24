@@ -174,8 +174,24 @@ impl SessionActivityMachine {
         self.pending_outcome_turn_id.is_some() || self.pending_outcome_anonymous
     }
 
+    /// True when an anonymous (id-less) turn is either actively in-flight or awaiting outcome
+    /// confirmation.
+    pub fn has_anonymous_activity(&self) -> bool {
+        self.anonymous_turn_in_flight || self.pending_outcome_anonymous
+    }
+
     pub fn is_turn_finalized(&self, turn_id: &str) -> bool {
         self.finalized_turns.contains(turn_id)
+    }
+
+    /// Shared predicate for whether `turn_id` is already finalized in a baseline: either confirmed
+    /// by a `TurnOutcomeV1` in the fetched history or previously finalized in this machine.
+    pub fn is_turn_finalized_in_baseline(
+        &self,
+        turn_id: &str,
+        confirmed_outcome_ids: &HashSet<&str>,
+    ) -> bool {
+        confirmed_outcome_ids.contains(turn_id) || self.finalized_turns.contains(turn_id)
     }
 
     pub fn unread_completion(&self) -> bool {
@@ -324,9 +340,9 @@ pub fn apply_activity_transition(
                 .iter()
                 .map(|(id, _)| id.as_str())
                 .collect();
-            let active_turn_already_finalized = active_turn_id.as_deref().is_some_and(|id| {
-                confirmed_outcome_ids.contains(id) || machine.finalized_turns.contains(id)
-            });
+            let active_turn_already_finalized = active_turn_id
+                .as_deref()
+                .is_some_and(|id| machine.is_turn_finalized_in_baseline(id, &confirmed_outcome_ids));
             let effective_active_turn_id = if active_turn_already_finalized {
                 None
             } else {

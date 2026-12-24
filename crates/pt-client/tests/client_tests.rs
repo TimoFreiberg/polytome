@@ -4352,3 +4352,168 @@ async fn subscribed_pending_outcome_keeps_retrying_beyond_fast_window_without_ss
     sub.shutdown().await;
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn control_refresh_requests_stay_ordered_behind_queued_events_under_backpressure() {
+    let handle = start_sim("0simrefreshorder").await;
+    let config = SessionSubscriberConfig {
+        outbound_event_capacity: 2,
+        ..SessionSubscriberConfig::default()
+    };
+    let mut sub = start_sub(&handle, config).await;
+    let control = sub.control_handle();
+    let controller = handle.controller();
+
+    // Fill the capacity-2 outbound channel with non-delta header updates while consumer is paused.
+    for i in 0..6 {
+        controller.emit_daemon_event(
+            serde_json::from_value(json!({
+                "type": "session_title_changed",
+                "source": "user",
+                "title": format!("Queued {i}"),
+                "title_applied": true
+            }))
+            .expect("title"),
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Request state + catalog refreshes through the ordered control channel while backpressured.
+    control.request_refresh_state();
+    control.request_refresh_catalog();
+
+    // Drain events: all already-queued events (Queued 0, Queued 1) must arrive BEFORE the
+    // refresh events (no overtaking under backpressure), and all 6 queued titles must arrive
+    // in strict order without drops.
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("initial snapshot")
+        .expect("event");
+    assert!(matches!(
+        initial,
+        BridgeEvent::SessionSnapshotReplaced { .. }
+    ));
+
+    let mut seen_titles = Vec::new();
+    let mut saw_attached_refresh = false;
+    let mut saw_catalog_refresh = false;
+    while !(saw_attached_refresh && saw_catalog_refresh && seen_titles.len() >= 6) {
+        let ev = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+            .await
+            .expect("ordered event")
+            .expect("event");
+        match ev {
+            BridgeEvent::SessionHeaderUpdated { header, .. }
+                if header.title.starts_with("Queued ") =>
+            {
+                // Ignore duplicate title re-emitted by refresh_state().
+                if seen_titles.last() != Some(&header.title) {
+                    seen_titles.push(header.title);
+                }
+            }
+            BridgeEvent::SessionAttachedUpdated { .. } => {
+                assert!(
+                    seen_titles.len() >= 2,
+                    "state refresh overtook already-queued events: saw {:?}",
+                    seen_titles
+                );
+                saw_attached_refresh = true;
+            }
+            BridgeEvent::SessionCatalogUpdated { .. } => {
+                assert!(
+                    seen_titles.len() >= 2,
+                    "catalog refresh overtook already-queued events: saw {:?}",
+                    seen_titles
+                );
+                saw_catalog_refresh = true;
+            }
+            _ => {}
+        }
+    }
+    let expected: Vec<String> = (0..6).map(|i| format!("Queued {i}")).collect();
+    assert_eq!(seen_titles, expected);
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn stalled_network_refresh_services_flush_deadline_and_cancels_on_stop() {
+    let handle = start_sim("0simstalledflush").await;
+    let config = SessionSubscriberConfig {
+        turn_delta_coalesce_interval: Duration::from_millis(24),
+        ..SessionSubscriberConfig::default()
+    };
+    let mut sub = start_sub(&handle, config).await;
+    let controller = handle.controller();
+
+    // Drain initial snapshot.
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("initial snapshot")
+        .expect("event");
+    assert!(matches!(
+        initial,
+        BridgeEvent::SessionSnapshotReplaced { .. }
+    ));
+
+    // Stall /state for 5s, then emit a streaming delta (arming the 24ms flush deadline)
+    // and immediately trigger a state refresh so the loop enters the stalled HTTP fetch.
+    controller.set_state_delay_ms(5_000);
+    let _run = controller.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose("Streaming delta during stalled refresh")
+            .without_turn_outcome()
+            .leave_open(),
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    sub.request_refresh_state();
+
+    // Even though /state is stalled for 5s, the 24ms flush deadline must still deliver
+    // the coalesced TurnUpdated event promptly.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut saw_turn_text = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(Some(ev)) = tokio::time::timeout(remaining, sub.next_event()).await {
+            if let BridgeEvent::SessionTurnDelta { turn, .. } = ev {
+                let text = turn
+                    .final_answer_markdown
+                    .clone()
+                    .unwrap_or_else(|| turn.pre_answer_prose.join(""));
+                if text.contains("Streaming delta during stalled refresh") {
+                    saw_turn_text = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_turn_text,
+        "24ms flush deadline must still emit coalesced TurnUpdated while refresh is stalled"
+    );
+
+    // Stop must cancel the stalled 5s /state request immediately instead of blocking.
+    tokio::time::timeout(Duration::from_millis(500), sub.shutdown())
+        .await
+        .expect("shutdown must cancel stalled network refresh immediately");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn stalled_resync_baseline_cancels_immediately_on_stop() {
+    let handle = start_sim("0simstalledresync").await;
+    let sub = start_sub(&handle, SessionSubscriberConfig::default()).await;
+    let controller = handle.controller();
+
+    controller.set_state_delay_ms(5_000);
+    sub.request_resync(SnapshotReplaceReason::Resync);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    tokio::time::timeout(Duration::from_millis(500), sub.shutdown())
+        .await
+        .expect("shutdown must cancel stalled baseline resync immediately");
+
+    handle.shutdown().await;
+}

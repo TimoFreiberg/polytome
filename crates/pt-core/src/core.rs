@@ -38,7 +38,7 @@ use pt_client::{
     reload_status_waiting_for_idle, scan_scratch_artifacts, start_subscription,
     summarize_systemic_failure, ActivityTransition, ClientError, DaemonClient, HistoryTail,
     PluginHttpResponse, SessionActivityMachine, SessionMetadata, SessionSubscriber,
-    SessionSubscriberConfig, ZeroizingToken,
+    SessionSubscriberConfig, SubscriptionControlHandle, ZeroizingToken,
 };
 use pt_fleet::{
     expand_tilde_local, get_vcs_diff_in_workspace, get_vcs_status_in_workspace, host_fs_for_host,
@@ -1499,6 +1499,7 @@ impl FleetState {
 
 struct SubscriptionEntry {
     subscriber: SessionSubscriber,
+    control: Option<SubscriptionControlHandle>,
     task: JoinHandle<()>,
 }
 
@@ -1809,6 +1810,17 @@ impl SubscriptionTable {
                 ready: true,
                 ..
             }) => Some(entry.subscriber.clone()),
+            _ => None,
+        }
+    }
+
+    fn active_control(&self, session_key: &str) -> Option<SubscriptionControlHandle> {
+        match self.slots.get(session_key) {
+            Some(SubscriptionSlot::Active {
+                entry,
+                ready: true,
+                ..
+            }) => entry.control.clone(),
             _ => None,
         }
     }
@@ -2577,6 +2589,22 @@ fn apply_polled_activity_snapshot(
                 tracker.history_offset = initial_offset.saturating_add(tail.item_count() as u64);
                 tracker.last_raw_index = max_raw;
 
+                let live_turn_already_finalized = live_turn_id
+                    .as_deref()
+                    .is_some_and(|id| outcome_turn_ids.contains(id));
+                let effective_live_turn_id = if live_turn_already_finalized {
+                    None
+                } else {
+                    live_turn_id
+                };
+                let anonymous_turn_in_flight = live_turn_in_flight
+                    && effective_live_turn_id.is_none()
+                    && !live_turn_already_finalized;
+                finalized_turn_ids.retain(|id| {
+                    effective_live_turn_id.as_deref() != Some(id.as_str())
+                        && (!anonymous_turn_in_flight || outcome_turn_ids.contains(id.as_str()))
+                });
+
                 if !tail.is_complete() {
                     // Partial initial baseline: record turns seen so far and advance the
                     // resumable scan cursor without marking initialized or advancing
@@ -2590,20 +2618,6 @@ fn apply_polled_activity_snapshot(
                     tracker.history_tail_incomplete = true;
                     return;
                 }
-
-                let live_turn_already_finalized = live_turn_id
-                    .as_deref()
-                    .is_some_and(|id| outcome_turn_ids.contains(id));
-                let effective_live_turn_id = if live_turn_already_finalized {
-                    None
-                } else {
-                    live_turn_id
-                };
-                let anonymous_turn_in_flight = live_turn_in_flight
-                    && effective_live_turn_id.is_none()
-                    && !live_turn_already_finalized;
-                finalized_turn_ids
-                    .retain(|id| effective_live_turn_id.as_deref() != Some(id.as_str()));
 
                 tracker.activity.apply(ActivityTransition::SeedBaseline {
                     finalized_turn_ids,
@@ -4949,17 +4963,14 @@ async fn attempt_auto_reload_for_session(
                     .auto_reload
                     .confirm_generation_if_unchanged(session_key, expected_token, gen);
                 inner.update_session_reload_status(session_key, None);
-                if let Some(sub) = subscriber {
-                    if let Ok(events) = sub.refresh_state().await {
-                        for ev in events {
-                            inner.emit_event(ev);
-                        }
-                    }
-                    if let Ok(events) = sub.refresh_catalog().await {
-                        for ev in events {
-                            inner.emit_event(ev);
-                        }
-                    }
+                if let Some(control) = inner
+                    .subscriptions
+                    .lock()
+                    .ok()
+                    .and_then(|subs| subs.active_control(session_key))
+                {
+                    control.request_refresh_state();
+                    control.request_refresh_catalog();
                 }
             } else {
                 match (sse_needs_attention, current_sub_status, http_status) {
@@ -5328,6 +5339,7 @@ async fn start_live_subscription_claimed(
     }
 
     let subscriber = subscription.subscriber().clone();
+    let control = subscription.control_handle();
     let baseline_saved_rev = match sync_session_evidence(
         inner,
         session_key,
@@ -5614,7 +5626,15 @@ async fn start_live_subscription_claimed(
                 }
             });
             subscriptions
-                .commit_active(session_key, gen, SubscriptionEntry { subscriber, task })
+                .commit_active(
+                    session_key,
+                    gen,
+                    SubscriptionEntry {
+                        subscriber,
+                        control: Some(control),
+                        task,
+                    },
+                )
                 .is_ok()
         }
     };
@@ -12694,6 +12714,7 @@ mod tests {
                     gen,
                     SubscriptionEntry {
                         subscriber,
+                        control: None,
                         task: dummy_task,
                     },
                 )
@@ -17316,5 +17337,47 @@ mod tests {
         drop(core);
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn polled_initial_anonymous_in_flight_turn_does_not_finalize_unresolved_prompt() {
+        let mut tracker = BackgroundTracker::default();
+        let mut last_active = None;
+        let init_tail = make_history_tail(
+            vec![
+                user_history_item(0, "t1"),
+                outcome_history_item(1, "t1", "completed"),
+                user_history_item(2, "t2"),
+            ],
+            3,
+        );
+        poll_step(
+            &mut tracker,
+            &make_polled_sync("c0", None, 0),
+            &make_polled_state(true, Value::Null),
+            Some(Ok(&init_tail)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert!(tracker.activity.turn_in_flight());
+        assert!(tracker.activity.is_turn_finalized("t1"));
+        assert!(
+            !tracker.activity.is_turn_finalized("t2"),
+            "unresolved candidate t2 must not be finalized while anonymous turn is in flight"
+        );
+
+        let settle_tail = make_history_tail(vec![outcome_history_item(3, "t2", "completed")], 4);
+        poll_step(
+            &mut tracker,
+            &make_polled_sync("c1", None, 0),
+            &make_polled_state(false, Value::Null),
+            Some(Ok(&settle_tail)),
+            &mut last_active,
+        );
+        let summary = tracker.activity.summary(0, 0, None);
+        assert!(!summary.turn_in_flight);
+        assert!(!tracker.activity.is_outcome_pending());
+        assert!(summary.unread_completion);
+        assert!(tracker.activity.is_turn_finalized("t2"));
     }
 }
