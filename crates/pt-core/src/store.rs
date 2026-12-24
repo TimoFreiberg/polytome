@@ -269,6 +269,12 @@ fn collect_blob_digests_from_value(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
+enum RecordLoadOutcome {
+    Loaded,
+    Missing,
+    Quarantined,
+}
+
 enum DiskBlobScan {
     UnsafeToGc,
     LiveDigests(BTreeSet<String>),
@@ -370,7 +376,10 @@ impl DraftRecordStore {
         }
 
         for path in paths {
-            if self.load_record_file(&path, quarantine, recovery_warnings)? {
+            if matches!(
+                self.load_record_file(&path, None, quarantine, recovery_warnings)?,
+                RecordLoadOutcome::Quarantined
+            ) {
                 had_quarantine = true;
             }
         }
@@ -381,27 +390,33 @@ impl DraftRecordStore {
     fn load_record_file<F>(
         &mut self,
         path: &Path,
+        expected: Option<(DraftNamespace, &str)>,
         quarantine: &F,
         recovery_warnings: &mut Vec<StoreRecoveryWarning>,
-    ) -> Result<bool>
+    ) -> Result<RecordLoadOutcome>
     where
         F: Fn(&Path, &str) -> Result<PathBuf>,
     {
         let outcome = read_json_partition::<DraftRecordFile>(path, "draft record", false)?;
         match outcome {
-            PartitionReadOutcome::Missing => Ok(false),
+            PartitionReadOutcome::Missing => Ok(RecordLoadOutcome::Missing),
             PartitionReadOutcome::Malformed => {
                 Self::quarantine_record(path, quarantine, recovery_warnings)?;
-                Ok(true)
+                Ok(RecordLoadOutcome::Quarantined)
             }
             PartitionReadOutcome::Loaded(record) => {
                 let Some(ns) = DraftNamespace::from_str(&record.namespace) else {
                     Self::quarantine_record(path, quarantine, recovery_warnings)?;
-                    return Ok(true);
+                    return Ok(RecordLoadOutcome::Quarantined);
                 };
-                if record.key.is_empty() {
+                if record.key.is_empty()
+                    || path != self.record_path(ns, &record.key)
+                    || expected.is_some_and(|(expected_ns, expected_key)| {
+                        ns != expected_ns || record.key != expected_key
+                    })
+                {
                     Self::quarantine_record(path, quarantine, recovery_warnings)?;
-                    return Ok(true);
+                    return Ok(RecordLoadOutcome::Quarantined);
                 }
                 let mut digests = BTreeSet::new();
                 match self.hydrate_attachments(&record.value, &mut digests)? {
@@ -419,11 +434,11 @@ impl DraftRecordStore {
                         } else {
                             self.record_digests.insert((ns, record.key), digests);
                         }
-                        Ok(false)
+                        Ok(RecordLoadOutcome::Loaded)
                     }
                     None => {
                         Self::quarantine_record(path, quarantine, recovery_warnings)?;
-                        Ok(true)
+                        Ok(RecordLoadOutcome::Quarantined)
                     }
                 }
             }
@@ -500,15 +515,14 @@ impl DraftRecordStore {
         ] {
             for (key, value) in entries {
                 let path = self.record_path(ns, &key);
-                let exists = path
-                    .try_exists()
-                    .with_context(|| format!("stat draft record {}", path.display()))?;
-                if !exists {
-                    self.put_locked(ns, key, Some(value), lock)?;
-                } else {
-                    let quarantined =
-                        self.load_record_file(&path, quarantine, recovery_warnings)?;
-                    if quarantined {
+                match self.load_record_file(
+                    &path,
+                    Some((ns, key.as_str())),
+                    quarantine,
+                    recovery_warnings,
+                )? {
+                    RecordLoadOutcome::Loaded => {}
+                    RecordLoadOutcome::Missing | RecordLoadOutcome::Quarantined => {
                         self.put_locked(ns, key, Some(value), lock)?;
                     }
                 }
@@ -756,9 +770,26 @@ impl DraftRecordStore {
                         };
                         let digest = sha256_hex(&bytes);
                         let blob_path = self.attachments_dir.join(&digest);
-                        if !blob_path.exists() {
+                        let write_action = match std::fs::read(&blob_path) {
+                            Ok(existing) => {
+                                if existing == bytes {
+                                    None
+                                } else {
+                                    Some(false)
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(true),
+                            Err(err) => {
+                                return Err(err).with_context(|| {
+                                    format!("read draft attachment {}", blob_path.display())
+                                });
+                            }
+                        };
+                        if let Some(is_new) = write_action {
                             atomic_write_0600(&blob_path, "draft attachment", &bytes)?;
-                            created_blobs.insert(digest.clone());
+                            if is_new {
+                                created_blobs.insert(digest.clone());
+                            }
                         }
                         digests.insert(digest.clone());
                         let mut next = serde_json::Map::with_capacity(map.len() + 1);
@@ -824,6 +855,9 @@ impl DraftRecordStore {
                             });
                         }
                     };
+                    if sha256_hex(&bytes) != *digest {
+                        return Ok(None);
+                    }
                     let encoding = map
                         .get(BLOB_ENCODING_FIELD)
                         .and_then(Value::as_str)
@@ -3727,5 +3761,373 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_record_identity_mismatch_is_quarantined_on_load_and_replaced_by_legacy_fallback() {
+        // 1. Normal load must quarantine records whose embedded key or namespace does not
+        //    match their canonical filename.
+        let load_dir = std::env::temp_dir().join(format!(
+            "pt-store-identity-mismatch-load-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(load_dir.join("drafts")).expect("create drafts dir");
+
+        let wrong_key_path = load_dir.join("drafts").join(format!(
+            "{}-{}.json",
+            DraftNamespace::Prompt.file_prefix(),
+            sha256_hex("local:expected".as_bytes())
+        ));
+        let wrong_key_record = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "local:impostor".to_string(),
+            value: json!({ "parts": ["impostor prompt"] }),
+        };
+        std::fs::write(
+            &wrong_key_path,
+            serde_json::to_vec_pretty(&wrong_key_record).expect("serialize wrong key record"),
+        )
+        .expect("write wrong key record");
+
+        let wrong_ns_path = load_dir.join("drafts").join(format!(
+            "{}-{}.json",
+            DraftNamespace::Interview.file_prefix(),
+            sha256_hex("[\"local:expected\",\"req-1\"]".as_bytes())
+        ));
+        let wrong_ns_record = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "[\"local:expected\",\"req-1\"]".to_string(),
+            value: json!({ "parts": ["wrong namespace"] }),
+        };
+        std::fs::write(
+            &wrong_ns_path,
+            serde_json::to_vec_pretty(&wrong_ns_record).expect("serialize wrong ns record"),
+        )
+        .expect("write wrong ns record");
+
+        let loaded_normal = ClientStore::load(&load_dir).expect("load with mismatched records");
+        assert!(loaded_normal.snapshot().prompt_drafts.is_empty());
+        assert!(loaded_normal.snapshot().interview_drafts.is_empty());
+        assert!(!wrong_key_path.exists());
+        assert!(!wrong_ns_path.exists());
+        assert_eq!(loaded_normal.recovery_warnings().len(), 2);
+        for warn in loaded_normal.recovery_warnings() {
+            assert_eq!(warn.affected_data, "draft_record");
+            let qpath = PathBuf::from(&warn.quarantine_path);
+            assert!(qpath.is_file());
+            #[cfg(unix)]
+            assert_mode_0600(&qpath);
+        }
+        let _ = std::fs::remove_dir_all(&load_dir);
+
+        // 2. During legacy migration, a decoded record at the expected path whose embedded
+        //    key or namespace does not match must be quarantined and replaced by the legacy
+        //    fallback instead of being treated as authoritative.
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-identity-mismatch-migrate-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let client_path = dir.join("client-store.json");
+        let legacy_payload = json!({
+            "schema_version": CURRENT_STORE_SCHEMA_VERSION,
+            "prompt_drafts": {
+                "local:target": { "parts": ["intended legacy prompt"] }
+            },
+            "interview_drafts": {
+                "[\"local:target\",\"req-1\"]": {
+                    "fingerprint": "fp-intended",
+                    "index": 1,
+                    "answers": ["yes"],
+                    "feedback": "intended legacy interview"
+                }
+            },
+            "preferences": { "theme_id": "default" }
+        });
+        std::fs::write(
+            &client_path,
+            serde_json::to_vec_pretty(&legacy_payload).expect("serialize legacy client-store"),
+        )
+        .expect("write legacy client-store");
+
+        let peer_lock = acquire_draft_lock(&dir.join(".drafts.lock")).expect("acquire peer lock");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let loader_dir = dir.clone();
+        let loader = std::thread::spawn(move || {
+            let res = ClientStore::load(&loader_dir);
+            let _ = tx.send(res);
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(),
+            "ClientStore::load must wait on .drafts.lock before migrating legacy drafts"
+        );
+
+        let drafts_dir = dir.join("drafts");
+        std::fs::create_dir_all(&drafts_dir).expect("create drafts dir");
+
+        // Plant valid JSON records at the canonical paths for `local:target`, but with
+        // mismatched embedded key (prompt) and mismatched embedded namespace (interview).
+        let prompt_conflict_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Prompt.file_prefix(),
+            sha256_hex("local:target".as_bytes())
+        ));
+        let mismatched_prompt = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "local:other-key".to_string(),
+            value: json!({ "parts": ["mismatched key record"] }),
+        };
+        std::fs::write(
+            &prompt_conflict_path,
+            serde_json::to_vec_pretty(&mismatched_prompt).expect("serialize mismatched prompt"),
+        )
+        .expect("write mismatched prompt");
+
+        let interview_conflict_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Interview.file_prefix(),
+            sha256_hex("[\"local:target\",\"req-1\"]".as_bytes())
+        ));
+        let mismatched_interview = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "[\"local:target\",\"req-1\"]".to_string(),
+            value: json!({ "parts": ["mismatched namespace record"] }),
+        };
+        std::fs::write(
+            &interview_conflict_path,
+            serde_json::to_vec_pretty(&mismatched_interview)
+                .expect("serialize mismatched interview"),
+        )
+        .expect("write mismatched interview");
+
+        drop(peer_lock);
+
+        let loaded = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader must finish once .drafts.lock is released")
+            .expect("migration should quarantine mismatched conflicts and persist legacy fallbacks");
+        loader.join().expect("join loader thread");
+
+        assert_eq!(loaded.recovery_warnings().len(), 2);
+        for warn in loaded.recovery_warnings() {
+            assert_eq!(warn.affected_data, "draft_record");
+            let qpath = PathBuf::from(&warn.quarantine_path);
+            assert!(qpath.is_file());
+            #[cfg(unix)]
+            assert_mode_0600(&qpath);
+        }
+
+        // Neither mismatched identity may leak into the snapshot.
+        assert!(!loaded.snapshot().prompt_drafts.contains_key("local:other-key"));
+        assert!(!loaded
+            .snapshot()
+            .prompt_drafts
+            .contains_key("[\"local:target\",\"req-1\"]"));
+
+        // Both intended legacy fallbacks must be loaded and durably persisted.
+        assert_eq!(
+            loaded.snapshot().prompt_drafts["local:target"]["parts"][0],
+            "intended legacy prompt"
+        );
+        assert_eq!(
+            loaded.snapshot().interview_drafts["[\"local:target\",\"req-1\"]"]["feedback"],
+            "intended legacy interview"
+        );
+
+        let raw_client: Value = serde_json::from_slice(
+            &std::fs::read(&client_path).expect("read rewritten client-store.json"),
+        )
+        .expect("parse rewritten client-store.json");
+        assert!(raw_client.get("prompt_drafts").is_none());
+        assert!(raw_client.get("interview_drafts").is_none());
+
+        let reloaded = ClientStore::load(&dir).expect("reload after identity mismatch migration");
+        assert!(reloaded.recovery_warnings().is_empty());
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:target"]["parts"][0],
+            "intended legacy prompt"
+        );
+        assert_eq!(
+            reloaded.snapshot().interview_drafts["[\"local:target\",\"req-1\"]"]["feedback"],
+            "intended legacy interview"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_attachment_blob_is_rejected_on_hydration_and_replaced_during_migration() {
+        // 1. Normal hydration must verify blob SHA-256 and quarantine the referencing record
+        //    instead of silently returning corrupted attachment bytes.
+        let hydrate_dir = std::env::temp_dir().join(format!(
+            "pt-store-corrupt-blob-hydrate-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&hydrate_dir).expect("create temp dir");
+
+        let intact_bytes = b"intact-attachment-bytes";
+        let intact_b64 = base64::engine::general_purpose::STANDARD.encode(intact_bytes);
+        let digest = sha256_hex(intact_bytes);
+
+        let mut store = ClientStore::load(&hydrate_dir).expect("init store");
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:blob-check".to_string(),
+                Some(json!({
+                    "parts": ["draft with image"],
+                    "images": [{ "media_type": "image/png", "data_base64": intact_b64 }]
+                })),
+            )
+            .expect("persist draft with attachment");
+
+        // Corrupt the digest-named blob on disk.
+        let blob_path = hydrate_dir.join("draft-attachments").join(&digest);
+        std::fs::write(&blob_path, b"tampered-corrupt-bytes").expect("corrupt blob");
+
+        let reloaded = ClientStore::load(&hydrate_dir).expect("load with corrupted blob");
+        assert!(
+            !reloaded.snapshot().prompt_drafts.contains_key("local:blob-check"),
+            "hydration must not silently return a draft referencing a corrupted blob"
+        );
+        assert_eq!(reloaded.recovery_warnings().len(), 1);
+        assert_eq!(reloaded.recovery_warnings()[0].affected_data, "draft_record");
+        let _ = std::fs::remove_dir_all(&hydrate_dir);
+
+        // 2. Legacy migration with a corrupted digest-named blob (both with an existing
+        //    referencing record and with only a pre-existing corrupted blob) must atomically
+        //    replace the blob from the intact legacy payload with 0600 permissions before
+        //    clearing the legacy source.
+        for plant_existing_record in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "pt-store-corrupt-blob-migrate-{plant_existing_record}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+
+            let legacy_bytes = b"intact-legacy-attachment-payload";
+            let legacy_b64 = base64::engine::general_purpose::STANDARD.encode(legacy_bytes);
+            let legacy_digest = sha256_hex(legacy_bytes);
+
+            let client_path = dir.join("client-store.json");
+            let legacy_payload = json!({
+                "schema_version": CURRENT_STORE_SCHEMA_VERSION,
+                "prompt_drafts": {
+                    "local:migrate-blob": {
+                        "parts": ["legacy draft with intact attachment"],
+                        "images": [{ "media_type": "image/png", "data_base64": legacy_b64 }]
+                    }
+                },
+                "preferences": { "theme_id": "default" }
+            });
+            std::fs::write(
+                &client_path,
+                serde_json::to_vec_pretty(&legacy_payload).expect("serialize legacy client-store"),
+            )
+            .expect("write legacy client-store");
+
+            let peer_lock =
+                acquire_draft_lock(&dir.join(".drafts.lock")).expect("acquire peer lock");
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let loader_dir = dir.clone();
+            let loader = std::thread::spawn(move || {
+                let res = ClientStore::load(&loader_dir);
+                let _ = tx.send(res);
+            });
+
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(),
+                "ClientStore::load must wait on .drafts.lock before migrating legacy drafts"
+            );
+
+            let attachments_dir = dir.join("draft-attachments");
+            std::fs::create_dir_all(&attachments_dir).expect("create attachments dir");
+            let target_blob = attachments_dir.join(&legacy_digest);
+            std::fs::write(&target_blob, b"corrupted-preexisting-blob")
+                .expect("write corrupted blob");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&target_blob, std::fs::Permissions::from_mode(0o644))
+                    .expect("set loose permissions on corrupted blob");
+            }
+
+            if plant_existing_record {
+                let drafts_dir = dir.join("drafts");
+                std::fs::create_dir_all(&drafts_dir).expect("create drafts dir");
+                let record_path = drafts_dir.join(format!(
+                    "{}-{}.json",
+                    DraftNamespace::Prompt.file_prefix(),
+                    sha256_hex("local:migrate-blob".as_bytes())
+                ));
+                let existing_record = DraftRecordFile {
+                    schema_version: CURRENT_STORE_SCHEMA_VERSION,
+                    namespace: DraftNamespace::Prompt.as_str().to_string(),
+                    key: "local:migrate-blob".to_string(),
+                    value: json!({
+                        "parts": ["existing record pointing at corrupt blob"],
+                        "images": [{ "media_type": "image/png", "blob_sha256": legacy_digest }]
+                    }),
+                };
+                std::fs::write(
+                    &record_path,
+                    serde_json::to_vec_pretty(&existing_record)
+                        .expect("serialize existing record"),
+                )
+                .expect("write existing record");
+            }
+
+            drop(peer_lock);
+
+            let loaded = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("loader must finish once .drafts.lock is released")
+                .expect("migration should replace corrupted blob from intact legacy payload");
+            loader.join().expect("join loader thread");
+
+            if plant_existing_record {
+                assert_eq!(loaded.recovery_warnings().len(), 1);
+                assert_eq!(loaded.recovery_warnings()[0].affected_data, "draft_record");
+            } else {
+                assert!(loaded.recovery_warnings().is_empty());
+            }
+
+            // Blob on disk must now match the intact legacy payload and have 0600 permissions.
+            let persisted_blob = std::fs::read(&target_blob).expect("read replaced blob");
+            assert_eq!(persisted_blob, legacy_bytes);
+            assert_eq!(sha256_hex(&persisted_blob), legacy_digest);
+            #[cfg(unix)]
+            assert_mode_0600(&target_blob);
+
+            assert_eq!(
+                loaded.snapshot().prompt_drafts["local:migrate-blob"]["images"][0]["data_base64"],
+                legacy_b64
+            );
+
+            // Legacy source must be cleared only after intact persistence.
+            let raw_client: Value = serde_json::from_slice(
+                &std::fs::read(&client_path).expect("read rewritten client-store.json"),
+            )
+            .expect("parse rewritten client-store.json");
+            assert!(raw_client.get("prompt_drafts").is_none());
+
+            // Reloading from disk must hydrate cleanly without warnings.
+            let reloaded = ClientStore::load(&dir).expect("reload after blob replacement");
+            assert!(reloaded.recovery_warnings().is_empty());
+            assert_eq!(
+                reloaded.snapshot().prompt_drafts["local:migrate-blob"]["images"][0]["data_base64"],
+                legacy_b64
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
