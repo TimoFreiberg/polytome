@@ -725,6 +725,24 @@ export function SessionPane(p: {
               <Transcript
                 sessionKey={session_key}
                 items={v().transcript}
+                subscriptionReady={
+                  session_key.startsWith("new:")
+                    ? true
+                    : c.isSubscriptionReady
+                      ? c.isSubscriptionReady(session_key)
+                      : true
+                }
+                hasOlderHistory={Boolean(
+                  v().has_older_history && v().oldest_history_token,
+                )}
+                onLoadOlderHistory={async () => {
+                  window.dispatchEvent(
+                    new CustomEvent("pt-prepare-history-prepend", {
+                      detail: { session_key },
+                    }),
+                  );
+                  await c.older(session_key);
+                }}
                 evidence={evidenceEntries()}
                 readAttachment={(artifact_id, offset) =>
                   c.call({

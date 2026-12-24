@@ -3099,6 +3099,9 @@ function isScrollableDescendantHandlingWheel(
 export function Transcript(p: {
   sessionKey?: string;
   items: TranscriptItem[];
+  subscriptionReady?: boolean;
+  hasOlderHistory?: boolean;
+  onLoadOlderHistory?: () => Promise<void>;
   evidence?: EvidenceEntry[];
   projectPath?: string;
   readAttachment?: ReadAttachmentFn;
@@ -3532,42 +3535,99 @@ export function Transcript(p: {
     equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]),
   });
 
+  const [jumpHistoryTick, setJumpHistoryTick] = createSignal(0);
+  let olderLoadInFlightNonce: number | null = null;
+  let olderLoadExhaustedNonce: number | null = null;
+  let transcriptDisposed = false;
+  onCleanup(() => {
+    transcriptDisposed = true;
+  });
+
   createEffect(() => {
+    void jumpHistoryTick();
     const jump = pendingTranscriptJump();
     if (!jump || !p.sessionKey || jump.sessionKey !== p.sessionKey) return;
+    if (p.subscriptionReady === false) return;
+
     const entries = Array.from(entryIndex().map.values()).filter(
       (entry): entry is Extract<DisplayEntry, { kind: "turn" }> =>
         entry.kind === "turn",
     );
-    if (entries.length === 0) return;
 
-    let target =
-      (jump.promptId
-        ? entries.find(
-            (e) =>
-              e.turn.prompt_id === jump.promptId ||
-              e.turn.turn_id === jump.promptId,
-          )
-        : undefined) ??
-      entries.find((e) => e.turnIndex === jump.turnIndex);
+    const hasPromptId = Boolean(jump.promptId);
+    let target: Extract<DisplayEntry, { kind: "turn" }> | undefined;
 
-    if (!target && jump.matchedText) {
-      const needle = jump.matchedText.toLowerCase();
-      target = entries.find((e) => {
-        const prompt = e.turn.user_prompt?.text?.toLowerCase() ?? "";
-        const answer = e.turn.final_answer_markdown?.toLowerCase() ?? "";
-        const prose = e.turn.pre_answer_prose.join("\n").toLowerCase();
-        return (
-          prompt.includes(needle) ||
-          answer.includes(needle) ||
-          prose.includes(needle)
-        );
-      });
+    if (hasPromptId) {
+      target = entries.find(
+        (e) =>
+          e.turn.prompt_id === jump.promptId ||
+          e.turn.turn_id === jump.promptId,
+      );
+    } else {
+      target = entries.find((e) => e.turnIndex === jump.turnIndex);
+      if (!target && jump.matchedText) {
+        const needle = jump.matchedText.toLowerCase();
+        target = entries.find((e) => {
+          const prompt = e.turn.user_prompt?.text?.toLowerCase() ?? "";
+          const answer = e.turn.final_answer_markdown?.toLowerCase() ?? "";
+          const prose = e.turn.pre_answer_prose.join("\n").toLowerCase();
+          return (
+            prompt.includes(needle) ||
+            answer.includes(needle) ||
+            prose.includes(needle)
+          );
+        });
+      }
     }
+
     if (!target) {
-      target = entries[Math.min(jump.turnIndex, entries.length - 1)];
+      if (
+        p.hasOlderHistory &&
+        p.onLoadOlderHistory &&
+        olderLoadExhaustedNonce !== jump.nonce
+      ) {
+        if (olderLoadInFlightNonce === jump.nonce) return;
+        const prevCount = entries.length;
+        olderLoadInFlightNonce = jump.nonce;
+        void p
+          .onLoadOlderHistory()
+          .then(() => {
+            if (transcriptDisposed) return;
+            const nextCount = Array.from(entryIndex().map.values()).filter(
+              (entry) => entry.kind === "turn",
+            ).length;
+            if (nextCount <= prevCount) {
+              olderLoadExhaustedNonce = jump.nonce;
+            }
+          })
+          .catch(() => {
+            if (!transcriptDisposed) {
+              olderLoadExhaustedNonce = jump.nonce;
+            }
+          })
+          .finally(() => {
+            if (olderLoadInFlightNonce === jump.nonce) {
+              olderLoadInFlightNonce = null;
+            }
+            if (!transcriptDisposed) {
+              setJumpHistoryTick((n) => n + 1);
+            }
+          });
+        return;
+      }
+
+      if (!hasPromptId && entries.length > 0) {
+        target =
+          entries[Math.min(Math.max(0, jump.turnIndex), entries.length - 1)];
+      }
     }
-    if (!target) return;
+
+    if (!target) {
+      setPendingTranscriptJump((cur) =>
+        cur?.nonce === jump.nonce ? null : cur,
+      );
+      return;
+    }
 
     const targetTurnId = target.turn.turn_id;
     follow = false;

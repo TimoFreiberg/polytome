@@ -1143,24 +1143,22 @@ export function DiffViewer(p: DocumentProps) {
     sessionRefs().filter((r) => r.source === "diff"),
   );
   const commentCountsByFile = createMemo(() => {
-    const map: Record<string, number> = {};
+    const map = new Map<string, number>();
     for (const r of diffRefs()) {
       const fp = r.diff?.filePath;
-      if (fp) map[fp] = (map[fp] ?? 0) + 1;
+      if (fp) map.set(fp, (map.get(fp) ?? 0) + 1);
     }
     return map;
   });
 
   // Collapse, viewed, navigation, and expansion state
-  const [collapsedFiles, setCollapsedFiles] = createSignal<
-    Record<string, boolean>
-  >({});
-  const [viewedFiles, setViewedFiles] = createSignal<Record<string, boolean>>(
-    {},
+  const [collapsedFiles, setCollapsedFiles] = createSignal<Set<string>>(
+    new Set(),
   );
-  const [collapsedDirs, setCollapsedDirs] = createSignal<
-    Record<string, boolean>
-  >({});
+  const [viewedFiles, setViewedFiles] = createSignal<Set<string>>(new Set());
+  const [collapsedDirs, setCollapsedDirs] = createSignal<Set<string>>(
+    new Set(),
+  );
   const [activeHunkIndex, setActiveHunkIndex] = createSignal<number>(-1);
   const [activeFilePath, setActiveFilePath] = createSignal<string | null>(null);
 
@@ -1532,16 +1530,16 @@ export function DiffViewer(p: DocumentProps) {
     const q = diffQuery();
     const res = data();
     const loading = data.loading;
-    const initialCollapsed: Record<string, boolean> = {};
+    const initialCollapsed = new Set<string>();
     if (res?.ok) {
       for (const f of res.doc.files) {
         if (isAutoCollapsedFile(f.path)) {
-          initialCollapsed[f.path] = true;
+          initialCollapsed.add(f.path);
         }
       }
     }
     setCollapsedFiles(initialCollapsed);
-    setViewedFiles({});
+    setViewedFiles(new Set<string>());
     setActiveHunkIndex(-1);
     setActiveFilePath(null);
     setDragState(null);
@@ -2020,10 +2018,10 @@ export function DiffViewer(p: DocumentProps) {
   );
 
   const viewedCount = createMemo(() => {
-    const map = viewedFiles();
+    const set = viewedFiles();
     let count = 0;
     for (const f of files()) {
-      if (map[f.path]) count += 1;
+      if (set.has(f.path)) count += 1;
     }
     return count;
   });
@@ -2378,8 +2376,8 @@ export function DiffViewer(p: DocumentProps) {
   const allCollapsed = createMemo(() => {
     const list = files();
     if (list.length === 0) return false;
-    const map = collapsedFiles();
-    return list.every((f) => !!map[f.path]);
+    const set = collapsedFiles();
+    return list.every((f) => set.has(f.path));
   });
 
   const activeCommit = createMemo<VcsCommitSummary | null>(() => {
@@ -2405,17 +2403,16 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   function isFileCollapsed(path: string): boolean {
-    return !!collapsedFiles()[path];
+    return collapsedFiles().has(path);
   }
 
   function setFileCollapsed(path: string, collapsed: boolean) {
     setCollapsedFiles((prev) => {
-      if (!!prev[path] === collapsed) return prev;
-      if (!collapsed) {
-        const { [path]: _, ...rest } = prev;
-        return rest;
-      }
-      return { ...prev, [path]: true };
+      if (prev.has(path) === collapsed) return prev;
+      const next = new Set(prev);
+      if (collapsed) next.add(path);
+      else next.delete(path);
+      return next;
     });
   }
 
@@ -2424,18 +2421,17 @@ export function DiffViewer(p: DocumentProps) {
   }
 
   function isFileViewed(path: string): boolean {
-    return !!viewedFiles()[path];
+    return viewedFiles().has(path);
   }
 
   function setFileViewed(path: string, viewed: boolean) {
     batch(() => {
       setViewedFiles((prev) => {
-        if (!!prev[path] === viewed) return prev;
-        if (!viewed) {
-          const { [path]: _, ...rest } = prev;
-          return rest;
-        }
-        return { ...prev, [path]: true };
+        if (prev.has(path) === viewed) return prev;
+        const next = new Set(prev);
+        if (viewed) next.add(path);
+        else next.delete(path);
+        return next;
       });
       setFileCollapsed(path, viewed);
     });
@@ -2443,11 +2439,10 @@ export function DiffViewer(p: DocumentProps) {
 
   function toggleDirCollapsed(dirId: string) {
     setCollapsedDirs((prev) => {
-      if (prev[dirId]) {
-        const { [dirId]: _, ...rest } = prev;
-        return rest;
-      }
-      return { ...prev, [dirId]: true };
+      const next = new Set(prev);
+      if (next.has(dirId)) next.delete(dirId);
+      else next.add(dirId);
+      return next;
     });
   }
 
@@ -2455,11 +2450,9 @@ export function DiffViewer(p: DocumentProps) {
     const list = files();
     if (list.length === 0) return;
     if (allCollapsed()) {
-      setCollapsedFiles({});
+      setCollapsedFiles(new Set<string>());
     } else {
-      const next: Record<string, boolean> = {};
-      for (const f of list) next[f.path] = true;
-      setCollapsedFiles(next);
+      setCollapsedFiles(new Set(list.map((f) => f.path)));
     }
   }
 
@@ -2929,7 +2922,7 @@ export function DiffViewer(p: DocumentProps) {
     const doc = diffDoc();
     if (!doc || isStale()) return;
     const gaps = expandedGaps();
-    const extraByFile: Record<string, DiffLineEntry[]> = {};
+    const extraByFile: Record<string, DiffLineEntry[]> = Object.create(null);
     for (const [gapKey, state] of Object.entries(gaps)) {
       if (!state.lines.length) continue;
       const sepIdx = gapKey.lastIndexOf(":");
@@ -4164,7 +4157,7 @@ export function DiffViewer(p: DocumentProps) {
       <For each={nodes}>
         {(node) => {
           if (node.kind === "dir") {
-            const isDirClosed = () => !!collapsedDirs()[node.id];
+            const isDirClosed = () => collapsedDirs().has(node.id);
             return (
               <div class="diff-tree-dir" data-diff-tree-dir={node.id}>
                 <button
@@ -4205,7 +4198,7 @@ export function DiffViewer(p: DocumentProps) {
           const meta = statusMeta(f.status);
           const counts = () => displayCountsForFile(f);
           const label = displayFilePath(f);
-          const comments = () => commentCountsByFile()[f.path] ?? 0;
+          const comments = () => commentCountsByFile().get(f.path) ?? 0;
           const viewed = () => isFileViewed(f.path);
           return (
             <div

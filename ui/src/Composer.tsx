@@ -1553,6 +1553,7 @@ export function Composer(p: {
     });
   });
   function openReverseSearch() {
+    if (isSubmissionBlocked()) return;
     if (reverseSearchOpen()) {
       cycleReverseSearch(1);
       requestAnimationFrame(() => historySearchInputEl?.focus());
@@ -1579,6 +1580,7 @@ export function Composer(p: {
     setHistoryNotice(null);
   }
   function acceptReverseSearch() {
+    if (isSubmissionBlocked()) return;
     const matched = currentReverseMatch();
     const stash = reverseSearchStash;
     resetReverseSearchState();
@@ -1606,7 +1608,7 @@ export function Composer(p: {
   function cancelReverseSearch() {
     const stash = reverseSearchStash;
     resetReverseSearchState();
-    if (stash) {
+    if (stash && !isSubmissionBlocked()) {
       applyDraftToDom(stash, false);
       save();
     }
@@ -1725,6 +1727,7 @@ export function Composer(p: {
       : caretRect.bottom >= maxBottom - tol;
   }
   function stepPromptHistory(delta: -1 | 1): boolean {
+    if (isSubmissionBlocked()) return false;
     const entries = mergedPromptHistory();
     if (!entries.length) return false;
     if (delta === -1) {
@@ -2555,6 +2558,7 @@ export function Composer(p: {
     action: "edit" | "delete" | SendTarget,
   ) {
     if (queueBusy()) return;
+    if (action !== "delete" && isSubmissionBlocked()) return;
     const queue = p.view.queued_inputs;
     const newest = queue.at(-1);
     if (
@@ -2637,6 +2641,7 @@ export function Composer(p: {
     }
   }
   function restoreStashedRecallDraft() {
+    if (isSubmissionBlocked()) return;
     const stashed = stashedForRecall();
     if (!stashed) return;
     setStashedForRecall(null);
@@ -4096,7 +4101,7 @@ export function Composer(p: {
                       <button
                         type="button"
                         class="queued-send-now"
-                        disabled={queueBusy() || i() !== 0}
+                        disabled={queueBusy() || isSubmissionBlocked() || i() !== 0}
                         title={
                           i() === 0
                             ? "Stop the current turn and send this prompt"
@@ -4120,7 +4125,7 @@ export function Composer(p: {
                     data-recall-queued
                     title="Withdraw and edit in the composer"
                     aria-label="Edit queued prompt"
-                    disabled={queueBusy()}
+                    disabled={queueBusy() || isSubmissionBlocked()}
                     onClick={() => void changeQueue(item, "edit")}
                   >
                     <Pencil size={15} />
@@ -4430,7 +4435,9 @@ export function Composer(p: {
             <button
               type="button"
               data-restore-rejected-prompt
+              disabled={isSubmissionBlocked()}
               onClick={() => {
+                if (isSubmissionBlocked()) return;
                 const current = syncContent();
                 if (
                   !stashedForRecall() &&
@@ -4468,6 +4475,7 @@ export function Composer(p: {
           <button
             type="button"
             data-restore-stashed-draft
+            disabled={isSubmissionBlocked()}
             onClick={restoreStashedRecallDraft}
           >
             Restore draft
