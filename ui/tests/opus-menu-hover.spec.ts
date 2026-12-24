@@ -212,12 +212,16 @@ test("model picker ignores stationary cursor on open and after arrow navigation 
     /kbd-active/,
   );
 
+  await expect(row2).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+
   // ArrowDown moves highlight to row 1; stationary pointer over row 2 still must NOT hijack it.
   await page.keyboard.press("ArrowDown");
   await expect(pop.locator('[data-model-idx="1"]')).toHaveClass(/kbd-active/);
   await expect(pop.locator('[data-model-idx="2"]')).not.toHaveClass(
     /kbd-active/,
   );
+
+  await expect(row2).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
 
   // Actually moving the pointer over row 2 activates row 2.
   await page.mouse.move(cx + 6, cy);
@@ -226,6 +230,7 @@ test("model picker ignores stationary cursor on open and after arrow navigation 
   // ArrowUp moves back to row 1 and suppresses stationary hover again; Enter picks row 1.
   await page.keyboard.press("ArrowUp");
   await expect(pop.locator('[data-model-idx="1"]')).toHaveClass(/kbd-active/);
+  await expect(row2).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   await page.keyboard.press("Enter");
   await expect(pop).toHaveCount(0);
 
@@ -336,6 +341,8 @@ test("project picker and Select dropdown ignore stationary cursor on open until 
     "data-kbd-focus",
     "true",
   );
+
+  await expect(opt1).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
 
   // Real pointer movement over option 1 activates option 1.
   await page.mouse.move(ox + 6, oy);

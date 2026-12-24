@@ -104,4 +104,16 @@ describe("pointerHover", () => {
     expect(guard.shouldActivate({ clientX: 300, clientY: 400 })).toBe(false);
     expect(guard.shouldActivate({ clientX: 300, clientY: 401 })).toBe(true);
   });
+
+  it("resumes native popup hover only when pointer coordinates change", () => {
+    const root = document.documentElement;
+    dispatchWindowMouse("mousemove", 100, 50);
+    createPointerHoverGuard().reset();
+    dispatchWindowMouse("mousemove", 100, 50);
+    expect(root.hasAttribute("data-menu-hover-paused")).toBe(true);
+    dispatchWindowMouse("mousemove", 101, 50);
+    expect(root.hasAttribute("data-menu-hover-paused")).toBe(false);
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }));
+    expect(root.hasAttribute("data-menu-hover-paused")).toBe(true);
+  });
 });

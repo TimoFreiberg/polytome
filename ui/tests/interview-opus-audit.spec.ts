@@ -1,5 +1,23 @@
 import { test, expect, type Page, type WebSocketRoute } from "@playwright/test";
 
+const mac = process.platform === "darwin";
+const advance = mac ? "Meta+Enter" : "Control+Enter";
+const hint = mac ? "⌘⏎" : "⌃⏎";
+
+async function checkTabCycle(page: Page) {
+  const prompt = page.locator("[data-interview-expanded]");
+  const controls = prompt.locator("button:enabled:visible, textarea:enabled:visible");
+  const count = await controls.count();
+  expect(count).toBeGreaterThan(1);
+  await prompt.focus();
+  for (let i = 0; i <= count; i++) {
+    await page.keyboard.press("Tab");
+    await expect(controls.nth(i % count)).toBeFocused();
+  }
+  await page.keyboard.press("Shift+Tab");
+  await expect(controls.last()).toBeFocused();
+}
+
 const BASE_HEADER = {
   title: "Opus Interview Audit",
   title_is_manual: false,
@@ -219,6 +237,21 @@ test("Opus #1: empty composer auto-focuses incoming prompt, Escape collapses wit
     "Allow this command?",
   );
 
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Alt+Shift+KeyI");
+  await expect.poll(() => overlay.evaluate((el) =>
+    getComputedStyle(el, "::after").boxShadow,
+  )).toContain("inset");
+  await checkTabCycle(page);
+
+  // WebKit does not focus a button on click. The portaled listbox still
+  // needs to return Shift+Tab to the preceding prompt control.
+  await overlay.locator("[data-permission-scope-toggle]").click();
+  await expect(page.locator("[data-permission-scope-menu]")).toBeVisible();
+  await page.keyboard.press("Shift+Tab");
+  await expect(page.locator("[data-permission-scope-menu]")).toHaveCount(0);
+  await expect(overlay.locator("[data-permission-allow]")).toBeFocused();
+
   // Escape collapses the prompt and must NEVER send cancel_turn.
   await page.keyboard.press("Escape");
   await expect(page.locator("[data-interview-collapsed]")).toBeVisible();
@@ -279,6 +312,7 @@ test("Opus #1 + P2 focus hint: non-empty composer keeps focus on arrival, Escape
   // "Focus prompt" hint button is visible; clicking it focuses the prompt cleanly (not body).
   const focusHint = overlay.locator("[data-interview-focus-hint]");
   await expect(focusHint).toBeVisible();
+  await expect(focusHint.locator("kbd")).toHaveText(mac ? "⌥⇧I" : "Alt+Shift+I");
   await focusHint.click();
   await expect(overlay).toBeFocused();
   await expect(focusHint).toBeHidden();
@@ -488,6 +522,10 @@ test("Opus #4 + #16: question footer stays pinned above the fold at 1000x640, pa
     "Recommended because it bounds blast radius.",
   );
 
+  const badge = await firstOption.locator("kbd").boundingBox();
+  const label = await firstOption.locator(".option-label").boundingBox();
+  expect(Math.abs(badge!.y + badge!.height / 2 - label!.y - label!.height / 2)).toBeLessThan(2);
+
   // Pinned footer outside .interview-body keeps primary & Cancel request visible in viewport at 1000x640.
   const footer = overlay.locator("[data-interview-question-footer]");
   await expect(footer).toBeVisible();
@@ -560,10 +598,16 @@ test("Opus #14: text-only interview question auto-focuses its answer textarea on
   const textarea = overlay.getByLabel("Your answer");
   await expect(textarea).toBeFocused();
   await page.keyboard.type("Initial release notes");
-  await expect(textarea).toHaveValue("Initial release notes");
+  await page.keyboard.press("Enter");
+  await expect(textarea).toHaveValue("Initial release notes\n");
+  await expect(overlay.locator(".cta-kbd")).toHaveText(hint);
+  await checkTabCycle(page);
+  await expect(overlay.locator(".cta-kbd")).toHaveText("⏎");
+  await textarea.focus();
+  await page.waitForTimeout(320); // activation grace period
 
   // Advance to step 2 (options), pick option 1, advance to step 3 (text-only) -> textarea focuses automatically.
-  await overlay.getByRole("button", { name: /Next/ }).click();
+  await page.keyboard.press(advance);
   await overlay.locator("button.option", { hasText: "Everyone" }).click();
   await overlay.getByRole("button", { name: /Next/ }).click();
 
@@ -571,4 +615,45 @@ test("Opus #14: text-only interview question auto-focuses its answer textarea on
   await expect(followupTextarea).toBeFocused();
   await page.keyboard.type("No caveats");
   await expect(followupTextarea).toHaveValue("No caveats");
+  await page.keyboard.press(advance);
+  await expect(overlay.getByRole("heading", { name: "Review answers" })).toBeVisible();
+  expect(harness.getSubmittedResponses()).toEqual([]);
+});
+
+test("plan feedback keeps newlines and modified Enter requests changes", async ({ page }) => {
+  const harness = await mountSession(page, { sessionKey: "local:plan-feedback" });
+  harness.sendInterrogatives([{
+    id: "plan", kind: "plan_handoff", payload: { plan_text: "Run tests" },
+  }]);
+  const feedback = page.getByLabel("Feedback on the plan");
+  await feedback.focus();
+  const changes = page.getByRole("button", { name: "Request changes" });
+  await expect(changes.locator("kbd")).toHaveText(hint);
+  await page.waitForTimeout(320);
+  await page.keyboard.press(advance);
+  await expect(changes).toBeDisabled();
+  await feedback.fill("Add coverage");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("for WebKit");
+  await page.keyboard.press(advance);
+  await expect.poll(harness.getSubmittedResponses).toEqual([{
+    kind: "plan_handoff_answer",
+    decision: { refuse: { feedback: "Add coverage\nfor WebKit" } },
+  }]);
+});
+
+test("Ctrl+Enter advances a text answer on non-Mac platforms", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "platform", { value: "Linux x86_64" });
+  });
+  const harness = await mountSession(page, { sessionKey: "local:linux-answer" });
+  harness.sendInterrogatives([{
+    id: "linux", kind: "ask_user_question",
+    payload: { questions: [{ id: "text", question: "Why?", mode: "text" }] },
+  }]);
+  await page.getByLabel("Your answer").fill("Because");
+  await expect(page.locator("[data-interview-expanded] .cta-kbd")).toHaveText("⌃⏎");
+  await page.waitForTimeout(320);
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByRole("heading", { name: "Review answers" })).toBeVisible();
 });

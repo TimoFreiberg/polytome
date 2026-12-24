@@ -11,8 +11,8 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     await p.goto("/?demo");
     await expect(p.locator(".operator")).toContainText("startup");
 
-    // Workbench header button has title="Session overview (⌘⇧O)".
-    const overviewBtn = p.locator('button[title="Session overview (⌘⇧O)"]');
+    // Workbench header button has title="Session overview (⇧⌘O)".
+    const overviewBtn = p.locator('button[title="Session overview (⇧⌘O)"]');
     await expect(overviewBtn).toBeVisible();
     const box = await overviewBtn.boundingBox();
     expect(box).not.toBeNull();
@@ -38,7 +38,7 @@ test.describe("FR #20: fast, larger custom hover tooltips", () => {
     );
     const kbd = tooltip.locator("kbd.pt-tooltip-kbd");
     await expect(kbd).toBeVisible();
-    await expect(kbd).toHaveText("⌘⇧O");
+    await expect(kbd).toHaveText("⇧⌘O");
 
     const styles = await tooltip.evaluate((el) => {
       const cs = getComputedStyle(el);

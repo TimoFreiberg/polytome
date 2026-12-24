@@ -365,6 +365,11 @@ test.describe("Track B: DiffViewer content search, Changes options + ignoreWhite
     const menu = page.locator("[data-diff-options-menu]");
     await expect(menu).toBeVisible();
 
+    const widths = await menu.locator("[data-diff-mode-btn]").evaluateAll(
+      (buttons) => buttons.map((button) => button.getBoundingClientRect().width),
+    );
+    expect(widths).toHaveLength(3);
+    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(1);
     await menu.locator('[data-diff-mode-btn="unified"]').click();
     await expect(diffViewer).toHaveAttribute("data-diff-effective-mode", "unified");
 

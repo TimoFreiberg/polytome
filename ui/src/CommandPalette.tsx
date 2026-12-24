@@ -1,4 +1,5 @@
 import { Modal } from "./Modal";
+import { fuzzyScore, scoreTokenInLowerString, scoreTitlePhrase } from "./paletteRanking";
 import {
   batch,
   createEffect,
@@ -130,12 +131,8 @@ export interface CommandPaletteProps {
   readonly onClose: () => void;
 }
 
-interface SearchField {
-  readonly text: string;
-  readonly weight?: number;
-}
+export { fuzzyScore } from "./paletteRanking";
 
-const WORD_BOUNDARY = /[\s/._:-]/;
 const MAX_CATALOG_CACHE_PROJECTS = 12;
 const MAX_EMPTY_FILE_RESULTS = 12;
 const MAX_SEARCH_FILE_RESULTS = 32;
@@ -154,45 +151,6 @@ const EMPTY_ACTION_PRIORITY_INDEX = new Map(
   EMPTY_ACTION_PRIORITY.map((id, i) => [id, i]),
 );
 const catalogCache = new Map<string, readonly IndexedCatalogFile[]>();
-
-function scoreTokenInLowerString(token: string, target: string): number | null {
-  if (!target) return null;
-  if (target === token) return 1000;
-  if (target.startsWith(token)) {
-    return 820 - Math.min(80, target.length - token.length);
-  }
-
-  const subIdx = target.indexOf(token);
-  if (subIdx >= 0) {
-    const atBoundary = subIdx === 0 || WORD_BOUNDARY.test(target[subIdx - 1]!);
-    return (atBoundary ? 680 : 520) - Math.min(120, subIdx * 2);
-  }
-
-  // Ordered subsequence match with bonuses for consecutive chars and word starts.
-  let pos = 0;
-  let score = 200;
-  let prevIdx = -2;
-  for (let i = 0; i < token.length; i += 1) {
-    const ch = token[i]!;
-    const idx = target.indexOf(ch, pos);
-    if (idx < 0) return null;
-    if (idx === prevIdx + 1) {
-      score += 28;
-    } else if (idx === 0 || WORD_BOUNDARY.test(target[idx - 1]!)) {
-      score += 22;
-    } else {
-      score -= Math.min(12, idx - pos);
-    }
-    if (i === 0) score -= Math.min(40, idx);
-    prevIdx = idx;
-    pos = idx + 1;
-  }
-  return Math.max(10, score);
-}
-
-function scoreTokenInString(token: string, rawTarget: string): number | null {
-  return scoreTokenInLowerString(token, rawTarget.toLowerCase());
-}
 
 function extractWorkspaceName(relPath: string): string | null {
   if (!relPath.startsWith(".workspaces/")) return null;
@@ -240,6 +198,7 @@ export function rankCatalogFiles(
   query: string,
   recentPaths: readonly string[] = [],
   limit?: number,
+  allowFuzzy = true,
 ): readonly RankedCatalogFile[] {
   if (indexed.length === 0) return [];
   const trimmed = query.trim().toLowerCase();
@@ -291,8 +250,8 @@ export function rankCatalogFiles(
     let ok = true;
     for (let t = 0; t < tokens.length; t += 1) {
       const tok = tokens[t]!;
-      const baseRaw = scoreTokenInLowerString(tok, file.basenameLower);
-      const pathRaw = scoreTokenInLowerString(tok, file.pathLower);
+      const baseRaw = scoreTokenInLowerString(tok, file.basenameLower, allowFuzzy);
+      const pathRaw = scoreTokenInLowerString(tok, file.pathLower, allowFuzzy);
       const best =
         baseRaw !== null && pathRaw !== null
           ? Math.max(baseRaw, Math.round(pathRaw * 0.85))
@@ -310,7 +269,7 @@ export function rankCatalogFiles(
     if (!ok) continue;
     matches.push({
       file,
-      score: total,
+      score: scoreTitlePhrase(trimmed, file.basenameLower, tokens.length) ?? total,
       recentRank: recentRankByPath.get(file.relPath) ?? Infinity,
     });
   }
@@ -328,37 +287,6 @@ export function rankCatalogFiles(
           : 0),
   );
   return matches.length > maxResults ? matches.slice(0, maxResults) : matches;
-}
-
-/**
- * Fast fuzzy scorer for palette items.
- * Returns null when any whitespace-separated token fails to match,
- * or a positive rank where exact/prefix matches outscore fuzzy subsequences.
- */
-export function fuzzyScore(
-  query: string,
-  fields: readonly SearchField[],
-): number | null {
-  const trimmed = query.trim().toLowerCase();
-  if (!trimmed) return 0;
-
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
-
-  let total = 0;
-  for (const token of tokens) {
-    let best = -1;
-    for (const field of fields) {
-      if (!field.text) continue;
-      const raw = scoreTokenInString(token, field.text);
-      if (raw !== null) {
-        const weighted = Math.round(raw * (field.weight ?? 1));
-        if (weighted > best) best = weighted;
-      }
-    }
-    if (best < 0) return null;
-    total += best;
-  }
-  return total;
 }
 
 function sessionBadges(
@@ -758,8 +686,7 @@ export function CommandPalette(props: CommandPaletteProps) {
 
   const isTextStale = () => textSearching() && textHits().length > 0;
 
-  const sections = createMemo<readonly PaletteSection[]>(() => {
-    const q = query();
+  function localSections(q: string, allowFuzzy: boolean): PaletteSection[] {
     const out: PaletteSection[] = [];
 
     // 1. Sessions (live + historical)
@@ -777,7 +704,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         { text: s.project, weight: 0.85 },
         { text: s.host, weight: 0.65 },
         { text: s.sessionId ?? s.id, weight: 0.6 },
-      ]);
+      ], allowFuzzy);
       if (score === null) continue;
       sessionItems.push({
         id: `session:${s.id}`,
@@ -802,21 +729,20 @@ export function CommandPalette(props: CommandPaletteProps) {
           !entry.is_live && !liveIds.has(`${entry.host_id}:${entry.session_id}`),
       );
       const maxHistory = q.trim() ? 12 : 6;
-      let added = 0;
+      const historyItems: PaletteItem[] = [];
       for (const entry of historical) {
-        if (added >= maxHistory) break;
+        if (!q.trim() && historyItems.length >= maxHistory) break;
         const score = fuzzyScore(q, [
           { text: entry.title, weight: 0.95 },
           { text: entry.project_name, weight: 0.8 },
           { text: entry.session_id, weight: 0.55 },
-        ]);
+        ], allowFuzzy);
         if (score === null) continue;
-        added += 1;
         const lastActiveMs = parseTimestampMs(entry.last_active_at);
         const relTime = lastActiveMs
           ? formatRelativeTime(lastActiveMs, Date.now())
           : "";
-        sessionItems.push({
+        historyItems.push({
           id: `history:${entry.host_id}:${entry.session_id}`,
           section: "sessions",
           title: entry.title,
@@ -836,6 +762,8 @@ export function CommandPalette(props: CommandPaletteProps) {
           },
         });
       }
+      if (q.trim()) historyItems.sort((a, b) => b.score - a.score);
+      sessionItems.push(...historyItems.slice(0, maxHistory));
     }
 
     if (q.trim()) {
@@ -851,6 +779,8 @@ export function CommandPalette(props: CommandPaletteProps) {
         indexedFiles(),
         q,
         props.recentFiles ?? [],
+        undefined,
+        allowFuzzy,
       );
       if (rankedFiles.length > 0) {
         const fileItems: PaletteItem[] = rankedFiles.map(
@@ -921,7 +851,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         { text: cmd.keywords ?? "", weight: 0.9 },
         { text: cmd.category, weight: 0.7 },
         { text: cmd.id, weight: 0.65 },
-      ]);
+      ], allowFuzzy);
       if (score === null) continue;
       actionItems.push({
         id: `action:${cmd.id}`,
@@ -947,7 +877,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         { text: extra.keywords ?? "", weight: 0.9 },
         { text: extra.category, weight: 0.7 },
         { text: extra.id, weight: 0.65 },
-      ]);
+      ], allowFuzzy);
       if (score === null) continue;
       actionItems.push({
         id: `action:${extra.id}`,
@@ -986,6 +916,18 @@ export function CommandPalette(props: CommandPaletteProps) {
     if (actionItems.length > 0) {
       out.push({ id: "actions", title: "Actions", items: actionItems });
     }
+
+    if (q.trim()) {
+      out.sort((a, b) => b.items[0]!.score - a.items[0]!.score);
+    }
+    return out;
+  }
+
+  const sections = createMemo<readonly PaletteSection[]>(() => {
+    const q = query();
+    // Only fall back to subsequences if every local section missed.
+    const direct = localSections(q, false);
+    const out = direct.length || !q.trim() ? direct : localSections(q, true);
 
     // 4. Text (local SQLite FTS5 cross-session conversation search)
     if (props.onSelectSearchHit && q.trim().length >= 2 && textHits().length > 0) {

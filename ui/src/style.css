@@ -47,6 +47,8 @@ html[data-variant="dark"] body {
   --line: #414141;
   --line-focus: #5d5d5d;
   --accent: #78c8ff;
+  --find-current-bg: #78c8ff;
+  --find-current-fg: #101820;
   --gold: var(--accent);
   --error: #ff6464;
   --warning: #ffb432;
@@ -163,6 +165,8 @@ html[data-variant="dark"] body {
   --line: #d0d0d6;
   --line-focus: #787882;
   --accent: #0064dc;
+  --find-current-bg: #0064dc;
+  --find-current-fg: #fff;
   --gold: var(--accent);
   --error: #b40000;
   --warning: #b45a00;
@@ -249,7 +253,11 @@ button {
     opacity 120ms ease,
     transform 80ms ease;
 }
-button:hover,
+/* Guarded rows already follow real pointer movement via pointerHover.ts.
+   Native :hover also fires when rows move under a stationary cursor. */
+button:hover:not(:where([data-model-idx], .permission-scope-option, .pt-select-option,
+  .suggestion-row, .project-result, .archive-row, .palette-item,
+  [data-menu-hover-paused] .pop-item)),
 summary:hover {
   background: var(--hover);
   color: var(--fg);
@@ -1430,10 +1438,14 @@ pre {
 .interview-overlay:focus {
   outline: none;
 }
-.interview-overlay:focus-visible {
-  box-shadow:
-    inset 0 0 0 1.5px color-mix(in srgb, var(--line-focus, var(--gold)) 70%, transparent),
-    var(--shadow);
+.interview-overlay:focus-visible::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 2px var(--line-focus, var(--gold));
 }
 .interview-plan-footer {
   flex: 0 1 auto;
@@ -1688,10 +1700,10 @@ pre {
 }
 .option kbd {
   flex: none;
-  padding: 3px 7px;
+  line-height: 1.3;
+  padding: 1px 7px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  margin-top: 1px;
 }
 .option.chosen kbd,
 .option[aria-pressed="true"] kbd {
@@ -2770,8 +2782,8 @@ article img {
 ::highlight(pt-search),
 ::highlight(pt-find-current),
 ::highlight(pt-md-find-current) {
-  background-color: color-mix(in srgb, var(--gold) 58%, transparent);
-  color: inherit;
+  background-color: var(--find-current-bg);
+  color: var(--find-current-fg);
 }
 .foot,
 .note {
@@ -4230,6 +4242,12 @@ article img {
   padding: 6px 8px;
   white-space: normal;
 }
+/* Selection and keyboard focus are independent. Reserve the fill for focus. */
+.pop-item.chosen:not(.kbd-active, [data-kbd-focus]),
+.pt-select-option.chosen:not(.kbd-active) {
+  background: transparent;
+  font-weight: 600;
+}
 .pop-item.kbd-active,
 .foot-pop [data-kbd-focus] {
   background: var(--active);
@@ -4863,6 +4881,9 @@ input.jj-rev-input,
   max-width: 100%;
   overflow: hidden;
 }
+.wb-overview-trigger:focus-visible {
+  outline-offset: -2px;
+}
 .wb-overview-trigger {
   position: relative;
   flex: 0 0 auto;
@@ -5129,7 +5150,8 @@ input.jj-rev-input,
   gap: 8px;
 }
 .session-preview-title {
-  flex: none;
+  flex: 1;
+  min-width: 0;
   font-size: calc(13.5px * var(--pt-font-scale, 1));
   font-weight: 600;
   line-height: 1.35;
@@ -7282,13 +7304,15 @@ mark.diff-find-hit.diff-find-hit-current {
 
 /* DiffViewer: side-by-side layout & context expansion (F2) */
 .diff-mode-toggle {
-  display: inline-flex;
+  display: inline-grid;
+  grid-template-columns: repeat(3, 1fr);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   overflow: hidden;
   background: var(--bg);
 }
 .diff-mode-btn {
+  justify-content: center;
   padding: 3px 8px;
   border: 0;
   border-radius: 0;
@@ -8788,8 +8812,7 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   color: var(--fg);
   font-weight: 500;
 }
-.pt-select-option.kbd-active,
-.pt-select-option:hover:not(:disabled) {
+.pt-select-option.kbd-active {
   background: var(--active);
   color: var(--fg);
 }

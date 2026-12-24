@@ -37,6 +37,7 @@ import {
   attachmentCache,
   type ReadAttachmentFn,
 } from "./attachmentCache";
+import { cycleTab } from "./cycleTab";
 import { Modal, hasOpenModal } from "./Modal";
 import { isImeEvent, registerCommandHandlers } from "./keys";
 import { registerInteractionScope } from "./interactionScope";
@@ -2812,6 +2813,7 @@ function TurnView(p: {
           data-ui-control
           onKeyDown={(e) => {
             if (e.defaultPrevented || isImeEvent(e)) return;
+            if (e.key === "Tab") cycleTab(e, e.currentTarget);
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();

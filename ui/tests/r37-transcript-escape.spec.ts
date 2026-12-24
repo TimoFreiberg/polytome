@@ -180,6 +180,7 @@ test("R37-1: Escape after dismissing Overview closes transcript find instead of 
   await p.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
   await expect(trigger).toBeFocused();
+  await expect(trigger).toHaveCSS("outline-offset", "-2px");
   await expect(trigger).toHaveAttribute("aria-expanded", "false");
   await expect(findBar).toBeVisible();
   expect(cancelRequests).toEqual([]);
@@ -343,6 +344,15 @@ test("R37-4: Escape with both transcript find and rewind confirmation open close
   await expect(findBar).toBeVisible();
   await rewindBtn.click();
   await expect(rewindConfirm).toBeVisible();
+
+  const buttons = rewindConfirm.getByRole("button");
+  await expect(buttons.first()).toBeFocused();
+  for (const key of ["Tab", "Shift+Tab"]) {
+    await p.keyboard.press(key);
+    await expect(buttons.last()).toBeFocused();
+    await p.keyboard.press(key);
+    await expect(buttons.first()).toBeFocused();
+  }
 
   // IME Escape on rewind confirmation must be ignored.
   await rewindConfirm.evaluate((el) => {

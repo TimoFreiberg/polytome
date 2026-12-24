@@ -46,7 +46,7 @@ export interface KeymapConflict {
   readonly conflictingId: string;
 }
 
-const isMacPlatform =
+export const isMacPlatform =
   typeof navigator !== "undefined" &&
   /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
@@ -1161,7 +1161,9 @@ export function pretty(chord: string): string {
   const parsed = parseChord(chord);
   if (parsed === null) return chord;
 
-  const glyphs = parsed.modifiers
+  const displayOrder: readonly Modifier[] = ["Ctrl", "Alt", "Shift", "Meta"];
+  const glyphs = displayOrder
+    .filter((modifier) => parsed.modifiers.includes(modifier))
     .map((modifier) => MODIFIER_GLYPHS[modifier])
     .join("");
 

@@ -35,7 +35,11 @@ import {
   nextScopeOptionIndex,
   shouldAutoFocusInterview,
 } from "./interviewHelpers";
+import { cycleTab } from "./cycleTab";
+import { isImeEvent, isMacPlatform, pretty } from "./keys";
 
+const focusShortcut = isMacPlatform ? pretty("Alt+Shift+KeyI") : "Alt+Shift+I";
+const advanceShortcut = isMacPlatform ? "⌘⏎" : "⌃⏎";
 const TEXTAREA_MAX_HEIGHT = 240;
 
 function isEditableElement(el: Element | null): boolean {
@@ -334,6 +338,7 @@ export function Interview(p: Props) {
       maxHeight: 320,
     }),
     [collapsed, setCollapsed] = createSignal(false),
+    [textFocused, setTextFocused] = createSignal(false),
     [promptFocused, setPromptFocused] = createSignal(false),
     [liveAnnouncement, setLiveAnnouncement] = createSignal("");
 
@@ -401,6 +406,8 @@ export function Interview(p: Props) {
 
   function openScopeMenu() {
     if (pending()) return;
+    // Keep focus on the listbox owner even after a WebKit pointer click.
+    scopeToggleEl?.focus({ preventScroll: true });
     const targets = permissionScopeTargets();
     const selIdx = targets.indexOf(scope());
     scopeHover.reset();
@@ -565,10 +572,18 @@ export function Interview(p: Props) {
       return fail("Choose an option or enter an answer.");
     step(i() + 1);
   }
+  function requestChanges() {
+    if (!feedback().trim() || pending()) return;
+    void submit({
+      kind: "plan_handoff_answer",
+      decision: { refuse: { feedback: feedback() } },
+    });
+  }
+
   function keypress(e: KeyboardEvent) {
     if (
       e.defaultPrevented ||
-      e.isComposing ||
+      isImeEvent(e) ||
       document.querySelector(".overlay,.pin") ||
       rootEl?.closest("[hidden]")
     )
@@ -594,7 +609,29 @@ export function Interview(p: Props) {
       return;
     }
 
-    if (collapsed() || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (collapsed()) return;
+    if (rootEl?.contains(document.activeElement)) {
+      if (e.key === "Tab") {
+        cycleTab(e, rootEl);
+        return;
+      }
+      if (
+        e.key === "Enter" &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (isMacPlatform ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) &&
+        (e.target === answerTextarea ||
+          (p.request.kind === "plan_handoff" && e.target === feedbackTextarea))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat || inGracePeriod()) return;
+        if (e.target === answerTextarea) next();
+        else requestChanges();
+        return;
+      }
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
 
     const targetEl = e.target instanceof Element ? e.target : null;
     if (
@@ -842,7 +879,7 @@ export function Interview(p: Props) {
     }
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.isComposing) return;
+      if (isImeEvent(e)) return;
       if (e.key === "Tab") {
         closeScopeMenu(false);
         return;
@@ -962,7 +999,7 @@ export function Interview(p: Props) {
       setLiveAnnouncement(
         autoFocus
           ? `${label} waiting for response.`
-          : `${label} waiting for response. Click or press Alt+Shift+I to focus.`,
+          : `${label} waiting for response. Click or press ${focusShortcut} to focus.`,
       );
     });
     function onChatMouseDown(e: MouseEvent) {
@@ -1062,6 +1099,7 @@ export function Interview(p: Props) {
         aria-label={headerLabel()}
         tabIndex={0}
         onFocusIn={(e) => {
+          setTextFocused(e.target instanceof HTMLTextAreaElement);
           if (
             e.target instanceof Element &&
             e.target.closest("[data-interview-focus-hint]")
@@ -1071,6 +1109,7 @@ export function Interview(p: Props) {
           setPromptFocused(true);
         }}
         onFocusOut={(e) => {
+          setTextFocused(false);
           const next = e.relatedTarget;
           if (
             next instanceof Node &&
@@ -1098,7 +1137,7 @@ export function Interview(p: Props) {
                 type="button"
                 class="interview-toggle-btn"
                 data-interview-focus-hint
-                title="Focus prompt (Alt+Shift+I)"
+                title={`Focus prompt (${focusShortcut})`}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
                   focusPromptTarget();
@@ -1107,7 +1146,7 @@ export function Interview(p: Props) {
               >
                 <span>Focus prompt</span>
                 <kbd class="interview-esc-hint" aria-hidden="true">
-                  Alt+Shift+I
+                  {focusShortcut}
                 </kbd>
               </button>
             </Show>
@@ -1875,7 +1914,7 @@ export function Interview(p: Props) {
                         : "Next"}
                   </span>
                   <kbd class="cta-kbd" aria-hidden="true">
-                    ⏎
+                    {textFocused() ? advanceShortcut : "⏎"}
                   </kbd>
                 </button>
               </div>
@@ -1928,14 +1967,14 @@ export function Interview(p: Props) {
                   type="button"
                   class="btn-outline"
                   disabled={!feedback().trim() || pending()}
-                  onClick={() =>
-                    submit({
-                      kind: "plan_handoff_answer",
-                      decision: { refuse: { feedback: feedback() } },
-                    })
-                  }
+                  onClick={requestChanges}
                 >
                   {data.action_labels?.refuse || "Request changes"}
+                  <Show when={textFocused()}>
+                    <kbd class="cta-kbd" aria-hidden="true">
+                      {advanceShortcut}
+                    </kbd>
+                  </Show>
                 </button>
                 <For
                   each={
@@ -1964,7 +2003,7 @@ export function Interview(p: Props) {
                         }
                       >
                         <span>{planLabel(decision)}</span>
-                        <Show when={isPrimary}>
+                        <Show when={isPrimary && !textFocused()}>
                           <kbd class="cta-kbd" aria-hidden="true">
                             ⏎
                           </kbd>

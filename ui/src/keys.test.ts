@@ -59,3 +59,13 @@ describe("keys.ts canonical loading and per-binding validation", () => {
     });
   });
 });
+
+it("displays Mac modifier order while preserving canonical bindings", async () => {
+  const { chordOf, pretty } = await import("./keys");
+  const chord = chordOf(new KeyboardEvent("keydown", {
+    code: "KeyO", metaKey: true, shiftKey: true,
+  }));
+  expect(chord).toBe("Meta+Shift+KeyO");
+  expect(pretty(chord)).toBe("⇧⌘O");
+  expect(pretty("Meta+Ctrl+Alt+Shift+KeyO")).toBe("⌃⌥⇧⌘O");
+});

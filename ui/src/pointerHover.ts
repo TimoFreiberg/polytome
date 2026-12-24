@@ -38,6 +38,13 @@ let globalPoint: { x: number; y: number } | null = null;
 let globalMoveSeq = 0;
 let globalTrackerInstalled = false;
 
+// Some popup rows use native :hover alongside keyboard highlighting.
+function pauseMenuHover(): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.toggleAttribute("data-menu-hover-paused", true);
+  }
+}
+
 function recordGlobalPointer(ev: MouseEvent): void {
   if (
     globalPoint &&
@@ -46,6 +53,9 @@ function recordGlobalPointer(ev: MouseEvent): void {
   ) {
     return;
   }
+  if (ev.type === "mousemove" || ev.type === "pointermove") {
+    document.documentElement.removeAttribute("data-menu-hover-paused");
+  }
   globalPoint = { x: ev.clientX, y: ev.clientY };
   globalMoveSeq += 1;
 }
@@ -53,6 +63,8 @@ function recordGlobalPointer(ev: MouseEvent): void {
 function ensureGlobalPointerTracker(): void {
   if (globalTrackerInstalled || typeof window === "undefined") return;
   globalTrackerInstalled = true;
+  window.addEventListener("keydown", pauseMenuHover, true);
+  window.addEventListener("pointerdown", pauseMenuHover, true);
   window.addEventListener("pointermove", recordGlobalPointer, {
     capture: true,
     passive: true,
@@ -81,6 +93,7 @@ export function createPointerHoverGuard(): PointerHoverGuard {
 
   const reset = (anchor?: PointerPoint): void => {
     ensureGlobalPointerTracker();
+    pauseMenuHover();
     if (anchor) {
       anchorX = anchor.clientX;
       anchorY = anchor.clientY;
@@ -117,6 +130,7 @@ export function createPointerHoverGuard(): PointerHoverGuard {
 }
 
 export function resetGlobalPointerForTests(): void {
+  document.documentElement.removeAttribute("data-menu-hover-paused");
   globalPoint = null;
   globalMoveSeq = 0;
 }

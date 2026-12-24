@@ -50,7 +50,17 @@ test("N1: unified Cmd+K palette groups sessions & A2 actions, fuzzy matches, exe
   ).toHaveText("⌘B");
   await expect(
     actionsSection.locator('[data-command-id="restoreArchived"] kbd'),
-  ).toHaveText("⌘⇧T");
+  ).toHaveText("⇧⌘T");
+
+  for (const [query, command] of [
+    ["session info", "mcpMenu"],
+    ["font", "zoomReset"],
+    ["stop & archive", "archive"],
+  ]) {
+    await input.fill(query);
+    await expect(palette.locator('[aria-selected="true"]')).toHaveAttribute("data-command-id", command);
+  }
+  await input.fill("");
 
   // Gate V screenshot at normal desktop viewport (1340x870).
   if (evidenceDir) {
@@ -2289,8 +2299,9 @@ test("H6: Escape cancels shortcut recording without closing Shortcuts modal and 
   await p.keyboard.press("Escape");
   await expect(renameInput).toHaveCount(0);
 
-  // 3. WebKit IME keyCode 229 on OverviewPopover Escape does not close popover.
-  await p.locator("[data-overview-trigger]").click();
+  // Escape belongs to Overview only while the trigger or popover has focus.
+  // WebKit does not focus a button when clicked.
+  await p.locator("[data-overview-trigger]").press("Enter");
   const overview = p.locator("[data-overview-popover]");
   await expect(overview).toBeVisible();
   await p.evaluate(() => {
@@ -2891,4 +2902,20 @@ test("Copy conversation as Markdown, Copy last code block, and Collapse/Expand a
   await expect(
     p.locator('[data-project-group="ssh:mini:rex"] button.project'),
   ).toHaveAttribute("aria-expanded", "true");
+});
+
+test("palette ranks command prefixes over session substrings and omits fuzzy files", async ({ page }) => {
+  await setupN2Mock(page, {
+    catalog: { ok: true, entries: [{ rel_path: "s_e_s_s_i_o_n.md" }] },
+  });
+  await page.keyboard.press("Meta+KeyK");
+  const palette = page.locator("[data-command-palette]");
+  const files = palette.locator('[data-palette-section="files"]');
+  await expect(files).toBeVisible();
+  await palette.getByRole("combobox").fill("session");
+  await expect(palette.locator('[data-palette-section="sessions"]')).toBeVisible();
+  await expect(palette.locator("[data-palette-section]").first()).toHaveAttribute(
+    "data-palette-section", "actions",
+  );
+  await expect(files).toHaveCount(0);
 });

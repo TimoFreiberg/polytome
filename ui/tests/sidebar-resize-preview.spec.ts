@@ -192,6 +192,13 @@ test.describe("FR #28, #29, #30: sidebar resizing and session hover preview", ()
       "Verified plugin manifest cache; benchmarking warm startup delta across 3 runs.",
     );
 
+    const fits = await card.locator("[data-session-preview-title]").evaluate((title) => {
+      title.textContent = "long-unbroken-session-name".repeat(5);
+      const head = title.parentElement!;
+      return head.scrollWidth <= head.clientWidth;
+    });
+    expect(fits).toBe(true);
+
     // Card is positioned to the right of the row and stays inside the viewport.
     const rowBox = await rowA.boundingBox();
     const cardBox = await card.boundingBox();
