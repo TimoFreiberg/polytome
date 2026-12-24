@@ -350,46 +350,8 @@ impl DraftRecordStore {
         }
 
         for path in paths {
-            let outcome =
-                read_json_partition::<DraftRecordFile>(&path, "draft record", false)?;
-            match outcome {
-                PartitionReadOutcome::Missing => continue,
-                PartitionReadOutcome::Malformed => {
-                    Self::quarantine_record(&path, quarantine, recovery_warnings)?;
-                    had_quarantine = true;
-                }
-                PartitionReadOutcome::Loaded(record) => {
-                    let Some(ns) = DraftNamespace::from_str(&record.namespace) else {
-                        Self::quarantine_record(&path, quarantine, recovery_warnings)?;
-                        had_quarantine = true;
-                        continue;
-                    };
-                    if record.key.is_empty() {
-                        Self::quarantine_record(&path, quarantine, recovery_warnings)?;
-                        had_quarantine = true;
-                        continue;
-                    }
-                    let mut digests = BTreeSet::new();
-                    match store.hydrate_attachments(&record.value, &mut digests)? {
-                        Some(hydrated) => {
-                            match ns {
-                                DraftNamespace::Prompt => {
-                                    store.prompt_drafts.insert(record.key.clone(), hydrated);
-                                }
-                                DraftNamespace::Interview => {
-                                    store.interview_drafts.insert(record.key.clone(), hydrated);
-                                }
-                            }
-                            if !digests.is_empty() {
-                                store.record_digests.insert((ns, record.key), digests);
-                            }
-                        }
-                        None => {
-                            Self::quarantine_record(&path, quarantine, recovery_warnings)?;
-                            had_quarantine = true;
-                        }
-                    }
-                }
+            if store.load_record_file(&path, quarantine, recovery_warnings)? {
+                had_quarantine = true;
             }
         }
 
@@ -398,6 +360,58 @@ impl DraftRecordStore {
         }
 
         Ok(store)
+    }
+
+    fn load_record_file<F>(
+        &mut self,
+        path: &Path,
+        quarantine: &F,
+        recovery_warnings: &mut Vec<StoreRecoveryWarning>,
+    ) -> Result<bool>
+    where
+        F: Fn(&Path, &str) -> Result<PathBuf>,
+    {
+        let outcome = read_json_partition::<DraftRecordFile>(path, "draft record", false)?;
+        match outcome {
+            PartitionReadOutcome::Missing => Ok(false),
+            PartitionReadOutcome::Malformed => {
+                Self::quarantine_record(path, quarantine, recovery_warnings)?;
+                Ok(true)
+            }
+            PartitionReadOutcome::Loaded(record) => {
+                let Some(ns) = DraftNamespace::from_str(&record.namespace) else {
+                    Self::quarantine_record(path, quarantine, recovery_warnings)?;
+                    return Ok(true);
+                };
+                if record.key.is_empty() {
+                    Self::quarantine_record(path, quarantine, recovery_warnings)?;
+                    return Ok(true);
+                }
+                let mut digests = BTreeSet::new();
+                match self.hydrate_attachments(&record.value, &mut digests)? {
+                    Some(hydrated) => {
+                        match ns {
+                            DraftNamespace::Prompt => {
+                                self.prompt_drafts.insert(record.key.clone(), hydrated);
+                            }
+                            DraftNamespace::Interview => {
+                                self.interview_drafts.insert(record.key.clone(), hydrated);
+                            }
+                        }
+                        if digests.is_empty() {
+                            self.record_digests.remove(&(ns, record.key));
+                        } else {
+                            self.record_digests.insert((ns, record.key), digests);
+                        }
+                        Ok(false)
+                    }
+                    None => {
+                        Self::quarantine_record(path, quarantine, recovery_warnings)?;
+                        Ok(true)
+                    }
+                }
+            }
+        }
     }
 
     fn quarantine_record<F>(
@@ -429,15 +443,51 @@ impl DraftRecordStore {
             .join(format!("{}-{}.json", ns.file_prefix(), sha256_hex(key.as_bytes())))
     }
 
-    fn contains(&self, ns: DraftNamespace, key: &str) -> bool {
-        match ns {
-            DraftNamespace::Prompt => self.prompt_drafts.contains_key(key),
-            DraftNamespace::Interview => self.interview_drafts.contains_key(key),
+    fn migrate_legacy_drafts<F>(
+        &mut self,
+        prompt_drafts: BTreeMap<String, Value>,
+        interview_drafts: BTreeMap<String, Value>,
+        quarantine: &F,
+        recovery_warnings: &mut Vec<StoreRecoveryWarning>,
+    ) -> Result<()>
+    where
+        F: Fn(&Path, &str) -> Result<PathBuf>,
+    {
+        if prompt_drafts.is_empty() && interview_drafts.is_empty() {
+            return Ok(());
         }
+        let lock = acquire_draft_lock(&self.lock_path)?;
+        for (ns, entries) in [
+            (DraftNamespace::Prompt, prompt_drafts),
+            (DraftNamespace::Interview, interview_drafts),
+        ] {
+            for (key, value) in entries {
+                let path = self.record_path(ns, &key);
+                let exists = path
+                    .try_exists()
+                    .with_context(|| format!("stat draft record {}", path.display()))?;
+                if !exists {
+                    self.put_locked(ns, key, Some(value), &lock)?;
+                } else {
+                    self.load_record_file(&path, quarantine, recovery_warnings)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn put(&mut self, ns: DraftNamespace, key: String, value: Option<Value>) -> Result<()> {
         let lock = acquire_draft_lock(&self.lock_path)?;
+        self.put_locked(ns, key, value, &lock)
+    }
+
+    fn put_locked(
+        &mut self,
+        ns: DraftNamespace,
+        key: String,
+        value: Option<Value>,
+        lock: &DraftLock,
+    ) -> Result<()> {
         let path = self.record_path(ns, &key);
         let old_digests = self
             .record_digests
@@ -456,7 +506,7 @@ impl DraftRecordStore {
                 ) {
                     Ok(v) => v,
                     Err(err) => {
-                        self.rollback_created_blobs(&lock, &created_blobs);
+                        self.rollback_created_blobs(lock, &created_blobs);
                         return Err(err);
                     }
                 };
@@ -473,7 +523,7 @@ impl DraftRecordStore {
                     Ok(())
                 })();
                 if let Err(err) = write_res {
-                    self.rollback_created_blobs(&lock, &created_blobs);
+                    self.rollback_created_blobs(lock, &created_blobs);
                     return Err(err);
                 }
 
@@ -490,7 +540,7 @@ impl DraftRecordStore {
                 } else {
                     self.record_digests.insert((ns, key), new_digests.clone());
                 }
-                self.prune_unreferenced_blobs(&lock, &old_digests, &new_digests);
+                self.prune_unreferenced_blobs(lock, &old_digests, &new_digests);
             }
             None => {
                 match std::fs::remove_file(&path) {
@@ -510,7 +560,7 @@ impl DraftRecordStore {
                     }
                 }
                 self.record_digests.remove(&(ns, key));
-                self.prune_unreferenced_blobs(&lock, &old_digests, &BTreeSet::new());
+                self.prune_unreferenced_blobs(lock, &old_digests, &BTreeSet::new());
             }
         }
         Ok(())
@@ -894,16 +944,12 @@ impl ClientStore {
         let had_legacy_drafts = !legacy.snapshot.prompt_drafts.is_empty()
             || !legacy.snapshot.interview_drafts.is_empty();
         if had_legacy_drafts {
-            for (k, v) in legacy.snapshot.prompt_drafts {
-                if !drafts.contains(DraftNamespace::Prompt, &k) {
-                    drafts.put(DraftNamespace::Prompt, k, Some(v))?;
-                }
-            }
-            for (k, v) in legacy.snapshot.interview_drafts {
-                if !drafts.contains(DraftNamespace::Interview, &k) {
-                    drafts.put(DraftNamespace::Interview, k, Some(v))?;
-                }
-            }
+            drafts.migrate_legacy_drafts(
+                legacy.snapshot.prompt_drafts,
+                legacy.snapshot.interview_drafts,
+                &quarantine,
+                &mut recovery_warnings,
+            )?;
         }
 
         let store = Self {
@@ -3174,6 +3220,168 @@ mod tests {
         assert_eq!(
             loaded.snapshot().prompt_drafts["local:peer-flight"]["images"][0]["data_base64"],
             peer_b64
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_migration_preserves_concurrent_peer_record_under_draft_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-legacy-migration-race-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. Startup draft scan completes on an empty state dir and releases its lock,
+        //    leaving in-memory `drafts` with no knowledge of any peer records.
+        let mut warnings = Vec::new();
+        let mut drafts =
+            DraftRecordStore::load_with_quarantine(&dir, &quarantine_corrupt_file, &mut warnings)
+                .expect("load empty draft store");
+        assert!(warnings.is_empty());
+
+        // 2. A concurrent peer acquires `.drafts.lock` before legacy migration commits.
+        let peer_lock = acquire_draft_lock(&dir.join(".drafts.lock")).expect("acquire peer lock");
+
+        let mut legacy_prompt = BTreeMap::new();
+        legacy_prompt.insert(
+            "local:raced".to_string(),
+            json!({ "parts": ["stale legacy prompt"] }),
+        );
+        legacy_prompt.insert(
+            "local:legacy-only".to_string(),
+            json!({ "parts": ["migrated legacy-only prompt"] }),
+        );
+        let mut legacy_interview = BTreeMap::new();
+        legacy_interview.insert(
+            "[\"local:raced\",\"req-1\"]".to_string(),
+            json!({
+                "fingerprint": "fp-stale",
+                "index": 0,
+                "answers": [],
+                "feedback": "stale legacy interview"
+            }),
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let migrator = std::thread::spawn(move || {
+            let mut thread_warnings = Vec::new();
+            let res = drafts.migrate_legacy_drafts(
+                legacy_prompt,
+                legacy_interview,
+                &quarantine_corrupt_file,
+                &mut thread_warnings,
+            );
+            let _ = tx.send(res.map(|()| (drafts, thread_warnings)));
+        });
+
+        // Migration must wait for `.drafts.lock` while the peer is publishing.
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150)).is_err(),
+            "legacy migration must wait on .drafts.lock before checking or writing records"
+        );
+
+        // 3. Peer writes newer prompt (with attachment blob) and interview records on disk,
+        //    then releases `.drafts.lock`.
+        let peer_bytes = b"newer-peer-attachment";
+        let peer_b64 = base64::engine::general_purpose::STANDARD.encode(peer_bytes);
+        let peer_digest = sha256_hex(peer_bytes);
+
+        let drafts_dir = dir.join("drafts");
+        let attachments_dir = dir.join("draft-attachments");
+        std::fs::create_dir_all(&drafts_dir).expect("create drafts dir");
+        std::fs::create_dir_all(&attachments_dir).expect("create draft-attachments dir");
+        std::fs::write(attachments_dir.join(&peer_digest), peer_bytes)
+            .expect("write peer attachment blob");
+
+        let peer_prompt_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Prompt.file_prefix(),
+            sha256_hex("local:raced".as_bytes())
+        ));
+        let peer_prompt = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "local:raced".to_string(),
+            value: json!({
+                "parts": ["newer peer prompt"],
+                "images": [{ "media_type": "image/png", "blob_sha256": peer_digest }]
+            }),
+        };
+        std::fs::write(
+            &peer_prompt_path,
+            serde_json::to_vec_pretty(&peer_prompt).expect("serialize peer prompt"),
+        )
+        .expect("write peer prompt record");
+
+        let peer_interview_path = drafts_dir.join(format!(
+            "{}-{}.json",
+            DraftNamespace::Interview.file_prefix(),
+            sha256_hex("[\"local:raced\",\"req-1\"]".as_bytes())
+        ));
+        let peer_interview = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Interview.as_str().to_string(),
+            key: "[\"local:raced\",\"req-1\"]".to_string(),
+            value: json!({
+                "fingerprint": "fp-peer",
+                "index": 2,
+                "answers": ["yes"],
+                "feedback": "newer peer interview"
+            }),
+        };
+        std::fs::write(
+            &peer_interview_path,
+            serde_json::to_vec_pretty(&peer_interview).expect("serialize peer interview"),
+        )
+        .expect("write peer interview record");
+
+        drop(peer_lock);
+
+        // 4. Migration completes: peer's newer records are preserved on disk and loaded
+        //    into in-memory state, while non-conflicting legacy drafts are migrated.
+        let (migrated, thread_warnings) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("migration must finish once .drafts.lock is released")
+            .expect("migration should succeed");
+        migrator.join().expect("join migrator thread");
+
+        assert!(thread_warnings.is_empty());
+        assert_eq!(
+            migrated.prompt_drafts["local:raced"]["parts"][0],
+            "newer peer prompt"
+        );
+        assert_eq!(
+            migrated.prompt_drafts["local:raced"]["images"][0]["data_base64"],
+            peer_b64
+        );
+        assert_eq!(
+            migrated.interview_drafts["[\"local:raced\",\"req-1\"]"]["feedback"],
+            "newer peer interview"
+        );
+        assert_eq!(
+            migrated.prompt_drafts["local:legacy-only"]["parts"][0],
+            "migrated legacy-only prompt"
+        );
+
+        // Reloading from disk confirms the peer's newer records were never overwritten.
+        let reloaded = ClientStore::load(&dir).expect("reload store after migration");
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:raced"]["parts"][0],
+            "newer peer prompt"
+        );
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:raced"]["images"][0]["data_base64"],
+            peer_b64
+        );
+        assert_eq!(
+            reloaded.snapshot().interview_drafts["[\"local:raced\",\"req-1\"]"]["feedback"],
+            "newer peer interview"
+        );
+        assert_eq!(
+            reloaded.snapshot().prompt_drafts["local:legacy-only"]["parts"][0],
+            "migrated legacy-only prompt"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
