@@ -13,6 +13,7 @@ import type {
   TranscriptItem,
   VcsDiffSpec,
 } from "./bridge-contract";
+import { formatPromptPlainText } from "./polytokenRefs";
 
 export function shouldClearTurnFilterForSpec(spec: VcsDiffSpec): boolean {
   return spec.kind !== "working_copy";
@@ -377,7 +378,9 @@ export function buildSessionTurnDiffSummary(
       scopeId: `turn:${meta.turnId}`,
       turnId: meta.turnId,
       turnNumber,
-      promptSnippet: formatTurnPromptSnippet(meta.promptText),
+      promptSnippet: formatTurnPromptSnippet(
+        formatPromptPlainText(meta.promptText),
+      ),
       files,
       previews,
       workspace: chooseDiffWorkspace(files),

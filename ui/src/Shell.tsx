@@ -18,6 +18,7 @@ import {
 } from "./paneRouter";
 import { Modal, hasOpenModal } from "./Modal";
 import { formatError } from "./formatError";
+import { formatPromptPlainText } from "./polytokenRefs";
 import { createPointerHoverGuard } from "./pointerHover";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Select, type SelectOption } from "./Select";
@@ -6442,11 +6443,14 @@ export function Shell(p: {
                 if (item?.kind !== "turn") continue;
                 const txt =
                   item.final_answer_markdown?.trim() ||
-                  item.user_prompt?.text?.trim();
+                  formatPromptPlainText(item.user_prompt?.text ?? "").trim();
                 if (txt) return txt.replace(/\s+/g, " ").slice(0, 180);
               }
             }
-            const fallback = (s.answer || s.prompt || "").trim();
+            const fallback = (
+              s.answer ||
+              formatPromptPlainText(s.prompt || "")
+            ).trim();
             return fallback ? fallback.replace(/\s+/g, " ").slice(0, 180) : "";
           };
           return (

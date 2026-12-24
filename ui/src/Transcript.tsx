@@ -12,14 +12,20 @@ import {
 import { Portal, render } from "solid-js/web";
 import {
   ArrowDown,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Copy,
+  Cpu,
+  FileText,
+  Layers,
   LoaderCircle,
   Maximize2,
   RotateCcw,
+  Sparkles,
+  Tag,
   X,
 } from "lucide-solid";
 import DOMPurify from "dompurify";
@@ -49,6 +55,13 @@ import {
 } from "./ImageLightbox";
 import { openExternalUrl } from "./transport";
 import { formatError } from "./formatError";
+import {
+  classifyPolytokenRefType,
+  formatPromptPlainText,
+  parsePolytokenRefs,
+  splitRefFilePath,
+  type PromptRefSegment,
+} from "./polytokenRefs";
 import { fileUriPath, linkifyTranscriptElement } from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
@@ -2471,6 +2484,106 @@ function DiagnosticDetails(p: {
   );
 }
 
+function polytokenRefTypeLabel(refType: string): string {
+  switch (classifyPolytokenRefType(refType)) {
+    case "file":
+      return "File";
+    case "skill":
+      return "skill";
+    case "subagent":
+      return "subagent";
+    case "model":
+      return "model";
+    case "modelgroup":
+      return "group";
+    default:
+      return refType;
+  }
+}
+
+function PolytokenRefIcon(p: { refType: string }) {
+  switch (classifyPolytokenRefType(p.refType)) {
+    case "file":
+      return <FileText class="pt-ref-icon" aria-hidden="true" />;
+    case "skill":
+      return <Sparkles class="pt-ref-icon" aria-hidden="true" />;
+    case "subagent":
+      return <Bot class="pt-ref-icon" aria-hidden="true" />;
+    case "model":
+      return <Cpu class="pt-ref-icon" aria-hidden="true" />;
+    case "modelgroup":
+      return <Layers class="pt-ref-icon" aria-hidden="true" />;
+    default:
+      return <Tag class="pt-ref-icon" aria-hidden="true" />;
+  }
+}
+
+function PolytokenRefChip(p: {
+  seg: PromptRefSegment;
+  onOpenFile?: (candidate: string) => void;
+}) {
+  const kind = () => classifyPolytokenRefType(p.seg.refType);
+
+  if (kind() === "file") {
+    const parts = splitRefFilePath(p.seg.name);
+    const clickable = () => Boolean(p.onOpenFile);
+    return (
+      <button
+        type="button"
+        class="pt-ref-chip pt-ref-chip--file"
+        classList={{ "is-clickable": clickable() }}
+        data-polytoken-ref-type={p.seg.refType}
+        data-polytoken-ref-name={p.seg.name}
+        title={p.seg.name}
+        aria-label={`Open file ${p.seg.name}`}
+        disabled={!clickable()}
+        onClick={(e) => {
+          e.stopPropagation();
+          p.onOpenFile?.(p.seg.name);
+        }}
+      >
+        <PolytokenRefIcon refType="file" />
+        <Show when={parts.dir}>
+          <span class="pt-ref-dir">{parts.dir}</span>
+        </Show>
+        <span class="pt-ref-name">{parts.base}</span>
+      </button>
+    );
+  }
+
+  const label = polytokenRefTypeLabel(p.seg.refType);
+  return (
+    <span
+      class={`pt-ref-chip pt-ref-chip--${kind()}`}
+      data-polytoken-ref-type={p.seg.refType}
+      data-polytoken-ref-name={p.seg.name}
+      title={`${label}: ${p.seg.name}`}
+    >
+      <PolytokenRefIcon refType={p.seg.refType} />
+      <span class="pt-ref-type">{label}</span>
+      <span class="pt-ref-name">{p.seg.name}</span>
+    </span>
+  );
+}
+
+function UserPromptContent(p: {
+  text: string;
+  onOpenFile?: (candidate: string) => void;
+}) {
+  const segments = createMemo(() => parsePolytokenRefs(p.text));
+  return (
+    <For each={segments()}>
+      {(seg) =>
+        seg.kind === "text" ? (
+          seg.text
+        ) : (
+          <PolytokenRefChip seg={seg} onOpenFile={p.onOpenFile} />
+        )
+      }
+    </For>
+  );
+}
+
 function TurnView(p: {
   t: () => Turn;
   sessionKey?: string;
@@ -2758,7 +2871,12 @@ function TurnView(p: {
                 onClick={handleFoldedBubbleClick}
               >
                 <Show when={q().text}>
-                  <div class="operator-text">{q().text}</div>
+                  <div class="operator-text">
+                    <UserPromptContent
+                      text={q().text}
+                      onOpenFile={p.onOpenFileLink}
+                    />
+                  </div>
                 </Show>
                 <Show when={(q().attachments?.length ?? 0) > 0}>
                   <UserPromptAttachments
@@ -4826,7 +4944,9 @@ export function Transcript(p: {
           <For each={prompts()}>
             {(t) => {
               const previewText = () =>
-                singleLine(t.user_prompt?.text || "").slice(0, 120);
+                singleLine(
+                  formatPromptPlainText(t.user_prompt?.text || ""),
+                ).slice(0, 120);
               const showPreview = (btn: HTMLElement) => {
                 const r = btn.getBoundingClientRect();
                 const wrapRect = wrapEl?.getBoundingClientRect();
