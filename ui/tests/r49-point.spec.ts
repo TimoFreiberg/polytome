@@ -226,11 +226,85 @@ test("Command-palette Refer while editing a reference note preserves the typed c
   expect(pageErrors).toEqual([]);
 });
 
+test("Clicking Refer in command palette while editing a nonempty reference note preserves the typed comment", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  await setupMockSession(page, {
+    sessionId: "sess-r51-note-click",
+    title: "R51 Preserve Note Click",
+    transcriptText: "CLICK_NOTE_QUOTE is the paragraph being annotated.",
+  });
+
+  // 1. Select text in the transcript and open the reference comment editor with a nonempty note.
+  const para = page
+    .locator(".markdown p", { hasText: "CLICK_NOTE_QUOTE" })
+    .first();
+  await expect(para).toBeVisible({ timeout: 5_000 });
+  const pBox = await para.boundingBox();
+  expect(pBox).not.toBeNull();
+  await page.mouse.move(pBox!.x + 2, pBox!.y + pBox!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(pBox!.x + 180, pBox!.y + pBox!.height / 2, {
+    steps: 6,
+  });
+  await page.mouse.up();
+
+  const commentBtn = page.locator(".pin .pin-comment");
+  await expect(commentBtn).toBeVisible({ timeout: 5_000 });
+  await commentBtn.click();
+
+  const commentInput = page.locator(
+    '.pin textarea[aria-label="Reference comment"]',
+  );
+  await expect(commentInput).toBeVisible({ timeout: 5_000 });
+  await commentInput.fill("Keep this clicked review note");
+
+  // 2. Open command palette and click Refer with the mouse while editing the nonempty note.
+  const modKey = process.platform === "darwin" ? "Meta" : "Control";
+  await page.keyboard.press(`${modKey}+KeyK`);
+  const paletteInput = page
+    .locator("[data-palette-input], .palette-input")
+    .first();
+  await expect(paletteInput).toBeVisible({ timeout: 5_000 });
+  await paletteInput.fill("refer");
+  const referOption = page
+    .locator('[data-palette-item="action:refer"]')
+    .first();
+  await expect(referOption).toBeVisible({ timeout: 5_000 });
+  await referOption.click();
+
+  // 3. Palette closes, editor dismisses, and the composer chip preserves both the quote and typed note.
+  await expect(page.locator("[data-command-palette]")).toHaveCount(0, {
+    timeout: 5_000,
+  });
+  await expect(page.locator(".pin")).toHaveCount(0, { timeout: 5_000 });
+  const chip = page.locator("[data-composer] .chip").first();
+  await expect(chip).toBeVisible({ timeout: 5_000 });
+  await chip.locator("[data-chip-link]").hover();
+  const hoverPreview = page.locator("pre.preview");
+  await expect(hoverPreview).toBeVisible({ timeout: 5_000 });
+  await expect(hoverPreview).toContainText("CLICK_NOTE_QUOTE");
+  await expect(hoverPreview).toContainText("Keep this clicked review note");
+
+  expect(pageErrors).toEqual([]);
+});
+
 test("Refer does not submit a stale non-editing terminal hit after keyboard focus leaves the terminal", async ({
   page,
 }) => {
   const pageErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  // Explicitly bind `refer` to a non-legacy shortcut so the direct-shortcut check exercises a real binding.
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "keys.bindings.v1",
+      JSON.stringify({ refer: ["Alt+Shift+KeyR"] }),
+    );
+  });
 
   await setupMockSession(page, {
     sessionId: "sess-r49-term",
@@ -248,17 +322,37 @@ test("Refer does not submit a stale non-editing terminal hit after keyboard focu
     "STALE_FOCUS_TERM_LINE",
   );
 
-  // 1. Drag-select in xterm so a non-editing terminal hit (.pin) is created.
+  // 1. Drag-select in xterm while focused and verify the bound shortcut DOES add the terminal selection.
   const screen = page.locator("[data-terminal-viewport] .xterm-screen");
   const box = await screen.boundingBox();
   expect(box).not.toBeNull();
-  await page.mouse.move(box!.x + 2, box!.y + 10);
-  await page.mouse.down();
-  await page.mouse.move(box!.x + 220, box!.y + 10, { steps: 6 });
-  await page.mouse.up();
-  await expect(page.locator(".pin")).toBeVisible({ timeout: 5_000 });
+  const dragSelectTerminal = async () => {
+    await page.mouse.move(box!.x + 2, box!.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(box!.x + 220, box!.y + 10, { steps: 6 });
+    await page.mouse.up();
+    await expect(page.locator(".pin")).toBeVisible({ timeout: 5_000 });
+  };
 
-  // 2. Move keyboard focus out of the terminal WITHOUT pointer interaction so the non-editing .pin remains mounted.
+  await dragSelectTerminal();
+  await page.evaluate(() => {
+    const termTextarea = document.querySelector<HTMLElement>(
+      "[data-terminal-pane] textarea.xterm-helper-textarea",
+    );
+    termTextarea?.focus();
+  });
+  await page.keyboard.press("Alt+Shift+KeyR");
+  const firstChip = page.locator("[data-composer] .chip").first();
+  await expect(firstChip).toBeVisible({ timeout: 5_000 });
+  await expect(page.locator(".pin")).toHaveCount(0, { timeout: 5_000 });
+  await firstChip.locator("[data-chip-link]").hover();
+  const hoverPreview = page.locator("pre.preview");
+  await expect(hoverPreview).toBeVisible({ timeout: 5_000 });
+  await expect(hoverPreview).toContainText("[Terminal ·");
+  await expect(hoverPreview).toContainText("STALE_FOCUS_TERM_LINE");
+
+  // 2. Drag-select in xterm again so a non-editing terminal hit (.pin) is mounted, then move focus out.
+  await dragSelectTerminal();
   await page.evaluate(() => {
     const btn = document.querySelector<HTMLElement>("[data-overview-trigger]");
     btn?.focus();
@@ -272,9 +366,9 @@ test("Refer does not submit a stale non-editing terminal hit after keyboard focu
   await expect(page.locator(".pin")).toBeVisible();
 
   // 3. Direct Refer shortcut while focus is outside the terminal must NOT submit the stale terminal hit.
-  await page.keyboard.press("Alt+KeyR");
+  await page.keyboard.press("Alt+Shift+KeyR");
   await page.waitForTimeout(150);
-  await expect(page.locator("[data-composer] .chip")).toHaveCount(0);
+  await expect(page.locator("[data-composer] .chip")).toHaveCount(1);
 
   // 4. Command-palette Refer while focus is outside the terminal must ALSO NOT submit the stale terminal hit.
   await page.keyboard.press(`${modKey}+KeyK`);
@@ -289,7 +383,7 @@ test("Refer does not submit a stale non-editing terminal hit after keyboard focu
   await expect(referOption).toBeVisible({ timeout: 5_000 });
   await paletteInput.press("Enter");
   await page.waitForTimeout(150);
-  await expect(page.locator("[data-composer] .chip")).toHaveCount(0);
+  await expect(page.locator("[data-composer] .chip")).toHaveCount(1);
 
   // 5. Returning focus to the terminal with its live selection still allows Refer via palette.
   await page.evaluate(() => {
@@ -304,10 +398,11 @@ test("Refer does not submit a stale non-editing terminal hit after keyboard focu
   await expect(referOption).toBeVisible({ timeout: 5_000 });
   await paletteInput.press("Enter");
 
-  const chip = page.locator("[data-composer] .chip").first();
-  await expect(chip).toBeVisible({ timeout: 5_000 });
-  await chip.locator("[data-chip-link]").hover();
-  const hoverPreview = page.locator("pre.preview");
+  await expect(page.locator("[data-composer] .chip")).toHaveCount(2, {
+    timeout: 5_000,
+  });
+  const secondChip = page.locator("[data-composer] .chip").nth(1);
+  await secondChip.locator("[data-chip-link]").hover();
   await expect(hoverPreview).toBeVisible({ timeout: 5_000 });
   await expect(hoverPreview).toContainText("[Terminal ·");
   await expect(hoverPreview).toContainText("STALE_FOCUS_TERM_LINE");

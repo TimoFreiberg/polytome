@@ -396,16 +396,23 @@ export function Point(p: { client: Live; sessionKey: string }) {
     hovered = element(e.target, true) ?? undefined;
     hovered?.classList.add("target");
   }
+  function isExemptPointTarget(target: EventTarget | null): boolean {
+    return Boolean(
+      (target as Element | null)?.closest(
+        ".pin, .palette-overlay, .palette, [data-command-palette]",
+      ),
+    );
+  }
   function blockPointerWhilePointing(e: Event) {
     const h = hit();
     const editingWithNote = Boolean(h?.editing && note().trim());
     if (!enabled() && !editingWithNote) return;
-    if ((e.target as Element | null)?.closest(".pin")) return;
+    if (isExemptPointTarget(e.target)) return;
     e.preventDefault();
     e.stopImmediatePropagation();
   }
   function click(e: MouseEvent) {
-    if ((e.target as Element | null)?.closest(".pin")) return;
+    if (isExemptPointTarget(e.target)) return;
     if (hit()?.editing) {
       if (!note().trim()) return;
       e.stopImmediatePropagation();
@@ -424,7 +431,7 @@ export function Point(p: { client: Live; sessionKey: string }) {
   function dismissOnOutsidePointerDown(e: Event) {
     const h = hit();
     if (!h) return;
-    if ((e.target as Element | null)?.closest(".pin")) return;
+    if (isExemptPointTarget(e.target)) return;
     if (h.editing) {
       if (note().trim()) return;
       cancelPendingSelect();
