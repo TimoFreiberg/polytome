@@ -327,13 +327,16 @@ export function busy(x: Session) {
   return isSessionWorking(x) || !!x.waiting;
 }
 /**
- * Archiving a running daemon (even an idle one) stops it, so it needs a second press.
- * Local unsaved drafts are not daemons and delete immediately, except while their
- * session is still launching.
+ * Only sessions with an active turn (or drafts still launching) need archive confirmation.
+ * Idle running daemons and local drafts archive immediately.
  */
 export function needsArchiveConfirm(x: Session) {
   if (x.isDraft) return !!x.launching;
-  return x.running || !!x.requiresArchiveConfirm || busy(x);
+  return (
+    x.turnInFlight === true ||
+    isSessionWorking(x) ||
+    !!x.requiresArchiveConfirm
+  );
 }
 export function parseTimestampMs(iso?: string | null): number | undefined {
   if (!iso) return undefined;

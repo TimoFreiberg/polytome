@@ -683,6 +683,14 @@ export function Shell(p: {
     [alert, notify] = createSignal(""),
     [undo, allow] = createSignal(""),
     [confirm, arm] = createSignal<Session>(),
+    [confirmAnchor, setConfirmAnchor] = createSignal<HTMLElement | null>(null),
+    [confirmPopoverEl, setConfirmPopoverEl] = createSignal<
+      HTMLElement | undefined
+    >(undefined),
+    [confirmPopoverPos, setConfirmPopoverPos] = createSignal<{
+      left: number;
+      top: number;
+    }>({ left: 0, top: 0 }),
     [confirmBatch, armBatch] = createSignal<{
       ids: string[];
       confirmIds: Set<string>;
@@ -1841,11 +1849,88 @@ export function Shell(p: {
   function clear() {
     clearTimeout(timer);
     arm(undefined);
+    setConfirmAnchor(null);
     armBatch(undefined);
     notify("");
     allow("");
     toastOwnerId = "";
   }
+  function findVisibleArchiveButton(sessionId: string): HTMLElement | null {
+    if (!shellEl) return null;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(sessionId)
+        : sessionId.replace(/(["\\])/g, "\\$1");
+    const btn = shellEl.querySelector<HTMLElement>(
+      `[data-session-id="${escaped}"] > .archive`,
+    );
+    if (!btn || !btn.isConnected) return null;
+    const rect = btn.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 ? btn : null;
+  }
+  function updateConfirmPopoverPos() {
+    const anchorEl = confirmAnchor();
+    if (!anchorEl || !anchorEl.isConnected) return;
+    const rect = anchorEl.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return;
+    const pop = confirmPopoverEl();
+    const popRect = pop?.getBoundingClientRect();
+    const popW = popRect && popRect.width > 0 ? popRect.width : 76;
+    const popH = popRect && popRect.height > 0 ? popRect.height : 26;
+    const margin = 8;
+    const gap = 6;
+    let left = rect.right + gap;
+    if (left + popW > window.innerWidth - margin) {
+      left = rect.left - popW - gap;
+    }
+    left = Math.max(
+      margin,
+      Math.min(left, Math.max(margin, window.innerWidth - popW - margin)),
+    );
+    const rawTop = rect.top + (rect.height - popH) / 2;
+    const top = Math.max(
+      margin,
+      Math.min(rawTop, Math.max(margin, window.innerHeight - popH - margin)),
+    );
+    setConfirmPopoverPos({ left: Math.round(left), top: Math.round(top) });
+  }
+  createEffect(() => {
+    const armedSession = confirm();
+    const anchorEl = confirmAnchor();
+    confirmPopoverEl();
+    if (!armedSession || !anchorEl) return;
+    updateConfirmPopoverPos();
+    const raf = requestAnimationFrame(() => updateConfirmPopoverPos());
+    const onViewportChange = () => updateConfirmPopoverPos();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        clear();
+      }
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        (anchorEl.contains(target) || confirmPopoverEl()?.contains(target))
+      ) {
+        return;
+      }
+      clear();
+    };
+    window.addEventListener("resize", onViewportChange);
+    window.addEventListener("scroll", onViewportChange, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    onCleanup(() => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", onViewportChange);
+      window.removeEventListener("scroll", onViewportChange, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    });
+  });
   function note(t: string, ms = 5000) {
     clear();
     notify(t);
@@ -2179,7 +2264,7 @@ export function Shell(p: {
     persist("last", target);
     dialog("", false);
   }
-  async function archive(x: Session) {
+  async function archive(x: Session, anchorEl?: HTMLElement | null) {
     if (pending()) return;
     if (x.isDraft && x.launching) {
       note("Session is still starting — wait a moment before archiving.", 4000);
@@ -2189,6 +2274,19 @@ export function Shell(p: {
     const activeRisk = needsArchiveConfirm(x);
     if (activeRisk || dirtyFiles.length > 0) {
       if (confirm()?.id !== x.id) {
+        const resolvedAnchor =
+          anchorEl && anchorEl.isConnected
+            ? anchorEl
+            : findVisibleArchiveButton(x.id);
+        if (activeRisk && dirtyFiles.length === 0 && resolvedAnchor) {
+          dismissHoverPreview();
+          clear();
+          arm(x);
+          setConfirmAnchor(resolvedAnchor);
+          armedAt = performance.now();
+          timer = window.setTimeout(clear, 4000);
+          return;
+        }
         const dirtyClause =
           dirtyFiles.length === 1
             ? `unsaved edits in ${dirtyFiles[0]}`
@@ -2199,16 +2297,17 @@ export function Shell(p: {
           ? "Stop and archive “" +
             x.title +
             "”? This stops " +
-            (x.risk?.join(", ") || "running daemon") +
+            (x.risk?.join(", ") || "active turn") +
             (dirtyClause ? " and discards " + dirtyClause : "") +
             "."
           : "Archive “" + x.title + "”? This discards " + dirtyClause + ".";
         note(message, dirtyFiles.length > 0 ? 5000 : 4000);
         arm(x);
+        setConfirmAnchor(null);
         armedAt = performance.now();
         return;
       }
-      if (performance.now() - armedAt < 400) return;
+      if (!anchorEl && performance.now() - armedAt < 400) return;
     }
     const confirmed = confirm()?.id === x.id;
     clear();
@@ -4824,6 +4923,7 @@ export function Shell(p: {
                                   selected: selected().includes(x.id),
                                   pinned: !!x.starred,
                                   "is-renaming": renamingId() === x.id,
+                                  "is-archive-confirming": confirm()?.id === x.id,
                                 }}
                                 onMouseOver={(e) => {
                                   if ((e.target as Element).closest(".session-pin, .archive")) {
@@ -4929,9 +5029,29 @@ export function Shell(p: {
                                 <Show when={renamingId() !== x.id}>
                                   <button
                                     class="archive"
+                                    classList={{
+                                      "is-confirming": confirm()?.id === x.id,
+                                    }}
+                                    data-archive-confirming={
+                                      confirm()?.id === x.id
+                                        ? "true"
+                                        : undefined
+                                    }
                                     disabled={!!pending()}
-                                    title={"Archive " + x.title}
-                                    onClick={() => archive(x)}
+                                    title={
+                                      confirm()?.id === x.id
+                                        ? "Confirm archive " + x.title
+                                        : "Archive " + x.title
+                                    }
+                                    aria-label={
+                                      confirm()?.id === x.id
+                                        ? "Confirm archive " + x.title
+                                        : "Archive " + x.title
+                                    }
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void archive(x, e.currentTarget);
+                                    }}
                                   >
                                     <Archive />
                                   </button>
@@ -4989,6 +5109,7 @@ export function Shell(p: {
                             chosen: current()?.id === x.id,
                             selected: selected().includes(x.id),
                             "is-renaming": renamingId() === x.id,
+                            "is-archive-confirming": confirm()?.id === x.id,
                           }}
                           onMouseOver={(e) => {
                             if ((e.target as Element).closest(".session-unsnooze, .archive")) {
@@ -5059,10 +5180,27 @@ export function Shell(p: {
                             </button>
                             <button
                               class="archive"
+                              classList={{
+                                "is-confirming": confirm()?.id === x.id,
+                              }}
+                              data-archive-confirming={
+                                confirm()?.id === x.id ? "true" : undefined
+                              }
                               disabled={!!pending()}
-                              title={"Archive " + x.title}
-                              aria-label={"Archive " + x.title}
-                              onClick={() => archive(x)}
+                              title={
+                                confirm()?.id === x.id
+                                  ? "Confirm archive " + x.title
+                                  : "Archive " + x.title
+                              }
+                              aria-label={
+                                confirm()?.id === x.id
+                                  ? "Confirm archive " + x.title
+                                  : "Archive " + x.title
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void archive(x, e.currentTarget);
+                              }}
                             >
                               <Archive />
                             </button>
@@ -5311,6 +5449,27 @@ export function Shell(p: {
           )}
         </Show>
       </div>
+      <Show when={confirm() && confirmAnchor()}>
+        <Portal mount={shellEl}>
+          <div
+            ref={(el) => {
+              setConfirmPopoverEl(el);
+              onCleanup(() =>
+                setConfirmPopoverEl((cur) => (cur === el ? undefined : cur)),
+              );
+            }}
+            class="archive-confirm-popover"
+            data-archive-confirm-popover
+            role="tooltip"
+            style={{
+              left: `${confirmPopoverPos().left}px`,
+              top: `${confirmPopoverPos().top}px`,
+            }}
+          >
+            Confirm?
+          </div>
+        </Portal>
+      </Show>
       <Show when={alert()}>
         <div role="status" class="toast">
           <div class="toast-body">

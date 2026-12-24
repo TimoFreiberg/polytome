@@ -823,7 +823,9 @@ small svg.lucide {
   padding: 6px;
 }
 .session:hover .archive,
-.session:focus-within .archive {
+.session:focus-within .archive,
+.session.is-archive-confirming .archive,
+.session .archive.is-confirming {
   opacity: 1;
 }
 .session.is-renaming .session-pin,
@@ -834,10 +836,34 @@ small svg.lucide {
 .archive:hover {
   color: var(--error);
 }
+.session .archive.is-confirming {
+  background: var(--error);
+  color: #fff;
+  border-radius: var(--radius);
+}
+.session .archive.is-confirming:hover {
+  background: color-mix(in srgb, var(--error) 88%, #000);
+  color: #fff;
+}
+.archive-confirm-popover {
+  position: fixed;
+  z-index: 1200;
+  padding: 4px 8px;
+  border-radius: var(--radius);
+  background: var(--error);
+  color: #fff;
+  font-size: calc(12px * var(--pt-font-scale, 1));
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--shadow);
+  animation: pt-surface-enter 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
 .session.pinned button.fill {
   padding-right: 54px;
 }
-.session:is(:hover, :focus-within) button.fill {
+.session:is(:hover, :focus-within, .is-archive-confirming) button.fill {
   mask-image: linear-gradient(to left, transparent 53px, black 68px);
 }
 .session-time {
@@ -848,7 +874,7 @@ small svg.lucide {
   color: var(--mut);
   white-space: nowrap;
 }
-.session:is(:hover, :focus-within) .session-time {
+.session:is(:hover, :focus-within, .is-archive-confirming) .session-time {
   opacity: 0;
 }
 .history-time,

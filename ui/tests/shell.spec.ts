@@ -80,13 +80,16 @@ test("active archive rejects rapid repeat, allows deliberate confirmation and un
     keys.rebind("archive", "Alt+KeyA");
   });
   await p.getByText("Preview server").click();
+  await p.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   const press = () => p.keyboard.press("Alt+KeyA");
   await press();
   await press();
   await expect(
     p.getByText("Preview server", { exact: true }).first(),
   ).toBeVisible();
-  await expect(p.getByRole("status")).toContainText("Stop and archive");
+  await expect(p.locator("[data-archive-confirm-popover]")).toHaveText(
+    "Confirm?",
+  );
   await p.waitForTimeout(430);
   await press();
   await expect(p.getByText("Preview server", { exact: true })).toHaveCount(0);
@@ -97,20 +100,18 @@ test("active archive rejects rapid repeat, allows deliberate confirmation and un
 test("sidebar archive targets hovered row and changing session disarms", async ({
   page: p,
 }) => {
-  await p.getByTitle("Archive Cache invalidation").click();
-  await p.getByText("Linux runner").click();
-  await expect(p.getByRole("status")).toBeHidden();
-  await p.getByTitle("Archive Cold start regression").click();
-  // A running daemon needs a second press, and the hovered row stays put until then.
-  await expect(p.getByRole("status")).toContainText(
-    "Stop and archive “Cold start regression”?",
+  await p.getByTitle("Archive Session recovery").click();
+  await expect(p.locator("[data-archive-confirm-popover]")).toHaveText(
+    "Confirm?",
   );
-  await expect(p.locator(".session.chosen")).toContainText("Linux runner");
-  await p.waitForTimeout(430);
-  await p.getByRole("button", { name: /Stop & archive/ }).click();
+  await p.getByText("Linux runner").click();
+  await expect(p.locator("[data-archive-confirm-popover]")).toHaveCount(0);
+  // An idle running daemon archives immediately on a single click.
+  await p.getByTitle("Archive Cold start regression").click();
   await expect(p.getByText("Cold start regression", { exact: true })).toHaveCount(
     0,
   );
+  await expect(p.locator(".session.chosen")).toContainText("Linux runner");
   await expect(
     p.locator("aside.sidebar .sidebar-footer button"),
   ).toHaveCount(1);

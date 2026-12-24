@@ -3830,7 +3830,7 @@ async fn poll_single_unsubscribed_session(
         ));
     }
     let archive_risk = ArchiveRiskSummary {
-        requires_double_confirm: !at_risk_items.is_empty(),
+        requires_double_confirm: turn_in_flight,
         at_risk_items,
     };
 
@@ -8913,8 +8913,8 @@ async fn probe_runtime_presence(
 
 /// Fast, network-free risk summary for a daemon that is still running.
 ///
-/// Archive confirmation must never wait on a daemon: the sidebar summary already tracks the
-/// active work that a shutdown would interrupt, and an idle daemon is still worth confirming.
+/// Only an active turn (or previously recorded unconfirmed/inaccessible risk) requires
+/// confirmation; an idle running daemon archives immediately without double-confirm.
 fn running_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
     let activity = &summary.activity;
     let mut items = Vec::new();
@@ -8939,21 +8939,28 @@ fn running_daemon_risk(summary: &SessionSummary) -> ArchiveRiskSummary {
         ));
     }
     if items.is_empty() {
-        items.extend(summary.archive_risk.at_risk_items.iter().cloned());
+        items.extend(
+            summary
+                .archive_risk
+                .at_risk_items
+                .iter()
+                .filter(|item| item.as_str() != "running daemon")
+                .cloned(),
+        );
     }
-    if items.is_empty() {
-        items.push("running daemon".to_string());
-    }
+    let requires_double_confirm = activity.turn_in_flight
+        || (summary.archive_risk.requires_double_confirm && !items.is_empty());
     ArchiveRiskSummary {
-        requires_double_confirm: true,
+        requires_double_confirm,
         at_risk_items: items,
     }
 }
 
 /// Confirmation risk for a daemon that is still running.
 ///
-/// A short live query surfaces the exact work a shutdown would interrupt; if the daemon is
-/// unreachable or slow, fall back to the sidebar summary instead of waiting on it.
+/// A short live query surfaces whether an active turn is in flight. An idle reachable daemon
+/// archives immediately without double-confirm; if the daemon cannot be reached to verify
+/// whether a turn is in flight, require confirmation so active work is never lost silently.
 async fn archive_risk_now(inner: &Arc<Inner>, runtime: &SessionRuntime) -> ArchiveRiskSummary {
     let can_connect =
         runtime.record.as_ref().and_then(|record| record.port).is_some() && runtime.token.is_some();
@@ -8963,18 +8970,27 @@ async fn archive_risk_now(inner: &Arc<Inner>, runtime: &SessionRuntime) -> Archi
             query_live_archive_risk(&connection.client).await.ok()
         };
         if let Ok(Some(risk)) = tokio::time::timeout(Duration::from_millis(400), live).await {
-            let at_risk_items = if risk.requires_double_confirm {
-                risk.at_risk_items
-            } else {
-                vec!["running daemon".to_string()]
-            };
+            let has_active_turn = risk.at_risk_items.iter().any(|item| item == "active turn");
             return ArchiveRiskSummary {
-                requires_double_confirm: true,
-                at_risk_items,
+                requires_double_confirm: has_active_turn,
+                at_risk_items: if has_active_turn {
+                    risk.at_risk_items
+                } else {
+                    Vec::new()
+                },
             };
         }
     }
-    running_daemon_risk(&runtime.summary)
+    let mut fallback = running_daemon_risk(&runtime.summary);
+    if !fallback.requires_double_confirm {
+        fallback.requires_double_confirm = true;
+        if fallback.at_risk_items.is_empty() {
+            fallback
+                .at_risk_items
+                .push("inaccessible daemon (active work unverified)".to_string());
+        }
+    }
+    fallback
 }
 
 /// Atomically commit `ArchiveDecision::ArchivedStopped` under the `fleet -> membership`
@@ -9250,46 +9266,48 @@ async fn archive_session(
 
     if !confirmed_active_work && daemon_present {
         let risk = archive_risk_now(inner, &runtime).await;
-        let discreet_error = match &presence {
-            HostDaemonPresence::Unknown { detail } => Some(detail.clone()),
-            HostDaemonPresence::Present { .. } | HostDaemonPresence::ConfirmedAbsent => {
-                runtime.summary.activity.discreet_error.clone()
-            }
-        };
-        let session = {
-            let mut fleet = inner.fleet.lock().await;
-            if fleet.session_identity(session_key).as_ref() != Some(&captured_identity) {
-                return Err(RpcError {
-                    code: "session_changed".to_string(),
-                    message: format!(
-                        "session {session_key} changed while preparing archive; retry archive"
-                    ),
-                    http_status: None,
-                    retryable: Some(true),
-                    raw: Some(json!({ "session_key": session_key })),
-                });
-            }
-            if let Some(entry) = fleet.sessions.get_mut(session_key) {
-                entry.summary.archive_risk = risk.clone();
-                if let Some(err) = discreet_error {
-                    entry.summary.activity.discreet_error = Some(err);
+        if risk.requires_double_confirm {
+            let discreet_error = match &presence {
+                HostDaemonPresence::Unknown { detail } => Some(detail.clone()),
+                HostDaemonPresence::Present { .. } | HostDaemonPresence::ConfirmedAbsent => {
+                    runtime.summary.activity.discreet_error.clone()
                 }
-                entry.summary.clone()
-            } else {
-                let mut summary = runtime.summary.clone();
-                summary.archive_risk = risk.clone();
-                if let Some(err) = discreet_error {
-                    summary.activity.discreet_error = Some(err);
+            };
+            let session = {
+                let mut fleet = inner.fleet.lock().await;
+                if fleet.session_identity(session_key).as_ref() != Some(&captured_identity) {
+                    return Err(RpcError {
+                        code: "session_changed".to_string(),
+                        message: format!(
+                            "session {session_key} changed while preparing archive; retry archive"
+                        ),
+                        http_status: None,
+                        retryable: Some(true),
+                        raw: Some(json!({ "session_key": session_key })),
+                    });
                 }
-                summary
-            }
-        };
-        inner.emit_sessions_updated().await;
-        return Ok(ArchiveSessionResponse::ActiveWorkUnconfirmed {
-            reason: ArchiveRejectReason::ActiveWorkUnconfirmed,
-            archive_risk: risk,
-            session,
-        });
+                if let Some(entry) = fleet.sessions.get_mut(session_key) {
+                    entry.summary.archive_risk = risk.clone();
+                    if let Some(err) = discreet_error {
+                        entry.summary.activity.discreet_error = Some(err);
+                    }
+                    entry.summary.clone()
+                } else {
+                    let mut summary = runtime.summary.clone();
+                    summary.archive_risk = risk.clone();
+                    if let Some(err) = discreet_error {
+                        summary.activity.discreet_error = Some(err);
+                    }
+                    summary
+                }
+            };
+            inner.emit_sessions_updated().await;
+            return Ok(ArchiveSessionResponse::ActiveWorkUnconfirmed {
+                reason: ArchiveRejectReason::ActiveWorkUnconfirmed,
+                archive_risk: risk,
+                session,
+            });
+        }
     }
 
     let undo_token = uuid::Uuid::new_v4().to_string();

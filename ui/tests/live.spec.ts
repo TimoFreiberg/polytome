@@ -802,21 +802,15 @@ test("sidebar shift-click range selection, cooldown, per-row busy confirmation, 
   await expect(p.locator(".session")).toContainText("Delta");
 });
 
-test("REQ-029 archive: stopped session leaves on first press, running daemon confirms then leaves before shutdown", async ({
+test("REQ-029 archive: idle running daemon archives immediately with Undo, active-turn daemon confirms inline then leaves before shutdown", async ({
   page: p,
 }) => {
   const archiveCalls: Array<{
     session_key: string;
     confirmed_active_work: boolean;
   }> = [];
+  const undoCalls: string[] = [];
   let sessionsList: Array<Record<string, unknown>> = [
-    {
-      ...session,
-      session_key: "local:stopped",
-      session_id: "stopped",
-      title: "Stopped Shell",
-      lifecycle: "stopped",
-    },
     {
       ...session,
       session_key: "local:idle",
@@ -826,12 +820,25 @@ test("REQ-029 archive: stopped session leaves on first press, running daemon con
     },
     {
       ...session,
+      session_key: "local:active",
+      session_id: "active",
+      title: "Active Turn",
+      lifecycle: "live",
+      activity: { turn_in_flight: true },
+      archive_risk: {
+        requires_double_confirm: true,
+        at_risk_items: ["active turn"],
+      },
+    },
+    {
+      ...session,
       session_key: "local:other",
       session_id: "other",
       title: "Other Work",
       lifecycle: "live",
     },
   ];
+  let archivedList: Array<Record<string, unknown>> = [];
   await p.routeWebSocket("**/api/bridge*", (ws) => {
     ws.onMessage((m) => {
       const { req, id } = JSON.parse(String(m));
@@ -839,7 +846,7 @@ test("REQ-029 archive: stopped session leaves on first press, running daemon con
       if (req.type === "get_bootstrap")
         data = {
           sessions: sessionsList,
-          archived_recent: [],
+          archived_recent: archivedList,
           slash_commands: [],
           hosts: [],
         };
@@ -868,6 +875,7 @@ test("REQ-029 archive: stopped session leaves on first press, running daemon con
             archived_at_ms: Date.now(),
             stop_outcome: "stopped",
           };
+          archivedList = [archivedEntry, ...archivedList];
           ws.send(
             JSON.stringify({
               id,
@@ -877,16 +885,36 @@ test("REQ-029 archive: stopped session leaves on first press, running daemon con
                   accepted: true,
                   archived: archivedEntry,
                   sessions: sessionsList,
-                  archived_recent: [archivedEntry],
+                  archived_recent: archivedList,
                 },
               },
             }),
           );
         };
-        // The running daemon is slow to shut down; the sidebar must not wait for it.
-        if (req.session_key === "local:idle") setTimeout(finish, 1500);
+        // The active daemon is slow to shut down; the sidebar must not wait for it.
+        if (req.session_key === "local:active") setTimeout(finish, 1500);
         else finish();
         return;
+      }
+      if (req.type === "undo_archive_session") {
+        undoCalls.push(req.undo_token);
+        const entry = archivedList.find((a) => a.undo_token === req.undo_token);
+        archivedList = archivedList.filter(
+          (a) => a.undo_token !== req.undo_token,
+        );
+        const restored = {
+          ...session,
+          session_key: entry?.session_key ?? "local:idle",
+          session_id: entry?.session_id ?? "idle",
+          title: entry?.title ?? "Idle Daemon",
+          lifecycle: "stopped",
+        };
+        sessionsList = [restored, ...sessionsList];
+        data = {
+          restored_session: restored,
+          sessions: sessionsList,
+          archived_recent: archivedList,
+        };
       }
       ws.send(JSON.stringify({ id, res: { ok: true, data } }));
     });
@@ -894,53 +922,78 @@ test("REQ-029 archive: stopped session leaves on first press, running daemon con
 
   await p.goto("/?pt_token=test");
 
-  // 1. A stopped session archives on the very first press and switches panes immediately.
-  await p
-    .locator(".session button.fill", { hasText: "Stopped Shell" })
-    .click();
-  await expect(p.locator(".session.chosen")).toContainText("Stopped Shell");
-  const stoppedStart = Date.now();
-  await p.keyboard.press("Alt+KeyA");
-  await expect(p.locator(".session", { hasText: "Stopped Shell" })).toHaveCount(
-    0,
-  );
-  expect(Date.now() - stoppedStart).toBeLessThan(1000);
+  // 1. An idle running daemon archives immediately on a single click and shows Undo.
+  const idleRow = p.locator('[data-session-id="local:idle"]');
+  await idleRow.hover();
+  await idleRow.locator(".archive").click();
+  await expect(idleRow).toHaveCount(0);
   expect(archiveCalls).toEqual([
-    { session_key: "local:stopped", confirmed_active_work: false },
+    { session_key: "local:idle", confirmed_active_work: false },
   ]);
-  await expect(p.locator(".session.chosen")).toContainText("Idle Daemon");
+  const undoBtn = p.locator(".toast").getByRole("button", { name: "Undo" });
+  await expect(undoBtn).toBeVisible();
+  await undoBtn.click();
+  await expect(idleRow).toHaveCount(1);
+  expect(undoCalls).toEqual(["u-local:idle"]);
 
-  // 2. An idle but running daemon needs a second press and stays in the sidebar meanwhile.
-  await p.locator(".session button.fill", { hasText: "Idle Daemon" }).click();
-  await expect(p.locator(".session.chosen")).toContainText("Idle Daemon");
-  await p.keyboard.press("Alt+KeyA");
-  await expect(p.locator(".toast")).toContainText(
-    "Stop and archive “Idle Daemon”? This stops running daemon.",
+  // 2. An active-turn daemon turns its archive button red + shows inline "Confirm?" popover
+  //    clamped within the viewport, without showing a bottom toast.
+  const activeRow = p.locator('[data-session-id="local:active"]');
+  const activeArchiveBtn = activeRow.locator(".archive");
+  await activeRow.hover();
+  await activeArchiveBtn.click();
+  await expect(activeArchiveBtn).toHaveClass(/is-confirming/);
+  await expect(activeArchiveBtn).toHaveAttribute(
+    "data-archive-confirming",
+    "true",
   );
-  await expect(p.locator(".session", { hasText: "Idle Daemon" })).toHaveCount(
-    1,
-  );
+  const confirmPopover = p.locator("[data-archive-confirm-popover]");
+  await expect(confirmPopover).toBeVisible();
+  await expect(confirmPopover).toHaveText("Confirm?");
+  await expect(p.locator(".toast")).toHaveCount(0);
+  const popBox = (await confirmPopover.boundingBox())!;
+  const vp = p.viewportSize()!;
+  expect(popBox.x).toBeGreaterThanOrEqual(0);
+  expect(popBox.y).toBeGreaterThanOrEqual(0);
+  expect(popBox.x + popBox.width).toBeLessThanOrEqual(vp.width);
+  expect(popBox.y + popBox.height).toBeLessThanOrEqual(vp.height);
   expect(archiveCalls.length).toBe(1);
 
-  // 3. Second press removes the row and switches panes at once, even though the archive RPC
-  // and daemon shutdown are still pending.
-  await p.waitForTimeout(430);
-  const idleStart = Date.now();
-  await p.keyboard.press("Alt+KeyA");
-  await expect(p.locator(".session", { hasText: "Idle Daemon" })).toHaveCount(
-    0,
-  );
-  expect(Date.now() - idleStart).toBeLessThan(1000);
+  // Escape disarms it cleanly.
+  await p.keyboard.press("Escape");
+  await expect(confirmPopover).toHaveCount(0);
+  await expect(activeArchiveBtn).not.toHaveClass(/is-confirming/);
+
+  // Re-arm and click outside to disarm.
+  await activeRow.hover();
+  await activeArchiveBtn.click();
+  await expect(confirmPopover).toBeVisible();
+  await p.locator('[data-session-id="local:other"] button.fill').click();
+  await expect(confirmPopover).toHaveCount(0);
+  await expect(activeArchiveBtn).not.toHaveClass(/is-confirming/);
+
+  // 3. Re-arm and click the red confirm button to immediately remove the row and stop+archive.
+  await activeRow.hover();
+  await activeArchiveBtn.click();
+  await expect(confirmPopover).toBeVisible();
+  const activeStart = Date.now();
+  await activeArchiveBtn.click();
+  await expect(activeRow).toHaveCount(0);
+  await expect(confirmPopover).toHaveCount(0);
+  expect(Date.now() - activeStart).toBeLessThan(1000);
   expect(archiveCalls[1]).toEqual({
-    session_key: "local:idle",
+    session_key: "local:active",
     confirmed_active_work: true,
   });
-  await expect(p.locator(".session.chosen")).toContainText("Other Work");
 
   // The delayed RPC settling later must not resurrect the archived row.
   await p.waitForTimeout(1800);
-  await expect(p.locator(".session")).toHaveCount(1);
-  await expect(p.locator(".session")).toContainText("Other Work");
+  await expect(activeRow).toHaveCount(0);
+  await expect(p.locator(".session")).toHaveCount(2);
+  await expect(p.locator(".session", { hasText: "Idle Daemon" })).toHaveCount(
+    1,
+  );
+  await expect(p.locator(".session", { hasText: "Other Work" })).toHaveCount(1);
 });
 
 test("long shell summary clamps to one line with full hover tooltip, chip preview stays scrollable, and contextual footer popups work", async ({

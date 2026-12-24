@@ -1467,6 +1467,87 @@ async fn req030_archive_running_daemon_stopping_then_verified_stopped_and_persis
     handle.shutdown().await;
 }
 
+/// An idle live daemon (no active turn) archives and terminates immediately with
+/// `confirmed_active_work: false`, returning an `undo_token` that restores the session.
+#[tokio::test]
+async fn idle_live_daemon_archives_immediately_without_confirmation_and_supports_undo() {
+    let temp = TempDir::new("archive-idle-immediate");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simidle01")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Idle live session"),
+    )
+    .await
+    .expect("start simulator");
+    handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+    let ctl = handle.controller();
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+    assert!(boot["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .any(|session| session["session_key"] == "local:0simidle01"));
+
+    let accepted = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "archive_session",
+                "session_key": "local:0simidle01",
+                "confirmed_active_work": false
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(accepted["accepted"], true);
+    assert_eq!(accepted["archived"]["stop_outcome"], "stopping");
+    assert!(accepted["sessions"].as_array().expect("sessions").is_empty());
+    let undo_token = accepted["archived"]["undo_token"]
+        .as_str()
+        .expect("undo token")
+        .to_string();
+
+    wait_until(Duration::from_secs(3), || ctl.terminated()).await;
+    wait_until_async(Duration::from_secs(5), || async {
+        let boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+        boot["archived_recent"][0]["stop_outcome"] == "stopped"
+    })
+    .await;
+
+    let undo = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "undo_archive_session",
+                "undo_token": undo_token
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(undo["restored_session"]["session_key"], "local:0simidle01");
+    assert_eq!(undo["restored_session"]["lifecycle"], "stopped");
+    assert_eq!(undo["sessions"].as_array().expect("sessions").len(), 1);
+    assert!(undo["archived_recent"]
+        .as_array()
+        .expect("archived_recent")
+        .is_empty());
+
+    drop(core);
+    handle.shutdown().await;
+}
+
 /// REQ-030: confirmed archive of a wedged daemon accepts immediately with `stopping`,
 /// then background verification fails and restores the session as a retryable error
 /// without ever publishing `stopped` or persisting archive membership.
@@ -1505,7 +1586,9 @@ async fn req030_archive_wedged_daemon_restores_retryable_and_does_not_persist_ar
         .iter()
         .any(|session| session["session_key"] == "local:0simsnappy"));
 
-    let unconfirmed = expect_ok(
+    // An idle live daemon archives immediately without confirmation (no active turn).
+    let started = Instant::now();
+    let accepted = expect_ok(
         &core
             .rpc(json!({
                 "type": "archive_session",
@@ -1515,28 +1598,9 @@ async fn req030_archive_wedged_daemon_restores_retryable_and_does_not_persist_ar
             .await,
     )
     .clone();
-    assert_eq!(unconfirmed["accepted"], false);
-    assert_eq!(unconfirmed["reason"], "active_work_unconfirmed");
-    assert_eq!(unconfirmed["archive_risk"]["requires_double_confirm"], true);
-    assert_eq!(
-        unconfirmed["archive_risk"]["at_risk_items"],
-        json!(["running daemon"])
-    );
-
-    let started = Instant::now();
-    let accepted = expect_ok(
-        &core
-            .rpc(json!({
-                "type": "archive_session",
-                "session_key": "local:0simsnappy",
-                "confirmed_active_work": true
-            }))
-            .await,
-    )
-    .clone();
     assert!(
         started.elapsed() < Duration::from_millis(500),
-        "confirmed archive must not wait for a wedged daemon to exit"
+        "idle daemon archive must not wait for a wedged daemon to exit"
     );
     assert_eq!(accepted["accepted"], true);
     assert_eq!(accepted["archived"]["stop_outcome"], "stopping");

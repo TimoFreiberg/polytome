@@ -202,8 +202,6 @@ test.describe("N4 sidebar pinning and activity filters", () => {
 
     // Archive "f" so 0 failed sessions remain -> compact empty state + 1-click Show all.
     await p.getByTitle("Archive Linux runner").click();
-    await p.waitForTimeout(430);
-    await p.getByRole("button", { name: /Stop & archive/ }).click();
     await expect(p.locator("[data-sidebar-filter-empty]")).toContainText(
       "No failed sessions",
     );
