@@ -7831,10 +7831,10 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   background: color-mix(in srgb, var(--box) 85%, var(--popup));
   border: 1px solid color-mix(in srgb, var(--line) 72%, transparent);
   border-radius: 14px;
-  padding: 6px 10px;
+  padding: 6px 10px 8px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
   max-height: 25vh;
   overflow-y: auto;
   font-size: calc(12.5px * var(--pt-font-scale, 1));
@@ -7843,10 +7843,22 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
 .queued-tray-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
   padding: 0 2px 4px;
   border-bottom: 1px solid color-mix(in srgb, var(--divider) 70%, transparent);
-  margin-bottom: 2px;
+}
+.queued-tray-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.queued-tray-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
 }
 .queued-tray-label {
   font-size: calc(11px * var(--pt-font-scale, 1));
@@ -7855,15 +7867,12 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   text-transform: uppercase;
   color: var(--mut);
 }
-.queued-tray-count {
-  font-size: calc(11px * var(--pt-font-scale, 1));
-  font-variant-numeric: tabular-nums;
-}
-.queued-tray .row {
-  flex-wrap: nowrap;
-  min-height: 28px;
-  gap: 6px;
-  padding: 1px 2px;
+.queued-tray-body {
+  padding: 2px 2px 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.4;
+  color: var(--fg);
 }
 .queued-image-badge {
   display: inline-flex;
@@ -7878,21 +7887,22 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   background: color-mix(in srgb, var(--fg) 8%, transparent);
   border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
 }
-.queued-row-status {
-  font-size: calc(11.5px * var(--pt-font-scale, 1));
-  flex: none;
-}
 .queued-tray button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   flex: none;
-  padding: 4px 6px;
+  padding: 3px 7px;
+  border-radius: 6px;
   color: var(--mut);
-  font-size: inherit;
+  font-size: calc(12px * var(--pt-font-scale, 1));
 }
 .queued-tray button:hover:not(:disabled) {
   color: var(--fg);
+}
+.queued-tray button.queued-submit-now {
+  color: var(--fg);
+  font-weight: 500;
 }
 .queued-send-kbd {
   font-family: var(--mono);

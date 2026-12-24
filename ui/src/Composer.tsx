@@ -26,13 +26,11 @@ import {
   Sparkles,
   Square,
   Terminal,
-  Trash2,
   X,
 } from "lucide-solid";
 import type { Live } from "./live";
 import type {
   BridgeRequest,
-  QueuedInputPreview,
   SessionViewSnapshot,
   WarmCacheStatus,
 } from "./bridge-contract";
@@ -79,6 +77,7 @@ import {
   beginPromptRecall,
   cancelDraftSubmission,
   cloneDraftBasePayload,
+  combineDraftPayloads,
   finishPromptRecallPastNewest,
   getPromptDraft,
   getQueuedItemPayload,
@@ -2642,11 +2641,14 @@ export function Composer(p: {
     }
   }
 
-  const [sendConfirmation, confirmSend] = createSignal<{
-    item: QueuedInputPreview;
-    target: SendTarget;
-  }>();
   const queueBusy = () => recallingQueue() || sending() || cancelling();
+  const unifiedQueuedText = () =>
+    p.view.queued_inputs.map((item) => item.preview).join("\n");
+  const totalQueuedImages = () =>
+    p.view.queued_inputs.reduce(
+      (sum, item) => sum + (item.image_count ?? 0),
+      0,
+    );
 
   async function submitPrompt(
     draft: string,
@@ -2678,100 +2680,102 @@ export function Composer(p: {
     return ack;
   }
 
-  async function changeQueue(
-    item: QueuedInputPreview,
-    action: "edit" | "delete" | SendTarget,
-  ) {
+  async function withdrawQueuedPrompt(mode: "edit" | "cancel") {
     if (queueBusy()) return;
-    if (action !== "delete" && isSubmissionBlocked()) return;
-    const itemId = item.id;
-    const queueRevision = item.queue_revision;
-    const targetAction: "edit" | "delete" | SendTarget =
-      typeof action === "object"
-        ? {
-            generation: action.generation,
-            prompt_id: action.prompt_id,
-          }
-        : action;
-    const queue = p.view.queued_inputs;
-    const newest = queue.at(-1);
-    if (newest?.id !== itemId || newest.queue_revision !== queueRevision) {
-      info("Queue changed. Check the latest prompt.");
-      return;
-    }
-    if (typeof queueRevision !== "number") {
+    if (mode === "edit" && isSubmissionBlocked()) return;
+    const items = p.view.queued_inputs.map((item) => ({
+      id: item.id,
+      queue_revision: item.queue_revision,
+    }));
+    const newest = items.at(-1);
+    if (!newest) return;
+    if (typeof newest.queue_revision !== "number") {
       info("Queue revision unavailable. Refresh the session.");
       return;
     }
-    if (typeof targetAction === "object") {
-      const current = cancellableTurn();
-      if (
-        queue.length !== 1 ||
-        current?.generation !== targetAction.generation ||
-        current.prompt_id !== targetAction.prompt_id
-      ) {
-        info("The turn or queue changed. Check the session before sending.");
-        return;
-      }
-    }
     if (
-      targetAction !== "delete" &&
+      mode === "edit" &&
       stashedForRecall() &&
       isBaseDraftPayloadNonEmpty(syncContent())
     ) {
       info("Send or restore your stashed draft first.");
       return;
     }
-    const rawCached =
-      targetAction === "delete" ? null : getQueuedItemPayload(id, itemId);
-    const cached = rawCached ? cloneDraftBasePayload(rawCached) : null;
+    let expectedRevision = newest.queue_revision;
+    const withdrawnPayloads: DraftBasePayload[] = [];
     setRecallingQueue(true);
     info("");
     try {
-      const { dequeued_item: removed } = await call({
-        type: "dequeue_newest_prompt",
-        session_key: id,
-        expected_item_id: itemId,
-        expected_queue_revision: queueRevision,
-      });
-      if (removed?.id !== itemId) {
-        throw Error("Withdrawal unconfirmed. Check the queue.");
-      }
-      removeQueuedItemPayload(id, itemId, writeDraftStore);
-      if (targetAction === "delete") return;
-      const payload = cached
-        ? cloneDraftBasePayload(cached)
-        : {
-            parts: [removed.content],
-            images: removed.images.map((img) => ({ ...img })),
-          };
-      if (targetAction === "edit") {
-        restoreQueuedPrompt(payload);
-        return;
-      }
-
-      // Never interrupt the running turn until withdrawal is confirmed.
-      try {
-        await cancelTarget(targetAction);
-        const ack = await submitPrompt(
-          crypto.randomUUID(),
-          removed.content,
-          removed.images,
-          payload,
-        );
-        if (ack.disposition === "queued" && isMounted) {
-          info("The session is still busy. Your prompt was queued again.");
+      for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+        const target = items[idx];
+        const rawCached =
+          mode === "edit" ? getQueuedItemPayload(id, target.id) : null;
+        const cached = rawCached ? cloneDraftBasePayload(rawCached) : null;
+        const { dequeued_item: removed } = await call({
+          type: "dequeue_newest_prompt",
+          session_key: id,
+          expected_item_id: target.id,
+          expected_queue_revision: expectedRevision,
+        });
+        if (removed?.id !== target.id) {
+          throw Error("Withdrawal unconfirmed. Check the queue.");
         }
-      } catch (err) {
-        restoreQueuedPrompt(
-          payload,
-          "Prompt restored to the composer. " + String(err),
-        );
+        removeQueuedItemPayload(id, target.id, writeDraftStore);
+        expectedRevision += 1;
+        if (mode === "edit") {
+          const payload: DraftBasePayload = cached
+            ? cloneDraftBasePayload(cached)
+            : {
+                parts: [removed.content],
+                images: removed.images.map((img) => ({ ...img })),
+              };
+          withdrawnPayloads.unshift(payload);
+        }
+      }
+      if (mode === "edit" && withdrawnPayloads.length > 0) {
+        restoreQueuedPrompt(combineDraftPayloads(withdrawnPayloads));
       }
     } catch (err) {
-      if (isMounted) info("Could not withdraw queued prompt. " + String(err));
+      if (mode === "edit" && withdrawnPayloads.length > 0) {
+        restoreQueuedPrompt(
+          combineDraftPayloads(withdrawnPayloads),
+          "Could not withdraw all queued prompts. " + String(err),
+        );
+      } else if (isMounted) {
+        info(
+          (mode === "cancel"
+            ? "Could not cancel queued prompt. "
+            : "Could not withdraw queued prompt. ") + String(err),
+        );
+      }
     } finally {
       if (isMounted) setRecallingQueue(false);
+    }
+  }
+
+  async function submitQueuedNow(target: SendTarget) {
+    if (queueBusy() || isSubmissionBlocked()) return;
+    if (p.view.queued_inputs.length === 0) return;
+    const current = cancellableTurn();
+    if (
+      !current ||
+      current.generation !== target.generation ||
+      current.prompt_id !== target.prompt_id
+    ) {
+      info("The running turn changed. Check the session before submitting.");
+      return;
+    }
+    setCancelling(true);
+    info("");
+    try {
+      await cancelTarget({
+        generation: target.generation,
+        prompt_id: target.prompt_id,
+      });
+    } catch (err) {
+      if (isMounted) info("Could not submit queued prompt. " + String(err));
+    } finally {
+      if (isMounted) setCancelling(false);
     }
   }
   function restoreStashedRecallDraft() {
@@ -4190,91 +4194,69 @@ export function Composer(p: {
         <div
           class="queued-tray prompt-queue"
           data-queued-tray
-          role="list"
-          aria-label="Queued prompts"
+          role="region"
+          aria-label="Queued prompt"
         >
           <div class="queued-tray-head">
-            <span class="queued-tray-label">Queued</span>
-            <Show when={p.view.queued_inputs.length > 1}>
-              <span class="queued-tray-count muted">
-                {p.view.queued_inputs.length}
-              </span>
-            </Show>
-          </div>
-          <For each={p.view.queued_inputs}>
-            {(item, i) => (
-              <div class="row" role="listitem" data-queued-row>
-                <span class="fill truncate" title={item.preview}>
-                  {item.preview}
-                </span>
-                <Show when={(item.image_count ?? 0) > 0}>
-                  <span
-                    class="queued-image-badge"
-                    data-queued-image-badge
-                    title={`${item.image_count} attached image${item.image_count === 1 ? "" : "s"}`}
-                  >
-                    {item.image_count} image{item.image_count === 1 ? "" : "s"}
-                  </span>
-                </Show>
-                <Show
-                  when={i() === p.view.queued_inputs.length - 1}
-                  fallback={
-                    <span
-                      class="queued-row-status muted"
-                      title="Only the newest prompt can be edited or deleted"
-                    >
-                      Queued
-                    </span>
-                  }
+            <div class="queued-tray-meta">
+              <span class="queued-tray-label">Queued</span>
+              <Show when={totalQueuedImages() > 0}>
+                <span
+                  class="queued-image-badge"
+                  data-queued-image-badge
+                  title={`${totalQueuedImages()} attached image${totalQueuedImages() === 1 ? "" : "s"}`}
                 >
-                  <Show when={cancellableTurn()}>
-                    {(target) => (
-                      <button
-                        type="button"
-                        class="queued-send-now"
-                        disabled={queueBusy() || isSubmissionBlocked() || i() !== 0}
-                        title={
-                          i() === 0
-                            ? "Stop the current turn and send this prompt"
-                            : "Send now requires a single queued prompt"
-                        }
-                        onClick={() =>
-                          confirmSend({ item: { ...item }, target: target() })
-                        }
-                      >
-                        <span>Send now</span>
-                        <Show when={i() === 0 && !hasDraftOrPendingImages()}>
-                          <kbd class="queued-send-kbd" aria-hidden="true">
-                            ⏎
-                          </kbd>
-                        </Show>
-                      </button>
-                    )}
-                  </Show>
+                  {totalQueuedImages()} image
+                  {totalQueuedImages() === 1 ? "" : "s"}
+                </span>
+              </Show>
+            </div>
+            <div class="queued-tray-actions">
+              <Show when={cancellableTurn()}>
+                {(target) => (
                   <button
                     type="button"
-                    data-recall-queued
-                    title="Withdraw and edit in the composer"
-                    aria-label="Edit queued prompt"
+                    class="queued-submit-now"
+                    data-submit-queued
                     disabled={queueBusy() || isSubmissionBlocked()}
-                    onClick={() => void changeQueue({ ...item }, "edit")}
+                    title="Stop the current turn and submit the queued prompt now"
+                    onClick={() => void submitQueuedNow(target())}
                   >
-                    <Pencil size={15} />
+                    <span>Submit now</span>
+                    <Show when={!hasDraftOrPendingImages()}>
+                      <kbd class="queued-send-kbd" aria-hidden="true">
+                        ⏎
+                      </kbd>
+                    </Show>
                   </button>
-                  <button
-                    type="button"
-                    data-withdraw-queued
-                    title="Delete queued prompt"
-                    aria-label="Delete queued prompt"
-                    disabled={queueBusy()}
-                    onClick={() => void changeQueue({ ...item }, "delete")}
-                  >
-                    <Trash2 size={15} />
-                  </button>
-                </Show>
-              </div>
-            )}
-          </For>
+                )}
+              </Show>
+              <button
+                type="button"
+                data-recall-queued
+                title="Withdraw and edit in the composer (↑)"
+                aria-label="Edit queued prompt"
+                disabled={queueBusy() || isSubmissionBlocked()}
+                onClick={() => void withdrawQueuedPrompt("edit")}
+              >
+                <Pencil size={14} />
+                <span>Edit</span>
+              </button>
+              <button
+                type="button"
+                data-withdraw-queued
+                title="Cancel queued prompt"
+                aria-label="Cancel queued prompt"
+                disabled={queueBusy()}
+                onClick={() => void withdrawQueuedPrompt("cancel")}
+              >
+                <span>Cancel</span>
+              </button>
+            </div>
+          </div>
+          <div class="queued-tray-body" data-queued-prompt>
+            {unifiedQueuedText()}
+          </div>
         </div>
       </Show>
       <div
@@ -4669,41 +4651,6 @@ export function Composer(p: {
             Restore draft
           </button>
         </div>
-      </Show>
-      <Show when={sendConfirmation()}>
-        {(pending) => (
-          <Modal
-            onClose={() => confirmSend(undefined)}
-            ariaLabelledBy={`${dialogIdPrefix}-send-title`}
-            backdropClass="overlay"
-            dialogClass="modal composer-dialog"
-            restoreFocus={() => el}
-          >
-            <div class="composer-dialog-content">
-              <h3 class="composer-dialog-title" id={`${dialogIdPrefix}-send-title`}>
-                Stop the current turn and send now?
-              </h3>
-              <p class="composer-dialog-desc">
-                Polytoken will withdraw the prompt and resubmit it after requesting
-                a stop. If the session is still busy, the prompt may queue again.
-              </p>
-              <div class="composer-dialog-actions">
-                <button type="button" onClick={() => confirmSend(undefined)}>Cancel</button>
-                <button
-                  type="button"
-                  class="primary"
-                  onClick={() => {
-                    const { item, target } = pending();
-                    confirmSend(undefined);
-                    void changeQueue(item, target);
-                  }}
-                >
-                  Stop and send
-                </button>
-              </div>
-            </div>
-          </Modal>
-        )}
       </Show>
       <Show when={images().length > 0 || pendingImageCount() > 0}>
         <div class="row compose-attachments" data-composer-attachments>
@@ -5326,6 +5273,16 @@ export function Composer(p: {
             !sugs.length
           ) {
             if (e.key === "ArrowUp" && isCaretOnVisualEdge("first")) {
+              if (
+                historyIdx === -1 &&
+                p.view.queued_inputs.length > 0 &&
+                !queueBusy() &&
+                !isSubmissionBlocked()
+              ) {
+                e.preventDefault();
+                void withdrawQueuedPrompt("edit");
+                return;
+              }
               if (stepPromptHistory(-1)) {
                 e.preventDefault();
                 return;
@@ -5351,17 +5308,13 @@ export function Composer(p: {
                 !e.metaKey &&
                 !e.ctrlKey &&
                 !e.altKey &&
-                p.view.queued_inputs.length === 1 &&
+                p.view.queued_inputs.length > 0 &&
                 !queueBusy() &&
-                !activeDialog() &&
-                !sendConfirmation()
+                !activeDialog()
               ) {
                 const target = cancellableTurn();
                 if (target) {
-                  confirmSend({
-                    item: { ...p.view.queued_inputs[0] },
-                    target,
-                  });
+                  void submitQueuedNow(target);
                   return;
                 }
               }

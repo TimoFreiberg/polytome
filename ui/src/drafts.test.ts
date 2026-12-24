@@ -4,6 +4,7 @@ import {
   beginPromptRecall,
   cancelDraftSubmission,
   clearInterviewDraft,
+  combineDraftPayloads,
   finishPromptRecallPastNewest,
   flushPendingDraftWrites,
   getAllDraftWriteFailures,
@@ -1392,5 +1393,46 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     } finally {
       unregisterFailed();
     }
+  });
+
+  it("combineDraftPayloads joins multi-entry queued payloads with newlines and concatenates images", () => {
+    const paste: PasteBlock = {
+      kind: "paste",
+      uid: "p-1",
+      text: "line1\nline2",
+      lines: 2,
+    };
+    const combined = combineDraftPayloads([
+      {
+        parts: ["First prompt", sampleRef],
+        images: [{ media_type: "image/png", data_base64: "AAA" }],
+      },
+      {
+        parts: [],
+        images: [{ media_type: "image/jpeg", data_base64: "BBB" }],
+      },
+      {
+        parts: [paste, "Third prompt"],
+        images: [],
+      },
+    ]);
+
+    expect(combined.parts).toEqual([
+      "First prompt",
+      sampleRef,
+      "\n",
+      paste,
+      "Third prompt",
+    ]);
+    expect(combined.images).toEqual([
+      { media_type: "image/png", data_base64: "AAA" },
+      { media_type: "image/jpeg", data_base64: "BBB" },
+    ]);
+
+    // Single payload returns a clean clone without extra newlines.
+    const single = combineDraftPayloads([
+      { parts: ["Only one"], images: [] },
+    ]);
+    expect(single).toEqual({ parts: ["Only one"], images: [] });
   });
 });

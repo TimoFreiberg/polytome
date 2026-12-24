@@ -3111,7 +3111,7 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
     fyi_updates: [],
     queued_inputs: queuedInputs,
   });
-  await expect(p.locator("[data-queued-row]")).toContainText("Queued from TUI…");
+  await expect(p.locator("[data-queued-prompt]")).toContainText("Queued from TUI…");
   await p.locator("[data-recall-queued]").click();
   await expect(p.locator(".compose .notice")).toContainText(
     "Withdrawal unconfirmed",
@@ -3119,6 +3119,14 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
   await expect(composer).toHaveText("Keep my local note");
 
   // 4b. Seed a real queued acknowledgement with full text (> preview) + image attachment!
+  queuedInputs = [];
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    turn: initialTurns[1],
+    fyi_updates: [],
+    queued_inputs: queuedInputs,
+  });
   await composer.fill(
     "Queued follow-up task to refine with full untruncated payload details",
   );
@@ -3136,7 +3144,9 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
   nextQueueSend = true;
   await composer.focus();
   await p.keyboard.press("Enter");
-  await expect(p.locator("[data-queued-row]")).toHaveCount(2);
+  await expect(p.locator("[data-queued-prompt]")).toContainText(
+    "Queued follow-up task to refine",
+  );
   await expect(composer).toHaveText("");
 
   // Compose a prior draft, click Edit while holding dequeue RPC, and type extra text DURING the RPC!
@@ -3163,6 +3173,20 @@ test("REQ-010 smooth streaming, split Unicode, typing under stream load, large-p
   expect(typeof deqCall?.expected_queue_revision).toBe("number");
 
   // Second recall while stashed draft + non-empty composer exist must refuse without dequeuing!
+  queuedInputs = [
+    {
+      id: "q-second",
+      preview: "Another queued note",
+      queue_revision: ++queueRev,
+    },
+  ];
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:a",
+    turn: initialTurns[1],
+    fyi_updates: [],
+    queued_inputs: queuedInputs,
+  });
   const deqCountAfterFirst = calls.filter(
     (c) => c.type === "dequeue_newest_prompt",
   ).length;

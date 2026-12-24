@@ -4763,67 +4763,160 @@ async fn post_turn_cancel(
         .filter(|s| !s.is_empty());
     let has_target = req_gen.is_some() || req_prompt.is_some();
 
-    let mut st = shared.state();
-    let generation = st.turn_generation;
-    let prompt_id = st.turn.as_ref().and_then(|turn| turn.prompt_id.clone());
+    let mut drained_script: Option<(String, ScriptedTurn)> = None;
+    let (generation, prompt_id, cursor) = {
+        let mut st = shared.state();
+        let generation = st.turn_generation;
+        let prompt_id = st.turn.as_ref().and_then(|turn| turn.prompt_id.clone());
 
-    if has_target {
-        if !st.turn_in_flight {
-            return error_response(
-                StatusCode::CONFLICT,
-                "no_turn_in_flight",
-                "no turn is currently in flight",
-            );
-        }
-        if let Some(target_gen) = req_gen {
-            if target_gen != generation {
+        if has_target {
+            if !st.turn_in_flight {
                 return error_response(
                     StatusCode::CONFLICT,
-                    "stale_cancel_target",
-                    "turn generation no longer matches active turn",
+                    "no_turn_in_flight",
+                    "no turn is currently in flight",
                 );
             }
-        }
-        if let Some(target_prompt) = req_prompt {
-            if prompt_id.as_deref() != Some(target_prompt) {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    "stale_cancel_target",
-                    "prompt_id no longer matches active turn",
-                );
+            if let Some(target_gen) = req_gen {
+                if target_gen != generation {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "stale_cancel_target",
+                        "turn generation no longer matches active turn",
+                    );
+                }
+            }
+            if let Some(target_prompt) = req_prompt {
+                if prompt_id.as_deref() != Some(target_prompt) {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        "stale_cancel_target",
+                        "prompt_id no longer matches active turn",
+                    );
+                }
             }
         }
-    }
 
-    if st.turn_in_flight {
-        st.turn_in_flight = false;
-        st.turn = None;
-        st.active_blocks.clear();
-        emit_sync_locked(
-            &mut st,
-            &shared.live_tx,
-            json_record(&SyncRecordKindV1::TurnCancelRequested(
-                TurnCancelRequestedSyncRecord {
-                    generation,
-                    prompt_id: prompt_id.clone(),
-                    unknown_fields: BTreeMap::new(),
-                },
-            )),
-        );
-        if let Some(prompt_id) = &prompt_id {
-            emit_event_locked(
+        if st.turn_in_flight {
+            st.turn_in_flight = false;
+            st.turn = None;
+            st.active_blocks.clear();
+            emit_sync_locked(
                 &mut st,
                 &shared.live_tx,
-                DaemonEvent::TurnCancelled(TurnCancelledDaemonEvent {
-                    prompt_id: prompt_id.clone(),
-                    reason: "cancelled_by_operator".to_string(),
-                    subagent_handle: None,
-                    unknown_fields: BTreeMap::new(),
-                }),
+                json_record(&SyncRecordKindV1::TurnCancelRequested(
+                    TurnCancelRequestedSyncRecord {
+                        generation,
+                        prompt_id: prompt_id.clone(),
+                        unknown_fields: BTreeMap::new(),
+                    },
+                )),
             );
+            if let Some(prompt_id) = &prompt_id {
+                emit_event_locked(
+                    &mut st,
+                    &shared.live_tx,
+                    DaemonEvent::TurnCancelled(TurnCancelledDaemonEvent {
+                        prompt_id: prompt_id.clone(),
+                        reason: "cancelled_by_operator".to_string(),
+                        subagent_handle: None,
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                );
+            }
+            if !st.queue_items.is_empty() {
+                let drained_items: Vec<PublicQueuedInputV1> = std::mem::take(&mut st.queue_items);
+                let mut item_ids = Vec::with_capacity(drained_items.len());
+                let mut admission_prompt_ids = Vec::with_capacity(drained_items.len());
+                let mut combined_parts = Vec::with_capacity(drained_items.len());
+                for item in drained_items {
+                    let (content, _images) = st
+                        .queue_full_payloads
+                        .remove(&item.queue_item_id)
+                        .unwrap_or_else(|| (item.content_preview.clone(), Vec::new()));
+                    item_ids.push(item.queue_item_id.clone());
+                    admission_prompt_ids.push(item.queue_item_id);
+                    combined_parts.push(content);
+                }
+                let combined_content = combined_parts.join("\n\n");
+                st.queue_revision += 1;
+                let queue_revision = st.queue_revision;
+                let final_prompt_id = Uuid::new_v4().to_string();
+                st.last_prompt_id = Some(final_prompt_id.clone());
+                let raw_history_index = push_history_item_locked(
+                    &mut st,
+                    PublicHistoryBodyV1::UserMessage(PublicUserMessageBodyV1 {
+                        content: bounded_text(&combined_content),
+                        kind: None,
+                        attachments: Vec::new(),
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                    Some(final_prompt_id.clone()),
+                );
+                emit_sync_locked(
+                    &mut st,
+                    &shared.live_tx,
+                    json_record(&SyncRecordKindV1::QueueChanged(QueueChangedSyncRecord {
+                        queue_revision: queue_revision.to_string(),
+                        size: 0,
+                        unknown_fields: BTreeMap::new(),
+                    })),
+                );
+                emit_sync_locked(
+                    &mut st,
+                    &shared.live_tx,
+                    json_record(&SyncRecordKindV1::PromptAccepted(
+                        PromptAcceptedSyncRecord {
+                            prompt_id: final_prompt_id.clone(),
+                            unknown_fields: BTreeMap::new(),
+                        },
+                    )),
+                );
+                emit_sync_locked(
+                    &mut st,
+                    &shared.live_tx,
+                    json_record(&SyncRecordKindV1::HistoryAppended(
+                        HistoryAppendedSyncRecord {
+                            count: 1,
+                            first_raw_index: raw_history_index,
+                            unknown_fields: BTreeMap::new(),
+                        },
+                    )),
+                );
+                emit_event_locked(
+                    &mut st,
+                    &shared.live_tx,
+                    DaemonEvent::PendingTurnInputDrained(PendingTurnInputDrainedDaemonEvent {
+                        item_ids,
+                        admission_prompt_ids,
+                        final_prompt_id: final_prompt_id.clone(),
+                        queue_revision,
+                        content: combined_content,
+                        raw_history_index,
+                        resolved_references: Vec::new(),
+                        subagent_handle: None,
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                );
+                drained_script = st
+                    .queued_scripted_turns
+                    .pop_front()
+                    .map(|script| (final_prompt_id, script));
+            }
         }
+        let cursor = st.cursor_seq.to_string();
+        (generation, prompt_id, cursor)
+    };
+
+    if let Some((prompt_id_for_turn, mut script)) = drained_script {
+        script.prompt_id = Some(prompt_id_for_turn);
+        script.user_prompt = None;
+        let controller = SimController {
+            shared: shared.clone(),
+        };
+        let _ = controller.run_scripted_turn(script);
     }
-    let cursor = st.cursor_seq.to_string();
+
     json_response(
         StatusCode::ACCEPTED,
         &json!({
@@ -7675,6 +7768,91 @@ mod tests {
             daemon_body.lines().filter(|line| line.starts_with("data:")).count() < 32,
             "daemon SSE stream must terminate on lag instead of delivering post-lag events; got: {daemon_body}"
         );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn turn_cancel_drains_all_queued_inputs_into_one_combined_prompt() {
+        let handle = SimDaemon::start(SimConfig::new()).await.expect("start sim");
+        let client = reqwest::Client::new();
+
+        // Start an open running turn.
+        let running = handle
+            .controller()
+            .run_scripted_turn(
+                ScriptedTurn::new()
+                    .with_user_prompt("first running prompt")
+                    .leave_open(),
+            );
+
+        // Queue two prompts while the turn is running.
+        let q1: Value = auth_post(&client, &handle, "/prompt")
+            .json(&json!({ "content": "queued line one" }))
+            .send()
+            .await
+            .expect("queue 1")
+            .json()
+            .await
+            .expect("queue 1 json");
+        let q2: Value = auth_post(&client, &handle, "/prompt")
+            .json(&json!({ "content": "queued line two" }))
+            .send()
+            .await
+            .expect("queue 2")
+            .json()
+            .await
+            .expect("queue 2 json");
+        assert!(q1["queued_item"]["id"].as_str().is_some());
+        assert!(q2["queued_item"]["id"].as_str().is_some());
+
+        let sync_before: Value = auth_get(&client, &handle, "/sync")
+            .send()
+            .await
+            .expect("sync before")
+            .json()
+            .await
+            .expect("sync before json");
+        assert_eq!(sync_before["queue"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(sync_before["queue"]["revision"], "2");
+
+        // Cancel the running turn -> daemon atomically drains both queued items into one combined prompt.
+        let cancel_res = auth_post(&client, &handle, "/turn/cancel")
+            .json(&json!({
+                "generation": running.generation,
+                "prompt_id": running.prompt_id,
+            }))
+            .send()
+            .await
+            .expect("cancel");
+        assert_eq!(cancel_res.status(), StatusCode::ACCEPTED);
+
+        let sync_after: Value = auth_get(&client, &handle, "/sync")
+            .send()
+            .await
+            .expect("sync after")
+            .json()
+            .await
+            .expect("sync after json");
+        assert!(
+            sync_after["queue"]["items"].as_array().unwrap().is_empty(),
+            "queue must be empty after cancel drains pending inputs"
+        );
+        assert_eq!(sync_after["queue"]["revision"], "3");
+
+        let history: Value = auth_get(&client, &handle, "/history?checkpoint=fresh&limit=10")
+            .send()
+            .await
+            .expect("history")
+            .json()
+            .await
+            .expect("history json");
+        let items = history["items"].as_array().expect("history items");
+        let last_user_text = items
+            .last()
+            .and_then(|item| item["body"]["content"]["text"].as_str())
+            .expect("combined user message in history");
+        assert_eq!(last_user_text, "queued line one\n\nqueued line two");
 
         handle.shutdown().await;
     }

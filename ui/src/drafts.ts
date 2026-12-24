@@ -148,6 +148,26 @@ export function cloneDraftBasePayload(value: DraftBasePayload): DraftBasePayload
   };
 }
 
+export function combineDraftPayloads(
+  payloads: DraftBasePayload[],
+): DraftBasePayload {
+  const parts: DraftPart[] = [];
+  const images: DraftImage[] = [];
+  for (const payload of payloads) {
+    const cloned = cloneDraftBasePayload(payload);
+    if (cloned.parts.length > 0) {
+      if (parts.length > 0) {
+        parts.push("\n");
+      }
+      parts.push(...cloned.parts);
+    }
+    if (cloned.images.length > 0) {
+      images.push(...cloned.images);
+    }
+  }
+  return { parts, images };
+}
+
 export function cloneDraftPayload(
   value: DraftPayload | null | undefined,
 ): DraftPayload | null {

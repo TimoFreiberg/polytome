@@ -22,7 +22,7 @@ Use a **3-column Codex-style workbench**:
 
 ## Starting, switching & unified `⌘K`
 
-⌥N and the project `+` open a focused draft in that project. `⌘P` searches recent projects, previous paths, and shallow project roots. Distinguish hosts, preserve drafts on retargeting, and start the daemon on first send. Target actions to the displayed session, turn, or queue item.
+⌥N and the project `+` open a focused draft in that project. `⌘P` searches recent projects, previous paths, and shallow project roots. Distinguish hosts, preserve drafts on retargeting, and start the daemon on first send. Target actions to the displayed session, turn, or queued prompt.
 
 `⌘K` is a **unified command palette** backed by a single command/keymap registry, searching:
 1. Sessions (live and historical)
@@ -76,7 +76,7 @@ One question at a time with previous, next, position, keyboard choice selection,
 
 Use standard editable fields compatible with external dictation. Grow the composer to a sensible limit. Preserve Polytoken `@` references and slash-command conventions. Persist drafts locally across navigation, restarts, and connection loss, including reference snapshots and partial interview answers. Match interview drafts to the exact request. Keep stale answers recoverable without applying them to a replacement question. Retain unsent content until acknowledged or explicitly discarded.
 
-Share Polytoken's per-project `prompt_history` files safely (re-read + atomic temp-file rename, never rewriting unparseable files) and support `Ctrl+R` reverse-incremental history search. Up on the first visual line stashes even a nonempty draft and recalls history; Down past newest restores it, including images and references. Fold large pastes losslessly. Preserve both the original draft and the complete queued payload when editing queued input. Escape dismisses transient UI first.
+Share Polytoken's per-project `prompt_history` files safely (re-read + atomic temp-file rename, never rewriting unparseable files) and support `Ctrl+R` reverse-incremental history search. Treat queued prompts as one unified newline-separated block matching Polytoken TUI: `↑` (or Edit) recalls the full queued block into the composer, Submit now interrupts the running turn so Polytoken drains and runs the combined queued prompt immediately (matching `Esc`), and Cancel withdraws all queued entries. Up on the first visual line when nothing is queued stashes even a nonempty draft and recalls history; Down past newest restores it, including images and references. Fold large pastes losslessly. Preserve both the original draft and the complete queued payload when editing queued input. Escape dismisses transient UI first.
 
 ## Point and refer
 

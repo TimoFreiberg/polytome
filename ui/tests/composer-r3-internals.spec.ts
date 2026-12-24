@@ -237,41 +237,45 @@ async function setupR3Mock(
   return { composer, rpcCalls, sentPrompts, fileSearchQueries, pendingSearches };
 }
 
-test("Return on empty composer opens confirmSend for single queued prompt and shows ⏎ hint", async ({
+test("Return on empty composer submits queued prompt immediately and shows ⏎ hint", async ({
   page,
 }) => {
-  const { composer } = await setupR3Mock(page, {
+  const { composer, rpcCalls } = await setupR3Mock(page, {
     runningTurn: true,
-    queue: [{ id: "q-1", preview: "Follow up now", queue_revision: 1 }],
+    queue: [
+      { id: "q-1", preview: "Follow up now", queue_revision: 1 },
+      { id: "q-2", preview: "And one more thing", queue_revision: 2 },
+    ],
   });
 
-  const sendNowBtn = page.locator(".queued-tray .queued-send-now");
-  await expect(sendNowBtn).toBeVisible();
-  await expect(sendNowBtn.locator(".queued-send-kbd")).toHaveText("⏎");
+  const submitNowBtn = page.locator(".queued-tray .queued-submit-now");
+  await expect(submitNowBtn).toBeVisible();
+  await expect(submitNowBtn).toBeEnabled();
+  await expect(submitNowBtn.locator(".queued-send-kbd")).toHaveText("⏎");
 
   // Typing text hides the ⏎ hint.
   await composer.click();
   await page.keyboard.type("draft");
-  await expect(sendNowBtn.locator(".queued-send-kbd")).toHaveCount(0);
+  await expect(submitNowBtn.locator(".queued-send-kbd")).toHaveCount(0);
 
   // Clearing text brings back ⏎.
   await composer.fill("");
-  await expect(sendNowBtn.locator(".queued-send-kbd")).toHaveText("⏎");
+  await expect(submitNowBtn.locator(".queued-send-kbd")).toHaveText("⏎");
 
-  // Key repeat Enter does NOT open modal.
+  // Key repeat Enter does NOT cancel the running turn.
   await composer.dispatchEvent("keydown", {
     key: "Enter",
     repeat: true,
     bubbles: true,
     cancelable: true,
   });
-  await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+  expect(rpcCalls.filter((r) => r.type === "cancel_turn")).toHaveLength(0);
 
-  // Non-repeat Return on empty composer opens confirmSend modal.
+  // Non-repeat Return on empty composer calls cancel_turn directly to submit the unified queue.
   await composer.press("Enter");
-  const dialog = page.locator('[role="dialog"]');
-  await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("Stop the current turn and send now?");
+  await expect
+    .poll(() => rpcCalls.filter((r) => r.type === "cancel_turn").length)
+    .toBe(1);
 });
 
 test("bare / opens full slash menu without 7-item cap, ranks with fuzzyScore, and hover + Enter completes", async ({
