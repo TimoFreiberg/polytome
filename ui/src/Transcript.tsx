@@ -51,6 +51,13 @@ import { fileUriPath, linkifyTranscriptElement } from "./links";
 import { decorateFencedCodeBlocks, highlightCodeElement } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import { copyTextWithNotice, formatRelativeTime, writeClipboard } from "./model";
+import {
+  fmtElapsed,
+  formatCompletedTurnSummary,
+  formatStepCountLabel,
+  isTurnActivityExpanded,
+  summarizeActivityGroups,
+} from "./transcriptActivity";
 export { writeClipboard };
 
 const isMacPlatform =
@@ -1391,22 +1398,6 @@ export function Json(p: { value: unknown }) {
   return <pre>{JSON.stringify(p.value, null, 2)}</pre>;
 }
 
-function fmtElapsed(ms: number): string {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  return (sec >= 60 ? Math.floor(sec / 60) + "m " : "") + (sec % 60) + "s";
-}
-
-function duration(n?: number | null) {
-  if (n == null) return "Worked";
-  const sec = Math.max(0, Math.round(n / 1000));
-  return (
-    "Worked for " +
-    (sec >= 60 ? Math.floor(sec / 60) + "m " : "") +
-    (sec % 60) +
-    "s"
-  );
-}
-
 function parseTimestampMs(
   iso?: string | null,
   fallbackMs?: number | null,
@@ -2559,60 +2550,6 @@ function TurnEditsCard(p: {
   );
 }
 
-function summarizeActivityGroups(groups: DeterministicActivityGroup[]): string {
-  const counts = new Map<string, number>();
-  const order: string[] = [];
-  let total = 0;
-
-  for (const g of groups) {
-    for (const item of g.items) {
-      if (item.tool_name === "thinking") continue;
-      total += 1;
-      const cat = item.category || g.kind || "other";
-      if (!counts.has(cat)) order.push(cat);
-      counts.set(cat, (counts.get(cat) ?? 0) + 1);
-    }
-  }
-
-  if (total === 0) return "";
-  if (groups.length === 1) {
-    const latest = singleLine(groups[0].label || "").trim();
-    if (latest) return latest;
-  }
-
-  const formatCat = (cat: string, n: number, first: boolean): string => {
-    const cap = (s: string) => (first ? s[0].toUpperCase() + s.slice(1) : s);
-    switch (cat) {
-      case "edit":
-        return cap(`edited ${n} ${n === 1 ? "file" : "files"}`);
-      case "read":
-        return cap(`read ${n} ${n === 1 ? "file" : "files"}`);
-      case "shell":
-        return cap(`ran ${n} ${n === 1 ? "command" : "commands"}`);
-      case "search":
-        return cap(`ran ${n} ${n === 1 ? "search" : "searches"}`);
-      case "subagent":
-        return cap(`ran ${n} ${n === 1 ? "subagent" : "subagents"}`);
-      case "job":
-        return cap(`managed ${n} ${n === 1 ? "job" : "jobs"}`);
-      case "mcp":
-        return cap(`ran ${n} ${n === 1 ? "MCP call" : "MCP calls"}`);
-      case "plan":
-        return cap("updated plan");
-      case "goal":
-        return cap("updated goal");
-      default:
-        return `${n} ${n === 1 ? "tool call" : "tool calls"}`;
-    }
-  };
-
-  const phrases = order
-    .slice(0, 3)
-    .map((cat, idx) => formatCat(cat, counts.get(cat) ?? 0, idx === 0));
-  if (phrases.length > 0) return phrases.join(", ");
-  return singleLine(groups[groups.length - 1].label);
-}
-
 function TurnView(p: {
   t: () => Turn;
   sessionKey?: string;
@@ -2779,8 +2716,14 @@ function TurnView(p: {
     return { label, elapsed };
   });
 
+  const completedSummary = createMemo(() => {
+    if (!done()) return { primary: "", detail: "" };
+    return formatCompletedTurnSummary(p.t());
+  });
+
   const terminalErrorSummary = createMemo(() => {
     const comp = p.t().completion;
+    const stepDetail = formatStepCountLabel(p.t().activity_groups);
     if (comp.state === "cancelled") {
       const r = comp.reason?.trim() || "";
       const distinct =
@@ -2789,7 +2732,11 @@ function TurnView(p: {
           : "";
       const time =
         comp.duration_ms != null ? fmtElapsed(comp.duration_ms) : "";
-      return { label: `Turn cancelled${distinct}`, elapsed: time };
+      return {
+        label: `Turn cancelled${distinct}`,
+        detail: stepDetail,
+        elapsed: time,
+      };
     }
     if (comp.state === "failed") {
       const msg = comp.error_message?.trim() || "failed";
@@ -2797,9 +2744,13 @@ function TurnView(p: {
         msg.toLowerCase() === "failed" ? "" : ` · ${singleLine(msg)}`;
       const time =
         comp.duration_ms != null ? fmtElapsed(comp.duration_ms) : "";
-      return { label: `Turn failed${distinct}`, elapsed: time };
+      return {
+        label: `Turn failed${distinct}`,
+        detail: stepDetail,
+        elapsed: time,
+      };
     }
-    return { label: "", elapsed: "" };
+    return { label: "", detail: "", elapsed: "" };
   });
 
   const promptTimestamp = createMemo(() => {
@@ -2819,7 +2770,15 @@ function TurnView(p: {
     return { rel, full: formatFullTimestamp(ms), iso: new Date(ms).toISOString() };
   });
 
-  const showActivity = () => p.expanded() || p.findRevealActivity();
+  const hasActivityContent = () =>
+    activityKeys().length > 0 || p.notices().length > 0 || failedOrCancelled();
+
+  const showActivity = () => {
+    const want = p.expanded() || p.findRevealActivity();
+    if (!want) return false;
+    if (inProg() && !hasActivityContent()) return false;
+    return true;
+  };
 
   return (
     <article
@@ -2967,6 +2926,7 @@ function TurnView(p: {
           running: inProg(),
           "terminal-error": failedOrCancelled(),
         }}
+        data-turn-activity-toggle
         aria-expanded={showActivity()}
         onClick={() => p.setExpanded(!p.expanded())}
       >
@@ -2974,16 +2934,17 @@ function TurnView(p: {
         <Show
           when={!done()}
           fallback={
-            <span>
-              {duration(
-                (
-                  p.t().completion as Extract<
-                    Turn["completion"],
-                    { state: "completed_collapsed" }
-                  >
-                ).duration_ms,
-              )}
-            </span>
+            <>
+              <span class="duration-primary">{completedSummary().primary}</span>
+              <Show when={completedSummary().detail}>
+                <span class="duration-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span class="duration-detail truncate">
+                  {completedSummary().detail}
+                </span>
+              </Show>
+            </>
           }
         >
           <Show
@@ -2993,6 +2954,14 @@ function TurnView(p: {
                 <span class="summary-text truncate">
                   {terminalErrorSummary().label}
                 </span>
+                <Show when={terminalErrorSummary().detail}>
+                  <span class="duration-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span class="duration-detail truncate">
+                    {terminalErrorSummary().detail}
+                  </span>
+                </Show>
                 <Show when={terminalErrorSummary().elapsed}>
                   <span class="duration-time">
                     {terminalErrorSummary().elapsed}
@@ -4577,9 +4546,12 @@ export function Transcript(p: {
                           const turn = (
                             e() as Extract<DisplayEntry, { kind: "turn" }>
                           ).turn;
-                          return turn.completion.state === "in_progress"
-                            ? !!liveExpanded()[turn.turn_id]
-                            : !!terminalExpanded()[turn.turn_id];
+                          return isTurnActivityExpanded(
+                            turn.completion.state,
+                            turn.turn_id,
+                            liveExpanded(),
+                            terminalExpanded(),
+                          );
                         }}
                         setExpanded={(v) => {
                           const wasAtBottom =

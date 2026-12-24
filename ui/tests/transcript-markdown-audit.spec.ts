@@ -294,8 +294,8 @@ test("semantic activity summaries, formatted ToolRow with RetainedDiffPreviewVie
   await expect(liveDuration).toContainText("Edited 3 files, ran 2 commands");
   await expect(liveDuration).not.toContainText("tool calls ·");
 
-  // Expand live turn activity -> expand groups -> inspect formatted ToolRows.
-  await liveDuration.click();
+  // Live turn activity is visible by default while in flight -> expand groups -> inspect formatted ToolRows.
+  await expect(liveDuration).toHaveAttribute("aria-expanded", "true");
   const editGroup = page.locator('[data-turn="t-live"] details.group').nth(0);
   await editGroup.locator("> summary").click();
   const firstEditRow = editGroup.locator("[data-tool-row]").first();

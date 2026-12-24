@@ -2173,8 +2173,24 @@ iframe {
   width: 100%;
   padding: 3px 0;
 }
+.duration > svg:first-child {
+  flex: none;
+  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
 .duration[aria-expanded="true"] > svg:first-child {
   transform: rotate(90deg);
+}
+.duration-primary {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.duration-sep {
+  flex: none;
+  color: color-mix(in srgb, var(--mut) 60%, transparent);
+}
+.duration-detail {
+  color: var(--mut);
+  min-width: 0;
 }
 .duration-spin {
   width: 13px !important;
@@ -2183,6 +2199,19 @@ iframe {
 .duration-time {
   flex: none;
   font-variant-numeric: tabular-nums;
+}
+@keyframes activity-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.activity {
+  animation: activity-reveal 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 @keyframes status-shimmer {
   from {
@@ -7062,8 +7091,12 @@ article.turn-minimap-flash {
 article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--accent) 75%, transparent); outline-offset: 6px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 9%, transparent); transition: background 0.35s ease, outline-color 0.35s ease; }
 @media (prefers-reduced-motion: reduce) {
   .md-block-enter,
+  .activity,
   article.turn-minimap-flash {
     animation: none;
+  }
+  .duration > svg:first-child {
+    transition: none;
   }
   .duration.running .summary-text {
     animation: none;

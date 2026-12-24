@@ -278,7 +278,9 @@ test("multi-step thinking groups render all non-blank steps with clean separator
 
   await page.goto("/");
 
-  await page.locator("article button", { hasText: /Thinking/ }).click();
+  await expect(
+    page.locator("article button", { hasText: /Thinking/ }),
+  ).toHaveAttribute("aria-expanded", "true");
   const multiGroup = page.locator('details.group[data-origin="Thinking · 4 steps"]');
   await expect(multiGroup).toBeVisible();
   await multiGroup.locator("> summary").click();
@@ -495,7 +497,9 @@ test("tool-output images render inside keyboard-accessible prompt-image-thumb bu
 
   await page.goto("/");
 
-  await page.locator("article button", { hasText: /screenshot/ }).click();
+  await expect(
+    page.locator("article button", { hasText: /screenshot/ }),
+  ).toHaveAttribute("aria-expanded", "true");
   const group = page.locator('details.group[data-origin="screenshot"]');
   await expect(group).toBeVisible();
   await group.locator("> summary").click();

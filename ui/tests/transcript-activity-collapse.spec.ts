@@ -1,0 +1,493 @@
+import { expect, test, type Page } from "@playwright/test";
+
+const SESSION = {
+  session_key: "local:ux-collapse",
+  host_id: "local",
+  remote_host_label: null,
+  session_id: "ux-collapse",
+  project_path: "/repo",
+  project_name: "repo",
+  title: "Transcript collapse UX",
+  starred: false,
+  lifecycle: "live",
+  activity: {
+    turn_in_flight: false,
+    active_job_count: 0,
+    active_service_count: 0,
+    waiting_interrogative: null,
+    unread_completion: false,
+    discreet_error: null,
+  },
+  warm_cache: { state: "unknown" },
+  archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+};
+
+const HEADER = {
+  title: "Transcript collapse UX",
+  title_is_manual: false,
+  starred: false,
+  cwd: "/repo",
+  project_cwd: "/repo",
+  active_facet: "code",
+  active_model: "claude-sonnet",
+  model_options: {},
+  permission_monitor: "ask",
+  notification_autodrain: false,
+};
+
+async function setupMock(page: Page, initialTranscript: unknown[]) {
+  let emit!: (ev: Record<string, unknown>) => void;
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    emit = (ev) => ws.send(JSON.stringify({ event: ev }));
+    ws.onMessage((raw) => {
+      const { id, req } = JSON.parse(String(raw));
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [SESSION],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        data = {
+          session_key: "local:ux-collapse",
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          header: HEADER,
+          transcript: initialTranscript,
+          has_older_history: false,
+          oldest_history_token: null,
+          interrogatives: [],
+          fyi_updates: [],
+          queued_inputs: [],
+          attached: {
+            jobs: [],
+            todos: [],
+            surfaces: [],
+            flags: [],
+            artifacts: [],
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            models: [],
+            model_groups: [],
+            facets: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+        };
+      } else if (req.type === "session_evidence") {
+        data = { session_key: "local:ux-collapse", entries: [] };
+      } else if (req.type === "list_dir") {
+        data = { entries: [] };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+  return { emit: (ev: Record<string, unknown>) => emit(ev) };
+}
+
+test("completed turns collapse tool & thinking activity into a calm summary line and expand on click", async ({
+  page,
+}) => {
+  page.on("pageerror", (err) => {
+    throw err;
+  });
+
+  await setupMock(page, [
+    {
+      kind: "turn",
+      turn_id: "t-done-1",
+      user_prompt: { text: "Inspect the server startup path" },
+      pre_answer_prose: ["Let me check the files and run tests."],
+      activity_groups: [
+        {
+          group_id: "g-think-1",
+          kind: "other",
+          label: "Thinking",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "th-1",
+              tool_name: "thinking",
+              category: "other",
+              status: "ok",
+              summary_label: "Thinking",
+              input_json: {},
+              output_text: "Checking boot sequence carefully.",
+            },
+          ],
+        },
+        {
+          group_id: "g-read-1",
+          kind: "read",
+          label: "Read main.rs, config.rs, server.rs",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "r-1",
+              tool_name: "read_file",
+              category: "read",
+              status: "ok",
+              summary_label: "Read main.rs",
+              input_json: { path: "src/main.rs" },
+              output_text: "fn main() {}",
+            },
+            {
+              tool_use_id: "r-2",
+              tool_name: "read_file",
+              category: "read",
+              status: "ok",
+              summary_label: "Read config.rs",
+              input_json: { path: "src/config.rs" },
+              output_text: "pub struct Config;",
+            },
+            {
+              tool_use_id: "r-3",
+              tool_name: "read_file",
+              category: "read",
+              status: "ok",
+              summary_label: "Read server.rs",
+              input_json: { path: "src/server.rs" },
+              output_text: "pub fn serve() {}",
+            },
+          ],
+        },
+        {
+          group_id: "g-shell-1",
+          kind: "shell",
+          label: "Ran 2 commands",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "s-1",
+              tool_name: "shell",
+              category: "shell",
+              status: "ok",
+              summary_label: "cargo check",
+              input_json: { command: "cargo check" },
+              output_text: "Finished",
+            },
+            {
+              tool_use_id: "s-2",
+              tool_name: "shell",
+              category: "shell",
+              status: "ok",
+              summary_label: "cargo test",
+              input_json: { command: "cargo test" },
+              output_text: "ok",
+            },
+          ],
+        },
+      ],
+      final_answer_markdown: "Startup runs `config::load()` before `server::serve()`.",
+      completion: { state: "completed_collapsed", duration_ms: 14_000 },
+    },
+    {
+      kind: "turn",
+      turn_id: "t-done-broad",
+      user_prompt: { text: "Refactor and verify" },
+      pre_answer_prose: [],
+      activity_groups: [
+        {
+          group_id: "g-b-read",
+          kind: "read",
+          label: "Read 2 files",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "br-1",
+              tool_name: "read_file",
+              category: "read",
+              status: "ok",
+              summary_label: "Read a.ts",
+              input_json: {},
+            },
+            {
+              tool_use_id: "br-2",
+              tool_name: "read_file",
+              category: "read",
+              status: "ok",
+              summary_label: "Read b.ts",
+              input_json: {},
+            },
+          ],
+        },
+        {
+          group_id: "g-b-edit",
+          kind: "edit",
+          label: "Edited a.ts",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "be-1",
+              tool_name: "edit_file",
+              category: "edit",
+              status: "ok",
+              summary_label: "Edited a.ts",
+              input_json: {},
+            },
+          ],
+        },
+        {
+          group_id: "g-b-shell",
+          kind: "shell",
+          label: "Ran tests",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "bs-1",
+              tool_name: "shell",
+              category: "shell",
+              status: "ok",
+              summary_label: "pnpm test",
+              input_json: {},
+            },
+          ],
+        },
+      ],
+      final_answer_markdown: "Refactored and verified.",
+      completion: { state: "completed_collapsed", duration_ms: 9_000 },
+    },
+  ]);
+
+  await page.goto("/?pt_token=test");
+
+  // Completed turn 1: user prompt and final answer stay visible; tool + thinking activity is collapsed behind summary line.
+  const turn1 = page.locator('[data-turn="t-done-1"]');
+  await expect(turn1.getByText("Inspect the server startup path")).toBeVisible();
+  await expect(
+    turn1.getByText("Startup runs config::load() before server::serve()."),
+  ).toBeVisible();
+
+  const toggle1 = turn1.locator("[data-turn-activity-toggle]");
+  await expect(toggle1).toHaveAttribute("aria-expanded", "false");
+  await expect(toggle1).toContainText("Worked for 14s");
+  await expect(toggle1).toContainText("Read 3 files, ran 2 commands");
+  await expect(turn1.locator(".activity")).toHaveCount(0);
+
+  // Clicking expands to reveal thinking & tool step groups; clicking again collapses.
+  await toggle1.click();
+  await expect(toggle1).toHaveAttribute("aria-expanded", "true");
+  await expect(turn1.locator(".activity")).toBeVisible();
+  await expect(turn1.locator(".activity details.group")).toHaveCount(3);
+  await toggle1.click();
+  await expect(toggle1).toHaveAttribute("aria-expanded", "false");
+  await expect(turn1.locator(".activity")).toHaveCount(0);
+
+  // Broad multi-category completed turn falls back cleanly to step count.
+  const turn2 = page.locator('[data-turn="t-done-broad"]');
+  const toggle2 = turn2.locator("[data-turn-activity-toggle]");
+  await expect(toggle2).toHaveAttribute("aria-expanded", "false");
+  await expect(toggle2).toContainText("Worked for 9s");
+  await expect(toggle2).toContainText("4 steps");
+  await expect(turn2.locator(".activity")).toHaveCount(0);
+});
+
+test("running turns keep live activity visible while in flight and collapse cleanly on completion", async ({
+  page,
+}) => {
+  page.on("pageerror", (err) => {
+    throw err;
+  });
+
+  const liveTurn = {
+    kind: "turn",
+    turn_id: "t-running",
+    user_prompt: { text: "Run checks" },
+    pre_answer_prose: ["Checking repository state."],
+    activity_groups: [
+      {
+        group_id: "g-live-read",
+        kind: "read",
+        label: "Read package.json",
+        in_progress: false,
+        items: [
+          {
+            tool_use_id: "lr-1",
+            tool_name: "read_file",
+            category: "read",
+            status: "ok",
+            summary_label: "Read package.json",
+            input_json: { path: "package.json" },
+            output_text: '{"name":"polytome"}',
+          },
+        ],
+      },
+      {
+        group_id: "g-live-shell",
+        kind: "shell",
+        label: "Running vitest",
+        in_progress: true,
+        items: [
+          {
+            tool_use_id: "ls-1",
+            tool_name: "shell",
+            category: "shell",
+            status: "running",
+            summary_label: "pnpm test:unit",
+            input_json: { command: "pnpm test:unit" },
+          },
+        ],
+      },
+    ],
+    final_answer_markdown: null,
+    completion: { state: "in_progress", started_at_ms: Date.now() - 3_000 },
+  };
+
+  const { emit } = await setupMock(page, [liveTurn]);
+  await page.goto("/?pt_token=test");
+
+  const runningTurn = page.locator('[data-turn="t-running"]');
+  const toggle = runningTurn.locator("[data-turn-activity-toggle]");
+
+  // Live activity is visible by default while the turn is running.
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(runningTurn.locator(".activity")).toBeVisible();
+  await expect(runningTurn.locator(".activity details.group")).toHaveCount(2);
+
+  // Transitioning from in_progress to completed_collapsed collapses cleanly into the summary line.
+  emit({
+    type: "session_turn_delta",
+    session_key: "local:ux-collapse",
+    fyi_updates: [],
+    queued_inputs: [],
+    turn: {
+      ...liveTurn,
+      activity_groups: liveTurn.activity_groups.map((g) => ({
+        ...g,
+        in_progress: false,
+      })),
+      final_answer_markdown: "All unit tests passed.",
+      completion: { state: "completed_collapsed", duration_ms: 8_000 },
+    },
+  });
+
+  await expect(runningTurn.getByText("All unit tests passed.")).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(toggle).toContainText("Worked for 8s");
+  await expect(toggle).toContainText("Read 1 file, ran 1 command");
+  await expect(runningTurn.locator(".activity")).toHaveCount(0);
+
+  // Clicking the completed summary line expands it smoothly again.
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(runningTurn.locator(".activity")).toBeVisible();
+});
+
+test("failed and cancelled turns collapse activity behind a summary line with reason and step count", async ({
+  page,
+}) => {
+  page.on("pageerror", (err) => {
+    throw err;
+  });
+
+  await setupMock(page, [
+    {
+      kind: "turn",
+      turn_id: "t-failed",
+      user_prompt: { text: "Deploy build" },
+      pre_answer_prose: ["Starting deploy checks."],
+      activity_groups: [
+        {
+          group_id: "g-f-shell",
+          kind: "shell",
+          label: "Ran deploy script",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "fs-1",
+              tool_name: "shell",
+              category: "shell",
+              status: "error",
+              summary_label: "./deploy.sh",
+              input_json: { command: "./deploy.sh" },
+              output_text: "rate limit exceeded",
+            },
+          ],
+        },
+      ],
+      final_answer_markdown: null,
+      completion: {
+        state: "failed",
+        duration_ms: 4_000,
+        error_message: "upstream_rate_limit",
+      },
+    },
+    {
+      kind: "turn",
+      turn_id: "t-cancelled",
+      user_prompt: { text: "Long scan" },
+      pre_answer_prose: [],
+      activity_groups: [
+        {
+          group_id: "g-c-read",
+          kind: "read",
+          label: "Read 2 files",
+          in_progress: false,
+          items: [
+            {
+              tool_use_id: "cr-1",
+              tool_name: "read_file",
+              category: "read",
+              status: "ok",
+              summary_label: "Read a.rs",
+              input_json: {},
+            },
+            {
+              tool_use_id: "cr-2",
+              tool_name: "read_file",
+              category: "read",
+              status: "ok",
+              summary_label: "Read b.rs",
+              input_json: {},
+            },
+          ],
+        },
+      ],
+      final_answer_markdown: null,
+      completion: {
+        state: "cancelled",
+        duration_ms: 2_000,
+        reason: "Operator pressed Escape",
+      },
+    },
+  ]);
+
+  await page.goto("/?pt_token=test");
+
+  const failTurn = page.locator('[data-turn="t-failed"]');
+  const failToggle = failTurn.locator("[data-turn-activity-toggle]");
+  await expect(failToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(failToggle).toContainText("Turn failed · upstream_rate_limit");
+  await expect(failToggle).toContainText("1 step");
+  await expect(failToggle).toContainText("4s");
+  await expect(failTurn.locator(".activity")).toHaveCount(0);
+
+  await failToggle.click();
+  await expect(failToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(failTurn.locator(".activity")).toBeVisible();
+  await expect(failTurn.locator("[data-diagnostic-details]")).toBeVisible();
+
+  const cancelTurn = page.locator('[data-turn="t-cancelled"]');
+  const cancelToggle = cancelTurn.locator("[data-turn-activity-toggle]");
+  await expect(cancelToggle).toHaveAttribute("aria-expanded", "false");
+  await expect(cancelToggle).toContainText(
+    "Turn cancelled · Operator pressed Escape",
+  );
+  await expect(cancelToggle).toContainText("2 steps");
+  await expect(cancelToggle).toContainText("2s");
+  await expect(cancelTurn.locator(".activity")).toHaveCount(0);
+});

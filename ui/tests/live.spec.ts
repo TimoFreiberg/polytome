@@ -171,8 +171,6 @@ test("live stream collapses at completion and surfaces diagnostics", async ({
   });
   const inProgBar = p.locator('[data-turn="t2"] .duration.running');
   await expect(inProgBar).toContainText("1 tool call · Read 2 files");
-  await expect(p.getByText("Checking files")).toHaveCount(0);
-  await inProgBar.click();
   await expect(p.getByText("Checking files")).toBeVisible();
   await inProgBar.click();
   await expect(p.getByText("Checking files")).toHaveCount(0);
@@ -1839,7 +1837,7 @@ test("REQ-008 reading, folding, copy, granular point-jump, scroll restore, and f
     },
   });
   const liveBar = p.locator('[data-turn="t-live"] .duration.running');
-  await liveBar.click();
+  await expect(liveBar).toHaveAttribute("aria-expanded", "true");
   const liveToolSummary = p
     .locator('[data-turn="t-live"] .activity summary')
     .first();
@@ -4409,10 +4407,9 @@ test("REQ-013: bottom-follow pinning, reading stability, delayed send scroll, an
   const bottomGap = () =>
     thread.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
 
-  // 1. At bottom before action: mouse-expanding tall live disclosure stays pinned at bottom (gap ~ 0, no jump button)!
+  // 1. At bottom before action: live activity is visible while running and stays pinned at bottom (gap ~ 0, no jump button)!
   await expect.poll(bottomGap).toBeLessThan(3);
   const liveDuration = p.locator('[data-turn="t-live"] .duration');
-  await liveDuration.click();
   await expect(p.locator('[data-turn="t-live"] .activity')).toBeVisible();
   await expect.poll(bottomGap).toBeLessThan(3);
   await expect(p.locator("[data-jump-latest]")).toHaveCount(0);
