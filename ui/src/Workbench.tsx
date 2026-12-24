@@ -673,13 +673,21 @@ export function Workbench(p: {
         ? activeBeforeClose.closest<HTMLElement>("[data-pane]")
         : null;
     const activePaneId = activePaneEl?.dataset.pane;
+    const activeTabControlId =
+      activeBeforeClose instanceof Element
+        ? (activeBeforeClose.closest<HTMLElement>("[data-tab-close]")?.dataset
+            .tabClose ??
+          activeBeforeClose.closest<HTMLElement>("[data-tab-id]")?.dataset
+            .tabId)
+        : undefined;
     const focusWasInClosedTerminal = Boolean(
-      activePaneId &&
+      (activePaneId &&
         closingTerminalIds.has(activePaneId) &&
         (activePaneEl?.dataset.tabPane === "terminal" ||
           activePaneId === TERMINAL_PANE.id ||
           (activeBeforeClose instanceof Element &&
-            Boolean(activeBeforeClose.closest("[data-terminal-pane]")))),
+            Boolean(activeBeforeClose.closest("[data-terminal-pane]"))))) ||
+        (activeTabControlId && closingTerminalIds.has(activeTabControlId)),
     );
     const focusWasInSidebar = Boolean(
       activeBeforeClose instanceof Node &&

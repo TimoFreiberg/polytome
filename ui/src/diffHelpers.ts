@@ -42,7 +42,26 @@ export type DiffVisibleTreeRow =
       parentKey: string | null;
     };
 
-export interface DiffReviewStateSnapshot<TGap = unknown> {
+export interface ActiveDiffHunkTarget {
+  filePath: string;
+  hunkKey: string;
+}
+
+export interface DiffExpandedGapLike<TLine = unknown> {
+  lines: TLine[];
+  loading?: boolean;
+  error?: string | null;
+  hasMore?: boolean;
+  totalLines?: number | null;
+}
+
+export interface PersistedDiffExpandedGap<TLine = unknown> {
+  lines: TLine[];
+  hasMore?: boolean;
+  totalLines?: number | null;
+}
+
+export interface DiffReviewStateSnapshot<TLine = unknown> {
   /** Map of file path -> diff fingerprint at the time it was marked viewed */
   viewedFiles: Record<string, string>;
   /** Collapsed file paths */
@@ -51,9 +70,11 @@ export interface DiffReviewStateSnapshot<TGap = unknown> {
   knownFilePaths: string[];
   /** Per-file diff fingerprints when snapshot was taken (used to invalidate stale gaps on refresh) */
   fileFingerprints: Record<string, string>;
+  /** Resolved VCS snapshot identity when snapshot was taken (null if unpinned/absent) */
+  snapshotIdentity: string | null;
   activeFilePath: string | null;
-  activeHunkIndex: number;
-  expandedGaps: Record<string, TGap>;
+  activeHunk: ActiveDiffHunkTarget | null;
+  expandedGaps: Record<string, PersistedDiffExpandedGap<TLine>>;
   visibleFileLimit: number;
 }
 
@@ -65,6 +86,36 @@ export function diffReviewStateKey(
   return `${sessionKey}\0${workspace ?? ""}\0${diffComparisonScopeKey(spec)}`;
 }
 
+export function computeDiffSnapshotIdentity(
+  doc: Pick<
+    VcsDiffDocument,
+    | "resolved_from_commit"
+    | "resolved_to_commit"
+    | "operation_id"
+    | "live_tree"
+    | "live_side"
+  >,
+): string | null {
+  const from = doc.resolved_from_commit ?? "";
+  const to = doc.resolved_to_commit ?? "";
+  const op = doc.operation_id ?? "";
+  const liveTree = doc.live_tree ?? "";
+  const liveSide = doc.live_side ?? "";
+  if (!from && !to && !op && !liveTree && !liveSide) {
+    return null;
+  }
+  return [from, to, op, liveTree, liveSide].join("\0");
+}
+
+export function isDiffFileContentOpaque(
+  file: VcsDiffDocument["files"][number],
+  doc: Pick<VcsDiffDocument, "truncated_reason">,
+): boolean {
+  return Boolean(
+    file.is_binary || file.truncated_reason || doc.truncated_reason,
+  );
+}
+
 function fnv1aFeed(hash: number, str: string): number {
   let h = hash >>> 0;
   for (let i = 0; i < str.length; i += 1) {
@@ -72,6 +123,54 @@ function fnv1aFeed(hash: number, str: string): number {
     h = Math.imul(h, 16777619) >>> 0;
   }
   return h;
+}
+
+export function computeDiffHunkKey(
+  hunk: VcsDiffDocument["files"][number]["hunks"][number],
+): string {
+  let h1 = 2166136261;
+  let h2 = 2166136261 ^ 0x9e3779b9;
+  const feed = (s: string) => {
+    h1 = fnv1aFeed(h1, s);
+    h1 = fnv1aFeed(h1, "\0");
+    h2 = fnv1aFeed(h2, "\x1f");
+    h2 = fnv1aFeed(h2, s);
+  };
+  feed(hunk.header);
+  for (const line of hunk.lines) {
+    feed(line.kind);
+    feed(line.old_line == null ? "" : String(line.old_line));
+    feed(line.new_line == null ? "" : String(line.new_line));
+    feed(line.text);
+  }
+  return `${h1.toString(16)}-${h2.toString(16)}-${hunk.lines.length}`;
+}
+
+export function resolveActiveHunkIndex(
+  hunks: ReadonlyArray<{ filePath: string; hunkKey: string }>,
+  target: ActiveDiffHunkTarget | null,
+): number {
+  if (!target) return -1;
+  return hunks.findIndex(
+    (h) => h.filePath === target.filePath && h.hunkKey === target.hunkKey,
+  );
+}
+
+export function sanitizePersistedExpandedGaps<TLine>(
+  gaps: Record<string, DiffExpandedGapLike<TLine>>,
+): Record<string, PersistedDiffExpandedGap<TLine>> {
+  const out: Record<string, PersistedDiffExpandedGap<TLine>> = {};
+  for (const [gapKey, state] of Object.entries(gaps)) {
+    if (!state || !Array.isArray(state.lines)) continue;
+    if (state.lines.length === 0 && state.hasMore !== false) continue;
+    const entry: PersistedDiffExpandedGap<TLine> = {
+      lines: state.lines,
+    };
+    if (state.hasMore !== undefined) entry.hasMore = state.hasMore;
+    if (state.totalLines !== undefined) entry.totalLines = state.totalLines;
+    out[gapKey] = entry;
+  }
+  return out;
 }
 
 export function computeDiffFileFingerprint(
@@ -91,6 +190,7 @@ export function computeDiffFileFingerprint(
   feed(file.status);
   feed(file.is_binary ? "bin:1" : "bin:0");
   feed(file.mode_changed ? "mode:1" : "mode:0");
+  feed(file.truncated_reason ?? "");
 
   let lineCount = 0;
   for (const hunk of file.hunks) {
@@ -106,40 +206,50 @@ export function computeDiffFileFingerprint(
   return `${h1.toString(16)}-${h2.toString(16)}-${file.hunks.length}-${lineCount}`;
 }
 
-export function reconcileDiffReviewState<TGap>(
+export function reconcileDiffReviewState<TLine = unknown>(
   doc: VcsDiffDocument,
-  saved: DiffReviewStateSnapshot<TGap> | undefined,
+  saved:
+    | (Omit<DiffReviewStateSnapshot<TLine>, "expandedGaps"> & {
+        expandedGaps: Record<string, DiffExpandedGapLike<TLine>>;
+      })
+    | undefined,
   isAutoCollapsed: (path: string) => boolean,
   initialVisibleFileLimit: number,
 ): {
   viewedFiles: Map<string, string>;
   collapsedFiles: Set<string>;
   activeFilePath: string | null;
-  activeHunkIndex: number;
-  expandedGaps: Record<string, TGap>;
+  activeHunk: ActiveDiffHunkTarget | null;
+  expandedGaps: Record<string, PersistedDiffExpandedGap<TLine>>;
   visibleFileLimit: number;
   fileFingerprints: Map<string, string>;
+  snapshotIdentity: string | null;
   invalidatedViewedPaths: string[];
-  snapshot: DiffReviewStateSnapshot<TGap>;
+  snapshot: DiffReviewStateSnapshot<TLine>;
 } {
   const fileFingerprints = new Map<string, string>();
   const fileFingerprintsRecord: Record<string, string> = {};
+  const filesByPath = new Map<string, VcsDiffDocument["files"][number]>();
   const knownFilePaths: string[] = [];
-  let totalHunks = 0;
   for (const f of doc.files) {
     const fp = computeDiffFileFingerprint(f);
     fileFingerprints.set(f.path, fp);
     fileFingerprintsRecord[f.path] = fp;
+    filesByPath.set(f.path, f);
     knownFilePaths.push(f.path);
-    totalHunks += f.hunks.length;
   }
+
+  const currentSnapshotIdentity = computeDiffSnapshotIdentity(doc);
+  const snapshotMatches =
+    currentSnapshotIdentity !== null &&
+    saved?.snapshotIdentity === currentSnapshotIdentity;
 
   const viewedFiles = new Map<string, string>();
   const collapsedFiles = new Set<string>();
   const invalidatedViewedPaths: string[] = [];
   let activeFilePath: string | null = null;
-  let activeHunkIndex = -1;
-  const expandedGaps: Record<string, TGap> = {};
+  let activeHunk: ActiveDiffHunkTarget | null = null;
+  const expandedGaps: Record<string, PersistedDiffExpandedGap<TLine>> = {};
   let visibleFileLimit = initialVisibleFileLimit;
 
   if (!saved) {
@@ -156,7 +266,9 @@ export function reconcileDiffReviewState<TGap>(
     for (const f of doc.files) {
       const fp = fileFingerprints.get(f.path)!;
       if (Object.prototype.hasOwnProperty.call(saved.viewedFiles, f.path)) {
-        if (saved.viewedFiles[f.path] === fp) {
+        const opaque = isDiffFileContentOpaque(f, doc);
+        const canTrustFingerprint = !opaque || snapshotMatches;
+        if (canTrustFingerprint && saved.viewedFiles[f.path] === fp) {
           viewedFiles.set(f.path, fp);
         } else {
           invalidatedSet.add(f.path);
@@ -179,20 +291,35 @@ export function reconcileDiffReviewState<TGap>(
 
     if (saved.activeFilePath && fileFingerprints.has(saved.activeFilePath)) {
       activeFilePath = saved.activeFilePath;
-      if (saved.activeHunkIndex >= 0 && saved.activeHunkIndex < totalHunks) {
-        activeHunkIndex = saved.activeHunkIndex;
+    }
+
+    if (saved.activeHunk) {
+      const targetFile = filesByPath.get(saved.activeHunk.filePath);
+      if (
+        targetFile &&
+        targetFile.hunks.some(
+          (h) => computeDiffHunkKey(h) === saved.activeHunk!.hunkKey,
+        )
+      ) {
+        activeHunk = {
+          filePath: saved.activeHunk.filePath,
+          hunkKey: saved.activeHunk.hunkKey,
+        };
       }
     }
 
-    for (const [gapKey, gapState] of Object.entries(saved.expandedGaps)) {
-      const sepIdx = gapKey.lastIndexOf(":");
-      if (sepIdx <= 0) continue;
-      const fpPath = gapKey.slice(0, sepIdx);
-      const curFp = fileFingerprints.get(fpPath);
-      if (!curFp) continue;
-      const prevFp = saved.fileFingerprints?.[fpPath];
-      if (prevFp && prevFp !== curFp) continue;
-      expandedGaps[gapKey] = gapState;
+    if (snapshotMatches) {
+      const sanitized = sanitizePersistedExpandedGaps(saved.expandedGaps);
+      for (const [gapKey, gapState] of Object.entries(sanitized)) {
+        const sepIdx = gapKey.lastIndexOf(":");
+        if (sepIdx <= 0) continue;
+        const fpPath = gapKey.slice(0, sepIdx);
+        const curFp = fileFingerprints.get(fpPath);
+        if (!curFp) continue;
+        const prevFp = saved.fileFingerprints?.[fpPath];
+        if (prevFp && prevFp !== curFp) continue;
+        expandedGaps[gapKey] = gapState;
+      }
     }
 
     visibleFileLimit = Math.max(
@@ -210,18 +337,20 @@ export function reconcileDiffReviewState<TGap>(
     viewedFiles,
     collapsedFiles,
     activeFilePath,
-    activeHunkIndex,
+    activeHunk,
     expandedGaps,
     visibleFileLimit,
     fileFingerprints,
+    snapshotIdentity: currentSnapshotIdentity,
     invalidatedViewedPaths,
     snapshot: {
       viewedFiles: viewedRecord,
       collapsedFiles: [...collapsedFiles],
       knownFilePaths,
       fileFingerprints: fileFingerprintsRecord,
+      snapshotIdentity: currentSnapshotIdentity,
       activeFilePath,
-      activeHunkIndex,
+      activeHunk,
       expandedGaps,
       visibleFileLimit,
     },

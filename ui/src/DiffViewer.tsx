@@ -43,15 +43,20 @@ import type {
 import { RetainedDiffPreviewView, editKindBadge } from "./Transcript";
 import {
   computeDiffFileFingerprint,
+  computeDiffHunkKey,
   diffReviewStateKey,
   displayDiffFilePath,
   findDiffTreeAncestorDirIds,
   flattenVisibleDiffTree,
   nextDiffTreeAction,
   reconcileDiffReviewState,
+  resolveActiveHunkIndex,
+  sanitizePersistedExpandedGaps,
   splitDiffDisplayPath,
+  type ActiveDiffHunkTarget,
   type DiffReviewStateSnapshot,
   type DiffTreeNode,
+  type PersistedDiffExpandedGap,
 } from "./diffHelpers";
 import {
   resolveTurnScope,
@@ -534,12 +539,28 @@ type GapDescriptor = {
 const MAX_REVIEW_STATE_ENTRIES = 100;
 const diffReviewStateCache = new Map<
   string,
-  DiffReviewStateSnapshot<ExpandedGapState>
+  DiffReviewStateSnapshot<DiffLineEntry>
 >();
+
+function restoreExpandedGaps(
+  persisted: Record<string, PersistedDiffExpandedGap<DiffLineEntry>>,
+): Record<string, ExpandedGapState> {
+  const out: Record<string, ExpandedGapState> = {};
+  for (const [gapKey, entry] of Object.entries(persisted)) {
+    out[gapKey] = {
+      lines: entry.lines,
+      loading: false,
+      error: null,
+      hasMore: entry.hasMore,
+      totalLines: entry.totalLines,
+    };
+  }
+  return out;
+}
 
 function storeDiffReviewSnapshot(
   key: string,
-  snapshot: DiffReviewStateSnapshot<ExpandedGapState>,
+  snapshot: DiffReviewStateSnapshot<DiffLineEntry>,
 ) {
   if (diffReviewStateCache.has(key)) {
     diffReviewStateCache.delete(key);
@@ -934,6 +955,7 @@ type HunkRef = {
   filePath: string;
   fileIndex: number;
   hunkIndex: number;
+  hunkKey: string;
   header: string;
 };
 
@@ -1263,11 +1285,13 @@ export function DiffViewer(p: DocumentProps) {
     Set<string>
   >(new Set());
   const [focusedTreeKey, setFocusedTreeKey] = createSignal<string | null>(null);
-  const [activeHunkIndex, setActiveHunkIndex] = createSignal<number>(-1);
+  const [activeHunk, setActiveHunk] =
+    createSignal<ActiveDiffHunkTarget | null>(null);
   const [activeFilePath, setActiveFilePath] = createSignal<string | null>(null);
   let activeReviewStateKey: string | null = null;
   let activeReviewFingerprints = new Map<string, string>();
   let activeReviewKnownPaths: string[] = [];
+  let activeReviewSnapshotIdentity: string | null = null;
   let restoringReviewState = false;
 
   // Layout & rendering toggles
@@ -1781,9 +1805,9 @@ export function DiffViewer(p: DocumentProps) {
         batch(() => {
           setCollapsedFiles(reconciled.collapsedFiles);
           setViewedFiles(reconciled.viewedFiles);
-          setActiveHunkIndex(reconciled.activeHunkIndex);
+          setActiveHunk(reconciled.activeHunk);
           setActiveFilePath(reconciled.activeFilePath);
-          setExpandedGaps(reconciled.expandedGaps);
+          setExpandedGaps(restoreExpandedGaps(reconciled.expandedGaps));
           setVisibleFileLimit(reconciled.visibleFileLimit);
           setDragState(null);
           setExternalOpenError("");
@@ -1792,16 +1816,18 @@ export function DiffViewer(p: DocumentProps) {
         activeReviewStateKey = nextKey;
         activeReviewFingerprints = reconciled.fileFingerprints;
         activeReviewKnownPaths = reconciled.snapshot.knownFilePaths;
+        activeReviewSnapshotIdentity = reconciled.snapshotIdentity;
         storeDiffReviewSnapshot(nextKey, reconciled.snapshot);
       } else if (res) {
         activeReviewStateKey = null;
         activeReviewFingerprints = new Map();
         activeReviewKnownPaths = [];
+        activeReviewSnapshotIdentity = null;
         restoringReviewState = true;
         batch(() => {
           setCollapsedFiles(new Set<string>());
           setViewedFiles(new Map<string, string>());
-          setActiveHunkIndex(-1);
+          setActiveHunk(null);
           setActiveFilePath(null);
           setDragState(null);
           setExpandedGaps({});
@@ -1838,7 +1864,7 @@ export function DiffViewer(p: DocumentProps) {
     const viewed = viewedFiles();
     const collapsed = collapsedFiles();
     const activePath = activeFilePath();
-    const activeHunk = activeHunkIndex();
+    const currentActiveHunk = activeHunk();
     const gaps = expandedGaps();
     const limit = visibleFileLimit();
     if (restoringReviewState) return;
@@ -1862,9 +1888,10 @@ export function DiffViewer(p: DocumentProps) {
       collapsedFiles: [...collapsed],
       knownFilePaths: activeReviewKnownPaths,
       fileFingerprints: fpRecord,
+      snapshotIdentity: activeReviewSnapshotIdentity,
       activeFilePath: activePath,
-      activeHunkIndex: activeHunk,
-      expandedGaps: gaps,
+      activeHunk: currentActiveHunk,
+      expandedGaps: sanitizePersistedExpandedGaps(gaps),
       visibleFileLimit: limit,
     });
   });
@@ -2432,11 +2459,13 @@ export function DiffViewer(p: DocumentProps) {
       const displayHunks = map.get(file.path)?.hunks ?? [];
       for (let hi = 0; hi < displayHunks.length; hi += 1) {
         const h = displayHunks[hi]!;
+        const rawHunk = file.hunks[h.origHunkIndex];
         out.push({
           id: `${fi}:${h.origHunkIndex}`,
           filePath: file.path,
           fileIndex: fi,
           hunkIndex: h.origHunkIndex,
+          hunkKey: rawHunk ? computeDiffHunkKey(rawHunk) : h.header,
           header: h.header,
         });
       }
@@ -2693,6 +2722,10 @@ export function DiffViewer(p: DocumentProps) {
       revealFindMatch(0);
     }
   });
+
+  const activeHunkIndex = createMemo(() =>
+    resolveActiveHunkIndex(hunks(), activeHunk()),
+  );
 
   const activeHunkId = createMemo(() => {
     const idx = activeHunkIndex();
@@ -2981,7 +3014,7 @@ export function DiffViewer(p: DocumentProps) {
           : list.length - 1
         : (cur + delta + list.length) % list.length;
     const target = list[nextIdx]!;
-    setActiveHunkIndex(nextIdx);
+    setActiveHunk({ filePath: target.filePath, hunkKey: target.hunkKey });
     setActiveFilePath(target.filePath);
 
     const neededExpand = target.fileIndex >= visibleFileLimit();
@@ -3885,7 +3918,10 @@ export function DiffViewer(p: DocumentProps) {
     const targetHunk = hunkList[targetIdx];
     if (!targetHunk) return;
 
-    setActiveHunkIndex(targetIdx);
+    setActiveHunk({
+      filePath: targetHunk.filePath,
+      hunkKey: targetHunk.hunkKey,
+    });
     setActiveFilePath(targetHunk.filePath);
 
     const neededExpand = targetHunk.fileIndex >= visibleFileLimit();
