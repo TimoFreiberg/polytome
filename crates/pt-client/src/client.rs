@@ -359,145 +359,45 @@ fn decode_jobs_envelope(value: Value) -> Result<Vec<Value>, ClientError> {
     decode_jobs_envelope_with_collector(value, &mut collector).map(|(items, _)| items)
 }
 
+fn checked_page_end(requested: u64, offset: u64, length: usize, total: u64) -> Result<u64, ClientError> {
+    offset.checked_add(length as u64)
+        .filter(|&end| offset == requested && end <= total && (end > offset || end == total))
+        .ok_or_else(|| ClientError::Decode("inconsistent page offset, length or total, or no progress".into()))
+}
+
+fn decode_payload<T: DeserializeOwned>(endpoint: &str, value: &Value) -> Result<T, ClientError> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        // Serde type errors may quote a secret value. Only copy schema field names.
+        let reason = error.inner().to_string();
+        let detail = if reason.starts_with("missing field") || reason.starts_with("unknown field") {
+            reason
+        } else {
+            "invalid response".into()
+        };
+        ClientError::Decode(format!("{endpoint} at {}: {detail}", error.path()))
+    })
+}
+
 fn decode_job_summary_strict_with_collector(
     index: usize,
     list_prefix: &str,
     value: &Value,
     collector: &mut pt_wire::WireIssueCollector,
 ) -> Result<JobSummary, ClientError> {
-    let Some(object) = value.as_object() else {
-        return Err(ClientError::Decode(format!(
-            "GET /jobs[{index}]: expected a JSON object"
-        )));
-    };
-    let handle = object
-        .get("handle")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| {
-            ClientError::Decode(format!(
-                "GET /jobs[{index}]: missing or invalid required string field 'handle'"
-            ))
-        })?
-        .to_string();
-    let status = object
-        .get("status")
-        .and_then(job_status_string_strict)
-        .ok_or_else(|| {
-            ClientError::Decode(format!(
-                "GET /jobs[{index}] (handle '{handle}'): missing or invalid required field 'status'"
-            ))
-        })?;
-    let item_prefix = pt_wire::join_index_path(list_prefix, index);
-    let mut extra = std::collections::BTreeMap::new();
-    for (key, val) in object {
-        if !matches!(
-            key.as_str(),
-            "handle"
-                | "status"
-                | "tool_name"
-                | "kind"
-                | "command_line"
-                | "model"
-                | "label"
-                | "parent_handle"
-                | "parent"
-                | "started_at"
-                | "created_at"
-                | "updated_at"
-                | "duration_ms"
-        ) {
-            extra.insert(key.clone(), val.clone());
-        }
+    let job: pt_wire::JobSnapshot = decode_payload(&format!("GET /jobs[{index}]"), value)?;
+    if job.handle.trim().is_empty() || job.status.status.trim().is_empty() {
+        return Err(ClientError::Decode(format!("GET /jobs[{index}]: empty handle or status")));
     }
-    if !extra.is_empty() {
-        collector.record_unknown_fields(&item_prefix, &extra);
-    }
-    if let Some(status_obj) = object.get("status").and_then(Value::as_object) {
-        let mut status_extra = std::collections::BTreeMap::new();
-        for (key, val) in status_obj {
-            if !matches!(key.as_str(), "status" | "state" | "exit_code" | "error") {
-                status_extra.insert(key.clone(), val.clone());
-            }
-        }
-        if !status_extra.is_empty() {
-            let status_prefix = pt_wire::join_field_path(&item_prefix, "status");
-            collector.record_unknown_fields(&status_prefix, &status_extra);
-        }
-    }
-    if let Some(parent_obj) = object.get("parent").and_then(Value::as_object) {
-        let mut parent_extra = std::collections::BTreeMap::new();
-        for (key, val) in parent_obj {
-            if key.as_str() != "handle" {
-                parent_extra.insert(key.clone(), val.clone());
-            }
-        }
-        if !parent_extra.is_empty() {
-            let parent_prefix = pt_wire::join_field_path(&item_prefix, "parent");
-            collector.record_unknown_fields(&parent_prefix, &parent_extra);
-        }
-    }
-    let tool_name = object
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let job_kind = object
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or(tool_name)
-        .to_string();
-    let command_line = object
-        .get("command_line")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let model = object
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let label = command_line
-        .clone()
-        .or_else(|| {
-            object
-                .get("label")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| {
-            if !tool_name.is_empty() {
-                tool_name.to_string()
-            } else if !job_kind.is_empty() {
-                job_kind.clone()
-            } else {
-                handle.clone()
-            }
-        });
-    let parent_handle = object
-        .get("parent_handle")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            object
-                .get("parent")
-                .and_then(|parent| parent.get("handle"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
-    let started_at = object
-        .get("started_at")
-        .or_else(|| object.get("created_at"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let duration_ms = object.get("duration_ms").and_then(Value::as_u64);
+    job.collect_issues(&pt_wire::join_index_path(list_prefix, index), collector);
     Ok(JobSummary {
-        handle,
-        parent_handle,
-        job_kind,
-        status,
-        label,
-        command_or_model: command_line.or(model),
-        started_at,
-        duration_ms,
+        handle: job.handle,
+        parent_handle: job.parent.map(|p| p.handle),
+        job_kind: job.kind,
+        status: job.status.status,
+        label: job.command_line.clone().unwrap_or(job.tool_name),
+        command_or_model: job.command_line.or(job.model_selection).or(job.model),
+        started_at: job.started_at.or(Some(job.created_at)),
+        duration_ms: None,
     })
 }
 
@@ -949,40 +849,26 @@ impl DaemonClient {
             JobOutputStream::Stdout => "stdout",
             JobOutputStream::Stderr => "stderr",
         };
-        let offset = page_token
-            .and_then(|token| token.parse::<u64>().ok())
-            .unwrap_or(0);
+        let offset = page_token.unwrap_or("0").parse::<u64>()
+            .map_err(|_| ClientError::Decode("invalid job output offset".into()))?;
         let mut pairs = query(vec![("channel", channel.to_string())]);
         pairs.push(("offset".to_string(), offset.to_string()));
         pairs.push(("limit".to_string(), "65536".to_string()));
         let path = format!("/job/{}/output", encode_segment(handle));
         let value = self.get_value(&path, &pairs).await?;
-        let content = value
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let response_offset = value
-            .get("offset")
-            .and_then(Value::as_u64)
-            .unwrap_or(offset);
-        let total = value
-            .get("total")
-            .and_then(Value::as_u64)
-            .or_else(|| value.get("total_length").and_then(Value::as_u64));
-        let is_complete = total
-            .map(|total| response_offset + content.len() as u64 >= total)
-            .unwrap_or_else(|| {
-                value
-                    .get("is_complete")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true)
-            });
-        let next_page_token = if is_complete {
-            None
-        } else {
-            Some((response_offset + content.len() as u64).to_string())
+        let page: pt_wire::JobOutputPage = decode_payload("GET /job/output", &value)?;
+        let expected = match stream {
+            JobOutputStream::Stdout => pt_wire::JobOutputChannel::Stdout,
+            JobOutputStream::Stderr => pt_wire::JobOutputChannel::Stderr,
         };
+        let next = checked_page_end(offset, page.offset, page.content.len(), page.total)?;
+        if page.handle != handle || page.channel != expected || page.limit == 0
+            || page.limit > 65536 || page.content.len() as u64 > page.limit {
+            return Err(ClientError::Decode("GET /job/output: inconsistent handle, channel or limit".into()));
+        }
+        let content = page.content;
+        let is_complete = next == page.total;
+        let next_page_token = (!is_complete).then(|| next.to_string());
         Ok(JobOutputResponse {
             handle: handle.to_string(),
             stream,
@@ -996,31 +882,32 @@ impl DaemonClient {
     pub async fn get_job_result(&self, handle: &str) -> Result<JobResultResponse, ClientError> {
         let path = format!("/job/{}/result", encode_segment(handle));
         let value = self.get_value(&path, &Vec::new()).await?;
-        let status = value
-            .get("status")
-            .map(job_status_string)
-            .unwrap_or_else(|| "unknown".to_string());
-        let content_value = value.get("content");
-        let output_text = content_value
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                content_value
-                    .and_then(|content| content.get("text"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .or_else(|| {
-                value
-                    .get("output_text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-        let structured_result = value
-            .get("structured_result")
-            .cloned()
-            .filter(|result| !result.is_null());
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct JobResult {
+            handle: String,
+            status: pt_wire::JobStatus,
+            is_error: bool,
+            content: pt_wire::ToolResultContent,
+        }
+        let result: JobResult = decode_payload("GET /job/result", &value)?;
+        if result.handle != handle || !result.status.unknown_fields.is_empty() {
+            return Err(ClientError::Decode("GET /job/result: unexpected handle or status fields".into()));
+        }
+        let status = result.status.status;
+        let (output_text, structured_result) = match result.content {
+            pt_wire::ToolResultContent::Text { text } => (Some(text), None),
+            pt_wire::ToolResultContent::Image { image } => (Some(image.text_fallback), Some(value["content"].clone())),
+            pt_wire::ToolResultContent::Blocks { blocks } => {
+                let text = blocks.into_iter().filter_map(|block| match block {
+                    pt_wire::ContentBlock::Text { text, .. } => Some(text),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                ((!text.is_empty()).then(|| text.join("\n")), Some(value["content"].clone()))
+            }
+        };
         Ok(JobResultResponse {
+            is_error: result.is_error,
             handle: handle.to_string(),
             status,
             output_text,
@@ -1028,12 +915,12 @@ impl DaemonClient {
         })
     }
 
-    pub async fn get_subagent_history_raw(
+    async fn get_subagent_history_raw(
         &self,
         handle: &str,
         offset: Option<u64>,
         limit: Option<u64>,
-    ) -> Result<Vec<Value>, ClientError> {
+    ) -> Result<(Vec<Value>, bool), ClientError> {
         let mut pairs = Vec::new();
         if let Some(offset) = offset {
             pairs.push(("offset".to_string(), offset.to_string()));
@@ -1042,16 +929,16 @@ impl DaemonClient {
             pairs.push(("limit".to_string(), limit.to_string()));
         }
         let path = format!("/subagent/{}/history", encode_segment(handle));
-        let value = self.get_value(&path, &pairs).await?;
-        match value {
-            Value::Array(items) => Ok(items),
-            Value::Object(map) => Ok(map
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()),
-            _ => Ok(Vec::new()),
-        }
+        tokio::time::timeout(self.request_timeout, async {
+            let response = Self::check(self.send(Method::GET, &path, &pairs, None).await?).await?;
+            let truncated = response.headers().get("x-polytoken-history-truncated")
+                .is_some_and(|header| header == "true");
+            let bytes = response.bytes().await.map_err(transport_error)?;
+            let Value::Array(items) = decode_json_value(&bytes)? else {
+                return Err(ClientError::Decode("GET /subagent/history: expected message array".into()));
+            };
+            Ok((items, truncated))
+        }).await.map_err(|_| ClientError::Transport("GET /subagent/history timed out".into()))?
     }
 
     pub async fn get_subagent_history(
@@ -1060,8 +947,8 @@ impl DaemonClient {
         offset: Option<u64>,
         limit: Option<u64>,
     ) -> Result<SubagentHistoryResponse, ClientError> {
-        let raw = self.get_subagent_history_raw(handle, offset, limit).await?;
-        Ok(crate::reducer::project_subagent_history(handle, &raw))
+        let (raw, truncated) = self.get_subagent_history_raw(handle, offset, limit).await?;
+        Ok(crate::reducer::project_subagent_page(handle, &raw, offset.unwrap_or_default(), truncated))
     }
 
     pub async fn search_files(
@@ -1141,38 +1028,16 @@ impl DaemonClient {
             .map(|path| vec![("path".to_string(), path.clone())])
             .unwrap_or_default();
         let value = self.get_value("/vfs", &pairs).await?;
-        let response_path = value
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or(normalized)
-            .unwrap_or_default();
-        let entries = value
-            .get("entries")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let name = item.get("name").and_then(Value::as_str)?.to_string();
-                        let is_dir = item
-                            .get("is_dir")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let entry_path = if response_path.is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{}/{}", response_path.trim_end_matches('/'), name)
-                        };
-                        Some(VfsDirectoryEntry {
-                            name,
-                            path: entry_path,
-                            is_dir,
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let index: pt_wire::VfsIndexResponse = decode_payload("GET /vfs", &value)?;
+        let response_path = index.path.unwrap_or_default();
+        if response_path != normalized.unwrap_or_default() {
+            return Err(ClientError::Decode("GET /vfs: unexpected directory path".into()));
+        }
+        let entries = index.entries.into_iter().map(|entry| {
+            let name = entry.name;
+            let path = if response_path.is_empty() { name.clone() } else { format!("{response_path}/{name}") };
+            VfsDirectoryEntry { name, path, is_dir: entry.is_dir }
+        }).collect();
         Ok(ReadVfsResponse {
             path: response_path,
             kind: VfsNodeKind::Directory,
@@ -1185,16 +1050,10 @@ impl DaemonClient {
         let normalized = normalize_vfs_path(path);
         let pairs = vec![("path".to_string(), normalized.clone())];
         let value = self.get_value("/vfs/content", &pairs).await?;
-        let response_path = value
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or(normalized);
-        let content = value
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let pt_wire::VfsContentResponse { path: response_path, content } = decode_payload("GET /vfs/content", &value)?;
+        if response_path != normalized {
+            return Err(ClientError::Decode("GET /vfs/content: unexpected file path".into()));
+        }
         Ok(ReadVfsResponse {
             path: response_path,
             kind: VfsNodeKind::File,
@@ -1254,21 +1113,18 @@ impl DaemonClient {
         }
         let path = format!("/attachments/{}", encode_segment(artifact_id));
         let value = self.get_value(&path, &pairs).await?;
-        let response_offset = value.get("offset").and_then(Value::as_u64).unwrap_or(0);
-        let total_bytes = value
-            .get("total_length")
-            .and_then(Value::as_u64)
-            .or_else(|| value.get("total_bytes").and_then(Value::as_u64));
-        let media_type = value
-            .get("media_type")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let data_base64 = value
-            .get("data_base64")
-            .and_then(Value::as_str)
-            .or_else(|| value.get("data").and_then(Value::as_str))
-            .unwrap_or_default()
-            .to_string();
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let chunk: pt_wire::PublicAttachmentChunkV1 = decode_payload("GET /attachments", &value)?;
+        if chunk.artifact_id != artifact_id || chunk.media_type.trim().is_empty() {
+            return Err(ClientError::Decode("GET /attachments: unexpected artifact ID or missing media type".into()));
+        }
+        let bytes = STANDARD.decode(&chunk.data_base64)
+            .map_err(|_| ClientError::Decode("GET /attachments: invalid data_base64".into()))?;
+        checked_page_end(offset.unwrap_or_default(), chunk.offset, bytes.len(), chunk.total_length)?;
+        let response_offset = chunk.offset;
+        let total_bytes = Some(chunk.total_length);
+        let media_type = Some(chunk.media_type);
+        let data_base64 = chunk.data_base64;
         Ok(ReadAttachmentResponse {
             artifact_id: artifact_id.to_string(),
             offset: response_offset,
@@ -2304,26 +2160,17 @@ mod tests {
         }
     }
 
+    fn job_fixture(handle: &str, status: &str) -> Value {
+        json!({"handle":handle,"status":{"status":status,"exit_code":0},"kind":"shell",
+            "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","tool_name":"shell_exec"})
+    }
+
     #[test]
     fn decode_jobs_list_accepts_valid_entries() {
         let jobs = decode_jobs_list(&[
-            json!({
-                "handle": "job-1",
-                "tool_name": "shell_exec",
-                "kind": "shell",
-                "status": "running",
-                "command_line": "cargo test"
-            }),
-            json!({
-                "handle": "job-2",
-                "kind": "service",
-                "status": { "status": "starting" }
-            }),
-            json!({
-                "handle": "job-3",
-                "kind": "shell",
-                "status": { "state": "completed" }
-            }),
+            job_fixture("job-1", "running"),
+            job_fixture("job-2", "starting"),
+            job_fixture("job-3", "completed"),
         ])
         .expect("valid jobs should decode");
         assert_eq!(jobs.len(), 3);
@@ -2339,7 +2186,7 @@ mod tests {
             (vec![json!("not-an-object")], "GET /jobs[0]"),
             (
                 vec![
-                    json!({ "handle": "ok-1", "status": "running" }),
+                    job_fixture("ok-1", "running"),
                     json!({ "status": "running" }),
                 ],
                 "GET /jobs[1]",
@@ -2386,7 +2233,11 @@ mod tests {
                         "extra_status": true
                     },
                     "kind": "shell",
+                    "created_at":"2026-01-01T00:00:00Z",
+                    "updated_at":"2026-01-01T00:00:00Z",
+                    "tool_name":"shell_exec",
                     "parent": {
+                        "type": "subagent",
                         "handle": "parent-1",
                         "extra_parent": "abc"
                     },
@@ -2411,5 +2262,95 @@ mod tests {
         assert!(diag.unhandled_field_paths.contains(&"jobs[0].priority".to_string()));
         assert!(diag.unhandled_field_paths.contains(&"jobs[0].status.extra_status".to_string()));
         assert!(diag.unhandled_field_paths.contains(&"jobs[0].parent.extra_parent".to_string()));
+    }
+
+    #[test]
+    fn m7_decode_jobs_fetched_accepts_full_0106_job_snapshot_without_unknowns() {
+        let payload = serde_json::to_vec(&json!({
+            "jobs": [
+                {
+                    "handle": "sub-job-1",
+                    "tool_name": "subagent_spawn",
+                    "kind": "subagent",
+                    "status": { "status": "running" },
+                    "created_at": "2026-12-24T00:00:00Z",
+                    "updated_at": "2026-12-24T00:00:05Z",
+                    "started_at": "2026-12-24T00:00:01Z",
+                    "ended_at": null,
+                    "first_turn_started_at": "2026-12-24T00:00:02Z",
+                    "last_activity_at": "2026-12-24T00:00:05Z",
+                    "first_chunk_pending": false,
+                    "stalled": false,
+                    "expiring": false,
+                    "model": "anthropic/claude-sonnet-4-5",
+                    "model_group": "coding",
+                    "model_selection": "anthropic/claude-sonnet-4-5(high)",
+                    "reasoning_effort": "high",
+                    "provider_attempt": 1,
+                    "subagent_handle": "worker:1",
+                    "subagent_type": "coder",
+                    "subagent_activity": "editing files",
+                    "subagent_progress": "- [x] read\n- [ ] edit",
+                    "subagent_progress_header": "- [ ] edit",
+                    "current_tool": {
+                        "tool_name": "file_edit_search_replace",
+                        "started_at": "2026-12-24T00:00:04Z",
+                        "brief": "crates/pt-client/src/client.rs"
+                    },
+                    "parent": {
+                        "type": "subagent",
+                        "handle": "worker:root"
+                    },
+                    "service_state": {
+                        "type": "restarting",
+                        "attempt": 1,
+                        "max": 3
+                    },
+                    "retry_wait": {
+                        "attempt": 1,
+                        "max_retries": 3,
+                        "delay_ms": 500,
+                        "error_type": "rate_limit",
+                        "error_summary": "429"
+                    },
+                    "output_channels": [
+                        {
+                            "channel": "stdout",
+                            "available": true,
+                            "bytes": 128,
+                            "path": "/tmp/out.log",
+                            "tail": "ok"
+                        },
+                        {
+                            "channel": "stderr",
+                            "available": true,
+                            "bytes": 0
+                        }
+                    ],
+                    "copy_url": "http://127.0.0.1:3000"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let fetched = decode_jobs_fetched(&payload).expect("full 0.10.6 JobSnapshot must decode");
+        assert_eq!(fetched.value.len(), 1);
+        assert_eq!(fetched.value[0].handle, "sub-job-1");
+        assert_eq!(fetched.value[0].parent_handle.as_deref(), Some("worker:root"));
+        assert!(
+            fetched.diagnostics.is_empty(),
+            "valid 0.10.6 JobSnapshot fields must produce zero diagnostics, got: {:?}",
+            fetched.diagnostics
+        );
+    }
+
+    #[test]
+    fn l1_checked_page_end_rejects_inconsistent_and_non_progressing_pages() {
+        assert_eq!(checked_page_end(0, 0, 10, 20).unwrap(), 10);
+        assert_eq!(checked_page_end(20, 20, 0, 20).unwrap(), 20);
+        assert!(checked_page_end(0, 5, 10, 20).is_err(), "offset mismatch");
+        assert!(checked_page_end(0, 0, 0, 20).is_err(), "non-progressing page");
+        assert!(checked_page_end(15, 15, 10, 20).is_err(), "end exceeds total");
+        assert!(checked_page_end(u64::MAX, u64::MAX, 1, u64::MAX).is_err(), "overflow");
     }
 }

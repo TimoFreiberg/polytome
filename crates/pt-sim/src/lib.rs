@@ -887,7 +887,7 @@ const DEFAULT_MAX_HISTORY_CHECKPOINTS: usize = 8;
 #[derive(Debug, Clone)]
 struct HistoryCheckpoint {
     id: String,
-    items: Vec<PublicHistoryItemV1>,
+    items: Arc<[PublicHistoryItemV1]>,
     expires_at: String,
     expires_at_unix: i64,
 }
@@ -958,7 +958,7 @@ struct SimState {
     live_seq: u64,
     emitted_events: Vec<Value>,
     facets_catalog: Vec<Value>,
-    models_catalog: Vec<Value>,
+    models_catalog: Vec<pt_wire::DaemonCatalogModelV1>,
     skills_catalog: Vec<Value>,
     subagents_catalog: Vec<Value>,
     tools_catalog: Vec<Value>,
@@ -2312,7 +2312,7 @@ impl SimDaemon {
             })]
         } else {
             config.models.clone()
-        };
+        }.into_iter().map(serde_json::from_value).collect::<Result<Vec<_>, _>>()?;
         let skills_catalog = if config.skills.is_empty() {
             vec![json!({
                 "name": "sample-skill",
@@ -3185,7 +3185,13 @@ async fn get_state(State(shared): State<Arc<SimShared>>) -> Response {
         active_backoff: None,
         active_cooldown: None,
         adventurous_handoff_active: false,
-        available_models: st.models_catalog.clone(),
+        available_models: st.models_catalog.iter().map(|model| pt_wire::AvailableModelEntry {
+            label: model.label.clone(),
+            name: model.name.clone(),
+            reasoning: model.reasoning_capability.clone().unwrap_or(pt_wire::WireModelReasoningCapability::NoReasoning {}),
+            recommend_autonomous_mode: None,
+            unknown_fields: BTreeMap::new(),
+        }).collect(),
         available_skills: st
             .skills_catalog
             .iter()
@@ -3665,7 +3671,7 @@ async fn get_history(
                 let id = format!("cp-{}", st.checkpoint_counter);
                 let exp_unix = now_unix + st.history_checkpoint_ttl_secs as i64;
                 let exp_rfc3339 = rfc3339_from_unix_secs(exp_unix);
-                let items = st.history.clone();
+                let items: Arc<[PublicHistoryItemV1]> = Arc::from(st.history.as_slice());
                 while st.history_checkpoints.len() >= st.max_history_checkpoints {
                     st.history_checkpoints.pop_front();
                 }
@@ -5259,7 +5265,6 @@ async fn delete_turn_input_newest(
     let full_payload = dequeued
         .as_ref()
         .and_then(|item| st.queue_full_payloads.remove(&item.queue_item_id));
-    let mut cursor = None;
     if let Some(item) = &dequeued {
         st.queue_revision += 1;
         let queue_revision = st.queue_revision.to_string();
@@ -5274,7 +5279,7 @@ async fn delete_turn_input_newest(
                 },
             )),
         );
-        cursor = Some(emit_sync_locked(
+        let _ = emit_sync_locked(
             &mut st,
             &shared.live_tx,
             json_record(&SyncRecordKindV1::QueueChanged(QueueChangedSyncRecord {
@@ -5282,13 +5287,30 @@ async fn delete_turn_input_newest(
                 size,
                 unknown_fields: BTreeMap::new(),
             })),
-        ));
+        );
     }
+    let remaining_items: Vec<Value> = st
+        .queue_items
+        .iter()
+        .map(|item| {
+            let payload = st.queue_full_payloads.get(&item.queue_item_id);
+            json!({
+                "id": item.queue_item_id,
+                "admission_prompt_id": payload
+                    .map(|p| p.admission_prompt_id.as_str())
+                    .unwrap_or(item.queue_item_id.as_str()),
+                "content": payload
+                    .map(|p| p.content.as_str())
+                    .unwrap_or(item.content_preview.as_str()),
+                "images": payload.map(|p| p.images.as_slice()).unwrap_or(&[]),
+            })
+        })
+        .collect();
     json_response(
         StatusCode::OK,
         &json!({
             "queue_revision": st.queue_revision,
-            "items": st.queue_items,
+            "items": remaining_items,
             "dequeued_item": dequeued.map(|item| {
                 let payload = full_payload.unwrap_or_else(|| SimQueuedPayload {
                     admission_prompt_id: item.queue_item_id.clone(),
@@ -5302,7 +5324,6 @@ async fn delete_turn_input_newest(
                     "images": payload.images,
                 })
             }),
-            "resulting_cursor": cursor,
         }),
     )
 }
@@ -5389,10 +5410,15 @@ async fn get_job_output(
     };
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(64 * 1024);
-    let bytes = text.as_bytes();
-    let start = (offset as usize).min(bytes.len());
-    let end = start.saturating_add(limit as usize).min(bytes.len());
-    let content = String::from_utf8_lossy(&bytes[start..end]).to_string();
+    let start = offset as usize;
+    if !text.is_char_boundary(start) || limit == 0 || !matches!(channel.as_str(), "stdout" | "stderr") {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_window", "invalid channel or byte range");
+    }
+    let end = text.floor_char_boundary(start.saturating_add(limit as usize));
+    if end == start && start < text.len() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_window", "limit cannot fit one character");
+    }
+    let content = &text[start..end];
     json_response(
         StatusCode::OK,
         &json!({
@@ -5400,7 +5426,7 @@ async fn get_job_output(
             "channel": channel,
             "offset": offset,
             "limit": limit,
-            "total": bytes.len(),
+            "total": text.len(),
             "content": content,
         }),
     )
@@ -5423,7 +5449,7 @@ async fn get_job_result(
         &json!({
             "handle": job.handle,
             "status": job.status,
-            "content": job.result,
+            "content": {"text": job.result},
             "is_error": job.is_error,
         }),
     )
@@ -5476,10 +5502,25 @@ async fn get_subagent_history(
         );
     };
     let offset = query.offset.unwrap_or(0) as usize;
-    let limit = query.limit.unwrap_or(100) as usize;
-    let start = offset.min(messages.len());
-    let end = start.saturating_add(limit).min(messages.len());
-    json_response(StatusCode::OK, &messages[start..end])
+    if offset > messages.len() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_window", "offset exceeds history");
+    }
+    let mut end = offset.saturating_add(query.limit.unwrap_or(st.history_page_item_limit as u64) as usize).min(messages.len());
+    if query.limit.is_none() {
+        let mut size = 0;
+        for (index, item) in messages[offset..end].iter().enumerate() {
+            size += item.to_string().len();
+            if index > 0 && size > st.history_page_byte_limit {
+                end = offset + index;
+                break;
+            }
+        }
+    }
+    let mut response = json_response(StatusCode::OK, &messages[offset..end]);
+    if query.limit.is_none() && end < messages.len() {
+        response.headers_mut().insert("x-polytoken-history-truncated", "true".parse().unwrap());
+    }
+    response
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5490,14 +5531,46 @@ struct FilesQuery {
     limit: Option<u64>,
 }
 
+fn is_vcs_dir_name(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".git" | ".hg" | ".svn" | ".jj" | ".sl")
+    )
+}
+
 fn has_vcs_component(rel: &Path) -> bool {
     rel.components().any(|component| {
         matches!(
             component,
-            std::path::Component::Normal(name)
-                if name == std::ffi::OsStr::new(".git") || name == std::ffi::OsStr::new(".jj")
+            std::path::Component::Normal(name) if is_vcs_dir_name(name)
         )
     })
+}
+
+fn is_recognized_browse_prefix(path: &str) -> bool {
+    path.starts_with("..")
+        || path.starts_with('/')
+        || path.starts_with('~')
+        || path.starts_with('.')
+}
+
+fn file_query_rank(entry: &str, needle_lower: &str) -> Option<u8> {
+    let trimmed = entry.trim_end_matches('/');
+    let lower = trimmed.to_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if basename == needle_lower {
+        return Some(0);
+    }
+    if basename.starts_with(needle_lower) {
+        return Some(1);
+    }
+    if lower.split('/').any(|segment| segment.starts_with(needle_lower)) {
+        return Some(2);
+    }
+    if lower.contains(needle_lower) {
+        return Some(3);
+    }
+    None
 }
 
 async fn get_files(
@@ -5516,44 +5589,98 @@ async fn get_files(
             "project path does not exist",
         );
     };
-    let root = match &query.path {
-        Some(path) if !path.is_empty() => canon_project_root.join(path),
-        _ => canon_project_root.clone(),
+    let browse_path = query.path.as_deref().filter(|p| !p.is_empty());
+    let (canon_root, shallow_browse) = if let Some(path) = browse_path {
+        if !is_recognized_browse_prefix(path) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "path must start with '..', '/', '~', or '.'",
+            );
+        }
+        let resolved = if let Some(rest) = path.strip_prefix('~') {
+            let home = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| canon_project_root.clone());
+            if rest.is_empty() {
+                home
+            } else {
+                home.join(rest.trim_start_matches('/'))
+            }
+        } else if path.starts_with('/') {
+            std::path::PathBuf::from(path)
+        } else {
+            canon_project_root.join(path)
+        };
+        let Ok(canon_root) = std::fs::canonicalize(&resolved) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "browse path does not exist",
+            );
+        };
+        if has_vcs_component(&canon_root) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "path targets VCS internals",
+            );
+        }
+        if let Ok(rel_root) = canon_root.strip_prefix(&canon_project_root) {
+            if has_vcs_component(rel_root) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "path targets VCS internals",
+                );
+            }
+        }
+        (canon_root, true)
+    } else {
+        (canon_project_root.clone(), false)
     };
-    let Ok(canon_root) = std::fs::canonicalize(&root) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "project path does not exist",
-        );
-    };
-    let Ok(rel_root) = canon_root.strip_prefix(&canon_project_root) else {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "path escapes project root",
-        );
-    };
-    if has_vcs_component(rel_root) {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "path targets VCS internals",
-        );
-    }
-    let mut files = collect_files(&canon_project_root, &canon_root, include_ignored, 6);
-    files.sort();
-    if let Some(filter) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let needle = filter.to_lowercase();
-        files.retain(|entry| entry.to_lowercase().contains(&needle));
-    }
+
+    let max_depth = if shallow_browse { 1 } else { 6 };
+    let (mut files, walk_truncated, visited_entries) =
+        collect_files(&canon_project_root, &canon_root, include_ignored, max_depth, shallow_browse);
+
     let limit = query.limit.unwrap_or(200) as usize;
-    files.truncate(limit);
+    let mut truncated = walk_truncated;
+    if !shallow_browse {
+        if let Some(filter) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let needle = filter.to_lowercase();
+            let mut ranked: Vec<(u8, String)> = files
+                .into_iter()
+                .filter_map(|entry| file_query_rank(&entry, &needle).map(|tier| (tier, entry)))
+                .collect();
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if ranked.len() > limit {
+                truncated = true;
+                ranked.truncate(limit);
+            }
+            files = ranked.into_iter().map(|(_, entry)| entry).collect();
+        } else {
+            files.sort();
+            if files.len() > limit {
+                truncated = true;
+                files.truncate(limit);
+            }
+        }
+    } else {
+        files.sort();
+        if files.len() > limit {
+            truncated = true;
+            files.truncate(limit);
+        }
+    }
+
     json_response(
         StatusCode::OK,
         &json!({
             "files": files,
             "building": false,
+            "truncated": truncated,
+            "visited_entries": visited_entries,
         }),
     )
 }
@@ -5563,9 +5690,11 @@ fn collect_files(
     canon_root: &Path,
     include_ignored: bool,
     max_depth: usize,
-) -> Vec<String> {
+    shallow_browse: bool,
+) -> (Vec<String>, bool, u64) {
     let mut out = Vec::new();
     let mut visited = 0usize;
+    let mut truncated = false;
     const MAX_VISITED: usize = 2500;
 
     let mut builder = ignore::WalkBuilder::new(canon_root);
@@ -5581,8 +5710,7 @@ fn collect_files(
         .max_depth(Some(max_depth))
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|entry| {
-            entry.depth() == 0
-                || !matches!(entry.file_name().to_str(), Some(".git" | ".jj"))
+            entry.depth() == 0 || !is_vcs_dir_name(entry.file_name())
         });
 
     for entry in builder.build().flatten() {
@@ -5591,6 +5719,7 @@ fn collect_files(
         }
         visited += 1;
         if visited > MAX_VISITED {
+            truncated = true;
             break;
         }
         let path = entry.path();
@@ -5598,10 +5727,14 @@ fn collect_files(
             let Ok(target) = std::fs::canonicalize(path) else {
                 continue;
             };
-            let Ok(rel_target) = target.strip_prefix(canon_project_root) else {
-                continue;
-            };
-            if has_vcs_component(rel_target) {
+            if !shallow_browse {
+                let Ok(rel_target) = target.strip_prefix(canon_project_root) else {
+                    continue;
+                };
+                if has_vcs_component(rel_target) {
+                    continue;
+                }
+            } else if has_vcs_component(&target) {
                 continue;
             }
             target.is_dir()
@@ -5618,7 +5751,7 @@ fn collect_files(
             out.push(rel_str);
         }
     }
-    out
+    (out, truncated, visited.min(MAX_VISITED) as u64)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -6250,6 +6383,13 @@ fn job_snapshot_value(job: &SimJob) -> Value {
         "created_at": job.created_at,
         "updated_at": job.updated_at,
         "command_line": job.command_line,
+        "output_channels": [
+            {"channel":"stdout","available":true,"bytes":job.stdout.len()},
+            {"channel":"stderr","available":true,"bytes":job.stderr.len()}
+        ],
+        "ended_at": matches!(job_status_string(&job.status), "completed" | "cancelled" | "failed").then_some(&job.updated_at),
+        "stalled": false,
+        "expiring": false,
     })
 }
 
@@ -7343,7 +7483,7 @@ mod tests {
             StatusCode::OK
         );
 
-        controller.set_subagent_history("sub-1", vec![json!({"role": "assistant"})]);
+        controller.set_subagent_history("sub-1", vec![json!({"type": "assistant", "prompt_id": Uuid::new_v4(), "blocks":[{"type":"text","text":"done"}]})]);
         let subagent_history: Value = auth_get(&client, &handle, "/subagent/sub-1/history")
             .send()
             .await
@@ -8280,7 +8420,7 @@ mod tests {
                 .send()
                 .await
                 .expect("fresh");
-            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(resp.status().is_success(), "unexpected prompt status {}", resp.status());
         }
         let evicted_resp = auth_get(&client, &handle, &format!("/history?checkpoint={next_token}"))
             .send()
@@ -8312,5 +8452,182 @@ mod tests {
         assert_eq!(proj_body["code"], "invalid_history_window");
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn m22_m23_l1_sim_parity_files_ranking_browse_dequeue_and_utf8_output() {
+        let base = std::env::temp_dir().join(format!("pt-sim-m22-{}", Uuid::new_v4()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("src/foo")).unwrap();
+        std::fs::create_dir_all(repo.join("a")).unwrap();
+        std::fs::create_dir_all(repo.join(".hg")).unwrap();
+        std::fs::create_dir_all(repo.join(".svn")).unwrap();
+        std::fs::create_dir_all(repo.join(".sl")).unwrap();
+        std::fs::write(repo.join("src/foo.rs"), "// exact").unwrap();
+        std::fs::write(repo.join("src/foo_bar.rs"), "// prefix").unwrap();
+        std::fs::write(repo.join("src/foo/baz.rs"), "// segment").unwrap();
+        std::fs::write(repo.join("a/myfoo.rs"), "// substring").unwrap();
+        std::fs::write(repo.join(".hg/dirstate"), "vcs").unwrap();
+        std::fs::write(repo.join(".svn/entries"), "vcs").unwrap();
+        std::fs::write(repo.join(".sl/store"), "vcs").unwrap();
+
+        let handle = SimDaemon::start(
+            SimConfig::new().with_project_path(repo.to_string_lossy().to_string()),
+        )
+        .await
+        .expect("start sim");
+        let client = reqwest::Client::new();
+
+        // M22: ranked matching (basename-exact > basename-prefix > segment-prefix > substring)
+        let ranked: Value = auth_get(&client, &handle, "/files?query=foo.rs")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let files: Vec<&str> = ranked["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(files, vec!["src/foo.rs", "a/myfoo.rs"]);
+        assert_eq!(ranked["building"], json!(false));
+        assert_eq!(ranked["truncated"], json!(false));
+
+        let ranked_foo: Value = auth_get(&client, &handle, "/files?query=foo&limit=2")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let foo_files: Vec<&str> = ranked_foo["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(foo_files[0], "src/foo/");
+        assert_eq!(ranked_foo["truncated"], json!(true));
+
+        // M22: shallow browse for recognized prefix `./src` returns bare child names; unrecognized `src` returns 400.
+        let browse: Value = auth_get(&client, &handle, "/files?path=./src")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let browse_files: Vec<&str> = browse["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(browse_files, vec!["foo.rs", "foo/", "foo_bar.rs"]);
+
+        let bad_path = auth_get(&client, &handle, "/files?path=src")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_path.status(), StatusCode::BAD_REQUEST);
+
+        // M22: VCS metadata dirs excluded even with include_ignored=true and rejected directly.
+        let all: Value = auth_get(&client, &handle, "/files?include_ignored=true")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let all_files: Vec<&str> = all["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!all_files.iter().any(|p| {
+            p.starts_with(".hg") || p.starts_with(".svn") || p.starts_with(".sl")
+        }));
+        for vcs in [".hg", ".svn", ".sl"] {
+            let resp = auth_get(&client, &handle, &format!("/files?path={vcs}&include_ignored=true"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "must reject {vcs}");
+        }
+
+        // M23: dequeue returns full PendingTurnInputSnapshot (items from queue_full_payloads, no resulting_cursor).
+        handle.controller().enqueue_scripted_turn(
+            ScriptedTurn::new().with_text("hold").leave_open(),
+        );
+        let long_one = format!("full payload one {}", "x".repeat(200));
+        let long_two = format!("full payload two {}", "y".repeat(200));
+        for content in ["trigger active turn", long_one.as_str(), long_two.as_str()] {
+            let resp = client
+                .post(format!("{}/prompt", handle.base_url()))
+                .bearer_auth(handle.token())
+                .json(&json!({ "content": content }))
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "unexpected prompt status {}", resp.status());
+        }
+        let deq: Value = client
+            .delete(format!("{}/turn/input/newest", handle.base_url()))
+            .bearer_auth(handle.token())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(deq.get("resulting_cursor").is_none(), "M23: must not include resulting_cursor");
+        assert_eq!(deq["dequeued_item"]["content"], long_two);
+        let remaining = deq["items"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["content"], long_one);
+        assert!(remaining[0].get("id").and_then(Value::as_str).is_some());
+        assert!(remaining[0].get("admission_prompt_id").and_then(Value::as_str).is_some());
+
+        // L1: job output slices multi-byte UTF-8 on valid boundaries and rejects mid-char offset or too-small limit.
+        handle.controller().add_job("job-utf8", "shell", "completed", "a😀b"); // 'a'(1) + '😀'(4) + 'b'(1) = 6 bytes
+
+        let p1: Value = auth_get(&client, &handle, "/job/job-utf8/output?channel=stdout&offset=0&limit=3")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(p1["content"], "a");
+        assert_eq!(p1["total"], 6);
+
+        let bad_mid = auth_get(&client, &handle, "/job/job-utf8/output?channel=stdout&offset=2&limit=4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_mid.status(), StatusCode::BAD_REQUEST);
+
+        let bad_tiny = auth_get(&client, &handle, "/job/job-utf8/output?channel=stdout&offset=1&limit=2")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_tiny.status(), StatusCode::BAD_REQUEST);
+
+        let p2: Value = auth_get(&client, &handle, "/job/job-utf8/output?channel=stdout&offset=1&limit=4")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(p2["content"], "😀");
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -128,28 +128,31 @@ fn models() -> Vec<Value> {
             "name": MODEL,
             "label": "Claude Sonnet 4.5",
             "provider": "anthropic",
-            "family": "sonnet",
             "api_type": "chat",
-            "reasoning_efforts": ["low", "medium", "high"],
-            "default_reasoning": "medium"
+            "reasoning_capability": {
+                "type": "effort", "effort_set": "sim", "levels": ["low", "medium", "high"],
+                "default_level": "medium", "can_disable": true
+            }
         }),
         json!({
             "name": "openai/gpt-5.1",
             "label": "GPT-5.1",
             "provider": "openai",
-            "family": "gpt",
             "api_type": "chat",
-            "reasoning_efforts": ["minimal", "medium", "high"],
-            "default_reasoning": "medium"
+            "reasoning_capability": {
+                "type": "effort", "effort_set": "sim", "levels": ["minimal", "medium", "high"],
+                "default_level": "medium", "can_disable": true
+            }
         }),
         json!({
             "name": "deepseek/deepseek-v4-flash",
             "label": "DeepSeek V4 Flash",
             "provider": "deepseek",
-            "family": "flash",
             "api_type": "chat",
-            "reasoning_efforts": ["low", "high"],
-            "default_reasoning": "low"
+            "reasoning_capability": {
+                "type": "effort", "effort_set": "sim", "levels": ["low", "high"],
+                "default_level": "low", "can_disable": true
+            }
         }),
     ]
 }

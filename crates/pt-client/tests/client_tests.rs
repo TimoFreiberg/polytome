@@ -905,126 +905,95 @@ fn sync_event_envelope_and_multistep_thinking_turn_history_projection() {
     .expect_err("bare SyncRecordV1 must not silently decode as SyncEventEnvelope");
     assert_eq!(bare_err.reason, pt_wire::UnknownWireReason::DecodeError);
 
-    // 2. Multi-step turn in history without public `turn_outcome_v1` (matching Polytoken 0.10.3's
-    // `non_public` turn_outcome_v1) collapses to CompletedCollapsed, hides superseded Thinking,
-    // and merges contiguous cross-category tool calls across intervening Thinking blocks.
+    // 2. Multi-step turn in raw subagent Message history without `turn_outcome_v1` collapses to
+    // CompletedCollapsed, hides superseded Thinking, and merges contiguous cross-category tool
+    // calls across intervening Thinking blocks.
     let raw_items = vec![
         json!({
-            "raw_index": 1,
-            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "type": "user",
             "prompt_id": "p-multi",
             "emitted_at": "2026-12-14T13:52:40Z",
-            "attribution": { "provenance": "operator", "secret_coverage": "none" },
-            "body": {
-                "type": "user_message",
-                "content": { "text": "What shell does rex use?", "truncated": false }
-            }
+            "content": "What shell does rex use?"
         }),
         json!({
-            "raw_index": 2,
-            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "type": "assistant",
             "prompt_id": "p-multi",
             "emitted_at": "2026-12-14T13:52:42Z",
-            "attribution": { "provenance": "model", "secret_coverage": "none" },
-            "body": {
-                "type": "assistant_message",
-                "blocks": [
-                    {
-                        "type": "thinking",
-                        "text": { "text": "Let me run two shell checks first.", "truncated": false }
-                    },
-                    {
-                        "type": "tool_use",
-                        "id": "call-sh-1",
-                        "name": "shell_exec",
-                        "input": { "value": { "command": "rg DEFAULT_SHELL" }, "truncated": false }
-                    },
-                    {
-                        "type": "tool_use",
-                        "id": "call-sh-2",
-                        "name": "shell_exec",
-                        "input": { "value": { "command": "ls src" }, "truncated": false }
-                    }
-                ]
-            }
+            "blocks": [
+                {
+                    "type": "thinking",
+                    "signature": "sig-1",
+                    "text": "Let me run two shell checks first."
+                },
+                {
+                    "type": "tool_use",
+                    "id": "call-sh-1",
+                    "name": "shell_exec",
+                    "input": { "command": "rg DEFAULT_SHELL" }
+                },
+                {
+                    "type": "tool_use",
+                    "id": "call-sh-2",
+                    "name": "shell_exec",
+                    "input": { "command": "ls src" }
+                }
+            ]
         }),
         json!({
-            "raw_index": 3,
-            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "type": "assistant",
             "prompt_id": "p-multi",
             "emitted_at": "2026-12-14T13:52:44Z",
-            "attribution": { "provenance": "model", "secret_coverage": "none" },
-            "body": {
-                "type": "assistant_message",
-                "blocks": [
-                    {
-                        "type": "thinking",
-                        "text": { "text": "Intervening thinking block must not split contiguous tools.", "truncated": false }
-                    },
-                    {
-                        "type": "tool_use",
-                        "id": "call-read-1",
-                        "name": "file_read",
-                        "input": { "value": { "path": "src/shell.rs" }, "truncated": false }
-                    },
-                    {
-                        "type": "tool_use",
-                        "id": "call-edit-1",
-                        "name": "file_edit_search_replace",
-                        "input": {
-                            "value": {
-                                "path": "src/watcher_state.json",
-                                "old_string": "a",
-                                "new_string": "b\nc\nd"
-                            },
-                            "truncated": false
-                        }
+            "blocks": [
+                {
+                    "type": "thinking",
+                    "signature": "sig-2",
+                    "text": "Intervening thinking block must not split contiguous tools."
+                },
+                {
+                    "type": "tool_use",
+                    "id": "call-read-1",
+                    "name": "file_read",
+                    "input": { "path": "src/shell.rs" }
+                },
+                {
+                    "type": "tool_use",
+                    "id": "call-edit-1",
+                    "name": "file_edit_search_replace",
+                    "input": {
+                        "path": "src/watcher_state.json",
+                        "old_string": "a",
+                        "new_string": "b\nc\nd"
                     }
-                ]
-            }
+                }
+            ]
         }),
         json!({
-            "raw_index": 4,
-            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "type": "tool_result",
             "prompt_id": "p-multi",
             "emitted_at": "2026-12-14T13:52:45Z",
-            "attribution": { "provenance": "tool", "secret_coverage": "none" },
-            "body": {
-                "type": "tool_result",
-                "results": [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": "call-read-1",
-                        "is_error": false,
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": { "text": "pub const DEFAULT_SHELL: &str = \"zsh\";", "truncated": false }
-                            }
-                        ]
-                    }
-                ]
-            }
+            "results": [
+                {
+                    "tool_use_id": "call-read-1",
+                    "is_error": false,
+                    "content": { "text": "pub const DEFAULT_SHELL: &str = \"zsh\";" }
+                }
+            ]
         }),
         json!({
-            "raw_index": 5,
-            "lineage": "z2hKaeMQguQdUQZBYRBZoQ",
+            "type": "assistant",
             "prompt_id": "p-multi",
             "emitted_at": "2026-12-14T13:52:48Z",
-            "attribution": { "provenance": "model", "secret_coverage": "none" },
-            "body": {
-                "type": "assistant_message",
-                "blocks": [
-                    {
-                        "type": "thinking",
-                        "text": { "text": "Confirmed DEFAULT_SHELL is zsh.", "truncated": false }
-                    },
-                    {
-                        "type": "text",
-                        "text": { "text": "Rex defaults to `zsh`.", "truncated": false }
-                    }
-                ]
-            }
+            "blocks": [
+                {
+                    "type": "thinking",
+                    "signature": "sig-3",
+                    "text": "Confirmed DEFAULT_SHELL is zsh."
+                },
+                {
+                    "type": "text",
+                    "text": "Rex defaults to `zsh`."
+                }
+            ]
         }),
     ];
 
@@ -5200,6 +5169,178 @@ async fn fetch_history_from_reports_restarted_from_fresh_on_checkpoint_expiry() 
     let restarted_indices: Vec<u64> = restarted.items().map(|i| i.raw_index).collect();
     let page1_indices: Vec<u64> = page1.items().map(|i| i.raw_index).collect();
     assert_eq!(restarted_indices, page1_indices);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn h1_m10_m11_l1_http_parity_subagent_vfs_attachments_and_job_results() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. End-to-end H1 + L1 against pt-sim: raw Message subagent history with truncation header,
+    //    and multi-byte UTF-8 job output pagination.
+    let handle = start_sim("sess-parity-h1-l1").await;
+    handle.controller().set_history_page_item_limit(1);
+    handle.controller().set_subagent_history(
+        "sub-parity",
+        vec![
+            json!({
+                "type": "user",
+                "prompt_id": "p-1",
+                "emitted_at": "2026-12-24T10:00:00Z",
+                "content": "Check status"
+            }),
+            json!({
+                "type": "assistant",
+                "prompt_id": "p-1",
+                "emitted_at": "2026-12-24T10:00:01Z",
+                "blocks": [{ "type": "text", "text": "All green." }]
+            }),
+        ],
+    );
+    let client = client_for(&handle);
+    let truncated_page = client
+        .get_subagent_history("sub-parity", None, None)
+        .await
+        .expect("truncated subagent history");
+    assert!(truncated_page.truncated);
+    assert_eq!(truncated_page.offset, 0);
+    assert_eq!(truncated_page.message_count, 1);
+
+    let full_page = client
+        .get_subagent_history("sub-parity", Some(0), Some(10))
+        .await
+        .expect("explicit window subagent history");
+    assert!(!full_page.truncated);
+    assert_eq!(full_page.message_count, 2);
+
+    // 2. Mock HTTP responses for M10 (strict VFS/attachments) & M11 (image/blocks/is_error job result).
+    async fn serve_once(body: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    // M11: image job result preserves text_fallback, structured_result, and is_error.
+    let (url, task) = serve_once(
+        json!({
+            "handle": "j-img",
+            "status": { "status": "completed", "exit_code": 0 },
+            "is_error": true,
+            "content": {
+                "image": {
+                    "media_type": "image/png",
+                    "data": "iVBORw0KGgo=",
+                    "text_fallback": "[screenshot]"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    let mock = DaemonClient::new(url, ZeroizingToken::new("tok"));
+    let img_res = mock.get_job_result("j-img").await.expect("image job result");
+    task.await.unwrap();
+    assert!(img_res.is_error);
+    assert_eq!(img_res.output_text.as_deref(), Some("[screenshot]"));
+    assert!(img_res.structured_result.is_some());
+
+    // M11: blocks job result preserves text and structured blocks.
+    let (url, task) = serve_once(
+        json!({
+            "handle": "j-blk",
+            "status": { "status": "completed", "exit_code": 0 },
+            "is_error": false,
+            "content": {
+                "blocks": [
+                    { "type": "text", "text": "line 1" },
+                    { "type": "text", "text": "line 2" }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    let mock = DaemonClient::new(url, ZeroizingToken::new("tok"));
+    let blk_res = mock.get_job_result("j-blk").await.expect("blocks job result");
+    task.await.unwrap();
+    assert!(!blk_res.is_error);
+    assert_eq!(blk_res.output_text.as_deref(), Some("line 1\nline 2"));
+    assert!(blk_res.structured_result.is_some());
+
+    // M10: malformed VFS index (missing entries) must error instead of fabricating empty.
+    let (url, task) = serve_once(json!({ "path": "facets" }).to_string()).await;
+    let mock = DaemonClient::new(url, ZeroizingToken::new("tok"));
+    assert!(matches!(mock.get_vfs(Some("facets")).await, Err(ClientError::Decode(_))));
+    task.await.unwrap();
+
+    // M10: mismatched VFS content path must error.
+    let (url, task) = serve_once(json!({ "path": "other.md", "content": "hi" }).to_string()).await;
+    let mock = DaemonClient::new(url, ZeroizingToken::new("tok"));
+    assert!(matches!(mock.get_vfs_content("facets/plan.md").await, Err(ClientError::Decode(_))));
+    task.await.unwrap();
+
+    // M10: attachment chunk with mismatched artifact_id or non-progressing empty chunk must error.
+    let (url, task) = serve_once(
+        json!({
+            "artifact_id": "wrong-id",
+            "media_type": "image/png",
+            "offset": 0,
+            "total_length": 4,
+            "data_base64": "AAAA"
+        })
+        .to_string(),
+    )
+    .await;
+    let mock = DaemonClient::new(url, ZeroizingToken::new("tok"));
+    assert!(matches!(mock.get_attachment("att-1", Some(0)).await, Err(ClientError::Decode(_))));
+    task.await.unwrap();
+
+    let (url, task) = serve_once(
+        json!({
+            "artifact_id": "att-1",
+            "media_type": "image/png",
+            "offset": 0,
+            "total_length": 4,
+            "data_base64": ""
+        })
+        .to_string(),
+    )
+    .await;
+    let mock = DaemonClient::new(url, ZeroizingToken::new("tok"));
+    assert!(matches!(mock.get_attachment("att-1", Some(0)).await, Err(ClientError::Decode(_))));
+    task.await.unwrap();
+
+    // L1: non-progressing job output page must error.
+    let (url, task) = serve_once(
+        json!({
+            "handle": "j-1",
+            "channel": "stdout",
+            "offset": 0,
+            "limit": 65536,
+            "total": 100,
+            "content": ""
+        })
+        .to_string(),
+    )
+    .await;
+    let mock = DaemonClient::new(url, ZeroizingToken::new("tok"));
+    assert!(matches!(
+        mock.get_job_output("j-1", pt_bridge::JobOutputStream::Stdout, None).await,
+        Err(ClientError::Decode(_))
+    ));
+    task.await.unwrap();
 
     handle.shutdown().await;
 }

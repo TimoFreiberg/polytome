@@ -521,6 +521,8 @@ pub struct CatalogModelEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_disable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_options: Option<Value>,
 }
 
@@ -1830,6 +1832,10 @@ pub enum BridgeRequest {
     GetSubagentHistory {
         session_key: SessionKey,
         handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
     },
     SearchSessionFiles {
         session_key: SessionKey,
@@ -2556,6 +2562,8 @@ pub struct JobOutputResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobResultResponse {
+    #[serde(default)]
+    pub is_error: bool,
     pub handle: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2566,6 +2574,12 @@ pub struct JobResultResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentHistoryResponse {
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub message_count: u64,
     pub handle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

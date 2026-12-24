@@ -2,6 +2,8 @@
 
 pub mod compat;
 pub mod generated;
+mod http;
+pub use http::*;
 pub mod prompt_history;
 pub mod strict;
 pub mod types;

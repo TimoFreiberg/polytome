@@ -68,6 +68,52 @@ pub struct UnknownWireDiagnostic {
     pub raw_json: String,
 }
 
+// Diagnostics cross IPC. Keep shape and discriminators, never arbitrary strings,
+// even under newly introduced fields. Invalid JSON cannot be safely excerpted.
+fn wire_tag(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 96
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn diagnostic_excerpt(raw: &str) -> String {
+    fn scrub(value: &mut Value, depth: usize) {
+        match value {
+            Value::Object(map) if depth < 8 => {
+                for (key, child) in map {
+                    if key == "type" && child.as_str().is_some_and(wire_tag) {
+                        continue;
+                    }
+                    let name = key.to_ascii_lowercase();
+                    if ["env", "token", "secret", "auth", "password", "credential",
+                        "cookie", "key", "attachment", "data", "body", "image", "signature"]
+                        .iter().any(|part| name.contains(part)) {
+                        *child = Value::from("<redacted>");
+                    } else {
+                        scrub(child, depth + 1);
+                    }
+                }
+            }
+            Value::Array(items) if depth < 8 => {
+                items.truncate(8);
+                for item in items { scrub(item, depth + 1); }
+            }
+            Value::Bool(_) | Value::Null => {}
+            Value::Number(_) => *value = Value::from("<number>"),
+            _ => *value = Value::from("<redacted>"),
+        }
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
+        return r#"{"error":"invalid JSON"}"#.into();
+    };
+    scrub(&mut value, 0);
+    let mut excerpt = value.to_string();
+    if excerpt.len() > 4096 {
+        excerpt.truncate(excerpt.floor_char_boundary(4093));
+        excerpt.push('…');
+    }
+    excerpt
+}
+
 impl UnknownWireDiagnostic {
     pub fn unknown_variant(
         stream: WireStreamKind,
@@ -80,9 +126,9 @@ impl UnknownWireDiagnostic {
             emitted_at,
             stream,
             reason: UnknownWireReason::UnknownVariant,
-            wire_type,
+            wire_type: wire_type.filter(|tag| wire_tag(tag)),
             unhandled_field_paths: Vec::new(),
-            raw_json,
+            raw_json: diagnostic_excerpt(&raw_json),
         }
     }
 
@@ -100,9 +146,9 @@ impl UnknownWireDiagnostic {
             emitted_at,
             stream,
             reason: UnknownWireReason::UnhandledFields,
-            wire_type,
+            wire_type: wire_type.filter(|tag| wire_tag(tag)),
             unhandled_field_paths,
-            raw_json,
+            raw_json: diagnostic_excerpt(&raw_json),
         }
     }
 
@@ -117,9 +163,9 @@ impl UnknownWireDiagnostic {
             emitted_at,
             stream,
             reason: UnknownWireReason::DecodeError,
-            wire_type,
+            wire_type: wire_type.filter(|tag| wire_tag(tag)),
             unhandled_field_paths: Vec::new(),
-            raw_json,
+            raw_json: diagnostic_excerpt(&raw_json),
         }
     }
 }
@@ -264,7 +310,7 @@ pub trait WireStrict {
                 diag.emitted_at.clone_from(&effective_emitted_at);
             }
             if !raw_json.is_empty() {
-                diag.raw_json = raw_json.to_string();
+                diag.raw_json = diagnostic_excerpt(raw_json);
             }
             out.push(diag);
         }
@@ -372,4 +418,82 @@ where
     let diagnostics =
         value.collect_wire_diagnostics(stream, raw_json, guessed_emitted_at.as_deref());
     Ok(StrictDecoded { value, diagnostics })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h5_unknown_wire_diagnostics_redact_sensitive_state_and_preserve_structure() {
+        let sensitive_payload = serde_json::json!({
+            "type": "future_state_event",
+            "env": {
+                "ANTHROPIC_API_KEY": "sk-ant-secret-999",
+                "PATH": "/usr/local/bin"
+            },
+            "operation_token": "op-tok-secret-abc",
+            "credentials": { "bearer": "bearer-xyz" },
+            "attachment": { "body": "private-file-contents", "data_base64": "c2VjcmV0" },
+            "signature": "sig-private-123",
+            "nested_unknown": {
+                "flag": true,
+                "count": 42,
+                "label": "sensitive-user-prompt-text"
+            }
+        })
+        .to_string();
+
+        let unknown_diag = UnknownWireDiagnostic::unknown_variant(
+            WireStreamKind::DaemonEvent,
+            Some("future_state_event".to_string()),
+            Some("2026-12-24T00:00:00Z".to_string()),
+            sensitive_payload.clone(),
+        );
+        let unhandled_diag = UnknownWireDiagnostic::unhandled_fields(
+            WireStreamKind::HttpResponse,
+            Some("state".to_string()),
+            None,
+            vec!["nested_unknown".to_string(), "nested_unknown.flag".to_string()],
+            sensitive_payload.clone(),
+        );
+        let decode_diag = UnknownWireDiagnostic::decode_error(
+            WireStreamKind::Sync,
+            Some("bad_tag with spaces!".to_string()),
+            None,
+            "{not valid json sk-ant-secret-999".to_string(),
+        );
+
+        for diag in [&unknown_diag, &unhandled_diag, &decode_diag] {
+            for secret in [
+                "sk-ant-secret-999",
+                "ANTHROPIC_API_KEY",
+                "op-tok-secret-abc",
+                "bearer-xyz",
+                "private-file-contents",
+                "c2VjcmV0",
+                "sig-private-123",
+                "sensitive-user-prompt-text",
+            ] {
+                assert!(
+                    !diag.raw_json.contains(secret),
+                    "diagnostic leaked secret `{secret}`: {}",
+                    diag.raw_json
+                );
+            }
+        }
+
+        assert_eq!(unknown_diag.wire_type.as_deref(), Some("future_state_event"));
+        assert!(unknown_diag.raw_json.contains(r#""type":"future_state_event""#));
+        assert!(unknown_diag.raw_json.contains(r#""env":"<redacted>""#));
+        assert!(unknown_diag.raw_json.contains(r#""nested_unknown""#));
+        assert!(unknown_diag.raw_json.contains(r#""flag":true"#));
+        assert!(unknown_diag.raw_json.contains(r#""count":"<number>""#));
+        assert_eq!(
+            unhandled_diag.unhandled_field_paths,
+            vec!["nested_unknown", "nested_unknown.flag"]
+        );
+        assert_eq!(decode_diag.wire_type, None);
+        assert_eq!(decode_diag.raw_json, r#"{"error":"invalid JSON"}"#);
+    }
 }

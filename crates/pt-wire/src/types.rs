@@ -2257,7 +2257,7 @@ pub struct SessionStateSnapshot {
     #[serde(default)]
     pub adventurous_handoff_active: bool,
     #[serde(default)]
-    pub available_models: Vec<Value>,
+    pub available_models: Vec<crate::AvailableModelEntry>,
     #[serde(default)]
     pub available_skills: Vec<String>,
     #[serde(default)]
@@ -2289,7 +2289,7 @@ pub struct SessionStateSnapshot {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerStatusEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_groups: Option<Value>,
+    pub model_groups: Option<crate::ModelGroupCatalogV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_options: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2339,6 +2339,8 @@ pub struct SessionStateSnapshot {
 impl WireStrict for SessionStateSnapshot {
     fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
         collector.record_unknown_fields(prefix, &self.unknown_fields);
+        self.available_models.collect_issues(&join_field_path(prefix, "available_models"), collector);
+        self.model_groups.collect_issues(&join_field_path(prefix, "model_groups"), collector);
         self.todos
             .collect_issues(&join_field_path(prefix, "todos"), collector);
         self.flags
@@ -2381,7 +2383,7 @@ pub struct DaemonCatalogV1 {
     #[serde(default)]
     pub facets: Vec<Value>,
     #[serde(default)]
-    pub models: Vec<Value>,
+    pub models: Vec<crate::DaemonCatalogModelV1>,
     #[serde(default)]
     pub skills: Vec<Value>,
     #[serde(default)]
@@ -2398,6 +2400,7 @@ pub struct DaemonCatalogV1 {
 
 impl WireStrict for DaemonCatalogV1 {
     fn collect_issues(&self, prefix: &str, collector: &mut WireIssueCollector) {
+        self.models.collect_issues(&join_field_path(prefix, "models"), collector);
         collector.record_unknown_fields(prefix, &self.unknown_fields);
     }
 }

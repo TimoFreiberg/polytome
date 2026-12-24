@@ -7706,11 +7706,13 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
         BridgeRequest::GetSubagentHistory {
             session_key,
             handle,
+            offset,
+            limit,
         } => {
             let connection = connect_session(inner, &session_key).await?;
             let response = connection
                 .client
-                .get_subagent_history(&handle, None, None)
+                .get_subagent_history(&handle, offset, limit)
                 .await
                 .map_err(client_error_to_rpc)?;
             encode(response)
