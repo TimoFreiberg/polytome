@@ -34,6 +34,11 @@ async function setupSessionInfoMock(
   let failDiagnostics = false;
   let failMcp = false;
   let deferMcpCatalog = false;
+  let holdMcpControl = false;
+  const heldMcpControls: Array<{
+    req: Record<string, unknown>;
+    resolve: (data: unknown) => void;
+  }> = [];
   let sendEvent: ((ev: Record<string, unknown>) => void) | null = null;
 
   const makeCatalog = () => ({
@@ -179,6 +184,10 @@ async function setupSessionInfoMock(
           });
         case "mcp_control": {
           if (failMcp) return fail("Server unreachable");
+          if (holdMcpControl) {
+            heldMcpControls.push({ req, resolve: reply });
+            return;
+          }
           const name = String(req.server_name ?? "");
           const action = String(req.action ?? "");
           currentMcpServers = currentMcpServers.map((s) => {
@@ -228,6 +237,8 @@ async function setupSessionInfoMock(
     },
     failMcpActions: () => { failMcp = true; },
     setDeferMcpCatalog: (defer: boolean) => { deferMcpCatalog = defer; },
+    setHoldMcpControl: (hold: boolean) => { holdMcpControl = hold; },
+    heldMcpControls,
     pushCatalog: () => {
       sendEvent?.({
         type: "session_catalog_updated",
@@ -539,4 +550,41 @@ test("MCP feedback survives delayed catalog catch-up and clears if server later 
   ]);
   await expect(github).toContainText("connected");
   await expect(github.getByRole("status")).toBeEmpty();
+});
+
+test("R78 #3: late MCP disable response after disabled then external re-enable does not resurrect stale feedback", async ({
+  page,
+}) => {
+  const mock = await setupSessionInfoMock(page, {
+    mcpServers: [{ name: "github", state: "connected", enabled: true }],
+  });
+  mock.setHoldMcpControl(true);
+  await page.locator("[data-session-title-actions]").click();
+  await page.locator("[data-ctx-session-info]").click();
+  const github = page.locator('[data-si-mcp-server="github"]');
+
+  await github.getByRole("button", { name: "Disable" }).click();
+  await expect.poll(() => mock.heldMcpControls.length).toBe(1);
+
+  // While the disable RPC is still in flight, catalog transitions connected -> disabled -> connected.
+  mock.updateMcpServers([
+    { name: "github", state: "disabled", enabled: false },
+  ]);
+  await expect(github).toContainText("disabled");
+
+  mock.updateMcpServers([
+    { name: "github", state: "connected", enabled: true },
+  ]);
+  await expect(github).toContainText("connected");
+
+  // Late disabled RPC response arrives; must NOT resurrect "github: disabled" alongside "connected".
+  mock.heldMcpControls[0].resolve({
+    server_name: "github",
+    state: "disabled",
+    enabled: false,
+  });
+
+  await expect(github).toContainText("connected");
+  await expect(github.getByRole("status")).toBeEmpty();
+  await expect(github.locator("details")).toHaveCount(0);
 });

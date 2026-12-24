@@ -131,7 +131,83 @@ export function SessionPane(p: {
   }
   const [resuming, setResuming] = createSignal(false),
     [resumeError, setResumeError] = createSignal(""),
-    [dropOverlay, setDropOverlay] = createSignal(false);
+    [dropOverlay, setDropOverlay] = createSignal(false),
+    [loadingOlderHistory, setLoadingOlderHistory] = createSignal(false),
+    [olderHistoryBarEl, setOlderHistoryBarEl] = createSignal<
+      HTMLDivElement | undefined
+    >();
+  let olderHistoryAutoTimer: number | undefined;
+
+  function clearOlderHistoryAutoTimer() {
+    if (olderHistoryAutoTimer !== undefined) {
+      window.clearTimeout(olderHistoryAutoTimer);
+      olderHistoryAutoTimer = undefined;
+    }
+  }
+
+  async function triggerLoadOlderHistory() {
+    clearOlderHistoryAutoTimer();
+    const view = c.view(session_key);
+    if (!view?.has_older_history || !view.oldest_history_token) return;
+    if (loadingOlderHistory()) return;
+    setLoadingOlderHistory(true);
+    window.dispatchEvent(
+      new CustomEvent("pt-prepare-history-prepend", {
+        detail: { session_key },
+      }),
+    );
+    try {
+      await c.loadOlderHistory(session_key);
+    } finally {
+      if (!sessionDisposed) setLoadingOlderHistory(false);
+    }
+  }
+
+  createEffect(() => {
+    const barEl = olderHistoryBarEl();
+    const stage = chatStageEl();
+    if (!barEl) return;
+    const threadEl =
+      barEl.closest<HTMLElement>(".thread") ??
+      stage?.querySelector<HTMLElement>(".thread") ??
+      null;
+    if (!threadEl) return;
+    const onScroll = () => {
+      if (threadEl.scrollTop >= 120) {
+        clearOlderHistoryAutoTimer();
+        return;
+      }
+      const view = c.view(session_key);
+      if (
+        !view?.has_older_history ||
+        !view.oldest_history_token ||
+        loadingOlderHistory() ||
+        c.olderHistoryError?.(session_key)
+      ) {
+        return;
+      }
+      if (olderHistoryAutoTimer !== undefined) return;
+      olderHistoryAutoTimer = window.setTimeout(() => {
+        olderHistoryAutoTimer = undefined;
+        if (sessionDisposed || threadEl.scrollTop >= 120) return;
+        const latest = c.view(session_key);
+        if (
+          !latest?.has_older_history ||
+          !latest.oldest_history_token ||
+          loadingOlderHistory() ||
+          c.olderHistoryError?.(session_key)
+        ) {
+          return;
+        }
+        void triggerLoadOlderHistory();
+      }, 120);
+    };
+    threadEl.addEventListener("scroll", onScroll, { passive: true });
+    onCleanup(() => {
+      clearOlderHistoryAutoTimer();
+      threadEl.removeEventListener("scroll", onScroll);
+    });
+  });
   const hasSubagent = createMemo(() => {
     const jobs = c.view(session_key)?.attached.jobs ?? [];
     return jobs.some((j) => j.job_kind === "subagent");
@@ -785,18 +861,36 @@ export function SessionPane(p: {
                 <Show
                   when={v().has_older_history && v().oldest_history_token}
                 >
-                  <div class="row" style={{ gap: "8px", "align-items": "center" }}>
+                  <div
+                    class="row load-older-bar"
+                    data-load-older-bar
+                    ref={(el) => {
+                      setOlderHistoryBarEl(el);
+                      onCleanup(() => setOlderHistoryBarEl(undefined));
+                    }}
+                    style={{
+                      display: "flex",
+                      "justify-content": "center",
+                      "align-items": "center",
+                      gap: "8px",
+                      padding: "8px 0 12px",
+                    }}
+                  >
                     <button
                       type="button"
-                      onClick={() => {
-                        window.dispatchEvent(
-                          new CustomEvent("pt-prepare-history-prepend", {
-                            detail: { session_key },
-                          }),
-                        );
-                        void c.loadOlderHistory(session_key);
+                      aria-busy={loadingOlderHistory() ? "true" : undefined}
+                      style={{
+                        display: "inline-flex",
+                        "align-items": "center",
+                        gap: "6px",
+                        "font-size": "12px",
+                        padding: "5px 12px",
                       }}
+                      onClick={() => void triggerLoadOlderHistory()}
                     >
+                      <Show when={loadingOlderHistory()}>
+                        <LoaderCircle class="spin" size={12} aria-hidden="true" />
+                      </Show>
                       Load older history
                     </button>
                     <Show when={c.olderHistoryError?.(session_key)}>
@@ -812,14 +906,11 @@ export function SessionPane(p: {
                           <button
                             type="button"
                             data-retry-older-history
-                            onClick={() => {
-                              window.dispatchEvent(
-                                new CustomEvent("pt-prepare-history-prepend", {
-                                  detail: { session_key },
-                                }),
-                              );
-                              void c.loadOlderHistory(session_key);
+                            style={{
+                              "font-size": "12px",
+                              padding: "5px 10px",
                             }}
+                            onClick={() => void triggerLoadOlderHistory()}
                           >
                             Retry
                           </button>

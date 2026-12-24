@@ -2585,4 +2585,128 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
       ),
     ).toBe(true);
   });
+
+  it("R77 #10: authoritative reconciliation clears the durable withdrawal journal so restart hydration does not resurrect stale drafts", async () => {
+    const session = "local:r77-reconcile";
+    const disk: Record<string, unknown> = {};
+    const writeStore = vi.fn(async (key: string, value: unknown | null) => {
+      if (value === null) delete disk[key];
+      else disk[key] = value;
+    });
+    setCanonicalDraftWriter(async (_ns, key, value) => writeStore(key, value));
+
+    const rich = { parts: ["queued prompt body"], images: [] };
+    saveQueuedItemPayload(session, "q1", rich, writeStore);
+    const txId = await prepareQueueWithdrawal(
+      session,
+      "q1",
+      [{ id: "q1", preview: "queued prompt body" }],
+      writeStore,
+    );
+    const journalKey = `__queue_withdrawal__:${JSON.stringify([session, "q1"])}`;
+    expect(disk[journalKey]).toMatchObject({
+      transaction_id: txId,
+      session,
+      target: "q1",
+    });
+
+    const preTick = getRecallAmbiguityTick();
+    const ambToken = protectRecallQueueItems(session, ["q1"]);
+    markRecallProtectionAmbiguous(session, ambToken, {
+      queueRevision: 5,
+      withdrawalTransactions: { q1: txId },
+      writeStore,
+    });
+    const postTick = getRecallAmbiguityTick();
+
+    // Stale snapshot must keep both protection and durable withdrawal journal.
+    reconcileAmbiguousRecallQueueItems(session, ["q1"], {
+      snapshotStartTick: preTick,
+      queueRevision: 5,
+    });
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getRecallProtectedQueueIds(session).has("q1")).toBe(true);
+    expect(disk[journalKey]).toBeDefined();
+
+    // Fresh authoritative snapshot confirming q1 remained queued clears both protection and journal.
+    reconcileAmbiguousRecallQueueItems(session, ["q1"], {
+      snapshotStartTick: postTick,
+      queueRevision: 5,
+    });
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getRecallProtectedQueueIds(session).has("q1")).toBe(false);
+    expect(disk[journalKey]).toBeUndefined();
+
+    // Restart hydration must not resurrect the obsolete queued draft.
+    resetDraftRegistryForTest();
+    const store = emptyStoreSnapshot({ prompt_drafts: { ...disk } });
+    await Promise.all(hydrateDraftRegistry(store, async () => {}));
+    expect(getPromptDraft(session)).toBeNull();
+  });
+
+  it("R77 #10: transaction identity guards stale reconciliation and later cancel/prune supersedes obsolete withdrawal journals", async () => {
+    const session = "local:r77-tx-guard";
+    const disk: Record<string, unknown> = {};
+    const writeStore = vi.fn(async (key: string, value: unknown | null) => {
+      if (value === null) delete disk[key];
+      else disk[key] = value;
+    });
+    setCanonicalDraftWriter(async (_ns, key, value) => writeStore(key, value));
+
+    const rich = { parts: ["queued body"], images: [] };
+    saveQueuedItemPayload(session, "q1", rich, writeStore);
+    const tx1 = await prepareQueueWithdrawal(
+      session,
+      "q1",
+      [{ id: "q1", preview: "queued body" }],
+      writeStore,
+    );
+    const journalKey = `__queue_withdrawal__:${JSON.stringify([session, "q1"])}`;
+
+    const ambToken1 = protectRecallQueueItems(session, ["q1"]);
+    markRecallProtectionAmbiguous(session, ambToken1, {
+      queueRevision: 5,
+      withdrawalTransactions: { q1: tx1 },
+      writeStore,
+    });
+    const postTick1 = getRecallAmbiguityTick();
+
+    // A newer withdrawal attempt overwrites the durable journal with tx2.
+    const tx2 = await prepareQueueWithdrawal(
+      session,
+      "q1",
+      [{ id: "q1", preview: "queued body" }],
+      writeStore,
+    );
+    expect(tx2).not.toBe(tx1);
+    expect(disk[journalKey]).toMatchObject({ transaction_id: tx2 });
+
+    // Reconciling ambToken1 (which owns tx1) must NOT clear tx2's active journal.
+    reconcileAmbiguousRecallQueueItems(session, ["q1"], {
+      snapshotStartTick: postTick1,
+      queueRevision: 5,
+    });
+    await Promise.all(getPendingDraftWritePromises());
+    expect(disk[journalKey]).toMatchObject({ transaction_id: tx2 });
+
+    // Later confirmed cancel (removeQueuedItemPayload) supersedes tx2's journal.
+    removeQueuedItemPayload(session, "q1", writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(disk[journalKey]).toBeUndefined();
+
+    // Also verify normal send (pruneQueuedItemPayloads on an unprotected item) clears any leftover journal.
+    saveQueuedItemPayload(session, "q2", rich, writeStore);
+    pruneQueuedItemPayloads(session, ["q2"], writeStore);
+    await prepareQueueWithdrawal(
+      session,
+      "q2",
+      [{ id: "q2", preview: "queued body" }],
+      writeStore,
+    );
+    const journalKey2 = `__queue_withdrawal__:${JSON.stringify([session, "q2"])}`;
+    expect(disk[journalKey2]).toBeDefined();
+    pruneQueuedItemPayloads(session, [], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(disk[journalKey2]).toBeUndefined();
+  });
 });

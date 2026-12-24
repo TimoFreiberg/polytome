@@ -2760,6 +2760,7 @@ export function Composer(p: {
     const participatingIds = mode === "edit" ? items.map((item) => item.id) : [];
     const unpersistedWithdrawnIds = new Set<string>();
     const ambiguousQueueIds = new Set<string>();
+    const withdrawalTxIds = new Map<string, string>();
     const remainingProtectedIds = new Set<string>(participatingIds);
     const protectionToken =
       participatingIds.length > 0
@@ -2772,7 +2773,12 @@ export function Composer(p: {
       if (unpersistedWithdrawnIds.size === 0) return;
       const released = Array.from(unpersistedWithdrawnIds);
       for (const wid of released) {
-        clearQueueWithdrawal(id, wid, writeDraftStore);
+        clearQueueWithdrawal(
+          id,
+          wid,
+          writeDraftStore,
+          withdrawalTxIds.get(wid),
+        );
         removeQueuedItemPayload(id, wid, writeDraftStore);
         remainingProtectedIds.delete(wid);
       }
@@ -2789,7 +2795,13 @@ export function Composer(p: {
           mode === "edit" ? getQueuedItemPayload(id, target.id) : null;
         const cached = rawCached ? cloneDraftBasePayload(rawCached) : null;
         if (mode === "edit") {
-          await prepareQueueWithdrawal(id, target.id, items, writeDraftStore);
+          const txId = await prepareQueueWithdrawal(
+            id,
+            target.id,
+            items,
+            writeDraftStore,
+          );
+          withdrawalTxIds.set(target.id, txId);
         }
         let removed:
           | { id: string; content: string; images: DraftImage[] }
@@ -2811,7 +2823,12 @@ export function Composer(p: {
             if (!stillInQueue || isAmbiguousDequeueError(err)) {
               ambiguousQueueIds.add(target.id);
             } else {
-              clearQueueWithdrawal(id, target.id, writeDraftStore);
+              clearQueueWithdrawal(
+                id,
+                target.id,
+                writeDraftStore,
+                withdrawalTxIds.get(target.id),
+              );
             }
           }
           throw err;
@@ -2900,8 +2917,15 @@ export function Composer(p: {
         }
         if (ambiguousQueueIds.size > 0) {
           const ambToken = protectRecallQueueItems(id, ambiguousQueueIds);
+          const ambWithdrawals: Record<string, string> = {};
+          for (const qid of ambiguousQueueIds) {
+            const txId = withdrawalTxIds.get(qid);
+            if (txId) ambWithdrawals[qid] = txId;
+          }
           markRecallProtectionAmbiguous(id, ambToken, {
             queueRevision: expectedRevision,
+            withdrawalTransactions: ambWithdrawals,
+            writeStore: writeDraftStore,
           });
           unprotectRecallQueueItems(id, ambiguousQueueIds, protectionToken);
         }
@@ -2910,6 +2934,11 @@ export function Composer(p: {
           lastDraftWriteSeq !== undefined &&
           !lastDraftPersisted;
         if (unpersistedWithdrawnIds.size > 0 || needsRecoveryCleanup) {
+          const pendingWithdrawals: Record<string, string> = {};
+          for (const wid of unpersistedWithdrawnIds) {
+            const txId = withdrawalTxIds.get(wid);
+            if (txId) pendingWithdrawals[wid] = txId;
+          }
           registerPendingRecallCleanup(
             id,
             Array.from(unpersistedWithdrawnIds),
@@ -2918,6 +2947,7 @@ export function Composer(p: {
                 unpersistedWithdrawnIds.size > 0 ? protectionToken : undefined,
               minDraftWriteSeq: lastDraftWriteSeq,
               recoveryWriteOpId: lastRecoveryWriteOpId,
+              withdrawalTransactions: pendingWithdrawals,
               writeStore: writeDraftStore,
             },
           );

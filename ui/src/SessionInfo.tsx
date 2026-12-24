@@ -287,7 +287,55 @@ export function SessionInfo(p: {
     void refreshRuntimeDiagnostics();
   });
 
+  const mcpServerTrackers = new Map<
+    string,
+    { sig: string | undefined; rev: number }
+  >();
+  let mcpTrackerSession = "";
+
+  function syncMcpServerTrackers() {
+    const sessionKey = key();
+    const servers = mcpServers();
+    if (sessionKey !== mcpTrackerSession) {
+      mcpTrackerSession = sessionKey;
+      mcpServerTrackers.clear();
+      for (const s of servers) {
+        mcpServerTrackers.set(s.name, {
+          sig: mcpServerStateSignature(s),
+          rev: 0,
+        });
+      }
+      return;
+    }
+    const seen = new Set<string>();
+    for (const s of servers) {
+      seen.add(s.name);
+      const nextSig = mcpServerStateSignature(s);
+      const prev = mcpServerTrackers.get(s.name);
+      if (!prev) {
+        mcpServerTrackers.set(s.name, { sig: nextSig, rev: 1 });
+      } else if (prev.sig !== nextSig) {
+        mcpServerTrackers.set(s.name, { sig: nextSig, rev: prev.rev + 1 });
+      }
+    }
+    for (const [name, prev] of mcpServerTrackers.entries()) {
+      if (!seen.has(name) && prev.sig !== undefined) {
+        mcpServerTrackers.set(name, { sig: undefined, rev: prev.rev + 1 });
+      }
+    }
+  }
+
+  function snapshotMcpServer(serverName: string): {
+    sig: string | undefined;
+    rev: number;
+  } {
+    syncMcpServerTrackers();
+    const entry = mcpServerTrackers.get(serverName);
+    return entry ? { sig: entry.sig, rev: entry.rev } : { sig: undefined, rev: 0 };
+  }
+
   createEffect(() => {
+    syncMcpServerTrackers();
     const current = mcpFeedback();
     const next = reconcileMcpFeedback(current, key(), mcpServers());
     if (next !== current) {
@@ -305,14 +353,13 @@ export function SessionInfo(p: {
     try {
       if (req.type === "mcp_control") {
         setMcpFeedback(undefined);
+        const before = snapshotMcpServer(req.server_name);
         const response = await p.client.call(req);
-        if (disposed) return;
+        if (disposed || key() !== req.session_key) return;
+        const after = snapshotMcpServer(req.server_name);
         const currentServer = mcpServers().find(
           (s) => s.name === req.server_name,
         );
-        const currentSig = currentServer
-          ? mcpServerStateSignature(currentServer)
-          : undefined;
         const expectedSig = mcpServerStateSignature({
           enabled:
             typeof response.enabled === "boolean"
@@ -323,6 +370,14 @@ export function SessionInfo(p: {
               ? response.state
               : (currentServer?.state ?? ""),
         });
+        const matchesLive = after.sig === expectedSig;
+        const unchangedDuringRpc =
+          before.sig !== undefined &&
+          after.sig === before.sig &&
+          after.rev === before.rev;
+        if (!matchesLive && !unchangedDuringRpc) {
+          return;
+        }
         setMcpFeedback({
           session: req.session_key,
           server: req.server_name,
@@ -332,8 +387,7 @@ export function SessionInfo(p: {
             : `${req.server_name} request completed.`,
           response,
           stateSignature: expectedSig,
-          pendingBeforeSignature:
-            currentSig && currentSig !== expectedSig ? currentSig : undefined,
+          pendingBeforeSignature: !matchesLive ? before.sig : undefined,
         });
         return;
       }

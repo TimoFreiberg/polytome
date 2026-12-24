@@ -459,6 +459,8 @@ const [recallProtectedQueueMap, setRecallProtectedQueueMap] = createSignal<
 type AmbiguousRecallClaim = {
   markedAtTick: number;
   queueRevision?: number;
+  withdrawalTransactions?: Map<string, string>;
+  writeStore?: DraftStoreWriter;
 };
 
 const recallProtectionClaims = new Map<string, Map<symbol, Set<string>>>();
@@ -480,6 +482,7 @@ type PendingRecallCleanup = {
   minDraftWriteSeq?: number;
   recoveryWriteOpId?: number;
   needsRecoveryRecordCleanup: boolean;
+  withdrawalTransactions?: Map<string, string>;
   writeStore?: DraftStoreWriter;
 };
 
@@ -1019,8 +1022,31 @@ export function removeQueuedItemPayload(
   if (!queueItemId) return;
   const ambMap = ambiguousRecallProtectionTokens.get(sessionKey);
   if (ambMap && ambMap.size > 0) {
-    for (const token of Array.from(ambMap.keys())) {
+    for (const [token, claim] of Array.from(ambMap.entries())) {
+      const txId = claim.withdrawalTransactions?.get(queueItemId);
+      if (txId !== undefined) {
+        claim.withdrawalTransactions?.delete(queueItemId);
+        clearQueueWithdrawal(
+          sessionKey,
+          queueItemId,
+          writeStore ?? claim.writeStore,
+          txId,
+        );
+      }
       unprotectRecallQueueItems(sessionKey, [queueItemId], token);
+    }
+  }
+  if (!getRecallProtectedQueueIds(sessionKey).has(queueItemId)) {
+    const active = activeQueueWithdrawals.get(
+      withdrawalKey(sessionKey, queueItemId),
+    );
+    if (active) {
+      clearQueueWithdrawal(
+        sessionKey,
+        queueItemId,
+        writeStore ?? active.writeStore,
+        active.txId,
+      );
     }
   }
   const map = readQueuedMap(sessionKey);
@@ -1031,6 +1057,14 @@ export function removeQueuedItemPayload(
 
 const WITHDRAWAL_PREFIX = "__queue_withdrawal__:";
 
+type ActiveQueueWithdrawal = {
+  txId: string;
+  writeStore?: DraftStoreWriter;
+};
+
+let nextQueueWithdrawalTxSeq = 0;
+const activeQueueWithdrawals = new Map<string, ActiveQueueWithdrawal>();
+
 function withdrawalKey(session: string, target: string) {
   return WITHDRAWAL_PREFIX + JSON.stringify([session, target]);
 }
@@ -1040,8 +1074,12 @@ export async function prepareQueueWithdrawal(
   target: string,
   items: ReadonlyArray<{ id: string; preview: string; image_count?: number }>,
   writeStore: DraftStoreWriter,
-) {
+): Promise<string> {
+  const txId = `qw:${++nextQueueWithdrawalTxSeq}`;
+  const key = withdrawalKey(session, target);
+  activeQueueWithdrawals.set(key, { txId, writeStore });
   const transaction = {
+    transaction_id: txId,
     session,
     target,
     original: cloneDraftPayload(readCurrentDraft(session)),
@@ -1051,16 +1089,33 @@ export async function prepareQueueWithdrawal(
     })),
   };
   try {
-    await enqueueDurableWrite("prompt_drafts", withdrawalKey(session, target), transaction, writeStore);
+    await enqueueDurableWrite("prompt_drafts", key, transaction, writeStore);
+    return txId;
   } catch (error) {
     // No RPC was dispatched. Supersede the failed intent so retry cannot revive it.
-    clearQueueWithdrawal(session, target, writeStore);
+    clearQueueWithdrawal(session, target, writeStore, txId);
     throw error;
   }
 }
 
-export function clearQueueWithdrawal(session: string, target: string, writer?: DraftStoreWriter) {
-  void enqueueDurableWrite("prompt_drafts", withdrawalKey(session, target), null, writer).catch(() => {});
+export function clearQueueWithdrawal(
+  session: string,
+  target: string,
+  writer?: DraftStoreWriter,
+  expectedTransactionId?: string,
+) {
+  const key = withdrawalKey(session, target);
+  const current = activeQueueWithdrawals.get(key);
+  if (expectedTransactionId !== undefined) {
+    if (!current || current.txId !== expectedTransactionId) {
+      return;
+    }
+  }
+  const effectiveWriter = writer ?? current?.writeStore;
+  if (current) {
+    activeQueueWithdrawals.delete(key);
+  }
+  void enqueueDurableWrite("prompt_drafts", key, null, effectiveWriter).catch(() => {});
 }
 
 export function saveRecallRecoveryPayload(
@@ -1255,23 +1310,67 @@ export function getRecallAmbiguityTick(): number {
   return recallAmbiguityTick;
 }
 
+function normalizeWithdrawalTransactions(
+  sessionKey: string,
+  itemIds: Iterable<string>,
+  provided?: Record<string, string> | ReadonlyMap<string, string>,
+): { txMap?: Map<string, string>; inferredWriter?: DraftStoreWriter } {
+  const txMap = new Map<string, string>();
+  let inferredWriter: DraftStoreWriter | undefined;
+  if (provided instanceof Map) {
+    for (const [qid, txId] of provided.entries()) {
+      if (qid && txId) txMap.set(qid, txId);
+    }
+  } else if (provided) {
+    for (const [qid, txId] of Object.entries(provided)) {
+      if (qid && txId) txMap.set(qid, txId);
+    }
+  } else {
+    for (const qid of itemIds) {
+      const active = activeQueueWithdrawals.get(withdrawalKey(sessionKey, qid));
+      if (active) {
+        txMap.set(qid, active.txId);
+        if (!inferredWriter && active.writeStore) {
+          inferredWriter = active.writeStore;
+        }
+      }
+    }
+  }
+  return {
+    txMap: txMap.size > 0 ? txMap : undefined,
+    inferredWriter,
+  };
+}
+
 export function markRecallProtectionAmbiguous(
   sessionKey: string,
   ownerToken: symbol,
-  opts?: { queueRevision?: number | null },
+  opts?: {
+    queueRevision?: number | null;
+    withdrawalTransactions?: Record<string, string> | ReadonlyMap<string, string>;
+    writeStore?: DraftStoreWriter;
+  },
 ): void {
   const claims = recallProtectionClaims.get(sessionKey);
-  if (!claims?.has(ownerToken)) return;
+  const protectedIds = claims?.get(ownerToken);
+  if (!protectedIds) return;
   let ambMap = ambiguousRecallProtectionTokens.get(sessionKey);
   if (!ambMap) {
     ambMap = new Map();
     ambiguousRecallProtectionTokens.set(sessionKey, ambMap);
   }
   const markedAtTick = ++recallAmbiguityTick;
+  const { txMap, inferredWriter } = normalizeWithdrawalTransactions(
+    sessionKey,
+    protectedIds,
+    opts?.withdrawalTransactions,
+  );
   ambMap.set(ownerToken, {
     markedAtTick,
     queueRevision:
       typeof opts?.queueRevision === "number" ? opts.queueRevision : undefined,
+    withdrawalTransactions: txMap,
+    writeStore: opts?.writeStore ?? inferredWriter,
   });
 }
 
@@ -1284,6 +1383,7 @@ export function reconcileAmbiguousRecallQueueItems(
   if (!ambMap || ambMap.size === 0) return;
   const active = Array.from(activeQueueIds).filter(Boolean);
   if (active.length === 0) return;
+  const activeSet = new Set(active);
   const snapRev =
     typeof opts?.queueRevision === "number" ? opts.queueRevision : undefined;
   for (const [token, claim] of Array.from(ambMap.entries())) {
@@ -1305,7 +1405,20 @@ export function reconcileAmbiguousRecallQueueItems(
     if (!hasFreshSnapshotStart && !hasStrictlyNewerRevision) {
       continue;
     }
+    const claimedIds = recallProtectionClaims.get(sessionKey)?.get(token);
+    const confirmedIds = claimedIds
+      ? Array.from(claimedIds).filter((qid) => activeSet.has(qid))
+      : [];
     unprotectRecallQueueItems(sessionKey, active, token);
+    if (claim.withdrawalTransactions && confirmedIds.length > 0) {
+      for (const qid of confirmedIds) {
+        const txId = claim.withdrawalTransactions.get(qid);
+        if (txId !== undefined) {
+          claim.withdrawalTransactions.delete(qid);
+          clearQueueWithdrawal(sessionKey, qid, claim.writeStore, txId);
+        }
+      }
+    }
   }
 }
 
@@ -1313,7 +1426,12 @@ function cleanupPendingRecallQueuedPayloads(entry: PendingRecallCleanup): void {
   if (entry.queuedCleanupDone) return;
   entry.queuedCleanupDone = true;
   for (const qid of entry.queueItemIds) {
-    clearQueueWithdrawal(entry.sessionKey, qid, entry.writeStore);
+    clearQueueWithdrawal(
+      entry.sessionKey,
+      qid,
+      entry.writeStore,
+      entry.withdrawalTransactions?.get(qid),
+    );
     removeQueuedItemPayload(entry.sessionKey, qid, entry.writeStore);
   }
   if (entry.ownerToken && entry.queueItemIds.length > 0) {
@@ -1390,6 +1508,7 @@ export function registerPendingRecallCleanup(
     ownerToken?: symbol;
     minDraftWriteSeq?: number;
     recoveryWriteOpId?: number;
+    withdrawalTransactions?: Record<string, string> | ReadonlyMap<string, string>;
     writeStore?: DraftStoreWriter;
   },
 ): () => void {
@@ -1405,6 +1524,11 @@ export function registerPendingRecallCleanup(
     "prompt_drafts",
     RECALL_RECOVERY_STORE_PREFIX + sessionKey,
   );
+  const { txMap } = normalizeWithdrawalTransactions(
+    sessionKey,
+    ids,
+    opts.withdrawalTransactions,
+  );
 
   const entry: PendingRecallCleanup = {
     sessionKey,
@@ -1414,6 +1538,7 @@ export function registerPendingRecallCleanup(
     minDraftWriteSeq: opts.minDraftWriteSeq,
     recoveryWriteOpId: opts.recoveryWriteOpId,
     needsRecoveryRecordCleanup,
+    withdrawalTransactions: txMap,
     writeStore: opts.writeStore,
   };
 
@@ -1470,6 +1595,17 @@ export function pruneQueuedItemPayloads(
       !extraProtected?.has(id) &&
       (entry.seen_in_queue || now - (entry.saved_at_ms || 0) > 15_000)
     ) {
+      const activeWithdrawal = activeQueueWithdrawals.get(
+        withdrawalKey(sessionKey, id),
+      );
+      if (activeWithdrawal) {
+        clearQueueWithdrawal(
+          sessionKey,
+          id,
+          writeStore ?? activeWithdrawal.writeStore,
+          activeWithdrawal.txId,
+        );
+      }
       delete map[id];
       changed = true;
     }
@@ -3351,6 +3487,8 @@ export function resetDraftRegistryForTest(): void {
   recallProtectionClaims.clear();
   ambiguousRecallProtectionTokens.clear();
   recallAmbiguityTick = 0;
+  activeQueueWithdrawals.clear();
+  nextQueueWithdrawalTxSeq = 0;
   activeQueueRecallSessions.clear();
   pendingRecallCleanups.clear();
   nextWriteSeq = 0;

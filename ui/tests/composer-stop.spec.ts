@@ -1906,3 +1906,197 @@ test("reload retains the command on transport failure and missing confirmation",
   h.heldRpcs[2].resolve({ queued: false, failed: ["hooks"] });
   await expect(editor).toBeEmpty();
 });
+
+test("R77 #10: authoritative reconciliation clears ambiguous withdrawal journal so reload does not resurrect stale draft", async ({
+  page,
+}) => {
+  const session = "local:stop-1";
+  const journal = '__queue_withdrawal__:["local:stop-1","q2"]';
+  const payload = { parts: ["queued prompt body"], images: [] };
+  const h = await setupStopHarness(page, {
+    initialTurnState: "in_progress",
+    queue: [queued],
+    holdTypes: ["dequeue_newest_prompt"],
+    clientStore: {
+      prompt_drafts: {
+        ["__queued__:" + session]: {
+          q2: { payload, seen_in_queue: true, saved_at_ms: 1 },
+        },
+      },
+    },
+  });
+
+  await page.getByLabel("Edit queued prompt").click();
+  await expect
+    .poll(() => h.heldRpcs.some((r) => r.req.type === "dequeue_newest_prompt"))
+    .toBe(true);
+  expect(h.promptDraftsStore[journal]).toBeDefined();
+
+  // Fail ambiguously so the item remains protected with its withdrawal journal.
+  const deqRpc = h.heldRpcs.find((r) => r.req.type === "dequeue_newest_prompt")!;
+  deqRpc.reject("Request timed out", { code: "timeout", retryable: true });
+  await expect(page.locator(".notice")).toContainText(
+    "Could not withdraw queued prompt.",
+  );
+  expect(h.promptDraftsStore[journal]).toBeDefined();
+
+  // Authoritative resync confirms q2 remained queued -> releases protection AND clears the durable journal.
+  h.pushEvent({ type: "bridge_lagged", dropped: 1 });
+  await expect.poll(() => h.promptDraftsStore[journal]).toBeUndefined();
+
+  // User later cancels q2 normally; reloading must NOT resurrect the obsolete withdrawal journal.
+  h.holdSet.delete("dequeue_newest_prompt");
+  h.pushQueueUpdate([]);
+  await expect(page.locator("[data-queued-tray]")).toHaveCount(0);
+
+  await page.reload();
+  await expect(page.locator("[data-composer]")).toBeVisible();
+  await expect(page.locator("[data-composer]")).toBeEmpty();
+  await expect(page.locator("[data-rejected-first-prompt]")).toHaveCount(0);
+});
+
+test("Opus WebKit Polish #18: Load older history bar is centered and auto-loads near top without losing scroll position", async ({
+  page,
+}) => {
+  const sessionKey = "local:older-1";
+  let loadOlderCalls = 0;
+  const makeVerboseTurn = (id: string, text: string) => ({
+    kind: "turn" as const,
+    turn_id: id,
+    prompt_id: `p-${id}`,
+    generation: 1,
+    user_prompt: { text },
+    pre_answer_prose: [],
+    activity_groups: [],
+    final_answer_markdown: Array.from(
+      { length: 8 },
+      (_, i) => `Paragraph ${i + 1} for ${id}: ${text}`,
+    ).join("\n\n"),
+    completion: { state: "completed_collapsed" as const, duration_ms: 500 },
+  });
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const { req, id } = JSON.parse(String(raw));
+      const reply = (data: unknown = { applied: true }) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+      switch (req.type) {
+        case "get_bootstrap":
+          return reply({
+            protocol_version: "1",
+            hosts: [
+              { host_id: "local", label: "Local", connection_state: "connected" },
+            ],
+            sessions: [
+              {
+                session_key: sessionKey,
+                session_id: "older-1",
+                host_id: "local",
+                project_name: "polytome",
+                project_path: "/tmp/polytome",
+                title: "Older History Session",
+                lifecycle: "live",
+                starred: false,
+                started_at: "2026-12-24T10:00:00Z",
+                activity: {
+                  turn_in_flight: false,
+                  waiting_interrogative: false,
+                  unread_completion: false,
+                },
+              },
+            ],
+            archived_recent: [],
+            slash_commands: [],
+            themes: [],
+            client_store: {
+              preferences: {},
+              prompt_drafts: {},
+              interview_drafts: {},
+              view_strips: {},
+              workbench_tabs: {},
+            },
+          });
+        case "subscribe_session":
+          return reply({
+            session_key: sessionKey,
+            daemon_epoch: "epoch-older",
+            header: {
+              title: "Older History Session",
+              project_cwd: "/tmp/polytome",
+              cwd: "/tmp/polytome",
+              active_facet: "execute",
+              active_model: "anthropic/claude-4",
+              reasoning_effort: "medium",
+              permission_monitor: "standard",
+              current_goal: null,
+            },
+            transcript: [
+              makeVerboseTurn("t-3", "Third turn"),
+              makeVerboseTurn("t-4", "Fourth turn"),
+              makeVerboseTurn("t-5", "Fifth turn"),
+            ],
+            has_older_history: true,
+            oldest_history_token: "cursor-1",
+            queued_inputs: [],
+            interrogatives: [],
+            fyi_updates: [],
+            attached: {
+              jobs: [],
+              services: [],
+              todos: [],
+              active_plan: null,
+              artifacts: [],
+              surfaces: [],
+            },
+            catalog: {
+              facets: [{ name: "execute", description: "Execute" }],
+              models: [
+                {
+                  locator: "anthropic/claude-4",
+                  provider: "anthropic",
+                  reasoning_efforts: ["low", "medium", "high"],
+                },
+              ],
+              mcp_servers: [],
+              slash_commands: [],
+            },
+          });
+        case "load_older_history":
+          loadOlderCalls += 1;
+          return reply({
+            prepended_items: [
+              makeVerboseTurn("t-1", "First older turn"),
+              makeVerboseTurn("t-2", "Second older turn"),
+            ],
+            has_older_history: false,
+            oldest_history_token: null,
+          });
+        default:
+          return reply({ applied: true });
+      }
+    });
+  });
+
+  await page.goto("/?live=1");
+  const thread = page.locator(".thread");
+  const bar = page.locator("[data-load-older-bar]");
+  await expect(bar).toBeVisible({ timeout: 15_000 });
+
+  // Fallback button bar is centered cleanly.
+  const justify = await bar.evaluate(
+    (el) => getComputedStyle(el).justifyContent,
+  );
+  expect(justify).toBe("center");
+  expect(loadOlderCalls).toBe(0);
+
+  // Scroll near the top -> automatically triggers load_older_history and preserves scroll position.
+  await thread.evaluate((el) => {
+    el.scrollTop = 40;
+    el.dispatchEvent(new Event("scroll"));
+  });
+
+  await expect.poll(() => loadOlderCalls).toBe(1);
+  await expect(page.locator('[data-turn="t-1"]')).toBeVisible();
+  const scrollTopAfter = await thread.evaluate((el) => el.scrollTop);
+  expect(scrollTopAfter).toBeGreaterThan(100);
+});
