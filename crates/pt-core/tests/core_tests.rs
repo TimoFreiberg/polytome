@@ -4050,3 +4050,207 @@ async fn get_job_detail_forwards_unknown_wire_diagnostics_to_session_stream() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn subagent_history_accumulates_raw_pages_preserving_cross_page_tool_results_and_group_order()
+{
+    let temp = TempDir::new("subagent-cross-page");
+    let state_dir = temp.path().join("state");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let sessions_v1 = data_dir.join("sessions-v1");
+    std::fs::create_dir_all(&sessions_v1).expect("sessions dir");
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("0simsubpg1")
+            .with_project_path(project_dir.to_string_lossy())
+            .with_title("Subagent Cross Page Test"),
+    )
+    .await
+    .expect("start simulator");
+    handle.controller().set_history_page_item_limit(2);
+    handle.controller().set_subagent_history(
+        "sub-cross",
+        vec![
+            json!({
+                "type": "user",
+                "prompt_id": "p-cross",
+                "emitted_at": "2026-12-24T10:00:00Z",
+                "content": "Inspect and patch"
+            }),
+            json!({
+                "type": "assistant",
+                "prompt_id": "p-cross",
+                "emitted_at": "2026-12-24T10:00:01Z",
+                "blocks": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu-split-1",
+                        "name": "file_read",
+                        "input": { "path": "src/lib.rs" }
+                    }
+                ]
+            }),
+            json!({
+                "type": "tool_result",
+                "prompt_id": "p-cross",
+                "emitted_at": "2026-12-24T10:00:02Z",
+                "results": [
+                    {
+                        "tool_use_id": "tu-split-1",
+                        "content": { "text": "pub fn answer() -> u32 { 42 }" },
+                        "is_error": false
+                    }
+                ]
+            }),
+            json!({
+                "type": "assistant",
+                "prompt_id": "p-cross",
+                "emitted_at": "2026-12-24T10:00:03Z",
+                "blocks": [
+                    { "type": "text", "text": "Found the constant; updating it now." },
+                    {
+                        "type": "tool_use",
+                        "id": "tu-after-prose",
+                        "name": "file_edit_search_replace",
+                        "input": { "path": "src/lib.rs", "old": "42", "new": "43" }
+                    }
+                ]
+            }),
+            json!({
+                "type": "tool_result",
+                "prompt_id": "p-cross",
+                "emitted_at": "2026-12-24T10:00:04Z",
+                "results": [
+                    {
+                        "tool_use_id": "tu-after-prose",
+                        "content": { "text": "edited src/lib.rs" },
+                        "is_error": false
+                    }
+                ]
+            }),
+            json!({
+                "type": "assistant",
+                "prompt_id": "p-cross",
+                "emitted_at": "2026-12-24T10:00:05Z",
+                "blocks": [
+                    { "type": "text", "text": "Updated successfully." }
+                ]
+            }),
+        ],
+    );
+    handle
+        .write_session_files(&sessions_v1)
+        .expect("write session files");
+
+    let core = Core::with_options(core_options(&state_dir, &data_dir))
+        .await
+        .expect("create core");
+    let _boot = expect_ok(&core.rpc(json!({ "type": "get_bootstrap" })).await).clone();
+
+    // Page 0 (messages 0..2): ends with tool_use `tu-split-1` without its result yet.
+    let p0 = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "get_subagent_history",
+                "session_key": "local:0simsubpg1",
+                "handle": "sub-cross",
+                "offset": 0
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(p0["cumulative"], true);
+    assert_eq!(p0["truncated"], true);
+    assert_eq!(p0["offset"], 0);
+    assert_eq!(p0["message_count"], 2);
+
+    // Page 1 (messages 2..4): starts with tool_result for `tu-split-1`, followed by prose + `tu-after-prose`.
+    let p1 = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "get_subagent_history",
+                "session_key": "local:0simsubpg1",
+                "handle": "sub-cross",
+                "offset": 2
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(p1["cumulative"], true);
+    assert_eq!(p1["truncated"], true);
+    assert_eq!(p1["offset"], 2);
+    assert_eq!(p1["message_count"], 2);
+
+    // Page 2 (messages 4..6): tool_result for `tu-after-prose` + final answer.
+    let p2 = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "get_subagent_history",
+                "session_key": "local:0simsubpg1",
+                "handle": "sub-cross",
+                "offset": 4
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(p2["cumulative"], true);
+    assert_eq!(p2["truncated"], false);
+    assert_eq!(p2["offset"], 4);
+    assert_eq!(p2["message_count"], 2);
+
+    let items = p2["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    let turn = &items[0];
+    assert_eq!(turn["final_answer_markdown"], "Updated successfully.");
+    assert_eq!(
+        turn["pre_answer_prose"],
+        json!(["Found the constant; updating it now."])
+    );
+
+    let groups = turn["activity_groups"].as_array().expect("activity_groups");
+    assert_eq!(groups.len(), 2, "two tool groups separated by prose must remain distinct");
+    assert_ne!(groups[0]["group_id"], groups[1]["group_id"]);
+
+    // Verify cross-page tool result was matched to `tu-split-1` (not dropped).
+    let tool1 = &groups[0]["items"][0];
+    assert_eq!(tool1["tool_use_id"], "tu-split-1");
+    assert_eq!(tool1["status"], "ok");
+    assert_eq!(tool1["output_text"], "pub fn answer() -> u32 { 42 }");
+
+    // Verify second tool result was matched to `tu-after-prose`.
+    let tool2 = &groups[1]["items"][0];
+    assert_eq!(tool2["tool_use_id"], "tu-after-prose");
+    assert_eq!(tool2["status"], "ok");
+    assert_eq!(tool2["output_text"], "edited src/lib.rs");
+
+    // Verify content_order preserves group0 -> intervening prose -> group1.
+    assert_eq!(
+        turn["content_order"],
+        json!([
+            { "group_id": groups[0]["group_id"] },
+            { "prose_index": 0 },
+            { "group_id": groups[1]["group_id"] }
+        ])
+    );
+
+    // Incremental poll at offset 6 with no new messages returns cached cumulative transcript.
+    let poll = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "get_subagent_history",
+                "session_key": "local:0simsubpg1",
+                "handle": "sub-cross",
+                "offset": 6
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(poll["cumulative"], true);
+    assert_eq!(poll["truncated"], false);
+    assert_eq!(poll["offset"], 6);
+    assert_eq!(poll["message_count"], 0);
+    assert_eq!(poll["items"], p2["items"]);
+}

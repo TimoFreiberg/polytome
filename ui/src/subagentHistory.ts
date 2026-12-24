@@ -18,21 +18,50 @@ function sameSubagentTurn(
   return false;
 }
 
+function groupsShareTool(
+  a: TurnTranscriptItem["activity_groups"][number],
+  b: TurnTranscriptItem["activity_groups"][number],
+): boolean {
+  if (a.items.length === 0 || b.items.length === 0) return false;
+  const ids = new Set(a.items.map((item) => item.tool_use_id));
+  return b.items.some((item) => ids.has(item.tool_use_id));
+}
+
+function allocateUniqueGroupId(baseId: string, usedIds: Set<string>): string {
+  let suffix = 1;
+  let candidate = `${baseId}#${suffix}`;
+  while (usedIds.has(candidate)) {
+    suffix += 1;
+    candidate = `${baseId}#${suffix}`;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
 function mergeActivityGroups(
   prevGroups: TurnTranscriptItem["activity_groups"],
   nextGroups: TurnTranscriptItem["activity_groups"],
-): TurnTranscriptItem["activity_groups"] {
-  if (nextGroups.length === 0) return prevGroups;
-  if (prevGroups.length === 0) return nextGroups;
+): {
+  groups: TurnTranscriptItem["activity_groups"];
+  remappedIds: Map<string, string>;
+} {
+  const remappedIds = new Map<string, string>();
+  if (nextGroups.length === 0) return { groups: prevGroups, remappedIds };
+  if (prevGroups.length === 0) return { groups: nextGroups, remappedIds };
   const result = prevGroups.map((g) => ({ ...g, items: [...g.items] }));
   const indexById = new Map<string, number>();
-  result.forEach((g, idx) => indexById.set(g.group_id, idx));
+  const usedIds = new Set<string>();
+  result.forEach((g, idx) => {
+    indexById.set(g.group_id, idx);
+    usedIds.add(g.group_id);
+  });
   for (const group of nextGroups) {
     const existingIdx = indexById.get(group.group_id);
     if (existingIdx === undefined) {
+      usedIds.add(group.group_id);
       indexById.set(group.group_id, result.length);
       result.push({ ...group, items: [...group.items] });
-    } else {
+    } else if (groupsShareTool(result[existingIdx]!, group)) {
       const target = result[existingIdx]!;
       const itemIndexById = new Map<string, number>();
       target.items.forEach((it, idx) => itemIndexById.set(it.tool_use_id, idx));
@@ -48,9 +77,14 @@ function mergeActivityGroups(
       target.label = group.label || target.label;
       target.metric = group.metric ?? target.metric;
       target.in_progress = group.in_progress;
+    } else {
+      const uniqueId = allocateUniqueGroupId(group.group_id, usedIds);
+      remappedIds.set(group.group_id, uniqueId);
+      indexById.set(uniqueId, result.length);
+      result.push({ ...group, group_id: uniqueId, items: [...group.items] });
     }
   }
-  return result;
+  return { groups: result, remappedIds };
 }
 
 function defaultContentOrder(
@@ -106,15 +140,23 @@ function mergeSubagentTurns(
     }
   }
 
+  const { groups: mergedGroups, remappedIds } = mergeActivityGroups(
+    prev.activity_groups,
+    next.activity_groups,
+  );
+
   const proseOffset = preAnswerProse.length;
   preAnswerProse.push(...next.pre_answer_prose);
   if (hasContentOrder) {
     for (const entry of defaultContentOrder(next)) {
       if ("prose_index" in entry) {
         contentOrder.push({ prose_index: entry.prose_index + proseOffset });
-      } else if (!seenGroupIds.has(entry.group_id)) {
-        seenGroupIds.add(entry.group_id);
-        contentOrder.push(entry);
+      } else {
+        const mappedId = remappedIds.get(entry.group_id) ?? entry.group_id;
+        if (!seenGroupIds.has(mappedId)) {
+          seenGroupIds.add(mappedId);
+          contentOrder.push({ group_id: mappedId });
+        }
       }
     }
   }
@@ -132,10 +174,7 @@ function mergeSubagentTurns(
     ended_at_ms: next.ended_at_ms ?? prev.ended_at_ms,
     pre_answer_prose: preAnswerProse,
     ...(hasContentOrder ? { content_order: contentOrder } : {}),
-    activity_groups: mergeActivityGroups(
-      prev.activity_groups,
-      next.activity_groups,
-    ),
+    activity_groups: mergedGroups,
     final_answer_markdown: finalAnswer,
     completion: next.completion,
   };
@@ -181,6 +220,7 @@ export interface SubagentHistoryPageResult {
   items: TranscriptItem[];
   nextOffset: number;
   truncated: boolean;
+  nonAdvancing: boolean;
   pagesFetched: number;
 }
 
@@ -196,12 +236,15 @@ export async function fetchSubagentHistoryPages(
   let items = opts?.initialItems ? [...opts.initialItems] : [];
   let offset = Math.max(0, opts?.startOffset ?? 0);
   let truncated = false;
+  let nonAdvancing = false;
   let pagesFetched = 0;
 
   while (pagesFetched < maxPages) {
     const res = await fetchPage(offset);
     pagesFetched += 1;
-    items = mergeSubagentTranscriptItems(items, res.items);
+    items = res.cumulative
+      ? [...res.items]
+      : mergeSubagentTranscriptItems(items, res.items);
     const pageCount =
       typeof res.message_count === "number" &&
       Number.isFinite(res.message_count) &&
@@ -216,12 +259,17 @@ export async function fetchSubagentHistoryPages(
         : offset;
     const nextOffset = baseOffset + pageCount;
     truncated = Boolean(res.truncated);
-    if (!truncated || nextOffset <= offset) {
+    if (!truncated) {
+      offset = Math.max(offset, nextOffset);
+      break;
+    }
+    if (nextOffset <= offset) {
+      nonAdvancing = true;
       offset = Math.max(offset, nextOffset);
       break;
     }
     offset = nextOffset;
   }
 
-  return { items, nextOffset: offset, truncated, pagesFetched };
+  return { items, nextOffset: offset, truncated, nonAdvancing, pagesFetched };
 }

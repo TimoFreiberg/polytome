@@ -8405,6 +8405,25 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   font-size: calc(12.5px * var(--pt-font-scale, 1));
 }
 
+.job-history-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  color: var(--mut);
+  background: color-mix(in srgb, var(--rail) 55%, var(--bg));
+  border-bottom: 1px solid var(--divider);
+}
+
+.job-history-banner.is-error {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 8%, var(--bg));
+  border-bottom-color: color-mix(in srgb, var(--error) 35%, var(--divider));
+}
+
 .job-output-shell {
   flex: 1;
   min-height: 0;

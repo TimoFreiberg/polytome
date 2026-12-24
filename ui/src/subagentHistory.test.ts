@@ -152,23 +152,177 @@ describe("R79 #4: subagent history paging and cross-page turn merging", () => {
     expect(result.pagesFetched).toBe(1);
     expect(result.nextOffset).toBe(0);
     expect(result.truncated).toBe(true);
+    expect(result.nonAdvancing).toBe(true);
   });
 
-  it("enforces bounded maxPages guard even when server keeps advancing with truncated=true", async () => {
+  it("enforces bounded maxPages guard even when server keeps advancing with truncated=true and allows continuing from nextOffset", async () => {
     const fetchPage = vi.fn(async (offset: number): Promise<SubagentHistoryResponse> => ({
       handle: "sub-huge",
-      status: "running",
+      status: "completed",
       offset,
       message_count: 10,
-      truncated: true,
-      items: [],
+      truncated: offset < 50,
+      cumulative: true,
+      items: [
+        makeTurn({
+          turn_id: "t1",
+          prompt_id: "p1",
+          pre_answer_prose: [`Loaded through ${offset + 10}`],
+          final_answer_markdown: offset >= 50 ? "Complete" : null,
+        }),
+      ],
     }));
 
-    const result = await fetchSubagentHistoryPages(fetchPage, { maxPages: 4 });
+    const first = await fetchSubagentHistoryPages(fetchPage, { maxPages: 4 });
     expect(fetchPage).toHaveBeenCalledTimes(4);
-    expect(result.pagesFetched).toBe(4);
-    expect(result.nextOffset).toBe(40);
-    expect(result.truncated).toBe(true);
+    expect(first.pagesFetched).toBe(4);
+    expect(first.nextOffset).toBe(40);
+    expect(first.truncated).toBe(true);
+    expect(first.nonAdvancing).toBe(false);
+
+    // Continuing from saved nextOffset fetches the remaining pages without resetting to 0.
+    const continued = await fetchSubagentHistoryPages(fetchPage, {
+      initialItems: first.items,
+      startOffset: first.nextOffset,
+      maxPages: 4,
+    });
+    expect(fetchPage).toHaveBeenCalledTimes(6);
+    expect(continued.pagesFetched).toBe(2);
+    expect(continued.nextOffset).toBe(60);
+    expect(continued.truncated).toBe(false);
+    expect(continued.nonAdvancing).toBe(false);
+    const turn = continued.items[0] as Extract<TranscriptItem, { kind: "turn" }>;
+    expect(turn.pre_answer_prose).toEqual(["Loaded through 60"]);
+    expect(turn.final_answer_markdown).toBe("Complete");
+  });
+
+  it("replaces items directly when backend returns cumulative single-reducer projections", async () => {
+    const pages: Record<number, SubagentHistoryResponse> = {
+      0: {
+        handle: "sub-cum",
+        status: "running",
+        offset: 0,
+        message_count: 2,
+        truncated: true,
+        cumulative: true,
+        items: [
+          makeTurn({
+            turn_id: "t1",
+            prompt_id: "p1",
+            pre_answer_prose: ["Checking"],
+            final_answer_markdown: null,
+          }),
+        ],
+      },
+      2: {
+        handle: "sub-cum",
+        status: "completed",
+        offset: 2,
+        message_count: 2,
+        truncated: false,
+        cumulative: true,
+        items: [
+          makeTurn({
+            turn_id: "t1",
+            prompt_id: "p1",
+            pre_answer_prose: ["Checking"],
+            final_answer_markdown: "Done",
+          }),
+        ],
+      },
+    };
+
+    const result = await fetchSubagentHistoryPages(async (offset) => pages[offset]!);
+    expect(result.truncated).toBe(false);
+    expect(result.nonAdvancing).toBe(false);
+    expect(result.nextOffset).toBe(4);
+    const turn = result.items[0] as Extract<TranscriptItem, { kind: "turn" }>;
+    expect(turn.pre_answer_prose).toEqual(["Checking"]);
+    expect(turn.final_answer_markdown).toBe("Done");
+  });
+
+  it("disambiguates colliding page-local activity group IDs so unrelated groups never merge or reorder prose", () => {
+    const page1: TranscriptItem[] = [
+      makeTurn({
+        turn_id: "t1",
+        prompt_id: "p1",
+        pre_answer_prose: ["Before first tool"],
+        content_order: [{ prose_index: 0 }, { group_id: "grp-t1-0" }],
+        activity_groups: [
+          {
+            group_id: "grp-t1-0",
+            kind: "read",
+            label: "Read a.rs",
+            in_progress: false,
+            items: [
+              {
+                tool_use_id: "tu-1",
+                tool_name: "file_read",
+                category: "read",
+                status: "ok",
+                summary_label: "Read a.rs",
+                input_json: { path: "a.rs" },
+              },
+            ],
+          },
+        ],
+        final_answer_markdown: "Intervening prose between groups",
+      }),
+    ];
+
+    const page2: TranscriptItem[] = [
+      makeTurn({
+        turn_id: "t1",
+        prompt_id: "p1",
+        pre_answer_prose: [],
+        content_order: [{ group_id: "grp-t1-0" }],
+        activity_groups: [
+          {
+            group_id: "grp-t1-0",
+            kind: "edit",
+            label: "Edit b.rs",
+            in_progress: false,
+            items: [
+              {
+                tool_use_id: "tu-2",
+                tool_name: "file_edit_search_replace",
+                category: "edit",
+                status: "ok",
+                summary_label: "Edit b.rs",
+                input_json: { path: "b.rs" },
+              },
+            ],
+          },
+        ],
+        final_answer_markdown: "Final summary",
+      }),
+    ];
+
+    const merged = mergeSubagentTranscriptItems(page1, page2);
+    expect(merged).toHaveLength(1);
+    const turn = merged[0] as Extract<TranscriptItem, { kind: "turn" }>;
+    expect(turn.pre_answer_prose).toEqual([
+      "Before first tool",
+      "Intervening prose between groups",
+    ]);
+    expect(turn.activity_groups).toHaveLength(2);
+    expect(turn.activity_groups[0]?.group_id).toBe("grp-t1-0");
+    expect(turn.activity_groups[0]?.label).toBe("Read a.rs");
+    expect(turn.activity_groups[0]?.items.map((i) => i.tool_use_id)).toEqual([
+      "tu-1",
+    ]);
+    expect(turn.activity_groups[1]?.group_id).not.toBe("grp-t1-0");
+    expect(turn.activity_groups[1]?.label).toBe("Edit b.rs");
+    expect(turn.activity_groups[1]?.items.map((i) => i.tool_use_id)).toEqual([
+      "tu-2",
+    ]);
+    expect(turn.content_order).toEqual([
+      { prose_index: 0 },
+      { group_id: "grp-t1-0" },
+      { prose_index: 1 },
+      { group_id: turn.activity_groups[1]!.group_id },
+    ]);
+    expect(turn.final_answer_markdown).toBe("Final summary");
   });
 
   it("merges cross-page turns cleanly, shifting content_order prose indices and deduplicating tools/markers", () => {

@@ -6473,16 +6473,38 @@ pub fn project_subagent_page(
         }
     }
     let _ = reducer.finalize_inactive_turns(None);
-    let items = reducer.transcript();
+    let mut items = reducer.transcript();
+    if offset > 0 {
+        namespace_subagent_page_group_ids(&mut items, offset);
+    }
     pt_bridge::SubagentHistoryResponse {
         truncated,
         offset,
         message_count: raw.len() as u64,
+        cumulative: offset == 0,
         handle: handle.to_string(),
         model,
         subagent_type,
         status,
         items,
+    }
+}
+
+fn namespace_subagent_page_group_ids(items: &mut [TranscriptItem], offset: u64) {
+    let suffix = format!("-o{offset}");
+    for item in items {
+        if let TranscriptItem::Turn(turn) = item {
+            for group in &mut turn.activity_groups {
+                group.group_id.push_str(&suffix);
+            }
+            if let Some(content_order) = &mut turn.content_order {
+                for entry in content_order {
+                    if let TurnContentOrderItem::ActivityGroup { group_id } = entry {
+                        group_id.push_str(&suffix);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -9370,5 +9392,83 @@ mod tests {
                 "limit": 25
             }))
         );
+    }
+
+    #[test]
+    fn subagent_page_offset_namespaces_group_ids_and_marks_cumulative_only_at_zero() {
+        let page0_raw = vec![
+            serde_json::json!({
+                "type": "user",
+                "prompt_id": "p-group",
+                "emitted_at": "2026-12-24T10:00:00Z",
+                "content": "Check files"
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "prompt_id": "p-group",
+                "emitted_at": "2026-12-24T10:00:01Z",
+                "blocks": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu-1",
+                        "name": "file_read",
+                        "input": { "path": "a.rs" }
+                    }
+                ]
+            }),
+        ];
+        let page1_raw = vec![serde_json::json!({
+            "type": "assistant",
+            "prompt_id": "p-group",
+            "emitted_at": "2026-12-24T10:00:02Z",
+            "blocks": [
+                {
+                    "type": "tool_use",
+                    "id": "tu-2",
+                    "name": "file_read",
+                    "input": { "path": "b.rs" }
+                }
+            ]
+        })];
+
+        let p0 = project_subagent_page("sub-g", &page0_raw, 0, true);
+        let p1 = project_subagent_page("sub-g", &page1_raw, 2, false);
+        assert!(p0.cumulative);
+        assert!(!p1.cumulative);
+
+        let t0 = p0
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TranscriptItem::Turn(t) => Some(t),
+                _ => None,
+            })
+            .expect("page 0 turn");
+        let t1 = p1
+            .items
+            .iter()
+            .find_map(|i| match i {
+                TranscriptItem::Turn(t) => Some(t),
+                _ => None,
+            })
+            .expect("page 1 turn");
+
+        assert_eq!(t0.activity_groups.len(), 1);
+        assert_eq!(t1.activity_groups.len(), 1);
+        assert_ne!(
+            t0.activity_groups[0].group_id, t1.activity_groups[0].group_id,
+            "independent page projections at different offsets must not collide on group_id"
+        );
+        assert!(t1.activity_groups[0].group_id.ends_with("-o2"));
+        assert!(t1
+            .content_order
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|entry| matches!(
+                entry,
+                TurnContentOrderItem::ActivityGroup { group_id }
+                    if group_id == &t1.activity_groups[0].group_id
+            )));
     }
 }

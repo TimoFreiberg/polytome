@@ -936,7 +936,7 @@ impl DaemonClient {
         })
     }
 
-    async fn get_subagent_history_raw(
+    pub async fn get_subagent_history_raw(
         &self,
         handle: &str,
         offset: Option<u64>,

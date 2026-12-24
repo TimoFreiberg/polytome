@@ -494,6 +494,8 @@ impl Core {
             }),
             subscriptions: StdMutex::new(SubscriptionTable::default()),
             evidence_sync_errors: StdMutex::new(HashMap::new()),
+            subagent_history_cache: StdMutex::new(HashMap::new()),
+            subagent_history_cache_seq: AtomicU64::new(0),
             #[cfg(test)]
             test_subscribe_before_connect: StdMutex::new(None),
             #[cfg(test)]
@@ -960,6 +962,15 @@ impl Core {
     }
 }
 
+const MAX_SUBAGENT_HISTORY_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone)]
+struct SubagentHistoryCacheEntry {
+    raw: Vec<Value>,
+    projected: Option<pt_bridge::SubagentHistoryResponse>,
+    last_used: u64,
+}
+
 pub type ExternalLauncher = Arc<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
 
 pub(crate) struct Inner {
@@ -982,6 +993,8 @@ pub(crate) struct Inner {
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<SubscriptionTable>,
     evidence_sync_errors: StdMutex<HashMap<String, String>>,
+    subagent_history_cache: StdMutex<HashMap<(String, String), SubagentHistoryCacheEntry>>,
+    subagent_history_cache_seq: AtomicU64,
     #[cfg(test)]
     test_subscribe_before_connect: StdMutex<Option<SubscribeBeforeConnectHook>>,
     #[cfg(test)]
@@ -7744,11 +7757,104 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             limit,
         } => {
             let connection = connect_session(inner, &session_key).await?;
-            let response = connection
+            let (page_raw, truncated) = connection
                 .client
-                .get_subagent_history(&handle, offset, limit)
+                .get_subagent_history_raw(&handle, offset, limit)
                 .await
                 .map_err(client_error_to_rpc)?;
+            let req_offset = offset.unwrap_or(0);
+            let page_count = page_raw.len() as u64;
+            let cache_key = (session_key.clone(), handle.clone());
+            let touch = inner
+                .subagent_history_cache_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+
+            enum CacheOutcome {
+                Cached(pt_bridge::SubagentHistoryResponse),
+                ProjectCumulative(Vec<Value>),
+                ProjectStandalone(Vec<Value>),
+            }
+
+            let outcome = {
+                let mut cache = inner
+                    .subagent_history_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if req_offset == 0 {
+                    if !cache.contains_key(&cache_key)
+                        && cache.len() >= MAX_SUBAGENT_HISTORY_CACHE_ENTRIES
+                    {
+                        if let Some(oldest_key) = cache
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.last_used)
+                            .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&oldest_key);
+                        }
+                    }
+                    let all_raw = page_raw.clone();
+                    cache.insert(
+                        cache_key.clone(),
+                        SubagentHistoryCacheEntry {
+                            raw: page_raw,
+                            projected: None,
+                            last_used: touch,
+                        },
+                    );
+                    CacheOutcome::ProjectCumulative(all_raw)
+                } else if let Some(entry) = cache.get_mut(&cache_key) {
+                    entry.last_used = touch;
+                    if (entry.raw.len() as u64) >= req_offset {
+                        if page_raw.is_empty() && (entry.raw.len() as u64) == req_offset {
+                            if let Some(mut cached) = entry.projected.clone() {
+                                cached.offset = req_offset;
+                                cached.message_count = 0;
+                                cached.truncated = truncated;
+                                cached.cumulative = true;
+                                CacheOutcome::Cached(cached)
+                            } else {
+                                CacheOutcome::ProjectCumulative(entry.raw.clone())
+                            }
+                        } else {
+                            entry.raw.truncate(req_offset as usize);
+                            entry.raw.extend(page_raw);
+                            entry.projected = None;
+                            CacheOutcome::ProjectCumulative(entry.raw.clone())
+                        }
+                    } else {
+                        CacheOutcome::ProjectStandalone(page_raw)
+                    }
+                } else {
+                    CacheOutcome::ProjectStandalone(page_raw)
+                }
+            };
+
+            let response = match outcome {
+                CacheOutcome::Cached(response) => response,
+                CacheOutcome::ProjectCumulative(all_raw) => {
+                    let mut projected =
+                        pt_client::project_subagent_page(&handle, &all_raw, 0, truncated);
+                    {
+                        let mut cache = inner
+                            .subagent_history_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = cache.get_mut(&cache_key) {
+                            if entry.raw.len() == all_raw.len() {
+                                entry.projected = Some(projected.clone());
+                            }
+                        }
+                    }
+                    projected.offset = req_offset;
+                    projected.message_count = page_count;
+                    projected.cumulative = true;
+                    projected
+                }
+                CacheOutcome::ProjectStandalone(page_raw) => {
+                    pt_client::project_subagent_page(&handle, &page_raw, req_offset, truncated)
+                }
+            };
             encode(response)
         }
         BridgeRequest::SearchSessionFiles {

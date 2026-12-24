@@ -798,7 +798,13 @@ function Job(p: DocumentProps) {
           subagentItems = page.items;
           subagentNextOffset = page.nextOffset;
         }
-        return { kind: "agent" as const, items: page.items };
+        return {
+          kind: "agent" as const,
+          items: page.items,
+          truncated: page.truncated,
+          nonAdvancing: page.nonAdvancing,
+          nextOffset: page.nextOffset,
+        };
       }
       const res = await call({
         type: "get_job_output",
@@ -1067,58 +1073,106 @@ function Job(p: DocumentProps) {
             {(d) => (
               <Show
                 when={d().kind === "job"}
-                fallback={
-                  <Transcript
-                    sessionKey={`${session_key}\0${p.pane.id}`}
-                    readAttachment={(artifact_id, offset) =>
-                      p.client.call({
-                        type: "read_attachment",
-                        session_key,
-                        artifact_id,
-                        offset,
-                      })
-                    }
-                    items={
-                      (
-                        d() as Extract<
-                          NonNullable<ReturnType<typeof data>>,
-                          { kind: "agent" }
+                fallback={(() => {
+                  const agentData = () =>
+                    d() as Extract<
+                      NonNullable<ReturnType<typeof data>>,
+                      { kind: "agent" }
+                    >;
+                  return (
+                    <>
+                      <Show when={agentData().nonAdvancing}>
+                        <div
+                          class="job-history-banner is-error"
+                          role="alert"
+                          data-subagent-pagination-error
                         >
-                      ).items
-                    }
-                    onResolveFileLink={async ({ candidate }) => {
-                      try {
-                        const res = await p.client.call({
-                          type: "resolve_transcript_paths",
-                          session_key,
-                          candidates: [candidate],
-                        });
-                        const projectPath =
-                          p.view.header.project_cwd ||
-                          p.view.header.cwd ||
-                          p.client.summary(session_key)?.project_path;
-                        openResolvedFileLink(
-                          res.matches[0],
-                          (rel_path, opts) => {
-                            window.dispatchEvent(
-                              new CustomEvent("pt-open-file", {
-                                detail: {
-                                  session_key,
-                                  rel_path,
-                                  line: opts?.line,
-                                  resolution: opts?.resolution ?? null,
-                                },
-                              }),
+                          <span>
+                            History pagination stalled at message{" "}
+                            {agentData().nextOffset}: server reported more
+                            messages without advancing offset.
+                          </span>
+                          <button
+                            type="button"
+                            class="pane-head-btn"
+                            data-subagent-load-more
+                            disabled={data.loading}
+                            onClick={() => void refetch()}
+                          >
+                            {data.loading ? "Loading…" : "Retry"}
+                          </button>
+                        </div>
+                      </Show>
+                      <Show
+                        when={
+                          agentData().truncated && !agentData().nonAdvancing
+                        }
+                      >
+                        <div
+                          class="job-history-banner"
+                          data-subagent-truncated
+                        >
+                          <span>
+                            Showing first {agentData().nextOffset} messages —
+                            more history is available.
+                          </span>
+                          <button
+                            type="button"
+                            class="pane-head-btn"
+                            data-subagent-load-more
+                            disabled={data.loading}
+                            onClick={() => void refetch()}
+                          >
+                            {data.loading ? "Loading…" : "Load more"}
+                          </button>
+                        </div>
+                      </Show>
+                      <Transcript
+                        sessionKey={`${session_key}\0${p.pane.id}`}
+                        readAttachment={(artifact_id, offset) =>
+                          p.client.call({
+                            type: "read_attachment",
+                            session_key,
+                            artifact_id,
+                            offset,
+                          })
+                        }
+                        items={agentData().items}
+                        onResolveFileLink={async ({ candidate }) => {
+                          try {
+                            const res = await p.client.call({
+                              type: "resolve_transcript_paths",
+                              session_key,
+                              candidates: [candidate],
+                            });
+                            const projectPath =
+                              p.view.header.project_cwd ||
+                              p.view.header.cwd ||
+                              p.client.summary(session_key)?.project_path;
+                            openResolvedFileLink(
+                              res.matches[0],
+                              (rel_path, opts) => {
+                                window.dispatchEvent(
+                                  new CustomEvent("pt-open-file", {
+                                    detail: {
+                                      session_key,
+                                      rel_path,
+                                      line: opts?.line,
+                                      resolution: opts?.resolution ?? null,
+                                    },
+                                  }),
+                                );
+                              },
+                              projectPath,
                             );
-                          },
-                          projectPath,
-                        );
-                      } catch {
-                        // Ignore unresolvable or remote-unsupported links.
-                      }
-                    }}
-                  />
-                }
+                          } catch {
+                            // Ignore unresolvable or remote-unsupported links.
+                          }
+                        }}
+                      />
+                    </>
+                  );
+                })()}
               >
                 <Show when={stream()} keyed>
                   {(activeStream) => (
