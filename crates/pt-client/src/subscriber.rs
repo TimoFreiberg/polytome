@@ -119,6 +119,10 @@ impl SessionSubscriber {
         self.lock_reducer().activity_machine().clone()
     }
 
+    pub fn is_outcome_pending(&self) -> bool {
+        self.lock_reducer().activity_machine().is_outcome_pending()
+    }
+
     pub fn set_unread(&self, unread: bool) {
         self.lock_reducer().set_unread(unread);
     }
@@ -871,10 +875,85 @@ async fn daemon_reader_loop(
 }
 
 const MAX_JOBS_RETRY_ATTEMPTS: u32 = 5;
+const MAX_OUTCOME_RETRY_ATTEMPTS: u32 = 8;
 
 struct JobsRetryState {
     deadline: tokio::time::Instant,
     attempt: u32,
+}
+
+enum OutcomeRetryState {
+    Scheduled {
+        deadline: tokio::time::Instant,
+        attempt: u32,
+    },
+    Exhausted,
+}
+
+fn outcome_retry_backoff(delay: Duration, attempt: u32) -> Duration {
+    let base = delay.max(Duration::from_millis(25));
+    let factor = 1u32.checked_shl(attempt.min(5)).unwrap_or(32);
+    base.saturating_mul(factor).min(Duration::from_secs(2))
+}
+
+fn sync_outcome_retry(
+    subscriber: &SessionSubscriber,
+    delay: Duration,
+    outcome_retry: &mut Option<OutcomeRetryState>,
+) {
+    if !subscriber.is_outcome_pending() {
+        *outcome_retry = None;
+        return;
+    }
+    if outcome_retry.is_none() {
+        *outcome_retry = Some(OutcomeRetryState::Scheduled {
+            deadline: tokio::time::Instant::now() + outcome_retry_backoff(delay, 0),
+            attempt: 0,
+        });
+    }
+}
+
+async fn handle_pending_outcome_retry(
+    subscriber: &Arc<SessionSubscriber>,
+    events_tx: &mpsc::UnboundedSender<BridgeEvent>,
+    delay: Duration,
+    attempt: u32,
+    outcome_retry: &mut Option<OutcomeRetryState>,
+    resync_reason: &mut Option<SnapshotReplaceReason>,
+) -> bool {
+    if !subscriber.is_outcome_pending() {
+        *outcome_retry = None;
+        return true;
+    }
+    match subscriber.fetch_history_delta().await {
+        Ok(events) => {
+            if !forward(events_tx, events) {
+                return false;
+            }
+            if !subscriber.is_outcome_pending() {
+                *outcome_retry = None;
+            } else if attempt + 1 < MAX_OUTCOME_RETRY_ATTEMPTS {
+                let next_attempt = attempt + 1;
+                *outcome_retry = Some(OutcomeRetryState::Scheduled {
+                    deadline: tokio::time::Instant::now()
+                        + outcome_retry_backoff(delay, next_attempt),
+                    attempt: next_attempt,
+                });
+            } else {
+                *outcome_retry = Some(OutcomeRetryState::Exhausted);
+            }
+            true
+        }
+        Err(error) => {
+            *outcome_retry = None;
+            let diag_events = subscriber.record_history_delta_error(&error);
+            if !forward(events_tx, diag_events) {
+                return false;
+            }
+            *resync_reason = Some(SnapshotReplaceReason::Resync);
+            true
+        }
+    }
 }
 
 fn is_transient_jobs_error(error: &ClientError) -> bool {
@@ -1021,6 +1100,8 @@ async fn run_subscription(
         Some(daemon_stream),
     ));
     let mut jobs_retry: Option<JobsRetryState> = None;
+    let mut outcome_retry: Option<OutcomeRetryState> = None;
+    sync_outcome_retry(&subscriber, delay, &mut outcome_retry);
 
     loop {
         let mut resync_reason: Option<SnapshotReplaceReason> = None;
@@ -1048,6 +1129,31 @@ async fn run_subscription(
                         delay,
                         state.attempt,
                         &mut jobs_retry,
+                        &mut resync_reason,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+            },
+            _ = async {
+                match outcome_retry.as_ref() {
+                    Some(OutcomeRetryState::Scheduled { deadline, .. }) => {
+                        tokio::time::sleep_until(*deadline).await
+                    }
+                    Some(OutcomeRetryState::Exhausted) | None => {
+                        std::future::pending::<()>().await
+                    }
+                }
+            } => {
+                if let Some(OutcomeRetryState::Scheduled { attempt, .. }) = outcome_retry.take() {
+                    if !handle_pending_outcome_retry(
+                        &subscriber,
+                        &events_tx,
+                        delay,
+                        attempt,
+                        &mut outcome_retry,
                         &mut resync_reason,
                     )
                     .await
@@ -1210,6 +1316,7 @@ async fn run_subscription(
         }
         if let Some(reason) = resync_reason {
             jobs_retry = None;
+            outcome_retry = None;
             sync_task.abort();
             daemon_task.abort();
             if !do_resync(
@@ -1228,5 +1335,6 @@ async fn run_subscription(
             sync_task = new_sync;
             daemon_task = new_daemon;
         }
+        sync_outcome_retry(&subscriber, delay, &mut outcome_retry);
     }
 }

@@ -78,6 +78,18 @@ pub enum ActivityTransition {
         anonymous_turn_in_flight: bool,
         systemic_error: Option<String>,
     },
+    /// Reconcile live activity state against a fresh baseline snapshot during resync.
+    /// Confirmed outcomes are applied to previously tracked active/pending turns (and any
+    /// unfinalized turns that finished while disconnected) BEFORE finalizing remaining
+    /// historical turns. Transient resync/history/jobs errors are cleared while existing
+    /// turn errors and acknowledgements are preserved unless retired by a newer turn or outcome.
+    ReconcileBaseline {
+        finalized_turn_ids: Vec<String>,
+        confirmed_outcomes: Vec<(String, TurnOutcomeClass)>,
+        active_turn_id: Option<String>,
+        anonymous_turn_in_flight: bool,
+        systemic_error: Option<String>,
+    },
     /// A new turn started with the given `turn_id` / `prompt_id`.
     /// Retires previous turn's error and unread state; sets active in-flight turn.
     TurnStarted { turn_id: String },
@@ -88,6 +100,13 @@ pub enum ActivityTransition {
     TurnOutcome {
         turn_id: String,
         outcome: TurnOutcomeClass,
+    },
+    /// A non-terminal turn error (e.g. `ModelError`) scoped to a turn identity.
+    /// Rejects errors belonging to finalized or superseded prompts, applying only when
+    /// `turn_id` matches the active/pending turn or is untargeted while active.
+    TurnError {
+        turn_id: Option<String>,
+        message: String,
     },
     /// The active turn disappeared from live/polled state before its terminal outcome was visible.
     /// Keeps the turn pending without inferring success so the caller retries without advancing
@@ -288,6 +307,113 @@ pub fn apply_activity_transition(
             machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
         }
 
+        ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids,
+            confirmed_outcomes,
+            active_turn_id,
+            anonymous_turn_in_flight,
+            systemic_error,
+        } => {
+            let prev_primary = machine.errors.primary_error();
+            let active_turn_id = active_turn_id.filter(|id| !id.is_empty());
+
+            // A successful baseline reload clears transient fetch/resync errors while preserving
+            // any existing turn error unless retired below by a new turn or terminal outcome.
+            machine.errors.clear(SessionErrorDomain::Resync);
+            machine.errors.clear(SessionErrorDomain::History);
+            machine.errors.clear(SessionErrorDomain::Jobs);
+
+            // If a previously active turn is no longer active and has no outcome of its own,
+            // do not let it block newer confirmed outcomes that completed while disconnected.
+            if let Some(prev_active) = machine.active_turn_id.as_deref() {
+                let prev_still_active = active_turn_id.as_deref() == Some(prev_active);
+                let prev_has_outcome = confirmed_outcomes
+                    .iter()
+                    .any(|(id, _)| id == prev_active);
+                let other_unfinalized_outcome = confirmed_outcomes
+                    .iter()
+                    .any(|(id, _)| id != prev_active && !machine.finalized_turns.contains(id));
+                if !prev_still_active && !prev_has_outcome && other_unfinalized_outcome {
+                    machine.active_turn_id = None;
+                    machine.pending_outcome_turn_id = None;
+                }
+            }
+
+            // Reconcile confirmed outcomes BEFORE finalizing remaining historical turns so
+            // tracked turns that finished during disconnect mark unread completion or error.
+            for (turn_id, outcome) in confirmed_outcomes {
+                let _ = apply_activity_transition(
+                    machine,
+                    ActivityTransition::TurnOutcome { turn_id, outcome },
+                );
+            }
+
+            if let Some(turn_id) = active_turn_id.clone() {
+                if machine.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+                    machine.pending_outcome_turn_id = None;
+                    machine.pending_outcome_anonymous = false;
+                    machine.anonymous_turn_in_flight = false;
+                } else {
+                    machine.finalized_turns.remove(&turn_id);
+                    machine.register_turn(&turn_id);
+                    machine.active_turn_id = Some(turn_id);
+                    machine.anonymous_turn_in_flight = false;
+                    machine.pending_outcome_turn_id = None;
+                    machine.pending_outcome_anonymous = false;
+                    machine.errors.clear(SessionErrorDomain::Turn);
+                    machine.unread_completion = false;
+                    machine.unread_error = false;
+                    machine.acknowledged_error = None;
+                }
+            } else if anonymous_turn_in_flight {
+                if machine.active_turn_id.is_none() && !machine.anonymous_turn_in_flight {
+                    machine.anonymous_turn_in_flight = true;
+                    machine.pending_outcome_turn_id = None;
+                    machine.pending_outcome_anonymous = false;
+                    machine.errors.clear(SessionErrorDomain::Turn);
+                    machine.unread_completion = false;
+                    machine.unread_error = false;
+                    machine.acknowledged_error = None;
+                } else {
+                    machine.active_turn_id = None;
+                    machine.anonymous_turn_in_flight = true;
+                    machine.pending_outcome_turn_id = None;
+                    machine.pending_outcome_anonymous = false;
+                }
+            } else {
+                if let Some(prev_active) = machine.active_turn_id.take() {
+                    if !machine.finalized_turns.contains(&prev_active)
+                        && finalized_turn_ids.iter().any(|id| id == &prev_active)
+                    {
+                        machine.pending_outcome_turn_id = Some(prev_active);
+                    }
+                }
+                if let Some(prev_pending) = machine.pending_outcome_turn_id.clone() {
+                    if machine.finalized_turns.contains(&prev_pending)
+                        || !finalized_turn_ids.iter().any(|id| id == &prev_pending)
+                    {
+                        machine.pending_outcome_turn_id = None;
+                    }
+                }
+                machine.anonymous_turn_in_flight = false;
+                machine.pending_outcome_anonymous = false;
+            }
+
+            for id in finalized_turn_ids {
+                if !id.is_empty()
+                    && machine.active_turn_id.as_deref() != Some(id.as_str())
+                    && machine.pending_outcome_turn_id.as_deref() != Some(id.as_str())
+                {
+                    machine.finalized_turns.insert(id);
+                }
+            }
+
+            machine
+                .errors
+                .set(SessionErrorDomain::Systemic, systemic_error);
+            machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
+        }
+
         ActivityTransition::TurnStarted { turn_id } => {
             if turn_id.is_empty() {
                 return false;
@@ -394,6 +520,36 @@ pub fn apply_activity_transition(
                     machine.acknowledged_error = None;
                 }
             }
+        }
+
+        ActivityTransition::TurnError { turn_id, message } => {
+            match turn_id.filter(|id| !id.is_empty()) {
+                Some(id) => {
+                    if machine.finalized_turns.contains(&id)
+                        || machine.is_strictly_older_turn(&id)
+                    {
+                        return false;
+                    }
+                    let matches_active_or_pending =
+                        machine.active_turn_id.as_deref() == Some(id.as_str())
+                            || machine.pending_outcome_turn_id.as_deref() == Some(id.as_str())
+                            || (machine.active_turn_id.is_none()
+                                && machine.pending_outcome_turn_id.is_none()
+                                && (machine.anonymous_turn_in_flight
+                                    || machine.pending_outcome_anonymous));
+                    if !matches_active_or_pending {
+                        return false;
+                    }
+                }
+                None => {
+                    if !machine.turn_in_flight() {
+                        return false;
+                    }
+                }
+            }
+            let prev_primary = machine.errors.primary_error();
+            machine.errors.set(SessionErrorDomain::Turn, Some(message));
+            machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
         }
 
         ActivityTransition::TurnDisappearedWithoutOutcome => {
@@ -603,5 +759,133 @@ mod tests {
             m.discreet_error().as_deref(),
             Some("jobs refresh failed: lookalike turn error")
         );
+    }
+
+    #[test]
+    fn delayed_turn_error_for_finalized_or_superseded_turn_is_ignored() {
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t1".into(),
+        });
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        });
+        assert_eq!(m.error_domains().turn, None);
+
+        // Delayed error for already-finalized t1 while idle must be ignored.
+        assert!(!m.apply(ActivityTransition::TurnError {
+            turn_id: Some("t1".into()),
+            message: "late model error".into(),
+        }));
+        assert_eq!(m.error_domains().turn, None);
+        assert!(!m.unread_error());
+
+        // Start t2, then supersede with t3; delayed error for t2 must not contaminate t3.
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t2".into(),
+        });
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t3".into(),
+        });
+        assert!(!m.apply(ActivityTransition::TurnError {
+            turn_id: Some("t2".into()),
+            message: "superseded t2 error".into(),
+        }));
+        assert_eq!(m.error_domains().turn, None);
+
+        // Error targeting active t3 applies while keeping t3 in-flight.
+        assert!(m.apply(ActivityTransition::TurnError {
+            turn_id: Some("t3".into()),
+            message: "active t3 error".into(),
+        }));
+        assert!(m.turn_in_flight());
+        assert_eq!(m.error_domains().turn.as_deref(), Some("active t3 error"));
+    }
+
+    #[test]
+    fn reconcile_baseline_marks_unread_for_turns_finishing_during_disconnect() {
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::SeedBaseline {
+            finalized_turn_ids: vec!["t0".into()],
+            active_turn_id: Some("t1".into()),
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(m.turn_in_flight());
+
+        // Disconnect & resync after t1 completed while disconnected.
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into(), "t1".into()],
+            confirmed_outcomes: vec![
+                ("t0".into(), TurnOutcomeClass::Completed),
+                ("t1".into(), TurnOutcomeClass::Completed),
+            ],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(!m.turn_in_flight());
+        assert!(m.unread_completion());
+        assert!(!m.unread_error());
+
+        // Operator clears unread; subsequent ordinary resync must NOT re-mark unread.
+        m.apply(ActivityTransition::SetUnread { unread: false });
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into(), "t1".into()],
+            confirmed_outcomes: vec![
+                ("t0".into(), TurnOutcomeClass::Completed),
+                ("t1".into(), TurnOutcomeClass::Completed),
+            ],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(!m.unread_completion());
+
+        // Now start t2, disconnect, and resync after t2 failed while disconnected.
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t2".into(),
+        });
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into(), "t1".into(), "t2".into()],
+            confirmed_outcomes: vec![
+                ("t0".into(), TurnOutcomeClass::Completed),
+                ("t1".into(), TurnOutcomeClass::Completed),
+                (
+                    "t2".into(),
+                    TurnOutcomeClass::Failed {
+                        message: "Turn failed".into(),
+                    },
+                ),
+            ],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert!(!m.turn_in_flight());
+        assert!(!m.unread_completion());
+        assert!(m.unread_error());
+        assert_eq!(m.error_domains().turn.as_deref(), Some("Turn failed"));
+
+        // Another ordinary resync preserves the turn error and unread_error state.
+        m.apply(ActivityTransition::ReconcileBaseline {
+            finalized_turn_ids: vec!["t0".into(), "t1".into(), "t2".into()],
+            confirmed_outcomes: vec![
+                ("t0".into(), TurnOutcomeClass::Completed),
+                ("t1".into(), TurnOutcomeClass::Completed),
+                (
+                    "t2".into(),
+                    TurnOutcomeClass::Failed {
+                        message: "Turn failed".into(),
+                    },
+                ),
+            ],
+            active_turn_id: None,
+            anonymous_turn_in_flight: false,
+            systemic_error: None,
+        });
+        assert_eq!(m.error_domains().turn.as_deref(), Some("Turn failed"));
+        assert!(m.unread_error());
     }
 }

@@ -3670,3 +3670,107 @@ async fn fetch_history_tail_paginates_across_multiple_pages_from_offset() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn subscribed_pending_outcome_retries_history_without_further_sse_frames() {
+    let handle = start_sim("0simpendingretry").await;
+    let client = client_for(&handle);
+    let config = SessionSubscriberConfig {
+        reconnect_delay_ms: 25,
+        ..SessionSubscriberConfig::default()
+    };
+    let sub = start_sub(&handle, config).await;
+    let controller = handle.controller();
+
+    // Start a turn without emitting a turn outcome so it remains in-flight.
+    let run = controller.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose("Working on outcome retry...")
+            .without_turn_outcome()
+            .leave_open(),
+    );
+    let prompt_id = run.prompt_id.clone();
+
+    wait_for_summary(
+        &sub,
+        |summary| summary.activity.turn_in_flight,
+        "turn in flight",
+    )
+    .await;
+
+    // Emit SessionIdle BEFORE the history outcome is visible.
+    controller.emit_daemon_event(
+        serde_json::from_value(json!({
+            "type": "session_idle",
+            "prompt_id": prompt_id,
+        }))
+        .expect("session_idle event"),
+    );
+
+    let pending_deadline = Instant::now() + Duration::from_secs(5);
+    while !sub.subscriber().is_outcome_pending() {
+        assert!(
+            Instant::now() < pending_deadline,
+            "timed out waiting for pending outcome after SessionIdle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(sub.summary().activity.turn_in_flight);
+    assert!(!sub.summary().activity.unread_completion);
+
+    // Wait briefly so at least one retry observes history without the outcome yet.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(sub.subscriber().is_outcome_pending());
+    assert!(sub.summary().activity.turn_in_flight);
+
+    // Append TurnOutcomeV1 directly to /history WITHOUT emitting any further SSE frame.
+    let mut history_items = client
+        .get_history(Some("fresh"), None, Some(500))
+        .await
+        .expect("fetch current history")
+        .value
+        .items;
+    let next_index = history_items
+        .last()
+        .map(|item| item.raw_index + 1)
+        .unwrap_or(0);
+    let outcome_item = pt_wire::PublicHistoryItemV1 {
+        raw_index: next_index,
+        lineage: "main".into(),
+        attribution: pt_wire::PublicAttributionV1 {
+            facet: None,
+            model: None,
+            provenance: "assistant".into(),
+            secret_coverage: "none".into(),
+            unknown_fields: BTreeMap::new(),
+        },
+        prompt_id: Some(prompt_id.clone()),
+        emitted_at: Some("2099-01-01T00:00:05Z".into()),
+        body: pt_wire::PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+            prompt_id: prompt_id.clone(),
+            outcome: "completed".into(),
+            ended_at: "2099-01-01T00:00:05Z".into(),
+            superseded_by: None,
+            unknown_fields: BTreeMap::new(),
+        }),
+        unknown_fields: BTreeMap::new(),
+    };
+    history_items.push(outcome_item);
+    controller.set_history(history_items);
+
+    // Bounded-backoff history retry must fetch the outcome and settle the turn with no SSE frames.
+    wait_for_summary(
+        &sub,
+        |summary| {
+            !summary.activity.turn_in_flight
+                && summary.activity.unread_completion
+                && !summary.activity.unread_error
+        },
+        "pending outcome settled via bounded retry",
+    )
+    .await;
+    assert!(!sub.subscriber().is_outcome_pending());
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}

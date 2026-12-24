@@ -3447,8 +3447,15 @@ impl SessionReducer {
             vec![self.tracked_cwd.clone()]
         };
 
+        let mut confirmed_outcomes: Vec<(String, TurnOutcomeClass)> = Vec::new();
         for item in &history_items {
             let _ = self.apply_history_item(item, false, false);
+            if let PublicHistoryBodyV1::TurnOutcomeV1(body) = &item.body {
+                confirmed_outcomes.push((
+                    body.prompt_id.clone(),
+                    classify_turn_outcome(&body.outcome, None),
+                ));
+            }
         }
 
         if let Some(trunc) = &history_truncation {
@@ -3501,13 +3508,24 @@ impl SessionReducer {
 
         let anonymous_turn_in_flight = state_value.turn_in_flight && active_turn_id.is_none();
         let systemic_error = summarize_systemic_failure(&state_value.systemic_failure);
-        self.activity_machine
-            .apply(ActivityTransition::SeedBaseline {
-                finalized_turn_ids,
-                active_turn_id,
-                anonymous_turn_in_flight,
-                systemic_error,
-            });
+        if reason == SnapshotReplaceReason::Initial {
+            self.activity_machine
+                .apply(ActivityTransition::SeedBaseline {
+                    finalized_turn_ids,
+                    active_turn_id,
+                    anonymous_turn_in_flight,
+                    systemic_error,
+                });
+        } else {
+            self.activity_machine
+                .apply(ActivityTransition::ReconcileBaseline {
+                    finalized_turn_ids,
+                    confirmed_outcomes,
+                    active_turn_id,
+                    anonymous_turn_in_flight,
+                    systemic_error,
+                });
+        }
 
         let surviving_turns = self.surviving_turns();
         let fresh_evidence = std::mem::take(&mut self.evidence);
@@ -4093,6 +4111,7 @@ impl SessionReducer {
         diagnostics: &[UnknownWireDiagnostic],
     ) -> Vec<BridgeEvent> {
         let mut events = Vec::new();
+        let before_activity = self.activity();
         self.last_history_delta_error = None;
         let cleared_history_error = self
             .activity_machine
@@ -4104,7 +4123,7 @@ impl SessionReducer {
             events.extend(self.apply_history_item(item, true, true));
         }
         events.extend(self.record_unknown_diagnostics(diagnostics));
-        if cleared_history_error {
+        if cleared_history_error || self.activity() != before_activity {
             events.extend(self.header_updated_event());
         }
         if let Some(trunc) = self.history_truncation.as_mut() {
@@ -4833,11 +4852,9 @@ impl SessionReducer {
                 if event.subagent_handle.is_none() {
                     let message = value_to_string(&event.error)
                         .unwrap_or_else(|| event.error.to_string());
+                    let turn_id = (!event.prompt_id.is_empty()).then(|| event.prompt_id.clone());
                     self.activity_machine
-                        .apply(ActivityTransition::SetDomainError {
-                            domain: SessionErrorDomain::Turn,
-                            message: Some(message),
-                        });
+                        .apply(ActivityTransition::TurnError { turn_id, message });
                 }
             }
             DaemonEvent::Interrogative(_) | DaemonEvent::AskUserQuestion(_) => {
@@ -7639,5 +7656,142 @@ mod tests {
         assert!(act.turn_in_flight);
         assert_eq!(act.error_domains.turn, None);
         assert!(act.error_domains.resync.is_some());
+    }
+
+    #[test]
+    fn delayed_model_error_for_finalized_or_superseded_prompt_is_ignored() {
+        let mut r = test_reducer();
+        let _ = r.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r, "2", 1, "t1");
+        send_daemon(
+            &mut r,
+            DaemonEvent::TurnOutcomeV1(pt_wire::TurnOutcomeV1DaemonEvent {
+                prompt_id: "t1".into(),
+                outcome: "completed".into(),
+                superseded_by: None,
+                ended_at: "2026-12-20T12:00:05Z".into(),
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert!(!r.activity().turn_in_flight);
+        assert_eq!(r.activity().error_domains.turn, None);
+
+        // Delayed ModelError for finalized t1 must not resurrect a turn error.
+        send_daemon(
+            &mut r,
+            DaemonEvent::ModelError(pt_wire::ModelErrorDaemonEvent {
+                prompt_id: "t1".into(),
+                error: serde_json::json!("delayed t1 rate limit"),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(r.activity().error_domains.turn, None);
+        assert!(!r.activity().unread_error);
+
+        // Start t2 then supersede with t3; delayed ModelError for t2 must not contaminate t3.
+        send_sync_turn_started(&mut r, "3", 2, "t2");
+        send_sync_turn_started(&mut r, "4", 3, "t3");
+        send_daemon(
+            &mut r,
+            DaemonEvent::ModelError(pt_wire::ModelErrorDaemonEvent {
+                prompt_id: "t2".into(),
+                error: serde_json::json!("stale t2 model error"),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(r.activity().error_domains.turn, None);
+
+        // ModelError for active t3 applies while keeping t3 in-flight.
+        send_daemon(
+            &mut r,
+            DaemonEvent::ModelError(pt_wire::ModelErrorDaemonEvent {
+                prompt_id: "t3".into(),
+                error: serde_json::json!("live t3 model error"),
+                subagent_handle: None,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        assert!(r.activity().turn_in_flight);
+        assert_eq!(
+            r.activity().error_domains.turn.as_deref(),
+            Some("live t3 model error")
+        );
+    }
+
+    #[test]
+    fn resync_reconciles_turns_finishing_during_disconnect_and_preserves_turn_error() {
+        fn make_outcome_item(raw_index: u64, prompt_id: &str, outcome: &str) -> PublicHistoryItemV1 {
+            PublicHistoryItemV1 {
+                raw_index,
+                lineage: "main".into(),
+                attribution: pt_wire::PublicAttributionV1 {
+                    facet: None,
+                    model: None,
+                    provenance: "assistant".into(),
+                    secret_coverage: "none".into(),
+                    unknown_fields: BTreeMap::new(),
+                },
+                prompt_id: Some(prompt_id.into()),
+                emitted_at: Some("2026-12-20T12:00:05Z".into()),
+                body: PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                    prompt_id: prompt_id.into(),
+                    outcome: outcome.into(),
+                    ended_at: "2026-12-20T12:00:05Z".into(),
+                    superseded_by: None,
+                    unknown_fields: BTreeMap::new(),
+                }),
+                unknown_fields: BTreeMap::new(),
+            }
+        }
+
+        let mut r = test_reducer();
+        let _ = r.replace_baseline(
+            make_idle_baseline(0, serde_json::Value::Null),
+            SnapshotReplaceReason::Initial,
+        );
+        send_sync_turn_started(&mut r, "2", 1, "t1");
+        assert!(r.activity().turn_in_flight);
+
+        // While disconnected, t1 completed and appears in the resync baseline history.
+        let mut resync_completed = make_idle_baseline(0, serde_json::Value::Null);
+        resync_completed
+            .history_items
+            .push(make_outcome_item(0, "t1", "completed"));
+        let _ = r.replace_baseline(resync_completed, SnapshotReplaceReason::Resync);
+        assert!(!r.activity().turn_in_flight);
+        assert!(r.activity().unread_completion);
+        assert!(!r.activity().unread_error);
+
+        // Start t2, then resync after t2 failed while disconnected.
+        send_sync_turn_started(&mut r, "3", 2, "t2");
+        let mut resync_failed = make_idle_baseline(0, serde_json::Value::Null);
+        resync_failed
+            .history_items
+            .push(make_outcome_item(0, "t1", "completed"));
+        resync_failed
+            .history_items
+            .push(make_outcome_item(1, "t2", "failed"));
+        let _ = r.replace_baseline(resync_failed, SnapshotReplaceReason::Resync);
+        assert!(!r.activity().turn_in_flight);
+        assert!(!r.activity().unread_completion);
+        assert!(r.activity().unread_error);
+        assert_eq!(r.activity().error_domains.turn.as_deref(), Some("Turn failed"));
+
+        // An ordinary resync afterwards preserves the existing turn failure and unread state.
+        let mut resync_again = make_idle_baseline(0, serde_json::Value::Null);
+        resync_again
+            .history_items
+            .push(make_outcome_item(0, "t1", "completed"));
+        resync_again
+            .history_items
+            .push(make_outcome_item(1, "t2", "failed"));
+        let _ = r.replace_baseline(resync_again, SnapshotReplaceReason::Resync);
+        assert_eq!(r.activity().error_domains.turn.as_deref(), Some("Turn failed"));
+        assert!(r.activity().unread_error);
     }
 }
