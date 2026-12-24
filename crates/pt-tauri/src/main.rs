@@ -712,7 +712,14 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
     )
 }
 
-fn is_allowed_main_navigation(url: &tauri::Url, dev_origin: Option<&tauri::Url>) -> bool {
+// wry's `.on_navigation` policy fires for both main-frame and subframe/iframe
+// navigations on WKWebView, so the bound loopback sandbox origin must be
+// permitted alongside the app origin for `<agent-embed>` and artifact iframes.
+fn is_allowed_main_navigation(
+    url: &tauri::Url,
+    dev_origin: Option<&tauri::Url>,
+    sandbox_port: Option<u16>,
+) -> bool {
     let is_packaged = match url.scheme() {
         "tauri" => url.host_str() == Some("localhost") && url.port().is_none(),
         "http" | "https" => url.host_str() == Some("tauri.localhost") && url.port().is_none(),
@@ -720,6 +727,17 @@ fn is_allowed_main_navigation(url: &tauri::Url, dev_origin: Option<&tauri::Url>)
     };
     if is_packaged {
         return true;
+    }
+    if let Some(port) = sandbox_port.filter(|&port| port != 0) {
+        if url.scheme() == "http"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str() == Some("127.0.0.1")
+            && url.port() == Some(port)
+            && url.path().starts_with("/sandbox/")
+        {
+            return true;
+        }
     }
     if let Some(dev) = dev_origin {
         return dev.host_str().is_some()
@@ -1385,9 +1403,12 @@ fn main() {
             let dev_origin = cfg!(debug_assertions)
                 .then(|| app.config().build.dev_url.clone())
                 .flatten();
+            let sandbox_port = (core.sandbox_port() != 0).then_some(core.sandbox_port());
             let mut builder = tauri::WebviewWindowBuilder::from_config(app, &win_cfg)?
                 .disable_drag_drop_handler()
-                .on_navigation(move |url| is_allowed_main_navigation(url, dev_origin.as_ref()))
+                .on_navigation(move |url| {
+                    is_allowed_main_navigation(url, dev_origin.as_ref(), sandbox_port)
+                })
                 .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny);
             #[cfg(target_os = "macos")]
             {
@@ -1623,11 +1644,11 @@ mod tests {
         ] {
             let url = tauri::Url::parse(allowed).expect("valid url");
             assert!(
-                super::is_allowed_main_navigation(&url, None),
+                super::is_allowed_main_navigation(&url, None, None),
                 "should allow packaged origin {allowed}"
             );
             assert!(
-                super::is_allowed_main_navigation(&url, Some(&dev_localhost)),
+                super::is_allowed_main_navigation(&url, Some(&dev_localhost), None),
                 "should allow packaged origin {allowed} with dev origin"
             );
         }
@@ -1640,11 +1661,11 @@ mod tests {
         ] {
             let url = tauri::Url::parse(allowed).expect("valid url");
             assert!(
-                super::is_allowed_main_navigation(&url, Some(dev)),
+                super::is_allowed_main_navigation(&url, Some(dev), None),
                 "should allow configured dev origin {allowed}"
             );
             assert!(
-                !super::is_allowed_main_navigation(&url, None),
+                !super::is_allowed_main_navigation(&url, None, None),
                 "should deny dev origin {allowed} when no dev origin is configured"
             );
         }
@@ -1666,11 +1687,11 @@ mod tests {
         ] {
             let url = tauri::Url::parse(denied).expect("valid url");
             assert!(
-                !super::is_allowed_main_navigation(&url, Some(&dev_localhost)),
+                !super::is_allowed_main_navigation(&url, Some(&dev_localhost), None),
                 "should deny {denied} with dev_localhost"
             );
             assert!(
-                !super::is_allowed_main_navigation(&url, None),
+                !super::is_allowed_main_navigation(&url, None, None),
                 "should deny {denied} with no dev origin"
             );
         }
@@ -1678,6 +1699,58 @@ mod tests {
         let config: Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
         assert_eq!(config["app"]["windows"][0]["create"], Value::Bool(false));
+    }
+
+    #[test]
+    fn main_webview_navigation_guard_allows_only_bound_sandbox_iframe_urls() {
+        let dev_localhost = tauri::Url::parse("http://localhost:5187").expect("valid dev url");
+        let bound_port = 43210;
+
+        for allowed in [
+            "http://127.0.0.1:43210/sandbox/ticket-123/index.html",
+            "http://127.0.0.1:43210/sandbox/ticket-123/nested/page.html?x=1#section",
+        ] {
+            let url = tauri::Url::parse(allowed).expect("valid url");
+            assert!(
+                super::is_allowed_main_navigation(&url, None, Some(bound_port)),
+                "should allow bound sandbox url {allowed}"
+            );
+            assert!(
+                super::is_allowed_main_navigation(&url, Some(&dev_localhost), Some(bound_port)),
+                "should allow bound sandbox url {allowed} with dev origin"
+            );
+            assert!(
+                !super::is_allowed_main_navigation(&url, None, None),
+                "should deny sandbox url {allowed} when sandbox port is unbound"
+            );
+            assert!(
+                !super::is_allowed_main_navigation(&url, None, Some(0)),
+                "should deny sandbox url {allowed} when sandbox port is 0"
+            );
+        }
+
+        for denied in [
+            "http://127.0.0.1:43211/sandbox/ticket-123/index.html",
+            "http://localhost:43210/sandbox/ticket-123/index.html",
+            "https://127.0.0.1:43210/sandbox/ticket-123/index.html",
+            "http://user:pass@127.0.0.1:43210/sandbox/ticket-123/index.html",
+            "http://127.0.0.1:43210/",
+            "http://127.0.0.1:43210/sandbox",
+            "http://127.0.0.1:43210/sandbox/../other",
+            "http://127.0.0.1:43210/__pt_vendor/tailwind-play.js",
+            "http://127.0.0.1:43210/other",
+            "https://example.com/sandbox/ticket-123/index.html",
+        ] {
+            let url = tauri::Url::parse(denied).expect("valid url");
+            assert!(
+                !super::is_allowed_main_navigation(&url, None, Some(bound_port)),
+                "should deny {denied} even when sandbox port is bound"
+            );
+            assert!(
+                !super::is_allowed_main_navigation(&url, Some(&dev_localhost), Some(bound_port)),
+                "should deny {denied} with dev origin when sandbox port is bound"
+            );
+        }
     }
 
     #[cfg(unix)]

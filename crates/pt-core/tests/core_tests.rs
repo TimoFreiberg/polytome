@@ -471,6 +471,7 @@ async fn artifact_ticket_isolation_security_and_plugin_proxy() {
         .to_string();
     let (port, path) = parse_sandbox_port(&html_url);
     assert!(port > 0);
+    assert_eq!(port, core.sandbox_port());
     assert!(path.starts_with("sandbox/"));
     assert!(path.ends_with("/index.html"));
     let frame_nonce = html_ticket["frame_nonce"]
