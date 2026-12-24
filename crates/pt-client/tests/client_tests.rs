@@ -4955,3 +4955,50 @@ async fn sustained_refresh_traffic_does_not_starve_event_delivery_or_network_pro
     let _ = spam_task.await;
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn fetch_history_from_reports_restarted_from_fresh_on_checkpoint_expiry() {
+    let config = SimConfig::new()
+        .with_history_page_item_limit(2)
+        .with_seeded_turn("turn 1", ScriptedTurn::new().with_final_prose("ans 1"))
+        .with_seeded_turn("turn 2", ScriptedTurn::new().with_final_prose("ans 2"))
+        .with_seeded_turn("turn 3", ScriptedTurn::new().with_final_prose("ans 3"));
+    let handle = SimDaemon::start(config).await.expect("start sim");
+    let client = DaemonClient::new(
+        handle.base_url(),
+        pt_client::ZeroizingToken::new(handle.token().to_string()),
+    );
+
+    // First single-page batch from fresh: no restart.
+    let page1 = pt_client::fetch_history_from(&client, None, 1)
+        .await
+        .expect("page 1");
+    assert!(!page1.restarted_from_fresh);
+    assert!(!page1.is_complete());
+    let tok1 = page1.next_page.clone().expect("next_page after page 1");
+
+    // Normal continuation without expiry: no restart, resumes past page 1.
+    let page2 = pt_client::fetch_history_from(&client, Some(&tok1), 1)
+        .await
+        .expect("page 2");
+    assert!(!page2.restarted_from_fresh);
+    let page1_max = page1.items().map(|i| i.raw_index).max().unwrap();
+    let page2_min = page2.items().map(|i| i.raw_index).min().unwrap();
+    assert!(page2_min > page1_max);
+
+    // Expire the next continuation token: fetch_history_from must restart from fresh
+    // and report `restarted_from_fresh = true` so callers discard prior accumulated pages.
+    handle.controller().expire_next_history_continuations(1);
+    let restarted = pt_client::fetch_history_from(&client, Some(&tok1), 1)
+        .await
+        .expect("restarted page 1");
+    assert!(
+        restarted.restarted_from_fresh,
+        "checkpoint expiry restart must be signalled via restarted_from_fresh"
+    );
+    let restarted_indices: Vec<u64> = restarted.items().map(|i| i.raw_index).collect();
+    let page1_indices: Vec<u64> = page1.items().map(|i| i.raw_index).collect();
+    assert_eq!(restarted_indices, page1_indices);
+
+    handle.shutdown().await;
+}

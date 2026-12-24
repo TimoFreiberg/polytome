@@ -1594,29 +1594,51 @@ async fn handle_inbound_message(
                     events.extend(subscriber.ingest_unknown_diagnostics(&[diagnostic]));
                 }
             }
+            if !drain_control_and_reducer_resync(subscriber, control_rx, stop, pending) {
+                return false;
+            }
             // Coalesce bursts of already-buffered SyncFrame records (especially
             // multiple consecutive HistoryAppended frames) before issuing one
-            // single-flight `fetch_history_delta()` call.
-            if history_appended {
+            // single-flight `fetch_history_delta()` call. Stop immediately at any
+            // rewind, epoch change, or other resync-triggering boundary so we never
+            // coalesce across invalidations or run a delta fetch ahead of resync.
+            if history_appended && pending.resync.is_none() {
                 while let Ok(next_msg) = inbound_rx.try_recv() {
                     match next_msg {
-                        Inbound::SyncFrame(next_frame) => match *next_frame {
-                            WireFrame::Decoded(decoded) => {
-                                history_appended |= matches!(
-                                    &decoded.value.record,
-                                    SyncRecordKindV1::HistoryAppended(_)
-                                );
-                                events.extend(subscriber.ingest_sync_record(
-                                    &decoded.value,
-                                    &decoded.diagnostics,
-                                ));
+                        Inbound::SyncFrame(next_frame) => {
+                            match *next_frame {
+                                WireFrame::Decoded(decoded) => {
+                                    history_appended |= matches!(
+                                        &decoded.value.record,
+                                        SyncRecordKindV1::HistoryAppended(_)
+                                    );
+                                    events.extend(subscriber.ingest_sync_record(
+                                        &decoded.value,
+                                        &decoded.diagnostics,
+                                    ));
+                                }
+                                WireFrame::Diagnostic(diagnostic) => {
+                                    events.extend(
+                                        subscriber.ingest_unknown_diagnostics(&[diagnostic]),
+                                    );
+                                }
                             }
-                            WireFrame::Diagnostic(diagnostic) => {
-                                events.extend(
-                                    subscriber.ingest_unknown_diagnostics(&[diagnostic]),
-                                );
+                            if !drain_control_and_reducer_resync(
+                                subscriber,
+                                control_rx,
+                                stop,
+                                pending,
+                            ) {
+                                return false;
                             }
-                        },
+                            if pending.resync.is_some() {
+                                break;
+                            }
+                        }
+                        Inbound::SyncDisconnected { resync: true } => {
+                            pending.merge_resync(SnapshotReplaceReason::Resync);
+                            break;
+                        }
                         other => {
                             pending_inbound.push_back(other);
                             break;
@@ -1626,6 +1648,12 @@ async fn handle_inbound_message(
             }
             if !forward_events(events_tx, control_rx, stop, pending, events).await {
                 return false;
+            }
+            if !drain_control_and_reducer_resync(subscriber, control_rx, stop, pending) {
+                return false;
+            }
+            if pending.resync.is_some() {
+                return true;
             }
             arm_flush_deadline(subscriber, coalesce_interval, flush_deadline);
             if history_appended {
@@ -1642,6 +1670,12 @@ async fn handle_inbound_message(
                 else {
                     return false;
                 };
+                if !drain_control_and_reducer_resync(subscriber, control_rx, stop, pending) {
+                    return false;
+                }
+                if pending.resync.is_some() {
+                    return true;
+                }
                 match result {
                     Ok(events) => {
                         if !forward_events(events_tx, control_rx, stop, pending, events).await {
@@ -2214,4 +2248,211 @@ async fn run_subscription(
     sync_task.abort();
     daemon_task.abort();
     flush_dirty_best_effort(&subscriber, &events_tx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pt_wire::{
+        EpochStartedSyncRecord, HistoryAppendedSyncRecord, HistoryRewrittenSyncRecord,
+        StrictDecoded, SyncRecordKindV1, SyncRecordV1,
+    };
+    use std::collections::BTreeMap;
+
+    fn make_sync_frame(revision: &str, record: SyncRecordKindV1) -> Inbound {
+        Inbound::SyncFrame(Box::new(WireFrame::Decoded(StrictDecoded {
+            value: SyncRecordV1 {
+                revision: revision.to_string(),
+                emitted_at: "2026-12-24T10:00:00Z".to_string(),
+                lineage: "main".to_string(),
+                record,
+                unknown_fields: BTreeMap::new(),
+            },
+            diagnostics: Vec::new(),
+        })))
+    }
+
+    async fn setup_baseline_subscriber() -> (Arc<SessionSubscriber>, pt_sim::SimDaemonHandle) {
+        let config = pt_sim::SimConfig::new().with_seeded_turn(
+            "turn 1",
+            pt_sim::ScriptedTurn::new().with_final_prose("ans 1"),
+        );
+        let handle = pt_sim::SimDaemon::start(config).await.expect("start sim");
+        let client = Arc::new(DaemonClient::new(
+            handle.base_url(),
+            crate::token::ZeroizingToken::new(handle.token()),
+        ));
+        let subscriber = Arc::new(SessionSubscriber::new(
+            client,
+            SessionMetadata::local(handle.session_id(), "/tmp/pt-client-test-project"),
+        ));
+        subscriber
+            .load_baseline(SnapshotReplaceReason::Initial)
+            .await
+            .expect("load baseline");
+        (subscriber, handle)
+    }
+
+    #[tokio::test]
+    async fn sync_frame_coalescing_stops_at_history_rewritten_and_skips_delta_fetch() {
+        let (subscriber, handle) = setup_baseline_subscriber().await;
+        // Shut down the daemon so any accidental `fetch_history_delta()` would fail and
+        // record a history delta error instead of cleanly deferring to resync.
+        handle.shutdown().await;
+
+        let (events_tx, mut events_rx) = mpsc::channel(32);
+        let (_control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mut stop = StopSignal { rx: stop_rx };
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(16);
+        let mut pending = PendingControl::default();
+        let mut flush_deadline = None;
+        let mut sync_task = tokio::spawn(async {});
+        let mut daemon_task = tokio::spawn(async {});
+        let mut pending_inbound = VecDeque::new();
+
+        // Buffer HistoryRewritten followed by a trailing HistoryAppended behind the first frame.
+        inbound_tx
+            .send(make_sync_frame(
+                "r2",
+                SyncRecordKindV1::HistoryRewritten(HistoryRewrittenSyncRecord {
+                    reason: "rewind".to_string(),
+                    unknown_fields: BTreeMap::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+        inbound_tx
+            .send(make_sync_frame(
+                "r3",
+                SyncRecordKindV1::HistoryAppended(HistoryAppendedSyncRecord {
+                    first_raw_index: 2,
+                    count: 1,
+                    unknown_fields: BTreeMap::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let first = make_sync_frame(
+            "r1",
+            SyncRecordKindV1::HistoryAppended(HistoryAppendedSyncRecord {
+                first_raw_index: 1,
+                count: 1,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        let keep_running = handle_inbound_message(
+            &subscriber,
+            &events_tx,
+            &mut control_rx,
+            &mut stop,
+            &inbound_tx,
+            Duration::from_millis(25),
+            Duration::from_millis(25),
+            &mut pending,
+            &mut flush_deadline,
+            &mut sync_task,
+            &mut daemon_task,
+            &mut inbound_rx,
+            &mut pending_inbound,
+            first,
+        )
+        .await;
+        assert!(keep_running);
+        assert_eq!(pending.resync, Some(SnapshotReplaceReason::Rewind));
+        assert!(
+            subscriber.last_history_delta_error().is_none(),
+            "fetch_history_delta must not run when HistoryRewritten is buffered"
+        );
+        assert!(
+            events_rx.try_recv().is_err(),
+            "no stale turn or error events should be forwarded before rewind resync"
+        );
+        assert!(
+            inbound_rx.try_recv().is_ok(),
+            "coalescing must stop at HistoryRewritten without draining trailing frames"
+        );
+        let _ = stop_tx;
+    }
+
+    #[tokio::test]
+    async fn sync_frame_coalescing_stops_at_epoch_change_and_skips_delta_fetch() {
+        let (subscriber, handle) = setup_baseline_subscriber().await;
+        handle.shutdown().await;
+
+        let (events_tx, mut events_rx) = mpsc::channel(32);
+        let (_control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mut stop = StopSignal { rx: stop_rx };
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(16);
+        let mut pending = PendingControl::default();
+        let mut flush_deadline = None;
+        let mut sync_task = tokio::spawn(async {});
+        let mut daemon_task = tokio::spawn(async {});
+        let mut pending_inbound = VecDeque::new();
+
+        inbound_tx
+            .send(make_sync_frame(
+                "r2",
+                SyncRecordKindV1::EpochStarted(EpochStartedSyncRecord {
+                    epoch: "new-epoch-after-restart".to_string(),
+                    unknown_fields: BTreeMap::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+        inbound_tx
+            .send(make_sync_frame(
+                "r3",
+                SyncRecordKindV1::HistoryAppended(HistoryAppendedSyncRecord {
+                    first_raw_index: 2,
+                    count: 1,
+                    unknown_fields: BTreeMap::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let first = make_sync_frame(
+            "r1",
+            SyncRecordKindV1::HistoryAppended(HistoryAppendedSyncRecord {
+                first_raw_index: 1,
+                count: 1,
+                unknown_fields: BTreeMap::new(),
+            }),
+        );
+        let keep_running = handle_inbound_message(
+            &subscriber,
+            &events_tx,
+            &mut control_rx,
+            &mut stop,
+            &inbound_tx,
+            Duration::from_millis(25),
+            Duration::from_millis(25),
+            &mut pending,
+            &mut flush_deadline,
+            &mut sync_task,
+            &mut daemon_task,
+            &mut inbound_rx,
+            &mut pending_inbound,
+            first,
+        )
+        .await;
+        assert!(keep_running);
+        assert_eq!(pending.resync, Some(SnapshotReplaceReason::Resync));
+        assert!(
+            subscriber.last_history_delta_error().is_none(),
+            "fetch_history_delta must not run when EpochStarted invalidates the epoch"
+        );
+        assert!(
+            events_rx.try_recv().is_err(),
+            "no stale turn or error events should be forwarded before epoch resync"
+        );
+        assert!(
+            inbound_rx.try_recv().is_ok(),
+            "coalescing must stop at EpochStarted without draining trailing frames"
+        );
+        let _ = stop_tx;
+    }
 }

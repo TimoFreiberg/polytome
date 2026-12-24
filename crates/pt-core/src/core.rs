@@ -1246,8 +1246,22 @@ struct BackgroundTracker {
     history_offset: u64,
     last_raw_index: Option<u64>,
     history_tail_incomplete: bool,
+    /// Server-signed continuation token for resuming an incomplete history scan across polls.
+    history_next_page: Option<String>,
+    /// Number of items already fetched within the active checkpoint scan (`history_next_page`).
+    history_scan_offset: u64,
+    /// Daemon epoch associated with the active checkpoint scan, used to invalidate on restart.
+    history_scan_epoch: Option<String>,
     activity: SessionActivityMachine,
     last_summary_fp: Option<SummaryFingerprint>,
+}
+
+impl BackgroundTracker {
+    fn clear_history_continuation(&mut self) {
+        self.history_next_page = None;
+        self.history_scan_offset = 0;
+        self.history_scan_epoch = None;
+    }
 }
 
 struct SshPrefsApplyRequest {
@@ -2586,7 +2600,13 @@ fn apply_polled_activity_snapshot(
                         }
                     }
                 }
-                tracker.history_offset = initial_offset.saturating_add(tail.item_count() as u64);
+                let effective_offset = if tail.restarted_from_fresh {
+                    0
+                } else {
+                    initial_offset
+                };
+                let next_offset = effective_offset.saturating_add(tail.item_count() as u64);
+                tracker.history_offset = next_offset;
                 tracker.last_raw_index = max_raw;
 
                 let live_turn_already_finalized = live_turn_id.as_deref().is_some_and(|id| {
@@ -2618,6 +2638,9 @@ fn apply_polled_activity_snapshot(
                         systemic_error,
                     });
                     tracker.history_tail_incomplete = true;
+                    tracker.history_next_page = tail.next_page.clone();
+                    tracker.history_scan_offset = next_offset;
+                    tracker.history_scan_epoch = Some(sync.daemon_epoch.clone());
                     return;
                 }
 
@@ -2629,6 +2652,7 @@ fn apply_polled_activity_snapshot(
                 });
                 tracker.initialized = true;
                 tracker.history_tail_incomplete = false;
+                tracker.clear_history_continuation();
                 tracker.last_cursor = sync.cursor.clone();
             }
             Some(Err(err_msg)) => {
@@ -2675,8 +2699,13 @@ fn apply_polled_activity_snapshot(
                     domain: SessionErrorDomain::History,
                     message: None,
                 });
+            let effective_offset = if tail.restarted_from_fresh {
+                0
+            } else {
+                initial_offset
+            };
             let mut next_raw = tracker.last_raw_index;
-            let next_offset = initial_offset.saturating_add(tail.item_count() as u64);
+            let next_offset = effective_offset.saturating_add(tail.item_count() as u64);
             let mut finalized_in_tail = HashSet::new();
             for item in tail.items() {
                 if tracker
@@ -2721,10 +2750,14 @@ fn apply_polled_activity_snapshot(
                 tracker.history_offset = next_offset;
                 tracker.last_raw_index = next_raw;
                 tracker.history_tail_incomplete = true;
+                tracker.history_next_page = tail.next_page.clone();
+                tracker.history_scan_offset = next_offset;
+                tracker.history_scan_epoch = Some(sync.daemon_epoch.clone());
                 return;
             }
 
             tracker.history_tail_incomplete = false;
+            tracker.clear_history_continuation();
 
             if live_turn_in_flight {
                 if let Some(turn_id) = live_turn_id {
@@ -2792,6 +2825,99 @@ fn apply_polled_activity_snapshot(
                     .apply(ActivityTransition::TurnDisappearedWithoutOutcome);
             }
         }
+    }
+}
+
+struct PolledHistoryFetch {
+    result: Option<Result<HistoryTail, String>>,
+    effective_initial_offset: u64,
+    invalidate_continuation: bool,
+}
+
+async fn fetch_polled_history_tail(
+    client: &DaemonClient,
+    start_token: Option<&str>,
+    initial_offset: u64,
+    max_pages_per_batch: usize,
+    deadline: tokio::time::Instant,
+) -> PolledHistoryFetch {
+    let mut next_token: Option<String> = start_token.map(str::to_string);
+    let mut effective_initial_offset = if start_token.is_some() {
+        initial_offset
+    } else {
+        0
+    };
+    let mut combined: Option<HistoryTail> = None;
+    let mut fetch_err: Option<String> = None;
+    let mut invalidate_continuation = false;
+    let max_pages_per_batch = max_pages_per_batch.max(1);
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            if combined.is_none() {
+                fetch_err = Some("timed out fetching history tail".to_string());
+            }
+            break;
+        }
+        match tokio::time::timeout(
+            remaining,
+            fetch_history_from(client, next_token.as_deref(), max_pages_per_batch),
+        )
+        .await
+        {
+            Ok(Ok(mut batch)) => {
+                let fetched_count = batch.item_count() as u64;
+                let continuation = batch.next_page.clone();
+                if batch.restarted_from_fresh {
+                    // Checkpoint expired and restarted from `fresh`: discard any previously
+                    // accumulated pages and checkpoint-relative progress before accepting
+                    // the restarted prefix.
+                    effective_initial_offset = 0;
+                    combined = Some(batch);
+                } else {
+                    match &mut combined {
+                        Some(acc) => {
+                            acc.pages.append(&mut batch.pages);
+                            acc.total_items = batch.total_items.or(acc.total_items);
+                            acc.next_page = batch.next_page;
+                        }
+                        None => combined = Some(batch),
+                    }
+                }
+                if continuation.is_none() || fetched_count == 0 {
+                    break;
+                }
+                next_token = continuation;
+            }
+            Ok(Err(err)) => {
+                if matches!(err, ClientError::ResyncRequired { .. }) && combined.is_none() {
+                    invalidate_continuation = true;
+                }
+                if combined.is_none() {
+                    fetch_err = Some(err.to_string());
+                }
+                break;
+            }
+            Err(_) => {
+                if combined.is_none() {
+                    fetch_err = Some("timed out fetching history tail".to_string());
+                }
+                break;
+            }
+        }
+    }
+
+    let result = match (combined, fetch_err) {
+        (Some(tail), _) => Some(Ok(tail)),
+        (None, Some(err)) => Some(Err(err)),
+        (None, None) => None,
+    };
+
+    PolledHistoryFetch {
+        result,
+        effective_initial_offset,
+        invalidate_continuation,
     }
 }
 
@@ -2987,9 +3113,22 @@ async fn poll_single_unsubscribed_session(
         }
     };
 
+    // Invalidate any saved continuation token if the daemon epoch changed or history shrank.
+    let continuation_invalidated = tracker
+        .history_scan_epoch
+        .as_deref()
+        .is_some_and(|epoch| epoch != sync.value.daemon_epoch)
+        || pre_fp
+            .as_ref()
+            .is_some_and(|fp| fp.history_total_items < tracker.history_scan_offset);
+    if continuation_invalidated {
+        tracker.clear_history_continuation();
+    }
+
     let mut last_active_at_ms = runtime.summary.last_active_at_ms;
     let should_fetch_tail = !tracker.initialized
         || tracker.history_tail_incomplete
+        || tracker.history_next_page.is_some()
         || sync.value.cursor != tracker.last_cursor
         || tracker.activity.is_outcome_pending()
         || (tracker.activity.turn_in_flight() && !live_turn_in_flight)
@@ -2997,63 +3136,27 @@ async fn poll_single_unsubscribed_session(
             .as_ref()
             .is_some_and(|fp| fp.history_total_items > tracker.history_offset);
 
-    let fetched_tail: Option<Result<HistoryTail, String>> = if should_fetch_tail {
-        let mut next_token: Option<String> = None;
-        let mut combined: Option<HistoryTail> = None;
+    let fetched = if should_fetch_tail {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
-        let mut fetch_err: Option<String> = None;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                if combined.is_none() {
-                    fetch_err = Some("timed out fetching history tail".to_string());
-                }
-                break;
-            }
-            match tokio::time::timeout(
-                remaining,
-                fetch_history_from(&client, next_token.as_deref(), 20),
-            )
-            .await
-            {
-                Ok(Ok(mut batch)) => {
-                    let fetched_count = batch.item_count() as u64;
-                    let continuation = batch.next_page.clone();
-                    match &mut combined {
-                        Some(acc) => {
-                            acc.pages.append(&mut batch.pages);
-                            acc.total_items = batch.total_items.or(acc.total_items);
-                            acc.next_page = batch.next_page;
-                        }
-                        None => combined = Some(batch),
-                    }
-                    if continuation.is_none() || fetched_count == 0 {
-                        break;
-                    }
-                    next_token = continuation;
-                }
-                Ok(Err(err)) => {
-                    if combined.is_none() {
-                        fetch_err = Some(err.to_string());
-                    }
-                    break;
-                }
-                Err(_) => {
-                    if combined.is_none() {
-                        fetch_err = Some("timed out fetching history tail".to_string());
-                    }
-                    break;
-                }
-            }
-        }
-        match (combined, fetch_err) {
-            (Some(tail), _) => Some(Ok(tail)),
-            (None, Some(err)) => Some(Err(err)),
-            (None, None) => None,
-        }
+        fetch_polled_history_tail(
+            &client,
+            tracker.history_next_page.as_deref(),
+            tracker.history_scan_offset,
+            20,
+            deadline,
+        )
+        .await
     } else {
-        None
+        PolledHistoryFetch {
+            result: None,
+            effective_initial_offset: 0,
+            invalidate_continuation: false,
+        }
     };
+    if fetched.invalidate_continuation {
+        tracker.clear_history_continuation();
+    }
+    let fetched_tail = fetched.result;
 
     let tail_ref = fetched_tail
         .as_ref()
@@ -3062,7 +3165,7 @@ async fn poll_single_unsubscribed_session(
         &mut tracker,
         &sync.value,
         &state.value,
-        0,
+        fetched.effective_initial_offset,
         tail_ref,
         &mut last_active_at_ms,
     );
@@ -3824,6 +3927,9 @@ fn stop_entry_returning_seed(entry: SubscriptionEntry) -> BackgroundTracker {
         history_offset: known as u64,
         last_raw_index: known.checked_sub(1).map(|n| n as u64),
         history_tail_incomplete: false,
+        history_next_page: None,
+        history_scan_offset: 0,
+        history_scan_epoch: None,
         activity,
         last_summary_fp: None,
     }
@@ -16100,6 +16206,7 @@ mod tests {
             }],
             total_items: Some(total_items),
             next_page: None,
+            restarted_from_fresh: false,
         }
     }
 
@@ -17527,5 +17634,268 @@ mod tests {
 
         sim.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn polled_history_tail_resumes_continuation_across_poll_cycles_without_stalling() {
+        let config = pt_sim::SimConfig::new()
+            .with_history_page_item_limit(2)
+            .with_seeded_turn("turn 1", pt_sim::ScriptedTurn::new().with_final_prose("ans 1"))
+            .with_seeded_turn("turn 2", pt_sim::ScriptedTurn::new().with_final_prose("ans 2"))
+            .with_seeded_turn("turn 3", pt_sim::ScriptedTurn::new().with_final_prose("ans 3"));
+        let sim = pt_sim::SimDaemon::start(config).await.expect("start sim");
+        let sim_client = DaemonClient::new(
+            sim.base_url(),
+            pt_client::ZeroizingToken::new(sim.token().to_string()),
+        );
+        let sync = sim_client.get_sync().await.expect("sync").value;
+        let state = sim_client.get_state().await.expect("state").value;
+        let full_tail = pt_client::fetch_history_from(&sim_client, None, 20)
+            .await
+            .expect("full tail");
+        let total_items = full_tail.item_count() as u64;
+        assert!(
+            full_tail.pages.len() >= 3,
+            "expected at least 3 pages for multi-cycle resumption test"
+        );
+
+        // Proxy `/history` requests to record every `checkpoint` query parameter and inject
+        // a 60ms delay so a 95ms poll budget completes 1 page per cycle before timing out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let target_base = sim.base_url().to_string();
+        let seen_checkpoints: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_checkpoints_clone = seen_checkpoints.clone();
+        let proxy_task = tokio::spawn(async move {
+            let http = reqwest::Client::new();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let http = http.clone();
+                let target_base = target_base.clone();
+                let seen_checkpoints = seen_checkpoints_clone.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let auth = req
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("authorization: ")
+                                .or_else(|| l.strip_prefix("Authorization: "))
+                        })
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if let Some((_, query)) = path_and_query.split_once('?') {
+                        for pair in query.split('&') {
+                            if let Some(cp) = pair.strip_prefix("checkpoint=") {
+                                seen_checkpoints.lock().unwrap().push(cp.to_string());
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let url = format!("{target_base}{path_and_query}");
+                    let mut builder = http.get(&url);
+                    if !auth.is_empty() {
+                        builder = builder.header("Authorization", auth);
+                    }
+                    let Ok(resp) = builder.send().await else {
+                        return;
+                    };
+                    let status = resp.status();
+                    let body = resp.bytes().await.unwrap_or_default();
+                    let header = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("OK"),
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let proxy_client = DaemonClient::new(
+            format!("http://{proxy_addr}"),
+            pt_client::ZeroizingToken::new(sim.token().to_string()),
+        );
+
+        let mut tracker = BackgroundTracker::default();
+        let mut last_active = None;
+        let mut cycles = 0usize;
+        while !tracker.initialized {
+            cycles += 1;
+            assert!(
+                cycles <= 10,
+                "poller stalled without completing history after {cycles} cycles"
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(95);
+            let fetched = fetch_polled_history_tail(
+                &proxy_client,
+                tracker.history_next_page.as_deref(),
+                tracker.history_scan_offset,
+                1,
+                deadline,
+            )
+            .await;
+            let tail_ref = fetched
+                .result
+                .as_ref()
+                .map(|res| res.as_ref().map_err(String::as_str));
+            apply_polled_activity_snapshot(
+                &mut tracker,
+                &sync,
+                &state,
+                fetched.effective_initial_offset,
+                tail_ref,
+                &mut last_active,
+            );
+        }
+
+        assert!(
+            cycles >= 2,
+            "test must span multiple poll cycles (completed in {cycles})"
+        );
+        assert!(!tracker.history_tail_incomplete);
+        assert!(tracker.history_next_page.is_none());
+        assert_eq!(tracker.history_scan_offset, 0);
+        assert_eq!(tracker.history_offset, total_items);
+
+        let checkpoints = seen_checkpoints.lock().unwrap().clone();
+        assert_eq!(
+            checkpoints.iter().filter(|cp| cp.as_str() == "fresh").count(),
+            1,
+            "subsequent poll cycles must resume saved continuation tokens instead of restarting from fresh: {checkpoints:?}"
+        );
+
+        proxy_task.abort();
+        sim.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn polled_history_tail_discards_accumulated_pages_and_offset_on_checkpoint_expiry() {
+        let config = pt_sim::SimConfig::new()
+            .with_history_page_item_limit(2)
+            .with_seeded_turn("turn 1", pt_sim::ScriptedTurn::new().with_final_prose("ans 1"))
+            .with_seeded_turn("turn 2", pt_sim::ScriptedTurn::new().with_final_prose("ans 2"))
+            .with_seeded_turn("turn 3", pt_sim::ScriptedTurn::new().with_final_prose("ans 3"));
+        let sim = pt_sim::SimDaemon::start(config).await.expect("start sim");
+        let client = DaemonClient::new(
+            sim.base_url(),
+            pt_client::ZeroizingToken::new(sim.token().to_string()),
+        );
+        let sync = client.get_sync().await.expect("sync").value;
+        let state = client.get_state().await.expect("state").value;
+
+        let baseline = pt_client::fetch_history_from(&client, None, 20)
+            .await
+            .expect("baseline");
+        let expected_indices: Vec<u64> = baseline.items().map(|i| i.raw_index).collect();
+        let total_items = expected_indices.len() as u64;
+        assert!(baseline.pages.len() >= 3);
+
+        // 1. Mid-poll expiry between batches (max_pages_per_batch = 1): batch 1 fetches page 1,
+        // batch 2 hits 410 checkpoint_expired and restarts from fresh. Previously accumulated
+        // pages from batch 1 must be discarded so the combined tail has exact length and no dupes.
+        sim.controller().expire_next_history_continuations(1);
+        let mid_poll = fetch_polled_history_tail(
+            &client,
+            None,
+            0,
+            1,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(mid_poll.effective_initial_offset, 0);
+        let mid_tail = mid_poll
+            .result
+            .expect("mid-poll result")
+            .expect("mid-poll ok");
+        assert!(mid_tail.is_complete());
+        assert!(mid_tail.restarted_from_fresh);
+        let mid_indices: Vec<u64> = mid_tail.items().map(|i| i.raw_index).collect();
+        assert_eq!(
+            mid_indices, expected_indices,
+            "mid-poll checkpoint restart must discard prior accumulated pages"
+        );
+
+        // 2. Cross-poll expiry when resuming a saved continuation token: Cycle 1 fetches 1 page
+        // and records checkpoint-scoped progress; Cycle 2 hits 410 and restarts from fresh,
+        // resetting `effective_initial_offset` to 0 so `history_offset` is not inflated.
+        let mut tracker = BackgroundTracker::default();
+        let mut last_active = None;
+        let page1 = pt_client::fetch_history_from(&client, None, 1)
+            .await
+            .expect("page 1");
+        assert!(!page1.is_complete());
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &sync,
+            &state,
+            0,
+            Some(Ok(&page1)),
+            &mut last_active,
+        );
+        assert!(tracker.history_tail_incomplete);
+        assert!(tracker.history_next_page.is_some());
+        assert_eq!(tracker.history_scan_offset, page1.item_count() as u64);
+
+        sim.controller().expire_next_history_continuations(1);
+        let resumed = fetch_polled_history_tail(
+            &client,
+            tracker.history_next_page.as_deref(),
+            tracker.history_scan_offset,
+            20,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            resumed.effective_initial_offset, 0,
+            "cross-poll checkpoint expiry must reset checkpoint-relative offset to 0"
+        );
+        let resumed_tail = resumed
+            .result
+            .as_ref()
+            .expect("resumed result")
+            .as_ref()
+            .expect("resumed ok");
+        assert!(resumed_tail.restarted_from_fresh);
+        assert_eq!(resumed_tail.item_count() as u64, total_items);
+
+        apply_polled_activity_snapshot(
+            &mut tracker,
+            &sync,
+            &state,
+            resumed.effective_initial_offset,
+            resumed
+                .result
+                .as_ref()
+                .map(|res| res.as_ref().map_err(String::as_str)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert!(!tracker.history_tail_incomplete);
+        assert!(tracker.history_next_page.is_none());
+        assert_eq!(tracker.history_scan_offset, 0);
+        assert_eq!(
+            tracker.history_offset, total_items,
+            "history_offset must not be inflated by pre-expiry checkpoint progress"
+        );
+
+        sim.shutdown().await;
     }
 }

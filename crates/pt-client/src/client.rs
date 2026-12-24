@@ -57,6 +57,10 @@ pub struct HistoryTail {
     pub total_items: Option<u64>,
     /// Continuation token remaining when `max_pages` was reached before the end of history.
     pub next_page: Option<String>,
+    /// True when `fetch_history_from` encountered HTTP 410 `checkpoint_expired` and restarted
+    /// pagination from `checkpoint=fresh`. Callers accumulating pages across batches must
+    /// discard prior checkpoint-scoped pages and progress when this is true.
+    pub restarted_from_fresh: bool,
 }
 
 impl HistoryTail {
@@ -130,6 +134,7 @@ pub async fn fetch_history_from(
             pages,
             total_items,
             next_page: next_token,
+            restarted_from_fresh: expired_retries > 0,
         });
     }
 }
