@@ -128,7 +128,6 @@ import {
   getAllDirtyBuffers,
   getDirtyFilesForSession,
   hasSessionDirtyOrSavingBuffers,
-  migrateSessionBuffers,
 } from "./documentBuffers";
 import { createQuitCoordinator } from "./quitCoordinator";
 import { Workbench, type StripActions } from "./Workbench";
@@ -2178,6 +2177,7 @@ export function Shell(p: {
   async function restore(x: string) {
     try {
       await c.restore(x);
+      if (undo() === x) clear();
       go(x);
     } catch (e) {
       dialog();
@@ -3466,7 +3466,6 @@ export function Shell(p: {
       }
     };
     c.onDraftPromoted?.((draftId, realId) => {
-      migrateSessionBuffers(draftId, realId);
       const draftWb = local<SessionWorkbenchState | null>(
         "workbench:" + draftId,
         null,

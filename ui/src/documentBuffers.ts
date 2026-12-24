@@ -81,6 +81,17 @@ type BufferSaveQueue = {
   saveAgain: boolean;
   hasNextExpectedSha256: boolean;
   nextExpectedSha256: string | null;
+  expectedTargetKey?: string;
+  fallbackContent?: string;
+  fallbackBaseSha256?: string | null;
+  fallbackRelPath?: string;
+  fallbackHelpers?: QueuedSaveOpts["fallbackHelpers"];
+  onConflict?: () => void;
+  onError?: (message: string) => void;
+};
+
+type OwnershipHandle = {
+  key: string;
 };
 
 type PendingWriteRecord = {
@@ -147,16 +158,16 @@ export function createDocumentBuffers(): DocumentBuffersService {
   const activeSaves = new Map<string, BufferSaveQueue>();
   const pendingWrites = new Map<string, Set<PendingWriteRecord>>();
   const editRevs = new Map<string, number>();
-  const viewerCounts = new Map<string, number>();
-  const pendingReadCounts = new Map<string, number>();
+  const activeViewers = new Map<string, Set<OwnershipHandle>>();
+  const activeReads = new Map<string, Set<OwnershipHandle>>();
   const releasePending = new Set<string>();
   const dirtyCountListeners = new Set<(count: number) => void>();
   let lastNotifiedDirtyCount = 0;
   let nextSnapshotSeq = 0;
 
   function canReleaseFileMetadata(key: string): boolean {
-    if ((viewerCounts.get(key) ?? 0) > 0) return false;
-    if ((pendingReadCounts.get(key) ?? 0) > 0) return false;
+    if ((activeViewers.get(key)?.size ?? 0) > 0) return false;
+    if ((activeReads.get(key)?.size ?? 0) > 0) return false;
     if (activeSaves.has(key)) return false;
     if (pendingWrites.has(key)) return false;
     if (untrack(() => !!savingFiles()[key])) return false;
@@ -174,37 +185,51 @@ export function createDocumentBuffers(): DocumentBuffersService {
 
   function retainFileViewer(key: string): () => void {
     releasePending.delete(key);
-    viewerCounts.set(key, (viewerCounts.get(key) ?? 0) + 1);
+    const handle: OwnershipHandle = { key };
+    let set = activeViewers.get(key);
+    if (!set) {
+      set = new Set();
+      activeViewers.set(key, set);
+    }
+    set.add(handle);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const next = (viewerCounts.get(key) ?? 1) - 1;
-      if (next <= 0) {
-        viewerCounts.delete(key);
-        if (releasePending.has(key)) {
-          tryReleaseFileMetadata(key);
+      const curKey = handle.key;
+      const curSet = activeViewers.get(curKey);
+      if (!curSet) return;
+      curSet.delete(handle);
+      if (curSet.size === 0) {
+        activeViewers.delete(curKey);
+        if (releasePending.has(curKey)) {
+          tryReleaseFileMetadata(curKey);
         }
-      } else {
-        viewerCounts.set(key, next);
       }
     };
   }
 
   function beginFileRead(key: string): () => void {
-    pendingReadCounts.set(key, (pendingReadCounts.get(key) ?? 0) + 1);
+    const handle: OwnershipHandle = { key };
+    let set = activeReads.get(key);
+    if (!set) {
+      set = new Set();
+      activeReads.set(key, set);
+    }
+    set.add(handle);
     let finished = false;
     return () => {
       if (finished) return;
       finished = true;
-      const next = (pendingReadCounts.get(key) ?? 1) - 1;
-      if (next <= 0) {
-        pendingReadCounts.delete(key);
-        if (releasePending.has(key)) {
-          tryReleaseFileMetadata(key);
+      const curKey = handle.key;
+      const curSet = activeReads.get(curKey);
+      if (!curSet) return;
+      curSet.delete(handle);
+      if (curSet.size === 0) {
+        activeReads.delete(curKey);
+        if (releasePending.has(curKey)) {
+          tryReleaseFileMetadata(curKey);
         }
-      } else {
-        pendingReadCounts.set(key, next);
       }
     };
   }
@@ -618,6 +643,8 @@ export function createDocumentBuffers(): DocumentBuffersService {
       activeSaves.delete(k);
       queue.sessionKey = toSessionId;
       queue.key = nextKey;
+      queue.expectedTargetKey = undefined;
+      queue.fallbackHelpers = undefined;
       activeSaves.set(nextKey, queue);
     }
     for (const [k, set] of [...pendingWrites.entries()]) {
@@ -637,20 +664,33 @@ export function createDocumentBuffers(): DocumentBuffersService {
       editRevs.delete(k);
       editRevs.set(nextKey, Math.max(editRevs.get(nextKey) ?? 0, rev));
     }
-    for (const [k, count] of [...viewerCounts.entries()]) {
+    for (const [k, handles] of [...activeViewers.entries()]) {
       if (!k.startsWith(fromPrefix)) continue;
       const nextKey = remap(k);
-      viewerCounts.delete(k);
-      viewerCounts.set(nextKey, (viewerCounts.get(nextKey) ?? 0) + count);
+      activeViewers.delete(k);
+      let target = activeViewers.get(nextKey);
+      if (!target) {
+        target = new Set();
+        activeViewers.set(nextKey, target);
+      }
+      for (const handle of handles) {
+        handle.key = nextKey;
+        target.add(handle);
+      }
     }
-    for (const [k, count] of [...pendingReadCounts.entries()]) {
+    for (const [k, handles] of [...activeReads.entries()]) {
       if (!k.startsWith(fromPrefix)) continue;
       const nextKey = remap(k);
-      pendingReadCounts.delete(k);
-      pendingReadCounts.set(
-        nextKey,
-        (pendingReadCounts.get(nextKey) ?? 0) + count,
-      );
+      activeReads.delete(k);
+      let target = activeReads.get(nextKey);
+      if (!target) {
+        target = new Set();
+        activeReads.set(nextKey, target);
+      }
+      for (const handle of handles) {
+        handle.key = nextKey;
+        target.add(handle);
+      }
     }
     for (const k of [...releasePending]) {
       if (!k.startsWith(fromPrefix)) continue;
@@ -711,6 +751,27 @@ export function createDocumentBuffers(): DocumentBuffersService {
         existing.hasNextExpectedSha256 = true;
         existing.nextExpectedSha256 = opts.expectedSha256 ?? null;
       }
+      if (opts?.expectedTargetKey !== undefined) {
+        existing.expectedTargetKey = opts.expectedTargetKey;
+      }
+      if (opts?.fallbackHelpers !== undefined) {
+        existing.fallbackHelpers = opts.fallbackHelpers;
+      }
+      if (opts?.fallbackContent !== undefined) {
+        existing.fallbackContent = opts.fallbackContent;
+      }
+      if (opts?.fallbackBaseSha256 !== undefined) {
+        existing.fallbackBaseSha256 = opts.fallbackBaseSha256;
+      }
+      if (opts?.fallbackRelPath !== undefined) {
+        existing.fallbackRelPath = opts.fallbackRelPath;
+      }
+      if (opts?.onConflict !== undefined) {
+        existing.onConflict = opts.onConflict;
+      }
+      if (opts?.onError !== undefined) {
+        existing.onError = opts.onError;
+      }
       return existing.promise;
     }
 
@@ -722,6 +783,13 @@ export function createDocumentBuffers(): DocumentBuffersService {
       saveAgain: false,
       hasNextExpectedSha256: false,
       nextExpectedSha256: null,
+      expectedTargetKey: opts?.expectedTargetKey,
+      fallbackContent: opts?.fallbackContent,
+      fallbackBaseSha256: opts?.fallbackBaseSha256,
+      fallbackRelPath: opts?.fallbackRelPath,
+      fallbackHelpers: opts?.fallbackHelpers,
+      onConflict: opts?.onConflict,
+      onError: opts?.onError,
     };
 
     const run = async (): Promise<SaveOutcome> => {
@@ -736,6 +804,13 @@ export function createDocumentBuffers(): DocumentBuffersService {
           const curKey = queue.key;
           const curSessionKey = queue.sessionKey;
           const curPaneId = queue.paneId;
+          const passExpectedTargetKey = queue.expectedTargetKey;
+          const passFallbackHelpers = queue.fallbackHelpers;
+          const passFallbackContent = queue.fallbackContent;
+          const passFallbackBaseSha256 = queue.fallbackBaseSha256;
+          const passFallbackRelPath = queue.fallbackRelPath;
+          const passOnConflict = queue.onConflict;
+          const passOnError = queue.onError;
           const entry = untrack(() => fileBuffers()[curKey]);
           let writtenContent: string;
           let expectedSha256: string | null;
@@ -746,13 +821,13 @@ export function createDocumentBuffers(): DocumentBuffersService {
 
           if (entry) {
             if (
-              opts?.expectedTargetKey &&
+              passExpectedTargetKey &&
               entry.targetKey &&
-              entry.targetKey !== opts.expectedTargetKey
+              entry.targetKey !== passExpectedTargetKey
             ) {
               const message =
                 "Save aborted: file buffer belongs to a different project target.";
-              opts?.onError?.(message);
+              passOnError?.(message);
               lastOutcome = "error";
               break;
             }
@@ -765,19 +840,25 @@ export function createDocumentBuffers(): DocumentBuffersService {
             expectedSha256 = useExplicitExpected
               ? explicitExpected
               : entry.baseSha256;
-            saveFn = entry.save ?? opts?.fallbackHelpers?.save;
-            readLatestFn = entry.readLatest ?? opts?.fallbackHelpers?.readLatest;
+            const preferFallbackHelpers =
+              !entry.targetKey && !!passFallbackHelpers;
+            saveFn = preferFallbackHelpers
+              ? passFallbackHelpers.save
+              : (entry.save ?? passFallbackHelpers?.save);
+            readLatestFn = preferFallbackHelpers
+              ? passFallbackHelpers.readLatest
+              : (entry.readLatest ?? passFallbackHelpers?.readLatest);
             relPath = entry.relPath;
-            targetKey = entry.targetKey ?? opts?.expectedTargetKey;
-          } else if (firstPass && opts?.fallbackHelpers) {
-            writtenContent = opts.fallbackContent ?? "";
+            targetKey = entry.targetKey ?? passExpectedTargetKey;
+          } else if (firstPass && passFallbackHelpers) {
+            writtenContent = passFallbackContent ?? "";
             expectedSha256 = useExplicitExpected
               ? explicitExpected
-              : (opts.fallbackBaseSha256 ?? null);
-            saveFn = opts.fallbackHelpers.save;
-            readLatestFn = opts.fallbackHelpers.readLatest;
-            relPath = opts.fallbackRelPath ?? "";
-            targetKey = opts.expectedTargetKey;
+              : (passFallbackBaseSha256 ?? null);
+            saveFn = passFallbackHelpers.save;
+            readLatestFn = passFallbackHelpers.readLatest;
+            relPath = passFallbackRelPath ?? "";
+            targetKey = passExpectedTargetKey;
           } else {
             if (firstPass) clearFileBuffer(curSessionKey, curPaneId);
             lastOutcome = "saved";
@@ -801,7 +882,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
               const { saveError: _, ...rest } = cur;
               return { ...prev, [curKey]: rest };
             });
-            opts?.onError?.("");
+            passOnError?.("");
           }
 
           const pendingRec = addPendingWrite(curKey, writtenContent);
@@ -905,16 +986,18 @@ export function createDocumentBuffers(): DocumentBuffersService {
                     [postReadKey]: {
                       content: writtenContent,
                       baseSha256: expectedSha256 ?? "",
-                      diskContent: opts?.fallbackContent ?? writtenContent,
+                      diskContent: passFallbackContent ?? writtenContent,
                       dirty: true,
                       relPath,
                       ...(targetKey && postReadKey === curKey ? { targetKey } : {}),
                       conflict,
-                      ...(opts?.fallbackHelpers ?? {}),
+                      ...(postReadKey === curKey && passFallbackHelpers
+                        ? passFallbackHelpers
+                        : {}),
                     },
                   };
                 });
-                opts?.onConflict?.();
+                passOnConflict?.();
                 lastOutcome = "conflict";
                 queue.saveAgain = false;
                 break;
@@ -940,16 +1023,18 @@ export function createDocumentBuffers(): DocumentBuffersService {
                     [postReadKey]: {
                       content: writtenContent,
                       baseSha256: expectedSha256 ?? "",
-                      diskContent: opts?.fallbackContent ?? writtenContent,
+                      diskContent: passFallbackContent ?? writtenContent,
                       dirty: true,
                       relPath,
                       ...(targetKey && postReadKey === curKey ? { targetKey } : {}),
                       saveError: message,
-                      ...(opts?.fallbackHelpers ?? {}),
+                      ...(postReadKey === curKey && passFallbackHelpers
+                        ? passFallbackHelpers
+                        : {}),
                     },
                   };
                 });
-                opts?.onError?.(message);
+                passOnError?.(message);
                 lastOutcome = "error";
                 queue.saveAgain = false;
                 break;
@@ -961,7 +1046,7 @@ export function createDocumentBuffers(): DocumentBuffersService {
                 if (!cur) return prev;
                 return { ...prev, [liveKey]: { ...cur, saveError: message } };
               });
-              opts?.onError?.(message);
+              passOnError?.(message);
               lastOutcome = "error";
             }
           } finally {
@@ -1028,8 +1113,8 @@ export function createDocumentBuffers(): DocumentBuffersService {
 
   function reset(): void {
     discardAllDirtyBuffers();
-    viewerCounts.clear();
-    pendingReadCounts.clear();
+    activeViewers.clear();
+    activeReads.clear();
     dirtyCountListeners.clear();
     lastNotifiedDirtyCount = 0;
     nextSnapshotSeq = 0;

@@ -64,7 +64,12 @@ import {
   isImageRelPath,
   isUnsupportedRemoteError,
 } from "./ImageViewer";
-import { openExternalUrl, subscribeStream, type StreamSubscription } from "./transport";
+import {
+  openExternalUrl,
+  subscribeStream,
+  type BridgeConnectionState,
+  type StreamSubscription,
+} from "./transport";
 import {
   beginFileRead,
   bumpEditRev,
@@ -1190,10 +1195,32 @@ function Artifact(
   const [watchPauseReason, setWatchPauseReason] = createSignal<string | null>(null);
   const [watchRetrySeq, setWatchRetrySeq] = createSignal(0);
 
+  let prevBridgeState: BridgeConnectionState | undefined;
+  let pendingReconnectRefresh = false;
+  createEffect(() => {
+    const state = p.client.bridgeState?.();
+    if (!state) return;
+    if (
+      prevBridgeState &&
+      prevBridgeState !== "connected" &&
+      state === "connected"
+    ) {
+      if (untrack(watchRelPath)) {
+        pendingReconnectRefresh = true;
+        setWatchRetrySeq((n) => n + 1);
+      } else {
+        refetch();
+      }
+    }
+    prevBridgeState = state;
+  });
+
   createEffect(() => {
     const path = watchRelPath();
     const target = fsTarget(p.client, p.view);
     watchRetrySeq();
+    const shouldRefreshAfterReady = pendingReconnectRefresh;
+    pendingReconnectRefresh = false;
     setWatchPaused(false);
     setWatchPauseReason(null);
     if (!path) return;
@@ -1255,6 +1282,9 @@ function Artifact(
         }
         setWatchPaused(false);
         setWatchPauseReason(null);
+        if (shouldRefreshAfterReady) {
+          refetch();
+        }
       } catch (err) {
         if (disposed) {
           retireWatch();
@@ -1265,6 +1295,9 @@ function Artifact(
           const reason = err instanceof Error ? err.message : String(err ?? "");
           setWatchPauseReason(reason.trim() || null);
           setWatchPaused(true);
+        }
+        if (shouldRefreshAfterReady) {
+          refetch();
         }
       }
     })();
@@ -1672,9 +1705,24 @@ function FileViewer(
   let altsToggleEl: HTMLButtonElement | undefined;
   let gotoPopoverEl: HTMLFormElement | undefined;
   let gotoInputEl: HTMLInputElement | undefined;
-  let syncSeq = 0;
+  type FsReadResult = Awaited<
+    ReturnType<typeof p.client.call<{ type: "fs_read"; rel_path: string }>>
+  >;
+  let readGen = 0;
+  let adoptedReadGen = 0;
+  let activeReadTarget = "";
+  let latestAdoptedRead: FsReadResult | undefined;
   let lastEditAt = 0;
   let deferredSyncTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function syncReadTarget(targetId: string): void {
+    if (activeReadTarget !== targetId) {
+      activeReadTarget = targetId;
+      readGen += 1;
+      adoptedReadGen = 0;
+      latestAdoptedRead = undefined;
+    }
+  }
 
   const isActive = () => (p.active ? p.active() : true);
   const hostId = () => p.client.summary(p.view.session_key)?.host_id ?? "local";
@@ -1901,6 +1949,9 @@ function FileViewer(
   const [data, { refetch, mutate }] = createResource(requestKey, async (req) => {
     const key = untrack(bufKey);
     const reqTargetKey = fsTargetIdentity(req);
+    const targetId = `${reqTargetKey}\0${req.rel_path}`;
+    syncReadTarget(targetId);
+    const gen = ++readGen;
     const preReadSeq = untrack(() => {
       const snap = getSavedSnapshot(key);
       if (!snap) return 0;
@@ -1912,14 +1963,21 @@ function FileViewer(
     const endRead = beginFileRead(key);
     try {
       const res = await p.client.call({ type: "fs_read", ...req });
-      return adoptFetchedRead(key, reqTargetKey, preReadSeq, res);
+      if (activeReadTarget !== targetId || gen < adoptedReadGen) {
+        return latestAdoptedRead ?? res;
+      }
+      const adopted = adoptFetchedRead(key, reqTargetKey, preReadSeq, res);
+      adoptedReadGen = gen;
+      latestAdoptedRead = adopted;
+      return adopted;
     } finally {
       endRead();
     }
   });
 
   createEffect(() => {
-    void requestKey();
+    const req = requestKey();
+    syncReadTarget(req ? `${fsTargetIdentity(req)}\0${req.rel_path}` : "");
     const curSeq = untrack(() => savedSnapshot()?.seq ?? 0);
     setBaselineSaveSeq(curSeq);
     lastAppliedSaveSeq = curSeq;
@@ -1927,19 +1985,37 @@ function FileViewer(
     setSaveError("");
   });
 
+  // Rebind migrated draft buffers (which had targetKey cleared on promotion) to the current session target.
+  createEffect(() => {
+    const key = bufKey();
+    const req = requestKey();
+    if (!req) return;
+    const curTarget = fsTargetIdentity(req);
+    const entry = getFileBuffer(key);
+    if (!entry || entry.targetKey) return;
+    const helpers = makeBufferHelpers();
+    if (!helpers) return;
+    updateFileBuffer(key, (cur) =>
+      cur.targetKey ? cur : { ...cur, targetKey: curTarget, ...helpers },
+    );
+  });
+
   createEffect(() => {
     const snap = savedSnapshot();
     if (!snap || snap.seq <= lastAppliedSaveSeq) return;
     lastAppliedSaveSeq = snap.seq;
-    syncSeq += 1;
+    const gen = ++readGen;
+    adoptedReadGen = gen;
+    const nextRead: FsReadResult = {
+      rel_path: snap.rel_path,
+      content: snap.content,
+      sha256: snap.sha256,
+      size: snap.size,
+      truncated: false,
+    };
+    latestAdoptedRead = nextRead;
     batch(() => {
-      mutate({
-        rel_path: snap.rel_path,
-        content: snap.content,
-        sha256: snap.sha256,
-        size: snap.size,
-        truncated: false,
-      });
+      mutate(nextRead);
       setExternalChange(false);
       setCompareOpen(false);
       setSaveError("");
@@ -2161,22 +2237,35 @@ function FileViewer(
     if (!req) return;
     const key = untrack(bufKey);
     const reqTargetKey = fsTargetIdentity(req);
+    const targetId = `${reqTargetKey}\0${req.rel_path}`;
+    syncReadTarget(targetId);
     const preReadSeq = untrack(() => savedSnapshot()?.seq ?? 0);
-    const seq = ++syncSeq;
+    const gen = ++readGen;
     const endRead = beginFileRead(key);
     try {
       const fresh = await p.client.call({ type: "fs_read", ...req });
-      if (seq !== syncSeq || untrack(currentTargetKey) !== reqTargetKey) return;
+      if (
+        activeReadTarget !== targetId ||
+        gen !== readGen ||
+        gen < adoptedReadGen ||
+        untrack(currentTargetKey) !== reqTargetKey
+      ) {
+        return;
+      }
       const postSnap = untrack(() => savedSnapshot());
       if (postSnap && postSnap.seq > preReadSeq) return;
       const curBuf = untrack(buffer);
       const current = untrack(loadedData);
       const baselineSha = curBuf?.baseSha256 ?? current?.sha256;
       if (baselineSha && fresh.sha256 === baselineSha && !untrack(saveConflict)) {
+        adoptedReadGen = gen;
+        latestAdoptedRead = fresh;
         advanceBaselineTo(preReadSeq);
         return;
       }
       if (hasPendingWriteContent(key, fresh.content)) {
+        adoptedReadGen = gen;
+        latestAdoptedRead = fresh;
         batch(() => {
           advanceBaselineTo(preReadSeq);
           mutate(fresh);
@@ -2200,6 +2289,7 @@ function FileViewer(
         return;
       }
       if (untrack(saveConflict)) {
+        adoptedReadGen = gen;
         updateFileBuffer(key, (entry) => ({
           ...entry,
           conflict: {
@@ -2212,6 +2302,8 @@ function FileViewer(
       }
       if (untrack(isDirty)) setExternalChange(true);
       else {
+        adoptedReadGen = gen;
+        latestAdoptedRead = fresh;
         batch(() => {
           advanceBaselineTo(preReadSeq);
           setExternalChange(false);
@@ -2220,12 +2312,26 @@ function FileViewer(
         });
       }
     } catch {
-      if (seq !== syncSeq || untrack(currentTargetKey) !== reqTargetKey) return;
+      if (
+        activeReadTarget !== targetId ||
+        gen !== readGen ||
+        untrack(currentTargetKey) !== reqTargetKey
+      ) {
+        return;
+      }
       if (untrack(isDirty)) setExternalChange(true);
       else {
         setExternalChange(false);
-        void Promise.resolve(refetch()).then((res) => {
-          if (seq !== syncSeq) return;
+        const refetchPromise = Promise.resolve(refetch());
+        const refetchGen = readGen;
+        void refetchPromise.then((res) => {
+          if (
+            activeReadTarget !== targetId ||
+            readGen !== refetchGen ||
+            untrack(currentTargetKey) !== reqTargetKey
+          ) {
+            return;
+          }
           if (res !== undefined) setReloadRev((n) => n + 1);
         });
       }
@@ -2240,13 +2346,22 @@ function FileViewer(
     clearDeferredSyncTimer();
     const key = untrack(bufKey);
     const reqTargetKey = fsTargetIdentity(req);
+    const targetId = `${reqTargetKey}\0${req.rel_path}`;
+    syncReadTarget(targetId);
     const preReadSeq = untrack(() => savedSnapshot()?.seq ?? 0);
     const startEditRev = getEditRev(key);
-    const seq = ++syncSeq;
+    const gen = ++readGen;
     const endRead = beginFileRead(key);
     try {
       const fresh = await p.client.call({ type: "fs_read", ...req });
-      if (seq !== syncSeq || untrack(currentTargetKey) !== reqTargetKey) return;
+      if (
+        activeReadTarget !== targetId ||
+        gen !== readGen ||
+        gen < adoptedReadGen ||
+        untrack(currentTargetKey) !== reqTargetKey
+      ) {
+        return;
+      }
       const postSnap = untrack(() => savedSnapshot());
       if (postSnap && postSnap.seq > preReadSeq) return;
       if (getEditRev(key) !== startEditRev && untrack(isDirty)) {
@@ -2267,6 +2382,8 @@ function FileViewer(
         });
         return;
       }
+      adoptedReadGen = gen;
+      latestAdoptedRead = fresh;
       batch(() => {
         clearFileBuffer(p.view.session_key, p.pane.id);
         advanceBaselineTo(preReadSeq);
@@ -2277,7 +2394,13 @@ function FileViewer(
         setReloadRev((n) => n + 1);
       });
     } catch (err) {
-      if (seq !== syncSeq || untrack(currentTargetKey) !== reqTargetKey) return;
+      if (
+        activeReadTarget !== targetId ||
+        gen !== readGen ||
+        untrack(currentTargetKey) !== reqTargetKey
+      ) {
+        return;
+      }
       const message = formatFileReadError(err, p.relPath) || "Reload failed";
       batch(() => {
         setSaveError(message);
@@ -2352,12 +2475,33 @@ function FileViewer(
   const [watchPauseReason, setWatchPauseReason] = createSignal<string | null>(null);
   const [watchRetrySeq, setWatchRetrySeq] = createSignal(0);
 
+  let prevBridgeState: BridgeConnectionState | undefined;
+  let pendingReconnectCheck = false;
+  createEffect(() => {
+    const state = p.client.bridgeState?.();
+    if (!state) return;
+    if (
+      prevBridgeState &&
+      prevBridgeState !== "connected" &&
+      state === "connected"
+    ) {
+      if (untrack(requestKey)) {
+        pendingReconnectCheck = true;
+        setWatchRetrySeq((n) => n + 1);
+      }
+    }
+    prevBridgeState = state;
+  });
+
   createEffect(() => {
     const req = requestKey();
     watchRetrySeq();
-    syncSeq += 1;
+    const shouldCheckFreshness = pendingReconnectCheck;
+    pendingReconnectCheck = false;
     clearDeferredSyncTimer();
-    setExternalChange(false);
+    if (!shouldCheckFreshness) {
+      setExternalChange(false);
+    }
     setWatchPaused(false);
     setWatchPauseReason(null);
     if (!req) return;
@@ -2414,6 +2558,9 @@ function FileViewer(
         }
         setWatchPaused(false);
         setWatchPauseReason(null);
+        if (shouldCheckFreshness) {
+          scheduleExternalChange();
+        }
       } catch (err) {
         if (disposed) {
           retireWatch();
@@ -2424,6 +2571,9 @@ function FileViewer(
           const reason = err instanceof Error ? err.message : String(err ?? "");
           setWatchPauseReason(reason.trim() || null);
           setWatchPaused(true);
+        }
+        if (shouldCheckFreshness) {
+          scheduleExternalChange();
         }
       }
     })();

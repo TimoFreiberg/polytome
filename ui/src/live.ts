@@ -89,6 +89,41 @@ type StoredDraftSession = {
 type RuntimeDraftSession = StoredDraftSession & {
   launching?: boolean;
 };
+type ArchivedLocalDraft = {
+  draft: StoredDraftSession;
+  payload: DraftPayload | null;
+  workbench: unknown | null;
+  layout: unknown | null;
+  archivedAtMs: number;
+};
+const MAX_ARCHIVED_LOCAL_DRAFTS = 50;
+
+function cloneDraftPayload(
+  value: DraftPayload | null | undefined,
+): DraftPayload | null {
+  if (!value) return null;
+  return {
+    ...cloneDraftBasePayload(value),
+    recall_stash: value.recall_stash
+      ? cloneDraftBasePayload(value.recall_stash)
+      : null,
+    failed_prompt: value.failed_prompt
+      ? {
+          payload: cloneDraftBasePayload(value.failed_prompt.payload),
+          error: value.failed_prompt.error,
+        }
+      : null,
+  };
+}
+
+function cloneJsonValue<T>(value: T): T {
+  if (value === null || value === undefined) return value;
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return value;
+  }
+}
 let menuAccelSyncEpoch = 0;
 let menuAccelSyncGen = 0;
 function adoptClientEpoch(epoch: number | undefined) {
@@ -411,7 +446,7 @@ export function createSessionViewsStore(opts?: {
               set(
                 id,
                 "queued_inputs",
-                reconcile(e.queued_inputs, { key: null, merge: true }),
+                reconcile(e.queued_inputs, { key: "id", merge: true }),
               );
             });
             break;
@@ -432,7 +467,7 @@ export function createSessionViewsStore(opts?: {
           set(
             id,
             "queued_inputs",
-            reconcile(e.queued_inputs, { key: null, merge: true }),
+            reconcile(e.queued_inputs, { key: "id", merge: true }),
           );
         });
         break;
@@ -441,7 +476,7 @@ export function createSessionViewsStore(opts?: {
         set(
           id,
           "queued_inputs",
-          reconcile(e.queued_inputs, { key: null, merge: true }),
+          reconcile(e.queued_inputs, { key: "id", merge: true }),
         );
         break;
       case "session_transcript_appended": {
@@ -1834,6 +1869,9 @@ export async function live(): Promise<Live> {
       (draftPayloadHasContent(d.id).nonEmpty || !!d.explicitTitle),
   );
   const [drafts, setDrafts] = createSignal<RuntimeDraftSession[]>(initialDrafts);
+  const [archivedDrafts, setArchivedDrafts] = createSignal<
+    ArchivedLocalDraft[]
+  >([]);
   readDraftIds = () => drafts().map((d) => d.id);
   function persistDraftSessions(list: RuntimeDraftSession[] = drafts()) {
     const clean: StoredDraftSession[] = list
@@ -2139,7 +2177,10 @@ export async function live(): Promise<Live> {
       if (sameDest) return true;
       if (hasSessionDirtyOrSavingBuffers(draftId)) return false;
       clearSessionFileBuffers(draftId);
-      disposeSessionTerminal(draftId, call);
+      disposeSessionTerminal(draftId, call, {
+        closeTab: true,
+        client: { putStore },
+      });
       const next = drafts().map((d) =>
         d.id === draftId
           ? {
@@ -2678,8 +2719,24 @@ export async function live(): Promise<Live> {
         // pt-core surfaces reload failures through header.reload_status.
       }
     },
-    archived: () =>
-      rows.archive.map((x) => ({
+    archived: () => [
+      ...archivedDrafts().map((entry): Session => {
+        const d = entry.draft;
+        return {
+          id: d.id,
+          host:
+            d.hostLabel ||
+            (d.hostId === "local" ? "local" : d.hostId.replace(/^ssh:/, "")),
+          hostId: d.hostId,
+          project: d.projectName,
+          projectPath: d.projectPath,
+          title: d.explicitTitle || d.title || "New conversation",
+          isDraft: true,
+          running: false,
+          attachments: [],
+        };
+      }),
+      ...rows.archive.map((x) => ({
         id: x.session_key,
         host: x.host_id,
         project: x.project_name,
@@ -2687,6 +2744,7 @@ export async function live(): Promise<Live> {
         running: false,
         attachments: [],
       })),
+    ],
     hosts: () => rows.hosts,
     configWatcherStatus,
     themes: () => boot.themes ?? [],
@@ -2783,6 +2841,47 @@ export async function live(): Promise<Live> {
       if (id.startsWith("new:")) {
         const draft = drafts().find((d) => d.id === id);
         if (draft && draft.launching) throw Error("Session is still starting.");
+        if (draft) {
+          const payload = cloneDraftPayload(
+            local<DraftPayload | null>("draft:" + id, null),
+          );
+          const workbench = cloneJsonValue(
+            local<unknown | null>("workbench:" + id, null),
+          );
+          const layout = cloneJsonValue(
+            local<unknown | null>("layout:" + id, null),
+          );
+          const displayTitle =
+            draft.explicitTitle ||
+            draftPayloadHasContent(draft.id).snippet ||
+            draft.title ||
+            "New conversation";
+          const snapshot: ArchivedLocalDraft = {
+            draft: {
+              id: draft.id,
+              hostId: draft.hostId,
+              hostLabel: draft.hostLabel,
+              projectPath: draft.projectPath,
+              projectName: draft.projectName,
+              title: displayTitle,
+              explicitTitle: draft.explicitTitle ?? null,
+              model: draft.model,
+              reasoningEffort: draft.reasoningEffort ?? null,
+              explicitEffort: !!draft.explicitEffort,
+              facet: draft.facet,
+            },
+            payload,
+            workbench,
+            layout,
+            archivedAtMs: Date.now(),
+          };
+          setArchivedDrafts((prev) =>
+            [snapshot, ...prev.filter((a) => a.draft.id !== id)].slice(
+              0,
+              MAX_ARCHIVED_LOCAL_DRAFTS,
+            ),
+          );
+        }
         const next = drafts().filter((d) => d.id !== id);
         setDrafts(next);
         disposeSessionTerminal(id, call, { closeTab: true, client: { putStore } });
@@ -2935,6 +3034,38 @@ export async function live(): Promise<Live> {
       throw Error(entry.archived.stop_detail || entry.archived.stop_outcome);
     },
     restore: async (id) => {
+      if (id.startsWith("new:")) {
+        const entry = archivedDrafts().find((a) => a.draft.id === id);
+        if (!entry) throw Error("Session no longer available");
+        setArchivedDrafts((prev) => prev.filter((a) => a.draft.id !== id));
+        if (entry.payload && isDraftPayloadNonEmpty(entry.payload)) {
+          recordDraftEdit(
+            id,
+            cloneDraftPayload(entry.payload)!,
+            writeDraftStore,
+          );
+        }
+        if (entry.workbench !== null && entry.workbench !== undefined) {
+          const wb = cloneJsonValue(entry.workbench);
+          persist("workbench:" + id, wb);
+          void putStore("workbench_tabs", id, wb).catch(() => {});
+        }
+        if (entry.layout !== null && entry.layout !== undefined) {
+          const layout = cloneJsonValue(entry.layout);
+          persist("layout:" + id, layout);
+          void putStore("view_strips", id, layout).catch(() => {});
+        }
+        const restoredDraft: RuntimeDraftSession = {
+          ...entry.draft,
+          launching: false,
+        };
+        const next = drafts().some((d) => d.id === id)
+          ? drafts()
+          : [...drafts(), restoredDraft];
+        setDrafts(next);
+        persistDraftSessions(next);
+        return;
+      }
       const x = rows.archive.find((a) => a.session_key === id);
       if (!x) throw Error("Session no longer available");
       const r = await call({

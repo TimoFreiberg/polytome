@@ -621,4 +621,135 @@ describe("DocumentBuffers service", () => {
     expect(svc.releaseFileMetadataIfUnused("local:s1", "fs:src/doc.ts")).toBe(true);
     expect(svc.getEditRev(key)).toBe(0);
   });
+
+  it("M1: migrates active viewer and pending read handles so release callbacks decrement the migrated key", async () => {
+    const svc = createDocumentBuffers();
+    const draftId = "new:draft-m1";
+    const realId = "local:sess-m1";
+    const paneId = "fs:src/m1.ts";
+    const draftKey = fileStateKey(draftId, paneId);
+    const realKey = fileStateKey(realId, paneId);
+
+    const releaseViewer = svc.retainFileViewer(draftKey);
+    const endRead = svc.beginFileRead(draftKey);
+    svc.bumpEditRev(draftKey);
+    svc.setFileBuffer(draftKey, {
+      content: "saved-v1",
+      baseSha256: "sha-0",
+      diskContent: "v0",
+      dirty: true,
+      relPath: "src/m1.ts",
+      save: async () => ({ rel_path: "src/m1.ts", sha256: "sha-1", size: 8 }),
+    });
+    expect(await svc.saveFileBuffer(draftId, paneId)).toBe("saved");
+    expect(svc.getSavedSnapshot(draftKey)?.sha256).toBe("sha-1");
+
+    // Promote draft -> real session while viewer and read handles are still held.
+    svc.migrateSessionBuffers(draftId, realId);
+    expect(svc.getSavedSnapshot(realKey)?.sha256).toBe("sha-1");
+    expect(svc.getEditRev(realKey)).toBe(1);
+
+    // Tab closes on promoted session: deferred because migrated viewer + read are still active.
+    expect(svc.releaseFileMetadataIfUnused(realId, paneId)).toBe(false);
+    expect(svc.getSavedSnapshot(realKey)?.sha256).toBe("sha-1");
+    expect(svc.getEditRev(realKey)).toBe(1);
+
+    // Release viewer callback acquired before migration -> decrements realKey, read still holds it.
+    releaseViewer();
+    expect(svc.getSavedSnapshot(realKey)?.sha256).toBe("sha-1");
+    expect(svc.getEditRev(realKey)).toBe(1);
+
+    // Release read callback acquired before migration -> all retainers gone on realKey, metadata released!
+    endRead();
+    expect(svc.getSavedSnapshot(realKey)).toBeUndefined();
+    expect(svc.getEditRev(realKey)).toBe(0);
+    // Old draft key has no phantom retainers either.
+    expect(svc.releaseFileMetadataIfUnused(draftId, paneId)).toBe(true);
+  });
+
+  it("M2: rebinds queued save target identity and helpers across draft promotion without spurious mismatch", async () => {
+    const svc = createDocumentBuffers();
+    const draftId = "new:draft-m2";
+    const realId = "local:sess-m2";
+    const paneId = "fs:src/m2.ts";
+    const draftKey = fileStateKey(draftId, paneId);
+    const realKey = fileStateKey(realId, paneId);
+
+    const firstWrite = deferred<{ rel_path: string; sha256: string; size: number }>();
+    const secondWrite = deferred<{ rel_path: string; sha256: string; size: number }>();
+    const draftSave = vi.fn(() => firstWrite.promise);
+    const draftReadLatest = vi.fn(async () => ({
+      rel_path: "src/m2.ts",
+      content: "disk-draft",
+      sha256: "sha-draft",
+    }));
+    const realWrites: Array<{ content: string; expectedSha256: string | null }> = [];
+    const realSave = vi.fn((content: string, expectedSha256: string | null) => {
+      realWrites.push({ content, expectedSha256 });
+      return secondWrite.promise;
+    });
+    const realReadLatest = vi.fn(async () => ({
+      rel_path: "src/m2.ts",
+      content: "disk-real",
+      sha256: "sha-real",
+    }));
+    const onError = vi.fn();
+
+    svc.setFileBuffer(draftKey, {
+      content: "v1",
+      baseSha256: "sha-0",
+      diskContent: "v0",
+      dirty: true,
+      relPath: "src/m2.ts",
+      targetKey: "draft:local\0/tmp/repo",
+      save: draftSave,
+      readLatest: draftReadLatest,
+    });
+
+    // Start save Pass 1 under draftId.
+    const p1 = svc.runQueuedSave(draftId, paneId, {
+      expectedTargetKey: "draft:local\0/tmp/repo",
+      fallbackHelpers: { save: draftSave, readLatest: draftReadLatest },
+      onError,
+    });
+    expect(draftSave).toHaveBeenCalledTimes(1);
+
+    // Promote draft -> real session while Pass 1 is in flight.
+    svc.migrateSessionBuffers(draftId, realId);
+
+    // User edits again under the promoted real session and queues Pass 2.
+    svc.updateFileBuffer(realKey, (cur) => ({
+      ...cur,
+      content: "v2",
+      dirty: true,
+      targetKey: "session:local:sess-m2",
+      save: realSave,
+      readLatest: realReadLatest,
+    }));
+    const p2 = svc.runQueuedSave(realId, paneId, {
+      expectedTargetKey: "session:local:sess-m2",
+      fallbackHelpers: { save: realSave, readLatest: realReadLatest },
+      onError,
+    });
+
+    // Finish Pass 1 -> Pass 2 runs with realSave and does NOT abort on target mismatch.
+    firstWrite.resolve({ rel_path: "src/m2.ts", sha256: "sha-1", size: 2 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(realWrites).toEqual([{ content: "v2", expectedSha256: "sha-1" }]);
+
+    secondWrite.resolve({ rel_path: "src/m2.ts", sha256: "sha-2", size: 2 });
+    const [o1, o2] = await Promise.all([p1, p2]);
+    expect(o1).toBe("saved");
+    expect(o2).toBe("saved");
+    expect(onError).not.toHaveBeenCalled();
+    expect(svc.getSavedSnapshot(realKey)).toMatchObject({
+      rel_path: "src/m2.ts",
+      content: "v2",
+      sha256: "sha-2",
+      targetKey: "session:local:sess-m2",
+    });
+  });
 });
