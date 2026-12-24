@@ -18,10 +18,12 @@ function makeTurn(
   turnId: string,
   promptId: string,
   promptText: string,
+  turnIndex?: number,
 ): TranscriptItem {
   return {
     kind: "turn",
     turn_id: turnId,
+    ...(turnIndex !== undefined ? { turn_index: turnIndex } : {}),
     prompt_id: promptId,
     user_prompt: { text: promptText },
     pre_answer_prose: [],
@@ -243,5 +245,104 @@ describe("turnDiff (Z4)", () => {
         currentSpec: { kind: "revision", rev: "abc123" },
       }),
     ).toBe(false);
+  });
+
+  it("uses stable logical turn_index in windowed transcripts and keeps agent_all session-wide", () => {
+    const tailTranscript: TranscriptItem[] = [
+      makeTurn("t51", "p51", "Visible turn 51", 50),
+      makeTurn("t52", "p52", "Visible turn 52", 51),
+    ];
+    const entries: EvidenceEntry[] = [
+      // Prompt-less evidence from unloaded Turn 1 must NOT be misattributed to Turn 51,
+      // and MUST still appear in session-wide agent_all.
+      {
+        call_id: "e0-promptless",
+        prompt_id: null,
+        turn_index: 0,
+        kind: "edit",
+        abs_path: "/repo/.workspaces/a/old-promptless.ts",
+        diff_preview: makePreview(".workspaces/a/old-promptless.ts", 2, 0),
+      },
+      // Prompted evidence from unloaded Turn 2 MUST be included in agent_all before loading older history.
+      {
+        call_id: "e1-unloaded",
+        prompt_id: "p2",
+        turn_index: 1,
+        kind: "write",
+        abs_path: "/repo/.workspaces/a/old-prompted.ts",
+        diff_preview: makePreview(".workspaces/a/old-prompted.ts", 3, 0),
+      },
+      // Evidence for visible Turn 51
+      {
+        call_id: "e50",
+        prompt_id: "p51",
+        turn_index: 50,
+        kind: "edit",
+        abs_path: "/repo/.workspaces/a/visible.ts",
+        diff_preview: makePreview(".workspaces/a/visible.ts", 1, 1),
+      },
+      // Stale/rewound entry conflicting with Turn 51 must remain excluded
+      {
+        call_id: "e50-stale",
+        prompt_id: "p51-rewound",
+        turn_index: 50,
+        kind: "edit",
+        abs_path: "/repo/ghost-51.ts",
+        diff_preview: makePreview("ghost-51.ts", 1, 0),
+      },
+      // Stale/rewound entry past the tail must remain excluded
+      {
+        call_id: "e60-stale",
+        prompt_id: "p61-rewound",
+        turn_index: 60,
+        kind: "edit",
+        abs_path: "/repo/ghost-61.ts",
+        diff_preview: makePreview("ghost-61.ts", 1, 0),
+      },
+    ];
+
+    const windowedSummary = buildSessionTurnDiffSummary(
+      tailTranscript,
+      entries,
+      "/repo",
+    );
+
+    // Only Turn 51 is in the materialized turn list, with absolute turnNumber 51 and ONLY its own edit.
+    expect(windowedSummary.turns).toHaveLength(1);
+    expect(windowedSummary.turns[0].turnId).toBe("t51");
+    expect(windowedSummary.turns[0].turnNumber).toBe(51);
+    expect(windowedSummary.turns[0].files.map((f) => f.relPath)).toEqual([
+      ".workspaces/a/visible.ts",
+    ]);
+
+    // Session-wide agent_all already includes unloaded Turn 1 & Turn 2 edits and resolves workspace "a".
+    expect(windowedSummary.allFiles.map((f) => f.relPath)).toEqual([
+      ".workspaces/a/old-promptless.ts",
+      ".workspaces/a/old-prompted.ts",
+      ".workspaces/a/visible.ts",
+    ]);
+    expect(windowedSummary.allWorkspace).toBe("a");
+    expect(windowedSummary.allPreviews.map((p) => p.turnNumber)).toEqual([
+      1, 2, 51,
+    ]);
+
+    // Loading older history must NOT change agent_all's file set, previews, or workspace.
+    const fullTranscript: TranscriptItem[] = [
+      makeTurn("t1", "p1", "Turn 1", 0),
+      makeTurn("t2", "p2", "Turn 2", 1),
+      ...tailTranscript,
+    ];
+    const fullSummary = buildSessionTurnDiffSummary(
+      fullTranscript,
+      entries,
+      "/repo",
+    );
+    expect(fullSummary.allFiles.map((f) => f.relPath)).toEqual(
+      windowedSummary.allFiles.map((f) => f.relPath),
+    );
+    expect(fullSummary.allWorkspace).toBe(windowedSummary.allWorkspace);
+    expect(fullSummary.allPreviews.map((p) => p.turnNumber)).toEqual([
+      1, 2, 51,
+    ]);
   });
 });

@@ -2374,15 +2374,25 @@ async fn baseline_follows_all_pages_to_tail_windows_snapshot_and_loads_older_tur
         .expect("windowed snapshot must expose generation-scoped cursor");
     assert!(token1.starts_with("w:1:"));
 
-    let initial_prompts: Vec<&str> = snap
+    let initial_turns: Vec<(Option<u64>, &str)> = snap
         .transcript
         .iter()
         .filter_map(|item| match item {
-            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            TranscriptItem::Turn(t) => t
+                .user_prompt
+                .as_ref()
+                .map(|p| (t.turn_index, p.text.as_str())),
             _ => None,
         })
         .collect();
-    assert_eq!(initial_prompts, vec!["prompt 6", "prompt 7", "prompt 8"]);
+    assert_eq!(
+        initial_turns,
+        vec![
+            (Some(5), "prompt 6"),
+            (Some(6), "prompt 7"),
+            (Some(7), "prompt 8"),
+        ]
+    );
 
     // Page 1 of older history returns whole turns 3, 4, 5 without any daemon call.
     handle.controller().expire_history_checkpoints();
@@ -2390,35 +2400,64 @@ async fn baseline_follows_all_pages_to_tail_windows_snapshot_and_loads_older_tur
         .subscriber()
         .load_older_history(&token1, None)
         .expect("load older page 1");
-    let page1_prompts: Vec<&str> = page1
+    let page1_turns: Vec<(Option<u64>, &str)> = page1
         .prepended_items
         .iter()
         .filter_map(|item| match item {
-            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            TranscriptItem::Turn(t) => t
+                .user_prompt
+                .as_ref()
+                .map(|p| (t.turn_index, p.text.as_str())),
             _ => None,
         })
         .collect();
-    assert_eq!(page1_prompts, vec!["prompt 3", "prompt 4", "prompt 5"]);
+    assert_eq!(
+        page1_turns,
+        vec![
+            (Some(2), "prompt 3"),
+            (Some(3), "prompt 4"),
+            (Some(4), "prompt 5"),
+        ]
+    );
     assert!(page1.has_older_history);
     let token2 = page1
         .oldest_history_token
         .clone()
         .expect("more older turns remain");
 
+    // Replaying token1 after a lost/discarded response must be idempotent and
+    // return the exact same page (turns 3, 4, 5), never skipping to turns 1, 2.
+    let page1_replay = sub
+        .subscriber()
+        .load_older_history(&token1, None)
+        .expect("replayed token1 must be idempotent");
+    assert_eq!(page1_replay, page1);
+
+    // Out-of-range cursor in the same generation is rejected as stale.
+    assert_eq!(
+        sub.subscriber()
+            .load_older_history("w:1:9999", None)
+            .expect_err("out-of-range slot cursor must be rejected"),
+        pt_client::LoadOlderHistoryError::StaleCursor
+    );
+
     // Page 2 returns turns 1, 2 and exhausts older history.
     let page2 = sub
         .subscriber()
         .load_older_history(&token2, None)
         .expect("load older page 2");
-    let page2_prompts: Vec<&str> = page2
+    let page2_turns: Vec<(Option<u64>, &str)> = page2
         .prepended_items
         .iter()
         .filter_map(|item| match item {
-            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            TranscriptItem::Turn(t) => t
+                .user_prompt
+                .as_ref()
+                .map(|p| (t.turn_index, p.text.as_str())),
             _ => None,
         })
         .collect();
-    assert_eq!(page2_prompts, vec!["prompt 1", "prompt 2"]);
+    assert_eq!(page2_turns, vec![(Some(0), "prompt 1"), (Some(1), "prompt 2")]);
     assert!(!page2.has_older_history);
     assert_eq!(page2.oldest_history_token, None);
 
@@ -2463,10 +2502,26 @@ async fn baseline_evicts_oldest_turns_on_memory_cap_preserving_cwd_evidence_and_
             .with_final_prose("answer 1"),
     );
     for idx in 2..=6 {
-        cfg = cfg.with_seeded_turn(
-            format!("prompt {idx}"),
-            ScriptedTurn::new().with_prose(format!("answer {idx}")),
-        );
+        if idx == 5 {
+            let preview5 =
+                pt_sim::ScriptedDiffPreview::new("created b.txt", "/tmp/pt-evict-proj/sub/b.txt");
+            cfg = cfg.with_seeded_turn(
+                format!("prompt {idx}"),
+                ScriptedTurn::new()
+                    .with_tool_call(pt_sim::ScriptedToolCall::file_write(
+                        "b.txt",
+                        "world",
+                        "/tmp/pt-evict-proj/sub/b.txt",
+                        preview5,
+                    ))
+                    .with_final_prose(format!("answer {idx}")),
+            );
+        } else {
+            cfg = cfg.with_seeded_turn(
+                format!("prompt {idx}"),
+                ScriptedTurn::new().with_prose(format!("answer {idx}")),
+            );
+        }
     }
     let handle = pt_sim::SimDaemon::start(cfg).await.expect("sim");
 
@@ -2480,22 +2535,74 @@ async fn baseline_evicts_oldest_turns_on_memory_cap_preserving_cwd_evidence_and_
         .expect("baseline load");
 
     assert_eq!(subscriber.evicted_turn_count(), 3);
+    let ev_before_merge = subscriber.evidence();
     assert!(
-        !subscriber.evidence().is_empty(),
-        "evidence from evicted turns must be preserved"
+        ev_before_merge
+            .iter()
+            .any(|e| e.abs_path.ends_with("/sub/a.txt") && e.turn_index == 0),
+        "evidence from evicted turn 0 must preserve logical turn_index 0: {ev_before_merge:?}"
+    );
+    assert!(
+        ev_before_merge
+            .iter()
+            .any(|e| e.abs_path.ends_with("/sub/b.txt") && e.turn_index == 4),
+        "evidence from retained turn 5 must preserve logical turn_index 4: {ev_before_merge:?}"
+    );
+
+    // Simulating core's rewind merge against retained surviving_turns must keep
+    // logical-index evidence for both evicted turn 0 and retained turn 4, while
+    // dropping rewound entries past max surviving index (turn 6).
+    let (_, merged_after_rewind) = subscriber.merge_evidence_with_revision(|current, surviving| {
+        assert_eq!(
+            surviving.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            vec![3, 4, 5],
+            "surviving_turns must report stable logical turn indices after eviction"
+        );
+        let mut persisted = current.to_vec();
+        persisted.push(pt_bridge::EvidenceEntry {
+            call_id: Some("rewound-past-tail".to_string()),
+            prompt_id: Some("p-rewound".to_string()),
+            turn_index: 6,
+            kind: pt_bridge::EvidenceKind::Edit,
+            abs_path: "/tmp/pt-evict-proj/sub/rewound.txt".to_string(),
+            diff_preview: None,
+            subagent_id: None,
+        });
+        pt_client::merge_reopened_evidence(persisted, current.to_vec(), surviving, true)
+    });
+    assert!(
+        merged_after_rewind
+            .iter()
+            .any(|e| e.abs_path.ends_with("/sub/a.txt") && e.turn_index == 0),
+        "evicted turn 0 evidence must survive rewind merge: {merged_after_rewind:?}"
+    );
+    assert!(
+        merged_after_rewind
+            .iter()
+            .any(|e| e.abs_path.ends_with("/sub/b.txt") && e.turn_index == 4),
+        "retained turn 4 evidence must survive rewind merge: {merged_after_rewind:?}"
+    );
+    assert!(
+        !merged_after_rewind
+            .iter()
+            .any(|e| e.abs_path.ends_with("/sub/rewound.txt")),
+        "evidence past max surviving logical turn index must be truncated: {merged_after_rewind:?}"
     );
 
     let snap = subscriber.snapshot();
     assert!(snap.has_older_history);
-    let prompts: Vec<&str> = snap
+    let turns: Vec<(Option<u64>, &str)> = snap
         .transcript
         .iter()
         .filter_map(|item| match item {
-            TranscriptItem::Turn(t) => t.user_prompt.as_ref().map(|p| p.text.as_str()),
+            TranscriptItem::Turn(t) => t
+                .user_prompt
+                .as_ref()
+                .map(|p| (t.turn_index, p.text.as_str())),
             _ => None,
         })
         .collect();
-    assert_eq!(prompts, vec!["prompt 5", "prompt 6"]);
+    assert_eq!(turns, vec![(Some(4), "prompt 5"), (Some(5), "prompt 6")]);
 
     let token = snap.oldest_history_token.expect("older token");
     let older = subscriber
@@ -2533,6 +2640,68 @@ async fn baseline_evicts_oldest_turns_on_memory_cap_preserving_cwd_evidence_and_
         })
         .collect();
     assert_eq!(all_prompts, vec!["prompt 4", "prompt 5", "prompt 6"]);
+
+    // Appending a new live turn triggers another eviction, invalidating pre-eviction
+    // cursors and assigning the new turn logical index 6 (never reusing 0..2).
+    let pre_live_eviction_token = token;
+    let preview7 =
+        pt_sim::ScriptedDiffPreview::new("created c.txt", "/tmp/pt-evict-proj/sub/c.txt");
+    handle.controller().enqueue_scripted_turn(
+        ScriptedTurn::new()
+            .with_tool_call(pt_sim::ScriptedToolCall::file_write(
+                "c.txt",
+                "new",
+                "/tmp/pt-evict-proj/sub/c.txt",
+                preview7,
+            ))
+            .with_final_prose("answer 7"),
+    );
+    let _ = client_for(&handle)
+        .prompt("prompt 7", Vec::new())
+        .await
+        .expect("send prompt 7");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let _ = subscriber.fetch_history_delta().await;
+            if subscriber.evicted_turn_count() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("live turn should trigger eviction");
+
+    assert_eq!(
+        subscriber
+            .load_older_history(&pre_live_eviction_token, None)
+            .expect_err("live eviction must invalidate pre-eviction cursor"),
+        pt_client::LoadOlderHistoryError::StaleCursor
+    );
+    let after_live = subscriber.snapshot();
+    let live_turns: Vec<(Option<u64>, &str)> = after_live
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => t
+                .user_prompt
+                .as_ref()
+                .map(|p| (t.turn_index, p.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        live_turns,
+        vec![(Some(4), "prompt 5"), (Some(5), "prompt 6"), (Some(6), "prompt 7")]
+    );
+    assert!(
+        subscriber
+            .evidence()
+            .iter()
+            .any(|e| e.abs_path.ends_with("/sub/c.txt") && e.turn_index == 6),
+        "new post-eviction turn evidence must use logical turn_index 6: {:?}",
+        subscriber.evidence()
+    );
 
     handle.shutdown().await;
 }

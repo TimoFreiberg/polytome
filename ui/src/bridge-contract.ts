@@ -329,6 +329,7 @@ export type TranscriptItem =
     | {
       kind: "turn";
       turn_id: string;
+      turn_index?: number | null;
       prompt_id?: string | null;
       generation?: number | null;
       rewind_target_id?: string | null;

@@ -235,12 +235,111 @@ function stripInlineMarkdown(raw: string): string {
     .replace(/(^|[^\w])_+|_+(?=[^\w]|$)/g, "$1");
 }
 
-function textIncludesNeedle(text: string | null | undefined, needle: string): boolean {
+export function textIncludesNeedle(text: string | null | undefined, needle: string): boolean {
   if (!text) return false;
   const lower = text.toLowerCase();
   if (lower.includes(needle)) return true;
   const stripped = stripInlineMarkdown(lower);
   return stripped.includes(needle) || stripped.includes(stripInlineMarkdown(needle));
+}
+
+export interface TranscriptJumpTarget {
+  readonly sessionKey: string;
+  readonly turnIndex: number;
+  readonly promptId?: string;
+  readonly role?: string;
+  readonly matchedText?: string;
+  readonly nonce: number;
+}
+
+export interface JumpableTurnEntry {
+  readonly turnIndex: number;
+  readonly turn: Pick<
+    Turn,
+    | "turn_id"
+    | "turn_index"
+    | "prompt_id"
+    | "user_prompt"
+    | "final_answer_markdown"
+    | "pre_answer_prose"
+  >;
+}
+
+function matchesTranscriptJumpSnippet(
+  entry: JumpableTurnEntry,
+  needle: string,
+  role?: string,
+): boolean {
+  const normalizedRole = role?.trim().toLowerCase();
+  const inPrompt = textIncludesNeedle(entry.turn.user_prompt?.text, needle);
+  if (normalizedRole === "user") {
+    return inPrompt;
+  }
+  const inAnswer = textIncludesNeedle(entry.turn.final_answer_markdown, needle);
+  const inProse = entry.turn.pre_answer_prose.some((prose) =>
+    textIncludesNeedle(prose, needle),
+  );
+  if (normalizedRole === "assistant") {
+    return inAnswer || inProse;
+  }
+  return inPrompt || inAnswer || inProse;
+}
+
+export function resolveTranscriptJumpTarget<T extends JumpableTurnEntry>(
+  entries: readonly T[],
+  jump: Pick<
+    TranscriptJumpTarget,
+    "turnIndex" | "promptId" | "role" | "matchedText"
+  >,
+  hasOlderHistory: boolean,
+): T | undefined {
+  if (jump.promptId) {
+    return entries.find(
+      (e) =>
+        e.turn.prompt_id === jump.promptId ||
+        e.turn.turn_id === jump.promptId,
+    );
+  }
+
+  const needle = jump.matchedText?.trim().toLowerCase() || "";
+  const hasAuthoritativeIndices =
+    !hasOlderHistory || entries.some((e) => e.turn.turn_index != null);
+
+  if (hasAuthoritativeIndices) {
+    const byIndex = entries.find((e) =>
+      e.turn.turn_index != null
+        ? e.turn.turn_index === jump.turnIndex
+        : e.turnIndex === jump.turnIndex,
+    );
+    if (byIndex) {
+      if (!needle || matchesTranscriptJumpSnippet(byIndex, needle, jump.role)) {
+        return byIndex;
+      }
+      if (!hasOlderHistory) {
+        return (
+          entries.find((e) =>
+            matchesTranscriptJumpSnippet(e, needle, jump.role),
+          ) ?? byIndex
+        );
+      }
+      return undefined;
+    }
+    if (!hasOlderHistory && needle) {
+      return entries.find((e) =>
+        matchesTranscriptJumpSnippet(e, needle, jump.role),
+      );
+    }
+    return undefined;
+  }
+
+  // Older history exists without authoritative turn_index on loaded turns:
+  // only accept a match verified by snippet text within the hit role.
+  if (needle) {
+    return entries.find((e) =>
+      matchesTranscriptJumpSnippet(e, needle, jump.role),
+    );
+  }
+  return undefined;
 }
 
 /**

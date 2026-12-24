@@ -59,8 +59,11 @@ import {
   formatStepCountLabel,
   isTurnActivityExpanded,
   isTurnActivityVisible,
+  resolveTranscriptJumpTarget,
   shouldRevealActivityForTranscriptJump,
   summarizeActivityGroups,
+  type JumpableTurnEntry,
+  type TranscriptJumpTarget,
   type TurnActivityToggleResult,
   type TurnActivityVisibilityInput,
 } from "./transcriptActivity";
@@ -93,74 +96,13 @@ const savedScrollState = new Map<
   { top: number; follow: boolean }
 >();
 
-export interface TranscriptJumpTarget {
-  readonly sessionKey: string;
-  readonly turnIndex: number;
-  readonly promptId?: string;
-  readonly role?: string;
-  readonly matchedText?: string;
-  readonly nonce: number;
-}
-
-export interface JumpableTurnEntry {
-  readonly turnIndex: number;
-  readonly turn: Pick<
-    Extract<TranscriptItem, { kind: "turn" }>,
-    | "turn_id"
-    | "prompt_id"
-    | "user_prompt"
-    | "final_answer_markdown"
-    | "pre_answer_prose"
-  >;
-}
+export {
+  resolveTranscriptJumpTarget,
+  type JumpableTurnEntry,
+  type TranscriptJumpTarget,
+};
 
 const MAX_JUMP_HISTORY_PAGES = 200;
-
-function matchesTranscriptJumpSnippet(
-  entry: JumpableTurnEntry,
-  needle: string,
-): boolean {
-  const prompt = entry.turn.user_prompt?.text?.toLowerCase() ?? "";
-  const answer = entry.turn.final_answer_markdown?.toLowerCase() ?? "";
-  const prose = entry.turn.pre_answer_prose.join("\n").toLowerCase();
-  return (
-    prompt.includes(needle) ||
-    answer.includes(needle) ||
-    prose.includes(needle)
-  );
-}
-
-export function resolveTranscriptJumpTarget<T extends JumpableTurnEntry>(
-  entries: readonly T[],
-  jump: Pick<TranscriptJumpTarget, "turnIndex" | "promptId" | "matchedText">,
-  hasOlderHistory: boolean,
-): T | undefined {
-  if (jump.promptId) {
-    return entries.find(
-      (e) =>
-        e.turn.prompt_id === jump.promptId ||
-        e.turn.turn_id === jump.promptId,
-    );
-  }
-
-  const needle = jump.matchedText?.trim().toLowerCase() || "";
-
-  if (!hasOlderHistory) {
-    const byIndex = entries.find((e) => e.turnIndex === jump.turnIndex);
-    if (byIndex) return byIndex;
-    if (needle) {
-      return entries.find((e) => matchesTranscriptJumpSnippet(e, needle));
-    }
-    return undefined;
-  }
-
-  // Older history exists, so loaded window index 0 is not conversation turn 0.
-  // Only accept a match verified by snippet text until full history is loaded.
-  if (needle) {
-    return entries.find((e) => matchesTranscriptJumpSnippet(e, needle));
-  }
-  return undefined;
-}
 
 function transcriptItemProgressKey(item: TranscriptItem | undefined): string {
   if (!item) return "";
@@ -3528,10 +3470,11 @@ export function Transcript(p: {
     const noticesByTurn = new Map<string, Marker[]>();
     let pendingNotices: Marker[] = [];
     let lastTurnId: string | undefined;
-    let turnIndex = 0;
+    let fallbackTurnIndex = 0;
 
     for (const item of p.items) {
       if (item.kind === "turn") {
+        const turnIndex = item.turn_index ?? fallbackTurnIndex;
         const list = noticesByTurn.get(item.turn_id) ?? [];
         if (pendingNotices.length > 0) {
           list.push(...pendingNotices);
@@ -3541,7 +3484,7 @@ export function Transcript(p: {
         const k = "turn:" + item.turn_id;
         keys.push(k);
         map.set(k, { kind: "turn", turn: item, turnIndex, notices: list });
-        turnIndex += 1;
+        fallbackTurnIndex = turnIndex + 1;
         lastTurnId = item.turn_id;
       } else if (
         item.kind === "lifecycle_marker" &&

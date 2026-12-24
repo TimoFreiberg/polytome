@@ -4,17 +4,24 @@ use std::collections::HashMap;
 
 use pt_bridge::EvidenceEntry;
 
-/// Truncate an evidence log so only entries belonging to `surviving_turns` remain.
+/// Truncate an evidence log so only entries belonging to surviving logical turns remain.
 ///
-/// `surviving_turns` is the ordered list of `(turn_index, prompt_id)` currently present in the
-/// session transcript. Any entry with `turn_index >= surviving_turns.len()` is removed, and any
-/// entry (main-agent or subagent) whose `prompt_id` conflicts with the surviving turn at the same
-/// `turn_index` (e.g., after rewind + re-prompt) is also removed.
+/// `surviving_turns` is the ordered list of `(logical_turn_index, prompt_id)` currently retained
+/// in the session transcript. When turns have been evicted from memory, `surviving_turns` starts
+/// at the first retained logical turn index (`>= evicted_turn_count`), so truncation compares
+/// against the highest surviving logical turn index rather than `surviving_turns.len()`:
+/// - If `surviving_turns` is empty, all entries are removed.
+/// - Any entry with `turn_index > max_surviving_turn_index` (rewound away) is removed.
+/// - Any entry (main-agent or subagent) whose `prompt_id` conflicts with the retained surviving
+///   turn at the same `turn_index` (e.g., after rewind + re-prompt) is removed.
+/// - Entries from evicted earlier turns (`turn_index < min_surviving_turn_index`) remain intact.
 pub fn truncate_evidence_for_turns(
     entries: Vec<EvidenceEntry>,
     surviving_turns: &[(u64, Option<String>)],
 ) -> Vec<EvidenceEntry> {
-    let surviving_count = surviving_turns.len() as u64;
+    let Some(max_surviving_turn_index) = surviving_turns.iter().map(|(idx, _)| *idx).max() else {
+        return Vec::new();
+    };
     let prompt_by_turn: HashMap<u64, Option<&str>> = surviving_turns
         .iter()
         .map(|(idx, pid)| (*idx, pid.as_deref()))
@@ -23,7 +30,7 @@ pub fn truncate_evidence_for_turns(
     entries
         .into_iter()
         .filter(|entry| {
-            if entry.turn_index >= surviving_count {
+            if entry.turn_index > max_surviving_turn_index {
                 return false;
             }
             if let (Some(entry_pid), Some(Some(surviving_pid))) = (
@@ -110,4 +117,50 @@ pub fn merge_reopened_evidence(
     }
 
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pt_bridge::EvidenceKind;
+
+    fn ev(call_id: &str, prompt_id: Option<&str>, turn_index: u64, path: &str) -> EvidenceEntry {
+        EvidenceEntry {
+            call_id: Some(call_id.to_string()),
+            prompt_id: prompt_id.map(str::to_string),
+            turn_index,
+            kind: EvidenceKind::Edit,
+            abs_path: path.to_string(),
+            diff_preview: None,
+            subagent_id: None,
+        }
+    }
+
+    #[test]
+    fn truncate_evidence_uses_logical_turn_indices_after_eviction() {
+        // Turns 0..2 were evicted; turns 3, 4, 5 are retained.
+        let surviving = vec![
+            (3, Some("p4".to_string())),
+            (4, Some("p5".to_string())),
+            (5, Some("p6".to_string())),
+        ];
+        let entries = vec![
+            ev("c0", Some("p1"), 0, "/repo/evicted.rs"),
+            ev("c3", Some("p4"), 3, "/repo/retained-3.rs"),
+            ev("c4-promptless", None, 4, "/repo/retained-4.rs"),
+            ev("c5-match", Some("p6"), 5, "/repo/retained-5.rs"),
+            ev("c5-conflict", Some("p6-old"), 5, "/repo/rewound-conflict.rs"),
+            ev("c6-past-end", Some("p7"), 6, "/repo/rewound-tail.rs"),
+        ];
+
+        let kept = truncate_evidence_for_turns(entries, &surviving);
+        let kept_ids: Vec<&str> = kept
+            .iter()
+            .filter_map(|e| e.call_id.as_deref())
+            .collect();
+        assert_eq!(kept_ids, vec!["c0", "c3", "c4-promptless", "c5-match"]);
+
+        // Empty surviving_turns drops all evidence (e.g. rewind to turn 0).
+        assert!(truncate_evidence_for_turns(kept, &[]).is_empty());
+    }
 }

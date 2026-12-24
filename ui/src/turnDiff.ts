@@ -296,9 +296,10 @@ export function buildSessionTurnDiffSummary(
   const byPromptOrTurnId = new Map<string, string>();
   const byIndex = new Map<number, string>();
 
-  let turnIndex = 0;
+  let fallbackTurnIndex = 0;
   for (const item of transcript) {
     if (item.kind !== "turn") continue;
+    const turnIndex = item.turn_index ?? fallbackTurnIndex;
     turnMeta.push({
       turnId: item.turn_id,
       turnIndex,
@@ -309,11 +310,17 @@ export function buildSessionTurnDiffSummary(
     if (item.prompt_id) {
       byPromptOrTurnId.set(item.prompt_id, item.turn_id);
     }
-    turnIndex += 1;
+    fallbackTurnIndex = turnIndex + 1;
   }
   if (turnMeta.length === 0) return empty;
 
+  const minMaterializedTurnIndex = turnMeta.reduce(
+    (min, meta) => (meta.turnIndex < min ? meta.turnIndex : min),
+    turnMeta[0].turnIndex,
+  );
+
   const grouped = new Map<string, EvidenceEntry[]>();
+  const unloadedByTurnIndex = new Map<number, EvidenceEntry[]>();
   const survivingEditEntries: EvidenceEntry[] = [];
   for (const ev of entries) {
     if (ev.kind !== "write" && ev.kind !== "edit" && ev.kind !== "delete") {
@@ -323,18 +330,41 @@ export function buildSessionTurnDiffSummary(
     const targetTurnId = promptId
       ? byPromptOrTurnId.get(promptId)
       : byIndex.get(ev.turn_index);
-    if (!targetTurnId) continue;
-    let bucket = grouped.get(targetTurnId);
-    if (!bucket) {
-      bucket = [];
-      grouped.set(targetTurnId, bucket);
+    if (targetTurnId) {
+      let bucket = grouped.get(targetTurnId);
+      if (!bucket) {
+        bucket = [];
+        grouped.set(targetTurnId, bucket);
+      }
+      bucket.push(ev);
+      survivingEditEntries.push(ev);
+      continue;
     }
-    bucket.push(ev);
-    survivingEditEntries.push(ev);
+    // Surviving session evidence from older turns not currently materialized in the
+    // transcript window (unloaded or evicted) still belongs to session-wide `agent_all`,
+    // while stale/rewound entries at or beyond the materialized window remain excluded.
+    if (ev.turn_index < minMaterializedTurnIndex) {
+      let bucket = unloadedByTurnIndex.get(ev.turn_index);
+      if (!bucket) {
+        bucket = [];
+        unloadedByTurnIndex.set(ev.turn_index, bucket);
+      }
+      bucket.push(ev);
+      survivingEditEntries.push(ev);
+    }
   }
 
   const turns: TurnEvidenceGroup[] = [];
   const allPreviews: TurnDiffPreviewItem[] = [];
+  const unloadedTurnIndices = Array.from(unloadedByTurnIndex.keys()).sort(
+    (a, b) => a - b,
+  );
+  for (const unloadedIdx of unloadedTurnIndices) {
+    const list = unloadedByTurnIndex.get(unloadedIdx);
+    if (!list || list.length === 0) continue;
+    allPreviews.push(...collectTurnPreviews(list, unloadedIdx + 1, projectPath));
+  }
+
   for (const meta of turnMeta) {
     const list = grouped.get(meta.turnId);
     if (!list || list.length === 0) continue;

@@ -198,6 +198,7 @@ struct StoredToolResult {
 #[derive(Debug, Clone)]
 struct TurnTracker {
     turn_id: String,
+    turn_index: u64,
     prompt_id: Option<String>,
     generation: Option<u64>,
     user_prompt: Option<UserPromptSummary>,
@@ -219,10 +220,11 @@ struct TurnTracker {
 }
 
 impl TurnTracker {
-    fn new(turn_id: String, started_ms: Option<i64>) -> Self {
+    fn new(turn_id: String, turn_index: u64, started_ms: Option<i64>) -> Self {
         let started = started_ms.unwrap_or_else(now_ms);
         Self {
             turn_id,
+            turn_index,
             prompt_id: None,
             generation: None,
             user_prompt: None,
@@ -1173,6 +1175,7 @@ impl TurnTracker {
         TranscriptTurn {
             kind: TurnKindTag,
             turn_id: self.turn_id.clone(),
+            turn_index: Some(self.turn_index),
             prompt_id: self.prompt_id.clone(),
             generation: self.generation,
             rewind_target_id: self.prompt_id.clone(),
@@ -1243,6 +1246,7 @@ pub struct SessionReducer {
     older_history_page_turns: usize,
     max_retained_turns: usize,
     evicted_turn_count: usize,
+    next_turn_index: u64,
     interrogatives: Vec<PendingInterrogative>,
     pending_resync: Option<(String, SnapshotReplaceReason)>,
     state_refresh_requested: bool,
@@ -2324,6 +2328,7 @@ impl SessionReducer {
             older_history_page_turns: DEFAULT_OLDER_HISTORY_PAGE_TURNS,
             max_retained_turns: DEFAULT_MAX_RETAINED_TURNS,
             evicted_turn_count: 0,
+            next_turn_index: 0,
             interrogatives: Vec::new(),
             pending_resync: None,
             state_refresh_requested: false,
@@ -2578,72 +2583,53 @@ impl SessionReducer {
 
     pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
         let mut out = Vec::new();
-        let mut idx = 0u64;
         for slot in &self.slots {
             if let TranscriptSlot::Turn(id) = slot {
-                let prompt_id = self
-                    .turns
-                    .get(id)
-                    .and_then(|t| t.prompt_id.clone())
-                    .or_else(|| Some(id.clone()));
-                out.push((idx, prompt_id));
-                idx += 1;
+                if let Some(turn) = self.turns.get(id) {
+                    let prompt_id = turn.prompt_id.clone().or_else(|| Some(id.clone()));
+                    out.push((turn.turn_index, prompt_id));
+                }
             }
         }
         out
     }
 
     fn turn_index_for(&self, turn_id: &str) -> Option<u64> {
-        let mut idx = 0u64;
-        for slot in &self.slots {
+        if let Some(turn) = self.turns.get(turn_id) {
+            return Some(turn.turn_index);
+        }
+        self.turns
+            .values()
+            .find(|turn| turn.prompt_id.as_deref() == Some(turn_id))
+            .map(|turn| turn.turn_index)
+    }
+
+    fn latest_turn_index(&self) -> u64 {
+        self.latest_main_turn()
+            .map(|(idx, _)| idx)
+            .unwrap_or_else(|| self.next_turn_index.saturating_sub(1))
+    }
+
+    fn latest_main_turn(&self) -> Option<(u64, Option<String>)> {
+        for slot in self.slots.iter().rev() {
             if let TranscriptSlot::Turn(id) = slot {
-                if id == turn_id {
-                    return Some(idx);
+                if let Some(turn) = self.turns.get(id) {
+                    let prompt_id = turn.prompt_id.clone().or_else(|| Some(id.clone()));
+                    return Some((turn.turn_index, prompt_id));
                 }
-                idx += 1;
             }
         }
         None
     }
 
-    fn latest_turn_index(&self) -> u64 {
-        let count = self
-            .slots
-            .iter()
-            .filter(|slot| matches!(slot, TranscriptSlot::Turn(_)))
-            .count();
-        count.saturating_sub(1) as u64
-    }
-
-    fn latest_main_turn(&self) -> Option<(u64, Option<String>)> {
-        let mut last: Option<(u64, Option<String>)> = None;
-        let mut idx = 0u64;
-        for slot in &self.slots {
-            if let TranscriptSlot::Turn(id) = slot {
-                let prompt_id = self
-                    .turns
-                    .get(id)
-                    .and_then(|t| t.prompt_id.clone())
-                    .or_else(|| Some(id.clone()));
-                last = Some((idx, prompt_id));
-                idx += 1;
-            }
-        }
-        last
-    }
-
     fn turn_prompt_id_at(&self, turn_index: u64) -> Option<String> {
-        let mut idx = 0u64;
         for slot in &self.slots {
             if let TranscriptSlot::Turn(id) = slot {
-                if idx == turn_index {
-                    return self
-                        .turns
-                        .get(id)
-                        .and_then(|t| t.prompt_id.clone())
-                        .or_else(|| Some(id.clone()));
+                if let Some(turn) = self.turns.get(id) {
+                    if turn.turn_index == turn_index {
+                        return turn.prompt_id.clone().or_else(|| Some(id.clone()));
+                    }
                 }
-                idx += 1;
             }
         }
         None
@@ -3391,6 +3377,7 @@ impl SessionReducer {
         {
             self.window_start_slot = 0;
         }
+        self.history_window_gen = self.history_window_gen.wrapping_add(1);
         true
     }
 
@@ -3411,12 +3398,10 @@ impl SessionReducer {
         let Some((gen, cursor_slot)) = Self::decode_history_cursor(before_token) else {
             return Err(LoadOlderHistoryError::StaleCursor);
         };
-        if gen != self.history_window_gen {
+        if gen != self.history_window_gen || cursor_slot > self.slots.len() {
             return Err(LoadOlderHistoryError::StaleCursor);
         }
-        let end = cursor_slot
-            .min(self.window_start_slot)
-            .min(self.slots.len());
+        let end = cursor_slot;
         if end == 0 {
             self.window_start_slot = 0;
             return Ok(LoadOlderHistoryResponse {
@@ -3448,7 +3433,7 @@ impl SessionReducer {
         }
 
         let prepended_items = self.materialize_slot_range(new_start, end);
-        self.window_start_slot = new_start;
+        self.window_start_slot = self.window_start_slot.min(new_start);
         let has_older_history = new_start > 0;
         let oldest_history_token = has_older_history.then(|| self.encode_history_cursor(new_start));
         Ok(LoadOlderHistoryResponse {
@@ -3636,6 +3621,7 @@ impl SessionReducer {
         self.markers.clear();
         self.history_seen.clear();
         self.history_item_count = 0;
+        self.next_turn_index = 0;
         self.history_truncation = history_truncation.clone();
         self.title_override = None;
         if self.monitor_event_seq == monitor_seq_before {
@@ -3831,9 +3817,11 @@ impl SessionReducer {
         all_diagnostics.extend(history_diagnostics);
         all_diagnostics.extend(jobs_diagnostics);
         pre_events.extend(self.record_unknown_diagnostics(&all_diagnostics));
-        self.history_window_gen = self.history_window_gen.wrapping_add(1);
         self.evicted_turn_count = 0;
-        let _ = self.enforce_retained_turn_cap();
+        let evicted = self.enforce_retained_turn_cap();
+        if !evicted {
+            self.history_window_gen = self.history_window_gen.wrapping_add(1);
+        }
         self.recompute_tail_window();
         let snapshot = self.snapshot();
         pre_events.push(BridgeEvent::SessionSnapshotReplaced {
@@ -3929,9 +3917,11 @@ impl SessionReducer {
 
     fn ensure_turn(&mut self, turn_id: &str, started_ms: Option<i64>) -> &mut TurnTracker {
         if !self.turns.contains_key(turn_id) {
+            let turn_index = self.next_turn_index;
+            self.next_turn_index = self.next_turn_index.saturating_add(1);
             self.turns.insert(
                 turn_id.to_string(),
-                TurnTracker::new(turn_id.to_string(), started_ms),
+                TurnTracker::new(turn_id.to_string(), turn_index, started_ms),
             );
             self.slots
                 .push(TranscriptSlot::Turn(turn_id.to_string()));
@@ -4478,6 +4468,9 @@ impl SessionReducer {
                         !matches!(slot, TranscriptSlot::Marker(id) if id == "history-truncated")
                     });
                     if removed {
+                        if !evicted {
+                            self.history_window_gen = self.history_window_gen.wrapping_add(1);
+                        }
                         events.extend(self.flush_dirty_turns());
                         let snapshot = self.snapshot();
                         events.push(BridgeEvent::SessionSnapshotReplaced {

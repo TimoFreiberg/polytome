@@ -736,6 +736,8 @@ pub struct TranscriptTurn {
     pub kind: TurnKindTag,
     pub turn_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_id: Option<String>,

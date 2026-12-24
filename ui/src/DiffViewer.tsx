@@ -1492,7 +1492,7 @@ export function DiffViewer(p: DocumentProps) {
 
   const turnScopeOptions = createMemo<SelectOption<TurnDiffScope>[]>(() => {
     const summary = turnSummary();
-    if (summary.turns.length === 0) return [];
+    if (summary.allFiles.length === 0 && summary.turns.length === 0) return [];
     const totalCount = summary.allFiles.length;
     const opts: SelectOption<TurnDiffScope>[] = [
       { value: "all", label: "All workspace changes" },

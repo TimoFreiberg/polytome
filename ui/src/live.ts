@@ -3248,12 +3248,27 @@ export async function live(): Promise<Live> {
               ? String((e as { code?: unknown }).code ?? "")
               : "";
           const msg = String(e);
-          if (
+          const isStaleCursor =
             code === "stale_history_cursor" ||
-            msg.includes("stale_history_cursor") ||
+            msg.includes("stale_history_cursor");
+          const viewMoved =
             viewStore.generationOf(id) !== beforeGen ||
-            views[id]?.oldest_history_token !== before_token
-          ) {
+            views[id]?.oldest_history_token !== before_token;
+          if (isStaleCursor || viewMoved) {
+            if (isStaleCursor && !viewMoved && currentSub && currentSub.id === id) {
+              const targetSub = currentSub;
+              const curGen = targetSub.rev;
+              void subscribeWithEventReplay(
+                id,
+                () =>
+                  currentSub === targetSub &&
+                  currentSub.id === id &&
+                  currentSub.rev === curGen &&
+                  id === active() &&
+                  curGen === generation,
+                curGen,
+              ).catch(() => {});
+            }
             return "stale";
           }
           if (bridgeState() !== "connected" || isTransportDisconnectError(e)) {

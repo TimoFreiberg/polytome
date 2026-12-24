@@ -8,6 +8,7 @@ import {
   formatStepCountLabel,
   isTurnActivityExpanded,
   isTurnActivityVisible,
+  resolveTranscriptJumpTarget,
   shouldRevealActivityForTranscriptJump,
 } from "./transcriptActivity";
 
@@ -378,5 +379,110 @@ describe("turn activity disclosure reconciliation", () => {
       dismissFindReveal: false,
       clearSearchJumpReveal: true,
     });
+  });
+});
+
+describe("resolveTranscriptJumpTarget", () => {
+  it("restricts prompt-less snippet matching to the hit role when older history is unloaded", () => {
+    const newerUserTurn = {
+      turnIndex: 0,
+      turn: {
+        turn_id: "t51",
+        prompt_id: "p51",
+        user_prompt: { text: "Investigate shared_timeout_token behavior" },
+        pre_answer_prose: [],
+        final_answer_markdown: "Done.",
+      },
+    };
+
+    // Assistant hit in an unloaded older turn must NOT match a newer user prompt
+    // containing the same text, so pagination continues to load older history.
+    expect(
+      resolveTranscriptJumpTarget(
+        [newerUserTurn],
+        {
+          turnIndex: 2,
+          role: "assistant",
+          matchedText: "shared_timeout_token",
+        },
+        true,
+      ),
+    ).toBeUndefined();
+
+    // Conversely, a user hit must NOT match an assistant answer/prose with the same text.
+    const newerAssistantTurn = {
+      turnIndex: 0,
+      turn: {
+        turn_id: "t52",
+        prompt_id: "p52",
+        user_prompt: { text: "Status?" },
+        pre_answer_prose: ["Checking shared_timeout_token in worker."],
+        final_answer_markdown: "shared_timeout_token is fixed.",
+      },
+    };
+    expect(
+      resolveTranscriptJumpTarget(
+        [newerAssistantTurn],
+        {
+          turnIndex: 1,
+          role: "user",
+          matchedText: "shared_timeout_token",
+        },
+        true,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("uses stable absolute turn_index to disambiguate repeated role matches across turns", () => {
+    const loadedWindow = [
+      {
+        turnIndex: 50,
+        turn: {
+          turn_id: "t51",
+          turn_index: 50,
+          prompt_id: "p51",
+          user_prompt: { text: "Retry?" },
+          pre_answer_prose: ["Retrying shared_retry_phrase in turn 51."],
+          final_answer_markdown: "Handled shared_retry_phrase.",
+        },
+      },
+    ];
+
+    // Target is assistant hit at logical turn_index 10, which is not yet loaded:
+    // must NOT falsely resolve to turn 51 even though role and snippet both match.
+    expect(
+      resolveTranscriptJumpTarget(
+        loadedWindow,
+        {
+          turnIndex: 10,
+          role: "assistant",
+          matchedText: "shared_retry_phrase",
+        },
+        true,
+      ),
+    ).toBeUndefined();
+
+    // Once older history containing turn_index 10 is loaded, it resolves to turn 11 (index 10).
+    const olderTurn = {
+      turnIndex: 10,
+      turn: {
+        turn_id: "t11",
+        turn_index: 10,
+        prompt_id: "p11",
+        user_prompt: { text: "Earlier prompt" },
+        pre_answer_prose: ["Collapsed shared_retry_phrase in turn 11."],
+        final_answer_markdown: "Finished.",
+      },
+    };
+    const resolved = resolveTranscriptJumpTarget(
+      [olderTurn, ...loadedWindow],
+      {
+        turnIndex: 10,
+        role: "assistant",
+        matchedText: "shared_retry_phrase",
+      },
+      true,
+    );
+    expect(resolved?.turn.turn_id).toBe("t11");
   });
 });

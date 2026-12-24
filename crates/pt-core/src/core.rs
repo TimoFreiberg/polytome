@@ -17585,12 +17585,17 @@ mod tests {
             .oldest_history_token
             .clone()
             .expect("expected local generation-scoped token");
-        let visible_turns = snapshot
+        let visible_turn_indices: Vec<Option<u64>> = snapshot
             .transcript
             .iter()
-            .filter(|i| matches!(i, pt_bridge::TranscriptItem::Turn(_)))
-            .count();
-        assert_eq!(visible_turns, pt_client::DEFAULT_SNAPSHOT_WINDOW_TURNS);
+            .filter_map(|i| match i {
+                pt_bridge::TranscriptItem::Turn(t) => Some(t.turn_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible_turn_indices.len(), pt_client::DEFAULT_SNAPSHOT_WINDOW_TURNS);
+        assert_eq!(visible_turn_indices.first().copied(), Some(Some(5)));
+        assert_eq!(visible_turn_indices.last().copied(), Some(Some(54)));
 
         // Expire all daemon checkpoints to prove LoadOlderHistory makes NO daemon call.
         sim.controller().expire_history_checkpoints();
@@ -17604,22 +17609,41 @@ mod tests {
         assert_eq!(older_resp["ok"], json!(true), "load_older_history failed: {older_resp}");
         let older: pt_bridge::LoadOlderHistoryResponse =
             serde_json::from_value(older_resp["data"].clone()).expect("decode older response");
-        let prepended_prompts: Vec<&str> = older
+        let prepended_turns: Vec<(Option<u64>, &str)> = older
             .prepended_items
             .iter()
             .filter_map(|item| match item {
                 pt_bridge::TranscriptItem::Turn(t) => {
-                    t.user_prompt.as_ref().map(|p| p.text.as_str())
+                    t.user_prompt.as_ref().map(|p| (t.turn_index, p.text.as_str()))
                 }
                 _ => None,
             })
             .collect();
         assert_eq!(
-            prepended_prompts,
-            vec!["prompt 1", "prompt 2", "prompt 3", "prompt 4", "prompt 5"]
+            prepended_turns,
+            vec![
+                (Some(0), "prompt 1"),
+                (Some(1), "prompt 2"),
+                (Some(2), "prompt 3"),
+                (Some(3), "prompt 4"),
+                (Some(4), "prompt 5"),
+            ]
         );
         assert!(!older.has_older_history);
         assert_eq!(older.oldest_history_token, None);
+
+        // Replaying the same cursor token must be idempotent rather than skipping turns.
+        let replay_resp = core
+            .rpc(json!({
+                "type": "load_older_history",
+                "session_key": session_key,
+                "before_token": token,
+            }))
+            .await;
+        assert_eq!(replay_resp["ok"], json!(true), "replayed load_older_history failed: {replay_resp}");
+        let replay: pt_bridge::LoadOlderHistoryResponse =
+            serde_json::from_value(replay_resp["data"].clone()).expect("decode replayed response");
+        assert_eq!(replay, older);
 
         // A stale-generation cursor is rejected with stale_history_cursor.
         let stale_resp = core
