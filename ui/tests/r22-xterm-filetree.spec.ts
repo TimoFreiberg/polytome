@@ -463,4 +463,142 @@ test.describe("R22 regressions: XtermAdapter composing keypress guard and FileTr
     pendingB.shift()!.reply({ files: [{ path: "src/app.ts", status: "modified" }] });
     await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
   });
+
+  test("FileTree ignores in-flight get_vcs_status settling after unmount without corrupting cache or launching follow-up refresh", async ({
+    page,
+  }) => {
+    page.on("pageerror", (err) => {
+      throw err;
+    });
+
+    type PendingVcs = {
+      reply: (data: unknown) => void;
+      fail: (code: string, message: string) => void;
+    };
+    const pendingVcs: PendingVcs[] = [];
+    let holdVcs = false;
+    let vcsCalls = 0;
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const parsed = JSON.parse(String(raw));
+        if (parsed.stream_sub) return;
+        const { id, req } = parsed;
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+        const fail = (code: string, message: string) =>
+          ws.send(JSON.stringify({ id, res: { ok: false, error: { code, message } } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [makeSessionSummary("ft26", "FileTree R26", "/repo/r26")],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [],
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(makeView("local:ft26", "FileTree R26", "/repo/r26"));
+        }
+        if (req.type === "session_evidence") {
+          return reply({ entries: [] });
+        }
+        if (req.type === "fs_watch_start") {
+          return reply({ watch_id: "w-ft26", stream_name: "fs:watch:w-ft26" });
+        }
+        if (req.type === "fs_watch_update" || req.type === "fs_watch_stop") {
+          return reply({ applied: true });
+        }
+        if (req.type === "get_vcs_status") {
+          vcsCalls += 1;
+          if (holdVcs) {
+            pendingVcs.push({ reply, fail });
+            return;
+          }
+          return reply({ files: [{ path: "src/app.ts", status: "modified" }] });
+        }
+        if (req.type === "fs_list") {
+          const rel = req.rel_path ?? "";
+          if (rel === "") {
+            return reply({
+              entries: [{ name: "src", rel_path: "src", kind: "dir", size: 0 }],
+            });
+          }
+          if (rel === "src") {
+            return reply({
+              entries: [{ name: "app.ts", rel_path: "src/app.ts", kind: "file", size: 12 }],
+            });
+          }
+          return reply({ entries: [] });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(page.getByText("Answer for FileTree R26.")).toBeVisible();
+
+    // Mount FileTree and establish cached Modified badge for src/app.ts.
+    await page.keyboard.press("Meta+Shift+KeyE");
+    await expect(page.locator("[data-file-tree]")).toBeVisible();
+    await page.locator('[data-tree-path="src"]').click();
+    const appRow = page.locator('[data-tree-path="src/app.ts"]');
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+
+    // Hold subsequent get_vcs_status calls, trigger one in-flight request, then trigger a
+    // second refresh while in-flight so vcsPending becomes true in the mounted instance.
+    holdVcs = true;
+    await page.locator('button[aria-label="Refresh files"]').click();
+    await expect.poll(() => pendingVcs.length).toBe(1);
+    await page.locator('button[aria-label="Refresh files"]').click();
+    const callsBeforeUnmount1 = vcsCalls;
+
+    // Unmount FileTree before the in-flight request settles.
+    await page.getByRole("button", { name: "Close Files" }).click();
+    await expect(page.locator("[data-file-tree]")).toHaveCount(0);
+
+    // Resolve the stale in-flight request with a different status ("deleted"):
+    // disposed instance must neither launch a follow-up refresh nor overwrite vcsStatusCache.
+    pendingVcs.shift()!.reply({ files: [{ path: "src/app.ts", status: "deleted" }] });
+    await page.waitForTimeout(150);
+    expect(vcsCalls).toBe(callsBeforeUnmount1);
+    expect(pendingVcs.length).toBe(0);
+
+    // Remount FileTree while its fresh get_vcs_status is still held pending:
+    // cached "M" badge must remain intact (not corrupted to "D").
+    await page.keyboard.press("Meta+Shift+KeyE");
+    await expect(page.locator("[data-file-tree]")).toBeVisible();
+    await expect.poll(() => pendingVcs.length).toBe(1);
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+    await expect(page.locator("[data-ft-vcs-status-error]")).toHaveCount(0);
+
+    // Queue a pending refresh on this second mounted instance, then unmount it before its
+    // in-flight request rejects.
+    await page.locator('button[aria-label="Refresh files"]').click();
+    const callsBeforeUnmount2 = vcsCalls;
+
+    await page.getByRole("button", { name: "Close Files" }).click();
+    await expect(page.locator("[data-file-tree]")).toHaveCount(0);
+
+    // Reject the stale in-flight request from the disposed instance:
+    // must neither launch a follow-up refresh nor evict vcsStatusCache.
+    pendingVcs.shift()!.fail("vcs_error", "stale error after unmount");
+    await page.waitForTimeout(150);
+    expect(vcsCalls).toBe(callsBeforeUnmount2);
+    expect(pendingVcs.length).toBe(0);
+
+    // Remount FileTree while its fresh get_vcs_status is held pending:
+    // cached "M" badge must still be present with no error banner.
+    await page.keyboard.press("Meta+Shift+KeyE");
+    await expect(page.locator("[data-file-tree]")).toBeVisible();
+    await expect.poll(() => pendingVcs.length).toBe(1);
+    await expect(appRow.locator('[data-ft-vcs-status="M"]')).toHaveText("M");
+    await expect(page.locator("[data-ft-vcs-status-error]")).toHaveCount(0);
+
+    // Resolving the active mounted instance's request updates the badge cleanly.
+    pendingVcs.shift()!.reply({ files: [{ path: "src/app.ts", status: "added" }] });
+    await expect(appRow.locator('[data-ft-vcs-status="A"]')).toHaveText("A");
+    await expect(page.locator("[data-ft-vcs-status-error]")).toHaveCount(0);
+  });
 });

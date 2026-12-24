@@ -348,6 +348,7 @@ export function FileTree(p: {
   let vcsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let vcsInFlight = false;
   let vcsPending = false;
+  let disposed = false;
   let pendingRestoreScrollTop: number | null = initialSaved?.scrollTop ?? null;
 
   const targetSig = createMemo(getTargetInfo);
@@ -361,6 +362,9 @@ export function FileTree(p: {
   }
 
   onCleanup(() => {
+    disposed = true;
+    vcsSeq += 1;
+    vcsPending = false;
     clearVcsRefreshTimer();
   });
 
@@ -474,6 +478,7 @@ export function FileTree(p: {
   }
 
   async function fetchVcsStatus() {
+    if (disposed) return;
     const info = untrack(targetSig);
     const sessionKey = p.view.session_key;
     if (p.client.isDraft(sessionKey) || remoteUnsupported()) {
@@ -488,7 +493,7 @@ export function FileTree(p: {
         type: "get_vcs_status",
         session_key: sessionKey,
       });
-      if (seq !== vcsSeq || info.sig !== untrack(targetSig).sig) return;
+      if (disposed || seq !== vcsSeq || info.sig !== untrack(targetSig).sig) return;
       const next: Record<string, VcsBadgeCode> = {};
       for (const f of res?.files ?? []) {
         const rawStatus = String(f.status ?? "").toLowerCase();
@@ -506,7 +511,7 @@ export function FileTree(p: {
       setVcsStatusByPath(next);
       setVcsStatusError("");
     } catch (err) {
-      if (seq !== vcsSeq || info.sig !== untrack(targetSig).sig) return;
+      if (disposed || seq !== vcsSeq || info.sig !== untrack(targetSig).sig) return;
       vcsStatusCache.delete(info.sig);
       setVcsStatusByPath({});
       setVcsStatusError(formatActionError("VCS status unavailable", err));
@@ -514,6 +519,7 @@ export function FileTree(p: {
   }
 
   function runCoalescedVcsRefresh() {
+    if (disposed) return;
     if (vcsInFlight) {
       vcsPending = true;
       return;
@@ -521,6 +527,10 @@ export function FileTree(p: {
     vcsInFlight = true;
     void fetchVcsStatus().finally(() => {
       vcsInFlight = false;
+      if (disposed) {
+        vcsPending = false;
+        return;
+      }
       if (vcsPending) {
         vcsPending = false;
         runCoalescedVcsRefresh();
@@ -529,9 +539,11 @@ export function FileTree(p: {
   }
 
   function scheduleVcsStatusRefresh(delayMs = VCS_REFRESH_DEBOUNCE_MS) {
+    if (disposed) return;
     clearVcsRefreshTimer();
     vcsRefreshTimer = setTimeout(() => {
       vcsRefreshTimer = null;
+      if (disposed) return;
       runCoalescedVcsRefresh();
     }, delayMs);
   }

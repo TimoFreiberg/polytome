@@ -1334,6 +1334,93 @@ mod tests {
         }
     }
 
+    fn fixture_git_cmd(temp_root: &Path, repo: &Path, args: &[&str]) -> tokio::process::Command {
+        let home = temp_root.join("fixture-home");
+        let xdg_config = temp_root.join("fixture-xdg-config");
+        let xdg_data = temp_root.join("fixture-xdg-data");
+        let xdg_cache = temp_root.join("fixture-xdg-cache");
+        for dir in [&home, &xdg_config, &xdg_data, &xdg_cache] {
+            std::fs::create_dir_all(dir).expect("create isolated fixture dir");
+        }
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+        let mut cmd = tokio::process::Command::new("git");
+        clear_inherited_git_env(&mut cmd);
+        cmd.current_dir(repo)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args(args);
+        cmd
+    }
+
+    async fn run_fixture_git(temp_root: &Path, repo: &Path, args: &[&str]) -> String {
+        let out = fixture_git_cmd(temp_root, repo, args)
+            .output()
+            .await
+            .expect("spawn fixture git");
+        assert!(
+            out.status.success(),
+            "fixture git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 fixture git stdout")
+    }
+
+    #[test]
+    fn fixture_git_cmd_clears_inherited_git_env_and_isolates_config_dirs() {
+        let temp = TempDiffDir::new().expect("temp dir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+
+        let cmd = fixture_git_cmd(temp.path(), &repo, &["status"]);
+        let envs: std::collections::HashMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> =
+            cmd.as_std().get_envs().collect();
+
+        for var in GIT_ENV_OVERRIDES {
+            if matches!(*var, "GIT_CONFIG_NOSYSTEM" | "GIT_CONFIG_GLOBAL") {
+                continue;
+            }
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(var)).copied(),
+                Some(None),
+                "fixture_git_cmd must remove inherited {var}"
+            );
+        }
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_CONFIG_NOSYSTEM"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        let expected_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_CONFIG_GLOBAL"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new(expected_null))
+        );
+        for (var, subdir) in [
+            ("HOME", "fixture-home"),
+            ("XDG_CONFIG_HOME", "fixture-xdg-config"),
+            ("XDG_DATA_HOME", "fixture-xdg-data"),
+            ("XDG_CACHE_HOME", "fixture-xdg-cache"),
+        ] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(var)).copied().flatten(),
+                Some(temp.path().join(subdir).as_os_str()),
+                "fixture_git_cmd must isolate {var}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn remote_live_clears_inherited_git_routing_env_vars() {
@@ -1343,33 +1430,14 @@ mod tests {
         std::fs::create_dir_all(&repo).expect("repo dir");
         std::fs::create_dir_all(&poison_obj).expect("poison objects dir");
 
-        let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .current_dir(&repo)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .args(args)
-                .status()
-                .expect("spawn git");
-            assert!(status.success(), "git {args:?} failed");
-        };
-        run_git(&["init", "-b", "main"]);
+        run_fixture_git(temp.path(), &repo, &["init", "-b", "main"]).await;
         std::fs::write(repo.join("a.txt"), "base\n").expect("write base");
-        run_git(&["add", "a.txt"]);
-        run_git(&["commit", "-m", "base"]);
-        let head = String::from_utf8(
-            std::process::Command::new("git")
-                .current_dir(&repo)
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .expect("rev-parse")
-                .stdout,
-        )
-        .expect("utf8")
-        .trim()
-        .to_string();
+        run_fixture_git(temp.path(), &repo, &["add", "a.txt"]).await;
+        run_fixture_git(temp.path(), &repo, &["commit", "-m", "base"]).await;
+        let head = run_fixture_git(temp.path(), &repo, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
         std::fs::write(repo.join("a.txt"), "changed\n").expect("write changed");
         std::fs::create_dir_all(repo.join(".jj")).expect("create .jj");
         std::fs::write(repo.join(".jj/internal.txt"), "jj-internal\n").expect("write .jj file");
@@ -1494,29 +1562,16 @@ mod tests {
         let repo_dir = temp.path().join("repo");
         std::fs::create_dir_all(repo_dir.join("src")).expect("create src");
 
-        let run_git = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .current_dir(&repo_dir)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .args(args)
-                .status()
-                .expect("spawn git");
-            assert!(status.success(), "git {args:?} failed");
-        };
-
-        run_git(&["init", "-b", "main"]);
+        run_fixture_git(temp.path(), &repo_dir, &["init", "-b", "main"]).await;
         std::fs::write(repo_dir.join("src/kept.rs"), "v1\n").expect("write kept");
         std::fs::write(repo_dir.join("src/gone.rs"), "bye\n").expect("write gone");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-m", "initial"]);
+        run_fixture_git(temp.path(), &repo_dir, &["add", "."]).await;
+        run_fixture_git(temp.path(), &repo_dir, &["commit", "-m", "initial"]).await;
 
         std::fs::write(repo_dir.join("src/kept.rs"), "v2\n").expect("modify kept");
         std::fs::remove_file(repo_dir.join("src/gone.rs")).expect("delete gone");
         std::fs::write(repo_dir.join("src/staged.rs"), "new\n").expect("write staged");
-        run_git(&["add", "src/staged.rs"]);
+        run_fixture_git(temp.path(), &repo_dir, &["add", "src/staged.rs"]).await;
         std::fs::write(repo_dir.join("src/untracked.rs"), "fresh\n").expect("write untracked");
 
         let res = crate::get_vcs_status(&repo_dir).await.expect("get_vcs_status");
