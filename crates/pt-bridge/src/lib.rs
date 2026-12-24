@@ -2584,7 +2584,8 @@ pub struct JobResultResponse {
 pub struct SubagentToolResult {
     pub prompt_id: String,
     pub tool_use_id: String,
-    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
     pub output_text: Option<String>,
 }
 

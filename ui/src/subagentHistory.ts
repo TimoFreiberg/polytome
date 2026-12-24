@@ -216,6 +216,21 @@ export function mergeSubagentTranscriptItems(
   return merged;
 }
 
+// Subagent history only supplies committed, untruncated results. As in
+// apply_tool_result_by_id, ties keep the first output and Rust counts UTF-8 bytes.
+const utf8 = new TextEncoder();
+
+function richerOutput(
+  previous: string | null | undefined,
+  incoming: string | null,
+) {
+  if (!incoming) return previous ?? incoming;
+  if (!previous) return incoming;
+  return utf8.encode(incoming).length > utf8.encode(previous).length
+    ? incoming
+    : previous;
+}
+
 // A standalone page may contain only the result half of an invocation.
 // Scope IDs to their prompt and leave the caller's prior snapshot untouched.
 function reconcileToolResults(
@@ -243,8 +258,11 @@ function reconcileToolResults(
         if (!result) return tool;
         return {
           ...tool,
-          status: result.is_error ? ("error" as const) : ("ok" as const),
-          output_text: result.output_text ?? tool.output_text,
+          status:
+            tool.status === "error" || result.is_error === true
+              ? ("error" as const)
+              : ("ok" as const),
+          output_text: richerOutput(tool.output_text, result.output_text),
         };
       });
       return {

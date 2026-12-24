@@ -22,7 +22,7 @@ function makeTurn(
 }
 
 describe("R79 #4: subagent history paging and cross-page turn merging", () => {
-  it.each([false, true])(
+  it.each([undefined, false, true])(
     "reconciles standalone results after cache loss (error=%s)",
     async (is_error) => {
       const turn = makeTurn({
@@ -93,6 +93,64 @@ describe("R79 #4: subagent history paging and cross-page turn merging", () => {
         startOffset: 2,
       });
       expect(retry.items).toEqual(page.items);
+    },
+  );
+
+  it.each([
+    { flags: {}, output: "short", expected: "details" },
+    { flags: { is_error: false }, output: "short", expected: "details" },
+    { flags: { is_error: false }, output: "changed", expected: "details" },
+    { flags: {}, output: "失敗例", expected: "失敗例" },
+  ])(
+    "preserves a failure across standalone duplicates ($flags, $output)",
+    async ({ flags, output, expected }) => {
+      const turn = makeTurn({
+        turn_id: "p",
+        activity_groups: [
+          {
+            group_id: "original",
+            kind: "read",
+            label: "Read file",
+            in_progress: false,
+            items: [
+              {
+                tool_use_id: "tu",
+                tool_name: "file_read",
+                category: "read",
+                status: "error",
+                summary_label: "Read file",
+                input_json: {},
+                output_text: "details",
+              },
+            ],
+          },
+        ],
+      });
+      const page = await fetchSubagentHistoryPages(
+        async (offset) => ({
+          offset,
+          message_count: 1,
+          handle: "sub",
+          status: "running",
+          cumulative: false,
+          items: [],
+          unmatched_tool_results: [
+            {
+              prompt_id: "p",
+              tool_use_id: "tu",
+              output_text: output,
+              ...flags,
+            },
+          ],
+        }),
+        { initialItems: [turn], startOffset: 2 },
+      );
+      expect(page.items[0]).toMatchObject({
+        activity_groups: [
+          { items: [{ status: "error", output_text: expected }] },
+        ],
+      });
+      expect(turn.activity_groups[0]!.items[0]!.output_text).toBe("details");
     },
   );
 

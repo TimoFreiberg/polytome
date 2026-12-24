@@ -21077,7 +21077,7 @@ mod tests {
             let update = &page.unmatched_tool_results[0];
             assert_eq!(update.prompt_id, "p");
             assert_eq!(update.tool_use_id, "tu");
-            assert!(update.is_error);
+            assert_eq!(update.is_error, Some(true));
             assert_eq!(update.output_text.as_deref(), Some("failed"));
         }
     }

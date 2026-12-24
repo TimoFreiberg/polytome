@@ -186,7 +186,7 @@ export interface JobResultResponse {
 export interface SubagentToolResult {
   prompt_id: string;
   tool_use_id: string;
-  is_error: boolean;
+  is_error?: boolean;
   output_text: string | null;
 }
 

@@ -110,7 +110,10 @@ impl SubagentHistoryProjector {
             + r.metadata.session_id.capacity()
             + r.metadata.session_key.capacity()
             + r.metadata.host_id.capacity()
-            + r.permission_monitor.capacity();
+            + r.permission_monitor.capacity()
+            + r.tracked_cwd.capacity()
+            + vec_bytes(&r.cwd_stack)
+            + r.cwd_stack.iter().map(String::capacity).sum::<usize>();
         bytes += map_bytes(&self.image_refs_by_prompt);
         for (id, images) in &self.image_refs_by_prompt {
             bytes += id.capacity() + vec_bytes(images);

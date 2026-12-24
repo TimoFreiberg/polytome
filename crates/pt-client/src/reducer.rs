@@ -6565,7 +6565,7 @@ pub fn project_subagent_page(
                         .push(pt_bridge::SubagentToolResult {
                             prompt_id: prompt_id.clone(),
                             tool_use_id,
-                            is_error: result.is_error.unwrap_or(false),
+                            is_error: result.is_error,
                             output_text: result.content,
                         });
                 }
@@ -9711,6 +9711,64 @@ mod tests {
             );
             assert!(projector.image_refs_by_prompt.is_empty());
         }
+    }
+
+    #[test]
+    fn subagent_history_standalone_results_preserve_error_and_richer_output() {
+        let message = |result| {
+            serde_json::json!({
+                "type": "tool_result", "prompt_id": "p", "emitted_at": "2026-12-24T10:00:01Z",
+                "results": [result]
+            })
+        };
+        let failure = message(serde_json::json!({
+            "tool_use_id": "tu", "content": {"text": "full failure details"}, "is_error": true
+        }));
+        for is_error in [None, Some(false)] {
+            let mut result = serde_json::json!({"tool_use_id": "tu", "content": {"text": "short"}});
+            if let Some(flag) = is_error {
+                result["is_error"] = serde_json::json!(flag);
+            }
+            let duplicate = message(result);
+            let page = project_subagent_page("sub", std::slice::from_ref(&duplicate), 2, false);
+            let update = &page.unmatched_tool_results[0];
+            assert_eq!(update.is_error, is_error);
+            let wire = serde_json::to_value(update).unwrap();
+            assert_eq!(
+                wire.get("is_error"),
+                is_error.map(serde_json::Value::Bool).as_ref()
+            );
+
+            let combined = project_subagent_page("sub", &[failure.clone(), duplicate], 1, false);
+            assert_eq!(combined.unmatched_tool_results.len(), 1);
+            let resolved = &combined.unmatched_tool_results[0];
+            assert_eq!(resolved.is_error, Some(true));
+            assert_eq!(
+                resolved.output_text.as_deref(),
+                Some("full failure details")
+            );
+        }
+    }
+
+    #[test]
+    fn subagent_history_counts_retained_cwd_capacity() {
+        let mut projector = SubagentHistoryProjector::new("sub");
+        projector.reducer.cwd_stack = Vec::new();
+        projector.reducer.tracked_cwd = String::new();
+        let baseline = projector.approx_bytes();
+        let mut stack = Vec::with_capacity(16);
+        stack.push(String::with_capacity(4096));
+        stack.push(String::with_capacity(8192));
+        let stack_bytes = stack.capacity() * std::mem::size_of::<String>()
+            + stack.iter().map(String::capacity).sum::<usize>();
+        projector.reducer.cwd_stack = stack;
+        assert_eq!(projector.approx_bytes(), baseline + stack_bytes);
+
+        projector.reducer.tracked_cwd.reserve(2048);
+        assert_eq!(
+            projector.approx_bytes(),
+            baseline + stack_bytes + projector.reducer.tracked_cwd.capacity()
+        );
     }
 
     #[test]
