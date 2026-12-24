@@ -535,6 +535,7 @@ test.describe("Astra Frontend Audit #2 regressions (UI2 #3, #9, #11)", () => {
   }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(String(err)));
+    let diffCalls = 0;
 
     await page.routeWebSocket("**/api/bridge*", (ws) => {
       ws.onMessage((raw) => {
@@ -568,6 +569,7 @@ test.describe("Astra Frontend Audit #2 regressions (UI2 #3, #9, #11)", () => {
           return reply([]);
         }
         if (req.type === "get_vcs_diff") {
+          diffCalls += 1;
           return reply(makePrototypeCollisionDiffDoc());
         }
         if (req.type === "session_evidence") {
@@ -628,6 +630,49 @@ test.describe("Astra Frontend Audit #2 regressions (UI2 #3, #9, #11)", () => {
       await expect(
         diffPane.locator("[data-diff-viewed-progress]"),
       ).toHaveText(`${i + 1}/3 viewed`);
+    }
+
+    // Close and reopen the Review/Diff pane so state is reconciled from diffReviewStateCache.
+    const diffCallsBeforeReopen = diffCalls;
+    await page.locator('[data-tab-close="jj"]').click();
+    await expect(diffPane.locator("[data-diff-viewer]")).toHaveCount(0);
+    if (!(await page.locator('[data-rs-action="review"]').isVisible())) {
+      await page.locator("[data-toggle-drawer]").click();
+    }
+    await page.locator('[data-rs-action="review"]').click();
+    await expect(diffPane.locator("[data-diff-viewer]")).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect.poll(() => diffCalls).toBeGreaterThan(diffCallsBeforeReopen);
+
+    await expect(
+      diffPane.locator("[data-diff-viewed-progress]"),
+    ).toHaveText("3/3 viewed");
+    for (const name of protoNames) {
+      const card = diffPane.locator(`[data-diff-file="${name}"]`);
+      const checkbox = diffPane.locator(
+        `[data-diff-viewed-checkbox="${name}"]`,
+      );
+      await expect(checkbox).toBeChecked();
+      await expect(card).toHaveAttribute("data-viewed", "true");
+      await expect(card.locator(".diff-line.add")).toHaveCount(0);
+    }
+
+    // Also refresh the diff in place (Compare) and verify __proto__ viewed state still survives.
+    const diffCallsBeforeRefresh = diffCalls;
+    await diffPane.locator("[data-diff-compare-bar] button[type='submit']").click();
+    await expect.poll(() => diffCalls).toBeGreaterThan(diffCallsBeforeRefresh);
+    await expect(
+      diffPane.locator("[data-diff-viewed-progress]"),
+    ).toHaveText("3/3 viewed");
+    for (const name of protoNames) {
+      const card = diffPane.locator(`[data-diff-file="${name}"]`);
+      const checkbox = diffPane.locator(
+        `[data-diff-viewed-checkbox="${name}"]`,
+      );
+      await expect(checkbox).toBeChecked();
+      await expect(card).toHaveAttribute("data-viewed", "true");
+      await expect(card.locator(".diff-line.add")).toHaveCount(0);
     }
 
     // Unmark each file as viewed and verify it expands back cleanly.

@@ -475,16 +475,16 @@ test.describe("Round-2 audit: FileTree, FileViewer/CodeEditor, MarkdownView & Li
     const liveBtn = viewer.locator('[data-md-mode="live"]');
     await expect(liveBtn).toHaveAttribute("aria-pressed", "true");
 
-    // Word wrap compartment is the sole source of wrapping in Live Preview mode
+    // Word wrap compartment is the sole source of wrapping in Live Preview mode (Markdown defaults to wrapped)
     const mdWrapBtn = viewer.locator("[data-file-word-wrap]");
-    await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "false");
-    await expect(viewer.locator(".cm-content")).not.toHaveClass(/cm-lineWrapping/);
-    await mdWrapBtn.click();
     await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "true");
     await expect(viewer.locator(".cm-content")).toHaveClass(/cm-lineWrapping/);
     await mdWrapBtn.click();
     await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "false");
     await expect(viewer.locator(".cm-content")).not.toHaveClass(/cm-lineWrapping/);
+    await mdWrapBtn.click();
+    await expect(mdWrapBtn).toHaveAttribute("aria-pressed", "true");
+    await expect(viewer.locator(".cm-content")).toHaveClass(/cm-lineWrapping/);
 
     // Live Preview GFM Table widget renders a real <table> when cursor is outside
     const tableWidget = viewer.locator("[data-md-live-table]");

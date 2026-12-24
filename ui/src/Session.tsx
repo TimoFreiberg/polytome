@@ -34,6 +34,7 @@ import { Document } from "./Documents";
 import { OverviewPopover } from "./OverviewPopover";
 import { TodoBar } from "./TodoBar";
 import { DiagnosticErrorFallback } from "./DiagnosticErrorFallback";
+import { formatError } from "./formatError";
 
 const inFlightResumes = new WeakMap<Live, Map<string, Promise<void>>>();
 
@@ -509,7 +510,9 @@ export function SessionPane(p: {
       try {
         await existing;
       } catch (e) {
-        if (!sessionDisposed) setResumeError(String(e));
+        if (!sessionDisposed) {
+          setResumeError(formatError(e, "Failed to resume session."));
+        }
       } finally {
         if (!sessionDisposed) setResuming(false);
       }
@@ -525,7 +528,9 @@ export function SessionPane(p: {
     try {
       await op;
     } catch (e) {
-      if (!sessionDisposed) setResumeError(String(e));
+      if (!sessionDisposed) {
+        setResumeError(formatError(e, "Failed to resume session."));
+      }
     } finally {
       if (clientMap.get(session_key) === op) {
         clientMap.delete(session_key);

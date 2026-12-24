@@ -1064,7 +1064,7 @@ function Job(p: DocumentProps) {
       </div>
       <Show
         when={!data.error}
-        fallback={<p class="error job-pane-msg">{String(data.error)}</p>}
+        fallback={<p class="error job-pane-msg">{formatError(data.error)}</p>}
       >
         <Show
           when={!pendingStreamSwitch()}

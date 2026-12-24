@@ -159,7 +159,8 @@ export function resolveActiveHunkIndex(
 export function sanitizePersistedExpandedGaps<TLine>(
   gaps: Record<string, DiffExpandedGapLike<TLine>>,
 ): Record<string, PersistedDiffExpandedGap<TLine>> {
-  const out: Record<string, PersistedDiffExpandedGap<TLine>> = {};
+  const out: Record<string, PersistedDiffExpandedGap<TLine>> =
+    Object.create(null);
   for (const [gapKey, state] of Object.entries(gaps)) {
     if (!state || !Array.isArray(state.lines)) continue;
     if (state.lines.length === 0 && state.hasMore !== false) continue;
@@ -228,7 +229,7 @@ export function reconcileDiffReviewState<TLine = unknown>(
   snapshot: DiffReviewStateSnapshot<TLine>;
 } {
   const fileFingerprints = new Map<string, string>();
-  const fileFingerprintsRecord: Record<string, string> = {};
+  const fileFingerprintsRecord: Record<string, string> = Object.create(null);
   const filesByPath = new Map<string, VcsDiffDocument["files"][number]>();
   const knownFilePaths: string[] = [];
   for (const f of doc.files) {
@@ -249,7 +250,8 @@ export function reconcileDiffReviewState<TLine = unknown>(
   const invalidatedViewedPaths: string[] = [];
   let activeFilePath: string | null = null;
   let activeHunk: ActiveDiffHunkTarget | null = null;
-  const expandedGaps: Record<string, PersistedDiffExpandedGap<TLine>> = {};
+  const expandedGaps: Record<string, PersistedDiffExpandedGap<TLine>> =
+    Object.create(null);
   let visibleFileLimit = initialVisibleFileLimit;
 
   if (!saved) {
@@ -316,7 +318,11 @@ export function reconcileDiffReviewState<TLine = unknown>(
         const fpPath = gapKey.slice(0, sepIdx);
         const curFp = fileFingerprints.get(fpPath);
         if (!curFp) continue;
-        const prevFp = saved.fileFingerprints?.[fpPath];
+        const prevFp =
+          saved.fileFingerprints &&
+          Object.prototype.hasOwnProperty.call(saved.fileFingerprints, fpPath)
+            ? saved.fileFingerprints[fpPath]
+            : undefined;
         if (prevFp && prevFp !== curFp) continue;
         expandedGaps[gapKey] = gapState;
       }
@@ -328,7 +334,7 @@ export function reconcileDiffReviewState<TLine = unknown>(
     );
   }
 
-  const viewedRecord: Record<string, string> = {};
+  const viewedRecord: Record<string, string> = Object.create(null);
   for (const [k, v] of viewedFiles) {
     viewedRecord[k] = v;
   }

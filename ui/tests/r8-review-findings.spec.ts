@@ -227,7 +227,8 @@ test.describe("R8 review findings", () => {
 
     const diffPane = await openDiffPane(page);
     // Ensure we start in Unified mode even on wide viewports.
-    await diffPane.getByRole("button", { name: "Unified" }).click();
+    await diffPane.locator("[data-diff-options-btn]").click();
+    await page.locator('[data-diff-options-menu] [data-diff-mode-btn="unified"]').click();
     const file = diffPane.locator('[data-diff-file="src/big.ts"]');
     await expect(file).toBeVisible();
 
@@ -251,7 +252,8 @@ test.describe("R8 review findings", () => {
 
     // 2. Maximize right sidebar, switch to split mode, scroll back to top, and verify split mode jump too.
     await page.locator("[data-right-sidebar-zoom]").click();
-    await diffPane.getByRole("button", { name: "Split" }).click();
+    await diffPane.locator("[data-diff-options-btn]").click();
+    await page.locator('[data-diff-options-menu] [data-diff-mode-btn="split"]').click();
     await expect(diffPane).toHaveAttribute("data-diff-effective-mode", "split");
     const scroller = diffPane.locator(".diff-main");
     await scroller.evaluate((el) => {

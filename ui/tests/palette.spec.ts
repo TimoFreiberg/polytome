@@ -1923,7 +1923,7 @@ test("REQ-135 regression: 16-launcher session uses accessible overflow menu with
 
     const header = p.locator(".workbench-bar");
     const launchers = p.locator(".wb-actions");
-    const titleSpan = header.locator(".wb-bar-head > span.truncate");
+    const titleSpan = header.locator(".wb-bar-head .wb-bar-title > span.truncate");
     await expect(header).toBeVisible();
     await expect(launchers).toBeVisible();
 
@@ -2368,7 +2368,7 @@ test("H6: keyboard session navigation scrolls active sidebar row into view", asy
   expect(initiallyOffscreen).toBe(true);
 
   // Navigate to previous session (wraps from Session 01 -> Session 24) via keyboard.
-  await p.keyboard.press("Meta+Shift+BracketLeft");
+  await p.keyboard.press("Meta+Alt+BracketLeft");
   await expect(p.locator('.session.row[data-session-id="local:h6-s24"]')).toHaveClass(/chosen/);
 
   // Wait for rAF scrollIntoView({ block: "nearest" }) to bring Session 24 into view.

@@ -545,7 +545,7 @@ const diffReviewStateCache = new Map<
 function restoreExpandedGaps(
   persisted: Record<string, PersistedDiffExpandedGap<DiffLineEntry>>,
 ): Record<string, ExpandedGapState> {
-  const out: Record<string, ExpandedGapState> = {};
+  const out: Record<string, ExpandedGapState> = Object.create(null);
   for (const [gapKey, entry] of Object.entries(persisted)) {
     out[gapKey] = {
       lines: entry.lines,
@@ -1875,11 +1875,11 @@ export function DiffViewer(p: DocumentProps) {
     if (!res?.ok || untrack(() => data.loading)) return;
     const loadedKey = diffReviewStateKey(q.sessionKey, res.workspace, res.spec);
     if (loadedKey !== key) return;
-    const viewedRecord: Record<string, string> = {};
+    const viewedRecord: Record<string, string> = Object.create(null);
     for (const [k, v] of viewed) {
       viewedRecord[k] = v;
     }
-    const fpRecord: Record<string, string> = {};
+    const fpRecord: Record<string, string> = Object.create(null);
     for (const [k, v] of activeReviewFingerprints) {
       fpRecord[k] = v;
     }

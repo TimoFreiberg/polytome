@@ -17,6 +17,7 @@ import {
   installPaneFindBridge,
 } from "./paneRouter";
 import { Modal, hasOpenModal } from "./Modal";
+import { formatError } from "./formatError";
 import { createPointerHoverGuard } from "./pointerHover";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Select, type SelectOption } from "./Select";
@@ -2228,7 +2229,7 @@ export function Shell(p: {
       }
     } catch (e) {
       clearArchivePending([x.id]);
-      note("Could not archive “" + x.title + "”. " + String(e), 10000);
+      note("Could not archive “" + x.title + "”. " + formatError(e), 10000);
     } finally {
       stop("");
     }
@@ -2240,7 +2241,7 @@ export function Shell(p: {
       go(x);
     } catch (e) {
       dialog();
-      note(String(e));
+      note(formatError(e));
     }
   }
   function activeComposer() {
@@ -3478,7 +3479,7 @@ export function Shell(p: {
     try {
       await c.rename(targetId, nextTitle);
     } catch (err) {
-      note("Could not rename session. " + String(err));
+      note("Could not rename session. " + formatError(err));
     }
   }
   function onProjectContextMenu(e: MouseEvent, groupKey: string, first?: Session) {
@@ -5884,6 +5885,8 @@ export function Shell(p: {
                         st() === "checking" ||
                         st() === "downloading" ||
                         st() === "installing";
+                      const isAwaitingInstallRecovery = () =>
+                        snap()?.status === "ready_to_install";
                       const canInstall = () =>
                         st() === "available" ||
                         (st() === "error" &&
@@ -5948,7 +5951,16 @@ export function Shell(p: {
                             <button
                               type="button"
                               data-update-check-btn
-                              disabled={isDisabled() || isBusy()}
+                              disabled={
+                                isDisabled() ||
+                                isBusy() ||
+                                isAwaitingInstallRecovery()
+                              }
+                              title={
+                                isAwaitingInstallRecovery()
+                                  ? "Finish or retry installing the downloaded update first."
+                                  : undefined
+                              }
                               onClick={() => void triggerCheckForUpdate()}
                             >
                               <RotateCw

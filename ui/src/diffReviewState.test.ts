@@ -610,4 +610,57 @@ describe("diffTree helpers (#4, #5, #6): flattening, ancestors, and keyboard nav
       row: expandedRows[0],
     });
   });
+
+  it("preserves viewed progress, fingerprints, and expanded gaps for __proto__, constructor, and toString across reconciliation", () => {
+    const protoFile = makeFile("__proto__", "const proto = 1;");
+    const ctorFile = makeFile("constructor", "const ctor = 1;");
+    const toStrFile = makeFile("toString", "const toStr = 1;");
+    const doc = makeDoc([protoFile, ctorFile, toStrFile]);
+
+    const first = reconcileDiffReviewState(doc, undefined, () => false, 50);
+    const viewedFiles: Record<string, string> = Object.create(null);
+    for (const f of doc.files) {
+      viewedFiles[f.path] = first.fileFingerprints.get(f.path)!;
+    }
+    const expandedGaps: Record<
+      string,
+      { lines: Array<{ kind: string; old_line: number; new_line: number; text: string }> }
+    > = Object.create(null);
+    expandedGaps["__proto__:0"] = {
+      lines: [{ kind: "context", old_line: 1, new_line: 1, text: "ctx" }],
+    };
+
+    const cachedSnapshot = {
+      ...first.snapshot,
+      viewedFiles,
+      collapsedFiles: ["__proto__", "constructor", "toString"],
+      expandedGaps,
+    };
+
+    // Round-trip through reconcileDiffReviewState twice to verify snapshot serialization preserves __proto__.
+    const second = reconcileDiffReviewState(
+      doc,
+      cachedSnapshot,
+      () => false,
+      50,
+    );
+    expect(second.viewedFiles.has("__proto__")).toBe(true);
+    expect(second.viewedFiles.has("constructor")).toBe(true);
+    expect(second.viewedFiles.has("toString")).toBe(true);
+    expect(second.invalidatedViewedPaths).toEqual([]);
+    expect(Object.prototype.hasOwnProperty.call(second.snapshot.viewedFiles, "__proto__")).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(second.snapshot.fileFingerprints, "__proto__")).toBe(true);
+    expect(Object.keys(second.expandedGaps)).toEqual(["__proto__:0"]);
+
+    const third = reconcileDiffReviewState(
+      doc,
+      second.snapshot,
+      () => false,
+      50,
+    );
+    expect(third.viewedFiles.has("__proto__")).toBe(true);
+    expect(third.viewedFiles.has("constructor")).toBe(true);
+    expect(third.viewedFiles.has("toString")).toBe(true);
+    expect(Object.keys(third.expandedGaps)).toEqual(["__proto__:0"]);
+  });
 });

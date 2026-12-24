@@ -541,9 +541,9 @@ test("H5, M10, M11: interview fingerprint remounts on semantic change, persists 
   });
 
   await page.goto("/");
-  const feedbackBox = page.locator(
-    '.interview textarea[placeholder="Feedback on the plan"]',
-  );
+  const feedbackBox = page
+    .locator(".interview")
+    .getByRole("textbox", { name: "Feedback on the plan" });
   await expect(feedbackBox).toBeVisible();
 
   // M10 + M11: type feedback and IMMEDIATELY navigate away (<180ms) so unmount must flush mirror!

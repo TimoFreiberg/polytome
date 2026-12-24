@@ -6,6 +6,7 @@ const ONE_PX_PNG = Buffer.from(
 );
 
 const SESSION_KEY = "local:fc-1";
+const SESSION_KEY_2 = "local:fc-2";
 
 const INTERROGATIVE = {
   id: "req-fc-1",
@@ -25,6 +26,8 @@ const INTERROGATIVE = {
 };
 
 function makeSnapshot(opts?: {
+  sessionKey?: string;
+  title?: string;
   inProgress?: boolean;
   queuedInputs?: Array<{
     id: string;
@@ -34,12 +37,13 @@ function makeSnapshot(opts?: {
   }>;
   interrogatives?: unknown[];
 }) {
+  const sessionKey = opts?.sessionKey ?? SESSION_KEY;
   return {
-    session_key: SESSION_KEY,
+    session_key: sessionKey,
     daemon_epoch: "epoch-1",
     cursor: "1",
     header: {
-      title: "Final Composer Checks",
+      title: opts?.title ?? "Final Composer Checks",
       title_is_manual: false,
       starred: false,
       project_cwd: "/tmp/polytome",
@@ -105,6 +109,7 @@ async function setupHarness(
       image_count?: number;
     }>;
     promptDrafts?: Record<string, unknown>;
+    includeSecondSession?: boolean;
   },
 ) {
   const rpcCalls: Array<Record<string, unknown>> = [];
@@ -140,6 +145,26 @@ async function setupHarness(
               pinned: false,
               pending_interrogatives: 0,
             },
+            ...(opts?.includeSecondSession
+              ? [
+                  {
+                    session_key: SESSION_KEY_2,
+                    host_id: "local",
+                    session_id: "fc-2",
+                    title: "Other Session",
+                    project_path: "/tmp/polytome",
+                    project_name: "polytome",
+                    lifecycle: "live",
+                    activity: "idle",
+                    active_model: "anthropic/claude-4",
+                    active_facet: "execute",
+                    updated_at: "2026-12-23T23:59:00Z",
+                    unread: false,
+                    pinned: false,
+                    pending_interrogatives: 0,
+                  },
+                ]
+              : []),
           ],
           archived_recent: [],
           slash_commands: [],
@@ -157,12 +182,22 @@ async function setupHarness(
       }
 
       if (req.type === "subscribe_session") {
+        if (req.session_key === SESSION_KEY_2) {
+          respondOk(
+            makeSnapshot({
+              sessionKey: SESSION_KEY_2,
+              title: "Other Session",
+              inProgress: false,
+            }),
+          );
+          return;
+        }
         respondOk(makeSnapshot(opts));
         return;
       }
 
       if (req.type === "session_evidence") {
-        respondOk({ session_key: SESSION_KEY, entries: [] });
+        respondOk({ session_key: req.session_key ?? SESSION_KEY, entries: [] });
         return;
       }
 
@@ -306,8 +341,9 @@ test("disposed composer with in-flight attach does not overwrite a newer draft",
   page,
 }) => {
   await installControllableImagePrep(page);
-  const { pushSnapshot, callsOf } = await setupHarness(page, {
+  const { callsOf } = await setupHarness(page, {
     inProgress: false,
+    includeSecondSession: true,
   });
 
   await page.goto("/?live=1");
@@ -324,13 +360,22 @@ test("disposed composer with in-flight attach does not overwrite a newer draft",
   });
   await expect(page.locator("[data-composer-image-pending]")).toHaveCount(1);
 
-  // Interview replaces Composer (unmounting/disposing the first Composer instance).
-  pushSnapshot({ inProgress: false, interrogatives: [INTERROGATIVE] });
-  await expect(composer).toHaveCount(0);
-  await expect(page.getByText("Confirm rollout step")).toBeVisible();
+  // Switch to another session (unmounting/disposing the first Composer instance) and switch back.
+  await page
+    .locator(`.session.row[data-session-id="${SESSION_KEY_2}"]`)
+    .click();
+  await expect(
+    page.locator(`.session.row[data-session-id="${SESSION_KEY_2}"]`),
+  ).toHaveClass(/chosen/);
+  await expect(composer).toHaveText("");
 
-  // Interview finishes and a fresh Composer mounts.
-  pushSnapshot({ inProgress: false, interrogatives: [] });
+  // Return to the original session so a fresh Composer instance mounts.
+  await page
+    .locator(`.session.row[data-session-id="${SESSION_KEY}"]`)
+    .click();
+  await expect(
+    page.locator(`.session.row[data-session-id="${SESSION_KEY}"]`),
+  ).toHaveClass(/chosen/);
   await expect(composer).toBeVisible();
 
   // Replace the draft in the newly mounted Composer with newer content.

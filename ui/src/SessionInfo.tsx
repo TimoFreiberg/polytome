@@ -36,6 +36,7 @@ import {
   shouldShowToolFilterInput,
 } from "./model";
 import { SwitchRow } from "./SwitchRow";
+import { formatError } from "./formatError";
 
 export { hasMcpServerError, mcpStatusTone } from "./model";
 
@@ -251,7 +252,7 @@ export function SessionInfo(p: {
       .catch((e) => {
         if (disposed || seq !== fetchSeq) return;
         setLspData(undefined);
-        setLspErr(e instanceof Error ? e.message : String(e));
+        setLspErr(formatError(e, "Failed to load LSP status."));
       })
       .finally(() => {
         if (!disposed && seq === fetchSeq) setLspLoading(false);
@@ -266,7 +267,7 @@ export function SessionInfo(p: {
       .catch((e) => {
         if (disposed || seq !== fetchSeq) return;
         setToolsData(undefined);
-        setToolsErr(e instanceof Error ? e.message : String(e));
+        setToolsErr(formatError(e, "Failed to load effective tools."));
       })
       .finally(() => {
         if (!disposed && seq === fetchSeq) setToolsLoading(false);
@@ -413,7 +414,7 @@ export function SessionInfo(p: {
       }
     } catch (e) {
       if (disposed) return;
-      const message = e instanceof Error ? e.message : String(e);
+      const message = formatError(e);
       if (req.type === "mcp_control") {
         if (!mcpBefore || key() !== mcpBefore.sessionKey) return;
         const before = mcpBefore.snapshot;
@@ -457,7 +458,7 @@ export function SessionInfo(p: {
         setVfsOut(JSON.stringify(res, null, 2));
       }
     } catch (e) {
-      if (!disposed) setVfsErr(e instanceof Error ? e.message : String(e));
+      if (!disposed) setVfsErr(formatError(e));
     } finally {
       if (!disposed) setBusy(null);
     }

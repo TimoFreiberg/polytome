@@ -508,7 +508,7 @@ test("no bare Alt+Key defaults remain, zoom chords include Shift+Equal and Numpa
 test("Tab cycling defaults to Ctrl+Tab / Ctrl+Shift+Tab, migrates legacy bindings, and is recordable in Shortcuts", async ({
   page: p,
 }) => {
-  const { pressMod } = await platformMod(p);
+  const { pressMod, keyMod } = await platformMod(p);
 
   // Seed legacy Meta+Alt+ArrowRight/Left full-keymap entries and reload.
   await p.evaluate(() => {
@@ -532,9 +532,12 @@ test("Tab cycling defaults to Ctrl+Tab / Ctrl+Shift+Tab, migrates legacy binding
     };
   });
   expect(info.next?.title).toBe("Next tab");
-  expect(info.next?.keys).toEqual(["Ctrl+Tab"]);
+  expect(info.next?.keys).toEqual([`${keyMod}+Shift+BracketRight`, "Ctrl+Tab"]);
   expect(info.prev?.title).toBe("Previous tab");
-  expect(info.prev?.keys).toEqual(["Ctrl+Shift+Tab"]);
+  expect(info.prev?.keys).toEqual([
+    `${keyMod}+Shift+BracketLeft`,
+    "Ctrl+Shift+Tab",
+  ]);
 
   // Open Files and Terminal tabs, focus Terminal, and cycle with Ctrl+Tab / Ctrl+Shift+Tab.
   await p.keyboard.press(`${pressMod}+Shift+KeyE`);

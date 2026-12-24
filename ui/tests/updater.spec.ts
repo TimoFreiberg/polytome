@@ -902,12 +902,10 @@ test.describe("In-app updater UI", () => {
     await expect(page.locator(".shell")).not.toHaveAttribute("inert", "");
     expect(bridge.checkCalls).toBe(0);
 
-    // Clicking "Check for updates" directly in Settings must also keep the UI unlocked and error visible
+    // "Check for updates" must be disabled while awaiting ready_to_install recovery,
+    // keeping the UI unlocked and error visible while Retry remains available.
     const checkBtn = panel.locator("[data-update-check-btn]");
-    await expect(checkBtn).toBeEnabled();
-    await checkBtn.click();
-    await page.waitForTimeout(150);
-
+    await expect(checkBtn).toBeDisabled();
     await expect(page.locator("[data-updating-overlay]")).toHaveCount(0);
     await expect(page.locator(".shell")).not.toHaveAttribute("inert", "");
     await expect(panel.locator("[data-update-status-text]")).toContainText(
@@ -917,7 +915,9 @@ test.describe("In-app updater UI", () => {
 
     // Retry button remains interactive and works once persistence recovers
     bridge.setFailDirtyBufferStoreWrite(false);
-    await panel.locator("[data-update-install-btn]").click();
+    const retryBtn = panel.locator("[data-update-install-btn]");
+    await expect(retryBtn).toBeEnabled();
+    await retryBtn.click();
     await expect.poll(() => bridge.commitCalls).toBe(1);
     await expect(page.locator("[data-updating-overlay]")).toBeVisible();
   });
