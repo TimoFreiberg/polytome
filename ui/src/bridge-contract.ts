@@ -1173,6 +1173,10 @@ export type BridgeRequest =
     }
   | {
       type: "hide_window";
+    }
+  | {
+      type: "sync_menu_accelerators";
+      accelerators: Record<string, string>;
     };
 
 export type BridgeEvent =

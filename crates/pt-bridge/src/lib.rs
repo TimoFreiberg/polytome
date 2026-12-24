@@ -1942,6 +1942,10 @@ pub enum BridgeRequest {
         probe_gen: Option<u64>,
     },
     HideWindow,
+    SyncMenuAccelerators {
+        #[serde(default)]
+        accelerators: BTreeMap<String, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2413,6 +2413,9 @@ export async function live(): Promise<Live> {
     hideWindow: async () => {
       await call({ type: "hide_window" });
     },
+    syncMenuAccelerators: async (accelerators) => {
+      await call({ type: "sync_menu_accelerators", accelerators });
+    },
     view: (id) => {
       if (id.startsWith("new:")) {
         const d = drafts().find((x) => x.id === id);

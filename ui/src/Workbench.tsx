@@ -479,6 +479,7 @@ export function Workbench(p: {
     }
     const wasHidden = layout() === "hidden";
     const prevActive = activeTabId();
+    setLauncherOpen(false);
     setActiveTabId(pane.id);
     if (wasHidden) {
       lastOpenLayout = "split";
@@ -566,6 +567,7 @@ export function Workbench(p: {
 
   function selectTab(tabId: string) {
     if (!tabs().some((t) => t.id === tabId)) return;
+    setLauncherOpen(false);
     setActiveTabId(tabId);
     if (tabId.startsWith("fs:")) {
       p.onRecentFile?.(tabId.slice(3));
@@ -650,6 +652,10 @@ export function Workbench(p: {
 
   function closeActiveTab(): boolean {
     if (!isSidebarOpen()) return false;
+    if (launcherOpen() && tabs().length > 0) {
+      setLauncherOpen(false);
+      return true;
+    }
     const id = activeTabId();
     if (!id || !tabs().some((t) => t.id === id)) return false;
     closeTab(id);
@@ -804,6 +810,7 @@ export function Workbench(p: {
     const nextTabs = [...curTabs];
     nextTabs.splice(insertAt, 0, restored);
     setTabs(nextTabs);
+    setLauncherOpen(false);
     setActiveTabId(restored.id);
     clearTimeout(pulseTimer);
     setPulsedTabId(restored.id);
@@ -841,11 +848,23 @@ export function Workbench(p: {
     openPane(TERMINAL_PANE, { pin: true });
   }
 
+  const [launcherOpen, setLauncherOpen] = createSignal(false);
+
+  function openLauncher() {
+    if (!isSidebarOpen()) {
+      const target: WorkbenchLayout = narrow() ? "split" : lastOpenLayout;
+      lastOpenLayout = target;
+      applyLayout(target);
+    }
+    setLauncherOpen(true);
+  }
+
   function toggleSidebar() {
     if (effectiveLayout() !== "hidden") {
       if (!narrow()) {
         lastOpenLayout = layout() === "full" ? "full" : "split";
       }
+      setLauncherOpen(false);
       applyLayout("hidden");
     } else {
       applyLayout(narrow() ? "split" : lastOpenLayout);
@@ -992,6 +1011,7 @@ export function Workbench(p: {
   function cycleTab(delta: 1 | -1) {
     const list = tabs();
     if (list.length === 0) return;
+    setLauncherOpen(false);
     if (!isSidebarOpen()) {
       const target: WorkbenchLayout = narrow() ? "full" : lastOpenLayout;
       lastOpenLayout = target;
@@ -1110,6 +1130,7 @@ export function Workbench(p: {
       reopenClosedTab,
       action: (a: Action) => {
         if (a === "toggleDrawer") toggleSidebar();
+        else if (a === "newTab") openLauncher();
         else if (a === "toggleTerminal") toggleTerminal();
         else if (a === "openFiles") openPane(FILES_PANE, { pin: true });
         else if (a === "openReview") openDiff({ pin: true });
@@ -1462,6 +1483,9 @@ export function Workbench(p: {
           onCancelClose={cancelPendingClose}
           onOpenPane={openPane}
           onOpenSearch={p.onOpenSearch}
+          launcherOpen={launcherOpen()}
+          onNewTab={openLauncher}
+          onDismissLauncher={() => setLauncherOpen(false)}
           onToggleZoom={toggleZoom}
           onCollapse={toggleSidebar}
         />

@@ -437,6 +437,7 @@ export interface BridgeResponseMap {
   ack_quit_probe: { acknowledged: boolean; probe_gen: number };
   confirm_quit: AckResponse;
   hide_window: { hidden: boolean };
+  sync_menu_accelerators: AckResponse;
 }
 
 export type BridgeResponseFor<R extends { type: keyof BridgeResponseMap }> =

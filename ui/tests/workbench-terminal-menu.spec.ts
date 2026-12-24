@@ -767,26 +767,26 @@ test.describe("Workbench tab-close parity, Terminal IME, and ContextMenu focus",
     await sidebar.locator('[data-tab-id="fs:three.ts"]').click({ button: "right" });
     await expect(ctxMenu).toBeVisible();
     await expect(ctxMenu.locator('[role="menuitem"]').first()).toBeFocused();
-    await expect(ctxMenu.locator('[role="menuitem"]').first()).toContainText("Keep Open");
+    await expect(ctxMenu.locator('[role="menuitem"]').first()).toContainText("Keep open");
 
     // 1. Typing "c" jumps to "Close".
     await p.keyboard.press("c");
     await expect(p.locator(':focus')).toContainText(/^Close$/);
 
-    // 2. Typing "c" again within 500ms cycles to "Close Other Tabs".
+    // 2. Typing "c" again within 500ms cycles to "Close other tabs".
     await p.keyboard.press("c");
-    await expect(p.locator(':focus')).toContainText("Close Other Tabs");
+    await expect(p.locator(':focus')).toContainText("Close other tabs");
 
     // 3. Modifier keys (Alt/Control/Meta) do NOT trigger typeahead.
     await p.keyboard.press("Alt+k");
-    await expect(p.locator(':focus')).toContainText("Close Other Tabs");
+    await expect(p.locator(':focus')).toContainText("Close other tabs");
 
-    // 4. After >550ms reset, typing "k" jumps back to "Keep Open".
+    // 4. After >550ms reset, typing "k" jumps back to "Keep open".
     await p.waitForTimeout(560);
     await p.keyboard.press("k");
-    await expect(p.locator(':focus')).toContainText("Keep Open");
+    await expect(p.locator(':focus')).toContainText("Keep open");
 
-    // 5. Multi-character prefix ("close o") within 500ms jumps to "Close Other Tabs"
+    // 5. Multi-character prefix ("close o") within 500ms jumps to "Close other tabs"
     // and scrolls it into view in a constrained scrollable menu.
     await ctxMenu.evaluate((el) => {
       (el as HTMLElement).style.maxHeight = "48px";
@@ -795,7 +795,7 @@ test.describe("Workbench tab-close parity, Terminal IME, and ContextMenu focus",
     for (const ch of ["c", "l", "o", "s", "e", " ", "o"]) {
       await p.keyboard.press(ch);
     }
-    await expect(p.locator(':focus')).toContainText("Close Other Tabs");
+    await expect(p.locator(':focus')).toContainText("Close other tabs");
 
     const scrolled = await ctxMenu.evaluate((el) => {
       const active = document.activeElement as HTMLElement | null;

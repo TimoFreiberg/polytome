@@ -7,6 +7,7 @@ use pt_core::{
     Core, CoreOptions, QuitFallbackChoice, QuitFallbackOutcome, QuitProbeStart, StreamFrame,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
@@ -14,7 +15,7 @@ use std::sync::{OnceLock, Weak};
 use std::sync::{Arc, Mutex};
 use tauri::{
     ipc::Channel,
-    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
+    menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
     Emitter, Manager, State,
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -264,9 +265,9 @@ struct CustomMenuItemSpec {
     accelerator: Option<&'static str>,
 }
 
-// Rebindable commands intentionally omit hardcoded native accelerators so
-// Settings -> Shortcuts rebindings and shortcut recording are never hijacked
-// by AppKit menu equivalents (e.g. Cmd+P opens Project Picker via keys.ts).
+// Custom menu items start with accelerator: None and are synced dynamically
+// from keys.ts via the sync_menu_accelerators RPC (and cleared while recording
+// a shortcut in Settings -> Shortcuts so AppKit never hijacks key capture).
 const CUSTOM_MENU_ITEMS: &[CustomMenuItemSpec] = &[
     CustomMenuItemSpec {
         id: "openAppearance",
@@ -276,6 +277,11 @@ const CUSTOM_MENU_ITEMS: &[CustomMenuItemSpec] = &[
     CustomMenuItemSpec {
         id: "newSession",
         label: "New Session",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "newTab",
+        label: "New Tab",
         accelerator: None,
     },
     CustomMenuItemSpec {
@@ -289,8 +295,38 @@ const CUSTOM_MENU_ITEMS: &[CustomMenuItemSpec] = &[
         accelerator: None,
     },
     CustomMenuItemSpec {
+        id: "find",
+        label: "Find",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "search",
+        label: "Command Palette",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
         id: "toggleSidebar",
         label: "Toggle Sidebar",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "toggleDrawer",
+        label: "Toggle Right Sidebar",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "toggleTerminal",
+        label: "New Terminal",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "back",
+        label: "Back",
+        accelerator: None,
+    },
+    CustomMenuItemSpec {
+        id: "forward",
+        label: "Forward",
         accelerator: None,
     },
     CustomMenuItemSpec {
@@ -308,7 +344,158 @@ const CUSTOM_MENU_ITEMS: &[CustomMenuItemSpec] = &[
         label: "Reset Zoom",
         accelerator: None,
     },
+    CustomMenuItemSpec {
+        id: "shortcuts",
+        label: "Keyboard Shortcuts",
+        accelerator: None,
+    },
 ];
+
+fn format_tauri_accelerator(chord: &str) -> Option<String> {
+    let trimmed = chord.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let raw_code = *parts.last()?;
+    if raw_code.is_empty() {
+        return None;
+    }
+
+    let mut mods: Vec<&'static str> = Vec::with_capacity(parts.len() - 1);
+    for &part in &parts[..parts.len() - 1] {
+        let mapped = match part {
+            "Meta" => "Super",
+            "Ctrl" => "Control",
+            "Alt" => "Alt",
+            "Shift" => "Shift",
+            _ => return None,
+        };
+        if mods.contains(&mapped) {
+            return None;
+        }
+        mods.push(mapped);
+    }
+
+    let has_primary = mods.iter().any(|m| *m == "Super" || *m == "Control" || *m == "Alt");
+    if !has_primary {
+        return None;
+    }
+
+    let key = if let Some(ch) = raw_code.strip_prefix("Key") {
+        if ch.len() == 1 && ch.bytes().all(|b| b.is_ascii_uppercase()) {
+            ch
+        } else {
+            return None;
+        }
+    } else if let Some(d) = raw_code.strip_prefix("Digit") {
+        if d.len() == 1 && d.bytes().all(|b| b.is_ascii_digit()) {
+            d
+        } else {
+            return None;
+        }
+    } else {
+        match raw_code {
+            "BracketLeft" => "BracketLeft",
+            "BracketRight" => "BracketRight",
+            "Backslash" => "Backslash",
+            "Backquote" => "Backquote",
+            "Comma" => "Comma",
+            "Period" => "Period",
+            "Slash" => "Slash",
+            "Semicolon" => "Semicolon",
+            "Quote" => "Quote",
+            "Minus" => "Minus",
+            "Equal" => "Equal",
+            "Tab" => "Tab",
+            "Enter" => "Enter",
+            "Escape" => "Escape",
+            "Space" => "Space",
+            "Backspace" => "Backspace",
+            "Delete" => "Delete",
+            "Home" => "Home",
+            "End" => "End",
+            "PageUp" => "PageUp",
+            "PageDown" => "PageDown",
+            "ArrowUp" => "ArrowUp",
+            "ArrowDown" => "ArrowDown",
+            "ArrowLeft" => "ArrowLeft",
+            "ArrowRight" => "ArrowRight",
+            "NumpadAdd" => "NumpadAdd",
+            "NumpadSubtract" => "NumpadSubtract",
+            "NumpadMultiply" => "NumpadMultiply",
+            "NumpadDivide" => "NumpadDivide",
+            "NumpadDecimal" => "NumpadDecimal",
+            "NumpadEnter" => "NumpadEnter",
+            "NumpadEqual" => "NumpadEqual",
+            _ if raw_code.starts_with('F')
+                && raw_code[1..]
+                    .parse::<u8>()
+                    .is_ok_and(|n| (1..=24).contains(&n)) =>
+            {
+                raw_code
+            }
+            _ => return None,
+        }
+    };
+
+    let mut out = mods.join("+");
+    out.push('+');
+    out.push_str(key);
+    Some(out)
+}
+
+fn find_menu_item_in_submenu<R: tauri::Runtime>(
+    submenu: &Submenu<R>,
+    id: &str,
+) -> Option<MenuItem<R>> {
+    let items = submenu.items().ok()?;
+    for item in items {
+        match item {
+            MenuItemKind::MenuItem(mi) if mi.id().as_ref() == id => return Some(mi),
+            MenuItemKind::Submenu(sub) => {
+                if let Some(found) = find_menu_item_in_submenu(&sub, id) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_menu_item<R: tauri::Runtime>(menu: &Menu<R>, id: &str) -> Option<MenuItem<R>> {
+    let items = menu.items().ok()?;
+    for item in items {
+        match item {
+            MenuItemKind::MenuItem(mi) if mi.id().as_ref() == id => return Some(mi),
+            MenuItemKind::Submenu(sub) => {
+                if let Some(found) = find_menu_item_in_submenu(&sub, id) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn sync_menu_accelerators_on_menu<R: tauri::Runtime>(
+    menu: &Menu<R>,
+    accelerators: &BTreeMap<String, String>,
+) {
+    for spec in CUSTOM_MENU_ITEMS {
+        if let Some(item) = find_menu_item(menu, spec.id) {
+            let formatted = accelerators
+                .get(spec.id)
+                .and_then(|chord| format_tauri_accelerator(chord));
+            let _ = item.set_accelerator(formatted.as_deref());
+        }
+    }
+}
 
 fn custom_menu_item<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -354,23 +541,16 @@ async fn pt_stream_unsubscribe(
 }
 
 fn menu_action_for_id(id: &str) -> Option<&'static str> {
-    match id {
-        "openAppearance" => Some("openAppearance"),
-        "newSession" => Some("newSession"),
-        "projectPicker" => Some("projectPicker"),
-        "closeTab" => Some("closeTab"),
-        "toggleSidebar" => Some("toggleSidebar"),
-        "zoomIn" => Some("zoomIn"),
-        "zoomOut" => Some("zoomOut"),
-        "zoomReset" => Some("zoomReset"),
-        _ => None,
-    }
+    CUSTOM_MENU_ITEMS
+        .iter()
+        .find(|item| item.id == id)
+        .map(|item| item.id)
 }
 
 fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
     // Explicit macOS application menu omitting File -> Print (Cmd+P) and Window -> Close (Cmd+W)
     // so Cmd+P stays free for Project Picker and Cmd+W closes the active tab or transcript.
-    // Rebindable custom items omit hardcoded accelerators so keys.ts and shortcut recording stay authoritative.
+    // Custom items start without hardcoded accelerators and sync live bindings from keys.ts.
     let settings = custom_menu_item(app, "openAppearance")?;
     let app_menu = Submenu::with_items(
         app,
@@ -391,6 +571,7 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
         ],
     )?;
     let new_session = custom_menu_item(app, "newSession")?;
+    let new_tab = custom_menu_item(app, "newTab")?;
     let open_project = custom_menu_item(app, "projectPicker")?;
     let close_tab = custom_menu_item(app, "closeTab")?;
     let file_menu = Submenu::with_items(
@@ -399,11 +580,13 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
         true,
         &[
             &new_session,
+            &new_tab,
             &open_project,
             &PredefinedMenuItem::separator(app)?,
             &close_tab,
         ],
     )?;
+    let find_item = custom_menu_item(app, "find")?;
     let edit_menu = Submenu::with_items(
         app,
         "Edit",
@@ -416,9 +599,16 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::paste(app, None)?,
             &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &find_item,
         ],
     )?;
+    let command_palette = custom_menu_item(app, "search")?;
     let toggle_sidebar = custom_menu_item(app, "toggleSidebar")?;
+    let toggle_drawer = custom_menu_item(app, "toggleDrawer")?;
+    let new_terminal = custom_menu_item(app, "toggleTerminal")?;
+    let back_item = custom_menu_item(app, "back")?;
+    let forward_item = custom_menu_item(app, "forward")?;
     let zoom_in = custom_menu_item(app, "zoomIn")?;
     let zoom_out = custom_menu_item(app, "zoomOut")?;
     let zoom_reset = custom_menu_item(app, "zoomReset")?;
@@ -427,7 +617,14 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
         "View",
         true,
         &[
+            &command_palette,
+            &PredefinedMenuItem::separator(app)?,
             &toggle_sidebar,
+            &toggle_drawer,
+            &new_terminal,
+            &PredefinedMenuItem::separator(app)?,
+            &back_item,
+            &forward_item,
             &PredefinedMenuItem::separator(app)?,
             &zoom_in,
             &zoom_out,
@@ -445,9 +642,18 @@ fn build_app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::maximize(app, None)?,
         ],
     )?;
+    let shortcuts_item = custom_menu_item(app, "shortcuts")?;
+    let help_menu = Submenu::with_items(app, "Help", true, &[&shortcuts_item])?;
     Menu::with_items(
         app,
-        &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu],
+        &[
+            &app_menu,
+            &file_menu,
+            &edit_menu,
+            &view_menu,
+            &window_menu,
+            &help_menu,
+        ],
     )
 }
 
@@ -924,6 +1130,17 @@ fn main() {
                     } else {
                         false
                     }
+                }));
+            }
+            {
+                let menu_handle = app.handle().clone();
+                options.on_sync_menu_accelerators = Some(Arc::new(move |accelerators| {
+                    let handle = menu_handle.clone();
+                    let _ = menu_handle.run_on_main_thread(move || {
+                        if let Some(menu) = handle.menu() {
+                            sync_menu_accelerators_on_menu(&menu, &accelerators);
+                        }
+                    });
                 }));
             }
             #[cfg(target_os = "macos")]
@@ -1450,6 +1667,30 @@ mod tests {
 
     #[test]
     fn menu_items_map_to_actions_and_omit_hardcoded_accelerators() {
+        for expected in [
+            ("openAppearance", "Settings…"),
+            ("newSession", "New Session"),
+            ("newTab", "New Tab"),
+            ("projectPicker", "Open Project"),
+            ("closeTab", "Close Tab"),
+            ("find", "Find"),
+            ("search", "Command Palette"),
+            ("toggleSidebar", "Toggle Sidebar"),
+            ("toggleDrawer", "Toggle Right Sidebar"),
+            ("toggleTerminal", "New Terminal"),
+            ("back", "Back"),
+            ("forward", "Forward"),
+            ("zoomIn", "Zoom In"),
+            ("zoomOut", "Zoom Out"),
+            ("zoomReset", "Reset Zoom"),
+            ("shortcuts", "Keyboard Shortcuts"),
+        ] {
+            let spec = super::CUSTOM_MENU_ITEMS
+                .iter()
+                .find(|item| item.id == expected.0)
+                .unwrap_or_else(|| panic!("missing custom menu item {}", expected.0));
+            assert_eq!(spec.label, expected.1);
+        }
         for item in super::CUSTOM_MENU_ITEMS {
             assert_eq!(
                 super::menu_action_for_id(item.id),
@@ -1463,6 +1704,97 @@ mod tests {
                 item.id
             );
         }
+    }
+
+    #[test]
+    fn format_tauri_accelerator_translates_keys_chords_and_clears_invalid() {
+        for (input, expected) in [
+            ("Meta+KeyF", Some("Super+F")),
+            ("Meta+KeyT", Some("Super+T")),
+            ("Meta+KeyK", Some("Super+K")),
+            ("Meta+KeyJ", Some("Super+J")),
+            ("Meta+Shift+KeyB", Some("Super+Shift+B")),
+            ("Meta+BracketLeft", Some("Super+BracketLeft")),
+            ("Meta+BracketRight", Some("Super+BracketRight")),
+            ("Meta+Alt+BracketLeft", Some("Super+Alt+BracketLeft")),
+            ("Meta+Comma", Some("Super+Comma")),
+            ("Meta+Slash", Some("Super+Slash")),
+            ("Meta+Equal", Some("Super+Equal")),
+            ("Meta+Minus", Some("Super+Minus")),
+            ("Meta+Digit0", Some("Super+0")),
+            ("Ctrl+Shift+Tab", Some("Control+Shift+Tab")),
+            ("Meta+F12", Some("Super+F12")),
+            ("", None),
+            ("   ", None),
+            ("KeyF", None),
+            ("Shift+KeyF", None),
+            ("Meta+Meta+KeyF", None),
+            ("Meta+UnknownKey", None),
+        ] {
+            assert_eq!(
+                super::format_tauri_accelerator(input).as_deref(),
+                expected,
+                "input={input:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_menu_accelerators_rpc_forwards_bindings_and_clearing() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pt-tauri-sync-menu-acc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tempdir");
+
+        let received: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_cb = Arc::clone(&received);
+        let options = pt_core::CoreOptions {
+            state_dir_override: Some(tmp.join("state")),
+            polytoken_data_dir_override: Some(tmp.join("data")),
+            on_sync_menu_accelerators: Some(Arc::new(move |acc| {
+                rec_cb.lock().expect("lock").push(acc);
+            })),
+            ..Default::default()
+        };
+        let core = pt_core::Core::with_options(options).await.expect("core init");
+
+        let res1 = core
+            .rpc(serde_json::json!({
+                "type": "sync_menu_accelerators",
+                "accelerators": {
+                    "find": "Meta+KeyF",
+                    "newTab": "Meta+KeyT",
+                    "toggleDrawer": "Meta+Shift+KeyB"
+                }
+            }))
+            .await;
+        assert_eq!(res1["ok"], serde_json::json!(true));
+
+        // Recording a shortcut sends an empty map to clear all native menu accelerators.
+        let res2 = core
+            .rpc(serde_json::json!({
+                "type": "sync_menu_accelerators",
+                "accelerators": {}
+            }))
+            .await;
+        assert_eq!(res2["ok"], serde_json::json!(true));
+
+        let log = received.lock().expect("lock");
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].get("find").map(String::as_str), Some("Meta+KeyF"));
+        assert_eq!(log[0].get("newTab").map(String::as_str), Some("Meta+KeyT"));
+        assert_eq!(
+            log[0].get("toggleDrawer").map(String::as_str),
+            Some("Meta+Shift+KeyB")
+        );
+        assert!(log[1].is_empty(), "recording mode must clear all accelerators");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

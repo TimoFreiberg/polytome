@@ -63,11 +63,20 @@ export const BUILTIN_COMMANDS = [
   { id: "projectPicker", title: "Open project", category: "Navigation", defaultKeys: [`${primaryMod}+KeyP`] },
   { id: "newSession", title: "New session", category: "Session", defaultKeys: [`${primaryMod}+KeyN`] },
   {
+    id: "newTab",
+    title: "New tab",
+    category: "Workspace",
+    keywords: "launcher open pane tab",
+    defaultKeys: [`${primaryMod}+KeyT`],
+    when: requiresSession,
+  },
+  {
     id: "closeTab",
     title: "Close tab or transcript",
     category: "Session",
     defaultKeys: [`${primaryMod}+KeyW`],
   },
+  { id: "find", title: "Find in focused pane", category: "Navigation", keywords: "search find text filter", defaultKeys: [`${primaryMod}+KeyF`], when: requiresSession },
   { id: "archive", title: "Stop & archive session", category: "Session", defaultKeys: [], when: canArchiveFromKeyboard },
   { id: "restoreArchived", title: "Reopen closed tab or archived session", category: "Session", defaultKeys: [`${primaryMod}+Shift+KeyT`] },
   { id: "toggleUnread", title: "Mark session read/unread", category: "Session", keywords: "unread read notification badge dot", defaultKeys: [`${primaryMod}+Shift+KeyU`], when: requiresSession },
@@ -78,14 +87,14 @@ export const BUILTIN_COMMANDS = [
   { id: "nextUnread", title: "Next unread session", category: "Navigation", defaultKeys: [], when: requiresSession },
   { id: "back", title: "Navigate back", category: "Navigation", defaultKeys: [`${primaryMod}+BracketLeft`], when: requiresSession },
   { id: "forward", title: "Navigate forward", category: "Navigation", defaultKeys: [`${primaryMod}+BracketRight`], when: requiresSession },
-  { id: "prevSession", title: "Previous session", category: "Navigation", defaultKeys: [`${primaryMod}+Shift+BracketLeft`], when: requiresSession },
-  { id: "nextSession", title: "Next session", category: "Navigation", defaultKeys: [`${primaryMod}+Shift+BracketRight`], when: requiresSession },
-  { id: "prevPrompt", title: "Previous prompt", category: "Navigation", keywords: "turn jump scroll up", defaultKeys: [`${primaryMod}+Alt+BracketLeft`], when: requiresSession },
-  { id: "nextPrompt", title: "Next prompt", category: "Navigation", keywords: "turn jump scroll down", defaultKeys: [`${primaryMod}+Alt+BracketRight`], when: requiresSession },
+  { id: "prevSession", title: "Previous session", category: "Navigation", defaultKeys: [`${primaryMod}+Alt+BracketLeft`], when: requiresSession },
+  { id: "nextSession", title: "Next session", category: "Navigation", defaultKeys: [`${primaryMod}+Alt+BracketRight`], when: requiresSession },
+  { id: "prevPrompt", title: "Previous prompt", category: "Navigation", keywords: "turn jump scroll up", defaultKeys: [], when: requiresSession },
+  { id: "nextPrompt", title: "Next prompt", category: "Navigation", keywords: "turn jump scroll down", defaultKeys: [], when: requiresSession },
   { id: "overview", title: "Toggle pane overview", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+KeyO`], when: requiresSession },
   { id: "zoom", title: "Maximize or restore pane", category: "Workspace", defaultKeys: [], when: requiresSession },
-  { id: "nextPane", title: "Next tab", category: "Workspace", defaultKeys: ["Ctrl+Tab"], when: requiresSession },
-  { id: "prevPane", title: "Previous tab", category: "Workspace", defaultKeys: ["Ctrl+Shift+Tab"], when: requiresSession },
+  { id: "nextPane", title: "Next tab", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+BracketRight`, "Ctrl+Tab"], when: requiresSession },
+  { id: "prevPane", title: "Previous tab", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+BracketLeft`, "Ctrl+Shift+Tab"], when: requiresSession },
   { id: "toggleSidebar", title: "Toggle sidebar", category: "Workspace", defaultKeys: [`${primaryMod}+KeyB`, `${primaryMod}+Backslash`] },
   { id: "toggleDrawer", title: "Toggle drawer", category: "Workspace", defaultKeys: [`${primaryMod}+Shift+KeyB`], when: requiresSession },
   { id: "openFiles", title: "Open files", category: "Workspace", keywords: "files tree explorer browse", defaultKeys: [`${primaryMod}+Shift+KeyE`], when: requiresSession },
@@ -449,14 +458,30 @@ function isAction(id: string): id is Action {
   return isBuiltInCommand(id);
 }
 
-let recordingShortcut = false;
+const [recordingShortcutSignal, setRecordingShortcutSignal] =
+  createSignal(false);
 
 export function isRecordingShortcut(): boolean {
-  return recordingShortcut;
+  return recordingShortcutSignal();
 }
 
 export function setRecordingShortcut(active: boolean): void {
-  recordingShortcut = active;
+  setRecordingShortcutSignal(active);
+}
+
+/**
+ * Snapshot of live bindings for syncing to native macOS menu accelerators.
+ * Returns an empty map while recording a shortcut so native AppKit menu
+ * equivalents cannot hijack key capture in Settings -> Shortcuts.
+ */
+export function menuAcceleratorsSnapshot(): Record<string, string> {
+  if (recordingShortcutSignal()) return {};
+  const current = keys();
+  const out: Record<string, string> = {};
+  for (const action of ACTIONS) {
+    out[action] = current[action] ?? "";
+  }
+  return out;
 }
 
 function readStoredKeys(): string | null {
@@ -479,6 +504,10 @@ const LEGACY_PREVIOUS_DEFAULTS: Partial<Record<Action, readonly string[]>> = {
   composer: ["Alt+KeyM"],
   nextPane: ["Alt+ArrowRight", "Meta+Alt+ArrowRight", "Ctrl+Alt+ArrowRight"],
   prevPane: ["Alt+ArrowLeft", "Meta+Alt+ArrowLeft", "Ctrl+Alt+ArrowLeft"],
+  prevSession: ["Meta+Shift+BracketLeft", "Ctrl+Shift+BracketLeft"],
+  nextSession: ["Meta+Shift+BracketRight", "Ctrl+Shift+BracketRight"],
+  prevPrompt: ["Meta+Alt+BracketLeft", "Ctrl+Alt+BracketLeft"],
+  nextPrompt: ["Meta+Alt+BracketRight", "Ctrl+Alt+BracketRight"],
   toggleDrawer: ["Meta+Shift+KeyD", "Ctrl+Shift+KeyD"],
   toggleSidebar: ["Meta+Backslash", "Ctrl+Backslash"],
   ...(!isMacPlatform

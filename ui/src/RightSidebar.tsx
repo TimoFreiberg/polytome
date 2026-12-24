@@ -22,6 +22,7 @@ import {
   Minimize2,
   PanelRightClose,
   Pin,
+  Plus,
   Search,
   SquareTerminal,
   Terminal,
@@ -330,10 +331,14 @@ export function RightSidebar(p: {
   onCancelClose?: () => void;
   onOpenPane: (pane: Pane, opts?: { pin?: boolean }) => void;
   onOpenSearch?: (initialQuery?: string) => void;
+  launcherOpen?: boolean;
+  onNewTab?: () => void;
+  onDismissLauncher?: () => void;
   onToggleZoom: () => void;
   onCollapse: () => void;
 }) {
   const [emptyQuery, setEmptyQuery] = createSignal("");
+  let searchInputEl: HTMLInputElement | undefined;
   const tablistId = createUniqueId();
   const tabDomId = (id: string) => `${tablistId}-tab-${encodeURIComponent(id)}`;
   const panelDomId = (id: string) =>
@@ -343,6 +348,15 @@ export function RightSidebar(p: {
   const activeTab = createMemo(() =>
     p.tabs.find((t) => t.id === p.activeTabId) ?? null,
   );
+  const showingLauncher = createMemo(() => !activeTab() || !!p.launcherOpen);
+
+  createEffect(() => {
+    if (p.launcherOpen) {
+      requestAnimationFrame(() => {
+        searchInputEl?.focus({ preventScroll: true });
+      });
+    }
+  });
 
   const reviewPane = createMemo<Pane>(
     () =>
@@ -392,7 +406,7 @@ export function RightSidebar(p: {
     {
       id: "files",
       paneId: filesPane().id,
-      label: "Open File",
+      label: "Open file",
       keywords: "open file files tree browse explorer",
       icon: FolderOpen,
       run: () => p.onOpenPane(filesPane(), { pin: true }),
@@ -725,7 +739,7 @@ export function RightSidebar(p: {
           <For each={p.tabs}>
             {(tab, idx) => {
               const Icon = iconForTabKind(tab.kind, tab.id);
-              const isActive = () => p.activeTabId === tab.id;
+              const isActive = () => p.activeTabId === tab.id && !showingLauncher();
               const isDirty = () => !!p.isTabDirty?.(tab.id);
               const isDragging = () => draggingTabId() === tab.id;
               const isRestored = () => p.pulsedTabId === tab.id;
@@ -862,6 +876,26 @@ export function RightSidebar(p: {
             }}
           </For>
         </div>
+        <button
+          type="button"
+          class="rs-new-tab"
+          classList={{ active: showingLauncher() && p.tabs.length > 0 }}
+          data-rs-new-tab
+          title={
+            binding("newTab")
+              ? `New tab (${pretty(binding("newTab"))})`
+              : "New tab"
+          }
+          aria-label="New tab"
+          onClick={() => {
+            p.onNewTab?.();
+            requestAnimationFrame(() => {
+              searchInputEl?.focus({ preventScroll: true });
+            });
+          }}
+        >
+          <Plus />
+        </button>
         <Show when={!p.narrow}>
           <button
             type="button"
@@ -955,12 +989,13 @@ export function RightSidebar(p: {
         )}
       </Show>
       <div class="rs-body">
-        <Show when={!activeTab()}>
+        <Show when={showingLauncher()}>
           <div class="rs-empty" data-rs-empty>
             <div class="rs-empty-search-row">
               <div class="rs-search-pill">
                 <Search class="rs-search-icon" />
                 <input
+                  ref={searchInputEl}
                   type="text"
                   class="rs-search-input"
                   data-rs-empty-search
@@ -969,10 +1004,17 @@ export function RightSidebar(p: {
                   value={emptyQuery()}
                   onInput={(e) => setEmptyQuery(e.currentTarget.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Escape" && emptyQuery()) {
-                      e.preventDefault();
-                      setEmptyQuery("");
-                      return;
+                    if (e.key === "Escape") {
+                      if (emptyQuery()) {
+                        e.preventDefault();
+                        setEmptyQuery("");
+                        return;
+                      }
+                      if (p.launcherOpen && p.tabs.length > 0) {
+                        e.preventDefault();
+                        p.onDismissLauncher?.();
+                        return;
+                      }
                     }
                     if (e.key === "Enter") {
                       e.preventDefault();
@@ -1051,7 +1093,7 @@ export function RightSidebar(p: {
 
             <section class="rs-bg-tasks" data-rs-bg-tasks>
               <div class="rs-bg-tasks-head">
-                <span class="rs-bg-tasks-title">Background Tasks</span>
+                <span class="rs-bg-tasks-title">Background tasks</span>
                 <span class="rs-count-pill" data-rs-bg-tasks-count>
                   {filteredTasks().length}
                 </span>
@@ -1105,7 +1147,7 @@ export function RightSidebar(p: {
           {(tabId) => {
             const tab = createMemo(() => p.tabs.find((t) => t.id === tabId));
             const isMounted = () => mountedTabIds().has(tabId);
-            const isActive = () => p.activeTabId === tabId;
+            const isActive = () => p.activeTabId === tabId && !showingLauncher();
             return (
               <Show when={isMounted() && !!tab()}>
                 <section
@@ -1139,7 +1181,7 @@ export function RightSidebar(p: {
             if (tab.preview) {
               list.push(
                 {
-                  label: "Keep Open",
+                  label: "Keep open",
                   icon: () => <Pin />,
                   attrs: { "data-rs-tab-menu-keep-open": "" },
                   onSelect: () => p.onPinTab(tab.id),
@@ -1155,13 +1197,13 @@ export function RightSidebar(p: {
                 onSelect: () => p.onCloseTab(tab.id),
               },
               {
-                label: "Close Other Tabs",
+                label: "Close other tabs",
                 disabled: !canCloseOthers,
                 attrs: { "data-rs-tab-menu-close-others": "" },
                 onSelect: () => p.onCloseOtherTabs?.(tab.id),
               },
               {
-                label: "Close Tabs to the Right",
+                label: "Close tabs to the right",
                 disabled: !canCloseRight,
                 attrs: { "data-rs-tab-menu-close-right": "" },
                 onSelect: () => p.onCloseTabsToRight?.(tab.id),

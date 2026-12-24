@@ -678,6 +678,14 @@ export function CodeEditor(props: CodeEditorProps) {
       },
     });
 
+    const paneEl = hostEl.closest("[data-pane]");
+    const onPaneFind = (ev: Event) => {
+      if (!view || props.hidden || props.visible === false) return;
+      ev.preventDefault();
+      openSearchPanel(view);
+    };
+    paneEl?.addEventListener("pt-pane-find", onPaneFind);
+
     const onHostKeyDown = (e: KeyboardEvent) => {
       if (
         e.isComposing ||
@@ -702,6 +710,7 @@ export function CodeEditor(props: CodeEditorProps) {
         cancelAnimationFrame(parseRaf);
         parseRaf = undefined;
       }
+      paneEl?.removeEventListener("pt-pane-find", onPaneFind);
       hostEl.removeEventListener("keydown", onHostKeyDown);
       props.onCleanupView?.();
       view?.destroy();

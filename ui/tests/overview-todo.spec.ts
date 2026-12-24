@@ -297,7 +297,7 @@ test("N5: compact TodoBar & OverviewPopover hide empty groups, open right-sideba
   const rsSearch = rsEmpty.locator("[data-rs-empty-search]");
   await expect(rsSearch).toHaveAttribute("placeholder", "Search files or commands…");
   await expect(rsEmpty.locator('[data-rs-action="review"]')).toContainText("Review");
-  await expect(rsEmpty.locator('[data-rs-action="files"]')).toContainText("Open File");
+  await expect(rsEmpty.locator('[data-rs-action="files"]')).toContainText("Open file");
   await expect(rsEmpty.locator('[data-rs-action="terminal"]')).toContainText("Terminal");
   await expect(rsEmpty.locator("[data-rs-bg-tasks]")).toBeVisible();
   await expect(rsEmpty.locator("[data-rs-bg-tasks-count]")).toHaveText("2");

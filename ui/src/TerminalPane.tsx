@@ -721,12 +721,20 @@ export function TerminalPane(p: {
       setFindIndex(res.resultIndex);
       setFindCount(res.resultCount);
     });
+    const findTarget = paneEl.closest("[data-pane]") ?? paneEl;
+    const onPaneFind = (ev: Event) => {
+      if (findTarget.hasAttribute("hidden")) return;
+      ev.preventDefault();
+      openFind();
+    };
+    findTarget.addEventListener("pt-pane-find", onPaneFind);
     const onPaneKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isImeEvent(e)) return;
       const isMac = isMacPlatform();
-      const isFindShortcut = isMac
-        ? e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyF"
-        : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && e.code === "KeyF";
+      // On non-Mac, Ctrl+Shift+F opens terminal find so Ctrl+F still reaches the shell.
+      // On Mac, Cmd+F routes through keys.ts ("find") -> pt-pane-find.
+      const isFindShortcut =
+        !isMac && e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && e.code === "KeyF";
       if (isFindShortcut) {
         e.preventDefault();
         e.stopPropagation();
@@ -746,6 +754,7 @@ export function TerminalPane(p: {
       });
     }
     onCleanup(() => {
+      findTarget.removeEventListener("pt-pane-find", onPaneFind);
       paneEl.removeEventListener("keydown", onPaneKeyDown, true);
       unsubSearch();
       delete viewportEl.__ptGetTerminalText;

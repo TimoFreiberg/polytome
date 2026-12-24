@@ -129,6 +129,8 @@ struct QuitState {
 }
 
 pub type ConfirmQuitHandler = Arc<dyn Fn() + Send + Sync>;
+pub type SyncMenuAcceleratorsHandler =
+    Arc<dyn Fn(std::collections::BTreeMap<String, String>) + Send + Sync>;
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Clone)]
@@ -146,6 +148,7 @@ pub struct CoreOptions {
     pub on_hide_window: Option<HideWindowHandler>,
     pub on_badge_count_change: Option<BadgeCountHandler>,
     pub on_confirm_quit: Option<ConfirmQuitHandler>,
+    pub on_sync_menu_accelerators: Option<SyncMenuAcceleratorsHandler>,
 }
 
 impl std::fmt::Debug for CoreOptions {
@@ -185,6 +188,10 @@ impl std::fmt::Debug for CoreOptions {
             .field("on_hide_window", &self.on_hide_window.is_some())
             .field("on_badge_count_change", &self.on_badge_count_change.is_some())
             .field("on_confirm_quit", &self.on_confirm_quit.is_some())
+            .field(
+                "on_sync_menu_accelerators",
+                &self.on_sync_menu_accelerators.is_some(),
+            )
             .finish()
     }
 }
@@ -205,6 +212,7 @@ impl Default for CoreOptions {
             on_hide_window: None,
             on_badge_count_change: None,
             on_confirm_quit: None,
+            on_sync_menu_accelerators: None,
         }
     }
 }
@@ -630,6 +638,7 @@ impl Core {
             on_hide_window: options.on_hide_window,
             on_badge_count_change: options.on_badge_count_change,
             on_confirm_quit: options.on_confirm_quit,
+            on_sync_menu_accelerators: options.on_sync_menu_accelerators,
             current_badge_count: AtomicUsize::new(0),
             quit_state: StdMutex::new(QuitState::default()),
             last_badge_count: StdMutex::new(None),
@@ -1068,6 +1077,7 @@ pub(crate) struct Inner {
     on_hide_window: Option<HideWindowHandler>,
     on_badge_count_change: Option<BadgeCountHandler>,
     on_confirm_quit: Option<ConfirmQuitHandler>,
+    on_sync_menu_accelerators: Option<SyncMenuAcceleratorsHandler>,
     current_badge_count: AtomicUsize,
     quit_state: StdMutex<QuitState>,
     last_badge_count: StdMutex<Option<usize>>,
@@ -6022,6 +6032,12 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 false
             };
             encode(HideWindowResponse { hidden })
+        }
+        BridgeRequest::SyncMenuAccelerators { accelerators } => {
+            if let Some(handler) = inner.on_sync_menu_accelerators.clone() {
+                let _ = tokio::task::spawn_blocking(move || handler(accelerators)).await;
+            }
+            encode(AckResponse::default())
         }
     }
 }

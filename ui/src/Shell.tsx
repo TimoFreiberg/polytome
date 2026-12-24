@@ -88,6 +88,7 @@ import {
   isImeEvent,
   isRecordingShortcut,
   isReservedChord,
+  menuAcceleratorsSnapshot,
   reservedChordTitle,
   setRecordingShortcut,
   type Action,
@@ -2493,6 +2494,71 @@ export function Shell(p: {
   function isSettingsModalOpen(): boolean {
     return SETTINGS_TABS.some((t) => t.id === modal());
   }
+  let lastInteractedPane: Element | null = null;
+  const onPanePointerDown = (e: PointerEvent) => {
+    if (e.target instanceof Element) {
+      const pane = e.target.closest("[data-pane]");
+      if (pane) lastInteractedPane = pane;
+    }
+  };
+
+  function dispatchPaneFind(): boolean {
+    const active = document.activeElement;
+    let targetPane: Element | null = null;
+    if (active instanceof Element) {
+      const candidate = active.closest("[data-pane]");
+      if (candidate && !candidate.hasAttribute("hidden")) {
+        targetPane = candidate;
+      }
+    }
+    if (
+      !targetPane &&
+      lastInteractedPane &&
+      lastInteractedPane.isConnected &&
+      !lastInteractedPane.hasAttribute("hidden")
+    ) {
+      const isRsPane = lastInteractedPane.classList.contains("rs-pane");
+      if (!isRsPane || lastInteractedPane.getAttribute("data-tab-active") === "true") {
+        targetPane = lastInteractedPane;
+      }
+    }
+    if (!targetPane) {
+      const activeRightPane = document.querySelector(
+        '[data-workbench-layout="full"] [data-pane][data-tab-active="true"]:not([hidden])',
+      );
+      targetPane =
+        activeRightPane ??
+        document.querySelector('[data-pane="chat"]:not([hidden])') ??
+        document.querySelector('[data-pane][data-tab-active="true"]:not([hidden])');
+    }
+    if (!targetPane) return false;
+    const paneId = targetPane.getAttribute("data-pane") ?? undefined;
+    const sessionKey = current()?.id;
+    const ev = new CustomEvent("pt-pane-find", {
+      bubbles: true,
+      cancelable: true,
+      detail: {
+        pane: targetPane,
+        pane_id: paneId,
+        paneId,
+        session_key: sessionKey,
+        sessionKey,
+        target: targetPane,
+      },
+    });
+    targetPane.dispatchEvent(ev);
+    return true;
+  }
+
+  let lastMenuAccJson = "";
+  createEffect(() => {
+    const snapshot = menuAcceleratorsSnapshot();
+    const json = JSON.stringify(snapshot);
+    if (json === lastMenuAccJson) return;
+    lastMenuAccJson = json;
+    void c.syncMenuAccelerators?.(snapshot).catch(() => {});
+  });
+
   function key(e: KeyboardEvent) {
     if (e.defaultPrevented || isImeEvent(e)) return;
     if (hasOpenModal()) {
@@ -3813,6 +3879,12 @@ export function Shell(p: {
         }
         startConversationInProject(dest);
       },
+      newTab: () => {
+        api?.action("newTab");
+      },
+      find: () => {
+        return dispatchPaneFind();
+      },
       closeTab: () => {
         const cur = current();
         if (!cur) {
@@ -3992,6 +4064,7 @@ export function Shell(p: {
     window.addEventListener("resize", onWindowResize);
     window.addEventListener("focus", onWindowFocusOrVisible);
     document.addEventListener("visibilitychange", onWindowFocusOrVisible);
+    window.addEventListener("pointerdown", onPanePointerDown, true);
     window.addEventListener("pointerdown", closeMenu);
     window.addEventListener("beforeunload", onBeforeUnload);
     window.addEventListener("contextmenu", onGlobalContextMenu);
@@ -4023,6 +4096,7 @@ export function Shell(p: {
     stopLeftResizeDrag?.();
     window.removeEventListener("keydown", key);
     window.removeEventListener("blur", blur);
+    window.removeEventListener("pointerdown", onPanePointerDown, true);
     window.removeEventListener("pointerdown", closeMenu);
   });
   function renderConnectionBanner() {

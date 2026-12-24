@@ -125,6 +125,7 @@ export interface Client {
     retryFailedWrites?: boolean;
   }) => Promise<void>;
   hideWindow?: () => Promise<void>;
+  syncMenuAccelerators?: (accelerators: Record<string, string>) => Promise<void>;
   rename?: (id: string, title: string) => Promise<void>;
   reloadDaemon?: (id: string) => Promise<void>;
   checkLocalPath?: (path: string) => Promise<boolean>;

@@ -5121,11 +5121,16 @@ input.jj-rev-input,
   color: var(--fg);
   background: var(--active);
 }
+.rs-new-tab,
 .rs-zoom,
 .rs-collapse {
   flex: none;
   padding: 6px;
   color: var(--mut);
+}
+.rs-new-tab.active {
+  color: var(--fg);
+  background: var(--active);
 }
 .terminal-pane {
   flex: 1;

@@ -102,11 +102,13 @@ const SANDBOX_BRIDGE_SCRIPT: &str = r##"(function(){
     KeyO:"toggleOverview",
     KeyB:"toggleDrawer",
     KeyE:"openFiles",
-    BracketLeft:"prevSession",
-    BracketRight:"nextSession"
+    BracketLeft:"prevPane",
+    BracketRight:"nextPane"
   };
   const primaryAltActions={
-    KeyB:"openReview"
+    KeyB:"openReview",
+    BracketLeft:"prevSession",
+    BracketRight:"nextSession"
   };
   function sandboxActionFor(e){
     if(e.key==="Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) return "escape";
