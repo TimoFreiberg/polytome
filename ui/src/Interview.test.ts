@@ -226,6 +226,19 @@ describe("Interview draft keying, fingerprinting, and validation (H5, M10, M11)"
     );
   });
 
+  it("preserves literal __proto__ keys in permission inputs", () => {
+    const fingerprint = (input: unknown) =>
+      interviewRequestFingerprint({
+        id: "perm-1",
+        kind: "permission",
+        question: "Run command?",
+        payload: { permission_tool_call: { tool_name: "Bash", input } },
+      });
+    const first = fingerprint(JSON.parse('{"__proto__":{"cmd":"a"}}'));
+    expect(first).toContain('"__proto__"');
+    expect(first).not.toBe(fingerprint(JSON.parse('{"__proto__":{"cmd":"b"}}')));
+  });
+
   it("changes fingerprint when permission command, candidate rule, persistence targets, or wording change", () => {
     const permBase: PendingInterrogative = {
       id: "perm-1",

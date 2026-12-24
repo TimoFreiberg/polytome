@@ -2163,7 +2163,7 @@ function canonicalizeFingerprintValue(value: unknown): unknown {
     return value.map((item) => canonicalizeFingerprintValue(item));
   }
   if (isPlainObject(value)) {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(value).sort()) {
       const v = value[key];
       if (v !== undefined) {

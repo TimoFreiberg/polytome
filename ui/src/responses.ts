@@ -183,7 +183,15 @@ export interface JobResultResponse {
   structured_result?: unknown;
 }
 
+export interface SubagentToolResult {
+  prompt_id: string;
+  tool_use_id: string;
+  is_error: boolean;
+  output_text: string | null;
+}
+
 export interface SubagentHistoryResponse {
+  unmatched_tool_results?: SubagentToolResult[];
   truncated?: boolean;
   offset?: number;
   message_count?: number;

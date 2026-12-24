@@ -1,5 +1,5 @@
 import type { TranscriptItem } from "./bridge-contract";
-import type { SubagentHistoryResponse } from "./responses";
+import type { SubagentHistoryResponse, SubagentToolResult } from "./responses";
 
 export const MAX_SUBAGENT_HISTORY_PAGES = 64;
 
@@ -216,6 +216,47 @@ export function mergeSubagentTranscriptItems(
   return merged;
 }
 
+// A standalone page may contain only the result half of an invocation.
+// Scope IDs to their prompt and leave the caller's prior snapshot untouched.
+function reconcileToolResults(
+  items: TranscriptItem[],
+  results: SubagentToolResult[],
+): TranscriptItem[] {
+  const byPrompt = new Map<string, Map<string, SubagentToolResult>>();
+  for (const result of results) {
+    let tools = byPrompt.get(result.prompt_id);
+    if (!tools) {
+      tools = new Map();
+      byPrompt.set(result.prompt_id, tools);
+    }
+    tools.set(result.tool_use_id, result);
+  }
+  return items.map((turn) => {
+    if (turn.kind !== "turn") return turn;
+    const tools = byPrompt.get(turn.prompt_id ?? turn.turn_id);
+    if (!tools) return turn;
+    const activity_groups = turn.activity_groups.map((group) => {
+      if (!group.items.some((tool) => tools.has(tool.tool_use_id)))
+        return group;
+      const updated = group.items.map((tool) => {
+        const result = tools.get(tool.tool_use_id);
+        if (!result) return tool;
+        return {
+          ...tool,
+          status: result.is_error ? ("error" as const) : ("ok" as const),
+          output_text: result.output_text ?? tool.output_text,
+        };
+      });
+      return {
+        ...group,
+        items: updated,
+        in_progress: updated.some((tool) => tool.status === "running"),
+      };
+    });
+    return { ...turn, activity_groups };
+  });
+}
+
 export interface SubagentHistoryPageResult {
   items: TranscriptItem[];
   nextOffset: number;
@@ -246,6 +287,9 @@ export async function fetchSubagentHistoryPages(
       items = res.cumulative
         ? [...res.items]
         : mergeSubagentTranscriptItems(items, res.items);
+      if (res.unmatched_tool_results?.length) {
+        items = reconcileToolResults(items, res.unmatched_tool_results);
+      }
     }
     const pageCount =
       typeof res.message_count === "number" &&

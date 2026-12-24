@@ -4236,6 +4236,29 @@ async fn subagent_history_accumulates_raw_pages_preserving_cross_page_tool_resul
         ])
     );
 
+    // A retry behind the cached cursor must still carry the earlier invocation's result.
+    let retry = expect_ok(
+        &core
+            .rpc(json!({
+                "type": "get_subagent_history",
+                "session_key": "local:0simsubpg1",
+                "handle": "sub-cross",
+                "offset": 2
+            }))
+            .await,
+    )
+    .clone();
+    assert_eq!(retry["cumulative"], false);
+    assert_eq!(
+        retry["unmatched_tool_results"],
+        json!([{
+            "prompt_id": "p-cross",
+            "tool_use_id": "tu-split-1",
+            "is_error": false,
+            "output_text": "pub fn answer() -> u32 { 42 }"
+        }])
+    );
+
     // Incremental poll at offset 6 with no new messages returns unchanged=true with empty items.
     let poll = expect_ok(
         &core

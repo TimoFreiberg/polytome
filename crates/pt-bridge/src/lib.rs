@@ -2581,6 +2581,14 @@ pub struct JobResultResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubagentToolResult {
+    pub prompt_id: String,
+    pub tool_use_id: String,
+    pub is_error: bool,
+    pub output_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubagentHistoryResponse {
     #[serde(default)]
     pub truncated: bool,
@@ -2598,6 +2606,9 @@ pub struct SubagentHistoryResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_type: Option<String>,
     pub status: String,
+    /// Results for invocations on earlier pages when projecting a standalone continuation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched_tool_results: Vec<SubagentToolResult>,
     pub items: Vec<TranscriptItem>,
 }
 

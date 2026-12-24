@@ -21044,6 +21044,45 @@ mod tests {
     }
 
     #[test]
+    fn subagent_history_returns_unmatched_results_after_lru_or_oversized_input() {
+        let key = ("session".to_string(), "sub".to_string());
+        let result = json!({
+            "type": "tool_result", "prompt_id": "p", "emitted_at": "2026-12-24T10:00:01Z",
+            "results": [{"tool_use_id": "tu", "content": {"text": "failed"}, "is_error": true}]
+        });
+        for oversized in [false, true] {
+            let mut cache = SubagentHistoryCache::with_limits(
+                1,
+                MAX_SUBAGENT_HISTORY_CACHE_BYTES,
+                MAX_SUBAGENT_HISTORY_CACHE_ENTRY_BYTES,
+            );
+            // Two retained Value arrays exceed 4 MiB even though their JSON is under 500 KiB.
+            let count = if oversized { 90_000 } else { 1 };
+            let call = json!({
+                "type": "assistant", "prompt_id": "p", "emitted_at": "2026-12-24T10:00:00Z",
+                "blocks": [{"type": "tool_use", "id": "tu", "name": "custom",
+                            "input": {"values": vec![Value::Null; count]}}]
+            });
+            let first = cache.project_page(key.clone(), "sub", 0, &[call], true);
+            assert!(first.unmatched_tool_results.is_empty());
+            if !oversized {
+                assert!(cache.entries.contains_key(&key));
+                cache.project_page(("session".into(), "other".into()), "other", 0, &[], false);
+            }
+            assert!(!cache.entries.contains_key(&key));
+            let page =
+                cache.project_page(key.clone(), "sub", 1, std::slice::from_ref(&result), false);
+            assert!(!page.cumulative);
+            assert_eq!(page.unmatched_tool_results.len(), 1);
+            let update = &page.unmatched_tool_results[0];
+            assert_eq!(update.prompt_id, "p");
+            assert_eq!(update.tool_use_id, "tu");
+            assert!(update.is_error);
+            assert_eq!(update.output_text.as_deref(), Some("failed"));
+        }
+    }
+
+    #[test]
     fn subagent_history_cache_bounds_single_entry_growth_gracefully() {
         let small_msg = vec![json!({
             "type": "user",

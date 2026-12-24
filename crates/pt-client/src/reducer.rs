@@ -4243,13 +4243,7 @@ impl SessionReducer {
                 let attachments = body
                     .attachments
                     .iter()
-                    .map(|attachment| UserPromptAttachment {
-                        attachment_id: attachment.artifact_id.clone(),
-                        media_type: attachment.media_type.clone(),
-                        byte_length: Some(attachment.byte_length),
-                        availability: Some(attachment.availability.clone()),
-                        text_fallback: attachment.text_fallback.clone(),
-                    })
+                    .map(prompt_attachment)
                     .collect::<Vec<_>>();
                 let user_prompt = UserPromptSummary {
                     text: body.content.text.clone(),
@@ -6118,26 +6112,17 @@ fn is_known_raw_message_type(tag: &str) -> bool {
     )
 }
 
-fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Null => 4,
-        serde_json::Value::Bool(_) => 5,
-        serde_json::Value::Number(_) => 16,
-        serde_json::Value::String(s) => s.len().saturating_add(std::mem::size_of::<String>()),
-        serde_json::Value::Array(arr) => arr.iter().fold(
-            std::mem::size_of::<Vec<serde_json::Value>>(),
-            |acc, item| acc.saturating_add(estimate_json_value_bytes(item)),
-        ),
-        serde_json::Value::Object(map) => map.iter().fold(
-            std::mem::size_of::<serde_json::Map<String, serde_json::Value>>(),
-            |acc, (k, v)| {
-                acc.saturating_add(k.len())
-                    .saturating_add(std::mem::size_of::<String>())
-                    .saturating_add(estimate_json_value_bytes(v))
-            },
-        ),
+fn prompt_attachment(attachment: &pt_wire::PublicAttachmentV1) -> UserPromptAttachment {
+    UserPromptAttachment {
+        attachment_id: attachment.artifact_id.clone(),
+        media_type: attachment.media_type.clone(),
+        byte_length: Some(attachment.byte_length),
+        availability: Some(attachment.availability.clone()),
+        text_fallback: attachment.text_fallback.clone(),
     }
 }
+
+mod subagent_memory;
 
 /// Incremental projector for paginated `GET /subagent/{handle}/history` responses.
 ///
@@ -6152,14 +6137,12 @@ pub struct SubagentHistoryProjector {
     subagent_type: Option<String>,
     status: String,
     next_offset: u64,
-    approx_bytes: usize,
 }
 
 impl SubagentHistoryProjector {
     pub fn new(handle: impl Into<String>) -> Self {
         let handle = handle.into();
         let metadata = SessionMetadata::local(format!("subagent-{handle}"), "");
-        let approx_bytes = std::mem::size_of::<Self>().saturating_add(handle.len());
         Self {
             handle,
             reducer: SessionReducer::new(metadata),
@@ -6168,16 +6151,11 @@ impl SubagentHistoryProjector {
             subagent_type: None,
             status: "unknown".to_string(),
             next_offset: 0,
-            approx_bytes,
         }
     }
 
     pub fn next_offset(&self) -> u64 {
         self.next_offset
-    }
-
-    pub fn approx_bytes(&self) -> usize {
-        self.approx_bytes
     }
 
     /// Build a lightweight response for an empty continuation poll when the projector
@@ -6193,6 +6171,7 @@ impl SubagentHistoryProjector {
             message_count: 0,
             cumulative: true,
             unchanged: true,
+            unmatched_tool_results: Vec::new(),
             handle: self.handle.clone(),
             model: self.model.clone(),
             subagent_type: self.subagent_type.clone(),
@@ -6209,38 +6188,10 @@ impl SubagentHistoryProjector {
         offset: u64,
         truncated: bool,
     ) -> pt_bridge::SubagentHistoryResponse {
-        let mut decoded: Vec<(u64, Result<pt_wire::Message, UnknownWireDiagnostic>)> =
-            Vec::with_capacity(raw.len());
-
         for (idx, value) in raw.iter().enumerate() {
-            self.approx_bytes = self
-                .approx_bytes
-                .saturating_add(estimate_json_value_bytes(value).saturating_add(64));
             let raw_index = offset.saturating_add(idx as u64);
-            match serde_json::from_value::<pt_wire::Message>(value.clone()) {
-                Ok(message) => {
-                    if let pt_wire::Message::ImageReference {
-                        file_size_bytes,
-                        media_type,
-                        path,
-                        prompt_id,
-                        ..
-                    } = &message
-                    {
-                        self.image_refs_by_prompt
-                            .entry(prompt_id.clone())
-                            .or_default()
-                            .push(pt_wire::PublicAttachmentV1 {
-                                artifact_id: None,
-                                media_type: media_type.clone(),
-                                byte_length: *file_size_bytes,
-                                availability: "inline".to_string(),
-                                text_fallback: (!path.is_empty()).then(|| path.clone()),
-                                unknown_fields: BTreeMap::new(),
-                            });
-                    }
-                    decoded.push((raw_index, Ok(message)));
-                }
+            let message = match serde_json::from_value::<pt_wire::Message>(value.clone()) {
+                Ok(message) => message,
                 Err(_) => {
                     let wire_type = value
                         .get("type")
@@ -6267,20 +6218,42 @@ impl SubagentHistoryProjector {
                             raw_json,
                         ),
                     };
-                    decoded.push((raw_index, Err(diagnostic)));
-                }
-            }
-        }
-
-        for (raw_index, entry) in decoded {
-            let message = match entry {
-                Ok(message) => message,
-                Err(diagnostic) => {
                     let _ = self.reducer.record_unknown_diagnostics(&[diagnostic]);
                     continue;
                 }
             };
             let projected_item = match message {
+                pt_wire::Message::ImageReference {
+                    file_size_bytes,
+                    media_type,
+                    path,
+                    prompt_id,
+                    ..
+                } => {
+                    let attachment = pt_wire::PublicAttachmentV1 {
+                        artifact_id: None,
+                        media_type,
+                        byte_length: file_size_bytes,
+                        availability: "inline".to_string(),
+                        text_fallback: (!path.is_empty()).then_some(path),
+                        unknown_fields: BTreeMap::new(),
+                    };
+                    if let Some(prompt) = self
+                        .reducer
+                        .turns
+                        .get_mut(&prompt_id)
+                        .and_then(|turn| turn.user_prompt.as_mut())
+                    {
+                        prompt.attachments.push(prompt_attachment(&attachment));
+                        prompt.images_count = Some(prompt.attachments.len() as u32);
+                    } else {
+                        self.image_refs_by_prompt
+                            .entry(prompt_id)
+                            .or_default()
+                            .push(attachment);
+                    }
+                    None
+                }
                 pt_wire::Message::User {
                     content,
                     emitted_at,
@@ -6539,7 +6512,6 @@ impl SubagentHistoryProjector {
                 | pt_wire::Message::SystemReminder { .. }
                 | pt_wire::Message::ClassifierDecision { .. }
                 | pt_wire::Message::ClassifierDecisionV1 { .. }
-                | pt_wire::Message::ImageReference { .. }
                 | pt_wire::Message::InferenceOutcomeV1 { .. }
                 | pt_wire::Message::LocalCommand { .. } => None,
             };
@@ -6561,6 +6533,7 @@ impl SubagentHistoryProjector {
             message_count: raw.len() as u64,
             cumulative: true,
             unchanged: false,
+            unmatched_tool_results: Vec::new(),
             handle: self.handle.clone(),
             model: self.model.clone(),
             subagent_type: self.subagent_type.clone(),
@@ -6582,6 +6555,22 @@ pub fn project_subagent_page(
     let mut projector = SubagentHistoryProjector::new(handle);
     let mut response = projector.apply_page(raw, offset, truncated);
     if offset > 0 {
+        // A cache miss leaves the invocation in the caller's prior pages.
+        // Use the reducer's resolved result, including its content/error precedence.
+        for (prompt_id, turn) in projector.reducer.turns {
+            for (tool_use_id, result) in turn.tool_results {
+                if !turn.tools.contains_key(&tool_use_id) {
+                    response
+                        .unmatched_tool_results
+                        .push(pt_bridge::SubagentToolResult {
+                            prompt_id: prompt_id.clone(),
+                            tool_use_id,
+                            is_error: result.is_error.unwrap_or(false),
+                            output_text: result.content,
+                        });
+                }
+            }
+        }
         namespace_subagent_page_group_ids(&mut response.items, offset);
         response.cumulative = false;
     }
@@ -9693,6 +9682,53 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("echo SECOND")
         );
+    }
+
+    #[test]
+    fn subagent_history_images_cross_pages_in_either_order() {
+        let user = serde_json::json!({
+            "type": "user", "prompt_id": "p", "content": "Look",
+            "emitted_at": "2026-12-24T10:00:00Z"
+        });
+        let image = serde_json::json!({
+            "type": "image_reference", "prompt_id": "p", "data": "iVBORw0KGgo=",
+            "emitted_at": "2026-12-24T10:00:00Z", "media_type": "image/png",
+            "file_size_bytes": 1024, "path": "shot.png"
+        });
+        for (first, second) in [(&user, &image), (&image, &user)] {
+            let mut projector = SubagentHistoryProjector::new("sub");
+            projector.apply_page(std::slice::from_ref(first), 0, true);
+            let page = projector.apply_page(std::slice::from_ref(second), 1, false);
+            let TranscriptItem::Turn(turn) = &page.items[0] else {
+                panic!("expected user turn")
+            };
+            let prompt = turn.user_prompt.as_ref().unwrap();
+            assert_eq!(prompt.images_count, Some(1));
+            assert_eq!(prompt.attachments.len(), 1);
+            assert_eq!(
+                prompt.attachments[0].text_fallback.as_deref(),
+                Some("shot.png")
+            );
+            assert!(projector.image_refs_by_prompt.is_empty());
+        }
+    }
+
+    #[test]
+    fn subagent_history_counts_both_retained_tool_inputs_and_outputs() {
+        let mut projector = SubagentHistoryProjector::new("sub");
+        let input = "i".repeat(100_000);
+        let output = "o".repeat(200_000);
+        projector.apply_page(&[
+            serde_json::json!({
+                "type": "assistant", "prompt_id": "p", "emitted_at": "2026-12-24T10:00:00Z",
+                "blocks": [{"type": "tool_use", "id": "tu", "name": "custom", "input": {"data": input}}]
+            }),
+            serde_json::json!({
+                "type": "tool_result", "prompt_id": "p", "emitted_at": "2026-12-24T10:00:01Z",
+                "results": [{"tool_use_id": "tu", "content": {"text": output}, "is_error": false}]
+            }),
+        ], 0, false);
+        assert!(projector.approx_bytes() >= 2 * (input.len() + output.len()));
     }
 
     #[test]

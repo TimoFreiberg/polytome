@@ -22,6 +22,80 @@ function makeTurn(
 }
 
 describe("R79 #4: subagent history paging and cross-page turn merging", () => {
+  it.each([false, true])(
+    "reconciles standalone results after cache loss (error=%s)",
+    async (is_error) => {
+      const turn = makeTurn({
+        turn_id: "p1",
+        prompt_id: "p1",
+        activity_groups: [
+          {
+            group_id: "original",
+            kind: "read",
+            label: "Read file",
+            in_progress: true,
+            items: [
+              {
+                tool_use_id: "tu",
+                tool_name: "file_read",
+                category: "read",
+                status: "running",
+                summary_label: "Read file",
+                input_json: { path: "file" },
+              },
+            ],
+          },
+        ],
+      });
+      const initialItems = [turn, { ...turn, turn_id: "p2", prompt_id: "p2" }];
+      const fetchPage = async (
+        offset: number,
+      ): Promise<SubagentHistoryResponse> => ({
+        offset,
+        message_count: 1,
+        handle: "sub",
+        status: "running",
+        cumulative: false,
+        items: [makeTurn({ turn_id: "p1", prompt_id: "p1" })],
+        unmatched_tool_results: [
+          {
+            prompt_id: "p1",
+            tool_use_id: "tu",
+            is_error,
+            output_text: "result",
+          },
+        ],
+      });
+      const page = await fetchSubagentHistoryPages(fetchPage, {
+        initialItems,
+        startOffset: 2,
+      });
+      expect(page.nextOffset).toBe(3);
+      expect(page.items[0]).toMatchObject({
+        activity_groups: [
+          {
+            group_id: "original",
+            in_progress: false,
+            items: [
+              {
+                ...turn.activity_groups[0]!.items[0],
+                status: is_error ? "error" : "ok",
+                output_text: "result",
+              },
+            ],
+          },
+        ],
+      });
+      expect(page.items[1]).toBe(initialItems[1]);
+      expect(turn.activity_groups[0]!.items[0]!.status).toBe("running");
+      const retry = await fetchSubagentHistoryPages(fetchPage, {
+        initialItems: page.items,
+        startOffset: 2,
+      });
+      expect(retry.items).toEqual(page.items);
+    },
+  );
+
   it("pages forward by raw message_count until truncated is false", async () => {
     const requestedOffsets: number[] = [];
     const pages: Record<number, SubagentHistoryResponse> = {
