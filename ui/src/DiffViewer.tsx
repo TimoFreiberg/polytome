@@ -45,6 +45,7 @@ import {
   buildSessionTurnDiffSummary,
   resolveTurnScope,
   shouldClearTurnFilterForSpec,
+  shouldSyncRangeCommits,
   turnScopeOptionLabel,
   type TurnDiffScope,
 } from "./turnDiff";
@@ -168,6 +169,37 @@ export function setDiffFilterRequest(
 
 export function clearDiffFilterRequest(sessionKey: string) {
   setDiffFilterRequest(sessionKey, null);
+}
+
+function syncDiffFilterRequest(
+  sessionKey: string,
+  req: Omit<DiffFilterRequest, "seq">,
+) {
+  setDiffFilterMap((prev) => {
+    const existing = prev[sessionKey];
+    if (!existing || existing.turnScope !== req.turnScope) return prev;
+    const nextWorkspace = req.workspace ?? null;
+    const samePaths =
+      existing.paths.length === req.paths.length &&
+      existing.paths.every((v, i) => v === req.paths[i]);
+    if (
+      samePaths &&
+      existing.banner === req.banner &&
+      (existing.workspace ?? null) === nextWorkspace
+    ) {
+      return prev;
+    }
+    return {
+      ...prev,
+      [sessionKey]: {
+        paths: [...req.paths],
+        banner: req.banner,
+        workspace: nextWorkspace,
+        turnScope: req.turnScope,
+        seq: existing.seq,
+      },
+    };
+  });
 }
 
 function normalizeDiffPath(raw: string): string {
@@ -1112,7 +1144,15 @@ export function DiffViewer(p: DocumentProps) {
   const [revision, edit] = createSignal("@");
   const [fromRev, setFromRev] = createSignal("@-");
   const [toRev, setToRev] = createSignal("@");
-  const [spec, apply] = createSignal<VcsDiffSpec>({ kind: "working_copy" });
+  const [spec, setSpec] = createSignal<VcsDiffSpec>({ kind: "working_copy" });
+  function apply(nextSpec: VcsDiffSpec) {
+    batch(() => {
+      setSpec(nextSpec);
+      if (shouldClearTurnFilterForSpec(nextSpec)) {
+        clearFilter();
+      }
+    });
+  }
   const [workspace, setWorkspace] = createSignal<string>("");
   const [workspaces, setWorkspaces] = createSignal<string[]>([]);
   const [workspacesLoaded, setWorkspacesLoaded] = createSignal<boolean>(false);
@@ -1343,7 +1383,9 @@ export function DiffViewer(p: DocumentProps) {
     batch(() => {
       setTurnScope("all");
       setTurnPreviewsOpen(null);
-      setFilterPaths([]);
+      if (untrack(filterPaths).length > 0) {
+        setFilterPaths([]);
+      }
       setFilterBanner("");
     });
     clearDiffFilterRequest(p.view.session_key);
@@ -1476,16 +1518,34 @@ export function DiffViewer(p: DocumentProps) {
       clearFilter();
       return;
     }
+    const nextWorkspace = resolved.workspace ?? "";
     const curPaths = untrack(filterPaths);
     const samePaths =
       curPaths.length === resolved.paths.length &&
       curPaths.every((v, i) => v === resolved.paths[i]);
-    if (!samePaths || untrack(filterBanner) !== resolved.banner) {
+    const sameBanner = untrack(filterBanner) === resolved.banner;
+    const sameWorkspace = untrack(workspace) === nextWorkspace;
+    if (!samePaths || !sameBanner || !sameWorkspace) {
       batch(() => {
-        setFilterPaths(resolved.paths);
-        setFilterBanner(resolved.banner);
+        if (!samePaths) setFilterPaths(resolved.paths);
+        if (!sameBanner) setFilterBanner(resolved.banner);
+        if (!sameWorkspace) {
+          setWorkspace(nextWorkspace);
+          setSelectedCommitId(null);
+          setRangeCommits([]);
+          setRangeBaseSpec(null);
+        }
       });
+      if (!sameWorkspace) {
+        void refreshWorkspaces();
+      }
     }
+    syncDiffFilterRequest(p.view.session_key, {
+      paths: resolved.paths,
+      banner: resolved.banner,
+      workspace: resolved.workspace ?? null,
+      turnScope: scope,
+    });
   });
 
   function selectTurnScope(next: TurnDiffScope) {
@@ -1714,14 +1774,23 @@ export function DiffViewer(p: DocumentProps) {
 
   usePaneScrollMemory(() => scroller, scrollKey, false);
 
-  // Sync range commits whenever a non-single-commit-tab diff loads.
+  // Sync range commits whenever a fresh non-single-commit-tab diff loads.
   createEffect(() => {
     const doc = diffDoc();
-    if (!doc) return;
-    if (selectedCommitId() === null) {
-      setRangeCommits(doc.commits ?? []);
-      setRangeBaseSpec(spec());
+    const currentSpec = spec();
+    if (
+      !shouldSyncRangeCommits({
+        isStale: isStale(),
+        hasDoc: Boolean(doc),
+        selectedCommitId: selectedCommitId(),
+        loadedSpec: loadedSpec(),
+        currentSpec,
+      })
+    ) {
+      return;
     }
+    setRangeCommits(doc!.commits ?? []);
+    setRangeBaseSpec(currentSpec);
   });
 
   // Reset per-document UI state and auto-collapse lockfiles/generated files when the diff changes.
@@ -2593,12 +2662,16 @@ export function DiffViewer(p: DocumentProps) {
     if (commitId === selectedCommitId()) return;
     if (commitId === null) {
       const base = rangeBaseSpec();
-      setSelectedCommitId(null);
-      if (base) apply({ ...base });
+      batch(() => {
+        setSelectedCommitId(null);
+        if (base) apply({ ...base });
+      });
       return;
     }
-    setSelectedCommitId(commitId);
-    apply({ kind: "revision", rev: commitId });
+    batch(() => {
+      setSelectedCommitId(commitId);
+      apply({ kind: "revision", rev: commitId });
+    });
   }
 
   function isFileCollapsed(path: string): boolean {
@@ -4499,9 +4572,6 @@ export function DiffViewer(p: DocumentProps) {
       setRangeBaseSpec(null);
       edit(found.revText);
       apply({ ...found.spec });
-      if (shouldClearTurnFilterForSpec(found.spec)) {
-        clearFilter();
-      }
     });
   }
 
@@ -4543,9 +4613,6 @@ export function DiffViewer(p: DocumentProps) {
         setRangeCommits([]);
         setRangeBaseSpec(null);
         apply(rangeSpec);
-        if (shouldClearTurnFilterForSpec(rangeSpec)) {
-          clearFilter();
-        }
       });
       return;
     }
@@ -4557,9 +4624,6 @@ export function DiffViewer(p: DocumentProps) {
       setRangeBaseSpec(null);
       setPreset(resolved.preset);
       apply(resolved.spec);
-      if (shouldClearTurnFilterForSpec(resolved.spec)) {
-        clearFilter();
-      }
     });
   }
 

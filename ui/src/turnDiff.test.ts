@@ -8,7 +8,9 @@ import {
   buildSessionTurnDiffSummary,
   formatTurnPromptSnippet,
   resolveTurnScope,
+  sameDiffSpec,
   shouldClearTurnFilterForSpec,
+  shouldSyncRangeCommits,
   turnScopeOptionLabel,
 } from "./turnDiff";
 
@@ -178,5 +180,68 @@ describe("turnDiff (Z4)", () => {
     expect(
       shouldClearTurnFilterForSpec({ kind: "range", from: "@-", to: "@" }),
     ).toBe(true);
+  });
+
+  it("guards rangeCommits sync against stale, loading, or mismatched-spec responses", () => {
+    expect(sameDiffSpec({ kind: "branch" }, { kind: "branch" })).toBe(true);
+    expect(sameDiffSpec({ kind: "branch" }, { kind: "working_copy" })).toBe(
+      false,
+    );
+    expect(
+      sameDiffSpec(
+        { kind: "revision", rev: " @- " },
+        { kind: "revision", rev: "@-" },
+      ),
+    ).toBe(true);
+    expect(
+      sameDiffSpec(
+        { kind: "range", from: "trunk()", to: "@" },
+        { kind: "range", from: "@-", to: "@" },
+      ),
+    ).toBe(false);
+
+    // Fresh matching multi-commit range syncs rangeCommits
+    expect(
+      shouldSyncRangeCommits({
+        isStale: false,
+        hasDoc: true,
+        selectedCommitId: null,
+        loadedSpec: { kind: "branch" },
+        currentSpec: { kind: "branch" },
+      }),
+    ).toBe(true);
+
+    // Loading/stale response from previous multi-commit range must not repopulate rangeCommits
+    expect(
+      shouldSyncRangeCommits({
+        isStale: true,
+        hasDoc: true,
+        selectedCommitId: null,
+        loadedSpec: { kind: "branch" },
+        currentSpec: { kind: "working_copy" },
+      }),
+    ).toBe(false);
+
+    // Even if not flagged stale, mismatched loadedSpec vs currentSpec must not sync
+    expect(
+      shouldSyncRangeCommits({
+        isStale: false,
+        hasDoc: true,
+        selectedCommitId: null,
+        loadedSpec: { kind: "branch" },
+        currentSpec: { kind: "working_copy" },
+      }),
+    ).toBe(false);
+
+    // Selected individual commit tab preserves existing rangeCommits
+    expect(
+      shouldSyncRangeCommits({
+        isStale: false,
+        hasDoc: true,
+        selectedCommitId: "abc123",
+        loadedSpec: { kind: "revision", rev: "abc123" },
+        currentSpec: { kind: "revision", rev: "abc123" },
+      }),
+    ).toBe(false);
   });
 });

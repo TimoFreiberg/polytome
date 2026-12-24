@@ -18,6 +18,42 @@ export function shouldClearTurnFilterForSpec(spec: VcsDiffSpec): boolean {
   return spec.kind !== "working_copy";
 }
 
+export function sameDiffSpec(
+  a: VcsDiffSpec | null,
+  b: VcsDiffSpec | null,
+): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "working_copy":
+    case "branch":
+      return true;
+    case "revision":
+      return (
+        a.rev.trim() ===
+        (b as Extract<VcsDiffSpec, { kind: "revision" }>).rev.trim()
+      );
+    case "range": {
+      const br = b as Extract<VcsDiffSpec, { kind: "range" }>;
+      return a.from.trim() === br.from.trim() && a.to.trim() === br.to.trim();
+    }
+  }
+}
+
+export function shouldSyncRangeCommits(params: {
+  isStale: boolean;
+  hasDoc: boolean;
+  selectedCommitId: string | null;
+  loadedSpec: VcsDiffSpec | null;
+  currentSpec: VcsDiffSpec;
+}): boolean {
+  return (
+    !params.isStale &&
+    params.hasDoc &&
+    params.selectedCommitId === null &&
+    sameDiffSpec(params.loadedSpec, params.currentSpec)
+  );
+}
+
 export type TurnEditKind = "write" | "edit" | "delete";
 
 export type TurnEditFile = {

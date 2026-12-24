@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -335,4 +335,485 @@ test("Z4: optional per-turn agent edits filter in DiffViewer with retained previ
     await rm(runtimeDir, { recursive: true, force: true });
     await repo?.cleanup();
   }
+});
+
+test("P1: selecting a turn filter from a multi-commit range does not repopulate stale commit tabs", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  test.skip(!hostBinary || !simBinary, "Set PT_HOST and PT_SIM_FIXTURE");
+
+  let repo: FixtureRepo | undefined;
+  const runtimeDir = await mkdtemp(join(tmpdir(), "pt-p1-commit-tabs-"));
+  const dataDir = join(runtimeDir, "data");
+  const stateDir = join(runtimeDir, "state");
+  let fixture: ChildProcess | undefined;
+  let host: ChildProcess | undefined;
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  try {
+    repo = await createFixtureRepo();
+    // Create an additional commit in repo root so trunk()..@ has multiple commits.
+    await writeFile(
+      join(repo.repoDir, "src", "range_extra.ts"),
+      "export const rangeExtra = 1;\n",
+    );
+    const commitRes = spawnSync(
+      "jj",
+      ["--no-pager", "commit", "-m", "second range commit"],
+      { cwd: repo.repoDir, env: repo.jjEnv, encoding: "utf8" },
+    );
+    expect(commitRes.status).toBe(0);
+    await writeFile(
+      join(repo.repoDir, "src", "wc_after_commit.ts"),
+      "export const wcAfterCommit = true;\n",
+    );
+
+    await Promise.all([mkdir(dataDir), mkdir(stateDir)]);
+
+    fixture = spawn(
+      resolve(simBinary!),
+      [
+        "--data-dir",
+        dataDir,
+        "--project-dir",
+        repo.repoDir,
+        "--session-id",
+        "0p1tabs-turn-diff",
+        "--title",
+        "P1 Stale Commit Tabs",
+        "--scenario",
+        "file-tools",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    fixture.stdin?.on("error", () => {});
+    await nextLine(fixture, "pt-sim-fixture");
+
+    const started = await startHost(stateDir, dataDir);
+    host = started.child;
+
+    await page.setViewportSize({ width: 1340, height: 870 });
+    await page.goto(started.bootUrl, { waitUntil: "domcontentloaded" });
+
+    await page
+      .getByRole("button", { name: /P1 Stale Commit Tabs/ })
+      .first()
+      .click();
+    const composer = page.locator("[data-composer]");
+    await expect(composer).toBeVisible();
+
+    // Run Turn 1 (scripted file-tools turn) so turn filter options are available.
+    await composer.click();
+    await composer.fill("Apply scripted file-tool edits");
+    await composer.press("Enter");
+    await expect(
+      page.locator("article[data-turn]").getByText("File tool summary"),
+    ).toBeVisible({ timeout: 20_000 });
+
+    // Open DiffViewer.
+    await page.keyboard.press("Meta+k");
+    const paletteInput = page.locator("[data-palette-input]");
+    await expect(paletteInput).toBeVisible({ timeout: 10_000 });
+    await paletteInput.fill("Open diff");
+    await page.keyboard.press("Enter");
+
+    const diffViewer = page.locator("[data-diff-viewer]");
+    await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+
+    // Switch to Branch (trunk()..@) so multi-commit tabs render.
+    const presetSelect = diffViewer.locator("[data-diff-preset]");
+    await presetSelect.click();
+    await page.getByRole("option", { name: /Branch since merge base/ }).click();
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+
+    const commitTabs = diffViewer.locator("[data-diff-commit-tabs]");
+    await expect(commitTabs).toBeVisible({ timeout: 15_000 });
+    const individualTabs = commitTabs.locator(
+      '[data-diff-commit-tab]:not([data-diff-commit-tab="all"])',
+    );
+    expect(await individualTabs.count()).toBeGreaterThanOrEqual(2);
+
+    // Select Turn 1 from the turn-scope selector while viewing the multi-commit range.
+    const turnFilter = diffViewer.locator("[data-diff-turn-filter]");
+    await turnFilter.click();
+    await page
+      .getByRole("option", { name: /Turn 1: Apply scripted file-tool edits/ })
+      .click();
+
+    // Stale commit tabs must not repopulate during loading or after working-copy loads.
+    await expect(commitTabs).toHaveCount(0);
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(commitTabs).toHaveCount(0);
+    await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "a");
+    await expect(diffViewer.locator("[data-diff-filter-banner]")).toContainText(
+      "Turn 1",
+    );
+
+    // Returning to Repo root + Branch and clicking an individual commit tab keeps turn filter cleared.
+    const workspaceSelect = diffViewer.locator("[data-diff-workspace]");
+    await workspaceSelect.click();
+    await page.getByRole("option", { name: "Repo root", exact: true }).click();
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await presetSelect.click();
+    await page.getByRole("option", { name: /Branch since merge base/ }).click();
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(commitTabs).toBeVisible({ timeout: 15_000 });
+    await individualTabs.first().click();
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(turnFilter).toHaveAttribute("data-value", "all");
+    await expect(diffViewer.locator("[data-diff-filter-banner]")).toHaveCount(0);
+    await expect(diffViewer.locator("[data-diff-turn-previews]")).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stopChild(host);
+    stopChild(fixture);
+    await rm(runtimeDir, { recursive: true, force: true });
+    await repo?.cleanup();
+  }
+});
+
+test("P1 loading race & P2 workspace reconciliation: stale commit tabs stay hidden while loading, and agent_all reconciles + persists workspace", async ({
+  page,
+}) => {
+  test.setTimeout(45_000);
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const SESSION_KEY = "local:turn-diff-reg";
+  const PROJECT_PATH = "/tmp/turn-diff-reg";
+
+  const turn1 = {
+    kind: "turn",
+    turn_id: "t1",
+    prompt_id: "p1",
+    user_prompt: { text: "Edit root file" },
+    pre_answer_prose: [],
+    activity_groups: [],
+    final_answer_markdown: "Updated root file.",
+    completion: { state: "completed_collapsed", duration_ms: 100 },
+  };
+  const turn2 = {
+    kind: "turn",
+    turn_id: "t2",
+    prompt_id: "p2",
+    user_prompt: { text: "Edit workspace a files" },
+    pre_answer_prose: [],
+    activity_groups: [],
+    final_answer_markdown: "Updated workspace a files.",
+    completion: { state: "completed_collapsed", duration_ms: 120 },
+  };
+
+  let currentTranscript = [turn1];
+  let currentEvidence: Array<Record<string, unknown>> = [
+    {
+      call_id: "e1",
+      prompt_id: "p1",
+      turn_index: 0,
+      kind: "edit",
+      abs_path: `${PROJECT_PATH}/src/root.ts`,
+      diff_preview: {
+        summary: "Edited src/root.ts (+1 -0)",
+        old_path: "src/root.ts",
+        new_path: "src/root.ts",
+        added_lines: 1,
+        removed_lines: 0,
+        omitted_line_count: 0,
+        lines: [{ kind: "added", text: "export const root = 1;" }],
+      },
+    },
+  ];
+
+  let holdWorkingCopyDiff = false;
+  let releaseWorkingCopyDiff: (() => void) | null = null;
+  let wsADiffCalls = 0;
+  let activeWs: { send: (data: string) => void } | null = null;
+
+  function makeDiffDoc(
+    specLabel: string,
+    filePath: string,
+    commits: Array<Record<string, unknown>> = [],
+  ) {
+    return {
+      vcs: "jj",
+      spec_label: specLabel,
+      total_files: 1,
+      total_additions: 1,
+      total_deletions: 0,
+      truncated: false,
+      commits,
+      files: [
+        {
+          path: filePath,
+          old_path: null,
+          status: "modified",
+          is_binary: false,
+          mode_changed: false,
+          additions: 1,
+          deletions: 0,
+          hunks: [
+            {
+              header: "@@ -1,1 +1,2 @@",
+              lines: [
+                {
+                  kind: "add",
+                  old_line: null,
+                  new_line: 1,
+                  text: `// ${filePath}`,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  function makeSnapshot(transcript: unknown[]) {
+    return {
+      session_key: SESSION_KEY,
+      daemon_epoch: "epoch-1",
+      cursor: String(transcript.length),
+      header: {
+        title: "Turn Diff Regressions",
+        title_is_manual: false,
+        starred: false,
+        cwd: PROJECT_PATH,
+        project_cwd: PROJECT_PATH,
+        active_facet: "execute",
+        active_model: "gpt-5.4",
+        model_options: {},
+        permission_monitor: "ask",
+        notification_autodrain: false,
+      },
+      transcript,
+      has_older_history: false,
+      oldest_history_token: null,
+      interrogatives: [],
+      fyi_updates: [],
+      queued_inputs: [],
+      attached: {
+        jobs: [],
+        todos: [],
+        surfaces: [],
+        flags: [],
+        artifacts: [],
+      },
+      catalog: {
+        catalog_revision: "1",
+        context_clear_disabled: false,
+        models: [],
+        model_groups: [],
+        facets: [],
+        skills: [],
+        subagents: [],
+        mcp_servers: [],
+        plugins: [],
+      },
+    };
+  }
+
+  await page.routeWebSocket("**/api/bridge*", (ws) => {
+    activeWs = ws;
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { id, req } = msg;
+      const sendOk = (data: unknown) =>
+        ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+      if (req.type === "get_bootstrap") {
+        sendOk({
+          sessions: [
+            {
+              session_key: SESSION_KEY,
+              host_id: "local",
+              remote_host_label: null,
+              session_id: "s-turn-diff-reg",
+              project_path: PROJECT_PATH,
+              project_name: "turn-diff-reg",
+              title: "Turn Diff Regressions",
+              starred: false,
+              lifecycle: "live",
+              activity: {
+                turn_in_flight: false,
+                active_job_count: 0,
+                active_service_count: 0,
+                waiting_interrogative: null,
+                unread_completion: false,
+                discreet_error: null,
+              },
+              warm_cache: { state: "unknown" },
+              archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+            },
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        });
+        return;
+      }
+      if (req.type === "subscribe_session") {
+        sendOk(makeSnapshot(currentTranscript));
+        return;
+      }
+      if (req.type === "session_evidence") {
+        sendOk({ session_key: SESSION_KEY, entries: currentEvidence });
+        return;
+      }
+      if (req.type === "list_vcs_workspaces") {
+        sendOk(["a"]);
+        return;
+      }
+      if (req.type === "put_client_store_entry") {
+        sendOk({ saved: true });
+        return;
+      }
+      if (req.type === "get_vcs_diff") {
+        const spec = req.spec as { kind: string; rev?: string };
+        const workspace = (req.workspace as string | undefined) ?? "";
+        if (workspace === "a") wsADiffCalls += 1;
+        if (spec.kind === "branch") {
+          sendOk(
+            makeDiffDoc("trunk()..@", "src/root.ts", [
+              { commit_id: "c1111111", short_id: "c1111111", subject: "Commit 1" },
+              { commit_id: "c2222222", short_id: "c2222222", subject: "Commit 2" },
+            ]),
+          );
+          return;
+        }
+        const doc =
+          workspace === "a"
+            ? makeDiffDoc("working copy (@)", "one.ts")
+            : makeDiffDoc("working copy (@)", "src/root.ts");
+        if (spec.kind === "working_copy" && holdWorkingCopyDiff) {
+          holdWorkingCopyDiff = false;
+          releaseWorkingCopyDiff = () => sendOk(doc);
+          return;
+        }
+        sendOk(doc);
+        return;
+      }
+      sendOk({ applied: true });
+    });
+  });
+
+  await page.setViewportSize({ width: 1340, height: 870 });
+  await page.goto("/");
+  await expect(page.locator("[data-composer]")).toBeVisible();
+
+  // Open DiffViewer.
+  await page.locator("[data-toggle-drawer]").click();
+  await page.locator('[data-rs-action="review"]').dblclick();
+  const diffViewer = page.locator("[data-diff-viewer]");
+  await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+  await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
+
+  // --- P1 loading race: switch to multi-commit Branch range, hold working_copy fetch,
+  // then select a turn filter. Stale commit tabs must stay gone while loading is true. ---
+  const presetSelect = diffViewer.locator("[data-diff-preset]");
+  await presetSelect.click();
+  await page.getByRole("option", { name: /Branch since merge base/ }).click();
+  await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
+
+  const commitTabs = diffViewer.locator("[data-diff-commit-tabs]");
+  await expect(commitTabs).toBeVisible();
+
+  holdWorkingCopyDiff = true;
+  const turnFilter = diffViewer.locator("[data-diff-turn-filter]");
+  await turnFilter.click();
+  await page.getByRole("option", { name: /All agent-edited files/ }).click();
+
+  // While working_copy diff is still in flight, commit tabs must NOT repopulate from stale diffDoc.
+  await expect(diffViewer).toHaveAttribute("data-diff-loading", "true");
+  await expect(commitTabs).toHaveCount(0);
+
+  // Release the working_copy diff response.
+  expect(releaseWorkingCopyDiff).not.toBeNull();
+  releaseWorkingCopyDiff!();
+  releaseWorkingCopyDiff = null;
+
+  await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
+  await expect(commitTabs).toHaveCount(0);
+  await expect(turnFilter).toHaveAttribute("data-value", "agent_all");
+  await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "");
+  await expect(
+    diffViewer.locator('[data-diff-file="src/root.ts"]'),
+  ).toBeVisible();
+
+  // --- P2 workspace reconciliation: Turn 2 adds 2 edits in workspace `a`, shifting
+  // agent_all's resolved workspace from "" to "a". ---
+  currentEvidence = [
+    ...currentEvidence,
+    {
+      call_id: "e2",
+      prompt_id: "p2",
+      turn_index: 1,
+      kind: "write",
+      abs_path: `${PROJECT_PATH}/.workspaces/a/one.ts`,
+    },
+    {
+      call_id: "e3",
+      prompt_id: "p2",
+      turn_index: 1,
+      kind: "write",
+      abs_path: `${PROJECT_PATH}/.workspaces/a/two.ts`,
+    },
+  ];
+  currentTranscript = [turn1, turn2];
+  activeWs!.send(
+    JSON.stringify({
+      event: {
+        type: "session_snapshot_replaced",
+        session_key: SESSION_KEY,
+        reason: "resync",
+        snapshot: makeSnapshot(currentTranscript),
+      },
+    }),
+  );
+
+  // Active DiffViewer reconciles workspace immediately to "a" without looping.
+  await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "a", {
+    timeout: 15_000,
+  });
+  await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
+  await expect(turnFilter).toHaveAttribute("data-value", "agent_all");
+  await expect(diffViewer.locator('[data-diff-file="one.ts"]')).toBeVisible();
+  const callsAfterReconcile = wsADiffCalls;
+  expect(callsAfterReconcile).toBe(1);
+
+  // Closing and reopening DiffViewer restores the reconciled workspace "a", not stale "".
+  await page.locator("[data-right-sidebar-close]").click();
+  await expect(diffViewer).toHaveCount(0);
+
+  await page.locator("[data-toggle-drawer]").click();
+  await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+  await expect(diffViewer).toHaveAttribute("data-diff-loading", "false");
+  await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "a");
+  await expect(turnFilter).toHaveAttribute("data-value", "agent_all");
+  await expect(diffViewer.locator('[data-diff-file="one.ts"]')).toBeVisible();
+
+  expect(pageErrors).toEqual([]);
 });
