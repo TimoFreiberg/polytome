@@ -1945,6 +1945,8 @@ pub enum BridgeRequest {
     SyncMenuAccelerators {
         #[serde(default)]
         accelerators: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
 }
 

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -130,7 +130,7 @@ struct QuitState {
 
 pub type ConfirmQuitHandler = Arc<dyn Fn() + Send + Sync>;
 pub type SyncMenuAcceleratorsHandler =
-    Arc<dyn Fn(std::collections::BTreeMap<String, String>) + Send + Sync>;
+    Arc<dyn Fn(u64, std::collections::BTreeMap<String, String>) + Send + Sync>;
 
 /// Options controlling how [`Core`] locates state, data and the Polytoken binary.
 #[derive(Clone)]
@@ -639,6 +639,7 @@ impl Core {
             on_badge_count_change: options.on_badge_count_change,
             on_confirm_quit: options.on_confirm_quit,
             on_sync_menu_accelerators: options.on_sync_menu_accelerators,
+            menu_accel_sync_gen: AtomicU64::new(0),
             current_badge_count: AtomicUsize::new(0),
             quit_state: StdMutex::new(QuitState::default()),
             last_badge_count: StdMutex::new(None),
@@ -1078,6 +1079,7 @@ pub(crate) struct Inner {
     on_badge_count_change: Option<BadgeCountHandler>,
     on_confirm_quit: Option<ConfirmQuitHandler>,
     on_sync_menu_accelerators: Option<SyncMenuAcceleratorsHandler>,
+    menu_accel_sync_gen: AtomicU64,
     current_badge_count: AtomicUsize,
     quit_state: StdMutex<QuitState>,
     last_badge_count: StdMutex<Option<usize>>,
@@ -6033,9 +6035,30 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
             };
             encode(HideWindowResponse { hidden })
         }
-        BridgeRequest::SyncMenuAccelerators { accelerators } => {
+        BridgeRequest::SyncMenuAccelerators {
+            accelerators,
+            generation,
+        } => {
+            let effective_gen = match generation {
+                Some(client_gen) => {
+                    let prev = inner
+                        .menu_accel_sync_gen
+                        .fetch_max(client_gen, AtomicOrdering::AcqRel);
+                    if client_gen < prev {
+                        return encode(AckResponse::default());
+                    }
+                    client_gen
+                }
+                None => {
+                    inner
+                        .menu_accel_sync_gen
+                        .fetch_add(1, AtomicOrdering::AcqRel)
+                        + 1
+                }
+            };
             if let Some(handler) = inner.on_sync_menu_accelerators.clone() {
-                let _ = tokio::task::spawn_blocking(move || handler(accelerators)).await;
+                let _ = tokio::task::spawn_blocking(move || handler(effective_gen, accelerators))
+                    .await;
             }
             encode(AckResponse::default())
         }

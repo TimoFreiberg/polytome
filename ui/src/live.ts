@@ -83,6 +83,7 @@ type StoredDraftSession = {
 type RuntimeDraftSession = StoredDraftSession & {
   launching?: boolean;
 };
+let menuAccelSyncGen = 0;
 const DRAFT_SESSIONS_KEY = "draft-sessions";
 const DRAFT_SESSIONS_STORE_KEY = "__draft_sessions__";
 
@@ -2414,7 +2415,8 @@ export async function live(): Promise<Live> {
       await call({ type: "hide_window" });
     },
     syncMenuAccelerators: async (accelerators) => {
-      await call({ type: "sync_menu_accelerators", accelerators });
+      const generation = ++menuAccelSyncGen;
+      await call({ type: "sync_menu_accelerators", accelerators, generation });
     },
     view: (id) => {
       if (id.startsWith("new:")) {

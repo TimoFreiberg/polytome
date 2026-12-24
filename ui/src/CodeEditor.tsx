@@ -624,7 +624,10 @@ export function CodeEditor(props: CodeEditorProps) {
         wordWrapCompartment.of(props.wordWrap ? EditorView.lineWrapping : []),
         search({ top: true }),
         keymap.of([
-          ...searchKeymap,
+          ...searchKeymap.filter((binding) => {
+            const key = binding.key?.toLowerCase();
+            return key !== "mod-f" && key !== "ctrl-f";
+          }),
           ...historyKeymap,
           ...foldKeymap,
           ...defaultKeymap,
@@ -686,24 +689,6 @@ export function CodeEditor(props: CodeEditorProps) {
     };
     paneEl?.addEventListener("pt-pane-find", onPaneFind);
 
-    const onHostKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.isComposing ||
-        e.defaultPrevented ||
-        !view ||
-        props.hidden ||
-        props.visible === false
-      ) {
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.code === "KeyF") {
-        e.preventDefault();
-        e.stopPropagation();
-        openSearchPanel(view);
-      }
-    };
-    hostEl.addEventListener("keydown", onHostKeyDown);
-
     onCleanup(() => {
       disposed = true;
       if (parseRaf !== undefined) {
@@ -711,7 +696,6 @@ export function CodeEditor(props: CodeEditorProps) {
         parseRaf = undefined;
       }
       paneEl?.removeEventListener("pt-pane-find", onPaneFind);
-      hostEl.removeEventListener("keydown", onHostKeyDown);
       props.onCleanupView?.();
       view?.destroy();
       view = undefined;

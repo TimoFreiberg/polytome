@@ -77,6 +77,8 @@ type DiffLineEntry = DiffHunkEntry["lines"][number];
 type DisplayDiffLine = DiffLineEntry & {
   /** Present when a whitespace-only diff line is collapsed into context in ignore-whitespace mode. */
   wsCollapsed?: "new" | "old";
+  /** Original old-side text when a whitespace-only replacement is collapsed into context. */
+  oldText?: string;
 };
 type DisplayDiffHunk = {
   header: string;
@@ -317,6 +319,16 @@ function lineNumForSide(
   return line.new_line ?? line.old_line;
 }
 
+function lineTextForSide(
+  line: DisplayDiffLine,
+  side: "old" | "new" | "ctx",
+): string {
+  if (side === "old" && line.oldText !== undefined) {
+    return line.oldText;
+  }
+  return line.text;
+}
+
 function lineBelongsToSide(
   line: DiffLineEntry,
   side: "old" | "new" | "ctx",
@@ -409,7 +421,7 @@ type DiffDragState = {
   blockId: string;
   revLabel: string;
   side: "old" | "new" | "ctx";
-  hunkLines: DiffLineEntry[];
+  hunkLines: DisplayDiffLine[];
   anchorIdx: number;
   currentIdx: number;
   moved: boolean;
@@ -417,9 +429,9 @@ type DiffDragState = {
 };
 
 type SplitRow = {
-  left: DiffLineEntry | null;
+  left: DisplayDiffLine | null;
   leftIdx: number;
-  right: DiffLineEntry | null;
+  right: DisplayDiffLine | null;
   rightIdx: number;
 };
 
@@ -658,6 +670,7 @@ function transformHunkForIgnoreWhitespace(
           old_line: d.old_line,
           new_line: a.new_line,
           text: a.text,
+          oldText: d.text,
           wsCollapsed: a.new_line != null ? "new" : "old",
         });
         di += 1;
@@ -684,7 +697,16 @@ function buildSplitRows(lines: DisplayDiffLine[]): SplitRow[] {
   while (i < lines.length) {
     const line = lines[i]!;
     if (line.kind === "context") {
-      rows.push({ left: line, leftIdx: i, right: line, rightIdx: i });
+      const left =
+        line.wsCollapsed === "new" && line.old_line == null ? null : line;
+      const right =
+        line.wsCollapsed === "old" && line.new_line == null ? null : line;
+      rows.push({
+        left,
+        leftIdx: left ? i : -1,
+        right,
+        rightIdx: right ? i : -1,
+      });
       i += 1;
       continue;
     }
@@ -2084,9 +2106,8 @@ export function DiffViewer(p: DocumentProps) {
     const rawQ = findQuery().trim();
     if (!rawQ) return [];
     const caseSensitive = findCaseSensitive();
-    const needle = caseSensitive ? rawQ : rawQ.toLowerCase();
-    const needleLen = needle.length;
-    if (needleLen === 0) return [];
+    const escaped = rawQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(escaped, caseSensitive ? "g" : "gi");
 
     const out: DiffFindMatch[] = [];
     const list = files();
@@ -2102,11 +2123,14 @@ export function DiffViewer(p: DocumentProps) {
     ) => {
       for (let li = 0; li < blockLines.length; li += 1) {
         const rawText = blockLines[li]!.text;
-        const haystack = caseSensitive ? rawText : rawText.toLowerCase();
-        let pos = 0;
-        while (pos <= haystack.length - needleLen) {
-          const hit = haystack.indexOf(needle, pos);
-          if (hit < 0) break;
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(rawText)) !== null) {
+          const hitLen = m[0].length;
+          if (hitLen === 0) {
+            re.lastIndex += 1;
+            continue;
+          }
           out.push({
             index: out.length,
             fileIndex,
@@ -2114,10 +2138,9 @@ export function DiffViewer(p: DocumentProps) {
             hunkIndex,
             blockId,
             lineIdx: li,
-            start: hit,
-            end: hit + needleLen,
+            start: m.index,
+            end: m.index + hitLen,
           });
-          pos = hit + needleLen;
         }
       }
     };
@@ -2181,6 +2204,7 @@ export function DiffViewer(p: DocumentProps) {
       );
       if (directMark) {
         scrollTargetIntoView(directMark, "hunk");
+        scrollMarkHorizontallyIntoView(directMark);
         return;
       }
       if (!scroller) return;
@@ -2231,7 +2255,10 @@ export function DiffViewer(p: DocumentProps) {
           const mark = rootEl?.querySelector<HTMLElement>(
             '[data-diff-find-current="true"]',
           );
-          if (mark) scrollTargetIntoView(mark, "hunk");
+          if (mark) {
+            scrollTargetIntoView(mark, "hunk");
+            scrollMarkHorizontallyIntoView(mark);
+          }
         });
       });
     };
@@ -2425,6 +2452,28 @@ export function DiffViewer(p: DocumentProps) {
       Math.min(maxScroll, container.scrollTop + relTop - offset),
     );
     container.scrollTop = desiredTop;
+  }
+
+  function scrollMarkHorizontallyIntoView(target: HTMLElement) {
+    target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const hContainer = target.closest<HTMLElement>(".diff-text") ?? scroller;
+    if (!hContainer) return;
+    const maxScrollLeft = hContainer.scrollWidth - hContainer.clientWidth;
+    if (maxScrollLeft <= 0) return;
+    const cRect = hContainer.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const pad = 24;
+    if (tRect.left < cRect.left + pad) {
+      hContainer.scrollLeft = Math.max(
+        0,
+        hContainer.scrollLeft + (tRect.left - cRect.left) - pad,
+      );
+    } else if (tRect.right > cRect.right - pad) {
+      hContainer.scrollLeft = Math.min(
+        maxScrollLeft,
+        hContainer.scrollLeft + (tRect.right - cRect.right) + pad,
+      );
+    }
   }
 
   function jumpToFile(path: string) {
@@ -2969,22 +3018,6 @@ export function DiffViewer(p: DocumentProps) {
         (ev.target instanceof Node && rootEl.contains(ev.target));
 
       if (
-        (ev.metaKey || ev.ctrlKey) &&
-        !ev.shiftKey &&
-        !ev.altKey &&
-        ev.code === "KeyF"
-      ) {
-        if (!inRoot && !isDiffNavScoped()) return;
-        if (active instanceof Element && active.closest(".modal, .foot-pop")) {
-          return;
-        }
-        ev.preventDefault();
-        ev.stopPropagation();
-        openFindBar();
-        return;
-      }
-
-      if (
         findOpen() &&
         (ev.metaKey || ev.ctrlKey) &&
         !ev.altKey &&
@@ -3110,12 +3143,12 @@ export function DiffViewer(p: DocumentProps) {
     filePath: string,
     revLabel: string,
     side: "old" | "new" | "ctx",
-    hunkLines: DiffLineEntry[],
+    hunkLines: DisplayDiffLine[],
     lo: number,
     hi: number,
     splitCol?: "left" | "right",
   ): DiffSelectionDraft | null {
-    const rawSlice: DiffLineEntry[] = [];
+    const rawSlice: DisplayDiffLine[] = [];
     for (let i = lo; i <= hi; i += 1) {
       const l = hunkLines[i];
       if (l) rawSlice.push(l);
@@ -3140,7 +3173,7 @@ export function DiffViewer(p: DocumentProps) {
     const picked: Array<{
       num: number | null;
       text: string;
-      line: DiffLineEntry;
+      line: DisplayDiffLine;
       idx: number;
     }> = [];
     for (let i = lo; i <= hi; i += 1) {
@@ -3148,7 +3181,7 @@ export function DiffViewer(p: DocumentProps) {
       if (!l || !lineBelongsToSide(l, effectiveSide)) continue;
       picked.push({
         num: lineNumForSide(l, effectiveSide),
-        text: l.text,
+        text: lineTextForSide(l, effectiveSide),
         line: l,
         idx: i,
       });
@@ -3175,7 +3208,7 @@ export function DiffViewer(p: DocumentProps) {
     for (let i = first.idx - 1; i >= 0; i -= 1) {
       const cand = hunkLines[i];
       if (cand && lineBelongsToSide(cand, effectiveSide)) {
-        beforeText = cand.text;
+        beforeText = lineTextForSide(cand, effectiveSide);
         break;
       }
     }
@@ -3183,7 +3216,7 @@ export function DiffViewer(p: DocumentProps) {
     for (let i = last.idx + 1; i < hunkLines.length; i += 1) {
       const cand = hunkLines[i];
       if (cand && lineBelongsToSide(cand, effectiveSide)) {
-        afterText = cand.text;
+        afterText = lineTextForSide(cand, effectiveSide);
         break;
       }
     }
@@ -3208,7 +3241,7 @@ export function DiffViewer(p: DocumentProps) {
     blockId: string,
     revLabel: string,
     side: "old" | "new" | "ctx",
-    hunkLines: DiffLineEntry[],
+    hunkLines: DisplayDiffLine[],
     idx: number,
     splitCol?: "left" | "right",
   ) {
@@ -3503,10 +3536,17 @@ export function DiffViewer(p: DocumentProps) {
       line != null &&
       lineIdx >= 0 &&
       isLineInActiveRange(filePath, blockId, lineIdx, lineNum, side, col);
-    const lineMatches = () =>
-      line != null && lineIdx >= 0
-        ? findMatchesByBlockLine().get(`${blockId}\0${lineIdx}`)
-        : undefined;
+    const lineMatches = () => {
+      if (line == null || lineIdx < 0) return undefined;
+      if (
+        col === "left" &&
+        line.oldText !== undefined &&
+        line.oldText !== line.text
+      ) {
+        return undefined;
+      }
+      return findMatchesByBlockLine().get(`${blockId}\0${lineIdx}`);
+    };
     return (
       <div
         class={`diff-split-cell ${col} ${cls}`}
@@ -3585,7 +3625,9 @@ export function DiffViewer(p: DocumentProps) {
               <span class="diff-text">
                 {renderHighlightedLine(
                   spans,
-                  ln().text,
+                  col === "left" && ln().oldText !== undefined
+                    ? ln().oldText!
+                    : ln().text,
                   showWhitespace(),
                   lineMatches(),
                   findIdx(),
@@ -3624,6 +3666,31 @@ export function DiffViewer(p: DocumentProps) {
         }
         return syn.map((s) => ({ text: s.text, cls: s.cls }));
       });
+    });
+
+    const highlightedOld = createMemo(() => {
+      langVersion();
+      const list = lines();
+      const oldIndices: number[] = [];
+      const oldTexts: string[] = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const ot = list[i]!.oldText;
+        if (ot !== undefined) {
+          oldIndices.push(i);
+          oldTexts.push(ot);
+        }
+      }
+      if (oldIndices.length === 0) return null;
+      const lang = getCachedDiffLanguage(filePath);
+      const syntax = highlightLines(oldTexts, lang);
+      const map = new Map<number, RenderedSpan[]>();
+      for (let j = 0; j < oldIndices.length; j += 1) {
+        map.set(
+          oldIndices[j]!,
+          (syntax[j] ?? []).map((s) => ({ text: s.text, cls: s.cls })),
+        );
+      }
+      return map;
     });
 
     const unifiedRows = createMemo(() =>
@@ -3876,8 +3943,14 @@ export function DiffViewer(p: DocumentProps) {
                   }
                   return null;
                 };
-                const leftSpans = () =>
-                  row.leftIdx >= 0 ? (highlighted()[row.leftIdx] ?? []) : [];
+                const leftSpans = () => {
+                  if (row.leftIdx < 0) return [];
+                  const oldMap = highlightedOld();
+                  if (oldMap && row.left?.oldText !== undefined) {
+                    return oldMap.get(row.leftIdx) ?? [];
+                  }
+                  return highlighted()[row.leftIdx] ?? [];
+                };
                 const rightSpans = () =>
                   row.rightIdx >= 0 ? (highlighted()[row.rightIdx] ?? []) : [];
                 return (
@@ -4821,6 +4894,7 @@ export function DiffViewer(p: DocumentProps) {
                 value={findQuery()}
                 onInput={(e) => setFindQuery(e.currentTarget.value)}
                 onKeyDown={(e) => {
+                  if (isImeEvent(e)) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     stepFind(e.shiftKey ? -1 : 1);

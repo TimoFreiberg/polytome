@@ -1177,6 +1177,7 @@ export type BridgeRequest =
   | {
       type: "sync_menu_accelerators";
       accelerators: Record<string, string>;
+      generation?: number;
     };
 
 export type BridgeEvent =

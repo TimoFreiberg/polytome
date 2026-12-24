@@ -8,6 +8,7 @@ import { fsTarget } from "./FileTree";
 import { decorateFencedCodeBlocks } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import { openExternalUrl } from "./transport";
+import { isImeEvent } from "./keys";
 
 export type MarkdownViewProps = {
   content: string;
@@ -344,7 +345,7 @@ export function MarkdownView(p: MarkdownViewProps) {
     const scopeRoot = () => wrapEl?.closest("[data-file-viewer]") ?? wrapEl;
 
     const onWindowKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented || p.active === false) return;
+      if (isImeEvent(e) || e.defaultPrevented || p.active === false) return;
       const root = scopeRoot();
       if (!root) return;
       const target = e.target as Node | null;
@@ -356,19 +357,6 @@ export function MarkdownView(p: MarkdownViewProps) {
         !activeEl ||
         activeEl === document.body ||
         activeEl === document.documentElement;
-
-      if (
-        inScope &&
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        e.code === "KeyF"
-      ) {
-        e.preventDefault();
-        e.stopPropagation();
-        openFindBar();
-        return;
-      }
 
       if (
         findOpen() &&
@@ -601,6 +589,7 @@ export function MarkdownView(p: MarkdownViewProps) {
             value={findQuery()}
             onInput={(e) => setFindQuery(e.currentTarget.value)}
             onKeyDown={(e) => {
+              if (isImeEvent(e)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
                 stepFind(e.shiftKey ? -1 : 1);

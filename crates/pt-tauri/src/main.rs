@@ -9,7 +9,7 @@ use pt_core::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{OnceLock, Weak};
 use std::sync::{Arc, Mutex};
@@ -448,6 +448,7 @@ fn format_tauri_accelerator(chord: &str) -> Option<String> {
     Some(out)
 }
 
+#[cfg(target_os = "macos")]
 fn find_menu_item_in_submenu<R: tauri::Runtime>(
     submenu: &Submenu<R>,
     id: &str,
@@ -467,6 +468,7 @@ fn find_menu_item_in_submenu<R: tauri::Runtime>(
     None
 }
 
+#[cfg(target_os = "macos")]
 fn find_menu_item<R: tauri::Runtime>(menu: &Menu<R>, id: &str) -> Option<MenuItem<R>> {
     let items = menu.items().ok()?;
     for item in items {
@@ -483,6 +485,57 @@ fn find_menu_item<R: tauri::Runtime>(menu: &Menu<R>, id: &str) -> Option<MenuIte
     None
 }
 
+struct MenuAcceleratorSyncGate {
+    last_applied_gen: AtomicU64,
+}
+
+impl MenuAcceleratorSyncGate {
+    fn new() -> Self {
+        Self {
+            last_applied_gen: AtomicU64::new(0),
+        }
+    }
+
+    fn try_claim(&self, generation: u64) -> bool {
+        let mut current = self.last_applied_gen.load(Ordering::Acquire);
+        loop {
+            if generation < current {
+                return false;
+            }
+            match self.last_applied_gen.compare_exchange_weak(
+                current,
+                generation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+fn should_sync_native_menu_accelerators_for_os(target_os: &str) -> bool {
+    target_os == "macos"
+}
+
+fn apply_menu_accelerator_snapshot(
+    gate: &MenuAcceleratorSyncGate,
+    target_os: &str,
+    generation: u64,
+    apply: impl FnOnce(),
+) -> bool {
+    if !should_sync_native_menu_accelerators_for_os(target_os) {
+        return false;
+    }
+    if !gate.try_claim(generation) {
+        return false;
+    }
+    apply();
+    true
+}
+
+#[cfg(target_os = "macos")]
 fn sync_menu_accelerators_on_menu<R: tauri::Runtime>(
     menu: &Menu<R>,
     accelerators: &BTreeMap<String, String>,
@@ -1132,16 +1185,27 @@ fn main() {
                     }
                 }));
             }
+            #[cfg(target_os = "macos")]
             {
                 let menu_handle = app.handle().clone();
-                options.on_sync_menu_accelerators = Some(Arc::new(move |accelerators| {
-                    let handle = menu_handle.clone();
-                    let _ = menu_handle.run_on_main_thread(move || {
-                        if let Some(menu) = handle.menu() {
-                            sync_menu_accelerators_on_menu(&menu, &accelerators);
-                        }
-                    });
-                }));
+                let accel_gate = Arc::new(MenuAcceleratorSyncGate::new());
+                options.on_sync_menu_accelerators =
+                    Some(Arc::new(move |generation, accelerators| {
+                        let handle = menu_handle.clone();
+                        let gate = Arc::clone(&accel_gate);
+                        let _ = menu_handle.run_on_main_thread(move || {
+                            apply_menu_accelerator_snapshot(
+                                &gate,
+                                std::env::consts::OS,
+                                generation,
+                                || {
+                                    if let Some(menu) = handle.menu() {
+                                        sync_menu_accelerators_on_menu(&menu, &accelerators);
+                                    }
+                                },
+                            );
+                        });
+                    }));
             }
             #[cfg(target_os = "macos")]
             let core_slot: Arc<OnceLock<Weak<Core>>> = Arc::new(OnceLock::new());
@@ -1751,13 +1815,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("create tempdir");
 
-        let received: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let received: Arc<Mutex<Vec<(u64, BTreeMap<String, String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let rec_cb = Arc::clone(&received);
         let options = pt_core::CoreOptions {
             state_dir_override: Some(tmp.join("state")),
             polytoken_data_dir_override: Some(tmp.join("data")),
-            on_sync_menu_accelerators: Some(Arc::new(move |acc| {
-                rec_cb.lock().expect("lock").push(acc);
+            on_sync_menu_accelerators: Some(Arc::new(move |generation, acc| {
+                rec_cb.lock().expect("lock").push((generation, acc));
             })),
             ..Default::default()
         };
@@ -1784,17 +1849,101 @@ mod tests {
             .await;
         assert_eq!(res2["ok"], serde_json::json!(true));
 
+        // Stale explicit generation must be dropped before reaching the native handler.
+        let res3 = core
+            .rpc(serde_json::json!({
+                "type": "sync_menu_accelerators",
+                "generation": 1,
+                "accelerators": {
+                    "find": "Meta+KeyF"
+                }
+            }))
+            .await;
+        assert_eq!(res3["ok"], serde_json::json!(true));
+
         let log = received.lock().expect("lock");
         assert_eq!(log.len(), 2);
-        assert_eq!(log[0].get("find").map(String::as_str), Some("Meta+KeyF"));
-        assert_eq!(log[0].get("newTab").map(String::as_str), Some("Meta+KeyT"));
+        assert_eq!(log[0].0, 1);
+        assert_eq!(log[0].1.get("find").map(String::as_str), Some("Meta+KeyF"));
+        assert_eq!(log[0].1.get("newTab").map(String::as_str), Some("Meta+KeyT"));
         assert_eq!(
-            log[0].get("toggleDrawer").map(String::as_str),
+            log[0].1.get("toggleDrawer").map(String::as_str),
             Some("Meta+Shift+KeyB")
         );
-        assert!(log[1].is_empty(), "recording mode must clear all accelerators");
+        assert_eq!(log[1].0, 2);
+        assert!(log[1].1.is_empty(), "recording mode must clear all accelerators");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn menu_accelerator_sync_gate_rejects_out_of_order_generations() {
+        let gate = super::MenuAcceleratorSyncGate::new();
+        let mut applied: Vec<u64> = Vec::new();
+
+        // Newer snapshot (e.g. clearing while recording) finishes on main thread first.
+        assert!(super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            2,
+            || applied.push(2),
+        ));
+        // Older snapshot arrives late and must be rejected so it cannot restore shortcuts.
+        assert!(!super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            1,
+            || applied.push(1),
+        ));
+        // Subsequent newer snapshot is accepted.
+        assert!(super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            3,
+            || applied.push(3),
+        ));
+        // Stale snapshot again rejected.
+        assert!(!super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            2,
+            || applied.push(2),
+        ));
+
+        assert_eq!(applied, vec![2, 3]);
+    }
+
+    #[test]
+    fn menu_accelerator_sync_is_restricted_to_macos() {
+        let gate = super::MenuAcceleratorSyncGate::new();
+        let mut applied = 0usize;
+
+        assert!(!super::should_sync_native_menu_accelerators_for_os("linux"));
+        assert!(!super::should_sync_native_menu_accelerators_for_os("windows"));
+        assert!(super::should_sync_native_menu_accelerators_for_os("macos"));
+
+        assert!(!super::apply_menu_accelerator_snapshot(
+            &gate,
+            "linux",
+            1,
+            || applied += 1,
+        ));
+        assert!(!super::apply_menu_accelerator_snapshot(
+            &gate,
+            "windows",
+            2,
+            || applied += 1,
+        ));
+        assert_eq!(applied, 0);
+
+        // Non-macOS rejections must not advance the gate.
+        assert!(super::apply_menu_accelerator_snapshot(
+            &gate,
+            "macos",
+            1,
+            || applied += 1,
+        ));
+        assert_eq!(applied, 1);
     }
 
     #[test]
