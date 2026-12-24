@@ -1204,6 +1204,7 @@ pub struct SessionReducer {
     last_cached_tokens: Option<u64>,
     live_turn_in_flight: bool,
     last_error: Option<String>,
+    last_history_delta_error: Option<String>,
     slots: Vec<TranscriptSlot>,
     turns: HashMap<String, TurnTracker>,
     markers: HashMap<String, LifecycleMarkerItem>,
@@ -1221,6 +1222,7 @@ pub struct SessionReducer {
     evidence_revision: u64,
     pending_evidence_calls: HashMap<(Option<String>, String), PendingEvidenceCall>,
     projected_tool_meta: HashMap<(u64, String), ProjectedToolResultMeta>,
+    projected_history_cursor: u64,
     tracked_cwd: String,
     cwd_stack: Vec<String>,
     subagent_cwds: HashMap<String, Vec<String>>,
@@ -2276,6 +2278,7 @@ impl SessionReducer {
             last_cached_tokens: None,
             live_turn_in_flight: false,
             last_error: None,
+            last_history_delta_error: None,
             slots: Vec::new(),
             turns: HashMap::new(),
             markers: HashMap::new(),
@@ -2293,6 +2296,7 @@ impl SessionReducer {
             evidence_revision: 0,
             pending_evidence_calls: HashMap::new(),
             projected_tool_meta: HashMap::new(),
+            projected_history_cursor: 0,
             tracked_cwd: initial_cwd,
             cwd_stack,
             subagent_cwds: HashMap::new(),
@@ -2362,6 +2366,62 @@ impl SessionReducer {
         meta: HashMap<(u64, String), ProjectedToolResultMeta>,
     ) {
         self.projected_tool_meta.extend(meta);
+    }
+
+    pub fn projected_history_cursor(&self) -> u64 {
+        self.projected_history_cursor
+    }
+
+    pub fn set_projected_history_cursor(&mut self, cursor: u64) {
+        self.projected_history_cursor = cursor;
+    }
+
+    pub fn replace_projected_tool_meta(
+        &mut self,
+        meta: HashMap<(u64, String), ProjectedToolResultMeta>,
+        cursor: u64,
+    ) {
+        self.projected_tool_meta = meta;
+        self.projected_history_cursor = cursor;
+    }
+
+    pub fn invalidate_projected_history_cursor(&mut self) {
+        self.projected_history_cursor = 0;
+        self.projected_tool_meta.clear();
+    }
+
+    pub fn last_history_delta_error(&self) -> Option<&str> {
+        self.last_history_delta_error.as_deref()
+    }
+
+    pub fn note_history_delta_error(&mut self, error: &crate::error::ClientError) {
+        let message = error.to_string();
+        self.last_history_delta_error = Some(message.clone());
+        self.last_error = Some(format!("history delta fetch failed: {message}"));
+        self.pending_resync = Some((
+            "history_delta_failed".to_string(),
+            SnapshotReplaceReason::Resync,
+        ));
+    }
+
+    pub fn record_history_delta_error(
+        &mut self,
+        error: &crate::error::ClientError,
+    ) -> Vec<BridgeEvent> {
+        self.note_history_delta_error(error);
+        let message = error.to_string();
+        let mut events = Vec::new();
+        if matches!(error, crate::error::ClientError::Decode(_)) {
+            let diagnostic = UnknownWireDiagnostic::decode_error(
+                WireStreamKind::History,
+                Some("history_delta".to_string()),
+                None,
+                serde_json::json!({ "error": message }).to_string(),
+            );
+            events.extend(self.record_unknown_diagnostics(&[diagnostic]));
+        }
+        events.extend(self.header_updated_event());
+        events
     }
 
     pub fn surviving_turns(&self) -> Vec<(u64, Option<String>)> {
@@ -3297,6 +3357,7 @@ impl SessionReducer {
         self.subagent_cwds.clear();
         self.subagent_parent_turns.clear();
         self.projected_tool_meta = projected_tool_meta;
+        self.projected_history_cursor = 0;
         let initial_replay_cwd = state_value
             .project_cwd
             .as_deref()
@@ -3985,6 +4046,7 @@ impl SessionReducer {
         match &record.record {
             SyncRecordKindV1::EpochStarted(body) => {
                 if !self.daemon_epoch.is_empty() && body.epoch != self.daemon_epoch {
+                    self.invalidate_projected_history_cursor();
                     self.pending_resync =
                         Some(("epoch_started".to_string(), SnapshotReplaceReason::Resync));
                 }
@@ -4061,6 +4123,7 @@ impl SessionReducer {
             }
             SyncRecordKindV1::HistoryAppended(_) => {}
             SyncRecordKindV1::HistoryRewritten(body) => {
+                self.invalidate_projected_history_cursor();
                 let reason = if body.reason == "rewind" {
                     SnapshotReplaceReason::Rewind
                 } else {

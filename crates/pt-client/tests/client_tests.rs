@@ -2414,3 +2414,674 @@ async fn baseline_history_truncation_surfaces_explicit_notice_and_preserves_orde
     complete_sub.shutdown().await;
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn incremental_history_delta_stages_pages_and_recovers_after_page_2_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("sess-delta-stage")
+            .with_seeded_turn("turn-1 prompt", ScriptedTurn::new().with_prose("turn-1 answer")),
+    )
+    .await
+    .expect("starts sim");
+
+    let sim_addr = handle
+        .base_url()
+        .strip_prefix("http://")
+        .expect("http url")
+        .to_string();
+    let sim_base = handle.base_url().to_string();
+    let sim_token = handle.token().to_string();
+
+    // Proxy in front of pt-sim that splits incremental `GET /history?checkpoint=fresh&offset=N`
+    // (for N > 0) into 2 pages and injects a 500 error on page 2 when `fail_page_2` is armed.
+    let fail_page_2 = Arc::new(AtomicBool::new(true));
+    let staged_tail: Arc<std::sync::Mutex<Option<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+    let fail_flag = fail_page_2.clone();
+    let tail_store = staged_tail.clone();
+    let proxy_task = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        loop {
+            let Ok((mut client_stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sim_addr = sim_addr.clone();
+            let sim_base = sim_base.clone();
+            let sim_token = sim_token.clone();
+            let fail_flag = fail_flag.clone();
+            let tail_store = tail_store.clone();
+            let http = http.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match client_stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let request_line = req_text.lines().next().unwrap_or("");
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+
+                // Intercept incremental history fetches (offset > 0) and page-2 continuations.
+                if method == "GET" && target.starts_with("/history?") && target.contains("checkpoint=") {
+                    if target.contains("checkpoint=injected-page-2") {
+                        if fail_flag.swap(false, Ordering::SeqCst) {
+                            let body = r#"{"code":"internal_error","message":"injected page 2 failure"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = client_stream.write_all(resp.as_bytes()).await;
+                            let _ = client_stream.shutdown().await;
+                            return;
+                        }
+                        let page2 = tail_store
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| json!({"items": [], "total_items": 0, "next_page": null}));
+                        let body = serde_json::to_string(&page2).unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = client_stream.write_all(resp.as_bytes()).await;
+                        let _ = client_stream.shutdown().await;
+                        return;
+                    }
+
+                    if target.contains("offset=") && !target.contains("offset=0") {
+                        let upstream_url = format!("{sim_base}{target}");
+                        if let Ok(upstream_resp) = http
+                            .get(upstream_url)
+                            .bearer_auth(&sim_token)
+                            .send()
+                            .await
+                        {
+                            if let Ok(mut page) = upstream_resp.json::<serde_json::Value>().await {
+                                if let Some(items) = page.get("items").and_then(|v| v.as_array()).cloned() {
+                                    if items.len() >= 2 {
+                                        let first = items[..1].to_vec();
+                                        let rest = items[1..].to_vec();
+                                        let mut page2 = page.clone();
+                                        page2["items"] = serde_json::Value::Array(rest);
+                                        page2["next_page"] = serde_json::Value::Null;
+                                        *tail_store.lock().unwrap() = Some(page2);
+
+                                        page["items"] = serde_json::Value::Array(first);
+                                        page["next_page"] = json!("injected-page-2");
+                                    }
+                                }
+                                let body = serde_json::to_string(&page).unwrap();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = client_stream.write_all(resp.as_bytes()).await;
+                                let _ = client_stream.shutdown().await;
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                // Transparent TCP forward for SSE (/events); for finite HTTP requests
+                // forward via reqwest with `Connection: close` so keep-alive pooling
+                // never bypasses proxy interception on subsequent requests.
+                if target.starts_with("/events") {
+                    if let Ok(mut upstream) = TcpStream::connect(&sim_addr).await {
+                        if upstream.write_all(&buf[..n]).await.is_ok() {
+                            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream)
+                                .await;
+                        }
+                    }
+                    return;
+                }
+                let upstream_url = format!("{sim_base}{target}");
+                let req_method = reqwest::Method::from_bytes(method.as_bytes())
+                    .unwrap_or(reqwest::Method::GET);
+                if let Ok(upstream_resp) = http
+                    .request(req_method, upstream_url)
+                    .bearer_auth(&sim_token)
+                    .send()
+                    .await
+                {
+                    let status = upstream_resp.status();
+                    let content_type = upstream_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_string();
+                    let body = upstream_resp.bytes().await.unwrap_or_default();
+                    let header = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("OK"),
+                        content_type,
+                        body.len(),
+                    );
+                    let _ = client_stream.write_all(header.as_bytes()).await;
+                    let _ = client_stream.write_all(&body).await;
+                    let _ = client_stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let client = Arc::new(DaemonClient::new(
+        proxy_url.clone(),
+        ZeroizingToken::new(handle.token()),
+    ));
+
+    // Part A: Direct SessionSubscriber::fetch_history_delta stages page 1 and does not
+    // advance history_seen / known_history_count when page 2 fails.
+    let subscriber = SessionSubscriber::new(client.clone(), metadata_for(&handle));
+    subscriber
+        .load_baseline(SnapshotReplaceReason::Initial)
+        .await
+        .expect("initial baseline");
+    assert_eq!(subscriber.known_history_count(), 2);
+
+    handle.controller().run_scripted_turn(
+        ScriptedTurn::new()
+            .with_user_prompt("turn-2 prompt")
+            .with_prose("turn-2 answer"),
+    );
+
+    let err = subscriber
+        .fetch_history_delta()
+        .await
+        .expect_err("page 2 failure must propagate");
+    assert!(
+        matches!(err, ClientError::Http { status: 500, .. }),
+        "expected HTTP 500 error, got: {err:?}"
+    );
+    assert_eq!(
+        subscriber.known_history_count(),
+        2,
+        "page 1 must not mutate reducer history count when page 2 fails"
+    );
+    assert!(
+        subscriber
+            .last_history_delta_error()
+            .as_deref()
+            .is_some_and(|msg| msg.contains("injected page 2 failure")),
+        "inspectable diagnostic must be retained"
+    );
+    assert!(
+        matches!(
+            subscriber.take_resync_request(),
+            Some((_, SnapshotReplaceReason::Resync))
+        ),
+        "failed incremental fetch must schedule resync"
+    );
+
+    // Retry now succeeds and delivers BOTH page 1 and page 2 together.
+    let events = subscriber
+        .fetch_history_delta()
+        .await
+        .expect("retry after page 2 recovery should succeed");
+    assert!(!events.is_empty());
+    assert_eq!(subscriber.known_history_count(), 5);
+    let snap = subscriber.snapshot();
+    let texts: Vec<String> = snap
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => Some(format!(
+                "{} | {}",
+                t.user_prompt.as_ref().map(|p| p.text.as_str()).unwrap_or(""),
+                t.final_answer_markdown.as_deref().unwrap_or("")
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("turn-2 prompt") && t.contains("turn-2 answer")),
+        "both page 1 (user prompt) and page 2 (assistant answer) must be present: {texts:?}"
+    );
+
+    // Part B: Background subscription recovers via resync when page 2 fails on HistoryAppended.
+    fail_page_2.store(true, Ordering::SeqCst);
+    let mut sub = start_subscription(
+        client,
+        metadata_for(&handle),
+        SessionSubscriberConfig {
+            reconnect_delay_ms: 20,
+            ..SessionSubscriberConfig::default()
+        },
+    )
+    .await
+    .expect("start subscription");
+    let _ = sub.drain_events();
+
+    handle.controller().run_scripted_turn(
+        ScriptedTurn::new()
+            .with_user_prompt("turn-3 prompt")
+            .with_prose("turn-3 answer"),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_resync = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(200), sub.next_event()).await {
+            if matches!(
+                event,
+                BridgeEvent::SessionSnapshotReplaced {
+                    reason: SnapshotReplaceReason::Resync,
+                    ..
+                }
+            ) {
+                saw_resync = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_resync,
+        "subscription must recover via Resync when incremental history page 2 fails"
+    );
+    assert!(
+        sub.last_history_delta_error()
+            .as_deref()
+            .is_some_and(|msg| msg.contains("injected page 2 failure")),
+        "subscription must retain inspectable diagnostic across resync"
+    );
+    let recovered = sub.snapshot();
+    let recovered_texts: Vec<String> = recovered
+        .transcript
+        .iter()
+        .filter_map(|item| match item {
+            TranscriptItem::Turn(t) => Some(format!(
+                "{} | {}",
+                t.user_prompt.as_ref().map(|p| p.text.as_str()).unwrap_or(""),
+                t.final_answer_markdown.as_deref().unwrap_or("")
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        recovered_texts
+            .iter()
+            .any(|t| t.contains("turn-3 prompt") && t.contains("turn-3 answer")),
+        "resync recovery must deliver all items including page 1 and page 2: {recovered_texts:?}"
+    );
+
+    sub.shutdown().await;
+    proxy_task.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn stalled_http_responses_and_sse_connect_time_out_cleanly() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Server that accepts connections and stalls before sending headers.
+    let stall_headers_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let stall_headers_addr = stall_headers_listener.local_addr().unwrap();
+    let t1 = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = stall_headers_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+
+    // 2. Server that sends 200 OK headers immediately, then stalls mid-body.
+    let stall_body_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let stall_body_addr = stall_body_listener.local_addr().unwrap();
+    let t2 = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = stall_body_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"partial\":")
+                    .await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+
+    // 3. SSE server that sends headers immediately, then stays idle longer than
+    // `stream_connect_timeout` before emitting a frame.
+    let slow_sse_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let slow_sse_addr = slow_sse_listener.local_addr().unwrap();
+    let t3 = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = slow_sse_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n")
+                    .await;
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                let frame = "data: {\"seq\":1,\"emitted_at\":\"2026-01-01T00:00:00Z\",\"session_id\":\"sess-1\",\"event\":{\"type\":\"session_state_changed\",\"domains\":[\"state\"]}}\n\n";
+                let _ = stream.write_all(frame.as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    let headers_client = DaemonClient::new(
+        format!("http://{stall_headers_addr}"),
+        ZeroizingToken::new("tok".to_string()),
+    )
+    .with_request_timeout(Duration::from_millis(80))
+    .with_stream_connect_timeout(Duration::from_millis(80));
+
+    let started = Instant::now();
+    let err = headers_client
+        .get_health()
+        .await
+        .expect_err("stalled headers must time out");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        matches!(err, ClientError::Transport(ref msg) if msg.contains("timed out")),
+        "expected timeout transport error, got: {err:?}"
+    );
+
+    let sse_started = Instant::now();
+    let sse_err = match headers_client.open_daemon_event_stream().await {
+        Ok(_) => panic!("stalled SSE headers must time out"),
+        Err(err) => err,
+    };
+    assert!(sse_started.elapsed() < Duration::from_secs(2));
+    assert!(
+        matches!(sse_err, ClientError::Transport(ref msg) if msg.contains("timed out")),
+        "expected SSE timeout transport error, got: {sse_err:?}"
+    );
+
+    let body_client = DaemonClient::new(
+        format!("http://{stall_body_addr}"),
+        ZeroizingToken::new("tok".to_string()),
+    )
+    .with_request_timeout(Duration::from_millis(80));
+
+    let body_started = Instant::now();
+    let body_err = body_client
+        .get_health()
+        .await
+        .expect_err("stalled HTTP body must time out");
+    assert!(body_started.elapsed() < Duration::from_secs(2));
+    assert!(
+        matches!(body_err, ClientError::Transport(ref msg) if msg.contains("timed out")),
+        "expected body timeout transport error, got: {body_err:?}"
+    );
+
+    // Long-lived SSE body reads must NOT be killed by `stream_connect_timeout`.
+    let slow_sse_client = DaemonClient::new(
+        format!("http://{slow_sse_addr}"),
+        ZeroizingToken::new("tok".to_string()),
+    )
+    .with_request_timeout(Duration::from_millis(80))
+    .with_stream_connect_timeout(Duration::from_millis(80));
+
+    let mut sse = slow_sse_client
+        .open_daemon_event_stream()
+        .await
+        .expect("SSE headers arrive immediately");
+    let frame = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .expect("delayed SSE frame should arrive")
+        .expect("SSE frame should decode")
+        .expect("SSE stream should yield frame");
+    assert!(matches!(frame, pt_client::WireFrame::Decoded(_)));
+
+    t1.abort();
+    t2.abort();
+    t3.abort();
+}
+
+#[tokio::test]
+async fn incremental_projected_history_cursor_avoids_refetching_from_offset_zero() {
+    use pt_sim::{ScriptedDiffPreview, ScriptedDiffPreviewLine};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let preview_a = ScriptedDiffPreview::new("Write a.rs", "a.rs")
+        .with_lines(vec![ScriptedDiffPreviewLine::Added("fn a() {}".to_string())]);
+    let handle = SimDaemon::start(
+        SimConfig::default()
+            .with_session_id("sess-proj-cursor")
+            .with_seeded_turn(
+                "create a.rs",
+                ScriptedTurn::new()
+                    .with_tool_call(ScriptedToolCall::file_write(
+                        "a.rs",
+                        "fn a() {}",
+                        "/tmp/pt-client-test-project/a.rs",
+                        preview_a,
+                    ))
+                    .with_final_prose("Created a.rs"),
+            ),
+    )
+    .await
+    .expect("starts sim");
+
+    let sim_addr = handle
+        .base_url()
+        .strip_prefix("http://")
+        .expect("http url")
+        .to_string();
+    let sim_base = handle.base_url().to_string();
+    let sim_token = handle.token().to_string();
+    let recorded_projected_offsets: Arc<std::sync::Mutex<Vec<u64>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+    let offsets_log = recorded_projected_offsets.clone();
+    let proxy_task = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        loop {
+            let Ok((mut client_stream, _)) = listener.accept().await else {
+                break;
+            };
+            let sim_addr = sim_addr.clone();
+            let sim_base = sim_base.clone();
+            let sim_token = sim_token.clone();
+            let offsets_log = offsets_log.clone();
+            let http = http.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match client_stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let mut parts = req_text.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+                // Record projected-history requests (`GET /history` WITHOUT `checkpoint=`).
+                if target.starts_with("/history") && !target.contains("checkpoint=") {
+                    let offset = target
+                        .split('?')
+                        .nth(1)
+                        .and_then(|q| {
+                            q.split('&').find_map(|pair| {
+                                pair.strip_prefix("offset=")
+                                    .and_then(|v| v.parse::<u64>().ok())
+                            })
+                        })
+                        .unwrap_or(0);
+                    offsets_log.lock().unwrap().push(offset);
+                }
+                if target.starts_with("/events") {
+                    if let Ok(mut upstream) = TcpStream::connect(&sim_addr).await {
+                        if upstream.write_all(&buf[..n]).await.is_ok() {
+                            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream)
+                                .await;
+                        }
+                    }
+                    return;
+                }
+                let upstream_url = format!("{sim_base}{target}");
+                let req_method = reqwest::Method::from_bytes(method.as_bytes())
+                    .unwrap_or(reqwest::Method::GET);
+                if let Ok(upstream_resp) = http
+                    .request(req_method, upstream_url)
+                    .bearer_auth(&sim_token)
+                    .send()
+                    .await
+                {
+                    let status = upstream_resp.status();
+                    let content_type = upstream_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_string();
+                    let body = upstream_resp.bytes().await.unwrap_or_default();
+                    let header = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("OK"),
+                        content_type,
+                        body.len(),
+                    );
+                    let _ = client_stream.write_all(header.as_bytes()).await;
+                    let _ = client_stream.write_all(&body).await;
+                    let _ = client_stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let client = Arc::new(DaemonClient::new(
+        format!("http://{proxy_addr}"),
+        ZeroizingToken::new(handle.token()),
+    ));
+    let subscriber = SessionSubscriber::new(client, metadata_for(&handle));
+
+    // 1. Baseline fetches projected history from offset 0 and advances the cursor.
+    subscriber
+        .load_baseline(SnapshotReplaceReason::Initial)
+        .await
+        .expect("baseline");
+    let cursor_after_baseline = subscriber.projected_history_cursor();
+    assert!(
+        cursor_after_baseline > 0,
+        "baseline with tool result must advance projected_history_cursor"
+    );
+    assert_eq!(
+        *recorded_projected_offsets.lock().unwrap(),
+        vec![0],
+        "baseline should fetch projected history starting at offset 0"
+    );
+
+    // 2. Subsequent incremental tool result must fetch from `cursor_after_baseline`, NOT 0.
+    recorded_projected_offsets.lock().unwrap().clear();
+    let preview_b = ScriptedDiffPreview::new("Write b.rs", "b.rs")
+        .with_lines(vec![ScriptedDiffPreviewLine::Added("fn b() {}".to_string())]);
+    handle.controller().run_scripted_turn(
+        ScriptedTurn::new()
+            .with_user_prompt("create b.rs")
+            .with_tool_call(ScriptedToolCall::file_write(
+                "b.rs",
+                "fn b() {}",
+                "/tmp/pt-client-test-project/b.rs",
+                preview_b,
+            ))
+            .with_final_prose("Created b.rs"),
+    );
+    subscriber
+        .fetch_history_delta()
+        .await
+        .expect("incremental delta 1");
+    let offsets_delta_1 = recorded_projected_offsets.lock().unwrap().clone();
+    assert_eq!(
+        offsets_delta_1,
+        vec![cursor_after_baseline],
+        "incremental tool result must fetch projected history from saved cursor, not 0"
+    );
+    let cursor_after_delta_1 = subscriber.projected_history_cursor();
+    assert!(cursor_after_delta_1 > cursor_after_baseline);
+
+    // Verify projected diff_preview metadata was applied to turn 2's evidence entry.
+    let has_b_diff_preview = subscriber.evidence().iter().any(|entry| {
+        entry
+            .diff_preview
+            .as_ref()
+            .is_some_and(|dp| dp.summary == "Write b.rs")
+    });
+    assert!(
+        has_b_diff_preview,
+        "incremental projected tool metadata must still populate evidence diff_preview"
+    );
+
+    // 3. Another incremental tool result advances from `cursor_after_delta_1`, NOT 0.
+    recorded_projected_offsets.lock().unwrap().clear();
+    let preview_c = ScriptedDiffPreview::new("Write c.rs", "c.rs")
+        .with_lines(vec![ScriptedDiffPreviewLine::Added("fn c() {}".to_string())]);
+    handle.controller().run_scripted_turn(
+        ScriptedTurn::new()
+            .with_user_prompt("create c.rs")
+            .with_tool_call(ScriptedToolCall::file_write(
+                "c.rs",
+                "fn c() {}",
+                "/tmp/pt-client-test-project/c.rs",
+                preview_c,
+            ))
+            .with_final_prose("Created c.rs"),
+    );
+    subscriber
+        .fetch_history_delta()
+        .await
+        .expect("incremental delta 2");
+    assert_eq!(
+        *recorded_projected_offsets.lock().unwrap(),
+        vec![cursor_after_delta_1],
+        "second incremental tool result must fetch from updated cursor, not 0"
+    );
+    assert!(subscriber.projected_history_cursor() > cursor_after_delta_1);
+
+    // 4. Rewind (`HistoryRewritten`) invalidates the cursor back to 0.
+    let _ = subscriber.ingest_sync_record(
+        &pt_wire::SyncRecordV1 {
+            revision: "999".to_string(),
+            emitted_at: "2026-01-01T00:00:00Z".to_string(),
+            lineage: "lin-1".to_string(),
+            record: SyncRecordKindV1::HistoryRewritten(HistoryRewrittenSyncRecord {
+                reason: "rewind".to_string(),
+                unknown_fields: BTreeMap::new(),
+            }),
+            unknown_fields: BTreeMap::new(),
+        },
+        &[],
+    );
+    assert_eq!(
+        subscriber.projected_history_cursor(),
+        0,
+        "rewind must invalidate projected_history_cursor"
+    );
+
+    proxy_task.abort();
+    handle.shutdown().await;
+}

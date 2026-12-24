@@ -23,6 +23,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
@@ -104,6 +105,7 @@ pub struct SimConfig {
     pub history: Vec<PublicHistoryItemV1>,
     pub seeded_turns: Vec<(String, ScriptedTurn)>,
     pub session_starred: bool,
+    pub broadcast_capacity: Option<usize>,
 }
 
 impl SimConfig {
@@ -153,6 +155,11 @@ impl SimConfig {
 
     pub fn with_seeded_turn(mut self, user_prompt: impl Into<String>, turn: ScriptedTurn) -> Self {
         self.seeded_turns.push((user_prompt.into(), turn));
+        self
+    }
+
+    pub fn with_broadcast_capacity(mut self, capacity: usize) -> Self {
+        self.broadcast_capacity = Some(capacity.max(1));
         self
     }
 }
@@ -2425,7 +2432,8 @@ impl SimDaemon {
         }
         new_operation_window_locked(&mut state, 600);
 
-        let (live_tx, _) = broadcast::channel(4096);
+        let broadcast_capacity = config.broadcast_capacity.unwrap_or(4096).max(1);
+        let (live_tx, _) = broadcast::channel(broadcast_capacity);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(SimShared {
             token: token.clone(),
@@ -3518,26 +3526,34 @@ async fn get_events(
                 .into_iter()
                 .map(|frame| Ok::<Bytes, Infallible>(Bytes::from(frame))),
         );
-        let live = BroadcastStream::new(rx).filter_map(|item| async move {
-            match item {
-                Ok(LiveFrame::Sync(value)) => {
-                    Some(Ok::<Bytes, Infallible>(Bytes::from(sse_frame(&value))))
+        let live = BroadcastStream::new(rx)
+            .take_while(|item| {
+                std::future::ready(!matches!(item, Err(BroadcastStreamRecvError::Lagged(_))))
+            })
+            .filter_map(|item| async move {
+                match item {
+                    Ok(LiveFrame::Sync(value)) => {
+                        Some(Ok::<Bytes, Infallible>(Bytes::from(sse_frame(&value))))
+                    }
+                    Ok(LiveFrame::Daemon(_)) | Err(BroadcastStreamRecvError::Lagged(_)) => None,
                 }
-                _ => None,
-            }
-        });
+            });
         return sse_response(initial.chain(live));
     }
 
     let rx = shared.live_tx.subscribe();
-    let live = BroadcastStream::new(rx).filter_map(|item| async move {
-        match item {
-            Ok(LiveFrame::Daemon(value)) => {
-                Some(Ok::<Bytes, Infallible>(Bytes::from(sse_frame(&value))))
+    let live = BroadcastStream::new(rx)
+        .take_while(|item| {
+            std::future::ready(!matches!(item, Err(BroadcastStreamRecvError::Lagged(_))))
+        })
+        .filter_map(|item| async move {
+            match item {
+                Ok(LiveFrame::Daemon(value)) => {
+                    Some(Ok::<Bytes, Infallible>(Bytes::from(sse_frame(&value))))
+                }
+                Ok(LiveFrame::Sync(_)) | Err(BroadcastStreamRecvError::Lagged(_)) => None,
             }
-            _ => None,
-        }
-    });
+        });
     sse_response(live)
 }
 
@@ -7591,5 +7607,75 @@ mod tests {
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_terminates_on_broadcast_lag() {
+        let handle = SimDaemon::start(SimConfig::new().with_broadcast_capacity(4))
+            .await
+            .expect("start sim");
+        let client = reqwest::Client::new();
+
+        // Open both sync (/events?after=0) and daemon (/events) SSE streams and
+        // stall reading their bodies while overflowing the broadcast channel.
+        let mut sync_resp = auth_get(&client, &handle, "/events?after=0")
+            .send()
+            .await
+            .expect("open sync sse");
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+
+        let mut daemon_resp = auth_get(&client, &handle, "/events")
+            .send()
+            .await
+            .expect("open daemon sse");
+        assert_eq!(daemon_resp.status(), StatusCode::OK);
+
+        // Synchronously emit far more than capacity (4) without yielding so both
+        // subscribed receivers deterministically observe BroadcastStreamRecvError::Lagged.
+        for idx in 0..32u64 {
+            handle.controller().emit_sync_record(SyncRecordKindV1::NotificationCountChanged(
+                NotificationCountChangedSyncRecord {
+                    count: idx + 1,
+                    unknown_fields: BTreeMap::new(),
+                },
+            ));
+            handle.controller().emit_daemon_event(DaemonEvent::SessionStateChanged(
+                SessionStateChangedDaemonEvent {
+                    domains: vec![format!("domain-{idx}")],
+                    source_subagent_handle: None,
+                    unknown_fields: BTreeMap::new(),
+                },
+            ));
+        }
+
+        let sync_body = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut body = Vec::new();
+            while let Some(chunk) = sync_resp.chunk().await.expect("read sync sse chunk") {
+                body.extend_from_slice(&chunk);
+            }
+            String::from_utf8_lossy(&body).into_owned()
+        })
+        .await
+        .expect("sync SSE stream must terminate cleanly on broadcast lag");
+        assert!(
+            !sync_body.contains("\"count\":32"),
+            "sync SSE stream must terminate instead of silently skipping records and continuing; got: {sync_body}"
+        );
+
+        let daemon_body = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut body = Vec::new();
+            while let Some(chunk) = daemon_resp.chunk().await.expect("read daemon sse chunk") {
+                body.extend_from_slice(&chunk);
+            }
+            String::from_utf8_lossy(&body).into_owned()
+        })
+        .await
+        .expect("daemon SSE stream must terminate cleanly on broadcast lag");
+        assert!(
+            daemon_body.lines().filter(|line| line.starts_with("data:")).count() < 32,
+            "daemon SSE stream must terminate on lag instead of delivering post-lag events; got: {daemon_body}"
+        );
+
+        handle.shutdown().await;
     }
 }

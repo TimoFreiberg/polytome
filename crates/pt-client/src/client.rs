@@ -50,12 +50,17 @@ struct CorrelationState {
     window: Option<String>,
 }
 
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct DaemonClient {
     base_url: String,
     token: ZeroizingToken,
     http: reqwest::Client,
     correlation: Arc<Mutex<CorrelationState>>,
+    request_timeout: Duration,
+    stream_connect_timeout: Duration,
 }
 
 impl std::fmt::Debug for DaemonClient {
@@ -187,45 +192,91 @@ fn decode_strict_fetched<T: DeserializeOwned + WireStrict>(
     }
 }
 
-fn job_status_string(value: &Value) -> String {
+fn job_status_string_strict(value: &Value) -> Option<String> {
     if let Some(text) = value.as_str() {
-        return text.to_string();
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     value
-        .get("status")
-        .and_then(Value::as_str)
-        .or_else(|| value.get("state").and_then(Value::as_str))
-        .unwrap_or("unknown")
-        .to_string()
+        .as_object()
+        .and_then(|obj| {
+            obj.get("status")
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("state").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
-pub fn job_summary_from_value(value: &Value) -> Option<JobSummary> {
-    let handle = value.get("handle").and_then(Value::as_str)?.to_string();
-    let tool_name = value
+fn job_status_string(value: &Value) -> String {
+    job_status_string_strict(value).unwrap_or_else(|| "unknown".to_string())
+}
+
+fn decode_jobs_envelope(value: Value) -> Result<Vec<Value>, ClientError> {
+    match value {
+        Value::Array(items) => Ok(items),
+        Value::Object(mut map) => match map.remove("jobs") {
+            Some(Value::Array(items)) => Ok(items),
+            Some(_) => Err(ClientError::Decode(
+                "GET /jobs: field 'jobs' must be a JSON array".to_string(),
+            )),
+            None => Err(ClientError::Decode(
+                "GET /jobs: response object is missing required array field 'jobs'".to_string(),
+            )),
+        },
+        _ => Err(ClientError::Decode(
+            "GET /jobs: expected a JSON array or an object with array field 'jobs'".to_string(),
+        )),
+    }
+}
+
+fn decode_job_summary_strict(index: usize, value: &Value) -> Result<JobSummary, ClientError> {
+    let Some(object) = value.as_object() else {
+        return Err(ClientError::Decode(format!(
+            "GET /jobs[{index}]: expected a JSON object"
+        )));
+    };
+    let handle = object
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            ClientError::Decode(format!(
+                "GET /jobs[{index}]: missing or invalid required string field 'handle'"
+            ))
+        })?
+        .to_string();
+    let status = object
+        .get("status")
+        .and_then(job_status_string_strict)
+        .ok_or_else(|| {
+            ClientError::Decode(format!(
+                "GET /jobs[{index}] (handle '{handle}'): missing or invalid required field 'status'"
+            ))
+        })?;
+    let tool_name = object
         .get("tool_name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let job_kind = value
+    let job_kind = object
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or(tool_name)
         .to_string();
-    let status = value
-        .get("status")
-        .map(job_status_string)
-        .unwrap_or_else(|| "unknown".to_string());
-    let command_line = value
+    let command_line = object
         .get("command_line")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let model = value
+    let model = object
         .get("model")
         .and_then(Value::as_str)
         .map(str::to_string);
     let label = command_line
         .clone()
         .or_else(|| {
-            value
+            object
                 .get("label")
                 .and_then(Value::as_str)
                 .map(str::to_string)
@@ -239,24 +290,24 @@ pub fn job_summary_from_value(value: &Value) -> Option<JobSummary> {
                 handle.clone()
             }
         });
-    let parent_handle = value
+    let parent_handle = object
         .get("parent_handle")
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| {
-            value
+            object
                 .get("parent")
                 .and_then(|parent| parent.get("handle"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
         });
-    let started_at = value
+    let started_at = object
         .get("started_at")
-        .or_else(|| value.get("created_at"))
+        .or_else(|| object.get("created_at"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let duration_ms = value.get("duration_ms").and_then(Value::as_u64);
-    Some(JobSummary {
+    let duration_ms = object.get("duration_ms").and_then(Value::as_u64);
+    Ok(JobSummary {
         handle,
         parent_handle,
         job_kind,
@@ -266,6 +317,17 @@ pub fn job_summary_from_value(value: &Value) -> Option<JobSummary> {
         started_at,
         duration_ms,
     })
+}
+
+fn decode_jobs_list(raw: &[Value]) -> Result<Vec<JobSummary>, ClientError> {
+    raw.iter()
+        .enumerate()
+        .map(|(index, item)| decode_job_summary_strict(index, item))
+        .collect()
+}
+
+pub fn job_summary_from_value(value: &Value) -> Option<JobSummary> {
+    decode_job_summary_strict(0, value).ok()
 }
 
 fn project_job_detail(value: &Value, handle: &str) -> JobDetailResponse {
@@ -355,7 +417,27 @@ impl DaemonClient {
             token,
             http: shared_http_client(),
             correlation: Arc::new(Mutex::new(CorrelationState::default())),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            stream_connect_timeout: DEFAULT_STREAM_CONNECT_TIMEOUT,
         }
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    pub fn with_stream_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_connect_timeout = timeout;
+        self
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
+    pub fn stream_connect_timeout(&self) -> Duration {
+        self.stream_connect_timeout
     }
 
     pub fn base_url(&self) -> &str {
@@ -410,7 +492,7 @@ impl DaemonClient {
         let url = format!("{}{}", self.base_url, path);
         let mut request = self
             .http
-            .request(method, url)
+            .request(method.clone(), url)
             .bearer_auth(self.token.expose());
         if !query.is_empty() {
             request = request.query(query);
@@ -423,7 +505,17 @@ impl DaemonClient {
                         .map_err(|error| ClientError::Decode(error.to_string()))?,
                 );
         }
-        request.send().await.map_err(transport_error)
+        tokio::time::timeout(self.request_timeout, request.send())
+            .await
+            .map_err(|_| {
+                ClientError::Transport(format!(
+                    "request timed out after {}ms: {} {}",
+                    self.request_timeout.as_millis(),
+                    method,
+                    path
+                ))
+            })?
+            .map_err(transport_error)
     }
 
     async fn check(response: Response) -> Result<Response, ClientError> {
@@ -442,12 +534,25 @@ impl DaemonClient {
         query: &QueryPairs,
         body: Option<&Value>,
     ) -> Result<Vec<u8>, ClientError> {
-        let response = Self::check(self.send(method, path, query, body).await?).await?;
-        response
-            .bytes()
-            .await
-            .map(|bytes| bytes.to_vec())
-            .map_err(transport_error)
+        let timeout = self.request_timeout;
+        let method_label = method.clone();
+        tokio::time::timeout(timeout, async {
+            let response = Self::check(self.send(method, path, query, body).await?).await?;
+            response
+                .bytes()
+                .await
+                .map(|bytes| bytes.to_vec())
+                .map_err(transport_error)
+        })
+        .await
+        .map_err(|_| {
+            ClientError::Transport(format!(
+                "request timed out after {}ms: {} {}",
+                timeout.as_millis(),
+                method_label,
+                path
+            ))
+        })?
     }
 
     async fn value(
@@ -580,20 +685,12 @@ impl DaemonClient {
 
     pub async fn get_jobs_raw(&self) -> Result<Vec<Value>, ClientError> {
         let value = self.get_value("/jobs", &Vec::new()).await?;
-        match value {
-            Value::Array(items) => Ok(items),
-            Value::Object(map) => Ok(map
-                .get("jobs")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()),
-            _ => Ok(Vec::new()),
-        }
+        decode_jobs_envelope(value)
     }
 
     pub async fn get_jobs(&self) -> Result<Vec<JobSummary>, ClientError> {
         let raw = self.get_jobs_raw().await?;
-        Ok(raw.iter().filter_map(job_summary_from_value).collect())
+        decode_jobs_list(&raw)
     }
 
     pub async fn get_job_detail(&self, handle: &str) -> Result<JobDetailResponse, ClientError> {
@@ -1102,23 +1199,34 @@ impl DaemonClient {
         if let Some(content_type) = content_type {
             request = request.header(reqwest::header::CONTENT_TYPE, content_type);
         }
-        let response = request.send().await.map_err(transport_error)?;
-        let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        let body = response
-            .bytes()
-            .await
-            .map(|bytes| bytes.to_vec())
-            .map_err(transport_error)?;
-        Ok(PluginHttpResponse {
-            status,
-            content_type,
-            body,
+        let timeout = self.request_timeout;
+        tokio::time::timeout(timeout, async {
+            let response = request.send().await.map_err(transport_error)?;
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let body = response
+                .bytes()
+                .await
+                .map(|bytes| bytes.to_vec())
+                .map_err(transport_error)?;
+            Ok(PluginHttpResponse {
+                status,
+                content_type,
+                body,
+            })
         })
+        .await
+        .map_err(|_| {
+            ClientError::Transport(format!(
+                "plugin HTTP request timed out after {}ms: {}",
+                timeout.as_millis(),
+                request_path
+            ))
+        })?
     }
 
     pub async fn plugin_http_get(
@@ -1679,8 +1787,19 @@ impl DaemonClient {
         if !query.is_empty() {
             request = request.query(query);
         }
-        let response = request.send().await.map_err(transport_error)?;
-        Self::check(response).await
+        let timeout = self.stream_connect_timeout;
+        tokio::time::timeout(timeout, async {
+            let response = request.send().await.map_err(transport_error)?;
+            Self::check(response).await
+        })
+        .await
+        .map_err(|_| {
+            ClientError::Transport(format!(
+                "SSE stream connect timed out after {}ms: GET {}",
+                timeout.as_millis(),
+                path
+            ))
+        })?
     }
 
     pub async fn open_sync_event_stream(&self, after: &str) -> Result<SyncEventStream, ClientError> {
@@ -1909,6 +2028,108 @@ mod tests {
             assert!(
                 matches!(err, ClientError::Decode(_)),
                 "expected ClientError::Decode for {payload}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_jobs_envelope_accepts_array_and_jobs_object() {
+        let from_array = decode_jobs_envelope(json!([{ "handle": "j1", "status": "running" }]))
+            .expect("array envelope should decode");
+        assert_eq!(from_array.len(), 1);
+
+        let from_object =
+            decode_jobs_envelope(json!({ "jobs": [{ "handle": "j2", "status": "done" }] }))
+                .expect("object envelope with jobs array should decode");
+        assert_eq!(from_object.len(), 1);
+    }
+
+    #[test]
+    fn decode_jobs_envelope_rejects_malformed_shapes() {
+        for payload in [
+            json!(null),
+            json!(42),
+            json!("jobs"),
+            json!({}),
+            json!({ "jobs": "not-an-array" }),
+            json!({ "jobs": null }),
+            json!({ "items": [] }),
+        ] {
+            let err = decode_jobs_envelope(payload.clone())
+                .expect_err("malformed /jobs envelope must fail");
+            assert!(
+                matches!(err, ClientError::Decode(ref msg) if msg.contains("GET /jobs")),
+                "expected ClientError::Decode mentioning GET /jobs for {payload}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_jobs_list_accepts_valid_entries() {
+        let jobs = decode_jobs_list(&[
+            json!({
+                "handle": "job-1",
+                "tool_name": "shell_exec",
+                "kind": "shell",
+                "status": "running",
+                "command_line": "cargo test"
+            }),
+            json!({
+                "handle": "job-2",
+                "kind": "service",
+                "status": { "status": "starting" }
+            }),
+            json!({
+                "handle": "job-3",
+                "kind": "shell",
+                "status": { "state": "completed" }
+            }),
+        ])
+        .expect("valid jobs should decode");
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].handle, "job-1");
+        assert_eq!(jobs[0].status, "running");
+        assert_eq!(jobs[1].status, "starting");
+        assert_eq!(jobs[2].status, "completed");
+    }
+
+    #[test]
+    fn decode_jobs_list_rejects_invalid_entries_with_index() {
+        let cases: Vec<(Vec<Value>, &str)> = vec![
+            (vec![json!("not-an-object")], "GET /jobs[0]"),
+            (
+                vec![
+                    json!({ "handle": "ok-1", "status": "running" }),
+                    json!({ "status": "running" }),
+                ],
+                "GET /jobs[1]",
+            ),
+            (
+                vec![json!({ "handle": "   ", "status": "running" })],
+                "GET /jobs[0]",
+            ),
+            (
+                vec![json!({ "handle": "j1" })],
+                "GET /jobs[0]",
+            ),
+            (
+                vec![json!({ "handle": "j1", "status": "" })],
+                "GET /jobs[0]",
+            ),
+            (
+                vec![json!({ "handle": "j1", "status": { "exit_code": 0 } })],
+                "GET /jobs[0]",
+            ),
+            (
+                vec![json!({ "handle": "j1", "status": 123 })],
+                "GET /jobs[0]",
+            ),
+        ];
+        for (raw, expected_prefix) in cases {
+            let err = decode_jobs_list(&raw).expect_err("invalid job entry must fail");
+            assert!(
+                matches!(err, ClientError::Decode(ref msg) if msg.contains(expected_prefix)),
+                "expected decode error containing {expected_prefix}, got: {err:?}"
             );
         }
     }

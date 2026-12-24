@@ -147,11 +147,11 @@ pub async fn query_live_archive_risk(
     let state = tokio::time::timeout(Duration::from_secs(3), client.get_state())
         .await
         .map_err(|_| "daemon /state query timed out".to_string())?
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| format!("daemon /state query failed: {err}"))?;
     let jobs = tokio::time::timeout(Duration::from_secs(3), client.get_jobs())
         .await
         .map_err(|_| "daemon /jobs query timed out".to_string())?
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| format!("daemon /jobs query failed: {err}"))?;
 
     let mut at_risk_items = Vec::new();
     if state.value.turn_in_flight {
@@ -414,4 +414,121 @@ where
     };
 
     ArchiveDecision::StopNotConfirmed { outcome, detail }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use pt_client::ZeroizingToken;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_archive_server(jobs_body: &'static str) -> String {
+        let sim = pt_sim::SimDaemon::start(pt_sim::SimConfig::default())
+            .await
+            .expect("start sim for valid /state fixture");
+        let sim_client = DaemonClient::new(
+            sim.base_url(),
+            ZeroizingToken::new(sim.token()),
+        );
+        let state_snapshot = sim_client
+            .get_state()
+            .await
+            .expect("fetch valid /state from sim")
+            .value;
+        sim.shutdown().await;
+        let state_json = Arc::new(
+            serde_json::to_string(&state_snapshot).expect("serialize SessionStateSnapshot"),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state_json = state_json.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.starts_with("/state") {
+                        state_json.as_str()
+                    } else if path.starts_with("/jobs") {
+                        jobs_body
+                    } else {
+                        "{}"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn malformed_jobs_envelope_fails_archive_risk_and_triggers_conservative_reject() {
+        let base_url = spawn_mock_archive_server(r#"{"unexpected":true}"#).await;
+        let client = DaemonClient::new(base_url, ZeroizingToken::new("tok".to_string()));
+
+        let err = query_live_archive_risk(&client)
+            .await
+            .expect_err("malformed /jobs envelope must fail archive risk query");
+        assert!(
+            err.contains("daemon /jobs query failed") && err.contains("GET /jobs"),
+            "unexpected error: {err}"
+        );
+
+        let decision = execute_archive_decision(
+            Ok(Some(&client)),
+            false,
+            Duration::from_millis(100),
+            || async {
+                HostDaemonPresence::Present {
+                    detail: "local daemon process 1234 is still running".to_string(),
+                }
+            },
+        )
+        .await;
+        match decision {
+            ArchiveDecision::RejectUnconfirmed {
+                risk,
+                discreet_error,
+            } => {
+                assert!(risk.requires_double_confirm);
+                let msg = discreet_error.expect("should surface discreet error");
+                assert!(msg.contains("daemon /jobs query failed"), "got: {msg}");
+            }
+            other => panic!("expected RejectUnconfirmed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_job_entry_fails_archive_risk_instead_of_reporting_zero_jobs() {
+        let base_url = spawn_mock_archive_server(r#"[{"handle":"job-1"}]"#).await;
+        let client = DaemonClient::new(base_url, ZeroizingToken::new("tok".to_string()));
+
+        let err = query_live_archive_risk(&client)
+            .await
+            .expect_err("job entry missing status must fail archive risk query");
+        assert!(
+            err.contains("daemon /jobs query failed") && err.contains("GET /jobs[0]"),
+            "unexpected error: {err}"
+        );
+    }
 }

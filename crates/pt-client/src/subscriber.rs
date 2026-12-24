@@ -24,6 +24,19 @@ use crate::sse::WireFrame;
 
 pub const DEFAULT_MAX_BASELINE_HISTORY_PAGES: usize = 100;
 pub const DEFAULT_BASELINE_HISTORY_PAGE_SIZE: u64 = 500;
+pub const DEFAULT_INBOUND_SSE_CAPACITY: usize = 512;
+
+enum ProjectedMetaUpdate {
+    Unchanged,
+    Merge {
+        meta: HashMap<(u64, String), ProjectedToolResultMeta>,
+        cursor: u64,
+    },
+    Replace {
+        meta: HashMap<(u64, String), ProjectedToolResultMeta>,
+        cursor: u64,
+    },
+}
 
 /// Foreground subscriber: owns the reducer and can load baselines or ingest frames directly.
 #[derive(Clone)]
@@ -111,6 +124,20 @@ impl SessionSubscriber {
         self.lock_reducer().known_history_count()
     }
 
+    pub fn projected_history_cursor(&self) -> u64 {
+        self.lock_reducer().projected_history_cursor()
+    }
+
+    pub fn last_history_delta_error(&self) -> Option<String> {
+        self.lock_reducer()
+            .last_history_delta_error()
+            .map(str::to_string)
+    }
+
+    pub fn record_history_delta_error(&self, error: &ClientError) -> Vec<BridgeEvent> {
+        self.lock_reducer().record_history_delta_error(error)
+    }
+
     pub fn warm_cache_at(&self, at_ms: i64) -> pt_bridge::WarmCacheStatus {
         self.lock_reducer().warm_cache_at(at_ms)
     }
@@ -163,9 +190,51 @@ impl SessionSubscriber {
         self.lock_reducer().surviving_turns()
     }
 
-    async fn fetch_projected_tool_meta(&self) -> HashMap<(u64, String), ProjectedToolResultMeta> {
+    fn extract_projected_tool_meta(
+        items: &[serde_json::Value],
+        out: &mut HashMap<(u64, String), ProjectedToolResultMeta>,
+    ) {
+        for item in items {
+            if item.get("type").and_then(serde_json::Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(raw_idx) = item
+                .get("raw_history_index")
+                .and_then(serde_json::Value::as_u64)
+            else {
+                continue;
+            };
+            let Some(call_id) = item
+                .get("call_id")
+                .or_else(|| item.get("tool_use_id"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let write_target = item
+                .get("write_target")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let diff_preview = item.get("live_display").and_then(parse_diff_preview_value);
+            if write_target.is_some() || diff_preview.is_some() {
+                out.insert(
+                    (raw_idx, call_id.to_string()),
+                    ProjectedToolResultMeta {
+                        write_target,
+                        diff_preview,
+                    },
+                );
+            }
+        }
+    }
+
+    async fn fetch_projected_tool_meta_from(
+        &self,
+        start_offset: u64,
+    ) -> (HashMap<(u64, String), ProjectedToolResultMeta>, u64) {
         let mut projected_tool_meta = HashMap::new();
-        let mut proj_offset = 0u64;
+        let mut proj_offset = start_offset;
         for _ in 0..100 {
             let Ok(page) = self
                 .client
@@ -175,39 +244,63 @@ impl SessionSubscriber {
                 break;
             };
             let count = page.items.len() as u64;
-            for item in &page.items {
-                if item.get("type").and_then(serde_json::Value::as_str) != Some("tool_result") {
-                    continue;
-                }
-                let Some(raw_idx) = item.get("raw_history_index").and_then(serde_json::Value::as_u64) else {
-                    continue;
-                };
-                let Some(call_id) = item
-                    .get("call_id")
-                    .or_else(|| item.get("tool_use_id"))
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    continue;
-                };
-                let write_target = item
-                    .get("write_target")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string);
-                let diff_preview = item.get("live_display").and_then(parse_diff_preview_value);
-                if write_target.is_some() || diff_preview.is_some() {
-                    projected_tool_meta.insert(
-                        (raw_idx, call_id.to_string()),
-                        ProjectedToolResultMeta { write_target, diff_preview },
-                    );
-                }
-            }
+            Self::extract_projected_tool_meta(&page.items, &mut projected_tool_meta);
             proj_offset = proj_offset.saturating_add(count);
             if count == 0 || proj_offset >= page.total_projected_items {
                 break;
             }
         }
-        projected_tool_meta
+        (projected_tool_meta, proj_offset)
+    }
+
+    async fn fetch_projected_tool_meta_incremental(&self, start_cursor: u64) -> ProjectedMetaUpdate {
+        let Ok(first_page) = self
+            .client
+            .get_projected_history(Some(start_cursor), Some(500))
+            .await
+        else {
+            return ProjectedMetaUpdate::Unchanged;
+        };
+
+        // Detect projected-history rewind/compaction/discontinuity and rebuild from offset 0.
+        if start_cursor > 0
+            && (first_page.total_projected_items < start_cursor || first_page.offset < start_cursor)
+        {
+            let (meta, cursor) = self.fetch_projected_tool_meta_from(0).await;
+            return ProjectedMetaUpdate::Replace { meta, cursor };
+        }
+
+        let mut projected_tool_meta = HashMap::new();
+        let first_count = first_page.items.len() as u64;
+        Self::extract_projected_tool_meta(&first_page.items, &mut projected_tool_meta);
+        let mut proj_offset = start_cursor.saturating_add(first_count);
+
+        if first_count > 0 && proj_offset < first_page.total_projected_items {
+            for _ in 1..100 {
+                let Ok(page) = self
+                    .client
+                    .get_projected_history(Some(proj_offset), Some(500))
+                    .await
+                else {
+                    break;
+                };
+                if page.total_projected_items < proj_offset || page.offset < proj_offset {
+                    let (meta, cursor) = self.fetch_projected_tool_meta_from(0).await;
+                    return ProjectedMetaUpdate::Replace { meta, cursor };
+                }
+                let count = page.items.len() as u64;
+                Self::extract_projected_tool_meta(&page.items, &mut projected_tool_meta);
+                proj_offset = proj_offset.saturating_add(count);
+                if count == 0 || proj_offset >= page.total_projected_items {
+                    break;
+                }
+            }
+        }
+
+        ProjectedMetaUpdate::Merge {
+            meta: projected_tool_meta,
+            cursor: proj_offset,
+        }
     }
 
     pub async fn load_baseline(
@@ -272,7 +365,8 @@ impl SessionSubscriber {
             }
         }
 
-        let projected_tool_meta = self.fetch_projected_tool_meta().await;
+        let (projected_tool_meta, projected_history_cursor) =
+            self.fetch_projected_tool_meta_from(0).await;
 
         self.client.set_correlation_from_sync(&sync.value);
         let input = BaselineInput {
@@ -289,7 +383,9 @@ impl SessionSubscriber {
             monitor_seq_before,
             autodrain_seq_before,
         };
-        let events = self.lock_reducer().replace_baseline(input, reason);
+        let mut reducer = self.lock_reducer();
+        let events = reducer.replace_baseline(input, reason);
+        reducer.set_projected_history_cursor(projected_history_cursor);
         Ok(events)
     }
 
@@ -312,41 +408,64 @@ impl SessionSubscriber {
 
     pub async fn fetch_history_delta(&self) -> Result<Vec<BridgeEvent>, ClientError> {
         let offset = self.known_history_count() as u64;
-        let mut events = Vec::new();
+        let mut staged_pages: Vec<Fetched<PublicHistoryPageV1>> = Vec::new();
         let mut next_token: Option<String> = None;
         for page_index in 0..100 {
-            let page: Fetched<PublicHistoryPageV1> = if page_index == 0 {
+            let page_result: Result<Fetched<PublicHistoryPageV1>, ClientError> = if page_index == 0 {
                 self.client
                     .get_history(Some("fresh"), Some(offset), Some(500))
-                    .await?
+                    .await
             } else {
                 let token = next_token.clone().unwrap_or_else(|| "fresh".to_string());
                 self.client
                     .get_history(Some(token.as_str()), None, Some(500))
-                    .await?
+                    .await
             };
-            let Fetched {
-                value,
-                diagnostics,
-            } = page;
-            if value
-                .items
-                .iter()
-                .any(|item| matches!(item.body, PublicHistoryBodyV1::ToolResult(_)))
-            {
-                let meta = self.fetch_projected_tool_meta().await;
-                if !meta.is_empty() {
-                    self.lock_reducer().merge_projected_tool_meta(meta);
+            let page = match page_result {
+                Ok(page) => page,
+                Err(error) => {
+                    self.lock_reducer().note_history_delta_error(&error);
+                    return Err(error);
                 }
-            }
-            events.extend(
-                self.lock_reducer()
-                    .apply_history_page_incremental(&value, &diagnostics),
-            );
-            match value.next_page {
+            };
+            let next = page.value.next_page.clone();
+            staged_pages.push(page);
+            match next {
                 Some(token) => next_token = Some(token),
                 None => break,
             }
+        }
+
+        let has_tool_result = staged_pages.iter().any(|page| {
+            page.value
+                .items
+                .iter()
+                .any(|item| matches!(item.body, PublicHistoryBodyV1::ToolResult(_)))
+        });
+        let projected_update = if has_tool_result {
+            let start_cursor = self.projected_history_cursor();
+            self.fetch_projected_tool_meta_incremental(start_cursor).await
+        } else {
+            ProjectedMetaUpdate::Unchanged
+        };
+
+        let mut reducer = self.lock_reducer();
+        match projected_update {
+            ProjectedMetaUpdate::Unchanged => {}
+            ProjectedMetaUpdate::Merge { meta, cursor } => {
+                if !meta.is_empty() {
+                    reducer.merge_projected_tool_meta(meta);
+                }
+                reducer.set_projected_history_cursor(cursor);
+            }
+            ProjectedMetaUpdate::Replace { meta, cursor } => {
+                reducer.replace_projected_tool_meta(meta, cursor);
+            }
+        }
+
+        let mut events = Vec::new();
+        for Fetched { value, diagnostics } in staged_pages {
+            events.extend(reducer.apply_history_page_incremental(&value, &diagnostics));
         }
         Ok(events)
     }
@@ -471,6 +590,10 @@ impl SessionSubscription {
         self.subscriber.history_truncation()
     }
 
+    pub fn last_history_delta_error(&self) -> Option<String> {
+        self.subscriber.last_history_delta_error()
+    }
+
     pub fn warm_cache_at(&self, at_ms: i64) -> pt_bridge::WarmCacheStatus {
         self.subscriber.warm_cache_at(at_ms)
     }
@@ -582,7 +705,7 @@ fn forward(
 
 fn spawn_readers(
     subscriber: &Arc<SessionSubscriber>,
-    inbound_tx: &mpsc::UnboundedSender<Inbound>,
+    inbound_tx: &mpsc::Sender<Inbound>,
     delay: Duration,
 ) -> (JoinHandle<()>, JoinHandle<()>) {
     let sync_task = tokio::spawn(sync_reader_loop(
@@ -602,7 +725,7 @@ fn spawn_readers(
 
 async fn sync_reader_loop(
     subscriber: Arc<SessionSubscriber>,
-    inbound_tx: mpsc::UnboundedSender<Inbound>,
+    inbound_tx: mpsc::Sender<Inbound>,
     delay: Duration,
     initial: Option<crate::sse::SyncEventStream>,
 ) {
@@ -628,18 +751,23 @@ async fn sync_reader_loop(
                     Ok(Some(frame)) => {
                         if inbound_tx
                             .send(Inbound::SyncFrame(Box::new(frame)))
+                            .await
                             .is_err()
                         {
                             return;
                         }
                     }
                     Ok(None) => {
-                        let _ = inbound_tx.send(Inbound::SyncDisconnected { resync: false });
+                        let _ = inbound_tx
+                            .send(Inbound::SyncDisconnected { resync: false })
+                            .await;
                         return;
                     }
                     Err(error) => {
                         let resync = matches!(error, ClientError::ResyncRequired { .. });
-                        let _ = inbound_tx.send(Inbound::SyncDisconnected { resync });
+                        let _ = inbound_tx
+                            .send(Inbound::SyncDisconnected { resync })
+                            .await;
                         return;
                     }
                 }
@@ -647,7 +775,9 @@ async fn sync_reader_loop(
             Err(error) => {
                 let resync = matches!(error, ClientError::ResyncRequired { .. });
                 if resync {
-                    let _ = inbound_tx.send(Inbound::SyncDisconnected { resync: true });
+                    let _ = inbound_tx
+                        .send(Inbound::SyncDisconnected { resync: true })
+                        .await;
                     return;
                 }
                 tokio::select! {
@@ -661,7 +791,7 @@ async fn sync_reader_loop(
 
 async fn daemon_reader_loop(
     subscriber: Arc<SessionSubscriber>,
-    inbound_tx: mpsc::UnboundedSender<Inbound>,
+    inbound_tx: mpsc::Sender<Inbound>,
     delay: Duration,
     initial: Option<crate::sse::DaemonEventStream>,
 ) {
@@ -684,13 +814,14 @@ async fn daemon_reader_loop(
                     Ok(Some(frame)) => {
                         if inbound_tx
                             .send(Inbound::DaemonFrame(Box::new(frame)))
+                            .await
                             .is_err()
                         {
                             return;
                         }
                     }
                     Ok(None) | Err(_) => {
-                        let _ = inbound_tx.send(Inbound::DaemonDisconnected);
+                        let _ = inbound_tx.send(Inbound::DaemonDisconnected).await;
                         return;
                     }
                 }
@@ -708,7 +839,7 @@ async fn daemon_reader_loop(
 async fn do_resync(
     subscriber: &Arc<SessionSubscriber>,
     events_tx: &mpsc::UnboundedSender<BridgeEvent>,
-    inbound_rx: &mut mpsc::UnboundedReceiver<Inbound>,
+    inbound_rx: &mut mpsc::Receiver<Inbound>,
     reason: SnapshotReplaceReason,
     delay: Duration,
 ) -> bool {
@@ -743,7 +874,7 @@ async fn run_subscription(
     sync_stream: crate::sse::SyncEventStream,
     daemon_stream: crate::sse::DaemonEventStream,
 ) {
-    let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
+    let (inbound_tx, mut inbound_rx) = mpsc::channel(DEFAULT_INBOUND_SSE_CAPACITY);
     let mut sync_task = tokio::spawn(sync_reader_loop(
         subscriber.clone(),
         inbound_tx.clone(),
@@ -807,9 +938,11 @@ async fn run_subscription(
                                 }
                             }
                             Err(error) => {
-                                if matches!(error, ClientError::ResyncRequired { .. }) {
-                                    resync_reason = Some(SnapshotReplaceReason::Resync);
+                                let diag_events = subscriber.record_history_delta_error(&error);
+                                if !forward(&events_tx, diag_events) {
+                                    break;
                                 }
+                                resync_reason = Some(SnapshotReplaceReason::Resync);
                             }
                         }
                     }
