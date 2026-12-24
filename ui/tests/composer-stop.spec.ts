@@ -9,7 +9,10 @@ const ONE_PX_PNG = Buffer.from(
 interface DeferredRpc {
   req: Record<string, unknown>;
   resolve: (data?: unknown) => void;
-  reject: (error: string) => void;
+  reject: (
+    error: string,
+    opts?: { code?: string; retryable?: boolean },
+  ) => void;
 }
 
 function makeTurn(opts: {
@@ -175,11 +178,23 @@ async function setupStopHarness(
       const respondOk = (data: unknown) => {
         ws.send(JSON.stringify({ id, res: { ok: true, data } }));
       };
-      const respondErr = (message: string) => {
+      const respondErr = (
+        message: string,
+        errOpts?: { code?: string; retryable?: boolean },
+      ) => {
         ws.send(
           JSON.stringify({
             id,
-            res: { ok: false, error: { code: "rpc_error", message } },
+            res: {
+              ok: false,
+              error: {
+                code: errOpts?.code ?? "rpc_error",
+                message,
+                ...(errOpts?.retryable !== undefined
+                  ? { retryable: errOpts.retryable }
+                  : {}),
+              },
+            },
           }),
         );
       };
@@ -195,7 +210,7 @@ async function setupStopHarness(
         heldRpcs.push({
           req,
           resolve: (data) => respondOk(data ?? { applied: true }),
-          reject: (error) => respondErr(error),
+          reject: (error, errOpts) => respondErr(error, errOpts),
         });
         return;
       }
@@ -308,6 +323,7 @@ async function setupStopHarness(
     rpcCalls,
     heldRpcs,
     promptDraftsStore,
+    failStoreKeys,
     pushTurnState,
     pushQueueUpdate,
     callsOf: (type: string) => rpcCalls.filter((c) => c.type === type),
@@ -1051,7 +1067,7 @@ test("early QueueItemRemoved before dequeue response and during delayed recovery
   });
 });
 
-test("failed recovery and draft writes keep cached queued payload protected from reactive pruning after QueueItemRemoved", async ({
+test("failed recovery and draft writes keep cached queued payload protected until retry succeeds and prunes it", async ({
   page,
 }) => {
   const cachedQ2Payload = {
@@ -1061,22 +1077,27 @@ test("failed recovery and draft writes keep cached queued payload protected from
     ],
   };
 
-  const { heldRpcs, rpcCalls, promptDraftsStore, pushQueueUpdate } =
-    await setupStopHarness(page, {
-      queue: [queued],
-      holdTypes: ["dequeue_newest_prompt"],
-      failStoreKeys: {
-        "__recall_recovery__:local:stop-1": "recovery write failed",
-        "local:stop-1": "draft write failed",
-      },
-      clientStore: {
-        prompt_drafts: {
-          "__queued__:local:stop-1": {
-            q2: { payload: cachedQ2Payload, seen_in_queue: true, saved_at_ms: 2 },
-          },
+  const {
+    heldRpcs,
+    rpcCalls,
+    promptDraftsStore,
+    failStoreKeys,
+    pushQueueUpdate,
+  } = await setupStopHarness(page, {
+    queue: [queued],
+    holdTypes: ["dequeue_newest_prompt"],
+    failStoreKeys: {
+      "__recall_recovery__:local:stop-1": "recovery write failed",
+      "local:stop-1": "draft write failed",
+    },
+    clientStore: {
+      prompt_drafts: {
+        "__queued__:local:stop-1": {
+          q2: { payload: cachedQ2Payload, seen_in_queue: true, saved_at_ms: 2 },
         },
       },
-    });
+    },
+  });
 
   await page.getByLabel("Edit queued prompt").click();
   await expect.poll(() => heldRpcs.length).toBe(1);
@@ -1090,15 +1111,7 @@ test("failed recovery and draft writes keep cached queued payload protected from
   await expect(page.locator("[data-composer]")).toHaveText(
     "Full rich Q2 prompt",
   );
-  await expect
-    .poll(
-      () =>
-        rpcCalls.filter(
-          (c) =>
-            c.type === "put_client_store_entry" && c.key === "local:stop-1",
-        ).length,
-    )
-    .toBeGreaterThanOrEqual(1);
+  await expect(page.locator("[data-draft-save-error]")).toBeVisible();
 
   // Push another empty queue update after recall finishes with failed persistence.
   pushQueueUpdate([]);
@@ -1117,4 +1130,203 @@ test("failed recovery and draft writes keep cached queued payload protected from
         c.key === "__queued__:local:stop-1",
     ),
   ).toHaveLength(0);
+
+  // Once storage recovers and the user retries saving the draft, protection is
+  // released and the cached queued payload + recovery entry are cleaned up.
+  delete failStoreKeys["local:stop-1"];
+  delete failStoreKeys["__recall_recovery__:local:stop-1"];
+  await page.locator("[data-retry-draft-save]").click();
+
+  await expect(page.locator("[data-draft-save-error]")).toHaveCount(0);
+  await expect
+    .poll(() => promptDraftsStore["__queued__:local:stop-1"])
+    .toBeUndefined();
+  await expect
+    .poll(() => promptDraftsStore["__recall_recovery__:local:stop-1"])
+    .toBeUndefined();
+  expect(promptDraftsStore["local:stop-1"]).toMatchObject({
+    parts: ["Full rich Q2 prompt"],
+  });
+
+  // Subsequent queue updates remain clean with no leaked payload.
+  pushQueueUpdate([]);
+  await page.waitForTimeout(60);
+  expect(promptDraftsStore["__queued__:local:stop-1"]).toBeUndefined();
+});
+
+test("early QueueItemRemoved followed by ambiguous RPC timeout retains cached queued payload instead of pruning", async ({
+  page,
+}) => {
+  const cachedQ2Payload = {
+    parts: ["Full rich Q2 prompt"],
+    images: [
+      { media_type: "image/png", data_base64: ONE_PX_PNG.toString("base64") },
+    ],
+  };
+
+  const { heldRpcs, rpcCalls, promptDraftsStore, pushQueueUpdate } =
+    await setupStopHarness(page, {
+      queue: [queued],
+      holdTypes: ["dequeue_newest_prompt"],
+      clientStore: {
+        prompt_drafts: {
+          "__queued__:local:stop-1": {
+            q2: {
+              payload: cachedQ2Payload,
+              seen_in_queue: true,
+              saved_at_ms: 2,
+            },
+          },
+        },
+      },
+    });
+
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+
+  // QueueItemRemoved arrives before dequeue_newest_prompt settles.
+  pushQueueUpdate([]);
+  await expect(page.locator("[data-queued-tray]")).toHaveCount(0);
+
+  // Dequeue acknowledgement is lost (timeout / ambiguous failure).
+  heldRpcs[0].reject("Request timed out", { code: "timeout", retryable: true });
+  await expect(page.locator(".notice")).toContainText(
+    "Could not withdraw queued prompt.",
+  );
+
+  // Subsequent empty queue updates must NOT prune q2's cached payload.
+  pushQueueUpdate([]);
+  await page.waitForTimeout(80);
+  expect(
+    (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
+      ?.q2,
+  ).toBeDefined();
+  expect(
+    rpcCalls.filter(
+      (c) =>
+        c.type === "put_client_store_entry" &&
+        c.key === "__queued__:local:stop-1",
+    ),
+  ).toHaveLength(0);
+});
+
+test("confirmed dequeue rejection while item remains queued releases protection so later completion prunes it", async ({
+  page,
+}) => {
+  const cachedQ2Payload = {
+    parts: ["Full rich Q2 prompt"],
+    images: [],
+  };
+
+  const { heldRpcs, promptDraftsStore, pushQueueUpdate } =
+    await setupStopHarness(page, {
+      queue: [queued],
+      holdTypes: ["dequeue_newest_prompt"],
+      clientStore: {
+        prompt_drafts: {
+          "__queued__:local:stop-1": {
+            q2: {
+              payload: cachedQ2Payload,
+              seen_in_queue: true,
+              saved_at_ms: 2,
+            },
+          },
+        },
+      },
+    });
+
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+
+  // Confirmed non-ambiguous rejection while q2 is still in queued_inputs.
+  heldRpcs[0].reject("Stale queue revision", {
+    code: "queue_revision_mismatch",
+    retryable: false,
+  });
+  await expect(page.locator(".notice")).toContainText(
+    "Could not withdraw queued prompt.",
+  );
+
+  // When q2 later leaves the queue normally, reactive pruning cleans it up.
+  pushQueueUpdate([]);
+  await expect
+    .poll(() => promptDraftsStore["__queued__:local:stop-1"])
+    .toBeUndefined();
+});
+
+test("in-flight recall persists session lock and protection across session switch unmount and remount", async ({
+  page,
+}) => {
+  const cachedQ2Payload = {
+    parts: ["Full rich Q2 prompt"],
+    images: [
+      { media_type: "image/png", data_base64: ONE_PX_PNG.toString("base64") },
+    ],
+  };
+
+  const { heldRpcs, rpcCalls, promptDraftsStore, pushQueueUpdate } =
+    await setupStopHarness(page, {
+      secondSession: true,
+      queue: [queued],
+      holdTypes: ["dequeue_newest_prompt"],
+      holdStoreKeys: ["__recall_recovery__:local:stop-1"],
+      clientStore: {
+        prompt_drafts: {
+          "__queued__:local:stop-1": {
+            q2: {
+              payload: cachedQ2Payload,
+              seen_in_queue: true,
+              saved_at_ms: 2,
+            },
+          },
+        },
+      },
+    });
+
+  // Start recall in Stop Button Session.
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  expect(heldRpcs[0].req).toMatchObject({
+    type: "dequeue_newest_prompt",
+    expected_item_id: "q2",
+  });
+
+  // Switch away to Other Session (unmounts Composer) and switch back (remounts Composer).
+  await page.getByText("Other Session").click();
+  await expect(page.locator("[data-queued-tray]")).toHaveCount(0);
+  await page.getByText("Stop Button Session").click();
+  await expect(page.locator("[data-queued-tray]")).toBeVisible();
+
+  // The remounted Composer must still reflect the in-flight session recall lock,
+  // preventing a second overlapping dequeue_newest_prompt.
+  await expect(page.getByLabel("Edit queued prompt")).toBeDisabled();
+  expect(
+    rpcCalls.filter((c) => c.type === "dequeue_newest_prompt"),
+  ).toHaveLength(1);
+
+  // Early QueueItemRemoved arrives and dequeue resolves while recovery write is held.
+  pushQueueUpdate([]);
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect.poll(() => heldRpcs.length).toBe(2);
+  expect(heldRpcs[1].req).toMatchObject({
+    type: "put_client_store_entry",
+    key: "__recall_recovery__:local:stop-1",
+  });
+
+  // Cached payload stays protected while recovery write is still pending.
+  expect(
+    (promptDraftsStore["__queued__:local:stop-1"] as Record<string, unknown>)
+      ?.q2,
+  ).toBeDefined();
+
+  // Completing the recovery write restores the prompt into the remounted Composer
+  // and cleans up __queued__:local:stop-1.
+  heldRpcs[1].resolve({ applied: true });
+  await expect(page.locator("[data-composer]")).toHaveText(
+    "Full rich Q2 prompt",
+  );
+  await expect(page.getByTitle("Remove image")).toBeVisible();
+  await expect
+    .poll(() => promptDraftsStore["__queued__:local:stop-1"])
+    .toBeUndefined();
 });

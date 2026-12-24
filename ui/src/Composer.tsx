@@ -74,6 +74,13 @@ import {
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { Modal, hasOpenModal } from "./Modal";
 import {
+  isRetryableRpcError,
+  isRpcError,
+  isTransportDisconnectError,
+} from "./transport";
+import {
+  RECALL_RECOVERY_STORE_PREFIX,
+  acquireSessionQueueRecall,
   awaitDraftPersistence,
   beginPromptRecall,
   cancelDraftSubmission,
@@ -81,6 +88,7 @@ import {
   cloneDraftBasePayload,
   combineDraftPayloads,
   finishPromptRecallPastNewest,
+  getLatestDraftWriteSeq,
   getPromptDraft,
   getQueuedItemPayload,
   getRecallProtectedQueueIds,
@@ -89,12 +97,15 @@ import {
   isDraftPayloadNonEmpty,
   isMountedDraftEditorActive,
   isPasteBlock,
+  isSessionRecallingQueue,
+  markRecallProtectionAmbiguous,
   protectRecallQueueItems,
   pruneQueuedItemPayloads,
   reconcileAcceptedDraft,
   recordDraftEdit,
   recordDraftSubmission,
   registerMountedDraftEditor,
+  registerPendingRecallCleanup,
   removeQueuedItemPayload,
   restoreRecoveredPrompt,
   restoreRejectedFirstPromptPayload,
@@ -110,6 +121,24 @@ import {
   type PasteBlock,
   type RejectedFirstPrompt,
 } from "./drafts";
+
+function isAmbiguousDequeueError(err: unknown): boolean {
+  if (isTransportDisconnectError(err) || isRetryableRpcError(err)) {
+    return true;
+  }
+  if (isRpcError(err)) {
+    return (
+      err.code === "timeout" ||
+      err.code === "request_timeout" ||
+      err.code === "gateway_timeout" ||
+      err.code === "unavailable" ||
+      err.httpStatus === 408 ||
+      err.httpStatus === 504
+    );
+  }
+  const detail = err instanceof Error ? err.message : String(err ?? "");
+  return /timed?\s*out|no response/i.test(detail);
+}
 
 const LARGE_PASTE_LINE_THRESHOLD = 12;
 const LARGE_PASTE_CHAR_THRESHOLD = 900;
@@ -436,7 +465,7 @@ export function Composer(p: {
     [suppressSuggest, setSuppressSuggest] = createSignal(false),
     [caretTick, bumpCaret] = createSignal(0),
     [dropping, setDropping] = createSignal(false),
-    [recallingQueue, setRecallingQueue] = createSignal(false),
+    recallingQueue = () => isSessionRecallingQueue(id),
     [stashedForRecall, setStashedForRecall] =
       createSignal<DraftBasePayload | null>(
         initial.recall_stash
@@ -2645,19 +2674,20 @@ export function Composer(p: {
   async function restoreQueuedPrompt(
     restored: DraftBasePayload,
     notice?: string,
-  ): Promise<boolean> {
+  ): Promise<{ persisted: boolean; writeSeq: number }> {
     if (isMounted) {
       save();
     }
     restoreRecoveredPrompt(id, restored, writeDraftStore, notice);
+    const writeSeq = getLatestDraftWriteSeq("prompt_drafts", id);
     if (isMounted) {
       el.focus();
     }
-    const persisted = await awaitDraftPersistence(id);
+    const persisted = await awaitDraftPersistence(id, writeSeq);
     if (persisted) {
       await clearRecallRecoveryPayload(id, writeDraftStore).catch(() => {});
     }
-    return persisted;
+    return { persisted, writeSeq };
   }
 
   const queueBusy = () => recallingQueue() || sending() || cancelling();
@@ -2720,11 +2750,20 @@ export function Composer(p: {
       info("Send or restore your stashed draft first.");
       return;
     }
+    const releaseRecallLock = acquireSessionQueueRecall(id);
+    if (!releaseRecallLock) return;
     let expectedRevision = newest.queue_revision;
     const withdrawnPayloads: DraftBasePayload[] = [];
     const participatingIds = mode === "edit" ? items.map((item) => item.id) : [];
     const unpersistedWithdrawnIds = new Set<string>();
+    const ambiguousQueueIds = new Set<string>();
     const remainingProtectedIds = new Set<string>(participatingIds);
+    const protectionToken =
+      participatingIds.length > 0
+        ? protectRecallQueueItems(id, participatingIds)
+        : undefined;
+    let lastRecoveryWriteSeq: number | undefined;
+    let lastDraftWriteSeq: number | undefined;
     const releasePersistedWithdrawnIds = () => {
       if (unpersistedWithdrawnIds.size === 0) return;
       const released = Array.from(unpersistedWithdrawnIds);
@@ -2733,12 +2772,10 @@ export function Composer(p: {
         remainingProtectedIds.delete(wid);
       }
       unpersistedWithdrawnIds.clear();
-      unprotectRecallQueueItems(id, released);
+      if (protectionToken) {
+        unprotectRecallQueueItems(id, released, protectionToken);
+      }
     };
-    if (participatingIds.length > 0) {
-      protectRecallQueueItems(id, participatingIds);
-    }
-    setRecallingQueue(true);
     info("");
     try {
       for (let idx = items.length - 1; idx >= 0; idx -= 1) {
@@ -2746,13 +2783,38 @@ export function Composer(p: {
         const rawCached =
           mode === "edit" ? getQueuedItemPayload(id, target.id) : null;
         const cached = rawCached ? cloneDraftBasePayload(rawCached) : null;
-        const { dequeued_item: removed } = await call({
-          type: "dequeue_newest_prompt",
-          session_key: id,
-          expected_item_id: target.id,
-          expected_queue_revision: expectedRevision,
-        });
+        let removed:
+          | { id: string; content: string; images: DraftImage[] }
+          | null
+          | undefined;
+        try {
+          const res = await call({
+            type: "dequeue_newest_prompt",
+            session_key: id,
+            expected_item_id: target.id,
+            expected_queue_revision: expectedRevision,
+          });
+          removed = res.dequeued_item;
+        } catch (err) {
+          if (mode === "edit") {
+            const stillInQueue = p.view.queued_inputs.some(
+              (item) => item.id === target.id,
+            );
+            if (!stillInQueue || isAmbiguousDequeueError(err)) {
+              ambiguousQueueIds.add(target.id);
+            }
+          }
+          throw err;
+        }
         if (removed?.id !== target.id) {
+          if (mode === "edit") {
+            const stillInQueue = p.view.queued_inputs.some(
+              (item) => item.id === target.id,
+            );
+            if (!stillInQueue) {
+              ambiguousQueueIds.add(target.id);
+            }
+          }
           throw Error("Withdrawal unconfirmed. Check the queue.");
         }
         expectedRevision += 1;
@@ -2765,11 +2827,17 @@ export function Composer(p: {
               };
           withdrawnPayloads.unshift(payload);
           unpersistedWithdrawnIds.add(target.id);
-          const recoveryPersisted = await saveRecallRecoveryPayload(
+          const recoveryPromise = saveRecallRecoveryPayload(
             id,
             combineDraftPayloads(withdrawnPayloads),
             writeDraftStore,
-          ).then(
+          );
+          const recSeq = getLatestDraftWriteSeq(
+            "prompt_drafts",
+            RECALL_RECOVERY_STORE_PREFIX + id,
+          );
+          if (recSeq > 0) lastRecoveryWriteSeq = recSeq;
+          const recoveryPersisted = await recoveryPromise.then(
             () => true,
             () => false,
           );
@@ -2781,19 +2849,21 @@ export function Composer(p: {
         }
       }
       if (mode === "edit" && withdrawnPayloads.length > 0) {
-        const draftPersisted = await restoreQueuedPrompt(
-          combineDraftPayloads(withdrawnPayloads),
-        );
+        const { persisted: draftPersisted, writeSeq } =
+          await restoreQueuedPrompt(combineDraftPayloads(withdrawnPayloads));
+        if (writeSeq > 0) lastDraftWriteSeq = writeSeq;
         if (draftPersisted) {
           releasePersistedWithdrawnIds();
         }
       }
     } catch (err) {
       if (mode === "edit" && withdrawnPayloads.length > 0) {
-        const draftPersisted = await restoreQueuedPrompt(
-          combineDraftPayloads(withdrawnPayloads),
-          "Could not withdraw all queued prompts. " + String(err),
-        );
+        const { persisted: draftPersisted, writeSeq } =
+          await restoreQueuedPrompt(
+            combineDraftPayloads(withdrawnPayloads),
+            "Could not withdraw all queued prompts. " + String(err),
+          );
+        if (writeSeq > 0) lastDraftWriteSeq = writeSeq;
         if (draftPersisted) {
           releasePersistedWithdrawnIds();
         }
@@ -2805,16 +2875,38 @@ export function Composer(p: {
         );
       }
     } finally {
-      const toRelease: string[] = [];
-      for (const pid of remainingProtectedIds) {
-        if (!unpersistedWithdrawnIds.has(pid)) {
-          toRelease.push(pid);
+      if (protectionToken) {
+        const toRelease: string[] = [];
+        for (const pid of remainingProtectedIds) {
+          if (
+            !unpersistedWithdrawnIds.has(pid) &&
+            !ambiguousQueueIds.has(pid)
+          ) {
+            toRelease.push(pid);
+          }
+        }
+        if (toRelease.length > 0) {
+          unprotectRecallQueueItems(id, toRelease, protectionToken);
+        }
+        if (ambiguousQueueIds.size > 0) {
+          const ambToken = protectRecallQueueItems(id, ambiguousQueueIds);
+          markRecallProtectionAmbiguous(id, ambToken);
+          unprotectRecallQueueItems(id, ambiguousQueueIds, protectionToken);
+        }
+        if (unpersistedWithdrawnIds.size > 0) {
+          registerPendingRecallCleanup(
+            id,
+            Array.from(unpersistedWithdrawnIds),
+            {
+              ownerToken: protectionToken,
+              minDraftWriteSeq: lastDraftWriteSeq,
+              minRecoveryWriteSeq: lastRecoveryWriteSeq,
+              writeStore: writeDraftStore,
+            },
+          );
         }
       }
-      if (toRelease.length > 0) {
-        unprotectRecallQueueItems(id, toRelease);
-      }
-      if (isMounted) setRecallingQueue(false);
+      releaseRecallLock();
     }
   }
 

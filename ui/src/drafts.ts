@@ -445,6 +445,23 @@ const EMPTY_PROTECTED_QUEUE_IDS: ReadonlySet<string> = new Set();
 const [recallProtectedQueueMap, setRecallProtectedQueueMap] = createSignal<
   Record<string, ReadonlySet<string>>
 >({});
+const recallProtectionClaims = new Map<string, Map<symbol, Set<string>>>();
+const ambiguousRecallProtectionTokens = new Map<string, Set<symbol>>();
+const activeQueueRecallSessions = new Map<string, symbol>();
+const [recallingQueueSessions, setRecallingQueueSessions] = createSignal<
+  Record<string, boolean>
+>({});
+
+type PendingRecallCleanup = {
+  sessionKey: string;
+  queueItemIds: string[];
+  ownerToken: symbol;
+  minDraftWriteSeq?: number;
+  minRecoveryWriteSeq?: number;
+  writeStore?: DraftStoreWriter;
+};
+
+const pendingRecallCleanups = new Set<PendingRecallCleanup>();
 
 type PendingLegacyCleanup = {
   storageKey: string;
@@ -630,6 +647,7 @@ function enqueueDurableWrite(
         if (latestWriteSeq.get(queueKey) === seq) {
           clearFailureForQueueKey(queueKey);
         }
+        flushPendingRecallCleanups(namespace, key, seq, value);
         flushPostWriteSuccessCallbacks(queueKey, seq);
       },
       (err) => {
@@ -933,6 +951,12 @@ export function removeQueuedItemPayload(
   writeStore?: DraftStoreWriter,
 ): void {
   if (!queueItemId) return;
+  const ambSet = ambiguousRecallProtectionTokens.get(sessionKey);
+  if (ambSet && ambSet.size > 0) {
+    for (const token of Array.from(ambSet)) {
+      unprotectRecallQueueItems(sessionKey, [queueItemId], token);
+    }
+  }
   const map = readQueuedMap(sessionKey);
   if (!(queueItemId in map)) return;
   delete map[queueItemId];
@@ -977,6 +1001,65 @@ export function clearRecallRecoveryPayload(
   );
 }
 
+function syncRecallProtectedQueueSignal(sessionKey: string): void {
+  const claims = recallProtectionClaims.get(sessionKey);
+  const union = new Set<string>();
+  if (claims) {
+    for (const ids of claims.values()) {
+      for (const id of ids) {
+        union.add(id);
+      }
+    }
+  }
+  setRecallProtectedQueueMap((cur) => {
+    const prev = cur[sessionKey];
+    if (union.size === 0) {
+      if (!prev) return cur;
+      const copy = { ...cur };
+      delete copy[sessionKey];
+      return copy;
+    }
+    if (
+      prev &&
+      prev.size === union.size &&
+      Array.from(union).every((id) => prev.has(id))
+    ) {
+      return cur;
+    }
+    return { ...cur, [sessionKey]: union };
+  });
+}
+
+export function isSessionRecallingQueue(sessionKey: string): boolean {
+  return !!recallingQueueSessions()[sessionKey];
+}
+
+export function acquireSessionQueueRecall(
+  sessionKey: string,
+): (() => void) | null {
+  if (activeQueueRecallSessions.has(sessionKey)) {
+    return null;
+  }
+  const token = Symbol("queue-recall");
+  activeQueueRecallSessions.set(sessionKey, token);
+  setRecallingQueueSessions((cur) =>
+    cur[sessionKey] ? cur : { ...cur, [sessionKey]: true },
+  );
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (activeQueueRecallSessions.get(sessionKey) !== token) return;
+    activeQueueRecallSessions.delete(sessionKey);
+    setRecallingQueueSessions((cur) => {
+      if (!cur[sessionKey]) return cur;
+      const next = { ...cur };
+      delete next[sessionKey];
+      return next;
+    });
+  };
+}
+
 export function getRecallProtectedQueueIds(
   sessionKey: string,
 ): ReadonlySet<string> {
@@ -986,49 +1069,222 @@ export function getRecallProtectedQueueIds(
 export function protectRecallQueueItems(
   sessionKey: string,
   queueItemIds: Iterable<string>,
-): void {
+  ownerToken?: symbol,
+): symbol {
+  const token = ownerToken ?? Symbol("recall-protection");
   const toAdd = Array.from(queueItemIds).filter(Boolean);
-  if (toAdd.length === 0) return;
-  setRecallProtectedQueueMap((cur) => {
-    const prev = cur[sessionKey];
-    let changed = !prev;
-    const next = new Set(prev ?? []);
-    for (const id of toAdd) {
-      if (!next.has(id)) {
-        next.add(id);
-        changed = true;
-      }
+  if (toAdd.length === 0) return token;
+  let claims = recallProtectionClaims.get(sessionKey);
+  if (!claims) {
+    claims = new Map();
+    recallProtectionClaims.set(sessionKey, claims);
+  }
+  let set = claims.get(token);
+  if (!set) {
+    set = new Set();
+    claims.set(token, set);
+  }
+  let changed = false;
+  for (const id of toAdd) {
+    if (!set.has(id)) {
+      set.add(id);
+      changed = true;
     }
-    if (!changed) return cur;
-    return { ...cur, [sessionKey]: next };
-  });
+  }
+  if (changed) {
+    syncRecallProtectedQueueSignal(sessionKey);
+  }
+  return token;
 }
 
 export function unprotectRecallQueueItems(
   sessionKey: string,
-  queueItemIds: Iterable<string>,
+  queueItemIds?: Iterable<string>,
+  ownerToken?: symbol,
 ): void {
-  const toRemove = Array.from(queueItemIds).filter(Boolean);
-  if (toRemove.length === 0) return;
-  setRecallProtectedQueueMap((cur) => {
-    const prev = cur[sessionKey];
-    if (!prev || prev.size === 0) return cur;
-    let changed = false;
-    const next = new Set(prev);
-    for (const id of toRemove) {
-      if (next.delete(id)) {
-        changed = true;
+  const claims = recallProtectionClaims.get(sessionKey);
+  if (!claims || claims.size === 0) return;
+  const targetIds =
+    queueItemIds !== undefined
+      ? Array.from(queueItemIds).filter(Boolean)
+      : null;
+  if (targetIds !== null && targetIds.length === 0) return;
+
+  let changed = false;
+  const removeFromToken = (token: symbol) => {
+    const set = claims.get(token);
+    if (!set) return;
+    if (targetIds === null) {
+      if (set.size > 0) changed = true;
+      claims.delete(token);
+      ambiguousRecallProtectionTokens.get(sessionKey)?.delete(token);
+    } else {
+      for (const id of targetIds) {
+        if (set.delete(id)) changed = true;
+      }
+      if (set.size === 0) {
+        claims.delete(token);
+        ambiguousRecallProtectionTokens.get(sessionKey)?.delete(token);
       }
     }
-    if (!changed) return cur;
-    const copy = { ...cur };
-    if (next.size === 0) {
-      delete copy[sessionKey];
-    } else {
-      copy[sessionKey] = next;
+  };
+
+  if (ownerToken !== undefined) {
+    removeFromToken(ownerToken);
+  } else {
+    for (const token of Array.from(claims.keys())) {
+      removeFromToken(token);
     }
-    return copy;
-  });
+  }
+
+  if (claims.size === 0) {
+    recallProtectionClaims.delete(sessionKey);
+  }
+  const ambSet = ambiguousRecallProtectionTokens.get(sessionKey);
+  if (ambSet && ambSet.size === 0) {
+    ambiguousRecallProtectionTokens.delete(sessionKey);
+  }
+  if (changed) {
+    syncRecallProtectedQueueSignal(sessionKey);
+  }
+}
+
+export function markRecallProtectionAmbiguous(
+  sessionKey: string,
+  ownerToken: symbol,
+): void {
+  const claims = recallProtectionClaims.get(sessionKey);
+  if (!claims?.has(ownerToken)) return;
+  let ambSet = ambiguousRecallProtectionTokens.get(sessionKey);
+  if (!ambSet) {
+    ambSet = new Set();
+    ambiguousRecallProtectionTokens.set(sessionKey, ambSet);
+  }
+  ambSet.add(ownerToken);
+}
+
+export function reconcileAmbiguousRecallQueueItems(
+  sessionKey: string,
+  activeQueueIds: Iterable<string>,
+): void {
+  const ambSet = ambiguousRecallProtectionTokens.get(sessionKey);
+  if (!ambSet || ambSet.size === 0) return;
+  const active = Array.from(activeQueueIds).filter(Boolean);
+  if (active.length === 0) return;
+  for (const token of Array.from(ambSet)) {
+    unprotectRecallQueueItems(sessionKey, active, token);
+  }
+}
+
+function completePendingRecallCleanup(
+  entry: PendingRecallCleanup,
+  trigger: "draft" | "recovery",
+): void {
+  if (!pendingRecallCleanups.has(entry)) return;
+  pendingRecallCleanups.delete(entry);
+  for (const qid of entry.queueItemIds) {
+    removeQueuedItemPayload(entry.sessionKey, qid, entry.writeStore);
+  }
+  unprotectRecallQueueItems(
+    entry.sessionKey,
+    entry.queueItemIds,
+    entry.ownerToken,
+  );
+  if (trigger === "draft" && recallRecoveryPayloads.has(entry.sessionKey)) {
+    void clearRecallRecoveryPayload(entry.sessionKey, entry.writeStore).catch(
+      () => {},
+    );
+  }
+}
+
+function flushPendingRecallCleanups(
+  namespace: DraftNamespace,
+  key: string,
+  completedSeq: number,
+  writtenValue: unknown | null,
+): void {
+  if (namespace !== "prompt_drafts" || pendingRecallCleanups.size === 0) return;
+  const isRecoveryKey = key.startsWith(RECALL_RECOVERY_STORE_PREFIX);
+  const sessionKey = isRecoveryKey
+    ? key.slice(RECALL_RECOVERY_STORE_PREFIX.length)
+    : key;
+  for (const entry of Array.from(pendingRecallCleanups)) {
+    if (entry.sessionKey !== sessionKey) continue;
+    if (
+      !isRecoveryKey &&
+      entry.minDraftWriteSeq !== undefined &&
+      completedSeq >= entry.minDraftWriteSeq
+    ) {
+      completePendingRecallCleanup(entry, "draft");
+    } else if (
+      isRecoveryKey &&
+      writtenValue !== null &&
+      entry.minRecoveryWriteSeq !== undefined &&
+      completedSeq >= entry.minRecoveryWriteSeq
+    ) {
+      completePendingRecallCleanup(entry, "recovery");
+    }
+  }
+}
+
+export function registerPendingRecallCleanup(
+  sessionKey: string,
+  queueItemIds: Iterable<string>,
+  opts: {
+    ownerToken: symbol;
+    minDraftWriteSeq?: number;
+    minRecoveryWriteSeq?: number;
+    writeStore?: DraftStoreWriter;
+  },
+): () => void {
+  const ids = Array.from(queueItemIds).filter(Boolean);
+  if (ids.length === 0) return () => {};
+
+  const draftQueueKey = writeQueueKey("prompt_drafts", sessionKey);
+  const recoveryQueueKey = writeQueueKey(
+    "prompt_drafts",
+    RECALL_RECOVERY_STORE_PREFIX + sessionKey,
+  );
+
+  if (
+    opts.minDraftWriteSeq !== undefined &&
+    (confirmedWriteSeq.get(draftQueueKey) ?? 0) >= opts.minDraftWriteSeq
+  ) {
+    for (const qid of ids) {
+      removeQueuedItemPayload(sessionKey, qid, opts.writeStore);
+    }
+    unprotectRecallQueueItems(sessionKey, ids, opts.ownerToken);
+    if (recallRecoveryPayloads.has(sessionKey)) {
+      void clearRecallRecoveryPayload(sessionKey, opts.writeStore).catch(
+        () => {},
+      );
+    }
+    return () => {};
+  }
+  if (
+    opts.minRecoveryWriteSeq !== undefined &&
+    recallRecoveryPayloads.has(sessionKey) &&
+    (confirmedWriteSeq.get(recoveryQueueKey) ?? 0) >= opts.minRecoveryWriteSeq
+  ) {
+    for (const qid of ids) {
+      removeQueuedItemPayload(sessionKey, qid, opts.writeStore);
+    }
+    unprotectRecallQueueItems(sessionKey, ids, opts.ownerToken);
+    return () => {};
+  }
+
+  const entry: PendingRecallCleanup = {
+    sessionKey,
+    queueItemIds: ids,
+    ownerToken: opts.ownerToken,
+    minDraftWriteSeq: opts.minDraftWriteSeq,
+    minRecoveryWriteSeq: opts.minRecoveryWriteSeq,
+    writeStore: opts.writeStore,
+  };
+  pendingRecallCleanups.add(entry);
+  return () => {
+    pendingRecallCleanups.delete(entry);
+  };
 }
 
 export function pruneQueuedItemPayloads(
@@ -2531,14 +2787,20 @@ export function resetDraftRegistryForTest(): void {
   interviewDrafts.clear();
   storedDraftSessions = [];
   latestWriteSeq.clear();
+  confirmedWriteSeq.clear();
   writeTails.clear();
   inDurableDispatch.clear();
   pendingLegacyCleanupKeys.clear();
   postWriteSuccessCallbacks.clear();
+  recallProtectionClaims.clear();
+  ambiguousRecallProtectionTokens.clear();
+  activeQueueRecallSessions.clear();
+  pendingRecallCleanups.clear();
   nextWriteSeq = 0;
   canonicalWriter = null;
   setUnsentDraftMap({});
   setDraftWriteFailureMap({});
   setRecallProtectedQueueMap({});
+  setRecallingQueueSessions({});
   resetAllReferences();
 }

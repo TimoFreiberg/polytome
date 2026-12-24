@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  acquireSessionQueueRecall,
   awaitDraftPersistence,
   beginPromptRecall,
   cancelDraftSubmission,
@@ -23,16 +24,21 @@ import {
   hasUnsentDraft,
   hydrateDraftRegistry,
   interviewDraftStoreKey,
+  isSessionRecallingQueue,
+  markRecallProtectionAmbiguous,
   protectRecallQueueItems,
   pruneQueuedItemPayloads,
   RECALL_RECOVERY_STORE_PREFIX,
   reconcileAcceptedDraft,
+  reconcileAmbiguousRecallQueueItems,
   reconcileLaunchedRecallStash,
   recordDraftEdit,
   recordDraftSubmission,
   recordInterviewDraftEdit,
   recordRejectedFirstPrompt,
   registerMountedDraftEditor,
+  registerPendingRecallCleanup,
+  removeQueuedItemPayload,
   resetDraftRegistryForTest,
   restoreRejectedFirstPromptPayload,
   retryAllFailedDraftWrites,
@@ -41,6 +47,7 @@ import {
   saveQueuedItemPayload,
   saveRecallRecoveryPayload,
   saveStoredDraftSessions,
+  setCanonicalDraftWriter,
   swapStashedRecallDraft,
   unprotectRecallQueueItems,
   type DraftNamespace,
@@ -1637,5 +1644,217 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
     // resetDraftRegistryForTest clears protection state.
     resetDraftRegistryForTest();
     expect(getRecallProtectedQueueIds("local:s1").size).toBe(0);
+  });
+
+  it("serializes queue recall per session and isolates overlapping token-owned protections", async () => {
+    const writeStore = vi.fn(async () => {});
+    const q1Payload = { parts: ["First"], images: [] };
+    const q2Payload = { parts: ["Second"], images: [] };
+
+    saveQueuedItemPayload("local:s1", "q1", q1Payload, writeStore);
+    saveQueuedItemPayload("local:s1", "q2", q2Payload, writeStore);
+    pruneQueuedItemPayloads("local:s1", ["q1", "q2"], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+
+    // Session-scoped recall lock prevents concurrent recalls on the same session
+    // while allowing independent sessions to proceed.
+    expect(isSessionRecallingQueue("local:s1")).toBe(false);
+    const releaseS1 = acquireSessionQueueRecall("local:s1");
+    expect(releaseS1).not.toBeNull();
+    expect(isSessionRecallingQueue("local:s1")).toBe(true);
+    expect(acquireSessionQueueRecall("local:s1")).toBeNull();
+
+    const releaseS2 = acquireSessionQueueRecall("local:s2");
+    expect(releaseS2).not.toBeNull();
+    expect(isSessionRecallingQueue("local:s2")).toBe(true);
+    releaseS2?.();
+    expect(isSessionRecallingQueue("local:s2")).toBe(false);
+
+    releaseS1?.();
+    releaseS1?.(); // idempotent
+    expect(isSessionRecallingQueue("local:s1")).toBe(false);
+    const releaseAgain = acquireSessionQueueRecall("local:s1");
+    expect(releaseAgain).not.toBeNull();
+    releaseAgain?.();
+
+    // Overlapping token-owned protections do not release each other's claims.
+    const tokenA = protectRecallQueueItems("local:s1", ["q1", "q2"]);
+    const tokenB = protectRecallQueueItems("local:s1", ["q2"]);
+
+    unprotectRecallQueueItems("local:s1", ["q2"], tokenB);
+    expect(getRecallProtectedQueueIds("local:s1").has("q2")).toBe(true);
+
+    pruneQueuedItemPayloads("local:s1", [], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getQueuedItemPayload("local:s1", "q2")).toEqual(q2Payload);
+    expect(getQueuedItemPayload("local:s1", "q1")).toEqual(q1Payload);
+
+    // Once tokenA releases q2, q2 is pruned while q1 remains protected until released.
+    unprotectRecallQueueItems("local:s1", ["q2"], tokenA);
+    pruneQueuedItemPayloads("local:s1", [], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getQueuedItemPayload("local:s1", "q2")).toBeNull();
+    expect(getQueuedItemPayload("local:s1", "q1")).toEqual(q1Payload);
+
+    unprotectRecallQueueItems("local:s1", undefined, tokenA);
+    pruneQueuedItemPayloads("local:s1", [], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getQueuedItemPayload("local:s1", "q1")).toBeNull();
+    expect(getRecallProtectedQueueIds("local:s1").size).toBe(0);
+  });
+
+  it("retains ambiguous recall protection until snapshot reconciliation or explicit removal", async () => {
+    const writeStore = vi.fn(async () => {});
+    const q1Payload = { parts: ["First"], images: [] };
+    const q2Payload = { parts: ["Second"], images: [] };
+
+    saveQueuedItemPayload("local:s1", "q1", q1Payload, writeStore);
+    saveQueuedItemPayload("local:s1", "q2", q2Payload, writeStore);
+    pruneQueuedItemPayloads("local:s1", ["q1", "q2"], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+
+    const ambToken = protectRecallQueueItems("local:s1", ["q1", "q2"]);
+    markRecallProtectionAmbiguous("local:s1", ambToken);
+
+    // Early removal / empty queue update must NOT prune ambiguously protected items.
+    pruneQueuedItemPayloads("local:s1", [], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getQueuedItemPayload("local:s1", "q1")).toEqual(q1Payload);
+    expect(getQueuedItemPayload("local:s1", "q2")).toEqual(q2Payload);
+
+    // Snapshot reconciliation confirming q1 is still queued releases q1's ambiguous
+    // protection while leaving absent q2 protected.
+    reconcileAmbiguousRecallQueueItems("local:s1", ["q1"]);
+    expect(getRecallProtectedQueueIds("local:s1").has("q1")).toBe(false);
+    expect(getRecallProtectedQueueIds("local:s1").has("q2")).toBe(true);
+
+    // Subsequent removal of q1 (e.g. normal completion) now prunes q1, while q2 stays protected.
+    pruneQueuedItemPayloads("local:s1", [], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getQueuedItemPayload("local:s1", "q1")).toBeNull();
+    expect(getQueuedItemPayload("local:s1", "q2")).toEqual(q2Payload);
+
+    // Explicit removal of q2 (e.g. subsequent recall/cancel) clears its ambiguous protection.
+    removeQueuedItemPayload("local:s1", "q2", writeStore);
+    expect(getQueuedItemPayload("local:s1", "q2")).toBeNull();
+    expect(getRecallProtectedQueueIds("local:s1").size).toBe(0);
+  });
+
+  it("releases failed-persistence recall protection and deletes cached queued payload on retry", async () => {
+    let failDraft = true;
+    let failRecovery = true;
+    const writes: Array<{ key: string; value: unknown | null }> = [];
+    const writeStore = vi.fn(async (key: string, value: unknown | null) => {
+      writes.push({ key, value });
+      if ((key === "local:s1" || key === "local:s2") && failDraft) {
+        throw new Error("draft disk full");
+      }
+      if (
+        (key === `${RECALL_RECOVERY_STORE_PREFIX}local:s1` ||
+          key === `${RECALL_RECOVERY_STORE_PREFIX}local:s2`) &&
+        failRecovery
+      ) {
+        throw new Error("recovery disk full");
+      }
+    });
+    setCanonicalDraftWriter(async (_ns, key, value) => writeStore(key, value));
+
+    const q2Payload = {
+      parts: ["Withdrawn Q2"],
+      images: [{ media_type: "image/png", data_base64: "IMG2" }],
+    };
+    saveQueuedItemPayload("local:s1", "q2", q2Payload, writeStore);
+    pruneQueuedItemPayloads("local:s1", ["q2"], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+
+    const token = protectRecallQueueItems("local:s1", ["q2"]);
+    const recPromise = saveRecallRecoveryPayload("local:s1", q2Payload, writeStore);
+    const minRecoveryWriteSeq = getLatestDraftWriteSeq(
+      "prompt_drafts",
+      `${RECALL_RECOVERY_STORE_PREFIX}local:s1`,
+    );
+    await expect(recPromise).rejects.toThrow("recovery disk full");
+
+    recordDraftEdit(
+      "local:s1",
+      { ...q2Payload, recall_stash: null, failed_prompt: null },
+      writeStore,
+      { immediate: true },
+    );
+    const minDraftWriteSeq = getLatestDraftWriteSeq("prompt_drafts", "local:s1");
+    expect(await awaitDraftPersistence("local:s1", minDraftWriteSeq)).toBe(false);
+
+    registerPendingRecallCleanup("local:s1", ["q2"], {
+      ownerToken: token,
+      minDraftWriteSeq,
+      minRecoveryWriteSeq,
+      writeStore,
+    });
+
+    // While both writes remain failed, q2 stays protected and is not pruned.
+    pruneQueuedItemPayloads("local:s1", [], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+    expect(getRecallProtectedQueueIds("local:s1").has("q2")).toBe(true);
+    expect(getQueuedItemPayload("local:s1", "q2")).toEqual(q2Payload);
+
+    // Retry draft write once storage recovers: protection is released, __queued__ is
+    // cleaned up, and stale recovery entry is cleared.
+    failDraft = false;
+    failRecovery = false;
+    expect(await retrySessionDraftWrite("local:s1", writeStore)).toBe(true);
+    await Promise.all(getPendingDraftWritePromises());
+
+    expect(getRecallProtectedQueueIds("local:s1").size).toBe(0);
+    expect(getQueuedItemPayload("local:s1", "q2")).toBeNull();
+    expect(getRecallRecoveryPayload("local:s1")).toBeNull();
+    expect(
+      writes.some((w) => w.key === "__queued__:local:s1" && w.value === null),
+    ).toBe(true);
+
+    // Case 2: Recovery write succeeds on retryAllFailedDraftWrites while draft write
+    // still fails — protection is released and __queued__ is cleaned up, while recovery
+    // payload stays intact until draft persists.
+    failDraft = true;
+    failRecovery = true;
+    saveQueuedItemPayload("local:s2", "q3", q2Payload, writeStore);
+    pruneQueuedItemPayloads("local:s2", ["q3"], writeStore);
+    await Promise.all(getPendingDraftWritePromises());
+
+    const token2 = protectRecallQueueItems("local:s2", ["q3"]);
+    const rec2 = saveRecallRecoveryPayload("local:s2", q2Payload, writeStore);
+    const minRec2 = getLatestDraftWriteSeq(
+      "prompt_drafts",
+      `${RECALL_RECOVERY_STORE_PREFIX}local:s2`,
+    );
+    await expect(rec2).rejects.toThrow("recovery disk full");
+
+    recordDraftEdit(
+      "local:s2",
+      { ...q2Payload, recall_stash: null, failed_prompt: null },
+      writeStore,
+      { immediate: true },
+    );
+    const minDraft2 = getLatestDraftWriteSeq("prompt_drafts", "local:s2");
+    expect(await awaitDraftPersistence("local:s2", minDraft2)).toBe(false);
+
+    registerPendingRecallCleanup("local:s2", ["q3"], {
+      ownerToken: token2,
+      minDraftWriteSeq: minDraft2,
+      minRecoveryWriteSeq: minRec2,
+      writeStore,
+    });
+
+    // Only recovery succeeds (draft stays failing for local:s2 via custom writer).
+    failRecovery = false;
+    setCanonicalDraftWriter(async (_ns, key, value) => {
+      if (key === "local:s2") throw new Error("draft still full");
+      await writeStore(key, value);
+    });
+    await retryAllFailedDraftWrites();
+    await Promise.all(getPendingDraftWritePromises());
+
+    expect(getRecallProtectedQueueIds("local:s2").size).toBe(0);
+    expect(getQueuedItemPayload("local:s2", "q3")).toBeNull();
+    expect(getRecallRecoveryPayload("local:s2")).toEqual(q2Payload);
   });
 });

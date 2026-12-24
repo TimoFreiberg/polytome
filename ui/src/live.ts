@@ -55,6 +55,7 @@ import {
   isPasteBlock,
   onNextDraftWriteSuccess,
   reconcileAcceptedDraft,
+  reconcileAmbiguousRecallQueueItems,
   reconcileLaunchedRecallStash,
   recordDraftEdit,
   recordRejectedFirstPrompt,
@@ -383,6 +384,10 @@ export function createSessionViewsStore(opts?: {
   function replace(id: string, snapshot: SessionViewSnapshot) {
     snapshotGen.set(id, (snapshotGen.get(id) ?? 0) + 1);
     set(id, reconcile(snapshot, { key: null, merge: true }));
+    reconcileAmbiguousRecallQueueItems(
+      id,
+      snapshot.queued_inputs.map((q) => q.id),
+    );
     touch(id);
     enforceLru();
   }
