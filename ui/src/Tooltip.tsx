@@ -37,6 +37,11 @@ function isShortcutChord(candidate: string): boolean {
   return false;
 }
 
+export function shortcutTitle(label: string, chord?: string | null): string {
+  const trimmed = chord?.trim();
+  return trimmed ? `${label} (${trimmed})` : label;
+}
+
 export function parseTooltipContent(
   raw: string,
   explicitShortcut?: string,
@@ -75,7 +80,12 @@ function findTooltipTarget(node: EventTarget | null): HTMLElement | null {
   const target = node.closest<HTMLElement>(TOOLTIP_TARGET_SELECTOR);
   if (!target) return null;
   if (target.closest(EXCLUDED_ANCESTOR_SELECTOR)) return null;
-  if (target.closest(".session") && !target.matches(".session-pin, .archive")) return null;
+  if (
+    target.closest(".session") &&
+    !target.matches(".session-pin, .session-unsnooze, .archive")
+  ) {
+    return null;
+  }
   return target;
 }
 

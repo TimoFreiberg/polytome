@@ -9,6 +9,8 @@ import {
 import { Portal } from "solid-js/web";
 import { isRecordingShortcut } from "./keys";
 
+export const MODAL_OPENED_EVENT = "pt-modal-opened";
+
 const ModalContext = createContext<string | null>(null);
 
 export function useModalId(): string | null {
@@ -328,6 +330,7 @@ export function Modal(p: ModalProps) {
       onKeyDown: (e) => p.onKeyDown?.(e),
     };
     modalStack.push(layer);
+    window.dispatchEvent(new CustomEvent(MODAL_OPENED_EVENT));
 
     queueMicrotask(() => {
       if (topModal()?.id !== layerId) return;

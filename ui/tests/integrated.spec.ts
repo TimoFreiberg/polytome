@@ -566,7 +566,7 @@ test("real polytoken 0.10.3 daemon lifecycle through the GUI", async ({
       .poll(() => facetPop.locator(".pop-item").count(), { timeout: 15_000 })
       .toBeGreaterThan(0);
 
-    // Open compact Session & MCP popover, change title and star, then navigate to Advanced -> Inspect VFS.
+    // Open compact Session & MCP popover, change title and star, then expand Session info -> Inspect VFS.
     await page.getByTitle("Open Session settings").click();
     const controls = page.locator("[data-settings-popover]");
     await expect(controls).toBeVisible({ timeout: 15_000 });
@@ -583,7 +583,7 @@ test("real polytoken 0.10.3 daemon lifecycle through the GUI", async ({
       controls.getByRole("button", { name: "Unstar", exact: true }),
     ).toBeVisible({ timeout: 15_000 });
 
-    await controls.getByRole("button", { name: "Advanced" }).click();
+    await controls.locator("summary", { hasText: "Session info" }).click();
     await controls.getByLabel("VFS path").fill("polytoken://themes");
     await controls.getByRole("button", { name: "Inspect VFS" }).click();
     await expect(controls.locator("pre.muted").last()).toContainText(

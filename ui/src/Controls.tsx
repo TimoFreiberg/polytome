@@ -25,8 +25,10 @@ import type {
   WarmCacheStatus,
 } from "./bridge-contract";
 import type { ExportSessionResponse } from "./responses";
-import { binding, pretty } from "./keys";
+import { binding, isImeEvent, pretty } from "./keys";
+import { hasOpenModal, MODAL_OPENED_EVENT } from "./Modal";
 import { SwitchRow } from "./SwitchRow";
+import { shortcutTitle } from "./Tooltip";
 
 export type SessionPopupKind =
   | ""
@@ -243,9 +245,6 @@ export function SessionFooter(p: {
   const [starredOverride, setStarredOverride] = createSignal<boolean | null>(
     null,
   );
-  const [monitor, setMonitor] = createSignal(
-    h().permission_monitor === "unknown" ? "" : h().permission_monitor,
-  );
   const [optKey, setOptKey] = createSignal("");
   const [optJson, setOptJson] = createSignal("null");
   const [vfsPath, setVfsPath] = createSignal("polytoken://themes");
@@ -354,7 +353,7 @@ export function SessionFooter(p: {
     if (
       document.activeElement instanceof HTMLElement &&
       document.activeElement !== target &&
-      container.contains(document.activeElement)
+      document.activeElement !== document.body
     ) {
       document.activeElement.blur();
     }
@@ -389,6 +388,7 @@ export function SessionFooter(p: {
   }
 
   function focusPopupInitial(next: SessionPopupKind) {
+    if (hasOpenModal()) return;
     const popEl = getActivePopEl();
     if (!popEl) return;
     if (next === "goal") {
@@ -451,13 +451,6 @@ export function SessionFooter(p: {
       setActiveModelIdx(Math.max(0, idx));
     } else if (next === "settings") {
       setTitle(h().title);
-      setMonitor(
-        h().permission_monitor === "unknown" ? "" : h().permission_monitor,
-      );
-    } else if (next === "advanced") {
-      setMonitor(
-        h().permission_monitor === "unknown" ? "" : h().permission_monitor,
-      );
     }
     setPopup(next);
     const seq = popupInstanceSeq;
@@ -492,9 +485,6 @@ export function SessionFooter(p: {
   createEffect(() => {
     key();
     setTitle(h().title);
-    setMonitor(
-      h().permission_monitor === "unknown" ? "" : h().permission_monitor,
-    );
     setStarredOverride(null);
   });
 
@@ -510,10 +500,51 @@ export function SessionFooter(p: {
       }
       openPopup("");
     };
+    const ownsEvent = (popEl: HTMLElement, e: KeyboardEvent): boolean => {
+      if (hasOpenModal()) return false;
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const activeEl =
+        document.activeElement instanceof Element
+          ? document.activeElement
+          : null;
+      for (const node of [targetEl, activeEl]) {
+        if (!node) continue;
+        const foreign = node.closest(
+          '[role="dialog"], [aria-modal="true"], [data-modal-backdrop], .context-menu, [data-pt-select-menu]',
+        );
+        if (foreign && foreign !== popEl && !popEl.contains(foreign)) {
+          return false;
+        }
+      }
+      if (
+        (targetEl && (popEl.contains(targetEl) || rootEl?.contains(targetEl))) ||
+        (activeEl && (popEl.contains(activeEl) || rootEl?.contains(activeEl)))
+      ) {
+        return true;
+      }
+      const focusOnDocument =
+        !activeEl ||
+        activeEl === document.body ||
+        activeEl === document.documentElement;
+      const targetOnDocument =
+        !targetEl ||
+        targetEl === document.body ||
+        targetEl === document.documentElement;
+      if (focusOnDocument && targetOnDocument) {
+        if (e.key === "Escape") return true;
+        if (popEl.querySelector("[data-kbd-focus]")) return true;
+      }
+      return false;
+    };
+    const onModalOpened = () => {
+      if (popup()) openPopup("");
+    };
     const onKey = (e: KeyboardEvent) => {
       const kind = popup();
-      if (!kind || e.isComposing || e.defaultPrevented) return;
+      if (!kind || hasOpenModal() || isImeEvent(e) || e.defaultPrevented) return;
       if (e.target instanceof Element && e.target.closest(".pin")) return;
+      const popEl = getActivePopEl();
+      if (!popEl || !ownsEvent(popEl, e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -523,8 +554,6 @@ export function SessionFooter(p: {
       // Allow global Meta/Ctrl app shortcuts (e.g. toggling another popup) through,
       // except Cmd/Ctrl+Enter inside Goal textarea.
       if ((e.metaKey || e.ctrlKey) && kind !== "goal") return;
-      const popEl = getActivePopEl();
-      if (!popEl) return;
 
       if (kind === "facet" || kind === "permissions") {
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -705,7 +734,8 @@ export function SessionFooter(p: {
           return;
         }
         if (
-          (e.key === "Enter" || (e.key === " " && !inTextEntry)) &&
+          !inTextEntry &&
+          (e.key === "Enter" || e.key === " ") &&
           kbdTarget instanceof HTMLButtonElement
         ) {
           e.preventDefault();
@@ -731,11 +761,13 @@ export function SessionFooter(p: {
     window.addEventListener("pointerdown", onOutside);
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("pt-session-popup", onOpenEvent);
+    window.addEventListener(MODAL_OPENED_EVENT, onModalOpened);
     onCleanup(() => {
       disarmContext();
       window.removeEventListener("pointerdown", onOutside);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("pt-session-popup", onOpenEvent);
+      window.removeEventListener(MODAL_OPENED_EVENT, onModalOpened);
     });
   });
 
@@ -1212,6 +1244,7 @@ export function SessionFooter(p: {
             value={goalDraft()}
             onInput={(e) => setGoalDraft(e.currentTarget.value)}
             onKeyDown={(e) => {
+              if (isImeEvent(e)) return;
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault();
                 submitGoal();
@@ -1423,6 +1456,7 @@ export function SessionFooter(p: {
                       value={title()}
                       onInput={(e) => setTitle(e.currentTarget.value)}
                       onKeyDown={(e) => {
+                        if (isImeEvent(e)) return;
                         if (
                           e.key === "Enter" &&
                           !off() &&
@@ -1585,6 +1619,63 @@ export function SessionFooter(p: {
                     </div>
                   )}
                 </For>
+                <details data-session-info-disclosure>
+                  <summary>Session info</summary>
+                  <div class="row">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void run("tools", {
+                          type: "get_effective_tools",
+                          session_key: key(),
+                        })
+                      }
+                    >
+                      Effective tools
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void run("lsp", {
+                          type: "lsp_status",
+                          session_key: key(),
+                        })
+                      }
+                    >
+                      Language servers
+                    </button>
+                  </div>
+                  <div class="pop-section">VFS</div>
+                  <div class="row">
+                    <input
+                      class="fill"
+                      aria-label="VFS path"
+                      value={vfsPath()}
+                      onInput={(e) => setVfsPath(e.currentTarget.value)}
+                    />
+                    <button
+                      type="button"
+                      disabled={off()}
+                      onClick={() =>
+                        void run("vfs", {
+                          type: "read_vfs",
+                          session_key: key(),
+                          path: vfsPath().trim(),
+                        })
+                      }
+                    >
+                      Inspect VFS
+                    </button>
+                  </div>
+                  <div class="pop-section">Model options</div>
+                  <pre class="muted">
+                    {JSON.stringify(h().model_options, null, 2)}
+                  </pre>
+                  <div class="pop-section">Plugins</div>
+                  <pre class="muted">
+                    {JSON.stringify(c().plugins, null, 2)}
+                  </pre>
+                </details>
               </>
             }
           >
@@ -1659,39 +1750,8 @@ export function SessionFooter(p: {
               Config reload updates daemon config and plugins. It does not
               rotate live credentials or shell-only changes without restarting.
             </p>
-            <div class="pop-section">Permission monitor</div>
-            <div class="row">
-              <input
-                class="fill"
-                type="text"
-                aria-label="Permission monitor"
-                placeholder="Monitor mode…"
-                value={monitor()}
-                onInput={(e) => setMonitor(e.currentTarget.value)}
-              />
-              <button
-                type="button"
-                disabled={
-                  off() ||
-                  !monitor().trim() ||
-                  monitor().trim() === h().permission_monitor
-                }
-                onClick={() =>
-                  void run("monitor", {
-                    type: "set_permission_monitor",
-                    session_key: key(),
-                    mode: monitor().trim(),
-                  })
-                }
-              >
-                Save monitor
-              </button>
-            </div>
             <details>
               <summary>Model options</summary>
-              <pre class="muted">
-                {JSON.stringify(h().model_options, null, 2)}
-              </pre>
               <div class="row">
                 <input
                   class="fill"
@@ -1717,84 +1777,37 @@ export function SessionFooter(p: {
                 onInput={(e) => setOptJson(e.currentTarget.value)}
               />
             </details>
-            <div class="pop-section">VFS</div>
+            <div class="pop-section">Export</div>
             <div class="row">
-              <input
-                class="fill"
-                aria-label="VFS path"
-                value={vfsPath()}
-                onInput={(e) => setVfsPath(e.currentTarget.value)}
-              />
               <button
                 type="button"
+                data-export-session="html"
                 disabled={off()}
                 onClick={() =>
-                  void run("vfs", {
-                    type: "read_vfs",
+                  void run("export-html", {
+                    type: "export_session",
                     session_key: key(),
-                    path: vfsPath().trim(),
+                    format: "html",
                   })
                 }
               >
-                Inspect VFS
+                Export HTML
+              </button>
+              <button
+                type="button"
+                data-export-session="tar"
+                disabled={off()}
+                onClick={() =>
+                  void run("export-tar", {
+                    type: "export_session",
+                    session_key: key(),
+                    format: "tar",
+                  })
+                }
+              >
+                Export tar
               </button>
             </div>
-            <details>
-              <summary>Extensions &amp; diagnostics</summary>
-              <div class="row">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void run("tools", {
-                      type: "get_effective_tools",
-                      session_key: key(),
-                    })
-                  }
-                >
-                  Effective tools
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void run("lsp", {
-                      type: "lsp_status",
-                      session_key: key(),
-                    })
-                  }
-                >
-                  Language servers
-                </button>
-                <button
-                  type="button"
-                  data-export-session="html"
-                  disabled={off()}
-                  onClick={() =>
-                    void run("export-html", {
-                      type: "export_session",
-                      session_key: key(),
-                      format: "html",
-                    })
-                  }
-                >
-                  Export HTML
-                </button>
-                <button
-                  type="button"
-                  data-export-session="tar"
-                  disabled={off()}
-                  onClick={() =>
-                    void run("export-tar", {
-                      type: "export_session",
-                      session_key: key(),
-                      format: "tar",
-                    })
-                  }
-                >
-                  Export tar
-                </button>
-              </div>
-              <pre class="muted">{JSON.stringify(c().plugins, null, 2)}</pre>
-            </details>
           </Show>
           <Show when={err()}>{(m) => <div class="error">{m()}</div>}</Show>
           <Show when={out()}>{(m) => <pre class="muted">{m()}</pre>}</Show>
@@ -1812,7 +1825,7 @@ export function SessionFooter(p: {
             gold: h().active_facet === "plan",
           }}
           data-popup-trigger="facet"
-          title={`Switch facet (${pretty(binding("facetMenu"))})`}
+          title={shortcutTitle("Switch facet", pretty(binding("facetMenu")))}
           onClick={() => togglePopup("facet")}
         >
           {h().active_facet}
@@ -1823,7 +1836,10 @@ export function SessionFooter(p: {
           class="foot-pill compose-model-btn truncate"
           classList={{ chosen: popup() === "model" }}
           data-popup-trigger="model"
-          title={`Switch model & effort (${pretty(binding("modelMenu"))})`}
+          title={shortcutTitle(
+            "Switch model & effort",
+            pretty(binding("modelMenu")),
+          )}
           onClick={() => togglePopup("model")}
         >
           <span class="compose-model-name truncate">{h().active_model}</span>
@@ -1858,7 +1874,10 @@ export function SessionFooter(p: {
             chosen: popup() === "settings" || popup() === "advanced",
           }}
           data-popup-trigger="settings"
-          title={`Open Session settings (${pretty(binding("mcpMenu"))})`}
+          title={shortcutTitle(
+            "Open Session settings",
+            pretty(binding("mcpMenu")),
+          )}
           aria-label="Session settings"
           onClick={() => togglePopup("settings")}
         >

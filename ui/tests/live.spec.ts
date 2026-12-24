@@ -1253,9 +1253,7 @@ test("long shell summary clamps to one line with full hover tooltip, chip previe
   await expect(settingsPop.getByText("Notification autodrain")).toHaveCount(0);
   await settingsPop.getByRole("button", { name: "Advanced" }).click();
   await expect(settingsPop.getByText("Notification autodrain")).toBeVisible();
-  await expect(settingsPop.getByLabel("Permission monitor")).toHaveValue(
-    "bypass",
-  );
+  await expect(settingsPop.getByLabel("Permission monitor")).toHaveCount(0);
 });
 
 test("diff +/- colors, single pinned FYI banner, external browser links, Option+Arrow in composer, popup hotkeys + keyboard nav, and popup RPC instance isolation", async ({

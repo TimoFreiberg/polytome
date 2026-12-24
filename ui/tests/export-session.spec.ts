@@ -229,8 +229,6 @@ test("Controls export buttons dispatch HTML and tar export_session RPCs", async 
   await expect(pop).toBeVisible();
 
   await pop.getByRole("button", { name: "Advanced" }).click();
-  // Open Extensions & diagnostics
-  await pop.locator("summary", { hasText: "Extensions & diagnostics" }).click();
 
   const htmlBtn = pop.locator('[data-export-session="html"]');
   const tarBtn = pop.locator('[data-export-session="tar"]');
