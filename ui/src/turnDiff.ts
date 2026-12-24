@@ -106,27 +106,97 @@ export interface ResolvedTurnScope {
   previews: TurnDiffPreviewItem[];
 }
 
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:/;
+
+function normalizePosixSegments(
+  raw: string,
+): { isAbsolute: boolean; segments: string[]; escaped: boolean } | null {
+  if (!raw || raw.includes("\0")) return null;
+  if (raw.startsWith("\\") || WINDOWS_DRIVE_RE.test(raw)) return null;
+  const isAbsolute = raw.startsWith("/");
+  const segments: string[] = [];
+  let escaped = false;
+  for (const part of raw.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (segments.length > 0) {
+        segments.pop();
+      } else if (!isAbsolute) {
+        escaped = true;
+      }
+      continue;
+    }
+    segments.push(part);
+  }
+  return { isAbsolute, segments, escaped };
+}
+
+/**
+ * Resolves `rawPath` to a normalized project-relative POSIX path if and only if
+ * it stays strictly inside `projectPath` (non-empty relative path without leading
+ * `/`, `\`, Windows drive prefixes, or `..` traversal above root).
+ * Returns `null` when the path is outside `projectPath`, invalid, or refers to
+ * the project root directory itself.
+ */
+export function resolveProjectRelativePath(
+  rawPath: string,
+  projectPath?: string,
+): string | null {
+  const parsed = normalizePosixSegments(rawPath);
+  if (!parsed || parsed.escaped) return null;
+
+  if (!parsed.isAbsolute) {
+    if (parsed.segments.length === 0) return null;
+    return parsed.segments.join("/");
+  }
+
+  if (!projectPath) return null;
+  const root = normalizePosixSegments(projectPath);
+  if (!root || !root.isAbsolute) return null;
+
+  if (parsed.segments.length <= root.segments.length) return null;
+  for (let i = 0; i < root.segments.length; i += 1) {
+    if (parsed.segments[i] !== root.segments[i]) return null;
+  }
+  return parsed.segments.slice(root.segments.length).join("/");
+}
+
 export function toRepoRelative(
   absPath: string,
   projectPath?: string,
-): { relPath: string; displayPath: string; workspace: string | null } {
-  const normRoot = projectPath?.replace(/\/+$/, "") || "";
-  const relPath =
-    normRoot && absPath.startsWith(`${normRoot}/`)
-      ? absPath.slice(normRoot.length + 1)
-      : absPath;
-  if (relPath.startsWith(".workspaces/")) {
-    const rest = relPath.slice(".workspaces/".length);
+): {
+  relPath: string;
+  displayPath: string;
+  workspace: string | null;
+  inProject: boolean;
+} {
+  const resolved = resolveProjectRelativePath(absPath, projectPath);
+  if (resolved === null) {
+    return {
+      relPath: absPath,
+      displayPath: absPath,
+      workspace: null,
+      inProject: false,
+    };
+  }
+  if (resolved.startsWith(".workspaces/")) {
+    const rest = resolved.slice(".workspaces/".length);
     const slash = rest.indexOf("/");
     if (slash > 0) {
       return {
-        relPath,
+        relPath: resolved,
         workspace: rest.slice(0, slash),
         displayPath: rest.slice(slash + 1),
+        inProject: true,
       };
     }
   }
-  return { relPath, displayPath: relPath, workspace: null };
+  return {
+    relPath: resolved,
+    displayPath: resolved,
+    workspace: null,
+    inProject: true,
+  };
 }
 
 export function buildTurnEdits(
@@ -143,12 +213,15 @@ export function buildTurnEdits(
     ) {
       continue;
     }
-    let item = byPath.get(entry.abs_path);
+    const { relPath, displayPath, workspace, inProject } = toRepoRelative(
+      entry.abs_path,
+      projectPath,
+    );
+    if (!inProject) {
+      continue;
+    }
+    let item = byPath.get(relPath);
     if (!item) {
-      const { relPath, displayPath, workspace } = toRepoRelative(
-        entry.abs_path,
-        projectPath,
-      );
       item = {
         absPath: entry.abs_path,
         relPath,
@@ -159,7 +232,7 @@ export function buildTurnEdits(
         removedLines: 0,
         hasCounts: false,
       };
-      byPath.set(entry.abs_path, item);
+      byPath.set(relPath, item);
     } else {
       item.kind = entry.kind;
     }
@@ -168,10 +241,10 @@ export function buildTurnEdits(
       let dup = false;
       if (entry.call_id) {
         const callKey = `${entry.subagent_id ?? ""}\0${entry.call_id}`;
-        let seen = seenCallsByPath.get(entry.abs_path);
+        let seen = seenCallsByPath.get(relPath);
         if (!seen) {
           seen = new Set<string>();
-          seenCallsByPath.set(entry.abs_path, seen);
+          seenCallsByPath.set(relPath, seen);
         }
         if (seen.has(callKey)) {
           dup = true;
@@ -247,20 +320,21 @@ function collectTurnPreviews(
     }
     const preview = entry.diff_preview;
     if (!preview) continue;
+    const { relPath, displayPath, workspace, inProject } = toRepoRelative(
+      entry.abs_path,
+      projectPath,
+    );
+    if (!inProject) continue;
     if (entry.call_id) {
       const callKey = `${entry.subagent_id ?? ""}\0${entry.call_id}`;
-      let seen = seenCallsByPath.get(entry.abs_path);
+      let seen = seenCallsByPath.get(relPath);
       if (!seen) {
         seen = new Set<string>();
-        seenCallsByPath.set(entry.abs_path, seen);
+        seenCallsByPath.set(relPath, seen);
       }
       if (seen.has(callKey)) continue;
       seen.add(callKey);
     }
-    const { relPath, displayPath, workspace } = toRepoRelative(
-      entry.abs_path,
-      projectPath,
-    );
     out.push({
       key: `${turnNumber}:${entry.subagent_id ?? ""}:${entry.call_id ?? seq}:${relPath}`,
       absPath: entry.abs_path,

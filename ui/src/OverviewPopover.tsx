@@ -9,7 +9,13 @@ import type {
 } from "./bridge-contract";
 import { isHtmlRelPath } from "./Documents";
 import { isImeEvent } from "./keys";
-import { buildTurnEdits, chooseDiffWorkspace, editKindBadge, type TurnEditFile } from "./Transcript";
+import { editKindBadge } from "./Transcript";
+import {
+  buildTurnEdits,
+  chooseDiffWorkspace,
+  resolveProjectRelativePath,
+  type TurnEditFile,
+} from "./turnDiff";
 
 type OverviewFileItem =
   | {
@@ -73,22 +79,9 @@ function formatMediaType(mediaType: string): string {
   return clean.toUpperCase();
 }
 
-function normalizePathKey(raw: string, projectPath?: string): string {
+function formatPlanDisplayPath(raw: string, projectPath?: string): string {
   if (!raw) return "";
-  const isAbsolute = raw.startsWith("/");
-  const collapsed = raw.replace(/\/{2,}/g, "/");
-  if (isAbsolute) {
-    const normRoot =
-      projectPath?.replace(/\/{2,}/g, "/").replace(/\/+$/, "") || "";
-    if (normRoot && collapsed.startsWith(`${normRoot}/`)) {
-      return collapsed
-        .slice(normRoot.length + 1)
-        .replace(/^(?:\.\/)+/, "")
-        .replace(/^\/+/, "");
-    }
-    return collapsed;
-  }
-  return collapsed.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
+  return resolveProjectRelativePath(raw, projectPath) ?? raw.replace(/\/{2,}/g, "/");
 }
 
 const basenameOf = (path: string) => path.split("/").at(-1) || path;
@@ -166,7 +159,7 @@ export function OverviewPopover(p: {
     const seenPaths = new Set<string>();
 
     for (const entry of p.view.attached.artifacts ?? []) {
-      const norm = normalizePathKey(entry.path, p.projectPath);
+      const norm = resolveProjectRelativePath(entry.path, p.projectPath);
       if (norm) seenPaths.add(norm);
       primary.push({
         key: `attached:${entry.artifact_key}`,
@@ -180,9 +173,8 @@ export function OverviewPopover(p: {
 
     for (const file of reviewItems()) {
       if (file.kind === "delete" || !isHtmlRelPath(file.relPath)) continue;
-      const norm = normalizePathKey(file.relPath, p.projectPath);
-      if (seenPaths.has(norm)) continue;
-      seenPaths.add(norm);
+      if (seenPaths.has(file.relPath)) continue;
+      seenPaths.add(file.relPath);
       primary.push({
         key: `evidence:${file.relPath}`,
         itemId: `artifact:evidence:${file.relPath}`,
@@ -194,7 +186,7 @@ export function OverviewPopover(p: {
     }
 
     for (const flag of p.view.attached.flags ?? []) {
-      const norm = normalizePathKey(flag.path, p.projectPath);
+      const norm = resolveProjectRelativePath(flag.path, p.projectPath);
       if (!norm || seenPaths.has(norm)) continue;
       seenPaths.add(norm);
       const mode = flag.mode?.trim() || undefined;
@@ -211,7 +203,7 @@ export function OverviewPopover(p: {
 
     for (const ev of p.evidence ?? []) {
       if (ev.kind !== "read" || !ev.abs_path) continue;
-      const norm = normalizePathKey(ev.abs_path, p.projectPath);
+      const norm = resolveProjectRelativePath(ev.abs_path, p.projectPath);
       if (!norm || seenPaths.has(norm)) continue;
       seenPaths.add(norm);
       reads.push({
@@ -302,7 +294,7 @@ export function OverviewPopover(p: {
           <div class="overview-body scroll">
             <Show when={activePlan()}>
               {(plan) => {
-                const planPath = () => normalizePathKey(plan().path || "", p.projectPath);
+                const planPath = () => formatPlanDisplayPath(plan().path || "", p.projectPath);
                 return (
                   <section class="overview-group" data-overview-group="plan">
                     <div class="overview-group-head">

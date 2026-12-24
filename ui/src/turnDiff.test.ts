@@ -6,11 +6,14 @@ import type {
 } from "./bridge-contract";
 import {
   buildSessionTurnDiffSummary,
+  buildTurnEdits,
   formatTurnPromptSnippet,
+  resolveProjectRelativePath,
   resolveTurnScope,
   sameDiffSpec,
   shouldClearTurnFilterForSpec,
   shouldSyncRangeCommits,
+  toRepoRelative,
   turnScopeOptionLabel,
 } from "./turnDiff";
 
@@ -426,5 +429,163 @@ describe("unloaded edits and authoritative refreshes", () => {
       expect(resolveTurnScope(empty, scope).valid).toBe(false);
     }
     expect(resolveTurnScope(empty, "all").valid).toBe(true);
+  });
+});
+
+describe("project-root containment (out-of-project filtering)", () => {
+  it("resolves in-project paths and rejects out-of-project, traversal, and invalid paths", () => {
+    expect(resolveProjectRelativePath("/repo/src/a.ts", "/repo")).toBe(
+      "src/a.ts",
+    );
+    expect(resolveProjectRelativePath("/repo/src/a.ts", "/repo///")).toBe(
+      "src/a.ts",
+    );
+    expect(
+      resolveProjectRelativePath("/repo/src/./sub/../a.ts", "/repo/"),
+    ).toBe("src/a.ts");
+    expect(
+      resolveProjectRelativePath(
+        "/repo/.workspaces/fix-1/src/a.ts",
+        "/repo",
+      ),
+    ).toBe(".workspaces/fix-1/src/a.ts");
+    expect(resolveProjectRelativePath(".//repo2/a", "/repo/")).toBe("repo2/a");
+    expect(resolveProjectRelativePath("./src/a.ts", "/repo")).toBe("src/a.ts");
+    expect(resolveProjectRelativePath("/repo/ lead.ts ", "/repo")).toBe(
+      " lead.ts ",
+    );
+
+    // Out-of-project absolute paths
+    expect(resolveProjectRelativePath("/repo2/a", "/repo")).toBeNull();
+    expect(resolveProjectRelativePath("/repo-other/foo.ts", "/repo")).toBeNull();
+    expect(resolveProjectRelativePath("/etc/hosts", "/repo")).toBeNull();
+    expect(
+      resolveProjectRelativePath(
+        "/Users/timo/.local/share/polytoken/sessions-v1/abc/scratch/user_feedback.md",
+        "/Users/timo/src/polytome",
+      ),
+    ).toBeNull();
+
+    // Traversal escaping root
+    expect(resolveProjectRelativePath("../outside.md", "/repo")).toBeNull();
+    expect(
+      resolveProjectRelativePath("src/../../outside.md", "/repo"),
+    ).toBeNull();
+    expect(
+      resolveProjectRelativePath("/repo/../etc/hosts", "/repo"),
+    ).toBeNull();
+
+    // Windows drive prefixes / backslashes / root-only / missing projectPath
+    expect(resolveProjectRelativePath("C:/repo/a.ts", "/repo")).toBeNull();
+    expect(resolveProjectRelativePath("C:\\repo\\a.ts", "/repo")).toBeNull();
+    expect(resolveProjectRelativePath("\\etc\\hosts", "/repo")).toBeNull();
+    expect(resolveProjectRelativePath("/repo", "/repo")).toBeNull();
+    expect(resolveProjectRelativePath("/repo/", "/repo")).toBeNull();
+    expect(resolveProjectRelativePath(".", "/repo")).toBeNull();
+    expect(resolveProjectRelativePath("/repo/src/a.ts", undefined)).toBeNull();
+  });
+
+  it("marks out-of-project paths with inProject=false in toRepoRelative", () => {
+    expect(toRepoRelative("/repo/src/app.ts", "/repo")).toEqual({
+      relPath: "src/app.ts",
+      displayPath: "src/app.ts",
+      workspace: null,
+      inProject: true,
+    });
+    expect(
+      toRepoRelative("/repo/.workspaces/ws-a/src/app.ts", "/repo"),
+    ).toEqual({
+      relPath: ".workspaces/ws-a/src/app.ts",
+      displayPath: "src/app.ts",
+      workspace: "ws-a",
+      inProject: true,
+    });
+    expect(
+      toRepoRelative(
+        "/Users/timo/.local/share/polytoken/sessions-v1/s1/scratch/user_feedback.md",
+        "/repo",
+      ).inProject,
+    ).toBe(false);
+    expect(toRepoRelative("/repo-sibling/a.ts", "/repo").inProject).toBe(false);
+  });
+
+  it("filters out-of-project edits from buildTurnEdits and buildSessionTurnDiffSummary", () => {
+    const transcript: TranscriptItem[] = [
+      makeTurn("t1", "p1", "Scratch only turn", 0),
+      makeTurn("t2", "p2", "Mixed turn", 1),
+    ];
+    const entries: EvidenceEntry[] = [
+      {
+        call_id: "c-scratch",
+        prompt_id: "p1",
+        turn_index: 0,
+        kind: "write",
+        abs_path:
+          "/Users/timo/.local/share/polytoken/sessions-v1/s1/scratch/user_feedback.md",
+        diff_preview: makePreview("user_feedback.md", 10, 0),
+      },
+      {
+        call_id: "c-etc",
+        prompt_id: "p2",
+        turn_index: 1,
+        kind: "edit",
+        abs_path: "/etc/hosts",
+        diff_preview: makePreview("/etc/hosts", 1, 0),
+      },
+      {
+        call_id: "c-sibling",
+        prompt_id: "p2",
+        turn_index: 1,
+        kind: "edit",
+        abs_path: "/repo-sibling/a.ts",
+        diff_preview: makePreview("/repo-sibling/a.ts", 2, 0),
+      },
+      {
+        call_id: "c-traversal",
+        prompt_id: "p2",
+        turn_index: 1,
+        kind: "edit",
+        abs_path: "../outside.md",
+        diff_preview: makePreview("../outside.md", 1, 0),
+      },
+      {
+        call_id: "c-in-project",
+        prompt_id: "p2",
+        turn_index: 1,
+        kind: "edit",
+        abs_path: "/repo/src/app.ts",
+        diff_preview: makePreview("src/app.ts", 3, 1),
+      },
+      {
+        call_id: "c-ws",
+        prompt_id: "p2",
+        turn_index: 1,
+        kind: "write",
+        abs_path: "/repo/.workspaces/fix-1/src/util.ts",
+        diff_preview: makePreview(".workspaces/fix-1/src/util.ts", 5, 0),
+      },
+    ];
+
+    const edits = buildTurnEdits(entries, "/repo");
+    expect(edits.map((e) => e.relPath)).toEqual([
+      "src/app.ts",
+      ".workspaces/fix-1/src/util.ts",
+    ]);
+
+    const summary = buildSessionTurnDiffSummary(transcript, entries, "/repo");
+    // Turn 1 had only a scratch edit, so it is omitted from turns.
+    expect(summary.turns.map((t) => t.turnId)).toEqual(["t2"]);
+    expect(summary.turns[0].files.map((f) => f.relPath)).toEqual([
+      "src/app.ts",
+      ".workspaces/fix-1/src/util.ts",
+    ]);
+    expect(summary.allFiles.map((f) => f.relPath)).toEqual([
+      "src/app.ts",
+      ".workspaces/fix-1/src/util.ts",
+    ]);
+    expect(summary.allPreviews.map((p) => p.relPath)).toEqual([
+      "src/app.ts",
+      ".workspaces/fix-1/src/util.ts",
+    ]);
   });
 });

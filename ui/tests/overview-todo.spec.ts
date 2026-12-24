@@ -675,7 +675,7 @@ test("FR 7–10 Search: RightSidebar seeds CommandPalette with trimmed one-time 
   expect(pageErrors).toEqual([]);
 });
 
-test("FR 7–10 OverviewPopover: relativizes only at project directory boundary (with trailing slash) and preserves absolute external paths", async ({
+test("FR 7–10 OverviewPopover: relativizes only at project directory boundary (with trailing slash) and excludes out-of-root paths", async ({
   page: p,
 }) => {
   const pageErrors: string[] = [];
@@ -794,42 +794,39 @@ test("FR 7–10 OverviewPopover: relativizes only at project directory boundary 
   const popover = p.locator("[data-overview-popover]");
   await expect(popover).toBeVisible();
 
-  // All three items (/repo/a -> a, flagged /repo2/a -> /repo2/a, flagged .//repo2/a -> repo2/a) must be distinct.
-  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("3");
+  // Out-of-project /repo2/a (flag + read) is excluded; in-project /repo/a -> a and .//repo2/a -> repo2/a remain distinct.
+  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("2");
 
   const readToggle = popover.locator("[data-overview-read-toggle]");
   await expect(readToggle).toBeVisible();
+  await expect(readToggle).toContainText("Read 1 file");
   await readToggle.click();
 
   const inRepoRow = popover.locator('[data-overview-item="file:read:a"]');
   const externalAbsRow = popover.locator('[data-overview-item="file:flag:/repo2/a"]');
+  const externalReadRow = popover.locator('[data-overview-item="file:read:/repo2/a"]');
   const relativeSiblingRow = popover.locator('[data-overview-item="file:flag:repo2/a"]');
 
   await expect(inRepoRow).toBeVisible();
   await expect(inRepoRow.locator("[data-overview-path]")).toHaveText("a");
 
-  await expect(externalAbsRow).toBeVisible();
-  await expect(externalAbsRow.locator("[data-overview-path]")).toHaveText("/repo2/a");
-  await expect(externalAbsRow.locator("[data-overview-mode]")).toHaveText("read");
+  await expect(externalAbsRow).toHaveCount(0);
+  await expect(externalReadRow).toHaveCount(0);
 
   await expect(relativeSiblingRow).toBeVisible();
   await expect(relativeSiblingRow.locator("[data-overview-path]")).toHaveText("repo2/a");
   await expect(relativeSiblingRow.locator("[data-overview-mode]")).toHaveText("read");
 
-  // Open each target while Overview stays open and verify distinct pane IDs and fs_read targets.
+  // Open each in-project target while Overview stays open and verify distinct pane IDs and fs_read targets.
   await inRepoRow.click();
   await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="fs:a"]')).toBeVisible();
-
-  await popover.locator('[data-overview-item="file:flag:/repo2/a"]').click();
-  await expect(popover).toBeVisible();
-  await expect(p.locator('[data-pane="fs:/repo2/a"]')).toBeVisible();
 
   await popover.locator('[data-overview-item="file:flag:repo2/a"]').click();
   await expect(popover).toBeVisible();
   await expect(p.locator('[data-pane="fs:repo2/a"]')).toBeVisible();
 
-  await expect.poll(() => fsReadPaths).toEqual(["a", "/repo2/a", "repo2/a"]);
+  await expect.poll(() => fsReadPaths).toEqual(["a", "repo2/a"]);
   expect(pageErrors).toEqual([]);
 });
 
@@ -984,7 +981,7 @@ test("OverviewPopover & Workbench: preserves significant leading/trailing filena
   expect(pageErrors).toEqual([]);
 });
 
-test("OverviewPopover layout: long external paths and flag modes remain unclipped and visually distinct at 1340x870 and 760x520", async ({
+test("OverviewPopover layout: long nested paths and flag modes remain unclipped and visually distinct at 1340x870 and 760x520", async ({
   page: p,
 }) => {
   const pageErrors: string[] = [];
@@ -1064,8 +1061,8 @@ test("OverviewPopover layout: long external paths and flag modes remain unclippe
             artifacts: [],
             surfaces: [],
             flags: [
-              { path: "/Users/timo/projects/alpha/src/index.ts", mode: "read" },
-              { path: "/Users/timo/projects/bravo/src/index.ts", mode: "write" },
+              { path: "/repo/packages/services/projects/alpha/src/index.ts", mode: "read" },
+              { path: "/repo/packages/services/projects/bravo/src/index.ts", mode: "write" },
             ],
             todos: [],
           },
@@ -1090,15 +1087,15 @@ test("OverviewPopover layout: long external paths and flag modes remain unclippe
     { width: 760, height: 520 },
   ]) {
     await p.setViewportSize(vp);
-    const alphaRow = popover.locator('[data-overview-item="file:flag:/Users/timo/projects/alpha/src/index.ts"]');
-    const bravoRow = popover.locator('[data-overview-item="file:flag:/Users/timo/projects/bravo/src/index.ts"]');
+    const alphaRow = popover.locator('[data-overview-item="file:flag:packages/services/projects/alpha/src/index.ts"]');
+    const bravoRow = popover.locator('[data-overview-item="file:flag:packages/services/projects/bravo/src/index.ts"]');
     await expect(alphaRow).toBeVisible();
     await expect(bravoRow).toBeVisible();
 
     await expect(alphaRow.locator("[data-overview-mode]")).toHaveText("read");
     await expect(bravoRow.locator("[data-overview-mode]")).toHaveText("write");
-    await expect(alphaRow.locator("[data-overview-path]")).toHaveText("/Users/timo/projects/alpha/src/index.ts");
-    await expect(bravoRow.locator("[data-overview-path]")).toHaveText("/Users/timo/projects/bravo/src/index.ts");
+    await expect(alphaRow.locator("[data-overview-path]")).toHaveText("packages/services/projects/alpha/src/index.ts");
+    await expect(bravoRow.locator("[data-overview-path]")).toHaveText("packages/services/projects/bravo/src/index.ts");
 
     const metrics = await popover.evaluate((popEl) => {
       const popRect = popEl.getBoundingClientRect();
@@ -3236,6 +3233,324 @@ test("Opening and closing Overview popover does not shift the transcript text co
     expect(closedAfter.composeWrap).toEqual(closedBefore.composeWrap);
     expect(closedAfter.todoBar).toEqual(closedBefore.todoBar);
   }
+
+  expect(pageErrors).toEqual([]);
+});
+
+test("OverviewPopover excludes out-of-project scratch/external edits, reads, and flags while keeping in-project and workspace files", async ({
+  page: p,
+}) => {
+  const pageErrors: string[] = [];
+  p.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const fsReadPaths: string[] = [];
+
+  const sessionScratchOnly = {
+    session_key: "local:scratch-only",
+    host_id: "local",
+    remote_host_label: null,
+    session_id: "scratch-only",
+    title: "Scratch Only",
+    project_path: "/repo/demo",
+    project_name: "demo",
+    starred: false,
+    lifecycle: "live",
+    activity: {},
+    archive_risk: { requires_double_confirm: false, at_risk_items: [] },
+    warm_cache: { state: "unknown_or_cold" },
+  };
+  const sessionMixed = {
+    ...sessionScratchOnly,
+    session_key: "local:mixed-paths",
+    session_id: "mixed-paths",
+    title: "Mixed Paths",
+  };
+
+  await p.routeWebSocket("**/api/bridge*", (ws) => {
+    ws.onMessage((raw) => {
+      const msg = JSON.parse(String(raw));
+      const { req, id } = msg;
+      if (!req || !id) return;
+      let data: unknown = { applied: true };
+      if (req.type === "get_bootstrap") {
+        data = {
+          sessions: [sessionScratchOnly, sessionMixed],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
+        };
+      } else if (req.type === "subscribe_session") {
+        const isMixed = req.session_key === "local:mixed-paths";
+        data = {
+          session_key: req.session_key,
+          daemon_epoch: "epoch-1",
+          cursor: "1",
+          has_older_history: false,
+          header: {
+            title: isMixed ? "Mixed Paths" : "Scratch Only",
+            title_is_manual: false,
+            starred: false,
+            cwd: "/repo/demo",
+            project_cwd: "/repo/demo",
+            active_facet: "execute",
+            active_model: "Model",
+            model_options: {},
+            permission_monitor: "ask",
+            notification_autodrain: false,
+          },
+          catalog: {
+            catalog_revision: "1",
+            context_clear_disabled: false,
+            facets: [],
+            models: [],
+            model_groups: [],
+            skills: [],
+            subagents: [],
+            mcp_servers: [],
+            plugins: [],
+          },
+          transcript: [
+            {
+              kind: "turn",
+              turn_id: "t1",
+              prompt_id: "p1",
+              user_prompt: { text: "Edit files" },
+              pre_answer_prose: [],
+              activity_groups: [],
+              final_answer_markdown: "Done.",
+              completion: { state: "completed_collapsed", duration_ms: 400 },
+            },
+          ],
+          interrogatives: [],
+          queued_inputs: [],
+          fyi_updates: [],
+          attached: isMixed
+            ? {
+                jobs: [],
+                artifacts: [
+                  {
+                    artifact_key: "scratch-report",
+                    kind: "html",
+                    title: "Scratch Report",
+                    path: "scratch/report.html",
+                    source: "scratch",
+                  },
+                ],
+                surfaces: [],
+                flags: [
+                  { path: "/etc/hosts", mode: "read" },
+                  { path: "../outside.md", mode: "read" },
+                  { path: "/repo/demo-sibling/a.ts", mode: "read" },
+                ],
+                todos: [],
+              }
+            : {
+                jobs: [],
+                artifacts: [],
+                surfaces: [],
+                flags: [
+                  {
+                    path: "/Users/tester/.local/share/polytoken/sessions-v1/scratch-only/scratch/user_feedback.md",
+                    mode: "read",
+                  },
+                  { path: "../outside.md", mode: "read" },
+                ],
+                todos: [],
+              },
+        };
+      } else if (req.type === "session_evidence") {
+        const scratchEntries = [
+          {
+            call_id: "e-scratch",
+            prompt_id: "p1",
+            turn_index: 0,
+            kind: "write",
+            abs_path:
+              "/Users/tester/.local/share/polytoken/sessions-v1/scratch-only/scratch/user_feedback.md",
+            diff_preview: {
+              summary: "Created user_feedback.md",
+              new_path: "user_feedback.md",
+              added_lines: 5,
+              removed_lines: 0,
+              omitted_line_count: 0,
+              lines: [],
+            },
+          },
+          {
+            call_id: "e-etc",
+            prompt_id: "p1",
+            turn_index: 0,
+            kind: "edit",
+            abs_path: "/etc/hosts",
+            diff_preview: {
+              summary: "Edited hosts",
+              new_path: "/etc/hosts",
+              added_lines: 1,
+              removed_lines: 0,
+              omitted_line_count: 0,
+              lines: [],
+            },
+          },
+          {
+            call_id: "e-sibling",
+            prompt_id: "p1",
+            turn_index: 0,
+            kind: "edit",
+            abs_path: "/repo/demo-sibling/a.ts",
+            diff_preview: {
+              summary: "Edited a.ts",
+              new_path: "/repo/demo-sibling/a.ts",
+              added_lines: 2,
+              removed_lines: 0,
+              omitted_line_count: 0,
+              lines: [],
+            },
+          },
+          {
+            call_id: "e-traversal",
+            prompt_id: "p1",
+            turn_index: 0,
+            kind: "edit",
+            abs_path: "../outside.md",
+            diff_preview: {
+              summary: "Edited outside.md",
+              new_path: "../outside.md",
+              added_lines: 1,
+              removed_lines: 0,
+              omitted_line_count: 0,
+              lines: [],
+            },
+          },
+          {
+            call_id: "r-scratch",
+            prompt_id: "p1",
+            turn_index: 0,
+            kind: "read",
+            abs_path:
+              "/Users/tester/.local/share/polytoken/sessions-v1/scratch-only/scratch/user_feedback.md",
+          },
+          {
+            call_id: "r-etc",
+            prompt_id: "p1",
+            turn_index: 0,
+            kind: "read",
+            abs_path: "/etc/hosts",
+          },
+        ];
+        data = {
+          session_key: req.session_key,
+          entries:
+            req.session_key === "local:mixed-paths"
+              ? [
+                  ...scratchEntries,
+                  {
+                    call_id: "e-project",
+                    prompt_id: "p1",
+                    turn_index: 0,
+                    kind: "edit",
+                    abs_path: "/repo/demo/src/app.ts",
+                    diff_preview: {
+                      summary: "Edited app.ts",
+                      new_path: "src/app.ts",
+                      added_lines: 4,
+                      removed_lines: 1,
+                      omitted_line_count: 0,
+                      lines: [],
+                    },
+                  },
+                  {
+                    call_id: "e-workspace",
+                    prompt_id: "p1",
+                    turn_index: 0,
+                    kind: "write",
+                    abs_path: "/repo/demo/.workspaces/ws-a/src/helper.ts",
+                    diff_preview: {
+                      summary: "Created helper.ts",
+                      new_path: ".workspaces/ws-a/src/helper.ts",
+                      added_lines: 8,
+                      removed_lines: 0,
+                      omitted_line_count: 0,
+                      lines: [],
+                    },
+                  },
+                  {
+                    call_id: "r-project",
+                    prompt_id: "p1",
+                    turn_index: 0,
+                    kind: "read",
+                    abs_path: "/repo/demo/README.md",
+                  },
+                ]
+              : scratchEntries,
+        };
+      } else if (req.type === "fs_read") {
+        fsReadPaths.push(String(req.rel_path));
+        data = {
+          rel_path: req.rel_path,
+          content: `content of ${req.rel_path}\n`,
+          sha256: "abc",
+          size: 24,
+          truncated: false,
+        };
+      }
+      ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+    });
+  });
+
+  await p.setViewportSize({ width: 1340, height: 870 });
+  await p.goto("/?pt_token=test");
+  await expect(p.locator(".session", { hasText: "Scratch Only" })).toBeVisible();
+
+  // Scratch-only session: Review and Files sections are hidden (empty state) and TurnEditsCard is absent.
+  await expect(p.locator("[data-turn-edits-card]")).toHaveCount(0);
+  await p.locator("[data-overview-trigger]").click();
+  const popover = p.locator("[data-overview-popover]");
+  await expect(popover).toBeVisible();
+  await expect(popover.locator('[data-overview-group="review"]')).toHaveCount(0);
+  await expect(popover.locator('[data-overview-group="files"]')).toHaveCount(0);
+  await expect(popover.locator("[data-overview-empty]")).toHaveText(
+    "Nothing in this session yet",
+  );
+
+  // Switch to Mixed Paths session: only in-project & .workspaces/<ws> edits, in-project reads, and attached scratch artifacts appear.
+  await p.locator(".session", { hasText: "Mixed Paths" }).click();
+  await p.locator("[data-overview-trigger]").click();
+  await expect(popover).toBeVisible();
+  await expect(popover.locator('[data-overview-count="review"]')).toHaveText("2");
+  await expect(
+    popover.locator('[data-overview-item="change:src/app.ts"]'),
+  ).toBeVisible();
+  await expect(
+    popover.locator('[data-overview-item="change:.workspaces/ws-a/src/helper.ts"]'),
+  ).toBeVisible();
+  await expect(popover.locator('[data-overview-item*="user_feedback"]')).toHaveCount(0);
+  await expect(popover.locator('[data-overview-item*="/etc/hosts"]')).toHaveCount(0);
+  await expect(popover.locator('[data-overview-item*="demo-sibling"]')).toHaveCount(0);
+  await expect(popover.locator('[data-overview-item*="outside.md"]')).toHaveCount(0);
+
+  // Files section has 2 items: attached scratch HTML artifact + 1 in-project read (README.md).
+  await expect(popover.locator('[data-overview-count="files"]')).toHaveText("2");
+  await expect(
+    popover.locator('[data-overview-item="artifact:attached:scratch-report"]'),
+  ).toBeVisible();
+  const readToggle = popover.locator("[data-overview-read-toggle]");
+  await expect(readToggle).toContainText("Read 1 file");
+  await readToggle.click();
+  await expect(
+    popover.locator('[data-overview-item="file:read:README.md"]'),
+  ).toBeVisible();
+
+  await popover.locator('[data-overview-item="file:read:README.md"]').click();
+  await expect(p.locator('[data-pane="fs:README.md"]')).toBeVisible();
+  await expect.poll(() => fsReadPaths).toEqual(["README.md"]);
 
   expect(pageErrors).toEqual([]);
 });
