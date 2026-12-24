@@ -710,9 +710,11 @@ test("R79 #8: grace period prevents native Enter/Space button activation on arri
   });
   await expect(opt1).toBeVisible();
   await opt1.focus();
+  await expect(opt1).toBeFocused();
   await page.keyboard.press("Enter");
+  expect(await opt1.getAttribute("aria-pressed")).toBe("false");
   await page.keyboard.press("Space");
-  await expect(opt1).toHaveAttribute("aria-pressed", "false");
+  expect(await opt1.getAttribute("aria-pressed")).toBe("false");
 
   await page.waitForTimeout(350);
   await page.keyboard.press("Enter");

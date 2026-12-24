@@ -2713,7 +2713,7 @@ export function Shell(p: {
   });
 
   function key(e: KeyboardEvent) {
-    if (e.defaultPrevented || isImeEvent(e)) return;
+    if (e.defaultPrevented || isImeEvent(e) || blockingAllInput()) return;
     if (hasOpenModal()) {
       if (isSettingsModalOpen() && !record()) {
         const matched = matchCommand(e);
@@ -2826,6 +2826,7 @@ export function Shell(p: {
     target: EventTarget | null,
   ): HTMLElement | null {
     if (
+      blockingAllInput() ||
       modal() ||
       hasOpenModal() ||
       filterMenuOpen() ||
@@ -2876,7 +2877,7 @@ export function Shell(p: {
     return availableComposerForAutoFocus(e.target);
   }
   function onStrayPaste(e: ClipboardEvent) {
-    if (e.defaultPrevented || quitCoordinator.confirming()) return;
+    if (e.defaultPrevented || blockingAllInput()) return;
     const composer = availableComposerForAutoFocus(e.target);
     if (!composer) return;
     if (e.target instanceof Node && composer.contains(e.target)) return;
@@ -3534,6 +3535,29 @@ export function Shell(p: {
   const [localUpdateChecking, setLocalUpdateChecking] = createSignal(false);
   let lastHandledReadyRev: number | null = null;
 
+  const updateBlockingInput = createMemo(() => {
+    const st = updateState()?.status;
+    return (
+      committingUpdateInstall() ||
+      st === "installing" ||
+      (st === "ready_to_install" && localUpdateError() === null)
+    );
+  });
+  const blockingAllInput = () =>
+    quitCoordinator.confirming() || updateBlockingInput();
+
+  createEffect(() => {
+    const el = shellEl;
+    if (!el) return;
+    const isInert = updateBlockingInput();
+    el.inert = isInert;
+    if (isInert) {
+      el.setAttribute("inert", "");
+    } else {
+      el.removeAttribute("inert");
+    }
+  });
+
   async function finalizeReadyUpdateInstall(): Promise<void> {
     if (committingUpdateInstall()) return;
     setCommittingUpdateInstall(true);
@@ -3578,7 +3602,19 @@ export function Shell(p: {
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err ?? "");
-      setLocalUpdateError(detail || "Update failed");
+      const reconciled = await c.getUpdateState?.().catch(() => null);
+      const authoritativeStatus = reconciled?.status ?? updateState()?.status;
+      if (authoritativeStatus !== "installing") {
+        if (authoritativeStatus === "ready_to_install") {
+          await c
+            .abortUpdateInstall?.(detail || "Update commit failed")
+            .catch(() => null);
+        }
+        if (updateState()?.status !== "ready_to_install") {
+          lastHandledReadyRev = null;
+        }
+        setLocalUpdateError(detail || "Update failed");
+      }
     } finally {
       setCommittingUpdateInstall(false);
     }
@@ -3593,13 +3629,13 @@ export function Shell(p: {
       setLocalUpdateChecking(false);
     } else if (st === "ready_to_install") {
       setLocalUpdateStarting(false);
-      setLocalUpdateError(null);
       setLocalUpdateChecking(false);
       const rev =
         typeof snap?.state_revision === "number" && snap.state_revision > 0
           ? snap.state_revision
           : -1;
       if (!committingUpdateInstall() && (rev < 0 || lastHandledReadyRev !== rev)) {
+        setLocalUpdateError(null);
         lastHandledReadyRev = rev;
         void finalizeReadyUpdateInstall();
       }
@@ -3619,8 +3655,8 @@ export function Shell(p: {
     const st = updateState()?.status;
     if (
       st === "installing" ||
-      st === "ready_to_install" ||
-      committingUpdateInstall()
+      committingUpdateInstall() ||
+      (st === "ready_to_install" && localUpdateError() === null)
     ) {
       return "installing" as const;
     }
@@ -3669,6 +3705,11 @@ export function Shell(p: {
   async function startInstallUpdate(): Promise<void> {
     const st = effectiveUpdateStatus();
     if (st === "disabled" || st === "downloading" || st === "installing") {
+      return;
+    }
+    if (updateState()?.status === "ready_to_install") {
+      lastHandledReadyRev = null;
+      await finalizeReadyUpdateInstall();
       return;
     }
     // Immediate local visual feedback before any async flush or RPC resolves.
@@ -4099,7 +4140,7 @@ export function Shell(p: {
       }
     };
     const onConfirmingQuitBlockEvent = (e: Event) => {
-      if (!quitCoordinator.confirming()) return;
+      if (!blockingAllInput()) return;
       e.preventDefault();
       e.stopImmediatePropagation();
     };
@@ -4282,6 +4323,7 @@ export function Shell(p: {
   }
 
   return (
+    <>
     <div
       ref={shellEl}
       class="shell"
@@ -6859,27 +6901,25 @@ export function Shell(p: {
           }}
         />
       </Show>
-      <Show
-        when={
-          updateState()?.status === "installing" ||
-          updateState()?.status === "ready_to_install" ||
-          committingUpdateInstall()
-        }
-      >
-        <div
-          class="overlay updating-overlay"
-          data-updating-overlay
-          aria-busy="true"
-          role="status"
-          aria-live="polite"
-        >
-          <div class="updating-overlay-card">
-            <LoaderCircle class="spin" />
-            <span>Updating Polytome…</span>
-          </div>
-        </div>
-      </Show>
       <TooltipHost mount={() => shellEl} />
     </div>
+    <Show when={updateBlockingInput()}>
+      <div
+        class="overlay updating-overlay"
+        data-updating-overlay
+        data-theme={theme()}
+        data-variant={resolvedVariant()}
+        style={shellStyle() as JSX.CSSProperties}
+        aria-busy="true"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="updating-overlay-card">
+          <LoaderCircle class="spin" />
+          <span>Updating Polytome…</span>
+        </div>
+      </div>
+    </Show>
+    </>
   );
 }

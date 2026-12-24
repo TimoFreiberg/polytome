@@ -272,9 +272,14 @@ jobs:
             throw new Error("Trusted comment global signature verification failed");
           }
 
-          if (!trustedComment.includes(`app_version:${expectedVersion}`)) {
+          const trustedFields = trustedComment.trim().split(/\s+/).filter(Boolean);
+          const versionFields = trustedFields.filter((f) => f.startsWith("app_version:"));
+          if (
+            versionFields.length !== 1 ||
+            versionFields[0] !== `app_version:${expectedVersion}`
+          ) {
             throw new Error(
-              `Trusted comment does not contain expected app_version:${expectedVersion} (got: ${trustedComment})`
+              `Trusted comment must contain exact app_version:${expectedVersion} field (got: ${trustedComment})`
             );
           }
 

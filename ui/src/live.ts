@@ -1903,6 +1903,11 @@ export async function live(): Promise<Live> {
         const targetGen = generation;
 
         try {
+          void rpcRef({ type: "get_update_state" })
+            .then((snap) => {
+              applyUpdateState(snap);
+            })
+            .catch(() => {});
           if (target && !target.startsWith("new:")) {
             await subscribeWithEventReplay(
               target,

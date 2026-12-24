@@ -124,6 +124,7 @@ pub enum InstallFinishAction {
 struct CriticalSectionState {
     install_in_progress: bool,
     deferred_exit_requested: bool,
+    exit_committed: bool,
 }
 
 /// Coordinates the bundle-swap critical section so ordinary quit/exit requests never interrupt
@@ -138,13 +139,19 @@ impl InstallCriticalSection {
         Self::default()
     }
 
-    pub fn enter_install(&self) {
+    /// Attempts to enter the bundle-swap critical section. Returns `false` if a quit/exit has
+    /// already been committed, preventing a late install from racing a queued shutdown.
+    pub fn enter_install(&self) -> bool {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.exit_committed {
+            return false;
+        }
         guard.install_in_progress = true;
         guard.deferred_exit_requested = false;
+        true
     }
 
     pub fn is_install_in_progress(&self) -> bool {
@@ -154,6 +161,15 @@ impl InstallCriticalSection {
             .install_in_progress
     }
 
+    pub fn is_exit_committed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .exit_committed
+    }
+
+    /// Checks whether an incoming quit request must be deferred because a bundle swap is active,
+    /// without committing exit (used before user confirmation completes).
     pub fn try_defer_exit(&self) -> InstallExitAction {
         let mut guard = self
             .state
@@ -167,6 +183,22 @@ impl InstallCriticalSection {
         }
     }
 
+    /// Atomically commits normal exit if no bundle swap is in progress, or defers exit until the
+    /// active installation finishes. Once committed, `enter_install` will reject new swaps.
+    pub fn try_commit_exit(&self) -> InstallExitAction {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.install_in_progress {
+            guard.deferred_exit_requested = true;
+            InstallExitAction::DeferUntilInstallFinishes
+        } else {
+            guard.exit_committed = true;
+            InstallExitAction::ProceedNormalExit
+        }
+    }
+
     pub fn finish_install_success(&self, bundle_path: PathBuf) -> InstallFinishAction {
         let mut guard = self
             .state
@@ -174,6 +206,7 @@ impl InstallCriticalSection {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.install_in_progress = false;
         guard.deferred_exit_requested = false;
+        guard.exit_committed = true;
         InstallFinishAction::Relaunch(bundle_path)
     }
 
@@ -185,6 +218,7 @@ impl InstallCriticalSection {
         guard.install_in_progress = false;
         let deferred = std::mem::take(&mut guard.deferred_exit_requested);
         if deferred {
+            guard.exit_committed = true;
             InstallFinishAction::CompleteDeferredExit
         } else {
             InstallFinishAction::StayRunning
@@ -785,23 +819,37 @@ impl<R: tauri::Runtime> UpdaterService<R> {
     pub fn commit_update_install(self: &Arc<Self>) -> Result<UpdateStateSnapshot, RpcError> {
         let (installing_snap, staged) = {
             let mut guard = self.inner.lock().expect("updater state lock poisoned");
-            let Some(snap) = guard.machine.begin_commit_install()? else {
+            if guard.machine.snapshot().status != UpdateStatus::ReadyToInstall {
+                let _ = guard.machine.begin_commit_install()?;
                 return Ok(guard.machine.snapshot());
-            };
-            let Some(staged) = guard.staged_install.take() else {
+            }
+            if guard.staged_install.is_none() {
                 let err_snap = guard
                     .machine
                     .fail_install("Downloaded update payload is no longer staged.".to_string());
                 drop(guard);
                 (self.emit_state)(err_snap.clone());
                 return Ok(err_snap);
-            };
+            }
+            // Serialize installation admission with quit commitment so a committed exit can never
+            // overlap with the bundle swap.
+            if !self.install_critical_section.enter_install() {
+                return Err(updater_rpc_error(
+                    "app_quitting",
+                    "Cannot install update while Polytome is quitting.",
+                ));
+            }
+            let snap = guard
+                .machine
+                .begin_commit_install()?
+                .expect("ready_to_install always transitions to installing");
+            let staged = guard
+                .staged_install
+                .take()
+                .expect("staged_install verified present");
             (snap, staged)
         };
 
-        // Enter the install critical section before returning so no ordinary quit can interrupt
-        // the bundle swap.
-        self.install_critical_section.enter_install();
         (self.emit_state)(installing_snap.clone());
 
         let service = Arc::clone(self);
@@ -1088,40 +1136,83 @@ mod tests {
         assert_eq!(cs.try_defer_exit(), InstallExitAction::ProceedNormalExit);
 
         // Enter critical section: ordinary quit is deferred.
-        cs.enter_install();
+        assert!(cs.enter_install());
         assert!(cs.is_install_in_progress());
         assert_eq!(
             cs.try_defer_exit(),
             InstallExitAction::DeferUntilInstallFinishes
         );
 
-        // If install succeeds, coordinated action is Relaunch (single exit + relaunch).
+        // If install succeeds, coordinated action is Relaunch (single exit + relaunch) and exit is committed.
         let bundle = PathBuf::from("/Applications/Polytome.app");
         assert_eq!(
             cs.finish_install_success(bundle.clone()),
             InstallFinishAction::Relaunch(bundle)
         );
         assert!(!cs.is_install_in_progress());
-        assert_eq!(cs.try_defer_exit(), InstallExitAction::ProceedNormalExit);
+        assert!(cs.is_exit_committed());
+        assert!(!cs.enter_install());
 
-        // If install fails with a deferred quit pending, complete the deferred normal exit.
-        cs.enter_install();
+        // Fresh critical section: if install fails with a deferred quit pending, complete the deferred normal exit.
+        let cs_fail_deferred = InstallCriticalSection::new();
+        assert!(cs_fail_deferred.enter_install());
         assert_eq!(
-            cs.try_defer_exit(),
+            cs_fail_deferred.try_commit_exit(),
             InstallExitAction::DeferUntilInstallFinishes
         );
+        assert!(!cs_fail_deferred.is_exit_committed());
         assert_eq!(
-            cs.finish_install_failure(),
+            cs_fail_deferred.finish_install_failure(),
             InstallFinishAction::CompleteDeferredExit
         );
-        assert!(!cs.is_install_in_progress());
+        assert!(!cs_fail_deferred.is_install_in_progress());
+        assert!(cs_fail_deferred.is_exit_committed());
+        assert!(!cs_fail_deferred.enter_install());
 
-        // If install fails with no deferred quit, stay running.
-        cs.enter_install();
+        // If install fails with no deferred quit, stay running and allow retry.
+        let cs_retry = InstallCriticalSection::new();
+        assert!(cs_retry.enter_install());
         assert_eq!(
-            cs.finish_install_failure(),
+            cs_retry.finish_install_failure(),
             InstallFinishAction::StayRunning
         );
-        assert!(!cs.is_install_in_progress());
+        assert!(!cs_retry.is_install_in_progress());
+        assert!(!cs_retry.is_exit_committed());
+        assert!(cs_retry.enter_install());
+    }
+
+    #[test]
+    fn install_critical_section_serializes_quit_commitment_and_install_admission_both_orderings() {
+        // Ordering 1: Quit commits first -> late enter_install must be rejected.
+        let cs_quit_first = InstallCriticalSection::new();
+        assert_eq!(
+            cs_quit_first.try_commit_exit(),
+            InstallExitAction::ProceedNormalExit
+        );
+        assert!(cs_quit_first.is_exit_committed());
+        assert!(!cs_quit_first.is_install_in_progress());
+        assert!(!cs_quit_first.enter_install());
+        assert!(!cs_quit_first.is_install_in_progress());
+
+        // Ordering 2: Install enters first -> try_commit_exit is deferred until install finishes.
+        let cs_install_first = InstallCriticalSection::new();
+        assert!(cs_install_first.enter_install());
+        assert!(cs_install_first.is_install_in_progress());
+        assert!(!cs_install_first.is_exit_committed());
+        assert_eq!(
+            cs_install_first.try_commit_exit(),
+            InstallExitAction::DeferUntilInstallFinishes
+        );
+        assert!(!cs_install_first.is_exit_committed());
+        assert!(cs_install_first.is_install_in_progress());
+
+        // Once the install fails, the deferred exit is committed and no new install can sneak in.
+        assert_eq!(
+            cs_install_first.finish_install_failure(),
+            InstallFinishAction::CompleteDeferredExit
+        );
+        assert!(!cs_install_first.is_install_in_progress());
+        assert!(cs_install_first.is_exit_committed());
+        assert!(!cs_install_first.enter_install());
     }
 }

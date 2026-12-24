@@ -1082,7 +1082,7 @@ fn trigger_renderer_quit_probe<R: tauri::Runtime>(
             core,
             show_native_quit_fallback_dialog,
             move || {
-                if install_critical_section.try_defer_exit()
+                if install_critical_section.try_commit_exit()
                     == updater::InstallExitAction::DeferUntilInstallFinishes
                 {
                     return;
@@ -1121,7 +1121,7 @@ fn trigger_quit_fallback_without_core<R: tauri::Runtime>(
         match choice {
             QuitFallbackChoice::QuitAnyway => {
                 unresponsive_quit_arm.clear();
-                if install_critical_section.try_defer_exit()
+                if install_critical_section.try_commit_exit()
                     == updater::InstallExitAction::DeferUntilInstallFinishes
                 {
                     return;
@@ -1138,7 +1138,7 @@ fn trigger_quit_fallback_without_core<R: tauri::Runtime>(
                     std::time::Instant::now(),
                     UNRESPONSIVE_QUIT_ARM_WINDOW,
                 ) {
-                    if install_critical_section.try_defer_exit()
+                    if install_critical_section.try_commit_exit()
                         == updater::InstallExitAction::DeferUntilInstallFinishes
                     {
                         return;
@@ -1238,7 +1238,7 @@ fn main() {
                 let quitting_flag = Arc::clone(&is_quitting_for_setup);
                 let install_cs = Arc::clone(&install_cs_for_setup);
                 options.on_confirm_quit = Some(Arc::new(move || {
-                    if install_cs.try_defer_exit()
+                    if install_cs.try_commit_exit()
                         == updater::InstallExitAction::DeferUntilInstallFinishes
                     {
                         return;
@@ -1516,6 +1516,12 @@ fn main() {
                         );
                     }
                 } else {
+                    if install_critical_section.try_commit_exit()
+                        == updater::InstallExitAction::DeferUntilInstallFinishes
+                    {
+                        api.prevent_exit();
+                        return;
+                    }
                     is_quitting.store(true, Ordering::SeqCst);
                     if let Some(core) = core {
                         core.mark_quitting();
@@ -2833,7 +2839,7 @@ mod tests {
         let cs = super::updater::InstallCriticalSection::new();
         assert!(!super::should_defer_exit_for_install(false, &cs));
 
-        cs.enter_install();
+        assert!(cs.enter_install());
         assert!(super::should_defer_exit_for_install(false, &cs));
         // Coordinated exit after install sets is_quitting=true and is never deferred.
         assert!(!super::should_defer_exit_for_install(true, &cs));

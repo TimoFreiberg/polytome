@@ -24,8 +24,11 @@ interface UpdateStatePayload {
 interface UpdaterMockBridge {
   pushEvent: (event: Record<string, unknown>) => void;
   setUpdateState: (state: UpdateStatePayload) => void;
+  setBackendStateSilent: (state: UpdateStatePayload) => void;
   resolvePendingInstall: (state?: UpdateStatePayload) => void;
   setFailDirtyBufferStoreWrite: (fail: boolean) => void;
+  setFailCommitRpc: (fail: boolean) => void;
+  getUpdateStateCalls: number;
   checkCalls: number;
   installCalls: number;
   commitCalls: number;
@@ -39,10 +42,12 @@ async function setupUpdaterMockBridge(
     initialState?: UpdateStatePayload;
     holdInstall?: boolean;
     failDirtyBufferStoreWrite?: boolean;
+    failCommitRpc?: boolean;
   },
 ): Promise<UpdaterMockBridge> {
   let revisionCounter = opts?.initialState?.state_revision ?? 1;
   let failDirtyBufferStoreWrite = Boolean(opts?.failDirtyBufferStoreWrite);
+  let failCommitRpc = Boolean(opts?.failCommitRpc);
   const stamp = (s: UpdateStatePayload): UpdateStatePayload => {
     if (typeof s.state_revision === "number") {
       revisionCounter = Math.max(revisionCounter, s.state_revision);
@@ -75,6 +80,9 @@ async function setupUpdaterMockBridge(
         }),
       );
     },
+    setBackendStateSilent(next) {
+      state = stamp(next);
+    },
     resolvePendingInstall(next) {
       const fn = pendingInstallResolve;
       pendingInstallResolve = null;
@@ -94,6 +102,10 @@ async function setupUpdaterMockBridge(
     setFailDirtyBufferStoreWrite(fail) {
       failDirtyBufferStoreWrite = fail;
     },
+    setFailCommitRpc(fail) {
+      failCommitRpc = fail;
+    },
+    getUpdateStateCalls: 0,
     checkCalls: 0,
     installCalls: 0,
     commitCalls: 0,
@@ -165,6 +177,7 @@ async function setupUpdaterMockBridge(
         });
       }
       if (req.type === "get_update_state") {
+        bridge.getUpdateStateCalls += 1;
         return reply(state);
       }
       if (req.type === "check_for_update") {
@@ -187,6 +200,9 @@ async function setupUpdaterMockBridge(
       }
       if (req.type === "commit_update_install") {
         bridge.commitCalls += 1;
+        if (failCommitRpc) {
+          return replyErr("rpc_failed", "Simulated transport failure before commit");
+        }
         state = stamp({
           ...state,
           status: "installing",
@@ -633,5 +649,115 @@ test.describe("In-app updater UI", () => {
 
     // UI must stay at 85% and never regress
     await expect(updateBtn).toContainText("Downloading… 85%");
+  });
+
+  test("updating overlay marks shell inert and blocks type-anywhere keyboard input", async ({
+    page,
+  }) => {
+    const bridge = await setupUpdaterMockBridge(page, {
+      initialState: {
+        current_version: "0.1.0",
+        commit_sha: "abc1234",
+        status: "available",
+        target_version: "0.1.6",
+      },
+    });
+
+    const composer = page.getByRole("combobox", { name: "Message session" });
+    await expect(composer).toBeVisible();
+    await composer.click();
+    await page.keyboard.type("saved");
+    await expect(composer).toContainText("saved");
+
+    bridge.setUpdateState({
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "installing",
+      target_version: "0.1.6",
+      progress_percent: 100,
+    });
+
+    await expect(page.locator("[data-updating-overlay]")).toBeVisible();
+    await expect(page.locator(".shell")).toHaveAttribute("inert", "");
+
+    // Type-anywhere must be blocked during installation.
+    await page.keyboard.type("lost-after-drain");
+    await expect(composer).toHaveText("saved");
+  });
+
+  test("failed commit_update_install RPC reconciles, aborts staged install, and clears overlay for retry", async ({
+    page,
+  }) => {
+    const bridge = await setupUpdaterMockBridge(page, {
+      initialState: {
+        current_version: "0.1.0",
+        commit_sha: "abc1234",
+        status: "available",
+        target_version: "0.1.7",
+      },
+      failCommitRpc: true,
+    });
+
+    const updateBtn = page.locator("[data-sidebar-update-btn]");
+    await updateBtn.click();
+    await expect.poll(() => bridge.installCalls).toBe(1);
+
+    bridge.setUpdateState({
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "ready_to_install",
+      target_version: "0.1.7",
+      progress_percent: 100,
+    });
+
+    // commit_update_install fails -> reconciles via get_update_state -> aborts staged install -> clears overlay
+    await expect.poll(() => bridge.commitCalls).toBe(1);
+    await expect.poll(() => bridge.abortCalls).toBe(1);
+    await expect(page.locator("[data-updating-overlay]")).toHaveCount(0);
+    await expect(page.locator(".shell")).not.toHaveAttribute("inert", "");
+    await expect(updateBtn).toBeEnabled();
+    await expect(updateBtn).toContainText("Update failed · Retry");
+
+    // Retrying now succeeds
+    bridge.setFailCommitRpc(false);
+    await updateBtn.click();
+    await expect.poll(() => bridge.installCalls).toBe(2);
+  });
+
+  test("bridge_lagged recovery fetches get_update_state and commits a dropped ready_to_install event", async ({
+    page,
+  }) => {
+    const bridge = await setupUpdaterMockBridge(page, {
+      initialState: {
+        current_version: "0.1.0",
+        commit_sha: "abc1234",
+        status: "downloading",
+        target_version: "0.1.8",
+        progress_percent: 90,
+      },
+    });
+
+    await expect(page.locator("[data-sidebar-update-btn]")).toContainText(
+      "Downloading… 90%",
+    );
+    const getCallsBefore = bridge.getUpdateStateCalls;
+
+    // Backend transitions to ready_to_install, but the update_state_changed event is dropped;
+    // instead the client receives bridge_lagged.
+    bridge.setBackendStateSilent({
+      current_version: "0.1.0",
+      commit_sha: "abc1234",
+      status: "ready_to_install",
+      target_version: "0.1.8",
+      progress_percent: 100,
+    });
+    bridge.pushEvent({ type: "bridge_lagged" });
+
+    // Lag recovery fetches get_update_state, sees ready_to_install, and commits the update.
+    await expect.poll(() => bridge.getUpdateStateCalls).toBeGreaterThan(
+      getCallsBefore,
+    );
+    await expect.poll(() => bridge.commitCalls).toBe(1);
+    await expect(page.locator("[data-updating-overlay]")).toBeVisible();
   });
 });
