@@ -11,6 +11,7 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import { TooltipHost } from "./Tooltip";
+import { dispatchPaneFindEvent } from "./paneFind";
 import { Modal, hasOpenModal } from "./Modal";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Select, type SelectOption } from "./Select";
@@ -2530,19 +2531,12 @@ export function Shell(p: {
     if (!targetPane) return false;
     const paneId = targetPane.getAttribute("data-pane") ?? undefined;
     const sessionKey = current()?.id;
-    const ev = new CustomEvent("pt-pane-find", {
-      bubbles: true,
-      cancelable: true,
-      detail: {
-        pane: targetPane,
-        pane_id: paneId,
-        paneId,
-        session_key: sessionKey,
-        sessionKey,
-        target: targetPane,
-      },
+    dispatchPaneFindEvent(targetPane, {
+      pane: targetPane,
+      paneId,
+      sessionKey,
+      target: targetPane,
     });
-    targetPane.dispatchEvent(ev);
     return true;
   }
 

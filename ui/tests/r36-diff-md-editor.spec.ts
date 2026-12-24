@@ -453,4 +453,53 @@ test.describe("R36 DiffViewer, MarkdownView, and CodeEditor fixes", () => {
     });
     expect(scrollLeft).toBeGreaterThan(0);
   });
+
+  test("clicking Find in document in Markdown toolbar in split layout opens only Markdown find bar, not Transcript find bar", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1100, height: 860 });
+    await setupMockBridge(page);
+    await page.goto("/");
+
+    await openFileTab(page, "README.md");
+    await expect(page.locator('[data-workbench-layout="split"]')).toBeVisible();
+    await expect(page.locator('[data-pane="chat"]')).toBeVisible();
+
+    const sidebar = page.locator("[data-right-sidebar]");
+    const viewer = sidebar.locator('[data-file-viewer][data-file-path="README.md"]');
+    await expect(viewer).toBeVisible();
+
+    // Ensure compact toolbar overflow is active (< 440px) so "Find in document" is exposed in toolbar menu.
+    const toolbar = viewer.locator(".file-bar.file-toolbar");
+    const overflowBtn = toolbar.locator("[data-file-toolbar-overflow]");
+    if (!(await overflowBtn.isVisible())) {
+      const resizer = page.locator("[data-workbench-resizer]");
+      const resizerBox = await resizer.boundingBox();
+      expect(resizerBox).toBeTruthy();
+      await page.mouse.move(
+        resizerBox!.x + resizerBox!.width / 2,
+        resizerBox!.y + resizerBox!.height / 2,
+      );
+      await page.mouse.down();
+      await page.mouse.move(820, resizerBox!.y + resizerBox!.height / 2, { steps: 10 });
+      await page.mouse.up();
+    }
+
+    await toolbar.locator('[data-md-mode="read"]').click();
+    await expect(viewer.locator("[data-markdown-view]")).toBeVisible();
+    await expect(overflowBtn).toBeVisible();
+
+    await overflowBtn.click();
+    const mdFindTrigger = page.locator(
+      "[data-file-toolbar-overflow-menu] [data-md-find-trigger]",
+    );
+    await expect(mdFindTrigger).toBeVisible();
+    await expect(mdFindTrigger).toContainText("Find in document");
+    await mdFindTrigger.click();
+
+    // Markdown Read find bar opens, while Transcript find bar stays closed.
+    await expect(viewer.locator("[data-md-find-bar]")).toBeVisible();
+    await expect(page.locator('[data-pane="chat"] [data-find-bar]')).toHaveCount(0);
+    await expect(page.locator("[data-find-bar]:not([data-md-find-bar])")).toHaveCount(0);
+  });
 });

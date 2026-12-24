@@ -43,6 +43,7 @@ import {
   X,
 } from "lucide-solid";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { dispatchPaneFindEvent } from "./paneFind";
 import {
   normalizeTodoStatus,
   TodoProgressRing,
@@ -2795,11 +2796,14 @@ function FileViewer(
   }
 
   function triggerReadFind() {
-    window.dispatchEvent(
-      new CustomEvent("pt-pane-find", {
-        detail: { paneId: p.pane.id, sessionKey: p.view.session_key },
-      }),
-    );
+    const paneEl = viewerEl?.closest("[data-pane]") ?? viewerEl;
+    dispatchPaneFindEvent(paneEl ?? window, {
+      pane: paneEl ?? "markdown",
+      paneId: p.pane.id,
+      pane_id: p.pane.id,
+      sessionKey: p.view.session_key,
+      session_key: p.view.session_key,
+    });
   }
 
   const overflowItems = createMemo((): ContextMenuItem[] => {

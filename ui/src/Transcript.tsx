@@ -39,6 +39,7 @@ import {
 } from "./attachmentCache";
 import { Modal, hasOpenModal } from "./Modal";
 import { isImeEvent, registerCommandHandlers } from "./keys";
+import { PANE_FIND_EVENT, type PaneFindEventDetail } from "./paneFind";
 import {
   ImageLightbox,
   normalizeSafeImageMime,
@@ -4019,20 +4020,18 @@ export function Transcript(p: {
     };
     window.addEventListener("pt-reveal-upload", onRevealUpload);
     const onPaneFind = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{
-          pane?: Element | null;
-          session_key?: string;
-        }>
-      ).detail;
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
       const myPane = el.closest("[data-pane]");
       if (!myPane || myPane.hasAttribute("hidden")) return;
       if (myPane.getAttribute("data-pane") !== "chat") return;
       if (detail?.pane && detail.pane !== myPane) return;
-      if (detail?.session_key && detail.session_key !== p.sessionKey) return;
+      const targetPaneId = detail?.pane_id ?? detail?.paneId;
+      if (targetPaneId && targetPaneId !== "chat") return;
+      const targetSession = detail?.session_key ?? detail?.sessionKey;
+      if (targetSession && targetSession !== p.sessionKey) return;
       openFindBar();
     };
-    window.addEventListener("pt-pane-find", onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (isImeEvent(e) || e.defaultPrevented || hasOpenModal()) return;
@@ -4162,7 +4161,7 @@ export function Transcript(p: {
       window.removeEventListener("pt-resume-follow", onResumeFollow);
       window.removeEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
       window.removeEventListener("pt-reveal-upload", onRevealUpload);
-      window.removeEventListener("pt-pane-find", onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
       window.removeEventListener("keydown", onWindowKey, true);
     });
   });

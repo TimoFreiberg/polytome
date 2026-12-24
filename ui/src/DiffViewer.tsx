@@ -42,6 +42,7 @@ import { RpcCallError } from "./transport";
 import { writeClipboard } from "./model";
 import { hasOpenModal } from "./Modal";
 import { isEditableTarget, isImeEvent, isRecordingShortcut } from "./keys";
+import { PANE_FIND_EVENT, type PaneFindEventDetail } from "./paneFind";
 import {
   clearPaneScrollLock,
   usePaneScrollMemory,
@@ -3049,18 +3050,14 @@ export function DiffViewer(p: DocumentProps) {
     window.addEventListener("keydown", onCaptureKeyDown, true);
 
     const onPaneFind = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{
-          pane_id?: string;
-          session_key?: string;
-          query?: string;
-        }>
-      ).detail;
-      if (detail?.session_key && detail.session_key !== p.view.session_key) {
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
+      const targetSession = detail?.session_key ?? detail?.sessionKey;
+      if (targetSession && targetSession !== p.view.session_key) {
         return;
       }
-      if (detail?.pane_id) {
-        if (detail.pane_id !== p.pane.id) return;
+      const targetPaneId = detail?.pane_id ?? detail?.paneId;
+      if (targetPaneId) {
+        if (targetPaneId !== p.pane.id) return;
       } else if (!isDiffNavScoped()) {
         return;
       }
@@ -3070,7 +3067,7 @@ export function DiffViewer(p: DocumentProps) {
       if (ev.cancelable) ev.preventDefault();
       openFindBar(detail?.query);
     };
-    window.addEventListener("pt-pane-find", onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeEvent(ev)) return;
@@ -3122,7 +3119,7 @@ export function DiffViewer(p: DocumentProps) {
 
     onCleanup(() => {
       window.removeEventListener("keydown", onCaptureKeyDown, true);
-      window.removeEventListener("pt-pane-find", onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pt-diff-jump-ref", onJumpDiffRef);

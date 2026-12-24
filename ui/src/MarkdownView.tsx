@@ -9,6 +9,7 @@ import { decorateFencedCodeBlocks } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import { openExternalUrl } from "./transport";
 import { isImeEvent } from "./keys";
+import { PANE_FIND_EVENT, type PaneFindEventDetail } from "./paneFind";
 
 export type MarkdownViewProps = {
   content: string;
@@ -380,19 +381,15 @@ export function MarkdownView(p: MarkdownViewProps) {
 
     const onPaneFind = (ev: Event) => {
       if (p.active === false) return;
-      const detail = (
-        ev as CustomEvent<{
-          paneId?: string;
-          sessionKey?: string;
-          target?: Node | null;
-        }>
-      ).detail;
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
       const root = scopeRoot();
       if (!root) return;
+      const targetPaneId = detail?.paneId ?? detail?.pane_id;
+      const targetSession = detail?.sessionKey ?? detail?.session_key;
       const matchesPane =
-        (detail?.paneId &&
-          detail.paneId === p.paneId &&
-          (!detail.sessionKey || detail.sessionKey === p.view.session_key)) ||
+        (targetPaneId &&
+          targetPaneId === p.paneId &&
+          (!targetSession || targetSession === p.view.session_key)) ||
         (detail?.target instanceof Node && root.contains(detail.target)) ||
         (!detail &&
           document.activeElement instanceof Node &&
@@ -403,10 +400,10 @@ export function MarkdownView(p: MarkdownViewProps) {
     };
 
     window.addEventListener("keydown", onWindowKeyDown, true);
-    window.addEventListener("pt-pane-find", onPaneFind);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
     onCleanup(() => {
       window.removeEventListener("keydown", onWindowKeyDown, true);
-      window.removeEventListener("pt-pane-find", onPaneFind);
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
     });
   });
 
