@@ -634,6 +634,13 @@ impl SubscriptionControlHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshKind {
+    State,
+    Jobs,
+    Catalog,
+}
+
 #[derive(Default)]
 struct PendingControl {
     resync: Option<SnapshotReplaceReason>,
@@ -675,8 +682,31 @@ impl PendingControl {
         self.refresh_catalog = false;
     }
 
-    fn has_work(&self) -> bool {
-        self.resync.is_some() || self.refresh_state || self.refresh_jobs || self.refresh_catalog
+    fn has_refreshes(&self) -> bool {
+        self.refresh_state || self.refresh_jobs || self.refresh_catalog
+    }
+
+    fn take_next_refresh(&mut self, next_slot: &mut usize) -> Option<RefreshKind> {
+        const ORDER: [RefreshKind; 3] = [
+            RefreshKind::State,
+            RefreshKind::Jobs,
+            RefreshKind::Catalog,
+        ];
+        for offset in 0..ORDER.len() {
+            let idx = (*next_slot + offset) % ORDER.len();
+            let kind = ORDER[idx];
+            let flag = match kind {
+                RefreshKind::State => &mut self.refresh_state,
+                RefreshKind::Jobs => &mut self.refresh_jobs,
+                RefreshKind::Catalog => &mut self.refresh_catalog,
+            };
+            if *flag {
+                *flag = false;
+                *next_slot = (idx + 1) % ORDER.len();
+                return Some(kind);
+            }
+        }
+        None
     }
 }
 
@@ -688,6 +718,20 @@ fn drain_ready_control(
         if !pending.apply(Some(control)) {
             return false;
         }
+    }
+    true
+}
+
+fn drain_control_and_reducer_resync(
+    subscriber: &SessionSubscriber,
+    control_rx: &mut mpsc::UnboundedReceiver<SubscriptionControl>,
+    pending: &mut PendingControl,
+) -> bool {
+    if !drain_ready_control(control_rx, pending) {
+        return false;
+    }
+    if let Some((_, reason)) = subscriber.take_resync_request() {
+        pending.merge_resync(reason);
     }
     true
 }
@@ -1368,6 +1412,226 @@ async fn do_resync(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn handle_inbound_message(
+    subscriber: &Arc<SessionSubscriber>,
+    events_tx: &mpsc::Sender<BridgeEvent>,
+    control_rx: &mut mpsc::UnboundedReceiver<SubscriptionControl>,
+    inbound_tx: &mpsc::Sender<Inbound>,
+    delay: Duration,
+    coalesce_interval: Duration,
+    pending: &mut PendingControl,
+    flush_deadline: &mut Option<tokio::time::Instant>,
+    sync_task: &mut JoinHandle<()>,
+    daemon_task: &mut JoinHandle<()>,
+    message: Inbound,
+) -> bool {
+    match message {
+        Inbound::SyncFrame(frame) => {
+            let mut events = Vec::new();
+            let mut history_appended = false;
+            match *frame {
+                WireFrame::Decoded(decoded) => {
+                    history_appended = matches!(
+                        &decoded.value.record,
+                        SyncRecordKindV1::HistoryAppended(_)
+                    );
+                    events.extend(
+                        subscriber.ingest_sync_record(&decoded.value, &decoded.diagnostics),
+                    );
+                }
+                WireFrame::Diagnostic(diagnostic) => {
+                    events.extend(subscriber.ingest_unknown_diagnostics(&[diagnostic]));
+                }
+            }
+            if !forward_events(events_tx, control_rx, pending, events).await {
+                return false;
+            }
+            arm_flush_deadline(subscriber, coalesce_interval, flush_deadline);
+            if history_appended {
+                let Some(result) = await_cancellable_with_flush(
+                    subscriber,
+                    events_tx,
+                    control_rx,
+                    pending,
+                    flush_deadline,
+                    subscriber.fetch_history_delta(),
+                )
+                .await
+                else {
+                    return false;
+                };
+                match result {
+                    Ok(events) => {
+                        if !forward_events(events_tx, control_rx, pending, events).await {
+                            return false;
+                        }
+                    }
+                    Err(error) => {
+                        let diag_events = subscriber.record_history_delta_error(&error);
+                        if !forward_events(events_tx, control_rx, pending, diag_events).await {
+                            return false;
+                        }
+                        pending.merge_resync(SnapshotReplaceReason::Resync);
+                    }
+                }
+            }
+            if subscriber.take_state_refresh_request() {
+                pending.refresh_state = true;
+            }
+            if subscriber.take_jobs_refresh_request() {
+                pending.refresh_jobs = true;
+            }
+            if subscriber.take_catalog_refresh_request() {
+                pending.refresh_catalog = true;
+            }
+        }
+        Inbound::DaemonFrame(frame) => {
+            let events = match *frame {
+                WireFrame::Decoded(decoded) => {
+                    subscriber.ingest_daemon_event(&decoded.value, &decoded.diagnostics)
+                }
+                WireFrame::Diagnostic(diagnostic) => {
+                    subscriber.ingest_unknown_diagnostics(&[diagnostic])
+                }
+            };
+            if !forward_events(events_tx, control_rx, pending, events).await {
+                return false;
+            }
+            if subscriber.take_state_refresh_request() {
+                pending.refresh_state = true;
+            }
+            if subscriber.take_jobs_refresh_request() {
+                pending.refresh_jobs = true;
+            }
+            if subscriber.take_catalog_refresh_request() {
+                pending.refresh_catalog = true;
+            }
+        }
+        Inbound::SyncDisconnected { resync } => {
+            sync_task.abort();
+            if resync {
+                pending.merge_resync(SnapshotReplaceReason::Resync);
+            } else {
+                if await_cancellable_with_flush(
+                    subscriber,
+                    events_tx,
+                    control_rx,
+                    pending,
+                    flush_deadline,
+                    tokio::time::sleep(delay),
+                )
+                .await
+                .is_none()
+                {
+                    return false;
+                }
+                *sync_task = tokio::spawn(sync_reader_loop(
+                    subscriber.clone(),
+                    inbound_tx.clone(),
+                    delay,
+                    None,
+                ));
+            }
+        }
+        Inbound::DaemonDisconnected => {
+            daemon_task.abort();
+            let events = subscriber.on_daemon_disconnected();
+            if !forward_events(events_tx, control_rx, pending, events).await {
+                return false;
+            }
+            if await_cancellable_with_flush(
+                subscriber,
+                events_tx,
+                control_rx,
+                pending,
+                flush_deadline,
+                tokio::time::sleep(delay),
+            )
+            .await
+            .is_none()
+            {
+                return false;
+            }
+            *daemon_task = tokio::spawn(daemon_reader_loop(
+                subscriber.clone(),
+                inbound_tx.clone(),
+                delay,
+                None,
+            ));
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_refresh_kind(
+    kind: RefreshKind,
+    subscriber: &Arc<SessionSubscriber>,
+    events_tx: &mpsc::Sender<BridgeEvent>,
+    control_rx: &mut mpsc::UnboundedReceiver<SubscriptionControl>,
+    delay: Duration,
+    jobs_retry: &mut Option<JobsRetryState>,
+    pending: &mut PendingControl,
+    flush_deadline: &mut Option<tokio::time::Instant>,
+) -> bool {
+    match kind {
+        RefreshKind::State => {
+            let Some(result) = await_cancellable_with_flush(
+                subscriber,
+                events_tx,
+                control_rx,
+                pending,
+                flush_deadline,
+                subscriber.refresh_state(),
+            )
+            .await
+            else {
+                return false;
+            };
+            if let Ok(events) = result {
+                if !forward_events(events_tx, control_rx, pending, events).await {
+                    return false;
+                }
+            }
+            true
+        }
+        RefreshKind::Jobs => {
+            handle_jobs_refresh(
+                subscriber,
+                events_tx,
+                control_rx,
+                delay,
+                0,
+                jobs_retry,
+                pending,
+                flush_deadline,
+            )
+            .await
+        }
+        RefreshKind::Catalog => {
+            let Some(result) = await_cancellable_with_flush(
+                subscriber,
+                events_tx,
+                control_rx,
+                pending,
+                flush_deadline,
+                subscriber.refresh_catalog(),
+            )
+            .await
+            else {
+                return false;
+            };
+            if let Ok(events) = result {
+                if !forward_events(events_tx, control_rx, pending, events).await {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_subscription(
     subscriber: Arc<SessionSubscriber>,
     events_tx: mpsc::Sender<BridgeEvent>,
@@ -1395,6 +1659,7 @@ async fn run_subscription(
     let mut outcome_retry: Option<OutcomeRetryState> = None;
     let mut flush_deadline: Option<tokio::time::Instant> = None;
     let mut pending = PendingControl::default();
+    let mut next_refresh_slot: usize = 0;
     sync_outcome_retry(&subscriber, delay, &mut outcome_retry);
 
     if !initial_events.is_empty()
@@ -1406,20 +1671,114 @@ async fn run_subscription(
     }
 
     loop {
-        if !pending.has_work() {
-            tokio::select! {
-                biased;
-                control = control_rx.recv() => {
-                    if !pending.apply(control) || !drain_ready_control(&mut control_rx, &mut pending) {
-                        break;
+        if events_tx.is_closed()
+            || !drain_control_and_reducer_resync(&subscriber, &mut control_rx, &mut pending)
+        {
+            break;
+        }
+
+        if pending.resync.is_none() {
+            if !pending.has_refreshes() {
+                tokio::select! {
+                    biased;
+                    control = control_rx.recv() => {
+                        if !pending.apply(control)
+                            || !drain_ready_control(&mut control_rx, &mut pending)
+                        {
+                            break;
+                        }
+                    }
+                    _ = async {
+                        match flush_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        flush_deadline = None;
+                        let dirty_events = subscriber.flush_dirty_turns();
+                        if !forward_events(&events_tx, &mut control_rx, &mut pending, dirty_events)
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    _ = async {
+                        match jobs_retry.as_ref() {
+                            Some(state) => tokio::time::sleep_until(state.deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        if let Some(state) = jobs_retry.take() {
+                            if !handle_jobs_refresh(
+                                &subscriber,
+                                &events_tx,
+                                &mut control_rx,
+                                delay,
+                                state.attempt,
+                                &mut jobs_retry,
+                                &mut pending,
+                                &mut flush_deadline,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    _ = async {
+                        match outcome_retry.as_ref() {
+                            Some(state) => tokio::time::sleep_until(state.deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        if let Some(state) = outcome_retry.take() {
+                            if !handle_pending_outcome_retry(
+                                &subscriber,
+                                &events_tx,
+                                &mut control_rx,
+                                delay,
+                                state.attempt,
+                                &mut outcome_retry,
+                                &mut pending,
+                                &mut flush_deadline,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    message = inbound_rx.recv() => match message {
+                        None => {
+                            break;
+                        }
+                        Some(message) => {
+                            if !handle_inbound_message(
+                                &subscriber,
+                                &events_tx,
+                                &mut control_rx,
+                                &inbound_tx,
+                                delay,
+                                coalesce_interval,
+                                &mut pending,
+                                &mut flush_deadline,
+                                &mut sync_task,
+                                &mut daemon_task,
+                                message,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
-                _ = async {
-                    match flush_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
+            } else {
+                // Pending refreshes are queued: fairly service already-due flush/retry
+                // deadlines and one ready inbound SSE frame before running the next bounded
+                // refresh step so repeated refreshes cannot starve inbound frames or retries.
+                let now = tokio::time::Instant::now();
+                if flush_deadline.is_some_and(|deadline| deadline <= now) {
                     flush_deadline = None;
                     let dirty_events = subscriber.flush_dirty_turns();
                     if !forward_events(&events_tx, &mut control_rx, &mut pending, dirty_events)
@@ -1427,13 +1786,19 @@ async fn run_subscription(
                     {
                         break;
                     }
-                }
-                _ = async {
-                    match jobs_retry.as_ref() {
-                        Some(state) => tokio::time::sleep_until(state.deadline).await,
-                        None => std::future::pending::<()>().await,
+                    if !drain_control_and_reducer_resync(
+                        &subscriber,
+                        &mut control_rx,
+                        &mut pending,
+                    ) {
+                        break;
                     }
-                } => {
+                }
+                if pending.resync.is_none()
+                    && jobs_retry
+                        .as_ref()
+                        .is_some_and(|state| state.deadline <= tokio::time::Instant::now())
+                {
                     if let Some(state) = jobs_retry.take() {
                         if !handle_jobs_refresh(
                             &subscriber,
@@ -1450,13 +1815,19 @@ async fn run_subscription(
                             break;
                         }
                     }
-                }
-                _ = async {
-                    match outcome_retry.as_ref() {
-                        Some(state) => tokio::time::sleep_until(state.deadline).await,
-                        None => std::future::pending::<()>().await,
+                    if !drain_control_and_reducer_resync(
+                        &subscriber,
+                        &mut control_rx,
+                        &mut pending,
+                    ) {
+                        break;
                     }
-                } => {
+                }
+                if pending.resync.is_none()
+                    && outcome_retry
+                        .as_ref()
+                        .is_some_and(|state| state.deadline <= tokio::time::Instant::now())
+                {
                     if let Some(state) = outcome_retry.take() {
                         if !handle_pending_outcome_retry(
                             &subscriber,
@@ -1473,164 +1844,37 @@ async fn run_subscription(
                             break;
                         }
                     }
-                }
-                message = inbound_rx.recv() => match message {
-                    None => {
+                    if !drain_control_and_reducer_resync(
+                        &subscriber,
+                        &mut control_rx,
+                        &mut pending,
+                    ) {
                         break;
                     }
-                    Some(Inbound::SyncFrame(frame)) => {
-                        let mut events = Vec::new();
-                        let mut history_appended = false;
-                        match *frame {
-                            WireFrame::Decoded(decoded) => {
-                                history_appended = matches!(
-                                    &decoded.value.record,
-                                    SyncRecordKindV1::HistoryAppended(_)
-                                );
-                                events.extend(subscriber.ingest_sync_record(
-                                    &decoded.value,
-                                    &decoded.diagnostics,
-                                ));
-                            }
-                            WireFrame::Diagnostic(diagnostic) => {
-                                events.extend(
-                                    subscriber.ingest_unknown_diagnostics(&[diagnostic]),
-                                );
-                            }
-                        }
-                        if !forward_events(&events_tx, &mut control_rx, &mut pending, events).await
-                        {
-                            break;
-                        }
-                        arm_flush_deadline(&subscriber, coalesce_interval, &mut flush_deadline);
-                        if history_appended {
-                            let Some(result) = await_cancellable_with_flush(
+                }
+                if pending.resync.is_none() {
+                    match inbound_rx.try_recv() {
+                        Ok(message) => {
+                            if !handle_inbound_message(
                                 &subscriber,
                                 &events_tx,
                                 &mut control_rx,
+                                &inbound_tx,
+                                delay,
+                                coalesce_interval,
                                 &mut pending,
                                 &mut flush_deadline,
-                                subscriber.fetch_history_delta(),
+                                &mut sync_task,
+                                &mut daemon_task,
+                                message,
                             )
                             .await
-                            else {
-                                break;
-                            };
-                            match result {
-                                Ok(events) => {
-                                    if !forward_events(
-                                        &events_tx,
-                                        &mut control_rx,
-                                        &mut pending,
-                                        events,
-                                    )
-                                    .await
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(error) => {
-                                    let diag_events = subscriber.record_history_delta_error(&error);
-                                    if !forward_events(
-                                        &events_tx,
-                                        &mut control_rx,
-                                        &mut pending,
-                                        diag_events,
-                                    )
-                                    .await
-                                    {
-                                        break;
-                                    }
-                                    pending.merge_resync(SnapshotReplaceReason::Resync);
-                                }
-                            }
-                        }
-                        if subscriber.take_state_refresh_request() {
-                            pending.refresh_state = true;
-                        }
-                        if subscriber.take_jobs_refresh_request() {
-                            pending.refresh_jobs = true;
-                        }
-                        if subscriber.take_catalog_refresh_request() {
-                            pending.refresh_catalog = true;
-                        }
-                    }
-                    Some(Inbound::DaemonFrame(frame)) => {
-                        let events = match *frame {
-                            WireFrame::Decoded(decoded) => subscriber.ingest_daemon_event(
-                                &decoded.value,
-                                &decoded.diagnostics,
-                            ),
-                            WireFrame::Diagnostic(diagnostic) => {
-                                subscriber.ingest_unknown_diagnostics(&[diagnostic])
-                            }
-                        };
-                        if !forward_events(&events_tx, &mut control_rx, &mut pending, events).await
-                        {
-                            break;
-                        }
-                        if subscriber.take_state_refresh_request() {
-                            pending.refresh_state = true;
-                        }
-                        if subscriber.take_jobs_refresh_request() {
-                            pending.refresh_jobs = true;
-                        }
-                        if subscriber.take_catalog_refresh_request() {
-                            pending.refresh_catalog = true;
-                        }
-                    }
-                    Some(Inbound::SyncDisconnected { resync }) => {
-                        sync_task.abort();
-                        if resync {
-                            pending.merge_resync(SnapshotReplaceReason::Resync);
-                        } else {
-                            if await_cancellable_with_flush(
-                                &subscriber,
-                                &events_tx,
-                                &mut control_rx,
-                                &mut pending,
-                                &mut flush_deadline,
-                                tokio::time::sleep(delay),
-                            )
-                            .await
-                            .is_none()
                             {
                                 break;
                             }
-                            sync_task = tokio::spawn(sync_reader_loop(
-                                subscriber.clone(),
-                                inbound_tx.clone(),
-                                delay,
-                                None,
-                            ));
                         }
-                    }
-                    Some(Inbound::DaemonDisconnected) => {
-                        daemon_task.abort();
-                        let events = subscriber.on_daemon_disconnected();
-                        if !forward_events(&events_tx, &mut control_rx, &mut pending, events).await
-                        {
-                            break;
-                        }
-                        if await_cancellable_with_flush(
-                            &subscriber,
-                            &events_tx,
-                            &mut control_rx,
-                            &mut pending,
-                            &mut flush_deadline,
-                            tokio::time::sleep(delay),
-                        )
-                        .await
-                        .is_none()
-                        {
-                            break;
-                        }
-                        daemon_task = tokio::spawn(daemon_reader_loop(
-                            subscriber.clone(),
-                            inbound_tx.clone(),
-                            delay,
-                            None,
-                        ));
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                        Err(mpsc::error::TryRecvError::Disconnected) => break,
                     }
                 }
             }
@@ -1638,16 +1882,17 @@ async fn run_subscription(
 
         arm_flush_deadline(&subscriber, coalesce_interval, &mut flush_deadline);
 
-        if pending.resync.is_none() {
-            if let Some((_, reason)) = subscriber.take_resync_request() {
-                pending.merge_resync(reason);
-            }
+        if !drain_control_and_reducer_resync(&subscriber, &mut control_rx, &mut pending) {
+            break;
         }
 
         if let Some(mut reason) = pending.resync.take() {
             flush_deadline = None;
             let pre_resync_events = subscriber.flush_dirty_turns();
             if !forward_events(&events_tx, &mut control_rx, &mut pending, pre_resync_events).await {
+                break;
+            }
+            if !drain_control_and_reducer_resync(&subscriber, &mut control_rx, &mut pending) {
                 break;
             }
             if let Some(extra) = pending.resync.take() {
@@ -1673,63 +1918,20 @@ async fn run_subscription(
             let (new_sync, new_daemon) = spawn_readers(&subscriber, &inbound_tx, delay);
             sync_task = new_sync;
             daemon_task = new_daemon;
-        } else {
-            if pending.refresh_state {
-                pending.refresh_state = false;
-                let Some(result) = await_cancellable_with_flush(
-                    &subscriber,
-                    &events_tx,
-                    &mut control_rx,
-                    &mut pending,
-                    &mut flush_deadline,
-                    subscriber.refresh_state(),
-                )
-                .await
-                else {
-                    break;
-                };
-                if let Ok(events) = result {
-                    if !forward_events(&events_tx, &mut control_rx, &mut pending, events).await {
-                        break;
-                    }
-                }
-            }
-            if pending.refresh_jobs && pending.resync.is_none() {
-                pending.refresh_jobs = false;
-                if !handle_jobs_refresh(
-                    &subscriber,
-                    &events_tx,
-                    &mut control_rx,
-                    delay,
-                    0,
-                    &mut jobs_retry,
-                    &mut pending,
-                    &mut flush_deadline,
-                )
-                .await
-                {
-                    break;
-                }
-            }
-            if pending.refresh_catalog && pending.resync.is_none() {
-                pending.refresh_catalog = false;
-                let Some(result) = await_cancellable_with_flush(
-                    &subscriber,
-                    &events_tx,
-                    &mut control_rx,
-                    &mut pending,
-                    &mut flush_deadline,
-                    subscriber.refresh_catalog(),
-                )
-                .await
-                else {
-                    break;
-                };
-                if let Ok(events) = result {
-                    if !forward_events(&events_tx, &mut control_rx, &mut pending, events).await {
-                        break;
-                    }
-                }
+        } else if let Some(kind) = pending.take_next_refresh(&mut next_refresh_slot) {
+            if !handle_refresh_kind(
+                kind,
+                &subscriber,
+                &events_tx,
+                &mut control_rx,
+                delay,
+                &mut jobs_retry,
+                &mut pending,
+                &mut flush_deadline,
+            )
+            .await
+            {
+                break;
             }
         }
 

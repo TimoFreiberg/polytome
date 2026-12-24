@@ -2589,9 +2589,9 @@ fn apply_polled_activity_snapshot(
                 tracker.history_offset = initial_offset.saturating_add(tail.item_count() as u64);
                 tracker.last_raw_index = max_raw;
 
-                let live_turn_already_finalized = live_turn_id
-                    .as_deref()
-                    .is_some_and(|id| outcome_turn_ids.contains(id));
+                let live_turn_already_finalized = live_turn_id.as_deref().is_some_and(|id| {
+                    outcome_turn_ids.contains(id) || tracker.activity.is_turn_finalized(id)
+                });
                 let effective_live_turn_id = if live_turn_already_finalized {
                     None
                 } else {
@@ -2602,7 +2602,9 @@ fn apply_polled_activity_snapshot(
                     && !live_turn_already_finalized;
                 finalized_turn_ids.retain(|id| {
                     effective_live_turn_id.as_deref() != Some(id.as_str())
-                        && (!anonymous_turn_in_flight || outcome_turn_ids.contains(id.as_str()))
+                        && (!anonymous_turn_in_flight
+                            || outcome_turn_ids.contains(id.as_str())
+                            || tracker.activity.is_turn_finalized(id.as_str()))
                 });
 
                 if !tail.is_complete() {
@@ -17379,5 +17381,59 @@ mod tests {
         assert!(!tracker.activity.is_outcome_pending());
         assert!(summary.unread_completion);
         assert!(tracker.activity.is_turn_finalized("t2"));
+    }
+
+    #[test]
+    fn polled_initial_resumed_scan_does_not_resurrect_turn_finalized_in_earlier_partial_batch() {
+        let mut tracker = BackgroundTracker::default();
+        let mut last_active = None;
+
+        // Batch 1 is incomplete and confirms turn `t1` with a TurnOutcomeV1.
+        let mut partial_tail = make_history_tail(
+            vec![
+                user_history_item(0, "t1"),
+                outcome_history_item(1, "t1", "completed"),
+            ],
+            4,
+        );
+        partial_tail.next_page = Some("page-2".to_string());
+        poll_step(
+            &mut tracker,
+            &make_polled_sync("c0", Some(("t1", 1, "streaming")), 1),
+            &make_polled_state(true, Value::Null),
+            Some(Ok(&partial_tail)),
+            &mut last_active,
+        );
+        assert!(!tracker.initialized);
+        assert!(tracker.history_tail_incomplete);
+        assert!(tracker.activity.is_turn_finalized("t1"));
+        assert!(!tracker.activity.turn_in_flight());
+
+        // Batch 2 finishes the initial scan without repeating `t1`'s outcome, while /sync still
+        // reports `t1` as the live turn. SeedBaseline must not resurrect `t1`.
+        let final_tail = make_history_tail(
+            vec![
+                user_history_item(2, "t2"),
+                outcome_history_item(3, "t2", "completed"),
+            ],
+            4,
+        );
+        poll_step(
+            &mut tracker,
+            &make_polled_sync("c1", Some(("t1", 1, "streaming")), 1),
+            &make_polled_state(true, Value::Null),
+            Some(Ok(&final_tail)),
+            &mut last_active,
+        );
+        assert!(tracker.initialized);
+        assert!(!tracker.history_tail_incomplete);
+        assert!(
+            tracker.activity.is_turn_finalized("t1"),
+            "turn finalized in earlier partial batch must remain finalized"
+        );
+        assert!(
+            !tracker.activity.turn_in_flight(),
+            "resumed initial scan must not resurrect a previously finalized turn"
+        );
     }
 }

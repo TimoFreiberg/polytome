@@ -4517,3 +4517,223 @@ async fn stalled_resync_baseline_cancels_immediately_on_stop() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn control_resync_during_forwarding_does_not_suppress_reducer_rewind() {
+    let handle = start_sim("0simrewindmerge").await;
+    let config = SessionSubscriberConfig {
+        outbound_event_capacity: 1,
+        ..SessionSubscriberConfig::default()
+    };
+    let mut sub = start_sub(&handle, config).await;
+    let control = sub.control_handle();
+    let controller = handle.controller();
+
+    // Do not drain the initial SessionSnapshotReplaced so the capacity-1 outbound channel is full.
+    // Emit a rewind HistoryRewritten record with an unknown field so ingest_sync_record both
+    // records a reducer Rewind resync request AND emits a diagnostic event that blocks in
+    // forward_events().
+    let mut unknown_fields = BTreeMap::new();
+    unknown_fields.insert("extra_rewind_field".to_string(), json!(1));
+    controller.emit_sync_record(SyncRecordKindV1::HistoryRewritten(
+        HistoryRewrittenSyncRecord {
+            reason: "rewind".to_string(),
+            unknown_fields,
+        },
+    ));
+
+    // Wait briefly for the subscriber to block in forward_events(), then send a weaker
+    // control-channel Resync. It must merge with (not suppress) the reducer's Rewind request.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    control.request_resync(SnapshotReplaceReason::Resync);
+
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("initial snapshot")
+        .expect("event");
+    assert!(matches!(
+        initial,
+        BridgeEvent::SessionSnapshotReplaced {
+            reason: SnapshotReplaceReason::Initial,
+            ..
+        }
+    ));
+
+    let mut collected = Vec::new();
+    wait_for_events(
+        &mut sub,
+        &mut collected,
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, BridgeEvent::SessionSnapshotReplaced { .. }))
+        },
+        "merged rewind snapshot replacement",
+    )
+    .await;
+
+    let replacement_reason = collected.iter().find_map(|event| match event {
+        BridgeEvent::SessionSnapshotReplaced { reason, .. } => Some(*reason),
+        _ => None,
+    });
+    assert_eq!(
+        replacement_reason,
+        Some(SnapshotReplaceReason::Rewind),
+        "control-channel Resync must preserve reducer-requested Rewind reason"
+    );
+
+    sub.shutdown().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn repeated_control_refreshes_do_not_starve_inbound_sse_frames_or_outcome_retries() {
+    let handle = start_sim("0simrefreshfair").await;
+    let client = client_for(&handle);
+    let config = SessionSubscriberConfig {
+        reconnect_delay_ms: 5,
+        ..SessionSubscriberConfig::default()
+    };
+    let mut sub = start_sub(&handle, config).await;
+    let control = sub.control_handle();
+    let controller = handle.controller();
+
+    // Drain initial snapshot.
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.next_event())
+        .await
+        .expect("initial snapshot")
+        .expect("event");
+    assert!(matches!(
+        initial,
+        BridgeEvent::SessionSnapshotReplaced { .. }
+    ));
+
+    // Start an open turn and emit session_idle so outcome_retry is armed.
+    let run = controller.run_scripted_turn(
+        ScriptedTurn::default()
+            .with_prose("Waiting for outcome under refresh load")
+            .without_turn_outcome()
+            .leave_open(),
+    );
+    let prompt_id = run.prompt_id.clone();
+    wait_for_summary(
+        &sub,
+        |summary| summary.activity.turn_in_flight,
+        "turn in flight",
+    )
+    .await;
+    controller.emit_daemon_event(
+        serde_json::from_value(json!({
+            "type": "session_idle",
+            "prompt_id": prompt_id,
+        }))
+        .expect("session_idle event"),
+    );
+    let pending_deadline = Instant::now() + Duration::from_secs(5);
+    while !sub.subscriber().is_outcome_pending() {
+        assert!(
+            Instant::now() < pending_deadline,
+            "timed out waiting for pending outcome"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Add a small /state delay and continuously send RefreshState faster than /state finishes
+    // so pending.refresh_state is always re-armed on every iteration.
+    controller.set_state_delay_ms(12);
+    let stop_spam = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_spam_bg = stop_spam.clone();
+    let control_bg = control.clone();
+    let spam_task = tokio::spawn(async move {
+        while !stop_spam_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            control_bg.request_refresh_state();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+
+    // Give the refresh loop a moment to saturate, then emit inbound SSE frames AND append
+    // the delayed TurnOutcomeV1 directly to /history (resolved only via outcome_retry).
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    for i in 0..4 {
+        controller.emit_daemon_event(
+            serde_json::from_value(json!({
+                "type": "session_title_changed",
+                "source": "user",
+                "title": format!("Fair {i}"),
+                "title_applied": true
+            }))
+            .expect("title"),
+        );
+    }
+
+    let mut history_items = client
+        .get_history(Some("fresh"), None, Some(500))
+        .await
+        .expect("fetch current history")
+        .value
+        .items;
+    let next_index = history_items
+        .last()
+        .map(|item| item.raw_index + 1)
+        .unwrap_or(0);
+    history_items.push(pt_wire::PublicHistoryItemV1 {
+        raw_index: next_index,
+        lineage: "main".into(),
+        attribution: pt_wire::PublicAttributionV1 {
+            facet: None,
+            model: None,
+            provenance: "assistant".into(),
+            secret_coverage: "none".into(),
+            unknown_fields: BTreeMap::new(),
+        },
+        prompt_id: Some(prompt_id.clone()),
+        emitted_at: Some("2099-01-01T00:00:05Z".into()),
+        body: pt_wire::PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+            prompt_id: prompt_id.clone(),
+            outcome: "completed".into(),
+            ended_at: "2099-01-01T00:00:05Z".into(),
+            superseded_by: None,
+            unknown_fields: BTreeMap::new(),
+        }),
+        unknown_fields: BTreeMap::new(),
+    });
+    controller.set_history(history_items);
+
+    // Inbound SSE frames must still be serviced promptly despite continuous refreshes.
+    let mut seen_titles = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while seen_titles.len() < 4 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "inbound SSE frames were starved by repeated refreshes; only saw {:?}",
+            seen_titles
+        );
+        let ev = tokio::time::timeout(remaining, sub.next_event())
+            .await
+            .expect("inbound SSE event under refresh load")
+            .expect("event");
+        if let BridgeEvent::SessionHeaderUpdated { header, .. } = ev {
+            if header.title.starts_with("Fair ") && seen_titles.last() != Some(&header.title) {
+                seen_titles.push(header.title);
+            }
+        }
+    }
+    assert_eq!(seen_titles, vec!["Fair 0", "Fair 1", "Fair 2", "Fair 3"]);
+
+    // Outcome retry must also fire and settle the turn despite continuous refreshes.
+    wait_for_summary(
+        &sub,
+        |summary| !summary.activity.turn_in_flight && summary.activity.unread_completion,
+        "outcome retry settled turn under refresh load",
+    )
+    .await;
+    assert!(!sub.subscriber().is_outcome_pending());
+
+    stop_spam.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = spam_task.await;
+    tokio::time::timeout(Duration::from_millis(500), sub.shutdown())
+        .await
+        .expect("shutdown must still cancel promptly under refresh load");
+    handle.shutdown().await;
+}
