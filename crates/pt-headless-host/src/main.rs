@@ -412,22 +412,16 @@ async fn bridge_with_rpc<F, Fut>(
                                         let _permit = permit;
                                         let res = rpc_fn(req).await;
                                         if let Some(key) = sub_key {
-                                            if res.get("ok") != Some(&Value::Bool(true)) {
-                                                let rejected_stale = res
-                                                    .pointer("/error/code")
-                                                    .and_then(Value::as_str)
-                                                    == Some("subscription_cancelled");
-                                                if rejected_stale
-                                                    || matches!(
-                                                        sub_owner,
-                                                        ConnectionSubscriptionOwner::Untagged
-                                                    )
-                                                {
-                                                    subscriptions
-                                                        .lock()
-                                                        .expect("connection subscriptions lock")
-                                                        .remove_if_exact(&key, sub_owner);
-                                                }
+                                            if res.get("ok") != Some(&Value::Bool(true))
+                                                && matches!(
+                                                    sub_owner,
+                                                    ConnectionSubscriptionOwner::Untagged
+                                                )
+                                            {
+                                                subscriptions
+                                                    .lock()
+                                                    .expect("connection subscriptions lock")
+                                                    .remove_if_exact(&key, sub_owner);
                                             }
                                         }
                                         let _ = tx.send(json!({"id": id, "res": res})).await;
@@ -2027,5 +2021,184 @@ mod tests {
 
         drop(core);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn subscription_cancelled_retains_tagged_tracking_and_conditionally_releases_on_disconnect()
+    {
+        // Models Core's per-session subscription ownership `(client_epoch, generation)`:
+        // - `local:superseded`: Connection 1's `(1, 1)` acquire was accepted and retained,
+        //   then reconciliation superseded startup and returned `subscription_cancelled`.
+        // - `local:owned_by_newer`: Connection 2 already holds `(2, 1)`; Connection 1's
+        //   `(1, 1)` subscribe was pre-rejected with `subscription_cancelled`.
+        // - `local:untagged_cancelled`: untagged subscribe failed with `subscription_cancelled`
+        //   and must NOT trigger an unconditional unsubscribe on disconnect.
+        let owners: Arc<StdMutex<HashMap<String, (u64, u64)>>> = Arc::new(StdMutex::new(
+            HashMap::from([
+                ("local:superseded".to_string(), (1, 1)),
+                ("local:owned_by_newer".to_string(), (2, 1)),
+                ("local:untagged_cancelled".to_string(), (2, 1)),
+            ]),
+        ));
+        let recorded_unsubs: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        let (events_tx, events_rx) = broadcast::channel::<Value>(16);
+        let _keep_events_tx = events_tx;
+        let streams = StreamHub::new();
+
+        let (in_tx, in_rx) = mpsc::channel::<Message>(32);
+        let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
+
+        let owners_rpc = Arc::clone(&owners);
+        let unsubs_rpc = Arc::clone(&recorded_unsubs);
+        let bridge = tokio::spawn(bridge_with_rpc(
+            BridgeSocket::Channel {
+                rx: in_rx,
+                tx: out_tx,
+            },
+            events_rx,
+            streams,
+            move |req| {
+                let owners = Arc::clone(&owners_rpc);
+                let unsubs = Arc::clone(&unsubs_rpc);
+                async move {
+                    match req.get("type").and_then(Value::as_str) {
+                        Some("subscribe_session") => json!({
+                            "ok": false,
+                            "error": {
+                                "code": "subscription_cancelled",
+                                "message": "cancelled or superseded",
+                                "retryable": false,
+                            }
+                        }),
+                        Some("unsubscribe_session") => {
+                            unsubs.lock().expect("unsubs lock").push(req.clone());
+                            if let Some(key) = req.get("session_key").and_then(Value::as_str) {
+                                let incoming = match (
+                                    req.get("client_epoch").and_then(Value::as_u64),
+                                    req.get("generation").and_then(Value::as_u64),
+                                ) {
+                                    (Some(e), Some(g)) => Some((e, g)),
+                                    _ => None,
+                                };
+                                let mut map = owners.lock().expect("owners lock");
+                                match (map.get(key).copied(), incoming) {
+                                    (Some(existing), Some(inc)) if inc >= existing => {
+                                        map.remove(key);
+                                    }
+                                    (Some(_), None) => {
+                                        map.remove(key);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            json!({"ok": true, "data": {}})
+                        }
+                        _ => json!({"ok": true, "data": {}}),
+                    }
+                }
+            },
+        ));
+
+        async fn rpc_roundtrip(
+            tx: &mpsc::Sender<Message>,
+            rx: &mut mpsc::Receiver<Message>,
+            id: u64,
+            req: Value,
+        ) -> Value {
+            tx.send(Message::Text(json!({"id": id, "req": req}).to_string().into()))
+                .await
+                .expect("send rpc");
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("timed out waiting for rpc reply")
+                    .expect("channel closed");
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                let parsed: Value = serde_json::from_str(&text).expect("parse json");
+                if parsed.get("id").and_then(Value::as_u64) == Some(id) {
+                    return parsed["res"].clone();
+                }
+            }
+        }
+
+        // 1. Tagged subscribe returning `subscription_cancelled` after accepted acquire.
+        let r1 = rpc_roundtrip(
+            &in_tx,
+            &mut out_rx,
+            1,
+            json!({
+                "type": "subscribe_session",
+                "session_key": "local:superseded",
+                "client_epoch": 1,
+                "generation": 1,
+            }),
+        )
+        .await;
+        assert_eq!(r1["error"]["code"], json!("subscription_cancelled"));
+
+        // 2. Tagged subscribe pre-rejected because a newer connection holds (2, 1).
+        let r2 = rpc_roundtrip(
+            &in_tx,
+            &mut out_rx,
+            2,
+            json!({
+                "type": "subscribe_session",
+                "session_key": "local:owned_by_newer",
+                "client_epoch": 1,
+                "generation": 1,
+            }),
+        )
+        .await;
+        assert_eq!(r2["error"]["code"], json!("subscription_cancelled"));
+
+        // 3. Untagged subscribe returning `subscription_cancelled` must be dropped.
+        let r3 = rpc_roundtrip(
+            &in_tx,
+            &mut out_rx,
+            3,
+            json!({
+                "type": "subscribe_session",
+                "session_key": "local:untagged_cancelled",
+            }),
+        )
+        .await;
+        assert_eq!(r3["error"]["code"], json!("subscription_cancelled"));
+
+        // Disconnect WebSocket.
+        drop(in_tx);
+        tokio::time::timeout(Duration::from_secs(3), bridge)
+            .await
+            .expect("bridge did not exit on disconnect")
+            .expect("bridge join");
+
+        // `local:superseded` must have been released cleanly by conditional unsubscribe(1, 1).
+        let remaining_owners = owners.lock().expect("owners lock");
+        assert!(
+            !remaining_owners.contains_key("local:superseded"),
+            "superseded accepted subscription must be released on disconnect"
+        );
+        // `local:owned_by_newer` must remain owned by newer connection (2, 1).
+        assert_eq!(
+            remaining_owners.get("local:owned_by_newer").copied(),
+            Some((2, 1)),
+            "conditional disconnect release for stale (1, 1) must not disturb newer (2, 1)"
+        );
+        // `local:untagged_cancelled` must NOT have received an unconditional unsubscribe.
+        assert_eq!(
+            remaining_owners.get("local:untagged_cancelled").copied(),
+            Some((2, 1)),
+            "untagged cancelled subscribe must not emit unconditional unsubscribe on disconnect"
+        );
+        let unsubs = recorded_unsubs.lock().expect("unsubs lock");
+        assert!(
+            !unsubs
+                .iter()
+                .any(|u| u.get("session_key").and_then(Value::as_str)
+                    == Some("local:untagged_cancelled")),
+            "expected no unsubscribe_session for untagged cancelled subscribe: {unsubs:?}"
+        );
     }
 }

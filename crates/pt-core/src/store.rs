@@ -226,9 +226,56 @@ struct DraftRecordFile {
     value: Value,
 }
 
+fn acquire_draft_lock(lock_path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create state directory {}", parent.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(lock_path)
+        .with_context(|| format!("open draft lock {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("acquire exclusive draft lock {}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn collect_blob_digests_from_value(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(digest)) = map.get(BLOB_SHA256_FIELD) {
+                if is_valid_sha256_hex(digest) {
+                    out.insert(digest.clone());
+                }
+            }
+            for v in map.values() {
+                collect_blob_digests_from_value(v, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_blob_digests_from_value(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+enum DiskBlobScan {
+    UnsafeToGc,
+    LiveDigests(BTreeSet<String>),
+}
+
 /// Per-record durable draft store backed by `drafts/<ns>-<sha256(key)>.json`
 /// and content-addressed attachment blobs under `draft-attachments/<sha256>`.
 struct DraftRecordStore {
+    lock_path: PathBuf,
     drafts_dir: PathBuf,
     attachments_dir: PathBuf,
     prompt_drafts: BTreeMap<String, Value>,
@@ -246,6 +293,7 @@ impl DraftRecordStore {
         F: Fn(&Path, &str) -> Result<PathBuf>,
     {
         let mut store = Self {
+            lock_path: state_dir.join(".drafts.lock"),
             drafts_dir: state_dir.join("drafts"),
             attachments_dir: state_dir.join("draft-attachments"),
             prompt_drafts: BTreeMap::new(),
@@ -253,7 +301,14 @@ impl DraftRecordStore {
             record_digests: BTreeMap::new(),
         };
 
+        let _lock = if store.drafts_dir.exists() || store.attachments_dir.exists() {
+            Some(acquire_draft_lock(&store.lock_path)?)
+        } else {
+            None
+        };
+
         let mut paths = Vec::new();
+        let mut had_quarantine = false;
         match std::fs::read_dir(&store.drafts_dir) {
             Ok(entries) => {
                 for entry in entries {
@@ -264,7 +319,11 @@ impl DraftRecordStore {
                     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
-                    if !name.ends_with(".json") || name.contains(".corrupt-") || name.contains(".tmp-") {
+                    if name.contains(".corrupt-") {
+                        had_quarantine = true;
+                        continue;
+                    }
+                    if !name.ends_with(".json") || name.contains(".tmp-") {
                         continue;
                     }
                     paths.push(path);
@@ -279,7 +338,6 @@ impl DraftRecordStore {
             }
         }
 
-        let mut had_quarantine = false;
         for path in paths {
             let outcome =
                 read_json_partition::<DraftRecordFile>(&path, "draft record", false)?;
@@ -368,6 +426,7 @@ impl DraftRecordStore {
     }
 
     fn put(&mut self, ns: DraftNamespace, key: String, value: Option<Value>) -> Result<()> {
+        let _lock = acquire_draft_lock(&self.lock_path)?;
         let path = self.record_path(ns, &key);
         let old_digests = self
             .record_digests
@@ -446,19 +505,74 @@ impl DraftRecordStore {
         Ok(())
     }
 
+    /// Scans the actual on-disk `drafts/` directory (must be called while holding
+    /// the exclusive draft lock) to collect all live `blob_sha256` references.
+    /// Returns `DiskBlobScan::UnsafeToGc` if any `.corrupt-` quarantined file or
+    /// unreadable/malformed draft record is present so destructive blob GC never
+    /// strips blobs needed for manual recovery or written by another process.
+    fn scan_disk_blob_references(&self) -> DiskBlobScan {
+        let entries = match std::fs::read_dir(&self.drafts_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return DiskBlobScan::LiveDigests(BTreeSet::new());
+            }
+            Err(_) => return DiskBlobScan::UnsafeToGc,
+        };
+
+        let mut digests = BTreeSet::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return DiskBlobScan::UnsafeToGc;
+            };
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.contains(".corrupt-") {
+                return DiskBlobScan::UnsafeToGc;
+            }
+            if !name.ends_with(".json") || name.contains(".tmp-") {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                return DiskBlobScan::UnsafeToGc;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                return DiskBlobScan::UnsafeToGc;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                return DiskBlobScan::UnsafeToGc;
+            };
+            collect_blob_digests_from_value(&value, &mut digests);
+        }
+
+        DiskBlobScan::LiveDigests(digests)
+    }
+
     fn prune_unreferenced_blobs(
         &self,
         old_digests: &BTreeSet<String>,
         new_digests: &BTreeSet<String>,
     ) {
-        for digest in old_digests {
-            if new_digests.contains(digest) {
-                continue;
-            }
-            let still_used = self
-                .record_digests
-                .values()
-                .any(|set| set.contains(digest));
+        let candidates: Vec<&String> = old_digests
+            .iter()
+            .filter(|digest| !new_digests.contains(*digest))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references() else {
+            return;
+        };
+        for digest in candidates {
+            let still_used = disk_referenced.contains(digest)
+                || self
+                    .record_digests
+                    .values()
+                    .any(|set| set.contains(digest));
             if !still_used {
                 let _ = std::fs::remove_file(self.attachments_dir.join(digest));
             }
@@ -466,11 +580,18 @@ impl DraftRecordStore {
     }
 
     fn rollback_created_blobs(&self, created_blobs: &BTreeSet<String>) {
+        if created_blobs.is_empty() {
+            return;
+        }
+        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references() else {
+            return;
+        };
         for digest in created_blobs {
-            let still_used = self
-                .record_digests
-                .values()
-                .any(|set| set.contains(digest));
+            let still_used = disk_referenced.contains(digest)
+                || self
+                    .record_digests
+                    .values()
+                    .any(|set| set.contains(digest));
             if !still_used {
                 let _ = std::fs::remove_file(self.attachments_dir.join(digest));
             }
@@ -478,14 +599,18 @@ impl DraftRecordStore {
     }
 
     fn collect_orphaned_blobs(&self) {
+        let DiskBlobScan::LiveDigests(disk_referenced) = self.scan_disk_blob_references() else {
+            return;
+        };
         let Ok(entries) = std::fs::read_dir(&self.attachments_dir) else {
             return;
         };
-        let referenced: BTreeSet<&str> = self
-            .record_digests
-            .values()
-            .flat_map(|set| set.iter().map(String::as_str))
-            .collect();
+        let mut referenced: BTreeSet<&str> = disk_referenced.iter().map(String::as_str).collect();
+        referenced.extend(
+            self.record_digests
+                .values()
+                .flat_map(|set| set.iter().map(String::as_str)),
+        );
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -2751,8 +2876,20 @@ mod tests {
         );
         assert!(dir.join("draft-attachments").join(&kept_digest).is_file());
 
-        // On the next clean hydration (no unreadable/quarantined records), the orphan is collected
-        // while the referenced blob is preserved.
+        // While the quarantined `.corrupt-` file remains in drafts/, subsequent launches
+        // must continue suppressing destructive blob GC so attachments referenced by the
+        // quarantined record are preserved for manual recovery.
+        let still_quarantined = ClientStore::load(&dir).expect("reload while quarantined");
+        assert!(still_quarantined.recovery_warnings().is_empty());
+        assert!(
+            orphan_path.is_file(),
+            "orphan blob must remain preserved while any .corrupt- file exists in drafts/"
+        );
+
+        // Once the quarantined file is cleared, the next clean hydration collects the orphan
+        // while preserving the referenced blob.
+        std::fs::remove_file(&recovered.recovery_warnings()[0].quarantine_path)
+            .expect("remove quarantined draft record");
         let clean = ClientStore::load(&dir).expect("clean reload");
         assert!(clean.recovery_warnings().is_empty());
         assert!(
@@ -2766,6 +2903,173 @@ mod tests {
         assert_eq!(
             clean.snapshot().prompt_drafts["local:s1"]["images"][0]["data_base64"],
             kept_b64
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preexisting_corrupt_quarantine_file_preserves_attachment_blobs_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-preexisting-corrupt-blob-gc-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let kept_b64 = base64::engine::general_purpose::STANDARD.encode(b"healthy-attachment");
+        let kept_digest = sha256_hex(b"healthy-attachment");
+        let quarantined_bytes = b"quarantined-record-attachment";
+        let quarantined_digest = sha256_hex(quarantined_bytes);
+
+        let mut store = ClientStore::load(&dir).expect("load fresh store");
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:healthy".to_string(),
+                Some(json!({
+                    "parts": ["healthy"],
+                    "images": [{ "media_type": "image/png", "data_base64": kept_b64 }]
+                })),
+            )
+            .expect("write healthy draft");
+
+        // Place a pre-existing quarantined `.corrupt-` record in drafts/ and its blob in
+        // draft-attachments/ (as left behind by an earlier launch's quarantine).
+        let quarantined_blob_path = dir.join("draft-attachments").join(&quarantined_digest);
+        std::fs::write(&quarantined_blob_path, quarantined_bytes)
+            .expect("write quarantined attachment blob");
+        let preexisting_corrupt = dir
+            .join("drafts")
+            .join("prompt-lost.corrupt-1700000000-deadbeef.json");
+        std::fs::write(
+            &preexisting_corrupt,
+            format!(
+                "{{\"schema_version\":1,\"namespace\":\"prompt_drafts\",\"key\":\"local:lost\",\"value\":{{\"images\":[{{\"blob_sha256\":\"{quarantined_digest}\"}}]}}"
+            ),
+        )
+        .expect("write preexisting corrupt record");
+
+        // Multiple subsequent launches must suppress blob GC and preserve the blob.
+        for attempt in 0..2 {
+            let reloaded = ClientStore::load(&dir).expect("reload with preexisting corrupt file");
+            assert!(
+                reloaded.recovery_warnings().is_empty(),
+                "preexisting .corrupt- file must not emit duplicate warnings (attempt {attempt})"
+            );
+            assert!(
+                quarantined_blob_path.is_file(),
+                "quarantined record's attachment blob must survive restart {attempt}"
+            );
+            assert!(dir.join("draft-attachments").join(&kept_digest).is_file());
+        }
+
+        // Removing the quarantined file re-enables orphan GC on the next launch.
+        std::fs::remove_file(&preexisting_corrupt).expect("remove quarantined file");
+        let cleaned = ClientStore::load(&dir).expect("reload after clearing quarantine");
+        assert!(!quarantined_blob_path.exists());
+        assert!(dir.join("draft-attachments").join(&kept_digest).is_file());
+        assert_eq!(
+            cleaned.snapshot().prompt_drafts["local:healthy"]["images"][0]["data_base64"],
+            kept_b64
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_on_disk_draft_record_protects_blob_during_rollback_prune_and_gc() {
+        let dir = std::env::temp_dir().join(format!(
+            "pt-store-cross-process-blob-protect-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let shared_bytes = b"shared-across-processes";
+        let shared_b64 = base64::engine::general_purpose::STANDARD.encode(shared_bytes);
+        let shared_digest = sha256_hex(shared_bytes);
+
+        let rollback_bytes = b"rollback-protected-by-peer";
+        let rollback_digest = sha256_hex(rollback_bytes);
+
+        let mut store = ClientStore::load(&dir).expect("load fresh store");
+        store
+            .put_entry(
+                ClientStoreNamespace::PromptDrafts,
+                "local:mine".to_string(),
+                Some(json!({
+                    "parts": ["mine"],
+                    "images": [{ "media_type": "image/png", "data_base64": shared_b64 }]
+                })),
+            )
+            .expect("write local:mine");
+
+        // Simulate a second process writing two draft records directly on disk AFTER `store`
+        // was loaded (so `store.drafts.record_digests` has no knowledge of them).
+        let peer_shared_record = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "local:peer-shared".to_string(),
+            value: json!({
+                "parts": ["peer shared"],
+                "images": [{ "media_type": "image/png", "blob_sha256": shared_digest }]
+            }),
+        };
+        std::fs::write(
+            store
+                .drafts
+                .record_path(DraftNamespace::Prompt, "local:peer-shared"),
+            serde_json::to_vec_pretty(&peer_shared_record).expect("serialize peer shared"),
+        )
+        .expect("write peer shared record");
+
+        let rollback_blob_path = dir.join("draft-attachments").join(&rollback_digest);
+        std::fs::write(&rollback_blob_path, rollback_bytes).expect("write rollback blob");
+        let peer_rollback_record = DraftRecordFile {
+            schema_version: CURRENT_STORE_SCHEMA_VERSION,
+            namespace: DraftNamespace::Prompt.as_str().to_string(),
+            key: "local:peer-rollback".to_string(),
+            value: json!({
+                "parts": ["peer rollback"],
+                "images": [{ "media_type": "image/png", "blob_sha256": rollback_digest }]
+            }),
+        };
+        std::fs::write(
+            store
+                .drafts
+                .record_path(DraftNamespace::Prompt, "local:peer-rollback"),
+            serde_json::to_vec_pretty(&peer_rollback_record).expect("serialize peer rollback"),
+        )
+        .expect("write peer rollback record");
+
+        // 1. Deleting `local:mine` in this process must NOT prune `shared_digest` because
+        //    the peer's on-disk draft record still references it.
+        store
+            .put_entry(ClientStoreNamespace::PromptDrafts, "local:mine".to_string(), None)
+            .expect("delete local:mine");
+        assert!(
+            dir.join("draft-attachments").join(&shared_digest).is_file(),
+            "blob referenced by another on-disk draft record must not be pruned"
+        );
+
+        // 2. Rollback of `rollback_digest` must NOT delete it because the peer's on-disk
+        //    draft record references it.
+        let mut created = BTreeSet::new();
+        created.insert(rollback_digest.clone());
+        store.drafts.rollback_created_blobs(&created);
+        assert!(
+            rollback_blob_path.is_file(),
+            "blob referenced by another on-disk draft record must not be deleted during rollback"
+        );
+
+        // 3. Startup orphan GC on the stale in-memory store must NOT delete either peer blob.
+        store.drafts.collect_orphaned_blobs();
+        assert!(
+            dir.join("draft-attachments").join(&shared_digest).is_file(),
+            "startup GC must preserve blob referenced by peer on-disk record"
+        );
+        assert!(
+            rollback_blob_path.is_file(),
+            "startup GC must preserve rollback blob referenced by peer on-disk record"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
