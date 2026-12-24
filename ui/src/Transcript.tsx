@@ -97,6 +97,7 @@ export interface TranscriptJumpTarget {
   readonly sessionKey: string;
   readonly turnIndex: number;
   readonly promptId?: string;
+  readonly role?: string;
   readonly matchedText?: string;
   readonly nonce: number;
 }
@@ -3674,6 +3675,7 @@ export function Transcript(p: {
     const revealActivity = shouldRevealActivityForTranscriptJump(
       target.turn,
       jump.matchedText,
+      jump.role,
     );
     setSearchJumpRevealTurnId(revealActivity ? targetTurnId : null);
     follow = false;

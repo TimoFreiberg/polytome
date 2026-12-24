@@ -50,12 +50,18 @@ async function setupStopHarness(
     holdTypes?: string[];
     failNext?: Record<string, string>;
     secondSession?: boolean;
+    clientStore?: {
+      prompt_drafts?: Record<string, unknown>;
+    };
   },
 ) {
   const rpcCalls: Array<Record<string, unknown>> = [];
   const heldRpcs: DeferredRpc[] = [];
   const holdSet = new Set(opts?.holdTypes ?? []);
   const failNext = { ...(opts?.failNext ?? {}) };
+  const promptDraftsStore: Record<string, unknown> = {
+    ...(opts?.clientStore?.prompt_drafts ?? {}),
+  };
   let socket: { send: (data: string) => void } | null = null;
 
   const sessionKey = "local:stop-1";
@@ -196,7 +202,27 @@ async function setupStopHarness(
           archived_recent: [],
           slash_commands: [],
           hosts: [],
+          client_store: {
+            prompt_drafts: { ...promptDraftsStore },
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+            preferences: { keymap_overrides: {}, ssh_hosts: [] },
+          },
         });
+        return;
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "prompt_drafts" &&
+        typeof req.key === "string"
+      ) {
+        if (req.value === null) {
+          delete promptDraftsStore[req.key];
+        } else {
+          promptDraftsStore[req.key] = req.value;
+        }
+        respondOk({ applied: true });
         return;
       }
       if (req.type === "subscribe_session") {
@@ -238,6 +264,7 @@ async function setupStopHarness(
   return {
     rpcCalls,
     heldRpcs,
+    promptDraftsStore,
     pushTurnState,
     callsOf: (type: string) => rpcCalls.filter((c) => c.type === type),
   };
@@ -763,4 +790,115 @@ test("Escape inside right sidebar, left sidebar, CodeMirror contenteditable, dif
   await page.locator("[data-composer]").focus();
   await page.keyboard.press("Escape");
   await expect.poll(() => callsOf("cancel_turn").length).toBe(1);
+});
+
+test("Enter during a delayed cancellation is blocked from appending an existing draft into the draining queue", async ({
+  page,
+}) => {
+  const { heldRpcs, callsOf } = await setupStopHarness(page, {
+    queue: [queued],
+    holdTypes: ["cancel_turn"],
+  });
+
+  await setComposerText(page, "Do not send during cancellation");
+  const sendBtn = page.locator("[data-composer-send]");
+  await expect(sendBtn).toBeEnabled();
+
+  // Trigger Submit now -> cancel_turn is held in flight (cancelling() === true).
+  await page.locator("[data-submit-queued]").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  expect(heldRpcs[0].req).toMatchObject({ type: "cancel_turn" });
+
+  // Send/Queue button is disabled and pressing Enter in the composer must NOT send.
+  await expect(sendBtn).toBeDisabled();
+  await page.locator("[data-composer]").focus();
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(80);
+  expect(callsOf("send_prompt")).toHaveLength(0);
+  await expect(page.locator("[data-composer]")).toHaveText(
+    "Do not send during cancellation",
+  );
+
+  // Once cancellation resolves, submission is unblocked again.
+  heldRpcs[0].resolve({ applied: true });
+  await expect(sendBtn).toBeEnabled();
+  await page.locator("[data-composer]").focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => callsOf("send_prompt").length).toBe(1);
+});
+
+test("multi-item recall persists incremental recovery before deleting cached queued entries and recovers on reload mid-recall", async ({
+  page,
+}) => {
+  const cachedQ2Payload = {
+    parts: ["Full rich Q2 prompt"],
+    images: [{ media_type: "image/png", data_base64: ONE_PX_PNG.toString("base64") }],
+  };
+  const cachedQ1Payload = {
+    parts: ["Full rich Q1 prompt"],
+    images: [],
+  };
+
+  const { heldRpcs, rpcCalls, promptDraftsStore } = await setupStopHarness(
+    page,
+    {
+      queue: [
+        { id: "q1", preview: "First queued", queue_revision: 8 },
+        queued,
+      ],
+      holdTypes: ["dequeue_newest_prompt"],
+      clientStore: {
+        prompt_drafts: {
+          "__queued__:local:stop-1": {
+            q1: { payload: cachedQ1Payload, seen_in_queue: true, saved_at_ms: 1 },
+            q2: { payload: cachedQ2Payload, seen_in_queue: true, saved_at_ms: 2 },
+          },
+        },
+      },
+    },
+  );
+
+  await page.getByLabel("Edit queued prompt").click();
+  await expect.poll(() => heldRpcs.length).toBe(1);
+  expect(heldRpcs[0].req).toMatchObject({ expected_item_id: "q2" });
+
+  // Resolve q2 dequeue; q1 dequeue is now held in flight.
+  heldRpcs[0].resolve({ applied: true, dequeued_item: removed });
+  await expect.poll(() => heldRpcs.length).toBe(2);
+  expect(heldRpcs[1].req).toMatchObject({ expected_item_id: "q1" });
+
+  // Verify incremental recovery payload was written BEFORE q2 was removed from __queued__.
+  const storeWrites = rpcCalls.filter(
+    (c) =>
+      c.type === "put_client_store_entry" && c.namespace === "prompt_drafts",
+  );
+  const recoveryIdx = storeWrites.findIndex(
+    (c) =>
+      c.key === "__recall_recovery__:local:stop-1" && c.value !== null,
+  );
+  const queuedRemovalIdx = storeWrites.findIndex(
+    (c) => c.key === "__queued__:local:stop-1",
+  );
+  expect(recoveryIdx).toBeGreaterThanOrEqual(0);
+  expect(queuedRemovalIdx).toBeGreaterThan(recoveryIdx);
+  expect(promptDraftsStore["__recall_recovery__:local:stop-1"]).toEqual(
+    cachedQ2Payload,
+  );
+
+  // Simulate reloading the page mid-recall before q1 finishes!
+  await page.reload();
+  await expect(page.locator("[data-composer]")).toBeVisible();
+
+  // The already-withdrawn q2 prompt and its image are recovered into the composer,
+  // persisted as the session draft, and the temporary recovery key is cleared.
+  await expect(page.locator("[data-composer]")).toHaveText(
+    "Full rich Q2 prompt",
+  );
+  await expect(page.getByTitle("Remove image")).toBeVisible();
+  await expect
+    .poll(() => promptDraftsStore["__recall_recovery__:local:stop-1"])
+    .toBeUndefined();
+  expect(promptDraftsStore["local:stop-1"]).toMatchObject({
+    parts: ["Full rich Q2 prompt"],
+  });
 });

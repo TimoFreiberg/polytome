@@ -112,6 +112,7 @@ export type DraftWriteFailure = {
 
 export const DRAFT_SESSIONS_STORE_KEY = "__draft_sessions__";
 export const QUEUED_PAYLOADS_STORE_PREFIX = "__queued__:";
+export const RECALL_RECOVERY_STORE_PREFIX = "__recall_recovery__:";
 
 const LEGACY_DRAFT_PREFIX = "pt:draft:";
 const LEGACY_DRAFT_SESSIONS_KEY = "pt:draft-sessions";
@@ -430,6 +431,7 @@ function mergeDifferingLegacyDraft(
 
 const promptDrafts = new Map<string, DraftPayload>();
 const queuedPayloads = new Map<string, StoredQueuedMap>();
+const recallRecoveryPayloads = new Map<string, DraftBasePayload>();
 const interviewDrafts = new Map<string, unknown>();
 let storedDraftSessions: StoredDraftSession[] = [];
 
@@ -933,6 +935,44 @@ export function removeQueuedItemPayload(
   writeQueuedMap(sessionKey, map, writeStore);
 }
 
+export function saveRecallRecoveryPayload(
+  sessionKey: string,
+  payload: DraftBasePayload,
+  writeStore?: DraftStoreWriter,
+): Promise<void> {
+  const cloned = cloneDraftBasePayload(payload);
+  if (!isBaseDraftPayloadNonEmpty(cloned)) {
+    return clearRecallRecoveryPayload(sessionKey, writeStore);
+  }
+  recallRecoveryPayloads.set(sessionKey, cloned);
+  return enqueueDurableWrite(
+    "prompt_drafts",
+    RECALL_RECOVERY_STORE_PREFIX + sessionKey,
+    cloned,
+    writeStore,
+  );
+}
+
+export function getRecallRecoveryPayload(
+  sessionKey: string,
+): DraftBasePayload | null {
+  const existing = recallRecoveryPayloads.get(sessionKey);
+  return existing ? cloneDraftBasePayload(existing) : null;
+}
+
+export function clearRecallRecoveryPayload(
+  sessionKey: string,
+  writeStore?: DraftStoreWriter,
+): Promise<void> {
+  recallRecoveryPayloads.delete(sessionKey);
+  return enqueueDurableWrite(
+    "prompt_drafts",
+    RECALL_RECOVERY_STORE_PREFIX + sessionKey,
+    null,
+    writeStore,
+  );
+}
+
 export function pruneQueuedItemPayloads(
   sessionKey: string,
   activeQueueIds: string[],
@@ -1324,7 +1364,7 @@ export function restoreRecoveredPrompt(
         }
       : {}),
   };
-  recordDraftEdit(sessionKey, next, writeStore);
+  recordDraftEdit(sessionKey, next, writeStore, { immediate: true });
   const state = stateFor(sessionKey);
   if (state.restoreMounted) {
     state.restoreMounted(next, notice ? { notice } : undefined);
@@ -2021,6 +2061,7 @@ export function hydrateDraftRegistry(
   interviewPending.clear();
   promptDrafts.clear();
   queuedPayloads.clear();
+  recallRecoveryPayloads.clear();
   interviewDrafts.clear();
   storedDraftSessions = [];
   confirmedWriteSeq.clear();
@@ -2028,6 +2069,8 @@ export function hydrateDraftRegistry(
   postWriteSuccessCallbacks.clear();
   setDraftWriteFailureMap({});
   canonicalWriter = writer;
+
+  const pendingRecallRecoveries = new Map<string, DraftBasePayload>();
 
   // 1. Hydrate from authoritative Rust ClientStoreSnapshot.
   if (store) {
@@ -2044,6 +2087,18 @@ export function hydrateDraftRegistry(
         const sessionKey = key.slice(QUEUED_PAYLOADS_STORE_PREFIX.length);
         if (isPlainObject(value)) {
           queuedPayloads.set(sessionKey, { ...(value as StoredQueuedMap) });
+        }
+        continue;
+      }
+      if (key.startsWith(RECALL_RECOVERY_STORE_PREFIX)) {
+        const sessionKey = key.slice(RECALL_RECOVERY_STORE_PREFIX.length);
+        const normalizedRecovery = normalizeDraftBasePayload(value);
+        if (
+          sessionKey &&
+          normalizedRecovery &&
+          isBaseDraftPayloadNonEmpty(normalizedRecovery)
+        ) {
+          pendingRecallRecoveries.set(sessionKey, normalizedRecovery);
         }
         continue;
       }
@@ -2067,9 +2122,52 @@ export function hydrateDraftRegistry(
     }
   }
 
+  // 1b. Reconcile any interrupted multi-item queue recall recovery payloads
+  //     after all session drafts have been hydrated. Clear each recovery entry
+  //     only after the restored draft write succeeds.
+  const importPromises: Promise<void>[] = [];
+  for (const [sessionKey, recovered] of pendingRecallRecoveries.entries()) {
+    recallRecoveryPayloads.set(sessionKey, cloneDraftBasePayload(recovered));
+    const existing = promptDrafts.get(sessionKey);
+    if (!existing || !isDraftPayloadNonEmpty(existing)) {
+      const restored: DraftPayload = {
+        ...cloneDraftBasePayload(recovered),
+        recall_stash: null,
+        failed_prompt: null,
+      };
+      promptDrafts.set(sessionKey, restored);
+      const refs = extractDraftReferenceItems(restored);
+      if (refs.length > 0) {
+        syncSessionReferencesFromDraft(sessionKey, refs);
+      }
+      const p = enqueueDurableWrite("prompt_drafts", sessionKey, restored)
+        .then(() => clearRecallRecoveryPayload(sessionKey))
+        .catch(() => {});
+      importPromises.push(p);
+    } else if (draftAlreadyContainsBase(existing, recovered)) {
+      const p = clearRecallRecoveryPayload(sessionKey).catch(() => {});
+      importPromises.push(p);
+    } else {
+      const merged = cloneDraftPayload(existing)!;
+      mergePayloadIntoDraft(
+        merged,
+        recovered,
+        "Recovered interrupted queue recall",
+      );
+      promptDrafts.set(sessionKey, merged);
+      const refs = extractDraftReferenceItems(merged);
+      if (refs.length > 0) {
+        syncSessionReferencesFromDraft(sessionKey, refs);
+      }
+      const p = enqueueDurableWrite("prompt_drafts", sessionKey, merged)
+        .then(() => clearRecallRecoveryPayload(sessionKey))
+        .catch(() => {});
+      importPromises.push(p);
+    }
+  }
+
   // 2. One-time import of any legacy browser-only localStorage drafts.
   //    Delete legacy localStorage keys ONLY after the Rust write succeeds.
-  const importPromises: Promise<void>[] = [];
   const legacyKeys = listLegacyLocalStorageKeys();
 
   for (const rawKey of legacyKeys) {
@@ -2078,7 +2176,8 @@ export function hydrateDraftRegistry(
       if (
         !sessionKey ||
         sessionKey === DRAFT_SESSIONS_STORE_KEY ||
-        sessionKey.startsWith(QUEUED_PAYLOADS_STORE_PREFIX)
+        sessionKey.startsWith(QUEUED_PAYLOADS_STORE_PREFIX) ||
+        sessionKey.startsWith(RECALL_RECOVERY_STORE_PREFIX)
       ) {
         safeRemoveLocalStorageKey(rawKey);
         continue;
@@ -2361,6 +2460,7 @@ export function resetDraftRegistryForTest(): void {
   interviewPending.clear();
   promptDrafts.clear();
   queuedPayloads.clear();
+  recallRecoveryPayloads.clear();
   interviewDrafts.clear();
   storedDraftSessions = [];
   latestWriteSeq.clear();

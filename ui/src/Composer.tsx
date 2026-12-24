@@ -74,8 +74,10 @@ import {
 import { ImageLightbox, type LightboxImage } from "./ImageLightbox";
 import { Modal, hasOpenModal } from "./Modal";
 import {
+  awaitDraftPersistence,
   beginPromptRecall,
   cancelDraftSubmission,
+  clearRecallRecoveryPayload,
   cloneDraftBasePayload,
   combineDraftPayloads,
   finishPromptRecallPastNewest,
@@ -97,6 +99,7 @@ import {
   retrySessionDraftWrite,
   swapStashedRecallDraft,
   saveQueuedItemPayload,
+  saveRecallRecoveryPayload,
   type DraftBasePayload,
   type DraftImage,
   type DraftPart,
@@ -570,7 +573,11 @@ export function Composer(p: {
   const hasDraft = () => content().trim().length > 0 || images().length > 0;
   const hasDraftOrPendingImages = () => hasDraft() || hasPendingUploads();
   const isSubmissionBlocked = () =>
-    hasPendingUploads() || sending() || recallingQueue() || !!activeDialog();
+    hasPendingUploads() ||
+    sending() ||
+    recallingQueue() ||
+    cancelling() ||
+    !!activeDialog();
   const canSubmit = () => hasDraft() && !isSubmissionBlocked();
   const showStop = () => !hasDraftOrPendingImages() && !!cancellableTurn();
   const willQueueSubmission = () => {
@@ -2631,13 +2638,20 @@ export function Composer(p: {
     const activeIds = p.view.queued_inputs.map((q) => q.id);
     pruneQueuedItemPayloads(id, activeIds, writeDraftStore);
   });
-  function restoreQueuedPrompt(restored: DraftBasePayload, notice?: string) {
+  async function restoreQueuedPrompt(
+    restored: DraftBasePayload,
+    notice?: string,
+  ) {
     if (isMounted) {
       save();
     }
     restoreRecoveredPrompt(id, restored, writeDraftStore, notice);
     if (isMounted) {
       el.focus();
+    }
+    const persisted = await awaitDraftPersistence(id);
+    if (persisted) {
+      await clearRecallRecoveryPayload(id, writeDraftStore).catch(() => {});
     }
   }
 
@@ -2720,8 +2734,8 @@ export function Composer(p: {
         if (removed?.id !== target.id) {
           throw Error("Withdrawal unconfirmed. Check the queue.");
         }
-        removeQueuedItemPayload(id, target.id, writeDraftStore);
         expectedRevision += 1;
+        let recoveryPersisted = true;
         if (mode === "edit") {
           const payload: DraftBasePayload = cached
             ? cloneDraftBasePayload(cached)
@@ -2730,14 +2744,25 @@ export function Composer(p: {
                 images: removed.images.map((img) => ({ ...img })),
               };
           withdrawnPayloads.unshift(payload);
+          recoveryPersisted = await saveRecallRecoveryPayload(
+            id,
+            combineDraftPayloads(withdrawnPayloads),
+            writeDraftStore,
+          ).then(
+            () => true,
+            () => false,
+          );
+        }
+        if (recoveryPersisted) {
+          removeQueuedItemPayload(id, target.id, writeDraftStore);
         }
       }
       if (mode === "edit" && withdrawnPayloads.length > 0) {
-        restoreQueuedPrompt(combineDraftPayloads(withdrawnPayloads));
+        await restoreQueuedPrompt(combineDraftPayloads(withdrawnPayloads));
       }
     } catch (err) {
       if (mode === "edit" && withdrawnPayloads.length > 0) {
-        restoreQueuedPrompt(
+        await restoreQueuedPrompt(
           combineDraftPayloads(withdrawnPayloads),
           "Could not withdraw all queued prompts. " + String(err),
         );

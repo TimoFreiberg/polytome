@@ -254,13 +254,21 @@ export function shouldRevealActivityForTranscriptJump(
     "pre_answer_prose" | "user_prompt" | "final_answer_markdown"
   >,
   matchedText?: string,
+  role?: string,
 ): boolean {
   const needle = matchedText?.trim().toLowerCase() ?? "";
   if (!needle) return false;
+  const normalizedRole = role?.trim().toLowerCase();
+  if (normalizedRole === "user") {
+    return false;
+  }
   const inProse = turn.pre_answer_prose.some((prose) =>
     textIncludesNeedle(prose, needle),
   );
   if (!inProse) return false;
+  if (normalizedRole === "assistant") {
+    return !textIncludesNeedle(turn.final_answer_markdown, needle);
+  }
   const inVisible =
     textIncludesNeedle(turn.user_prompt?.text, needle) ||
     textIncludesNeedle(turn.final_answer_markdown, needle);

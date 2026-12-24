@@ -269,6 +269,53 @@ describe("shouldRevealActivityForTranscriptJump", () => {
     );
     expect(shouldRevealActivityForTranscriptJump(turn, "is valid")).toBe(false);
   });
+
+  it("evaluates visible matches within the selected role for global search hits", () => {
+    const turn = {
+      user_prompt: { text: "Check shared_needle_token in the worker" },
+      pre_answer_prose: [
+        "Tracing shared_needle_token inside collapsed assistant prose.",
+      ],
+      final_answer_markdown: "Worker queue is healthy.",
+    };
+
+    // Without role, user_prompt suppresses reveal for backwards compatibility.
+    expect(
+      shouldRevealActivityForTranscriptJump(turn, "shared_needle_token"),
+    ).toBe(false);
+
+    // Assistant hit whose match is only in collapsed prose MUST reveal activity
+    // even though the user prompt also contains the matched text.
+    expect(
+      shouldRevealActivityForTranscriptJump(
+        turn,
+        "shared_needle_token",
+        "assistant",
+      ),
+    ).toBe(true);
+
+    // User hit never needs to reveal collapsed assistant activity.
+    expect(
+      shouldRevealActivityForTranscriptJump(
+        turn,
+        "shared_needle_token",
+        "user",
+      ),
+    ).toBe(false);
+
+    // Assistant hit already visible in final_answer_markdown does not reveal activity.
+    const visibleAssistantTurn = {
+      ...turn,
+      final_answer_markdown: "Confirmed shared_needle_token is healthy.",
+    };
+    expect(
+      shouldRevealActivityForTranscriptJump(
+        visibleAssistantTurn,
+        "shared_needle_token",
+        "assistant",
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("turn activity disclosure reconciliation", () => {

@@ -1749,6 +1749,7 @@ export function Shell(p: {
       sessionKey: targetKey,
       turnIndex: hit.turn_index,
       promptId: hit.prompt_id ?? undefined,
+      role: hit.role || undefined,
       matchedText: hit.matched_text,
     });
     if (existing) {

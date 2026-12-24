@@ -4,6 +4,7 @@ import {
   beginPromptRecall,
   cancelDraftSubmission,
   clearInterviewDraft,
+  clearRecallRecoveryPayload,
   combineDraftPayloads,
   finishPromptRecallPastNewest,
   flushPendingDraftWrites,
@@ -15,11 +16,13 @@ import {
   getPendingDraftWritePromises,
   getPromptDraft,
   getQueuedItemPayload,
+  getRecallRecoveryPayload,
   getSessionDraftWriteFailure,
   getStoredDraftSessions,
   hasUnsentDraft,
   hydrateDraftRegistry,
   interviewDraftStoreKey,
+  RECALL_RECOVERY_STORE_PREFIX,
   reconcileAcceptedDraft,
   reconcileLaunchedRecallStash,
   recordDraftEdit,
@@ -33,6 +36,7 @@ import {
   retryDraftWrite,
   retrySessionDraftWrite,
   saveQueuedItemPayload,
+  saveRecallRecoveryPayload,
   saveStoredDraftSessions,
   swapStashedRecallDraft,
   type DraftNamespace,
@@ -1434,5 +1438,133 @@ describe("R50 durable draft retry, legacy conflict merging, and deferred legacy 
       { parts: ["Only one"], images: [] },
     ]);
     expect(single).toEqual({ parts: ["Only one"], images: [] });
+  });
+
+  it("persists and recovers incremental recall recovery payloads on reload without losing drafts or references", async () => {
+    const writes: Array<{ ns: DraftNamespace; key: string; value: unknown }> =
+      [];
+    const writer = vi.fn(
+      async (ns: DraftNamespace, key: string, value: unknown | null) => {
+        writes.push({ ns, key, value });
+      },
+    );
+
+    const recoveredPayload = {
+      parts: ["Withdrawn prompt ", sampleRef],
+      images: [{ media_type: "image/png", data_base64: "IMG1" }],
+    };
+
+    // 1. Saving and clearing recall recovery persists under RECALL_RECOVERY_STORE_PREFIX.
+    await saveRecallRecoveryPayload("local:s1", recoveredPayload, async (k, v) =>
+      writer("prompt_drafts", k, v),
+    );
+    expect(getRecallRecoveryPayload("local:s1")).toEqual(recoveredPayload);
+    expect(writes.at(-1)).toEqual({
+      ns: "prompt_drafts",
+      key: `${RECALL_RECOVERY_STORE_PREFIX}local:s1`,
+      value: recoveredPayload,
+    });
+
+    await clearRecallRecoveryPayload("local:s1", async (k, v) =>
+      writer("prompt_drafts", k, v),
+    );
+    expect(getRecallRecoveryPayload("local:s1")).toBeNull();
+    expect(writes.at(-1)).toEqual({
+      ns: "prompt_drafts",
+      key: `${RECALL_RECOVERY_STORE_PREFIX}local:s1`,
+      value: null,
+    });
+
+    // 2. Reload mid-recall with no existing draft restores payload, syncs references,
+    //    writes the draft, and only then clears the recovery key.
+    writes.length = 0;
+    const emptyDraftStore: ClientStoreSnapshot = {
+      prompt_drafts: {
+        [`${RECALL_RECOVERY_STORE_PREFIX}local:s1`]: recoveredPayload,
+      },
+      interview_drafts: {},
+      view_strips: {},
+      workbench_tabs: {},
+      preferences: { keymap_overrides: {}, ssh_hosts: [] },
+    };
+    await Promise.all(hydrateDraftRegistry(emptyDraftStore, writer));
+    expect(getPromptDraft("local:s1")).toEqual({
+      ...recoveredPayload,
+      recall_stash: null,
+      failed_prompt: null,
+    });
+    expect(getSessionReferences("local:s1").map((r) => r.uid)).toEqual([
+      sampleRef.uid,
+    ]);
+    expect(getRecallRecoveryPayload("local:s1")).toBeNull();
+    expect(writes.map((w) => [w.key, w.value === null ? "clear" : "write"])).toEqual([
+      ["local:s1", "write"],
+      [`${RECALL_RECOVERY_STORE_PREFIX}local:s1`, "clear"],
+    ]);
+
+    // 3. Reload mid-recall with an existing draft (recovery key sorted before session key)
+    //    preserves both the existing draft and the recovered withdrawn payload.
+    writes.length = 0;
+    const existingDraftStore: ClientStoreSnapshot = {
+      prompt_drafts: {
+        [`${RECALL_RECOVERY_STORE_PREFIX}local:s2`]: {
+          parts: ["Withdrawn item"],
+          images: [{ media_type: "image/png", data_base64: "IMG2" }],
+        },
+        "local:s2": {
+          parts: ["Existing composer draft"],
+          images: [],
+        },
+      },
+      interview_drafts: {},
+      view_strips: {},
+      workbench_tabs: {},
+      preferences: { keymap_overrides: {}, ssh_hosts: [] },
+    };
+    await Promise.all(hydrateDraftRegistry(existingDraftStore, writer));
+    expect(getPromptDraft("local:s2")).toEqual({
+      parts: ["Existing composer draft"],
+      images: [],
+      recall_stash: {
+        parts: ["Withdrawn item"],
+        images: [{ media_type: "image/png", data_base64: "IMG2" }],
+      },
+      failed_prompt: null,
+    });
+    expect(writes.map((w) => [w.key, w.value === null ? "clear" : "write"])).toEqual([
+      ["local:s2", "write"],
+      [`${RECALL_RECOVERY_STORE_PREFIX}local:s2`, "clear"],
+    ]);
+
+    // 4. If restoring the draft fails to persist, the recovery key is NOT cleared.
+    writes.length = 0;
+    const failingWriter = vi.fn(
+      async (ns: DraftNamespace, key: string, value: unknown | null) => {
+        writes.push({ ns, key, value });
+        if (key === "local:s3") {
+          throw new Error("disk full");
+        }
+      },
+    );
+    const failStore: ClientStoreSnapshot = {
+      prompt_drafts: {
+        [`${RECALL_RECOVERY_STORE_PREFIX}local:s3`]: {
+          parts: ["Must not be lost"],
+          images: [],
+        },
+      },
+      interview_drafts: {},
+      view_strips: {},
+      workbench_tabs: {},
+      preferences: { keymap_overrides: {}, ssh_hosts: [] },
+    };
+    await Promise.all(hydrateDraftRegistry(failStore, failingWriter));
+    expect(getRecallRecoveryPayload("local:s3")).toEqual({
+      parts: ["Must not be lost"],
+      images: [],
+    });
+    expect(
+      writes.some((w) => w.key === `${RECALL_RECOVERY_STORE_PREFIX}local:s3`),
+    ).toBe(false);
   });
 });

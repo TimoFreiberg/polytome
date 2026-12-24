@@ -841,3 +841,118 @@ test("Find matching diagnostics in failed/cancelled turns temporarily opens nest
     await cancelDiag.evaluate((el) => (el as HTMLDetailsElement).open),
   ).toBe(true);
 });
+
+test("global search jump to assistant hit reveals collapsed pre_answer_prose even when user prompt shares the matched text", async ({
+  page,
+}) => {
+  page.on("pageerror", (err) => {
+    throw err;
+  });
+
+  await setupMock(
+    page,
+    [
+      {
+        kind: "turn",
+        turn_id: "t-shared-needle",
+        prompt_id: "p-shared-needle",
+        user_prompt: {
+          text: "Investigate shared_role_needle_token in the scheduler",
+        },
+        pre_answer_prose: [
+          "Found shared_role_needle_token inside collapsed assistant prose.",
+        ],
+        activity_groups: [
+          {
+            group_id: "g-shared-read",
+            kind: "read",
+            label: "Read scheduler.rs",
+            in_progress: false,
+            items: [
+              {
+                tool_use_id: "sr-1",
+                tool_name: "read_file",
+                category: "read",
+                status: "ok",
+                summary_label: "Read scheduler.rs",
+                input_json: { path: "src/scheduler.rs" },
+              },
+            ],
+          },
+        ],
+        final_answer_markdown: "Scheduler loop is clean.",
+        completion: { state: "completed_collapsed", duration_ms: 4_000 },
+      },
+    ],
+    {
+      searchHits: [
+        {
+          session_id: "ux-collapse",
+          session_key: "local:ux-collapse",
+          title: "Transcript collapse UX",
+          project_cwd: "/repo",
+          turn_index: 0,
+          prompt_id: "p-shared-needle",
+          role: "user",
+          snippet: "Investigate shared_role_needle_token in the scheduler",
+          matched_text: "shared_role_needle_token",
+        },
+        {
+          session_id: "ux-collapse",
+          session_key: "local:ux-collapse",
+          title: "Transcript collapse UX",
+          project_cwd: "/repo",
+          turn_index: 0,
+          prompt_id: "p-shared-needle",
+          role: "assistant",
+          snippet:
+            "Found shared_role_needle_token inside collapsed assistant prose.",
+          matched_text: "shared_role_needle_token",
+        },
+      ],
+    },
+  );
+
+  await page.goto("/?pt_token=test");
+
+  const turn = page.locator('[data-turn="t-shared-needle"]');
+  const toggle = turn.locator("[data-turn-activity-toggle]");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(turn.locator(".activity")).toHaveCount(0);
+
+  // 1. Jumping to the user-role hit keeps collapsed activity closed.
+  await page.keyboard.press("Meta+KeyK");
+  const palette = page.locator("[data-command-palette]");
+  await expect(palette).toBeVisible();
+  const input = palette.getByRole("combobox", { name: "Search" });
+  await input.fill("shared_role_needle_token");
+  const userHit = palette.locator(".palette-item", {
+    hasText: "Investigate shared_role_needle_token",
+  });
+  await expect(userHit).toBeVisible();
+  await userHit.click();
+
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(turn.locator(".activity")).toHaveCount(0);
+
+  // 2. Jumping to the assistant-role hit reveals collapsed pre_answer_prose
+  //    even though the user prompt also contains the matched text.
+  await page.keyboard.press("Meta+KeyK");
+  await expect(palette).toBeVisible();
+  await input.fill("shared_role_needle_token");
+  const assistantHit = palette.locator(".palette-item", {
+    hasText: "Found shared_role_needle_token",
+  });
+  await expect(assistantHit).toBeVisible();
+  await assistantHit.click();
+
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(turn.locator(".activity")).toBeVisible();
+  await expect(
+    turn
+      .locator(".activity")
+      .getByText(
+        "Found shared_role_needle_token inside collapsed assistant prose.",
+      ),
+  ).toBeVisible();
+});
