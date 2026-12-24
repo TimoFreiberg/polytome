@@ -3324,4 +3324,118 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("R61 Fix: subscribe→unsubscribe retains recall_stash-only and failed_prompt-only drafts while pruning truly empty drafts", async () => {
+    resetDraftRegistryForTest();
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 14,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: {
+            preferences: {},
+            prompt_drafts: {},
+            interview_drafts: {},
+            view_strips: {},
+            workbench_tabs: {},
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const recallDraft = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r61-recall",
+        projectName: "r61-recall",
+      });
+      const failedDraft = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r61-failed",
+        projectName: "r61-failed",
+      });
+      const emptyDraft = client.createDraft!({
+        hostId: "local",
+        hostLabel: "local",
+        projectPath: "/work/r61-empty",
+        projectName: "r61-empty",
+      });
+
+      recordDraftEdit(
+        recallDraft,
+        {
+          parts: [],
+          images: [],
+          recall_stash: { parts: ["Stashed recall prompt"], images: [] },
+          failed_prompt: null,
+        },
+        undefined,
+        { immediate: true },
+      );
+      recordDraftEdit(
+        failedDraft,
+        {
+          parts: [],
+          images: [],
+          recall_stash: null,
+          failed_prompt: {
+            payload: { parts: ["Failed recovery prompt"], images: [] },
+            error: "Send failed",
+          },
+        },
+        undefined,
+        { immediate: true },
+      );
+
+      // Direct subscribe -> unsubscribe on recall_stash-only draft
+      const unsubRecall = client.subscribe(recallDraft);
+      unsubRecall();
+
+      expect(client.summary(recallDraft)?.session_key).toBe(recallDraft);
+      expect(client.view(recallDraft)).toBeDefined();
+      expect(getStoredDraftSessions().some((d) => d.id === recallDraft)).toBe(
+        true,
+      );
+      expect(getPromptDraft(recallDraft)?.recall_stash).toEqual({
+        parts: ["Stashed recall prompt"],
+        images: [],
+      });
+
+      // Switch away (subscribe to another draft before cleaning up previous sub)
+      // on failed_prompt-only draft to exercise the non-current cleanup branch too.
+      const unsubFailed = client.subscribe(failedDraft);
+      const unsubEmpty = client.subscribe(emptyDraft);
+      unsubFailed();
+
+      expect(client.summary(failedDraft)?.session_key).toBe(failedDraft);
+      expect(client.view(failedDraft)).toBeDefined();
+      expect(getStoredDraftSessions().some((d) => d.id === failedDraft)).toBe(
+        true,
+      );
+      expect(getPromptDraft(failedDraft)?.failed_prompt).toEqual({
+        payload: { parts: ["Failed recovery prompt"], images: [] },
+        error: "Send failed",
+      });
+
+      // Truly empty draft is still pruned on unsubscribe
+      unsubEmpty();
+
+      expect(client.summary(emptyDraft)).toBeUndefined();
+      expect(client.view(emptyDraft)).toBeUndefined();
+      expect(getStoredDraftSessions().some((d) => d.id === emptyDraft)).toBe(
+        false,
+      );
+      expect(getPromptDraft(emptyDraft)).toBeNull();
+    } finally {
+      client.dispose();
+    }
+  });
 });

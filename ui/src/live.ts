@@ -139,14 +139,9 @@ function adoptClientEpoch(
   }
 }
 
-function draftPayloadHasContent(draftId: string): {
-  nonEmpty: boolean;
-  snippet: string;
-} {
-  const payload = getPromptDraft(draftId) ?? {
-    parts: [],
-    images: [],
-  };
+function draftPayloadSnippet(draftId: string): string {
+  const payload = getPromptDraft(draftId);
+  if (!payload) return "New conversation";
   const text = payload.parts
     .map((p) =>
       typeof p === "string"
@@ -157,18 +152,12 @@ function draftPayloadHasContent(draftId: string): {
     )
     .join("")
     .trim();
-  const nonEmpty =
-    payload.images.length > 0 ||
-    payload.parts.some((p) =>
-      typeof p === "string" ? p.trim().length > 0 : true,
-    );
   const firstLine = text.split(/\r?\n/)[0]?.trim() || "";
-  const snippet = firstLine
+  return firstLine
     ? firstLine.length > 44
       ? firstLine.slice(0, 43) + "…"
       : firstLine
     : "New conversation";
-  return { nonEmpty, snippet };
 }
 
 export interface Live extends Client {
@@ -2332,7 +2321,8 @@ export async function live(): Promise<Live> {
         hostLabel: d.hostLabel,
         projectPath: d.projectPath,
         projectName: d.projectName,
-        title: d.explicitTitle || draftPayloadHasContent(d.id).snippet || "New conversation",
+        title:
+          d.explicitTitle || draftPayloadSnippet(d.id) || "New conversation",
         explicitTitle: d.explicitTitle ?? null,
         ...(d.explicitModel ? { explicitModel: d.explicitModel } : {}),
         ...(d.explicitEffort ? { explicitEffort: d.explicitEffort } : {}),
@@ -2467,15 +2457,14 @@ export async function live(): Promise<Live> {
     };
   }
   function draftSessionRow(d: RuntimeDraftSession): Session {
-    const info = hasUnsentDraft(d.id)
-      ? draftPayloadHasContent(d.id)
-      : { nonEmpty: false, snippet: "" };
+    const hasDraft =
+      hasUnsentDraft(d.id) && isDraftPayloadNonEmpty(getPromptDraft(d.id));
     return {
       id: d.id,
       sessionId: "",
       title:
         d.explicitTitle ||
-        (info.nonEmpty ? info.snippet : d.title || "New conversation"),
+        (hasDraft ? draftPayloadSnippet(d.id) : d.title || "New conversation"),
       project: d.projectName,
       projectPath: d.projectPath,
       host: d.hostLabel || (d.hostId === "local" ? "local" : d.hostId.replace(/^ssh:/, "")),
@@ -2533,18 +2522,19 @@ export async function live(): Promise<Live> {
   function pruneEmptyDraft(draftId: string) {
     const cur = drafts().find((d) => d.id === draftId);
     if (!cur || cur.launching) return;
-    const info = draftPayloadHasContent(draftId);
+    const nonEmpty = isDraftPayloadNonEmpty(getPromptDraft(draftId));
     const hasDocBuffers = hasSessionDirtyOrSavingBuffers(draftId);
-    if (!info.nonEmpty && !cur.explicitTitle && !hasDocBuffers) {
+    if (!nonEmpty && !cur.explicitTitle && !hasDocBuffers) {
       const next = drafts().filter((d) => d.id !== draftId);
       setDrafts(next);
       disposeSessionTerminal(draftId, call);
       clearSessionFileBuffers(draftId);
       removeDraftStorage(draftId);
       persistDraftSessions(next);
-    } else if (info.nonEmpty) {
+    } else if (nonEmpty) {
+      const snippet = draftPayloadSnippet(draftId);
       const next = drafts().map((d) =>
-        d.id === draftId ? { ...d, title: info.snippet } : d,
+        d.id === draftId ? { ...d, title: d.explicitTitle || snippet } : d,
       );
       setDrafts(next);
       persistDraftSessions(next);
@@ -3474,7 +3464,7 @@ export async function live(): Promise<Live> {
           );
           const displayTitle =
             draft.explicitTitle ||
-            draftPayloadHasContent(draft.id).snippet ||
+            draftPayloadSnippet(draft.id) ||
             draft.title ||
             "New conversation";
           const snapshot: ArchivedLocalDraft = {
