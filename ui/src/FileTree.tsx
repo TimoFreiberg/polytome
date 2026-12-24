@@ -324,6 +324,7 @@ export function FileTree(p: {
   const [vcsStatusByPath, setVcsStatusByPath] = createSignal<Record<string, VcsBadgeCode>>(
     vcsStatusCache.get(initialSig) ?? {},
   );
+  const [vcsStatusError, setVcsStatusError] = createSignal("");
   const [ctxMenu, setCtxMenu] = createSignal<{
     x: number;
     y: number;
@@ -477,6 +478,7 @@ export function FileTree(p: {
     if (p.client.isDraft(p.view.session_key) || remoteUnsupported()) {
       vcsStatusCache.delete(info.sig);
       setVcsStatusByPath({});
+      setVcsStatusError("");
       return;
     }
     const seq = ++vcsSeq;
@@ -501,8 +503,13 @@ export function FileTree(p: {
       }
       vcsStatusCache.set(info.sig, next);
       setVcsStatusByPath(next);
-    } catch {
-      if (seq === vcsSeq) setVcsStatusByPath({});
+      setVcsStatusError("");
+    } catch (err) {
+      if (seq === vcsSeq) {
+        vcsStatusCache.delete(info.sig);
+        setVcsStatusByPath({});
+        setVcsStatusError(formatActionError("VCS status unavailable", err));
+      }
     }
   }
 
@@ -642,6 +649,7 @@ export function FileTree(p: {
       setHasWorkspaces(false);
       const cachedVcs = vcsStatusCache.get(sig);
       setVcsStatusByPath(cachedVcs ? { ...cachedVcs } : {});
+      setVcsStatusError("");
       pendingRestoreScrollTop = saved?.scrollTop ?? 0;
       setScrollTop(saved?.scrollTop ?? 0);
     } else {
@@ -1189,6 +1197,25 @@ export function FileTree(p: {
                 }}
               >
                 Refresh
+              </button>
+            </div>
+          </Show>
+          <Show when={vcsStatusError()}>
+            <div
+              class="ft-vcs-error"
+              data-ft-vcs-status-error
+              role="status"
+              aria-live="polite"
+              title={vcsStatusError()}
+            >
+              <span class="muted truncate">VCS status unavailable</span>
+              <button
+                type="button"
+                class="file-external-btn"
+                data-ft-vcs-status-retry
+                onClick={() => runCoalescedVcsRefresh()}
+              >
+                Retry
               </button>
             </div>
           </Show>

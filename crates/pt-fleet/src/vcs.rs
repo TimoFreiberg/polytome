@@ -118,6 +118,12 @@ pub(crate) struct Repo<'a> {
     pub path: PathBuf,
     pub remote: Option<(&'a dyn SshRunner, &'a str)>,
     pub kind: Option<VcsKind>,
+    #[cfg(test)]
+    pub(crate) env_overrides: Vec<(String, String)>,
+    #[cfg(test)]
+    pub(crate) fail_jj_subcommand: Option<(String, String)>,
+    #[cfg(test)]
+    pub(crate) fail_live_staging: Option<String>,
 }
 
 impl<'a> Repo<'a> {
@@ -126,6 +132,27 @@ impl<'a> Repo<'a> {
             path: path.as_ref().into(),
             remote: None,
             kind: None,
+            #[cfg(test)]
+            env_overrides: Vec::new(),
+            #[cfg(test)]
+            fail_jj_subcommand: None,
+            #[cfg(test)]
+            fail_live_staging: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_with_env(
+        path: impl AsRef<Path>,
+        env_overrides: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            path: path.as_ref().into(),
+            remote: None,
+            kind: None,
+            env_overrides,
+            fail_jj_subcommand: None,
+            fail_live_staging: None,
         }
     }
 
@@ -134,6 +161,23 @@ impl<'a> Repo<'a> {
             path: path.into(),
             remote: Some((runner, alias)),
             kind: None,
+            #[cfg(test)]
+            env_overrides: Vec::new(),
+            #[cfg(test)]
+            fail_jj_subcommand: None,
+            #[cfg(test)]
+            fail_live_staging: None,
+        }
+    }
+
+    pub(crate) fn env_overrides(&self) -> &[(String, String)] {
+        #[cfg(test)]
+        {
+            &self.env_overrides
+        }
+        #[cfg(not(test))]
+        {
+            &[]
         }
     }
 
@@ -158,6 +202,10 @@ impl<'a> Repo<'a> {
             if bin == "git" {
                 git::clear_inherited_git_env(&mut cmd);
             }
+            #[cfg(test)]
+            for (k, v) in &self.env_overrides {
+                cmd.env(k, v);
+            }
             cmd.current_dir(&self.path).args(args).kill_on_drop(true);
             let out=if diff {jj::run_diff(&mut cmd).await?} else {cmd.output().await?};
             (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(),String::from_utf8_lossy(&out.stderr).into_owned())
@@ -169,6 +217,16 @@ impl<'a> Repo<'a> {
     }
 
     pub async fn jj(&self,op:Option<&str>,args:&[&str])->Result<String,FleetError> {
+        #[cfg(test)]
+        if let Some((subcmd, stderr)) = &self.fail_jj_subcommand {
+            if args.first().copied() == Some(subcmd.as_str()) {
+                return Err(FleetError::CommandFailed {
+                    command: format!("jj {subcmd}"),
+                    status: Some(1),
+                    stderr: stderr.clone(),
+                });
+            }
+        }
         let mut flags=vec!["--no-pager","--ignore-working-copy","--color","never"];
         if let Some(id)=op { flags.extend(["--at-operation",id]); }
         flags.extend(args);
@@ -274,6 +332,12 @@ impl<'a> Repo<'a> {
                 path: canonical,
                 remote: None,
                 kind: Some(kind),
+                #[cfg(test)]
+                env_overrides: origin.env_overrides.clone(),
+                #[cfg(test)]
+                fail_jj_subcommand: origin.fail_jj_subcommand.clone(),
+                #[cfg(test)]
+                fail_live_staging: origin.fail_live_staging.clone(),
             };
             verify_local_workspace_belongs_to_origin(&origin, &repo, kind, key).await?;
             return Ok(repo);
@@ -282,6 +346,12 @@ impl<'a> Repo<'a> {
             path,
             remote,
             kind: Some(kind),
+            #[cfg(test)]
+            env_overrides: origin.env_overrides.clone(),
+            #[cfg(test)]
+            fail_jj_subcommand: origin.fail_jj_subcommand.clone(),
+            #[cfg(test)]
+            fail_live_staging: origin.fail_live_staging.clone(),
         };
         if repo.shell("pwd -P", &[], false).await?.trim_end() != repo.path.to_string_lossy() {
             return Err(FleetError::InvalidArgument("Workspace path changed".into()));

@@ -136,14 +136,25 @@ fn git_command_failed(args: &[&str], out: &std::process::Output) -> FleetError {
     }
 }
 
+fn lookup_env_override(env_overrides: &[(String, String)], key: &str) -> Option<std::ffi::OsString> {
+    if let Some((_, val)) = env_overrides.iter().rev().find(|(k, _)| k == key) {
+        return (!val.is_empty()).then(|| std::ffi::OsString::from(val));
+    }
+    std::env::var_os(key).filter(|v| !v.is_empty())
+}
+
 async fn resolve_effective_excludes_file(
     git_bin: &Path,
     repo_path: &Path,
     real_git_dir: &Path,
+    env_overrides: &[(String, String)],
 ) -> Option<PathBuf> {
     let mut cmd = tokio::process::Command::new(git_bin);
     apply_augmented_path(&mut cmd);
     clear_inherited_git_env(&mut cmd);
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
     let configured = cmd
         .arg("--git-dir")
         .arg(real_git_dir)
@@ -168,12 +179,10 @@ async fn resolve_effective_excludes_file(
             path
         }
     } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
+        lookup_env_override(env_overrides, "XDG_CONFIG_HOME")
             .map(|xdg| PathBuf::from(xdg).join("git").join("ignore"))
             .or_else(|| {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
+                lookup_env_override(env_overrides, "HOME")
                     .map(|home| PathBuf::from(home).join(".config").join("git").join("ignore"))
             })?
     };
@@ -232,6 +241,7 @@ async fn prepare_isolated_live_tree(
     real_git_dir: &Path,
     object_format: &str,
     wc_snapshot_oid: &str,
+    env_overrides: &[(String, String)],
 ) -> Result<IsolatedLiveTree, FleetError> {
     // Materialize a temporary tree object for the live working tree (seeded from
     // `wc_snapshot_oid`, i.e. `@`, NOT `base_oid`) using a fully isolated temp GIT_DIR
@@ -292,7 +302,7 @@ async fn prepare_isolated_live_tree(
     }
 
     let excludes_config: Option<std::ffi::OsString> =
-        resolve_effective_excludes_file(git_bin, repo_path, real_git_dir)
+        resolve_effective_excludes_file(git_bin, repo_path, real_git_dir, env_overrides)
             .await
             .map(|path| {
                 let mut val = std::ffi::OsString::from("core.excludesFile=");
@@ -439,7 +449,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
     wc_snapshot_oid: &str,
     reverse: bool,
     paths: Option<&[String]>,
-
+    env_overrides: &[(String, String)],
 ) -> Result<(String,String,TempDiffDir), FleetError> {
     let isolated = prepare_isolated_live_tree(
         git_bin,
@@ -447,6 +457,7 @@ async fn run_isolated_working_copy_git_diff_with_bin(
         real_git_dir,
         object_format,
         wc_snapshot_oid,
+        env_overrides,
     )
     .await?;
 
@@ -530,6 +541,14 @@ pub(crate) async fn local_live_status(
     base_oid: &str,
     wc_snapshot_oid: &str,
 ) -> Result<Vec<VcsStatusEntry>, FleetError> {
+    #[cfg(test)]
+    if let Some(stderr) = &repo.fail_live_staging {
+        return Err(FleetError::CommandFailed {
+            command: "git add -A".to_string(),
+            status: Some(128),
+            stderr: stderr.clone(),
+        });
+    }
     let object_format = detect_object_format(repo, Some(dir)).await?;
     let empty_tree = empty_tree_oid(&object_format)?;
     let base = if base_oid.bytes().all(|b| b == b'0') {
@@ -538,8 +557,15 @@ pub(crate) async fn local_live_status(
         base_oid
     };
     let bin = resolve_executable(Path::new("git"), "git");
-    let isolated =
-        prepare_isolated_live_tree(&bin, &repo.path, dir, &object_format, wc_snapshot_oid).await?;
+    let isolated = prepare_isolated_live_tree(
+        &bin,
+        &repo.path,
+        dir,
+        &object_format,
+        wc_snapshot_oid,
+        repo.env_overrides(),
+    )
+    .await?;
     let diff_args = [
         "diff",
         "--name-status",
@@ -656,6 +682,14 @@ pub(crate) async fn local_live(
     label: String,
     paths: Option<&[String]>,
 ) -> Result<VcsDiffDocument, FleetError> {
+    #[cfg(test)]
+    if let Some(stderr) = &repo.fail_live_staging {
+        return Err(FleetError::CommandFailed {
+            command: "git add -A".to_string(),
+            status: Some(128),
+            stderr: stderr.clone(),
+        });
+    }
     let object_format = detect_object_format(repo, Some(dir)).await?;
     let empty_tree = empty_tree_oid(&object_format)?;
     let reverse = pin.live_side == Some(VcsDiffSide::Old);
@@ -677,6 +711,7 @@ pub(crate) async fn local_live(
         seed,
         reverse,
         paths,
+        repo.env_overrides(),
     )
     .await?;
     let mut doc = crate::jj::parse_git_unified_diff(label, &raw);
@@ -1173,6 +1208,7 @@ mod tests {
                 GIT_EMPTY_TREE_SHA1,
                 reverse,
                 None,
+                &[],
             )
             .await
             .expect_err(&format!(

@@ -7022,6 +7022,17 @@ article.turn-search-highlight { outline: 2px solid color-mix(in srgb, var(--acce
   gap: 8px;
   margin-top: 8px;
 }
+.ft-vcs-error {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  border-bottom: 1px solid color-mix(in srgb, var(--warning) 40%, var(--line));
+  background: color-mix(in srgb, var(--warning) 10%, var(--rail));
+}
 .ft-action-error {
   flex: none;
   display: flex;

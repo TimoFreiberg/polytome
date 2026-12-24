@@ -227,6 +227,14 @@ export function createTerminalHandle(): TerminalHandle {
   }
 
   term.attachCustomKeyEventHandler((ev) => {
+    if (ev.type === "keypress") {
+      if (isImeEvent(ev)) {
+        // Reject composing keypress events so xterm's _keyPress() cannot
+        // independently emit PTY bytes after keydown was suppressed.
+        return false;
+      }
+      return true;
+    }
     if (ev.type !== "keydown") return true;
     if (isImeEvent(ev)) {
       // Never forward composing keydowns (e.g. Backspace/8, Enter/13, ArrowLeft/37,

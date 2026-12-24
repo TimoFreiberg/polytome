@@ -718,82 +718,69 @@ pub(crate) fn parse_jj_status_json(raw: &str) -> Vec<VcsStatusEntry> {
     entries
 }
 
-enum LiveStatusTarget {
-    /// Local, non-sparse, single-parent Git-backed JJ workspace.
-    /// Live status errors must be propagated rather than falling back to a stale `@` snapshot.
-    Supported {
-        git_dir: PathBuf,
-        base_oid: String,
-        wc_snapshot_oid: String,
-    },
-    /// Explicitly unsupported for local live Git overlay (remote SSH, sparse checkout,
-    /// merge/multi-parent `@`, or non-Git-backed JJ repo). Fall back to JJ's `@` snapshot.
+enum LiveTarget {
+    /// Local, non-sparse, Git-backed JJ workspace.
+    /// Unexpected probe or live overlay errors must be propagated rather than
+    /// falling back to a stale `@` snapshot.
+    Supported { git_dir: PathBuf },
+    /// Explicitly unsupported for local live Git overlay (remote SSH, sparse
+    /// checkout, multi-parent/merge revision, or non-Git-backed JJ repo).
     Unsupported,
 }
 
-async fn resolve_live_status_target(repo: &Repo<'_>) -> Result<LiveStatusTarget, FleetError> {
+async fn resolve_live_target(repo: &Repo<'_>, op: &str) -> Result<LiveTarget, FleetError> {
     if repo.remote.is_some() {
-        return Ok(LiveStatusTarget::Unsupported);
+        return Ok(LiveTarget::Unsupported);
     }
-    let operation = repo
-        .jj(None, &["op", "log", "--no-graph", "--limit", "1", "-T", "id"])
-        .await?;
-    let op = operation.trim();
     let sparse = repo.jj(Some(op), &["sparse", "list"]).await?;
     if sparse.trim_end_matches(['\r', '\n']) != "." {
-        return Ok(LiveStatusTarget::Unsupported);
+        return Ok(LiveTarget::Unsupported);
     }
-    let Some(base_oid) = unique(repo, op, "parents(@)").await? else {
-        return Ok(LiveStatusTarget::Unsupported);
-    };
-    let Some(wc_snapshot_oid) = unique(repo, op, "@").await? else {
-        return Ok(LiveStatusTarget::Unsupported);
-    };
-    let git_dir = match repo.jj(Some(op), &["git", "root"]).await {
+    match repo.jj(Some(op), &["git", "root"]).await {
         Ok(dir) => {
             let trimmed = dir.trim_end();
             if trimmed.is_empty() {
-                return Ok(LiveStatusTarget::Unsupported);
+                return Ok(LiveTarget::Unsupported);
             }
-            PathBuf::from(trimmed)
+            Ok(LiveTarget::Supported {
+                git_dir: PathBuf::from(trimmed),
+            })
         }
         Err(FleetError::CommandFailed { stderr, .. })
             if stderr.to_ascii_lowercase().contains("not backed by a git")
                 || stderr.to_ascii_lowercase().contains("no git repo")
                 || stderr.to_ascii_lowercase().contains("not a git") =>
         {
-            return Ok(LiveStatusTarget::Unsupported);
+            Ok(LiveTarget::Unsupported)
         }
-        Err(err) => return Err(err),
-    };
-    Ok(LiveStatusTarget::Supported {
-        git_dir,
-        base_oid,
-        wc_snapshot_oid,
-    })
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) async fn status(repo: &Repo<'_>) -> Result<VcsStatusResponse, FleetError> {
-    match resolve_live_status_target(repo).await? {
-        LiveStatusTarget::Supported {
-            git_dir,
-            base_oid,
-            wc_snapshot_oid,
-        } => {
-            let files =
-                crate::git::local_live_status(repo, &git_dir, &base_oid, &wc_snapshot_oid).await?;
-            Ok(VcsStatusResponse { files })
-        }
-        LiveStatusTarget::Unsupported => {
-            const TEMPLATE: &str = r#"diff.files().map(|e| "{\"status\":" ++ json(e.status()) ++ ",\"path\":" ++ json(e.path().display()) ++ "}\n").join("")"#;
-            let raw = repo
-                .jj(None, &["log", "--no-graph", "-r", "@", "-T", TEMPLATE])
-                .await?;
-            Ok(VcsStatusResponse {
-                files: parse_jj_status_json(&raw),
-            })
+    if repo.remote.is_none() {
+        let operation = repo
+            .jj(None, &["op", "log", "--no-graph", "--limit", "1", "-T", "id"])
+            .await?;
+        let op = operation.trim();
+        let base_oid = unique(repo, op, "parents(@)").await?;
+        let wc_snapshot_oid = unique(repo, op, "@").await?;
+        if let (Some(base_oid), Some(wc_snapshot_oid)) = (base_oid, wc_snapshot_oid) {
+            if let LiveTarget::Supported { git_dir } = resolve_live_target(repo, op).await? {
+                let files =
+                    crate::git::local_live_status(repo, &git_dir, &base_oid, &wc_snapshot_oid)
+                        .await?;
+                return Ok(VcsStatusResponse { files });
+            }
         }
     }
+    const TEMPLATE: &str = r#"diff.files().map(|e| "{\"status\":" ++ json(e.status()) ++ ",\"path\":" ++ json(e.path().display()) ++ "}\n").join("")"#;
+    let raw = repo
+        .jj(None, &["log", "--no-graph", "-r", "@", "-T", TEMPLATE])
+        .await?;
+    Ok(VcsStatusResponse {
+        files: parse_jj_status_json(&raw),
+    })
 }
 
 pub(crate) async fn diff(
@@ -957,19 +944,11 @@ async fn compare(
         ..Default::default()
     };
     if let Some(side) = live {
-        if repo.remote.is_none()
-            && pin.resolved_from_commit.is_some()
-            && pin.resolved_to_commit.is_some()
-            && repo
-                .jj(Some(op), &["sparse", "list"])
-                .await
-                .is_ok_and(|s| s.trim_end_matches(['\r', '\n']) == ".")
-        {
-            if let Ok(dir) = repo.jj(Some(op), &["git", "root"]).await {
+        if pin.resolved_from_commit.is_some() && pin.resolved_to_commit.is_some() {
+            if let LiveTarget::Supported { git_dir } = resolve_live_target(repo, op).await? {
                 pin.live_side = Some(side);
                 let mut doc =
-                    crate::git::local_live(repo, Path::new(dir.trim_end()), pin, label, paths)
-                        .await?;
+                    crate::git::local_live(repo, &git_dir, pin, label, paths).await?;
                 doc.commits = list_commits(repo, op, &commit_revset).await;
                 return Ok(doc);
             }
@@ -1190,8 +1169,6 @@ index 4444444..5555555
         );
     }
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     struct IsolatedVcsEnv {
         root: PathBuf,
         repo_dir: PathBuf,
@@ -1201,13 +1178,10 @@ index 4444444..5555555
         xdg_cache: PathBuf,
         git_config_global: PathBuf,
         jj_config: PathBuf,
-        prev_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
     }
 
     impl IsolatedVcsEnv {
-        async fn new(prefix: &str) -> Self {
-            let lock = ENV_LOCK.lock().await;
+        fn new(prefix: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "{prefix}-{}",
                 uuid::Uuid::new_v4().simple()
@@ -1230,27 +1204,6 @@ index 4444444..5555555
             )
             .expect("write isolated jj config");
 
-            let vars: Vec<(&'static str, std::ffi::OsString)> = vec![
-                ("HOME", home.as_os_str().to_os_string()),
-                ("XDG_CONFIG_HOME", xdg_config.as_os_str().to_os_string()),
-                ("XDG_DATA_HOME", xdg_data.as_os_str().to_os_string()),
-                ("XDG_CACHE_HOME", xdg_cache.as_os_str().to_os_string()),
-                (
-                    "GIT_CONFIG_GLOBAL",
-                    git_config_global.as_os_str().to_os_string(),
-                ),
-                ("GIT_CONFIG_NOSYSTEM", std::ffi::OsString::from("1")),
-                ("JJ_CONFIG", jj_config.as_os_str().to_os_string()),
-            ];
-            let mut prev_env = Vec::with_capacity(vars.len());
-            for (k, v) in &vars {
-                prev_env.push((*k, std::env::var_os(k)));
-                // SAFETY: serialized by ENV_LOCK across all tests in this module.
-                unsafe {
-                    std::env::set_var(k, v);
-                }
-            }
-
             Self {
                 root,
                 repo_dir,
@@ -1260,21 +1213,47 @@ index 4444444..5555555
                 xdg_cache,
                 git_config_global,
                 jj_config,
-                prev_env,
-                _lock: lock,
             }
         }
 
+        fn env_overrides(&self) -> Vec<(String, String)> {
+            vec![
+                ("HOME".into(), self.home.to_string_lossy().into_owned()),
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    self.xdg_config.to_string_lossy().into_owned(),
+                ),
+                (
+                    "XDG_DATA_HOME".into(),
+                    self.xdg_data.to_string_lossy().into_owned(),
+                ),
+                (
+                    "XDG_CACHE_HOME".into(),
+                    self.xdg_cache.to_string_lossy().into_owned(),
+                ),
+                (
+                    "GIT_CONFIG_GLOBAL".into(),
+                    self.git_config_global.to_string_lossy().into_owned(),
+                ),
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                (
+                    "JJ_CONFIG".into(),
+                    self.jj_config.to_string_lossy().into_owned(),
+                ),
+            ]
+        }
+
+        fn repo(&self) -> Repo<'static> {
+            Repo::local_with_env(&self.repo_dir, self.env_overrides())
+        }
+
         fn run_jj(&self, args: &[&str]) -> String {
-            let out = std::process::Command::new("jj")
-                .current_dir(&self.repo_dir)
-                .env("HOME", &self.home)
-                .env("XDG_CONFIG_HOME", &self.xdg_config)
-                .env("XDG_DATA_HOME", &self.xdg_data)
-                .env("XDG_CACHE_HOME", &self.xdg_cache)
-                .env("GIT_CONFIG_GLOBAL", &self.git_config_global)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("JJ_CONFIG", &self.jj_config)
+            let mut cmd = std::process::Command::new("jj");
+            cmd.current_dir(&self.repo_dir);
+            for (k, v) in self.env_overrides() {
+                cmd.env(k, v);
+            }
+            let out = cmd
                 .env("JJ_USER", "Test User")
                 .env("JJ_EMAIL", "test@example.com")
                 .args(args)
@@ -1291,22 +1270,13 @@ index 4444444..5555555
 
     impl Drop for IsolatedVcsEnv {
         fn drop(&mut self) {
-            for (k, prev) in self.prev_env.drain(..).rev() {
-                // SAFETY: serialized by ENV_LOCK across all tests in this module.
-                unsafe {
-                    match prev {
-                        Some(val) => std::env::set_var(k, val),
-                        None => std::env::remove_var(k),
-                    }
-                }
-            }
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
     #[tokio::test]
     async fn jj_status_reflects_live_filesystem_edits_read_only_without_mutating_jj() {
-        let env = IsolatedVcsEnv::new("pt-jj-live-status").await;
+        let env = IsolatedVcsEnv::new("pt-jj-live-status");
         std::fs::create_dir_all(env.repo_dir.join("src")).expect("create src dir");
 
         env.run_jj(&["git", "init", "--colocate"]);
@@ -1334,9 +1304,7 @@ index 4444444..5555555
         std::fs::write(env.repo_dir.join("src/fresh.rs"), "brand new\n").expect("add fresh");
         std::fs::write(env.repo_dir.join("ignored.log"), "noise\n").expect("write ignored");
 
-        let res = crate::get_vcs_status(&env.repo_dir)
-            .await
-            .expect("get_vcs_status");
+        let res = env.repo().status().await.expect("jj status");
         let by_path: std::collections::BTreeMap<_, _> = res
             .files
             .into_iter()
@@ -1368,36 +1336,109 @@ index 4444444..5555555
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn jj_status_propagates_live_errors_instead_of_falling_back_to_stale_snapshot() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let env = IsolatedVcsEnv::new("pt-jj-live-error").await;
+    async fn jj_status_and_diff_propagate_live_staging_and_capability_errors() {
+        let env = IsolatedVcsEnv::new("pt-jj-live-error");
         std::fs::create_dir_all(env.repo_dir.join("src")).expect("create src dir");
 
         env.run_jj(&["git", "init", "--colocate"]);
         std::fs::write(env.repo_dir.join("src/kept.rs"), "v1\n").expect("write kept");
         env.run_jj(&["commit", "-m", "initial"]);
 
-        // Make an unreadable file in the live working tree while `@` is clean.
-        let blocked = env.repo_dir.join("src/secret.rs");
-        std::fs::write(&blocked, "unreadable\n").expect("write secret");
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))
-            .expect("chmod 000");
-
-        struct RestorePerms(PathBuf);
-        impl Drop for RestorePerms {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        // 1. Deterministic live staging failure after resolve_live_target succeeds:
+        //    both status and diff must propagate the exact CommandFailed error rather
+        //    than falling back to a stale clean `@` snapshot.
+        let mut status_repo = env.repo();
+        status_repo.fail_live_staging = Some("fatal: simulated staging failure".to_string());
+        match status_repo.status().await {
+            Err(FleetError::CommandFailed {
+                command,
+                status,
+                stderr,
+            }) => {
+                assert_eq!(command, "git add -A");
+                assert_eq!(status, Some(128));
+                assert_eq!(stderr, "fatal: simulated staging failure");
             }
+            other => panic!("expected staging CommandFailed from status, got: {other:?}"),
         }
-        let _restore = RestorePerms(blocked.clone());
 
-        let result = crate::get_vcs_status(&env.repo_dir).await;
-        assert!(
-            result.is_err(),
-            "live status errors must be propagated instead of silently falling back to a stale clean `@` snapshot; got: {result:?}"
-        );
+        let mut diff_repo = env.repo();
+        diff_repo.fail_live_staging = Some("fatal: simulated staging failure".to_string());
+        match diff_repo.diff(&VcsDiffSpec::WorkingCopy, None).await {
+            Err(FleetError::CommandFailed {
+                command,
+                status,
+                stderr,
+            }) => {
+                assert_eq!(command, "git add -A");
+                assert_eq!(status, Some(128));
+                assert_eq!(stderr, "fatal: simulated staging failure");
+            }
+            other => panic!("expected staging CommandFailed from diff, got: {other:?}"),
+        }
+
+        // 2. Unexpected `jj sparse list` failure must propagate in BOTH status and diff.
+        let mut sparse_status_repo = env.repo();
+        sparse_status_repo.fail_jj_subcommand = Some((
+            "sparse".to_string(),
+            "Internal error: corrupt sparse patterns".to_string(),
+        ));
+        match sparse_status_repo.status().await {
+            Err(FleetError::CommandFailed {
+                command, stderr, ..
+            }) => {
+                assert_eq!(command, "jj sparse");
+                assert_eq!(stderr, "Internal error: corrupt sparse patterns");
+            }
+            other => panic!("expected sparse CommandFailed from status, got: {other:?}"),
+        }
+
+        let mut sparse_diff_repo = env.repo();
+        sparse_diff_repo.fail_jj_subcommand = Some((
+            "sparse".to_string(),
+            "Internal error: corrupt sparse patterns".to_string(),
+        ));
+        match sparse_diff_repo.diff(&VcsDiffSpec::WorkingCopy, None).await {
+            Err(FleetError::CommandFailed {
+                command, stderr, ..
+            }) => {
+                assert_eq!(command, "jj sparse");
+                assert_eq!(stderr, "Internal error: corrupt sparse patterns");
+            }
+            other => panic!("expected sparse CommandFailed from diff, got: {other:?}"),
+        }
+
+        // 3. Unexpected `jj git root` failure (not a "not backed by git" message)
+        //    must propagate in BOTH status and diff.
+        let mut git_root_status_repo = env.repo();
+        git_root_status_repo.fail_jj_subcommand = Some((
+            "git".to_string(),
+            "Internal error: failed to open repo config".to_string(),
+        ));
+        match git_root_status_repo.status().await {
+            Err(FleetError::CommandFailed {
+                command, stderr, ..
+            }) => {
+                assert_eq!(command, "jj git");
+                assert_eq!(stderr, "Internal error: failed to open repo config");
+            }
+            other => panic!("expected git CommandFailed from status, got: {other:?}"),
+        }
+
+        let mut git_root_diff_repo = env.repo();
+        git_root_diff_repo.fail_jj_subcommand = Some((
+            "git".to_string(),
+            "Internal error: failed to open repo config".to_string(),
+        ));
+        match git_root_diff_repo.diff(&VcsDiffSpec::WorkingCopy, None).await {
+            Err(FleetError::CommandFailed {
+                command, stderr, ..
+            }) => {
+                assert_eq!(command, "jj git");
+                assert_eq!(stderr, "Internal error: failed to open repo config");
+            }
+            other => panic!("expected git CommandFailed from diff, got: {other:?}"),
+        }
     }
 }
