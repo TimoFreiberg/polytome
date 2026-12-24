@@ -212,12 +212,104 @@ test("Z4: optional per-turn agent edits filter in DiffViewer with retained previ
       diffViewer.locator('[data-diff-filtered-empty="true"]'),
     ).toBeVisible();
 
+    // Regression 1: switching workspaces clears turnScope, attribution banner,
+    // and recorded previews so unrelated dirty files are never shown under a turn.
+    await pickTurnOption(/Turn 2: Apply scripted file-tool edits/);
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(diffViewer).toHaveAttribute("data-diff-loaded-workspace", "a");
+    await expect(previewsSection).toBeVisible();
+
+    const workspaceSelect = diffViewer.locator("[data-diff-workspace]");
+    await workspaceSelect.click();
+    await page.getByRole("option", { name: "Repo root", exact: true }).click();
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(turnFilter).toHaveAttribute("data-value", "all");
+    await expect(filterBanner).toHaveCount(0);
+    await expect(previewsSection).toHaveCount(0);
+    await expect(
+      diffViewer.locator('[data-diff-file="shell_created.txt"]'),
+    ).toBeVisible();
+
+    // Regression 2: switching to a non-working-copy preset, custom revision, or
+    // custom range clears turnScope, attribution banner, and recorded previews.
+    const presetSelect = diffViewer.locator("[data-diff-preset]");
+
+    // 2a. Non-working-copy preset (Parent..@)
+    await pickTurnOption(/Turn 2: Apply scripted file-tool edits/);
+    await expect(filterBanner).toContainText("Turn 2");
+    await expect(previewsSection).toBeVisible();
+    await presetSelect.click();
+    await page.getByRole("option", { name: /Parent\.\.@/ }).click();
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(turnFilter).toHaveAttribute("data-value", "all");
+    await expect(filterBanner).toHaveCount(0);
+    await expect(previewsSection).toHaveCount(0);
+
+    // 2b. Custom revision input
+    await pickTurnOption(/Turn 2: Apply scripted file-tool edits/);
+    await expect(filterBanner).toContainText("Turn 2");
+    const revInput = diffViewer.locator("[data-diff-rev-input]");
+    await revInput.fill("@-");
+    await revInput.press("Enter");
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(turnFilter).toHaveAttribute("data-value", "all");
+    await expect(filterBanner).toHaveCount(0);
+    await expect(previewsSection).toHaveCount(0);
+
+    // 2c. Custom range endpoints (--from / --to)
+    await pickTurnOption(/Turn 2: Apply scripted file-tool edits/);
+    await expect(filterBanner).toContainText("Turn 2");
+    await presetSelect.click();
+    await page.getByRole("option", { name: /Custom endpoints/ }).click();
+    const toInput = diffViewer.locator("[data-diff-to-input]");
+    await expect(toInput).toBeVisible();
+    await toInput.press("Enter");
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(turnFilter).toHaveAttribute("data-value", "all");
+    await expect(filterBanner).toHaveCount(0);
+    await expect(previewsSection).toHaveCount(0);
+
+    // Regression 3: selecting another turn locally replaces the transcript-originated
+    // diff filter request so closing and reopening DiffViewer does not restore the old turn.
+    const secondTurn = page.locator("article[data-turn]").nth(1);
+    await secondTurn.locator("[data-view-wc-diff]").click();
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(filterBanner).toContainText("Turn 2");
+
+    await pickTurnOption(/Turn 1: Update Dashboard layout/);
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(filterBanner).toContainText("Turn 1");
+
+    await page.locator("[data-right-sidebar-close]").click();
+    await expect(diffViewer).toHaveCount(0);
+
+    await page.locator("[data-toggle-drawer]").click();
+    await expect(diffViewer).toBeVisible({ timeout: 15_000 });
+    await expect(diffViewer).toHaveAttribute("data-diff-loading", "false", {
+      timeout: 15_000,
+    });
+    await expect(filterBanner).toContainText("Turn 1");
+    await expect(filterBanner).not.toContainText("Turn 2");
+
     // Switch back to Turn 2, then rewind Turn 2 -> filter resets cleanly to "all"
     // and Turn 2 disappears from the turn filter.
     await pickTurnOption(/Turn 2: Apply scripted file-tool edits/);
     await expect(filterBanner).toContainText("Turn 2");
 
-    const secondTurn = page.locator("article[data-turn]").nth(1);
     await secondTurn
       .locator('button[aria-label="Rewind to this prompt"]')
       .click();

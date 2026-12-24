@@ -29,7 +29,7 @@ import type {
   LspStatusBridgeResponse,
 } from "./responses";
 import type { Live } from "./live";
-import { mcpStatusTone } from "./model";
+import { mcpStatusTone, shouldShowToolFilterInput } from "./model";
 import { SwitchRow } from "./SwitchRow";
 
 export { hasMcpServerError, mcpStatusTone } from "./model";
@@ -700,7 +700,12 @@ export function SessionInfo(p: {
                     </Show>
                   }
                 >
-                  <Show when={effectiveToolNames().length > 8}>
+                  <Show
+                    when={shouldShowToolFilterInput(
+                      effectiveToolNames().length,
+                      toolFilter(),
+                    )}
+                  >
                     <input
                       type="text"
                       class="si-filter-input"

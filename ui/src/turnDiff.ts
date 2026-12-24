@@ -11,7 +11,12 @@ import type {
   DiffPreviewSummary,
   EvidenceEntry,
   TranscriptItem,
+  VcsDiffSpec,
 } from "./bridge-contract";
+
+export function shouldClearTurnFilterForSpec(spec: VcsDiffSpec): boolean {
+  return spec.kind !== "working_copy";
+}
 
 export type TurnEditKind = "write" | "edit" | "delete";
 

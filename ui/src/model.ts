@@ -360,7 +360,6 @@ export function mcpStatusTone(s: {
   if (
     st === "error" ||
     st === "failed" ||
-    st === "disconnected" ||
     st === "crashed" ||
     st.startsWith("error") ||
     st.startsWith("failed")
@@ -379,6 +378,13 @@ export function mcpStatusTone(s: {
     return "warn";
   }
   return "off";
+}
+
+export function shouldShowToolFilterInput(
+  toolCount: number,
+  query: string,
+): boolean {
+  return toolCount > 8 || query.length > 0;
 }
 
 export function hasMcpServerError(

@@ -8,6 +8,7 @@ import {
   buildSessionTurnDiffSummary,
   formatTurnPromptSnippet,
   resolveTurnScope,
+  shouldClearTurnFilterForSpec,
   turnScopeOptionLabel,
 } from "./turnDiff";
 
@@ -166,5 +167,16 @@ describe("turnDiff (Z4)", () => {
     const missing = resolveTurnScope(summary, "turn:t2");
     expect(missing.valid).toBe(false);
     expect(missing.paths).toEqual([]);
+  });
+
+  it("clears turn filter for non-working-copy diff specs only", () => {
+    expect(shouldClearTurnFilterForSpec({ kind: "working_copy" })).toBe(false);
+    expect(shouldClearTurnFilterForSpec({ kind: "branch" })).toBe(true);
+    expect(
+      shouldClearTurnFilterForSpec({ kind: "revision", rev: "@-" }),
+    ).toBe(true);
+    expect(
+      shouldClearTurnFilterForSpec({ kind: "range", from: "@-", to: "@" }),
+    ).toBe(true);
   });
 });

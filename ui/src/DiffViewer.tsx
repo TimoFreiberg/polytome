@@ -44,6 +44,7 @@ import { RetainedDiffPreviewView, editKindBadge } from "./Transcript";
 import {
   buildSessionTurnDiffSummary,
   resolveTurnScope,
+  shouldClearTurnFilterForSpec,
   turnScopeOptionLabel,
   type TurnDiffScope,
 } from "./turnDiff";
@@ -1497,22 +1498,12 @@ export function DiffViewer(p: DocumentProps) {
       clearFilter();
       return;
     }
-    batch(() => {
-      setPendingJumpRef(null);
-      setTurnScope(next);
-      setTurnPreviewsOpen(null);
-      setFilterPaths(resolved.paths);
-      setFilterBanner(resolved.banner);
-      setPreset("working_copy");
-      edit("@");
-      setSelectedCommitId(null);
-      setRangeCommits([]);
-      setRangeBaseSpec(null);
-      apply({ kind: "working_copy" });
-      setWorkspace(resolved.workspace ?? "");
-      setRefreshSeq((n) => n + 1);
+    setDiffFilterRequest(p.view.session_key, {
+      paths: resolved.paths,
+      banner: resolved.banner,
+      workspace: resolved.workspace ?? null,
+      turnScope: next,
     });
-    void refreshWorkspaces();
   }
 
   const diffQuery = createMemo(() => ({
@@ -4508,6 +4499,9 @@ export function DiffViewer(p: DocumentProps) {
       setRangeBaseSpec(null);
       edit(found.revText);
       apply({ ...found.spec });
+      if (shouldClearTurnFilterForSpec(found.spec)) {
+        clearFilter();
+      }
     });
   }
 
@@ -4530,10 +4524,8 @@ export function DiffViewer(p: DocumentProps) {
       if (hadSelectedCommit && baseSpec) {
         apply({ ...baseSpec });
       }
-      setFilterPaths([]);
-      setFilterBanner("");
+      clearFilter();
     });
-    clearDiffFilterRequest(p.view.session_key);
   }
 
   function onRevInput(val: string) {
@@ -4551,6 +4543,9 @@ export function DiffViewer(p: DocumentProps) {
         setRangeCommits([]);
         setRangeBaseSpec(null);
         apply(rangeSpec);
+        if (shouldClearTurnFilterForSpec(rangeSpec)) {
+          clearFilter();
+        }
       });
       return;
     }
@@ -4562,6 +4557,9 @@ export function DiffViewer(p: DocumentProps) {
       setRangeBaseSpec(null);
       setPreset(resolved.preset);
       apply(resolved.spec);
+      if (shouldClearTurnFilterForSpec(resolved.spec)) {
+        clearFilter();
+      }
     });
   }
 

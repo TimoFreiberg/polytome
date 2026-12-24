@@ -11,7 +11,7 @@ type McpServer = {
 
 async function setupSessionInfoMock(
   page: Page,
-  opts?: { mcpServers?: McpServer[] },
+  opts?: { mcpServers?: McpServer[]; effectiveTools?: string[] },
 ) {
   const rpcCalls: Array<Record<string, unknown>> = [];
   const sessionKey = "local:sess-z3";
@@ -23,6 +23,12 @@ async function setupSessionInfoMock(
       enabled: true,
       tool_count: 14,
     },
+  ];
+  let currentTools: string[] = opts?.effectiveTools ?? [
+    "read_file",
+    "edit_file",
+    "run_shell",
+    "mcp__github__list_issues",
   ];
   let catalogRev = 1;
   let sendEvent: ((ev: Record<string, unknown>) => void) | null = null;
@@ -159,7 +165,7 @@ async function setupSessionInfoMock(
             facet: "execute",
             model: "anthropic/claude-sonnet-4-5",
             plan: {
-              tools: ["read_file", "edit_file", "run_shell", "mcp__github__list_issues"],
+              tools: currentTools,
             },
           });
         case "mcp_control": {
@@ -195,6 +201,9 @@ async function setupSessionInfoMock(
 
   return {
     rpcCalls,
+    updateEffectiveTools: (tools: string[]) => {
+      currentTools = tools;
+    },
     updateMcpServers: (servers: McpServer[]) => {
       currentMcpServers = servers;
       catalogRev += 1;
@@ -319,6 +328,13 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     ]);
     await expect(errDot).toHaveCount(0);
 
+    // Enabled server with neutral/missing "disconnected" state also stays calm.
+    updateMcpServers([
+      { name: "github", state: "disconnected", enabled: true, tool_count: 0 },
+    ]);
+    await expect(errDot).toHaveCount(0);
+    await expect(titleActions).not.toHaveAttribute("data-mcp-error", "true");
+
     // Enabled server failing/erroring surfaces the subtle amber warning dot on topbar ⋯.
     updateMcpServers([
       { name: "github", state: "failed", enabled: true, tool_count: 0 },
@@ -339,5 +355,52 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     await page.locator('[data-mcp-reconnect="github"]').click();
     await expect(errDot).toHaveCount(0);
     await expect(titleActions).not.toHaveAttribute("data-mcp-error", "true");
+  });
+
+  test("effective-tools search input stays visible when a refresh drops tool count to <=8 with an active query", async ({
+    page,
+  }) => {
+    const { updateEffectiveTools } = await setupSessionInfoMock(page, {
+      effectiveTools: [
+        "read_file",
+        "edit_file",
+        "write_file",
+        "delete_file",
+        "run_shell",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "zeta_tool",
+        "omega_tool",
+      ],
+    });
+
+    await page.locator("[data-session-title-actions]").click();
+    await page.locator("[data-ctx-session-info]").click();
+
+    const toolsSection = page.locator('[data-si-section="tools"]');
+    const filterInput = toolsSection.locator(
+      'input[aria-label="Filter effective tools"]',
+    );
+    await expect(filterInput).toBeVisible();
+
+    await filterInput.fill("zeta");
+    await expect(toolsSection.locator(".si-tool-chip")).toHaveText([
+      "zeta_tool",
+    ]);
+
+    // Refresh drops tool count to <=8 without matching the active query; input
+    // must remain visible so the user can see and clear the filter.
+    updateEffectiveTools(["read_file", "edit_file", "run_shell", "list_dir"]);
+    await page.locator("[data-session-info-refresh]").click();
+    await expect(toolsSection.locator(".si-count")).toHaveText("4");
+    await expect(filterInput).toBeVisible();
+    await expect(filterInput).toHaveValue("zeta");
+    await expect(toolsSection).toContainText("No matching tools.");
+
+    // Clearing the query restores all 4 tools and hides the input cleanly.
+    await filterInput.fill("");
+    await expect(toolsSection.locator(".si-tool-chip")).toHaveCount(4);
+    await expect(filterInput).toHaveCount(0);
   });
 });
