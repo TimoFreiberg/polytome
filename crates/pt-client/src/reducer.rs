@@ -1,6 +1,7 @@
 //! Deterministic projection of daemon wire data into the shared bridge view model.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1238,6 +1239,7 @@ pub struct SessionReducer {
     unknown_order: Vec<String>,
     unknown_by_id: HashMap<String, UnknownWireDiagnostic>,
     history_seen: HashSet<u64>,
+    history_item_fingerprints: BTreeMap<u64, u64>,
     history_item_count: usize,
     history_truncation: Option<BaselineHistoryTruncation>,
     history_window_gen: u64,
@@ -1266,6 +1268,35 @@ pub struct SessionReducer {
     reload_status: Option<SessionReloadStatus>,
     reload_event_seq: u64,
     reload_completed_seq: u64,
+}
+
+/// Compute a compact deterministic fingerprint for a single history item, shared by
+/// `SessionReducer` and background poll trackers to detect same-epoch history replacement.
+pub fn history_item_fingerprint(item: &PublicHistoryItemV1) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.raw_index.hash(&mut hasher);
+    item.lineage.hash(&mut hasher);
+    item.prompt_id.hash(&mut hasher);
+    item.emitted_at.hash(&mut hasher);
+    item.body.wire_type().hash(&mut hasher);
+    match &item.body {
+        PublicHistoryBodyV1::UserMessage(body) => {
+            body.content.text.hash(&mut hasher);
+            body.kind.hash(&mut hasher);
+        }
+        PublicHistoryBodyV1::TurnOutcomeV1(body) => {
+            body.prompt_id.hash(&mut hasher);
+            body.outcome.hash(&mut hasher);
+            body.ended_at.hash(&mut hasher);
+            body.superseded_by.hash(&mut hasher);
+        }
+        _ => {
+            if let Ok(encoded) = serde_json::to_vec(&item.body) {
+                encoded.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
 }
 
 // ============================================================================
@@ -2321,6 +2352,7 @@ impl SessionReducer {
             unknown_order: Vec::new(),
             unknown_by_id: HashMap::new(),
             history_seen: HashSet::new(),
+            history_item_fingerprints: BTreeMap::new(),
             history_item_count: 0,
             history_truncation: None,
             history_window_gen: 0,
@@ -2682,6 +2714,10 @@ impl SessionReducer {
 
     pub fn known_history_count(&self) -> usize {
         self.history_item_count
+    }
+
+    pub fn history_item_fingerprints(&self) -> BTreeMap<u64, u64> {
+        self.history_item_fingerprints.clone()
     }
 
     pub fn setting_event_seqs(&self) -> (u64, u64) {
@@ -3624,6 +3660,7 @@ impl SessionReducer {
         self.evicted_turn_count = 0;
         self.markers.clear();
         self.history_seen.clear();
+        self.history_item_fingerprints.clear();
         self.history_item_count = 0;
         self.next_turn_index = 0;
         self.history_truncation = history_truncation.clone();
@@ -4162,6 +4199,8 @@ impl SessionReducer {
         if !self.history_seen.insert(item.raw_index) {
             return Vec::new();
         }
+        self.history_item_fingerprints
+            .insert(item.raw_index, history_item_fingerprint(item));
         self.history_item_count = self.history_seen.len();
         let emitted_ms = item.emitted_at.as_deref().and_then(parse_rfc3339_ms);
         match &item.body {

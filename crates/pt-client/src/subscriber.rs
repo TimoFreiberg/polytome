@@ -1,6 +1,6 @@
 //! Session baseline loading, dual-stream subscription and automatic resynchronization.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -189,6 +189,10 @@ impl SessionSubscriber {
 
     pub fn known_history_count(&self) -> usize {
         self.lock_reducer().known_history_count()
+    }
+
+    pub fn history_item_fingerprints(&self) -> BTreeMap<u64, u64> {
+        self.lock_reducer().history_item_fingerprints()
     }
 
     pub fn projected_history_cursor(&self) -> u64 {

@@ -1748,10 +1748,7 @@ impl DaemonClient {
                 Some(json!({ "redirect_url": callback_url.unwrap_or_default() })),
             ),
         };
-        let value = self
-            .post_value(&path, body.as_ref())
-            .await
-            .unwrap_or(Value::Null);
+        let value = self.post_value(&path, body.as_ref()).await?;
         match action {
             McpControlAction::OauthStart => {
                 let local_callback = value
@@ -2352,5 +2349,108 @@ mod tests {
         assert!(checked_page_end(0, 0, 0, 20).is_err(), "non-progressing page");
         assert!(checked_page_end(15, 15, 10, 20).is_err(), "end exceeds total");
         assert!(checked_page_end(u64::MAX, u64::MAX, 1, u64::MAX).is_err(), "overflow");
+    }
+
+    async fn spawn_single_response_http_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn mcp_control_propagates_http_and_transport_errors_instead_of_synthesizing_success() {
+        let (base_url, server) = spawn_single_response_http_server(
+            "500 Internal Server Error",
+            r#"{"code":"mcp_disable_failed","message":"server refused disable"}"#,
+        )
+        .await;
+        let client = DaemonClient::new(base_url, ZeroizingToken::new("test-token".to_string()));
+
+        for action in [
+            McpControlAction::Enable,
+            McpControlAction::Disable,
+            McpControlAction::Reconnect,
+            McpControlAction::Disconnect,
+            McpControlAction::OauthStart,
+            McpControlAction::OauthCallback,
+        ] {
+            let err = client
+                .mcp_control("github", action, Some("http://127.0.0.1/callback"))
+                .await
+                .expect_err("HTTP 500 on MCP control must return Err, not synthesized success");
+            match err {
+                ClientError::Http {
+                    status,
+                    code,
+                    message,
+                    ..
+                } => {
+                    assert_eq!(status, 500);
+                    assert_eq!(code, "mcp_disable_failed");
+                    assert_eq!(message, "server refused disable");
+                }
+                other => panic!("expected ClientError::Http, got {other:?}"),
+            }
+        }
+        server.abort();
+
+        // Transport error (closed port) must also propagate as Err(ClientError::Transport(_)).
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed listener");
+        let closed_addr = closed_listener.local_addr().expect("closed addr");
+        drop(closed_listener);
+        let dead_client = DaemonClient::new(
+            format!("http://{closed_addr}"),
+            ZeroizingToken::new("test-token".to_string()),
+        );
+        let err = dead_client
+            .mcp_control("github", McpControlAction::Disable, None)
+            .await
+            .expect_err("transport error on MCP control must return Err");
+        assert!(
+            matches!(err, ClientError::Transport(_)),
+            "expected ClientError::Transport, got {err:?}"
+        );
+
+        // Successful 200 JSON response continues to parse normally.
+        let (ok_url, ok_server) = spawn_single_response_http_server(
+            "200 OK",
+            r#"{"status":"disabled","enabled":false}"#,
+        )
+        .await;
+        let ok_client = DaemonClient::new(ok_url, ZeroizingToken::new("test-token".to_string()));
+        let res = ok_client
+            .mcp_control("github", McpControlAction::Disable, None)
+            .await
+            .expect("HTTP 200 disable should succeed");
+        assert_eq!(res.server_name, "github");
+        assert_eq!(res.state, "disabled");
+        assert!(!res.enabled);
+        ok_server.abort();
     }
 }
