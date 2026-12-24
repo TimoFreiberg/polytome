@@ -231,6 +231,7 @@ export function Interview(p: Props) {
     command?: string;
     text?: string;
     question?: string;
+    interrogative_type?: string;
     proposed_summary?: string;
     action_labels?: PlanHandoffLabels;
     permission_tool_call?: PermissionToolCall;
@@ -282,7 +283,17 @@ export function Interview(p: Props) {
       title: data.title,
       command: data.command,
       toolName: data.permission_tool_call?.tool_name,
+      interrogativeType: data.interrogative_type,
     });
+  }
+  function unknownRequestSummary() {
+    return (
+      data.proposed_summary ||
+      data.question ||
+      p.request.question ||
+      data.text ||
+      ""
+    );
   }
   const mountedAt = Date.now();
   const inGracePeriod = () => Date.now() - mountedAt < KEYBOARD_GRACE_MS;
@@ -441,6 +452,20 @@ export function Interview(p: Props) {
         : [...(q().mode === "multi_select" ? selected : []), option.id],
     });
   }
+  function focusPromptTarget() {
+    if (collapsed() || !rootEl) return;
+    const cur = q();
+    if (
+      cur &&
+      (cur.options?.length ?? 0) === 0 &&
+      answerTextarea &&
+      answerTextarea.isConnected
+    ) {
+      answerTextarea.focus({ preventScroll: true });
+      return;
+    }
+    rootEl.focus({ preventScroll: true });
+  }
   function step(index: number) {
     const wasFocused = Boolean(
       rootEl &&
@@ -451,6 +476,16 @@ export function Interview(p: Props) {
     if (wasFocused) {
       queueMicrotask(() => {
         if (collapsed() || !rootEl) return;
+        const cur = q();
+        if (
+          cur &&
+          (cur.options?.length ?? 0) === 0 &&
+          answerTextarea &&
+          answerTextarea.isConnected
+        ) {
+          answerTextarea.focus({ preventScroll: true });
+          return;
+        }
         const active = document.activeElement;
         if (!(active instanceof Node) || !rootEl.contains(active)) {
           rootEl.focus({ preventScroll: true });
@@ -461,7 +496,7 @@ export function Interview(p: Props) {
   function expandPrompt() {
     setCollapsed(false);
     queueMicrotask(() => {
-      if (!collapsed()) rootEl?.focus({ preventScroll: true });
+      focusPromptTarget();
     });
   }
   async function submit(value: unknown) {
@@ -533,7 +568,8 @@ export function Interview(p: Props) {
       if (collapsed()) {
         expandPrompt();
       } else {
-        rootEl?.focus({ preventScroll: true });
+        focusPromptTarget();
+        setPromptFocused(true);
       }
       return;
     }
@@ -564,7 +600,6 @@ export function Interview(p: Props) {
         closeScopeMenu(true);
         return;
       }
-      if (inEditable && !(targetEl && rootEl?.contains(targetEl))) return;
       if (document.querySelector(".foot-pop")) return;
       const activeEl =
         document.activeElement instanceof Element
@@ -690,22 +725,28 @@ export function Interview(p: Props) {
       return;
     }
 
-    if (inEditable) return;
-
-    if (e.key === "ArrowLeft") {
-      if (i() > 0 && !pending()) {
-        e.preventDefault();
-        step(i() - 1);
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      if (inEditable) {
+        const active = document.activeElement;
+        if (active !== answerTextarea || answerTextarea.value.length > 0) {
+          return;
+        }
       }
-      return;
-    }
-    if (e.key === "ArrowRight") {
+      if (e.key === "ArrowLeft") {
+        if (i() > 0 && !pending()) {
+          e.preventDefault();
+          step(i() - 1);
+        }
+        return;
+      }
       if (i() < list.length && !pending()) {
         e.preventDefault();
         step(i() + 1);
       }
       return;
     }
+
+    if (inEditable) return;
 
     if (inGracePeriod()) {
       if (shouldSuppressGraceActivation(e.key, graceTarget)) {
@@ -879,15 +920,16 @@ export function Interview(p: Props) {
         });
       }
     }
-    // Focus the prompt only when focus is unowned so incoming requests never
-    // steal focus from controls, tabs, tree rows, toolbar buttons, or editors.
+    // Focus the prompt only when focus is unowned or in an empty composer so
+    // incoming requests never steal focus from a non-empty composer, controls,
+    // tabs, tree rows, toolbar buttons, or other editors.
     const active = document.activeElement;
     const autoFocus = shouldAutoFocusInterview(active, {
       rootHidden: Boolean(rootEl?.closest("[hidden]")),
       hasBlockingOverlay: Boolean(document.querySelector(".overlay, .pin")),
     });
     if (rootEl && autoFocus) {
-      rootEl.focus({ preventScroll: true });
+      focusPromptTarget();
       setPromptFocused(true);
     } else {
       setPromptFocused(
@@ -998,7 +1040,15 @@ export function Interview(p: Props) {
         role="region"
         aria-label={headerLabel()}
         tabIndex={0}
-        onFocusIn={() => setPromptFocused(true)}
+        onFocusIn={(e) => {
+          if (
+            e.target instanceof Element &&
+            e.target.closest("[data-interview-focus-hint]")
+          ) {
+            return;
+          }
+          setPromptFocused(true);
+        }}
         onFocusOut={(e) => {
           const next = e.relatedTarget;
           if (
@@ -1028,7 +1078,11 @@ export function Interview(p: Props) {
                 class="interview-toggle-btn"
                 data-interview-focus-hint
                 title="Focus prompt (Alt+Shift+I)"
-                onClick={() => rootEl?.focus({ preventScroll: true })}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  focusPromptTarget();
+                  setPromptFocused(true);
+                }}
               >
                 <span>Focus prompt</span>
                 <kbd class="interview-esc-hint" aria-hidden="true">
@@ -1068,7 +1122,36 @@ export function Interview(p: Props) {
                             data.permission_candidate_rule)
                         }
                         fallback={
-                          <pre data-origin="Request details">{promptText()}</pre>
+                          <Show
+                            when={p.request.kind === "unknown"}
+                            fallback={
+                              <pre data-origin="Request details">
+                                {promptText()}
+                              </pre>
+                            }
+                          >
+                            <div
+                              class="interview-unknown"
+                              data-unknown-interrogative
+                            >
+                              <Show when={unknownRequestSummary()}>
+                                {(summary) => (
+                                  <p class="interview-prompt-text">
+                                    {summary()}
+                                  </p>
+                                )}
+                              </Show>
+                              <details
+                                class="interview-unknown-payload"
+                                data-unknown-payload-details
+                              >
+                                <summary>Raw request payload</summary>
+                                <pre data-origin="Request details">
+                                  {JSON.stringify(p.request.payload, null, 2)}
+                                </pre>
+                              </details>
+                            </div>
+                          </Show>
                         }
                       >
                         <div class="permission-details" data-permission-details>
@@ -1595,18 +1678,25 @@ export function Interview(p: Props) {
                             <kbd>{n() + 1}</kbd>
                             <span class="option-body">
                               <span class="option-label">{o.label}</span>
-                              <Show when={o.description || o.justification}>
-                                <small class="option-meta">
-                                  <Show when={o.description}>
-                                    {(d) => <InlineMarkdown text={d()} />}
-                                  </Show>
-                                  <Show when={o.description && o.justification}>
-                                    {" "}
-                                  </Show>
-                                  <Show when={o.justification}>
-                                    {(j) => <InlineMarkdown text={j()} />}
-                                  </Show>
-                                </small>
+                              <Show when={o.description}>
+                                {(d) => (
+                                  <small
+                                    class="option-meta option-description"
+                                    data-option-description
+                                  >
+                                    <InlineMarkdown text={d()} />
+                                  </small>
+                                )}
+                              </Show>
+                              <Show when={o.justification}>
+                                {(j) => (
+                                  <small
+                                    class="option-justification"
+                                    data-option-justification
+                                  >
+                                    <InlineMarkdown text={j()} />
+                                  </small>
+                                )}
                               </Show>
                             </span>
                           </button>
@@ -1643,36 +1733,8 @@ export function Interview(p: Props) {
                   </>
                 )}
               </Show>
-              <div class="row">
-                <button
-                  type="button"
-                  class="btn-outline"
-                  disabled={i() === 0 || pending()}
-                  onClick={() => step(i() - 1)}
-                >
-                  Previous
-                </button>
-                <span class="fill" />
-                <button
-                  type="button"
-                  class="primary"
-                  disabled={pending()}
-                  onClick={next}
-                >
-                  <span>
-                    {!q()
-                      ? "Submit answers"
-                      : i() === list.length - 1
-                        ? "Review answers"
-                        : "Next"}
-                  </span>
-                  <kbd class="cta-kbd" aria-hidden="true">
-                    ⏎
-                  </kbd>
-                </button>
-              </div>
             </Show>
-            <Show when={p.request.kind !== "plan_handoff"}>
+            <Show when={!list.length && p.request.kind !== "plan_handoff"}>
               <Show when={error()}>
                 <div class="error" role="alert">
                   {error()}
@@ -1716,6 +1778,81 @@ export function Interview(p: Props) {
             </Show>
           </div>
         </div>
+        <Show when={list.length > 0}>
+          <div
+            class="interview-question-footer"
+            data-interview-question-footer
+          >
+            <div class="interview-inner">
+              <Show when={error()}>
+                <div class="error" role="alert">
+                  {error()}
+                </div>
+              </Show>
+              <Show when={draftSaveFailure()}>
+                {(failure) => (
+                  <div
+                    class="row stashed-draft-bar"
+                    data-interview-draft-save-error
+                    role="alert"
+                  >
+                    <span class="fill truncate">
+                      Draft not saved: {failure().error}
+                    </span>
+                    <button
+                      type="button"
+                      data-retry-interview-draft-save
+                      onClick={() => {
+                        void retryDraftWrite(
+                          "interview_drafts",
+                          interviewDraftStoreKey(p.session, p.request.id),
+                        );
+                      }}
+                    >
+                      Retry save
+                    </button>
+                  </div>
+                )}
+              </Show>
+              <div class="row interview-question-footer-row">
+                <button
+                  type="button"
+                  class="btn-outline"
+                  disabled={i() === 0 || pending()}
+                  onClick={() => step(i() - 1)}
+                >
+                  Previous
+                </button>
+                <span class="fill" />
+                <button
+                  type="button"
+                  class="btn-ghost interview-cancel-btn"
+                  disabled={pending()}
+                  onClick={() => submit({ kind: "cancel" })}
+                >
+                  Cancel request
+                </button>
+                <button
+                  type="button"
+                  class="primary"
+                  disabled={pending()}
+                  onClick={next}
+                >
+                  <span>
+                    {!q()
+                      ? "Submit answers"
+                      : i() === list.length - 1
+                        ? "Review answers"
+                        : "Next"}
+                  </span>
+                  <kbd class="cta-kbd" aria-hidden="true">
+                    ⏎
+                  </kbd>
+                </button>
+              </div>
+            </div>
+          </div>
+        </Show>
         <Show when={!list.length && p.request.kind === "plan_handoff"}>
           <div class="interview-plan-footer" data-interview-plan-footer>
             <div class="interview-inner">

@@ -1395,16 +1395,20 @@ pre {
   overflow-wrap: anywhere;
 }
 .interview-overlay {
+  --stage-w: calc(100% - var(--overview-inset, 0px));
+  --box-w: min(var(--thread-max-width), calc(var(--stage-w) * 0.94));
   position: relative;
   flex: 0 1 auto;
   min-height: 0;
   z-index: 8;
+  width: var(--box-w);
+  margin: 0 calc((var(--stage-w) - var(--box-w)) / 2 + var(--overview-inset, 0px)) 8px calc((var(--stage-w) - var(--box-w)) / 2);
   max-height: min(58%, calc(100% - 140px));
   display: flex;
   flex-direction: column;
   background: var(--popup, var(--bg));
-  border-top: 1px solid var(--divider, var(--line));
-  border-radius: var(--panel-radius, 10px) var(--panel-radius, 10px) 0 0;
+  border: 1px solid var(--divider, var(--line));
+  border-radius: var(--panel-radius, 10px);
   box-shadow: var(--shadow);
   overflow: hidden;
   overflow-wrap: anywhere;
@@ -1425,6 +1429,49 @@ pre {
   padding: 12px 20px 14px;
   border-top: 1px solid var(--divider, var(--line));
   background: var(--popup, var(--bg));
+}
+.interview-question-footer {
+  flex: none;
+  padding: 10px 20px 12px;
+  border-top: 1px solid var(--divider, var(--line));
+  background: var(--popup, var(--bg));
+}
+.interview-question-footer .interview-question-footer-row {
+  margin: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.interview-question-footer .error,
+.interview-question-footer .stashed-draft-bar {
+  margin: 0 0 8px;
+}
+.interview-unknown {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.interview-unknown-payload {
+  border: 1px solid var(--divider, var(--line));
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 8px 10px;
+}
+.interview-unknown-payload > summary {
+  cursor: pointer;
+  font-size: calc(12.5px * var(--pt-font-scale, 1));
+  font-weight: 550;
+  color: var(--mut);
+  user-select: none;
+}
+.interview-unknown-payload[open] > summary {
+  margin-bottom: 8px;
+  color: var(--fg);
+}
+.interview-unknown-payload > pre {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  font-size: calc(12px * var(--pt-font-scale, 1));
 }
 .interview .interview-plan-footer textarea {
   margin: 0 0 10px;
@@ -1484,14 +1531,19 @@ pre {
   margin: 0 auto;
 }
 .interview-collapsed {
+  --stage-w: calc(100% - var(--overview-inset, 0px));
+  --box-w: min(var(--thread-max-width), calc(var(--stage-w) * 0.94));
   flex: none;
+  width: var(--box-w);
+  margin: 0 calc((var(--stage-w) - var(--box-w)) / 2 + var(--overview-inset, 0px)) 8px calc((var(--stage-w) - var(--box-w)) / 2);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 9px 16px;
   background: var(--popup, var(--bg));
-  border-top: 1px solid color-mix(in srgb, var(--gold) 55%, var(--divider, var(--line)));
+  border: 1px solid color-mix(in srgb, var(--gold) 55%, var(--divider, var(--line)));
+  border-radius: var(--panel-radius, 10px);
   box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.14);
   cursor: pointer;
 }
@@ -1652,6 +1704,18 @@ pre {
 .option small {
   display: block;
   margin-top: 2px;
+}
+.option-description {
+  color: var(--mut);
+  line-height: 1.45;
+}
+.option-justification {
+  margin-top: 4px;
+  padding-left: 8px;
+  border-left: 2px solid color-mix(in srgb, var(--gold) 45%, var(--line));
+  color: color-mix(in srgb, var(--fg) 74%, var(--mut));
+  font-size: calc(11.5px * var(--pt-font-scale, 1));
+  line-height: 1.4;
 }
 .interview .row {
   margin: 14px 0;
@@ -5157,8 +5221,10 @@ input.jj-rev-input,
   position: static;
   flex: 1 1 auto;
   min-height: 0;
+  width: 100%;
+  margin: 0;
   max-height: none;
-  border-top: 0;
+  border: 0;
   border-radius: 0 0 21px 21px;
   box-shadow: none;
 }

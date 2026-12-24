@@ -12,6 +12,22 @@ export function isFocusUnowned(
   return false;
 }
 
+export function isFocusInEmptyComposer(active: Element | null): boolean {
+  if (!active || typeof active.closest !== "function") return false;
+  const composer = active.closest("[data-composer]");
+  if (!composer) return false;
+  if (
+    typeof composer.querySelector === "function" &&
+    composer.querySelector(
+      ".chip, [data-composer-code-block], [data-paste-chip]",
+    )
+  ) {
+    return false;
+  }
+  const text = (composer.textContent ?? "").replace(/\u200b/g, "").trim();
+  return text.length === 0;
+}
+
 export function shouldAutoFocusInterview(
   active: Element | null,
   opts?: {
@@ -21,7 +37,7 @@ export function shouldAutoFocusInterview(
   },
 ): boolean {
   if (opts?.rootHidden || opts?.hasBlockingOverlay) return false;
-  return isFocusUnowned(active, opts?.doc);
+  return isFocusUnowned(active, opts?.doc) || isFocusInEmptyComposer(active);
 }
 
 export function isFocusInOverview(active: Element | null): boolean {
@@ -58,6 +74,7 @@ const RAW_INTERNAL_KIND_TITLES = new Set([
   "clarification",
   "ask_user_question",
   "ask user question",
+  "unknown",
 ]);
 
 export function interviewPromptTitle(
@@ -66,6 +83,7 @@ export function interviewPromptTitle(
     title?: string;
     command?: string;
     toolName?: string;
+    interrogativeType?: string;
   },
 ): string {
   const rawTitle = opts?.title?.trim();
@@ -77,7 +95,9 @@ export function interviewPromptTitle(
       const toolName = opts?.toolName?.trim() || "";
       if (
         opts?.command ||
-        /^(bash|sh|shell|exec|run_command|terminal|command)$/i.test(toolName)
+        /^(bash|sh|shell|shell_exec|exec|run_command|terminal|command)$/i.test(
+          toolName,
+        )
       ) {
         return "Allow this command?";
       }
@@ -93,6 +113,12 @@ export function interviewPromptTitle(
       return "Approve plan";
     case "clarification":
       return "Clarification needed";
+    case "unknown": {
+      const wireType = opts?.interrogativeType?.trim();
+      return wireType
+        ? `Unsupported request: ${wireType}`
+        : "Unsupported request";
+    }
     default: {
       const spaced = kind.replaceAll("_", " ").trim();
       return spaced

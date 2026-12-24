@@ -9,6 +9,7 @@ import {
   KEYBOARD_GRACE_MS,
   interviewPlanLabel,
   interviewPromptTitle,
+  isFocusInEmptyComposer,
   isFocusInOverview,
   isFocusUnowned,
   nextScopeOptionIndex,
@@ -172,6 +173,15 @@ describe("Interview human titles, plan labels, and grace period (#1, #11)", () =
     expect(
       interviewPromptTitle("permission", { toolName: "Bash" }),
     ).toBe("Allow this command?");
+    expect(
+      interviewPromptTitle("permission", { toolName: "shell_exec" }),
+    ).toBe("Allow this command?");
+    expect(
+      interviewPromptTitle("unknown", { interrogativeType: "budget_approval" }),
+    ).toBe("Unsupported request: budget_approval");
+    expect(interviewPromptTitle("unknown", { title: "unknown" })).toBe(
+      "Unsupported request",
+    );
     expect(interviewPromptTitle("confirmation", { title: "confirmation" })).toBe(
       "Confirm action",
     );
@@ -229,6 +239,28 @@ describe("Interview focus ownership, Overview Escape, and scope menu navigation 
     expect(
       shouldAutoFocusInterview(body, { doc, hasBlockingOverlay: true }),
     ).toBe(false);
+
+    const makeComposer = (text: string, hasChip = false) => {
+      const composer = {
+        textContent: text,
+        querySelector: (sel: string) =>
+          hasChip && sel.includes(".chip") ? ({} as Element) : null,
+        closest: (sel: string) => (sel === "[data-composer]" ? composer : null),
+      } as unknown as Element;
+      return composer;
+    };
+    const emptyComposer = makeComposer("   \u200b  ");
+    const nonEmptyComposer = makeComposer("draft message");
+    const chipComposer = makeComposer("", true);
+
+    expect(isFocusInEmptyComposer(emptyComposer)).toBe(true);
+    expect(isFocusInEmptyComposer(nonEmptyComposer)).toBe(false);
+    expect(isFocusInEmptyComposer(chipComposer)).toBe(false);
+    expect(isFocusInEmptyComposer(toolbarBtn)).toBe(false);
+
+    expect(shouldAutoFocusInterview(emptyComposer, { doc })).toBe(true);
+    expect(shouldAutoFocusInterview(nonEmptyComposer, { doc })).toBe(false);
+    expect(shouldAutoFocusInterview(chipComposer, { doc })).toBe(false);
   });
 
   it("detects when active focus is inside Overview popover or its trigger", () => {

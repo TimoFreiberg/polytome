@@ -2251,6 +2251,13 @@ export function Composer(p: {
       ) {
         return;
       }
+      if (
+        (el?.closest(".chat") ?? document).querySelector(
+          "[data-interview-expanded]",
+        )
+      ) {
+        return;
+      }
       if (cancellableTurn()) {
         e.preventDefault();
         void cancelActiveTurn();

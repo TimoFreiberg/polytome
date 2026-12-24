@@ -2152,6 +2152,9 @@ fn pending_interrogative_from_event(
                     payload.insert("extension_context".to_string(), value);
                 }
             }
+            for (key, value) in &event.unknown_fields {
+                payload.entry(key.clone()).or_insert_with(|| value.clone());
+            }
             Some(PendingInterrogative {
                 id: event.interrogative_id.clone(),
                 kind,
@@ -2176,11 +2179,24 @@ fn pending_from_preview(
         .map(|preview| kind_tag_for_interrogative_type(&preview.kind))
         .unwrap_or_else(|| kind_tag_from_str(kind_hint));
     let display = preview.map(|preview| preview.display.clone()).unwrap_or_default();
-    let payload = serde_json::json!({
-        "question": display,
-        "text": display,
-        "preview": preview.and_then(|preview| serde_json::to_value(preview).ok()),
-    });
+    let interrogative_type = preview
+        .and_then(|preview| preview.kind.as_str())
+        .or_else(|| (!kind_hint.is_empty()).then_some(kind_hint));
+    let mut payload = serde_json::Map::new();
+    payload.insert("question".to_string(), serde_json::Value::String(display.clone()));
+    payload.insert("text".to_string(), serde_json::Value::String(display.clone()));
+    if let Some(interrogative_type) = interrogative_type {
+        payload.insert(
+            "interrogative_type".to_string(),
+            serde_json::Value::String(interrogative_type.to_string()),
+        );
+    }
+    payload.insert(
+        "preview".to_string(),
+        preview
+            .and_then(|preview| serde_json::to_value(preview).ok())
+            .unwrap_or(serde_json::Value::Null),
+    );
     PendingInterrogative {
         id: id.to_string(),
         kind,
@@ -2192,7 +2208,7 @@ fn pending_from_preview(
         } else {
             Some(display)
         },
-        payload,
+        payload: serde_json::Value::Object(payload),
     }
 }
 
@@ -9243,6 +9259,49 @@ mod tests {
                 "anthropic/claude-sonnet-4-5".to_string(),
                 "openai/o3-thinking".to_string()
             ])
+        );
+    }
+
+    #[test]
+    fn unknown_interrogative_preserves_type_and_forwards_unrecognized_fields() {
+        let raw_event = serde_json::json!({
+            "type": "interrogative",
+            "interrogative_id": "req-future-1",
+            "prompt_id": "prompt-99",
+            "interrogative_type": "budget_approval",
+            "question": "Approve extra $25 spend?",
+            "estimated_cost_usd": 25.5,
+            "budget_context": {
+                "scope": "workspace",
+                "currency": "USD"
+            }
+        });
+        let daemon_event: DaemonEvent =
+            serde_json::from_value(raw_event).expect("decode unknown interrogative event");
+        let pending = pending_interrogative_from_event(&daemon_event, Some("2026-12-24T14:00:00Z"))
+            .expect("project unknown interrogative");
+
+        assert_eq!(pending.id, "req-future-1");
+        assert_eq!(pending.kind, InterrogativeKindTag::Unknown);
+        assert_eq!(
+            pending.question.as_deref(),
+            Some("Approve extra $25 spend?")
+        );
+        assert_eq!(
+            pending.payload.get("interrogative_type").and_then(|v| v.as_str()),
+            Some("budget_approval")
+        );
+        assert_eq!(
+            pending.payload.get("estimated_cost_usd").and_then(|v| v.as_f64()),
+            Some(25.5)
+        );
+        assert_eq!(
+            pending
+                .payload
+                .get("budget_context")
+                .and_then(|v| v.get("scope"))
+                .and_then(|v| v.as_str()),
+            Some("workspace")
         );
     }
 }
