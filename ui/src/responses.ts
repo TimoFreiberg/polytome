@@ -188,6 +188,7 @@ export interface SubagentHistoryResponse {
   offset?: number;
   message_count?: number;
   cumulative?: boolean;
+  unchanged?: boolean;
   handle: string;
   model?: string | null;
   subagent_type?: string | null;

@@ -494,8 +494,7 @@ impl Core {
             }),
             subscriptions: StdMutex::new(SubscriptionTable::default()),
             evidence_sync_errors: StdMutex::new(HashMap::new()),
-            subagent_history_cache: StdMutex::new(HashMap::new()),
-            subagent_history_cache_seq: AtomicU64::new(0),
+            subagent_history_cache: StdMutex::new(SubagentHistoryCache::new()),
             #[cfg(test)]
             test_subscribe_before_connect: StdMutex::new(None),
             #[cfg(test)]
@@ -963,12 +962,141 @@ impl Core {
 }
 
 const MAX_SUBAGENT_HISTORY_CACHE_ENTRIES: usize = 64;
+const MAX_SUBAGENT_HISTORY_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SUBAGENT_HISTORY_CACHE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
 struct SubagentHistoryCacheEntry {
-    raw: Vec<Value>,
-    projected: Option<pt_bridge::SubagentHistoryResponse>,
+    projector: pt_client::SubagentHistoryProjector,
+    approx_bytes: usize,
     last_used: u64,
+}
+
+struct SubagentHistoryCache {
+    entries: HashMap<(String, String), SubagentHistoryCacheEntry>,
+    total_bytes: usize,
+    seq: u64,
+    max_entries: usize,
+    max_total_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl SubagentHistoryCache {
+    fn new() -> Self {
+        Self::with_limits(
+            MAX_SUBAGENT_HISTORY_CACHE_ENTRIES,
+            MAX_SUBAGENT_HISTORY_CACHE_BYTES,
+            MAX_SUBAGENT_HISTORY_CACHE_ENTRY_BYTES,
+        )
+    }
+
+    fn with_limits(max_entries: usize, max_total_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            seq: 0,
+            max_entries,
+            max_total_bytes,
+            max_entry_bytes,
+        }
+    }
+
+    fn next_touch(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    fn remove_entry(&mut self, key: &(String, String)) -> Option<SubagentHistoryCacheEntry> {
+        let removed = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        Some(removed)
+    }
+
+    fn evict_lru_for(&mut self, incoming_bytes: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(incoming_bytes) > self.max_total_bytes)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove_entry(&oldest_key);
+        }
+    }
+
+    fn insert_if_within_budget(
+        &mut self,
+        key: (String, String),
+        projector: pt_client::SubagentHistoryProjector,
+        last_used: u64,
+    ) {
+        let approx_bytes = projector.approx_bytes();
+        if self.max_entries == 0
+            || approx_bytes > self.max_entry_bytes
+            || approx_bytes > self.max_total_bytes
+        {
+            return;
+        }
+        self.evict_lru_for(approx_bytes);
+        if self.entries.len() < self.max_entries
+            && self.total_bytes.saturating_add(approx_bytes) <= self.max_total_bytes
+        {
+            self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+            self.entries.insert(
+                key,
+                SubagentHistoryCacheEntry {
+                    projector,
+                    approx_bytes,
+                    last_used,
+                },
+            );
+        }
+    }
+
+    fn project_page(
+        &mut self,
+        key: (String, String),
+        handle: &str,
+        req_offset: u64,
+        page_raw: &[Value],
+        truncated: bool,
+    ) -> pt_bridge::SubagentHistoryResponse {
+        let touch = self.next_touch();
+        if req_offset == 0 {
+            self.remove_entry(&key);
+            let mut projector = pt_client::SubagentHistoryProjector::new(handle);
+            let response = projector.apply_page(page_raw, 0, truncated);
+            self.insert_if_within_budget(key, projector, touch);
+            return response;
+        }
+
+        let matches_next_offset = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.projector.next_offset() == req_offset);
+        if matches_next_offset {
+            if page_raw.is_empty() {
+                let entry = self
+                    .entries
+                    .get_mut(&key)
+                    .expect("entry checked present above");
+                entry.last_used = touch;
+                return entry.projector.unchanged_response(req_offset, truncated);
+            }
+            let mut entry = self
+                .remove_entry(&key)
+                .expect("entry checked present above");
+            let response = entry.projector.apply_page(page_raw, req_offset, truncated);
+            self.insert_if_within_budget(key, entry.projector, touch);
+            return response;
+        }
+
+        pt_client::project_subagent_page(handle, page_raw, req_offset, truncated)
+    }
 }
 
 pub type ExternalLauncher = Arc<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
@@ -993,8 +1121,7 @@ pub(crate) struct Inner {
     fleet: AsyncMutex<FleetState>,
     subscriptions: StdMutex<SubscriptionTable>,
     evidence_sync_errors: StdMutex<HashMap<String, String>>,
-    subagent_history_cache: StdMutex<HashMap<(String, String), SubagentHistoryCacheEntry>>,
-    subagent_history_cache_seq: AtomicU64,
+    subagent_history_cache: StdMutex<SubagentHistoryCache>,
     #[cfg(test)]
     test_subscribe_before_connect: StdMutex<Option<SubscribeBeforeConnectHook>>,
     #[cfg(test)]
@@ -7763,97 +7890,13 @@ async fn dispatch(inner: &Arc<Inner>, req: BridgeRequest) -> Result<Value, RpcEr
                 .await
                 .map_err(client_error_to_rpc)?;
             let req_offset = offset.unwrap_or(0);
-            let page_count = page_raw.len() as u64;
-            let cache_key = (session_key.clone(), handle.clone());
-            let touch = inner
-                .subagent_history_cache_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-
-            enum CacheOutcome {
-                Cached(pt_bridge::SubagentHistoryResponse),
-                ProjectCumulative(Vec<Value>),
-                ProjectStandalone(Vec<Value>),
-            }
-
-            let outcome = {
+            let cache_key = (session_key, handle.clone());
+            let response = {
                 let mut cache = inner
                     .subagent_history_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if req_offset == 0 {
-                    if !cache.contains_key(&cache_key)
-                        && cache.len() >= MAX_SUBAGENT_HISTORY_CACHE_ENTRIES
-                    {
-                        if let Some(oldest_key) = cache
-                            .iter()
-                            .min_by_key(|(_, entry)| entry.last_used)
-                            .map(|(k, _)| k.clone())
-                        {
-                            cache.remove(&oldest_key);
-                        }
-                    }
-                    let all_raw = page_raw.clone();
-                    cache.insert(
-                        cache_key.clone(),
-                        SubagentHistoryCacheEntry {
-                            raw: page_raw,
-                            projected: None,
-                            last_used: touch,
-                        },
-                    );
-                    CacheOutcome::ProjectCumulative(all_raw)
-                } else if let Some(entry) = cache.get_mut(&cache_key) {
-                    entry.last_used = touch;
-                    if (entry.raw.len() as u64) >= req_offset {
-                        if page_raw.is_empty() && (entry.raw.len() as u64) == req_offset {
-                            if let Some(mut cached) = entry.projected.clone() {
-                                cached.offset = req_offset;
-                                cached.message_count = 0;
-                                cached.truncated = truncated;
-                                cached.cumulative = true;
-                                CacheOutcome::Cached(cached)
-                            } else {
-                                CacheOutcome::ProjectCumulative(entry.raw.clone())
-                            }
-                        } else {
-                            entry.raw.truncate(req_offset as usize);
-                            entry.raw.extend(page_raw);
-                            entry.projected = None;
-                            CacheOutcome::ProjectCumulative(entry.raw.clone())
-                        }
-                    } else {
-                        CacheOutcome::ProjectStandalone(page_raw)
-                    }
-                } else {
-                    CacheOutcome::ProjectStandalone(page_raw)
-                }
-            };
-
-            let response = match outcome {
-                CacheOutcome::Cached(response) => response,
-                CacheOutcome::ProjectCumulative(all_raw) => {
-                    let mut projected =
-                        pt_client::project_subagent_page(&handle, &all_raw, 0, truncated);
-                    {
-                        let mut cache = inner
-                            .subagent_history_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if let Some(entry) = cache.get_mut(&cache_key) {
-                            if entry.raw.len() == all_raw.len() {
-                                entry.projected = Some(projected.clone());
-                            }
-                        }
-                    }
-                    projected.offset = req_offset;
-                    projected.message_count = page_count;
-                    projected.cumulative = true;
-                    projected
-                }
-                CacheOutcome::ProjectStandalone(page_raw) => {
-                    pt_client::project_subagent_page(&handle, &page_raw, req_offset, truncated)
-                }
+                cache.project_page(cache_key, &handle, req_offset, &page_raw, truncated)
             };
             encode(response)
         }
@@ -20946,5 +20989,103 @@ mod tests {
         assert_eq!(event["state"]["progress_percent"], json!(55));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn subagent_history_cache_evicts_lru_entries_to_stay_within_byte_budget() {
+        let payload = "x".repeat(2_000);
+        let msg = |prompt_id: &str| {
+            vec![json!({
+                "type": "user",
+                "prompt_id": prompt_id,
+                "emitted_at": "2026-12-24T10:00:00Z",
+                "content": payload
+            })]
+        };
+
+        // Measure a single entry's approximate size so the budget fits exactly 2 entries.
+        let mut probe = pt_client::SubagentHistoryProjector::new("probe");
+        let _ = probe.apply_page(&msg("p0"), 0, false);
+        let one_entry_bytes = probe.approx_bytes();
+
+        let mut cache = SubagentHistoryCache::with_limits(
+            64,
+            one_entry_bytes * 2 + 256,
+            one_entry_bytes * 2,
+        );
+
+        let key_a = ("s1".to_string(), "sub-a".to_string());
+        let key_b = ("s1".to_string(), "sub-b".to_string());
+        let key_c = ("s1".to_string(), "sub-c".to_string());
+
+        let r_a = cache.project_page(key_a.clone(), "sub-a", 0, &msg("pa"), false);
+        assert!(r_a.cumulative && !r_a.unchanged);
+        let r_b = cache.project_page(key_b.clone(), "sub-b", 0, &msg("pb"), false);
+        assert!(r_b.cumulative && !r_b.unchanged);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Touch sub-a via an empty continuation poll -> returns unchanged=true with empty items
+        // and makes sub-b the LRU entry.
+        let poll_a = cache.project_page(key_a.clone(), "sub-a", 1, &[], false);
+        assert!(poll_a.cumulative);
+        assert!(poll_a.unchanged);
+        assert_eq!(poll_a.message_count, 0);
+        assert!(poll_a.items.is_empty());
+
+        // Inserting sub-c exceeds the 2-entry byte budget and must evict sub-b (LRU), keeping sub-a.
+        let r_c = cache.project_page(key_c.clone(), "sub-c", 0, &msg("pc"), false);
+        assert!(r_c.cumulative && !r_c.unchanged);
+        assert!(cache.entries.contains_key(&key_a));
+        assert!(!cache.entries.contains_key(&key_b));
+        assert!(cache.entries.contains_key(&key_c));
+        assert!(cache.total_bytes <= cache.max_total_bytes);
+        let summed: usize = cache.entries.values().map(|e| e.approx_bytes).sum();
+        assert_eq!(cache.total_bytes, summed);
+    }
+
+    #[test]
+    fn subagent_history_cache_bounds_single_entry_growth_gracefully() {
+        let small_msg = vec![json!({
+            "type": "user",
+            "prompt_id": "p-grow",
+            "emitted_at": "2026-12-24T10:00:00Z",
+            "content": "start"
+        })];
+        let large_msg = vec![json!({
+            "type": "assistant",
+            "prompt_id": "p-grow",
+            "emitted_at": "2026-12-24T10:00:01Z",
+            "blocks": [{ "type": "text", "text": "y".repeat(8_000) }]
+        })];
+
+        let mut probe = pt_client::SubagentHistoryProjector::new("sub-grow");
+        let _ = probe.apply_page(&small_msg, 0, true);
+        let small_bytes = probe.approx_bytes();
+
+        let mut cache = SubagentHistoryCache::with_limits(
+            64,
+            small_bytes + 4_000,
+            small_bytes + 2_000,
+        );
+        let key = ("s1".to_string(), "sub-grow".to_string());
+
+        let p0 = cache.project_page(key.clone(), "sub-grow", 0, &small_msg, true);
+        assert!(p0.cumulative && !p0.unchanged);
+        assert!(cache.entries.contains_key(&key));
+
+        // Continuation page pushes this single entry past max_entry_bytes:
+        // response is still accurate and cumulative, but entry is evicted instead of growing unboundedly.
+        let p1 = cache.project_page(key.clone(), "sub-grow", 1, &large_msg, false);
+        assert!(p1.cumulative);
+        assert!(!p1.unchanged);
+        assert_eq!(p1.items.len(), 1);
+        assert!(!cache.entries.contains_key(&key));
+        assert_eq!(cache.total_bytes, 0);
+
+        // Subsequent poll after eviction falls back cleanly to standalone page projection.
+        let p2 = cache.project_page(key, "sub-grow", 2, &[], false);
+        assert!(!p2.cumulative);
+        assert!(!p2.unchanged);
+        assert!(p2.items.is_empty());
     }
 }

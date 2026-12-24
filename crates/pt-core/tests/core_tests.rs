@@ -4236,7 +4236,7 @@ async fn subagent_history_accumulates_raw_pages_preserving_cross_page_tool_resul
         ])
     );
 
-    // Incremental poll at offset 6 with no new messages returns cached cumulative transcript.
+    // Incremental poll at offset 6 with no new messages returns unchanged=true with empty items.
     let poll = expect_ok(
         &core
             .rpc(json!({
@@ -4249,8 +4249,9 @@ async fn subagent_history_accumulates_raw_pages_preserving_cross_page_tool_resul
     )
     .clone();
     assert_eq!(poll["cumulative"], true);
+    assert_eq!(poll["unchanged"], true);
     assert_eq!(poll["truncated"], false);
     assert_eq!(poll["offset"], 6);
     assert_eq!(poll["message_count"], 0);
-    assert_eq!(poll["items"], p2["items"]);
+    assert_eq!(poll["items"], json!([]));
 }

@@ -6118,6 +6118,458 @@ fn is_known_raw_message_type(tag: &str) -> bool {
     )
 }
 
+fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(_) => 16,
+        serde_json::Value::String(s) => s.len().saturating_add(std::mem::size_of::<String>()),
+        serde_json::Value::Array(arr) => arr.iter().fold(
+            std::mem::size_of::<Vec<serde_json::Value>>(),
+            |acc, item| acc.saturating_add(estimate_json_value_bytes(item)),
+        ),
+        serde_json::Value::Object(map) => map.iter().fold(
+            std::mem::size_of::<serde_json::Map<String, serde_json::Value>>(),
+            |acc, (k, v)| {
+                acc.saturating_add(k.len())
+                    .saturating_add(std::mem::size_of::<String>())
+                    .saturating_add(estimate_json_value_bytes(v))
+            },
+        ),
+    }
+}
+
+/// Incremental projector for paginated `GET /subagent/{handle}/history` responses.
+///
+/// Retains `SessionReducer` state and pending `ImageReference` attachments across
+/// continuation pages so each page applies only the newly fetched raw messages
+/// instead of re-decoding and re-projecting the full accumulated history.
+pub struct SubagentHistoryProjector {
+    handle: String,
+    reducer: SessionReducer,
+    image_refs_by_prompt: HashMap<String, Vec<pt_wire::PublicAttachmentV1>>,
+    model: Option<String>,
+    subagent_type: Option<String>,
+    status: String,
+    next_offset: u64,
+    approx_bytes: usize,
+}
+
+impl SubagentHistoryProjector {
+    pub fn new(handle: impl Into<String>) -> Self {
+        let handle = handle.into();
+        let metadata = SessionMetadata::local(format!("subagent-{handle}"), "");
+        let approx_bytes = std::mem::size_of::<Self>().saturating_add(handle.len());
+        Self {
+            handle,
+            reducer: SessionReducer::new(metadata),
+            image_refs_by_prompt: HashMap::new(),
+            model: None,
+            subagent_type: None,
+            status: "unknown".to_string(),
+            next_offset: 0,
+            approx_bytes,
+        }
+    }
+
+    pub fn next_offset(&self) -> u64 {
+        self.next_offset
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.approx_bytes
+    }
+
+    /// Build a lightweight response for an empty continuation poll when the projector
+    /// already covers `offset`, avoiding cloning and re-serializing `items`.
+    pub fn unchanged_response(
+        &self,
+        offset: u64,
+        truncated: bool,
+    ) -> pt_bridge::SubagentHistoryResponse {
+        pt_bridge::SubagentHistoryResponse {
+            truncated,
+            offset,
+            message_count: 0,
+            cumulative: true,
+            unchanged: true,
+            handle: self.handle.clone(),
+            model: self.model.clone(),
+            subagent_type: self.subagent_type.clone(),
+            status: self.status.clone(),
+            items: Vec::new(),
+        }
+    }
+
+    /// Incrementally apply a page of raw `Message` objects starting at `offset` and
+    /// materialize the cumulative transcript.
+    pub fn apply_page(
+        &mut self,
+        raw: &[serde_json::Value],
+        offset: u64,
+        truncated: bool,
+    ) -> pt_bridge::SubagentHistoryResponse {
+        let mut decoded: Vec<(u64, Result<pt_wire::Message, UnknownWireDiagnostic>)> =
+            Vec::with_capacity(raw.len());
+
+        for (idx, value) in raw.iter().enumerate() {
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_add(estimate_json_value_bytes(value).saturating_add(64));
+            let raw_index = offset.saturating_add(idx as u64);
+            match serde_json::from_value::<pt_wire::Message>(value.clone()) {
+                Ok(message) => {
+                    if let pt_wire::Message::ImageReference {
+                        file_size_bytes,
+                        media_type,
+                        path,
+                        prompt_id,
+                        ..
+                    } = &message
+                    {
+                        self.image_refs_by_prompt
+                            .entry(prompt_id.clone())
+                            .or_default()
+                            .push(pt_wire::PublicAttachmentV1 {
+                                artifact_id: None,
+                                media_type: media_type.clone(),
+                                byte_length: *file_size_bytes,
+                                availability: "inline".to_string(),
+                                text_fallback: (!path.is_empty()).then(|| path.clone()),
+                                unknown_fields: BTreeMap::new(),
+                            });
+                    }
+                    decoded.push((raw_index, Ok(message)));
+                }
+                Err(_) => {
+                    let wire_type = value
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    let emitted_at = value
+                        .get("emitted_at")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    let raw_json = value.to_string();
+                    let diagnostic = match wire_type.as_deref() {
+                        Some(tag) if !is_known_raw_message_type(tag) => {
+                            UnknownWireDiagnostic::unknown_variant(
+                                pt_wire::WireStreamKind::History,
+                                wire_type,
+                                emitted_at,
+                                raw_json,
+                            )
+                        }
+                        _ => UnknownWireDiagnostic::decode_error(
+                            pt_wire::WireStreamKind::History,
+                            wire_type,
+                            emitted_at,
+                            raw_json,
+                        ),
+                    };
+                    decoded.push((raw_index, Err(diagnostic)));
+                }
+            }
+        }
+
+        for (raw_index, entry) in decoded {
+            let message = match entry {
+                Ok(message) => message,
+                Err(diagnostic) => {
+                    let _ = self.reducer.record_unknown_diagnostics(&[diagnostic]);
+                    continue;
+                }
+            };
+            let projected_item = match message {
+                pt_wire::Message::User {
+                    content,
+                    emitted_at,
+                    kind,
+                    prompt_id,
+                } => {
+                    let attachments = self
+                        .image_refs_by_prompt
+                        .remove(&prompt_id)
+                        .unwrap_or_default();
+                    Some(subagent_history_item(
+                        raw_index,
+                        "operator",
+                        Some(prompt_id),
+                        emitted_at,
+                        PublicHistoryBodyV1::UserMessage(pt_wire::PublicUserMessageBodyV1 {
+                            content: subagent_bounded_text(content),
+                            kind: kind.map(|k| match k {
+                                pt_wire::MessageUserKind::Human => "human".to_string(),
+                                pt_wire::MessageUserKind::Reiterated => "reiterated".to_string(),
+                            }),
+                            attachments,
+                            unknown_fields: BTreeMap::new(),
+                        }),
+                    ))
+                }
+                pt_wire::Message::Assistant {
+                    blocks,
+                    emitted_at,
+                    harness_generated: _,
+                    prompt_id,
+                    thinking_run_durations: _,
+                } => Some(subagent_history_item(
+                    raw_index,
+                    "model",
+                    Some(prompt_id),
+                    emitted_at,
+                    PublicHistoryBodyV1::AssistantMessage(pt_wire::PublicAssistantMessageBodyV1 {
+                        blocks: subagent_content_blocks(blocks),
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                )),
+                pt_wire::Message::ToolResult {
+                    emitted_at,
+                    prompt_id,
+                    results,
+                } => {
+                    let blocks = results
+                        .into_iter()
+                        .map(|result| {
+                            PublicBlockV1::ToolResult(pt_wire::PublicToolResultBlockV1 {
+                                tool_use_id: result.tool_use_id,
+                                is_error: result.is_error,
+                                content: subagent_tool_result_content(result.content),
+                                unknown_fields: BTreeMap::new(),
+                            })
+                        })
+                        .collect();
+                    Some(subagent_history_item(
+                        raw_index,
+                        "tool",
+                        Some(prompt_id),
+                        emitted_at,
+                        PublicHistoryBodyV1::ToolResult(pt_wire::PublicToolResultBodyV1 {
+                            results: blocks,
+                            unknown_fields: BTreeMap::new(),
+                        }),
+                    ))
+                }
+                pt_wire::Message::TurnOutcomeV1 {
+                    ended_at,
+                    outcome,
+                    prompt_id,
+                    superseded_by,
+                } => {
+                    self.status = outcome.clone();
+                    Some(subagent_history_item(
+                        raw_index,
+                        "system",
+                        Some(prompt_id.clone()),
+                        Some(ended_at.clone()),
+                        PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
+                            prompt_id,
+                            outcome,
+                            ended_at,
+                            superseded_by,
+                            unknown_fields: BTreeMap::new(),
+                        }),
+                    ))
+                }
+                pt_wire::Message::FacetSwitch {
+                    emitted_at,
+                    from_facet,
+                    prompt_id,
+                    to_facet,
+                } => Some(subagent_history_item(
+                    raw_index,
+                    "system",
+                    Some(prompt_id),
+                    emitted_at,
+                    PublicHistoryBodyV1::FacetSwitch(pt_wire::PublicFacetSwitchBodyV1 {
+                        from: from_facet,
+                        to: to_facet,
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                )),
+                pt_wire::Message::ModelSwitch {
+                    emitted_at,
+                    from_model,
+                    from_reasoning_effort,
+                    to_model,
+                    to_reasoning_effort,
+                } => {
+                    self.model = Some(to_model.clone());
+                    Some(subagent_history_item(
+                        raw_index,
+                        "system",
+                        None,
+                        Some(emitted_at),
+                        PublicHistoryBodyV1::ModelSwitch(pt_wire::PublicModelSwitchBodyV1 {
+                            from_model,
+                            to_model,
+                            from_effort: from_reasoning_effort,
+                            to_effort: to_reasoning_effort,
+                            unknown_fields: BTreeMap::new(),
+                        }),
+                    ))
+                }
+                pt_wire::Message::ModelSwitchV1 {
+                    emitted_at: _,
+                    selection,
+                }
+                | pt_wire::Message::ModelSwitchV2 {
+                    emitted_at: _,
+                    selection,
+                    ..
+                } => {
+                    if let Some(m) = selection.get("model").and_then(serde_json::Value::as_str) {
+                        self.model = Some(m.to_string());
+                    }
+                    None
+                }
+                pt_wire::Message::CompactionFencepost {
+                    compaction_id,
+                    emitted_at,
+                    summary,
+                    ..
+                } => Some(subagent_history_item(
+                    raw_index,
+                    "system",
+                    None,
+                    Some(emitted_at),
+                    PublicHistoryBodyV1::Compaction(pt_wire::PublicCompactionBodyV1 {
+                        compaction_id: Some(compaction_id),
+                        summary: subagent_bounded_text(summary),
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                )),
+                pt_wire::Message::ContextCleared {
+                    emitted_at,
+                    facet,
+                    plan_path,
+                } => Some(subagent_history_item(
+                    raw_index,
+                    "system",
+                    None,
+                    Some(emitted_at),
+                    PublicHistoryBodyV1::ContextCleared(pt_wire::PublicContextClearedBodyV1 {
+                        facet: Some(facet),
+                        plan_path,
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                )),
+                pt_wire::Message::SessionLifecycle {
+                    emitted_at,
+                    kind,
+                    session_id,
+                } => Some(subagent_history_item(
+                    raw_index,
+                    "system",
+                    None,
+                    Some(emitted_at),
+                    PublicHistoryBodyV1::SessionLifecycle(pt_wire::PublicSessionLifecycleBodyV1 {
+                        kind,
+                        text: None,
+                        session_id: Some(session_id),
+                        unknown_fields: BTreeMap::new(),
+                    }),
+                )),
+                pt_wire::Message::SubagentSpawn {
+                    emitted_at,
+                    handle: spawn_handle,
+                    model: spawn_model,
+                    subagent_type: spawn_type,
+                }
+                | pt_wire::Message::SubagentSpawnV1 {
+                    emitted_at,
+                    handle: spawn_handle,
+                    model: spawn_model,
+                    subagent_type: spawn_type,
+                    ..
+                }
+                | pt_wire::Message::SubagentSpawnV2 {
+                    emitted_at,
+                    handle: spawn_handle,
+                    model: spawn_model,
+                    subagent_type: spawn_type,
+                    ..
+                } => {
+                    if spawn_handle == self.handle {
+                        self.model = Some(spawn_model.clone());
+                        self.subagent_type = Some(spawn_type.clone());
+                    }
+                    Some(subagent_history_item(
+                        raw_index,
+                        "system",
+                        None,
+                        Some(emitted_at),
+                        PublicHistoryBodyV1::SubagentSpawn(pt_wire::PublicSubagentSpawnBodyV1 {
+                            handle: spawn_handle,
+                            subagent_type: spawn_type,
+                            model: Some(spawn_model),
+                            unknown_fields: BTreeMap::new(),
+                        }),
+                    ))
+                }
+                pt_wire::Message::SubagentComplete {
+                    handle: complete_handle,
+                    outcome,
+                    ..
+                } => {
+                    if complete_handle == self.handle {
+                        if let Some(kind) = outcome
+                            .get("type")
+                            .or_else(|| outcome.get("status"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            self.status = kind.to_string();
+                        }
+                    }
+                    None
+                }
+                pt_wire::Message::StateUpdate { .. }
+                | pt_wire::Message::ModelOptionsChangedV1 { .. }
+                | pt_wire::Message::PermissionModeSwitchV1 { .. }
+                | pt_wire::Message::McpServerSwitchV1 { .. }
+                | pt_wire::Message::RewindReaskDisclosureV1 { .. }
+                | pt_wire::Message::ModelRoutingV1 { .. }
+                | pt_wire::Message::Notification { .. }
+                | pt_wire::Message::PluginCardV1 { .. }
+                | pt_wire::Message::NativeCompactionBoundaryV1 { .. }
+                | pt_wire::Message::PortableContextTransitionV1 { .. }
+                | pt_wire::Message::NativeMeasurementMarkerV1 { .. }
+                | pt_wire::Message::NativeMeasurementObservationV1 { .. }
+                | pt_wire::Message::ToolExposureReminder { .. }
+                | pt_wire::Message::SystemReminder { .. }
+                | pt_wire::Message::ClassifierDecision { .. }
+                | pt_wire::Message::ClassifierDecisionV1 { .. }
+                | pt_wire::Message::ImageReference { .. }
+                | pt_wire::Message::InferenceOutcomeV1 { .. }
+                | pt_wire::Message::LocalCommand { .. } => None,
+            };
+            if let Some(item) = projected_item {
+                if let Some(prompt_id) = item.prompt_id.as_deref() {
+                    if let Some(turn) = self.reducer.turns.get_mut(prompt_id) {
+                        turn.reopen_if_inferred(turn.started_at_ms.unwrap_or(0), None);
+                    }
+                }
+                let _ = self.reducer.apply_history_item(&item, false, false);
+            }
+        }
+        let _ = self.reducer.finalize_inactive_turns(None);
+        self.next_offset = offset.saturating_add(raw.len() as u64);
+        let items = self.reducer.transcript();
+        pt_bridge::SubagentHistoryResponse {
+            truncated,
+            offset,
+            message_count: raw.len() as u64,
+            cumulative: true,
+            unchanged: false,
+            handle: self.handle.clone(),
+            model: self.model.clone(),
+            subagent_type: self.subagent_type.clone(),
+            status: self.status.clone(),
+            items,
+        }
+    }
+}
+
 /// Project a page of raw `GET /subagent/{handle}/history` `Message` objects into transcript items.
 /// Malformed or unknown messages are surfaced as redacted `UnknownWireDiagnostic` entries rather
 /// than silently dropped.
@@ -6127,362 +6579,13 @@ pub fn project_subagent_page(
     offset: u64,
     truncated: bool,
 ) -> pt_bridge::SubagentHistoryResponse {
-    let metadata = SessionMetadata::local(format!("subagent-{handle}"), "");
-    let mut reducer = SessionReducer::new(metadata);
-    let mut model: Option<String> = None;
-    let mut subagent_type: Option<String> = None;
-    let mut status = "unknown".to_string();
-
-    let mut decoded: Vec<(u64, Result<pt_wire::Message, UnknownWireDiagnostic>)> =
-        Vec::with_capacity(raw.len());
-    let mut image_refs_by_prompt: HashMap<String, Vec<pt_wire::PublicAttachmentV1>> =
-        HashMap::new();
-
-    for (idx, value) in raw.iter().enumerate() {
-        let raw_index = offset.saturating_add(idx as u64);
-        match serde_json::from_value::<pt_wire::Message>(value.clone()) {
-            Ok(message) => {
-                if let pt_wire::Message::ImageReference {
-                    file_size_bytes,
-                    media_type,
-                    path,
-                    prompt_id,
-                    ..
-                } = &message
-                {
-                    image_refs_by_prompt
-                        .entry(prompt_id.clone())
-                        .or_default()
-                        .push(pt_wire::PublicAttachmentV1 {
-                            artifact_id: None,
-                            media_type: media_type.clone(),
-                            byte_length: *file_size_bytes,
-                            availability: "inline".to_string(),
-                            text_fallback: (!path.is_empty()).then(|| path.clone()),
-                            unknown_fields: BTreeMap::new(),
-                        });
-                }
-                decoded.push((raw_index, Ok(message)));
-            }
-            Err(_) => {
-                let wire_type = value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string);
-                let emitted_at = value
-                    .get("emitted_at")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string);
-                let raw_json = value.to_string();
-                let diagnostic = match wire_type.as_deref() {
-                    Some(tag) if !is_known_raw_message_type(tag) => {
-                        UnknownWireDiagnostic::unknown_variant(
-                            pt_wire::WireStreamKind::History,
-                            wire_type,
-                            emitted_at,
-                            raw_json,
-                        )
-                    }
-                    _ => UnknownWireDiagnostic::decode_error(
-                        pt_wire::WireStreamKind::History,
-                        wire_type,
-                        emitted_at,
-                        raw_json,
-                    ),
-                };
-                decoded.push((raw_index, Err(diagnostic)));
-            }
-        }
-    }
-
-    for (raw_index, entry) in decoded {
-        let message = match entry {
-            Ok(message) => message,
-            Err(diagnostic) => {
-                let _ = reducer.record_unknown_diagnostics(&[diagnostic]);
-                continue;
-            }
-        };
-        let projected_item = match message {
-            pt_wire::Message::User {
-                content,
-                emitted_at,
-                kind,
-                prompt_id,
-            } => {
-                let attachments = image_refs_by_prompt.remove(&prompt_id).unwrap_or_default();
-                Some(subagent_history_item(
-                    raw_index,
-                    "operator",
-                    Some(prompt_id),
-                    emitted_at,
-                    PublicHistoryBodyV1::UserMessage(pt_wire::PublicUserMessageBodyV1 {
-                        content: subagent_bounded_text(content),
-                        kind: kind.map(|k| match k {
-                            pt_wire::MessageUserKind::Human => "human".to_string(),
-                            pt_wire::MessageUserKind::Reiterated => "reiterated".to_string(),
-                        }),
-                        attachments,
-                        unknown_fields: BTreeMap::new(),
-                    }),
-                ))
-            }
-            pt_wire::Message::Assistant {
-                blocks,
-                emitted_at,
-                harness_generated: _,
-                prompt_id,
-                thinking_run_durations: _,
-            } => Some(subagent_history_item(
-                raw_index,
-                "model",
-                Some(prompt_id),
-                emitted_at,
-                PublicHistoryBodyV1::AssistantMessage(pt_wire::PublicAssistantMessageBodyV1 {
-                    blocks: subagent_content_blocks(blocks),
-                    unknown_fields: BTreeMap::new(),
-                }),
-            )),
-            pt_wire::Message::ToolResult {
-                emitted_at,
-                prompt_id,
-                results,
-            } => {
-                let blocks = results
-                    .into_iter()
-                    .map(|result| {
-                        PublicBlockV1::ToolResult(pt_wire::PublicToolResultBlockV1 {
-                            tool_use_id: result.tool_use_id,
-                            is_error: result.is_error,
-                            content: subagent_tool_result_content(result.content),
-                            unknown_fields: BTreeMap::new(),
-                        })
-                    })
-                    .collect();
-                Some(subagent_history_item(
-                    raw_index,
-                    "tool",
-                    Some(prompt_id),
-                    emitted_at,
-                    PublicHistoryBodyV1::ToolResult(pt_wire::PublicToolResultBodyV1 {
-                        results: blocks,
-                        unknown_fields: BTreeMap::new(),
-                    }),
-                ))
-            }
-            pt_wire::Message::TurnOutcomeV1 {
-                ended_at,
-                outcome,
-                prompt_id,
-                superseded_by,
-            } => {
-                status = outcome.clone();
-                Some(subagent_history_item(
-                    raw_index,
-                    "system",
-                    Some(prompt_id.clone()),
-                    Some(ended_at.clone()),
-                    PublicHistoryBodyV1::TurnOutcomeV1(pt_wire::PublicTurnOutcomeBodyV1 {
-                        prompt_id,
-                        outcome,
-                        ended_at,
-                        superseded_by,
-                        unknown_fields: BTreeMap::new(),
-                    }),
-                ))
-            }
-            pt_wire::Message::FacetSwitch {
-                emitted_at,
-                from_facet,
-                prompt_id,
-                to_facet,
-            } => Some(subagent_history_item(
-                raw_index,
-                "system",
-                Some(prompt_id),
-                emitted_at,
-                PublicHistoryBodyV1::FacetSwitch(pt_wire::PublicFacetSwitchBodyV1 {
-                    from: from_facet,
-                    to: to_facet,
-                    unknown_fields: BTreeMap::new(),
-                }),
-            )),
-            pt_wire::Message::ModelSwitch {
-                emitted_at,
-                from_model,
-                from_reasoning_effort,
-                to_model,
-                to_reasoning_effort,
-            } => {
-                model = Some(to_model.clone());
-                Some(subagent_history_item(
-                    raw_index,
-                    "system",
-                    None,
-                    Some(emitted_at),
-                    PublicHistoryBodyV1::ModelSwitch(pt_wire::PublicModelSwitchBodyV1 {
-                        from_model,
-                        to_model,
-                        from_effort: from_reasoning_effort,
-                        to_effort: to_reasoning_effort,
-                        unknown_fields: BTreeMap::new(),
-                    }),
-                ))
-            }
-            pt_wire::Message::ModelSwitchV1 {
-                emitted_at: _,
-                selection,
-            }
-            | pt_wire::Message::ModelSwitchV2 {
-                emitted_at: _,
-                selection,
-                ..
-            } => {
-                if let Some(m) = selection.get("model").and_then(serde_json::Value::as_str) {
-                    model = Some(m.to_string());
-                }
-                None
-            }
-            pt_wire::Message::CompactionFencepost {
-                compaction_id,
-                emitted_at,
-                summary,
-                ..
-            } => Some(subagent_history_item(
-                raw_index,
-                "system",
-                None,
-                Some(emitted_at),
-                PublicHistoryBodyV1::Compaction(pt_wire::PublicCompactionBodyV1 {
-                    compaction_id: Some(compaction_id),
-                    summary: subagent_bounded_text(summary),
-                    unknown_fields: BTreeMap::new(),
-                }),
-            )),
-            pt_wire::Message::ContextCleared {
-                emitted_at,
-                facet,
-                plan_path,
-            } => Some(subagent_history_item(
-                raw_index,
-                "system",
-                None,
-                Some(emitted_at),
-                PublicHistoryBodyV1::ContextCleared(pt_wire::PublicContextClearedBodyV1 {
-                    facet: Some(facet),
-                    plan_path,
-                    unknown_fields: BTreeMap::new(),
-                }),
-            )),
-            pt_wire::Message::SessionLifecycle {
-                emitted_at,
-                kind,
-                session_id,
-            } => Some(subagent_history_item(
-                raw_index,
-                "system",
-                None,
-                Some(emitted_at),
-                PublicHistoryBodyV1::SessionLifecycle(pt_wire::PublicSessionLifecycleBodyV1 {
-                    kind,
-                    text: None,
-                    session_id: Some(session_id),
-                    unknown_fields: BTreeMap::new(),
-                }),
-            )),
-            pt_wire::Message::SubagentSpawn {
-                emitted_at,
-                handle: spawn_handle,
-                model: spawn_model,
-                subagent_type: spawn_type,
-            }
-            | pt_wire::Message::SubagentSpawnV1 {
-                emitted_at,
-                handle: spawn_handle,
-                model: spawn_model,
-                subagent_type: spawn_type,
-                ..
-            }
-            | pt_wire::Message::SubagentSpawnV2 {
-                emitted_at,
-                handle: spawn_handle,
-                model: spawn_model,
-                subagent_type: spawn_type,
-                ..
-            } => {
-                if spawn_handle == handle {
-                    model = Some(spawn_model.clone());
-                    subagent_type = Some(spawn_type.clone());
-                }
-                Some(subagent_history_item(
-                    raw_index,
-                    "system",
-                    None,
-                    Some(emitted_at),
-                    PublicHistoryBodyV1::SubagentSpawn(pt_wire::PublicSubagentSpawnBodyV1 {
-                        handle: spawn_handle,
-                        subagent_type: spawn_type,
-                        model: Some(spawn_model),
-                        unknown_fields: BTreeMap::new(),
-                    }),
-                ))
-            }
-            pt_wire::Message::SubagentComplete {
-                handle: complete_handle,
-                outcome,
-                ..
-            } => {
-                if complete_handle == handle {
-                    if let Some(kind) = outcome
-                        .get("type")
-                        .or_else(|| outcome.get("status"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        status = kind.to_string();
-                    }
-                }
-                None
-            }
-            pt_wire::Message::StateUpdate { .. }
-            | pt_wire::Message::ModelOptionsChangedV1 { .. }
-            | pt_wire::Message::PermissionModeSwitchV1 { .. }
-            | pt_wire::Message::McpServerSwitchV1 { .. }
-            | pt_wire::Message::RewindReaskDisclosureV1 { .. }
-            | pt_wire::Message::ModelRoutingV1 { .. }
-            | pt_wire::Message::Notification { .. }
-            | pt_wire::Message::PluginCardV1 { .. }
-            | pt_wire::Message::NativeCompactionBoundaryV1 { .. }
-            | pt_wire::Message::PortableContextTransitionV1 { .. }
-            | pt_wire::Message::NativeMeasurementMarkerV1 { .. }
-            | pt_wire::Message::NativeMeasurementObservationV1 { .. }
-            | pt_wire::Message::ToolExposureReminder { .. }
-            | pt_wire::Message::SystemReminder { .. }
-            | pt_wire::Message::ClassifierDecision { .. }
-            | pt_wire::Message::ClassifierDecisionV1 { .. }
-            | pt_wire::Message::ImageReference { .. }
-            | pt_wire::Message::InferenceOutcomeV1 { .. }
-            | pt_wire::Message::LocalCommand { .. } => None,
-        };
-        if let Some(item) = projected_item {
-            let _ = reducer.apply_history_item(&item, false, false);
-        }
-    }
-    let _ = reducer.finalize_inactive_turns(None);
-    let mut items = reducer.transcript();
+    let mut projector = SubagentHistoryProjector::new(handle);
+    let mut response = projector.apply_page(raw, offset, truncated);
     if offset > 0 {
-        namespace_subagent_page_group_ids(&mut items, offset);
+        namespace_subagent_page_group_ids(&mut response.items, offset);
+        response.cumulative = false;
     }
-    pt_bridge::SubagentHistoryResponse {
-        truncated,
-        offset,
-        message_count: raw.len() as u64,
-        cumulative: offset == 0,
-        handle: handle.to_string(),
-        model,
-        subagent_type,
-        status,
-        items,
-    }
+    response
 }
 
 fn namespace_subagent_page_group_ids(items: &mut [TranscriptItem], offset: u64) {
@@ -9590,5 +9693,116 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("echo SECOND")
         );
+    }
+
+    #[test]
+    fn subagent_history_projector_incremental_pages_match_full_projection() {
+        let all_raw = vec![
+            serde_json::json!({
+                "type": "subagent_spawn",
+                "emitted_at": "2026-12-24T10:00:00Z",
+                "handle": "sub-inc",
+                "model": "claude-sonnet-4",
+                "subagent_type": "research"
+            }),
+            serde_json::json!({
+                "type": "image_reference",
+                "data": "iVBORw0KGgo=",
+                "emitted_at": "2026-12-24T10:00:00Z",
+                "prompt_id": "p-inc",
+                "media_type": "image/png",
+                "file_size_bytes": 1024,
+                "path": "/tmp/diagram.png"
+            }),
+            serde_json::json!({
+                "type": "user",
+                "prompt_id": "p-inc",
+                "emitted_at": "2026-12-24T10:00:01Z",
+                "content": "Inspect diagram and file"
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "prompt_id": "p-inc",
+                "emitted_at": "2026-12-24T10:00:02Z",
+                "blocks": [
+                    {
+                        "type": "tool_use",
+                        "id": "tu-1",
+                        "name": "file_read",
+                        "input": { "path": "src/main.rs" }
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "type": "tool_result",
+                "prompt_id": "p-inc",
+                "emitted_at": "2026-12-24T10:00:03Z",
+                "results": [
+                    {
+                        "tool_use_id": "tu-1",
+                        "content": { "text": "fn main() {}" },
+                        "is_error": false
+                    }
+                ]
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "prompt_id": "p-inc",
+                "emitted_at": "2026-12-24T10:00:05Z",
+                "blocks": [
+                    { "type": "text", "text": "Looks good." }
+                ]
+            }),
+            serde_json::json!({
+                "type": "subagent_complete",
+                "emitted_at": "2026-12-24T10:00:06Z",
+                "handle": "sub-inc",
+                "outcome": { "type": "completed" },
+                "result_summary": "Looks good."
+            }),
+        ];
+
+        let expected = project_subagent_history("sub-inc", &all_raw);
+
+        let mut projector = SubagentHistoryProjector::new("sub-inc");
+        let initial_bytes = projector.approx_bytes();
+        let p0 = projector.apply_page(&all_raw[0..2], 0, true);
+        assert!(p0.cumulative);
+        assert!(!p0.unchanged);
+        assert_eq!(p0.offset, 0);
+        assert_eq!(p0.message_count, 2);
+        assert_eq!(projector.next_offset(), 2);
+        assert!(projector.approx_bytes() > initial_bytes);
+
+        let bytes_after_p0 = projector.approx_bytes();
+        let p1 = projector.apply_page(&all_raw[2..4], 2, true);
+        assert!(p1.cumulative);
+        assert!(!p1.unchanged);
+        assert_eq!(p1.offset, 2);
+        assert_eq!(p1.message_count, 2);
+        assert_eq!(projector.next_offset(), 4);
+        assert!(projector.approx_bytes() > bytes_after_p0);
+
+        let p2 = projector.apply_page(&all_raw[4..], 4, false);
+        assert!(p2.cumulative);
+        assert!(!p2.unchanged);
+        assert_eq!(p2.offset, 4);
+        assert_eq!(p2.message_count, 3);
+        assert_eq!(projector.next_offset(), 7);
+
+        assert_eq!(p2.items, expected.items);
+        assert_eq!(p2.model, expected.model);
+        assert_eq!(p2.subagent_type, expected.subagent_type);
+        assert_eq!(p2.status, expected.status);
+
+        let unchanged = projector.unchanged_response(7, false);
+        assert!(unchanged.cumulative);
+        assert!(unchanged.unchanged);
+        assert_eq!(unchanged.offset, 7);
+        assert_eq!(unchanged.message_count, 0);
+        assert!(unchanged.items.is_empty());
+        assert_eq!(unchanged.model, expected.model);
+        assert_eq!(unchanged.subagent_type, expected.subagent_type);
+        assert_eq!(unchanged.status, expected.status);
     }
 }

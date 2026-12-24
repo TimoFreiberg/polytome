@@ -433,4 +433,66 @@ describe("R79 #4: subagent history paging and cross-page turn merging", () => {
     expect(turn.activity_groups[0]?.in_progress).toBe(false);
     expect(turn.final_answer_markdown).toBe("Final answer");
   });
+
+  it("preserves existing items intact when backend returns unchanged=true with empty items on an empty poll", async () => {
+    const initialItems: TranscriptItem[] = [
+      makeTurn({
+        turn_id: "t1",
+        prompt_id: "p1",
+        pre_answer_prose: ["Working…"],
+        final_answer_markdown: "Done",
+      }),
+    ];
+
+    const emptyPoll = await fetchSubagentHistoryPages(
+      async (offset) => ({
+        handle: "sub-unchanged",
+        status: "running",
+        offset,
+        message_count: 0,
+        truncated: false,
+        cumulative: true,
+        unchanged: true,
+        items: [],
+      }),
+      {
+        initialItems,
+        startOffset: 6,
+      },
+    );
+
+    expect(emptyPoll.items).toEqual(initialItems);
+    expect(emptyPoll.nextOffset).toBe(6);
+    expect(emptyPoll.truncated).toBe(false);
+    expect(emptyPoll.nonAdvancing).toBe(false);
+    expect(emptyPoll.pagesFetched).toBe(1);
+
+    // Subsequent poll with new messages (unchanged=false) replaces cumulative items normally.
+    const updatedPoll = await fetchSubagentHistoryPages(
+      async (offset) => ({
+        handle: "sub-unchanged",
+        status: "completed",
+        offset,
+        message_count: 2,
+        truncated: false,
+        cumulative: true,
+        unchanged: false,
+        items: [
+          ...initialItems,
+          makeTurn({
+            turn_id: "t2",
+            prompt_id: "p2",
+            final_answer_markdown: "Follow-up complete",
+          }),
+        ],
+      }),
+      {
+        initialItems: emptyPoll.items,
+        startOffset: emptyPoll.nextOffset,
+      },
+    );
+
+    expect(updatedPoll.items).toHaveLength(2);
+    expect(updatedPoll.nextOffset).toBe(8);
+  });
 });

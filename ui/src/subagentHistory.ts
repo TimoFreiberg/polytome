@@ -242,9 +242,11 @@ export async function fetchSubagentHistoryPages(
   while (pagesFetched < maxPages) {
     const res = await fetchPage(offset);
     pagesFetched += 1;
-    items = res.cumulative
-      ? [...res.items]
-      : mergeSubagentTranscriptItems(items, res.items);
+    if (!res.unchanged) {
+      items = res.cumulative
+        ? [...res.items]
+        : mergeSubagentTranscriptItems(items, res.items);
+    }
     const pageCount =
       typeof res.message_count === "number" &&
       Number.isFinite(res.message_count) &&

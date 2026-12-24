@@ -2590,6 +2590,8 @@ pub struct SubagentHistoryResponse {
     pub message_count: u64,
     #[serde(default)]
     pub cumulative: bool,
+    #[serde(default)]
+    pub unchanged: bool,
     pub handle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
