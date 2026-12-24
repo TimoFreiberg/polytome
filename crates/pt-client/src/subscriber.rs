@@ -8,13 +8,12 @@ use pt_bridge::{
     BridgeEvent, EvidenceEntry, SessionReloadStatus, SessionSummary, SessionViewSnapshot,
     SnapshotReplaceReason, UnknownWireDiagnostic,
 };
-use pt_wire::{
-    DaemonEventEnvelope, PublicHistoryBodyV1, PublicHistoryPageV1, SyncRecordKindV1, SyncRecordV1,
-};
+use pt_wire::{DaemonEventEnvelope, PublicHistoryBodyV1, SyncRecordKindV1, SyncRecordV1};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::client::{DaemonClient, Fetched};
+use crate::activity::SessionActivityMachine;
+use crate::client::{fetch_history_tail, DaemonClient, Fetched};
 use crate::error::ClientError;
 use crate::reducer::{
     parse_diff_preview_value, BaselineHistoryTruncation, BaselineInput, ProjectedToolResultMeta,
@@ -114,6 +113,18 @@ impl SessionSubscriber {
 
     pub fn summary(&self) -> SessionSummary {
         self.lock_reducer().summary()
+    }
+
+    pub fn activity_machine(&self) -> SessionActivityMachine {
+        self.lock_reducer().activity_machine().clone()
+    }
+
+    pub fn set_unread(&self, unread: bool) {
+        self.lock_reducer().set_unread(unread);
+    }
+
+    pub fn clear_notifications(&self) {
+        self.lock_reducer().clear_notifications();
     }
 
     pub fn cursor(&self) -> String {
@@ -442,33 +453,14 @@ impl SessionSubscriber {
 
     pub async fn fetch_history_delta(&self) -> Result<Vec<BridgeEvent>, ClientError> {
         let offset = self.known_history_count() as u64;
-        let mut staged_pages: Vec<Fetched<PublicHistoryPageV1>> = Vec::new();
-        let mut next_token: Option<String> = None;
-        for page_index in 0..100 {
-            let page_result: Result<Fetched<PublicHistoryPageV1>, ClientError> = if page_index == 0 {
-                self.client
-                    .get_history(Some("fresh"), Some(offset), Some(500))
-                    .await
-            } else {
-                let token = next_token.clone().unwrap_or_else(|| "fresh".to_string());
-                self.client
-                    .get_history(Some(token.as_str()), None, Some(500))
-                    .await
-            };
-            let page = match page_result {
-                Ok(page) => page,
-                Err(error) => {
-                    self.lock_reducer().note_history_delta_error(&error);
-                    return Err(error);
-                }
-            };
-            let next = page.value.next_page.clone();
-            staged_pages.push(page);
-            match next {
-                Some(token) => next_token = Some(token),
-                None => break,
+        let tail = match fetch_history_tail(&self.client, Some(offset), 500, 100).await {
+            Ok(tail) => tail,
+            Err(error) => {
+                self.lock_reducer().note_history_delta_error(&error);
+                return Err(error);
             }
-        }
+        };
+        let staged_pages = tail.pages;
 
         let has_tool_result = staged_pages.iter().any(|page| {
             page.value

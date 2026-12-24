@@ -1,5 +1,6 @@
 //! Polytoken daemon client and deterministic session projection (`pt-client`).
 
+pub mod activity;
 pub mod client;
 pub mod error;
 pub mod evidence;
@@ -9,9 +10,13 @@ pub mod sse;
 pub mod subscriber;
 pub mod token;
 
+pub use activity::{
+    apply_activity_transition, classify_turn_outcome, summarize_systemic_failure,
+    ActivityTransition, SessionActivityMachine, TurnOutcomeClass,
+};
 pub use client::{
-    DaemonClient, Fetched, PluginHttpResponse, DEFAULT_REQUEST_TIMEOUT,
-    DEFAULT_STREAM_CONNECT_TIMEOUT,
+    fetch_history_tail, DaemonClient, Fetched, HistoryTail, PluginHttpResponse,
+    DEFAULT_REQUEST_TIMEOUT, DEFAULT_STREAM_CONNECT_TIMEOUT,
 };
 pub use error::ClientError;
 pub use evidence::{merge_reopened_evidence, truncate_evidence_for_turns};

@@ -1,0 +1,607 @@
+//! Unified, turn-identity-keyed session activity state machine (`SessionActivityMachine`).
+//!
+//! Shared by both the subscribed path (`SessionReducer`) and the background poller (`pt-core`)
+//! so turn lifecycle, unread state, and typed error domains follow identical transition rules.
+
+use std::collections::{HashMap, HashSet};
+
+use pt_bridge::{
+    SessionActivitySummary, SessionErrorDomain, SessionErrorDomains, WaitingInterrogativeSummary,
+};
+use serde_json::Value;
+
+/// Normalized terminal outcome class for a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOutcomeClass {
+    Completed,
+    Cancelled,
+    Failed { message: String },
+}
+
+/// Classify a wire `TurnOutcomeV1.outcome` string (and optional detail) into a `TurnOutcomeClass`.
+pub fn classify_turn_outcome(outcome: &str, detail: Option<&str>) -> TurnOutcomeClass {
+    match outcome.to_ascii_lowercase().as_str() {
+        "completed" | "succeeded" | "success" | "ok" => TurnOutcomeClass::Completed,
+        "cancelled" | "canceled" | "interrupted" | "superseded" => TurnOutcomeClass::Cancelled,
+        _ => {
+            let message = detail
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Turn {outcome}"));
+            TurnOutcomeClass::Failed { message }
+        }
+    }
+}
+
+/// Extract a short human-readable summary from `SessionStateSnapshot.systemic_failure`.
+pub fn summarize_systemic_failure(value: &Value) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let map = value.as_object()?;
+    if map.is_empty() {
+        return None;
+    }
+    if map.contains_key("revision") && !map.contains_key("message") && !map.contains_key("error") {
+        return map
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    for key in ["reason", "message", "summary", "error", "kind"] {
+        if let Some(s) = map.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Input events to the unified session activity state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivityTransition {
+    /// Seed initial state from a full baseline snapshot (or initial background poll).
+    /// Historical turns are recorded as already finalized so replaying them never marks unread.
+    /// `notification_count` is intentionally excluded and never affects unread state.
+    SeedBaseline {
+        finalized_turn_ids: Vec<String>,
+        active_turn_id: Option<String>,
+        anonymous_turn_in_flight: bool,
+        systemic_error: Option<String>,
+    },
+    /// A new turn started with the given `turn_id` / `prompt_id`.
+    /// Retires previous turn's error and unread state; sets active in-flight turn.
+    TurnStarted { turn_id: String },
+    /// An in-flight turn was observed without an identifiable `turn_id` / `prompt_id`.
+    AnonymousTurnStarted,
+    /// A turn reached a confirmed terminal outcome (completed, cancelled, or failed).
+    /// Keyed by `turn_id`: older or duplicate outcomes are ignored.
+    TurnOutcome {
+        turn_id: String,
+        outcome: TurnOutcomeClass,
+    },
+    /// The active turn disappeared from live/polled state before its terminal outcome was visible.
+    /// Keeps the turn pending without inferring success so the caller retries without advancing
+    /// the history cursor.
+    TurnDisappearedWithoutOutcome,
+    /// Set or clear an error in a specific typed error domain.
+    /// Never uses string-prefix matching and never clobbers another domain's error.
+    SetDomainError {
+        domain: SessionErrorDomain,
+        message: Option<String>,
+    },
+    /// Explicit operator action to mark/unmark unread state (`set_session_unread`).
+    SetUnread { unread: bool },
+    /// Explicit operator action to clear notifications / acknowledge current error
+    /// (`clear_session_notifications`).
+    ClearNotifications,
+}
+
+/// Unified session activity state machine keyed by turn identity.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionActivityMachine {
+    active_turn_id: Option<String>,
+    anonymous_turn_in_flight: bool,
+    pending_outcome_turn_id: Option<String>,
+    pending_outcome_anonymous: bool,
+    next_turn_seq: u64,
+    turn_order: HashMap<String, u64>,
+    latest_turn_seq: Option<u64>,
+    finalized_turns: HashSet<String>,
+    unread_completion: bool,
+    unread_error: bool,
+    acknowledged_error: Option<String>,
+    errors: SessionErrorDomains,
+}
+
+impl SessionActivityMachine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn apply(&mut self, transition: ActivityTransition) -> bool {
+        apply_activity_transition(self, transition)
+    }
+
+    /// True when a turn is actively in-flight OR awaiting outcome confirmation.
+    /// Remains true even when an error is present in any error domain.
+    pub fn turn_in_flight(&self) -> bool {
+        self.active_turn_id.is_some()
+            || self.anonymous_turn_in_flight
+            || self.pending_outcome_turn_id.is_some()
+            || self.pending_outcome_anonymous
+    }
+
+    pub fn active_turn_id(&self) -> Option<&str> {
+        self.active_turn_id.as_deref()
+    }
+
+    pub fn pending_outcome_turn_id(&self) -> Option<&str> {
+        self.pending_outcome_turn_id.as_deref()
+    }
+
+    /// True when an active turn disappeared before its outcome was visible.
+    /// Pollers must retry fetching history without advancing their history cursor while true.
+    pub fn is_outcome_pending(&self) -> bool {
+        self.pending_outcome_turn_id.is_some() || self.pending_outcome_anonymous
+    }
+
+    pub fn unread_completion(&self) -> bool {
+        !self.turn_in_flight() && self.unread_completion
+    }
+
+    pub fn unread_error(&self) -> bool {
+        !self.turn_in_flight() && self.unread_error && self.errors.primary_error().is_some()
+    }
+
+    pub fn discreet_error(&self) -> Option<String> {
+        self.errors.primary_error()
+    }
+
+    pub fn error_domains(&self) -> &SessionErrorDomains {
+        &self.errors
+    }
+
+    pub fn acknowledged_error(&self) -> Option<&str> {
+        self.acknowledged_error.as_deref()
+    }
+
+    /// Project the machine's current state into the backward-compatible bridge DTO.
+    pub fn summary(
+        &self,
+        active_job_count: u32,
+        active_service_count: u32,
+        waiting_interrogative: Option<WaitingInterrogativeSummary>,
+    ) -> SessionActivitySummary {
+        let turn_in_flight = self.turn_in_flight();
+        let discreet_error = self.errors.primary_error();
+        SessionActivitySummary {
+            turn_in_flight,
+            active_job_count,
+            active_service_count,
+            waiting_interrogative,
+            unread_completion: !turn_in_flight && self.unread_completion,
+            unread_error: !turn_in_flight && self.unread_error && discreet_error.is_some(),
+            discreet_error,
+            error_domains: self.errors.clone(),
+        }
+    }
+
+    fn register_turn(&mut self, turn_id: &str) -> u64 {
+        if let Some(&seq) = self.turn_order.get(turn_id) {
+            self.latest_turn_seq = Some(self.latest_turn_seq.map_or(seq, |prev| prev.max(seq)));
+            return seq;
+        }
+        let seq = self.next_turn_seq;
+        self.next_turn_seq = self.next_turn_seq.saturating_add(1);
+        self.turn_order.insert(turn_id.to_string(), seq);
+        self.latest_turn_seq = Some(self.latest_turn_seq.map_or(seq, |prev| prev.max(seq)));
+        seq
+    }
+
+    fn is_strictly_older_turn(&self, turn_id: &str) -> bool {
+        match (self.turn_order.get(turn_id), self.latest_turn_seq) {
+            (Some(&seq), Some(latest)) => seq < latest,
+            _ => false,
+        }
+    }
+
+    fn reconcile_unread_error_after_domain_change(&mut self, prev_primary: Option<&str>) {
+        let next_primary = self.errors.primary_error();
+        let Some(next) = next_primary else {
+            self.unread_error = false;
+            self.acknowledged_error = None;
+            return;
+        };
+        if self.turn_in_flight() {
+            return;
+        }
+        if self.acknowledged_error.as_deref() == Some(next.as_str()) {
+            self.unread_error = false;
+            return;
+        }
+        if prev_primary != Some(next.as_str()) {
+            self.unread_error = true;
+        }
+    }
+}
+
+/// Apply one transition to `SessionActivityMachine`. Returns `true` if observable activity state
+/// changed.
+pub fn apply_activity_transition(
+    machine: &mut SessionActivityMachine,
+    transition: ActivityTransition,
+) -> bool {
+    let before = machine.clone();
+
+    match transition {
+        ActivityTransition::SeedBaseline {
+            finalized_turn_ids,
+            active_turn_id,
+            anonymous_turn_in_flight,
+            systemic_error,
+        } => {
+            machine.active_turn_id = None;
+            machine.anonymous_turn_in_flight = false;
+            machine.pending_outcome_turn_id = None;
+            machine.pending_outcome_anonymous = false;
+            machine.errors.turn = None;
+            machine.errors.history = None;
+            machine.errors.jobs = None;
+            machine.errors.resync = None;
+            machine.errors.systemic = None;
+
+            for id in finalized_turn_ids {
+                if !id.is_empty() {
+                    machine.register_turn(&id);
+                    machine.finalized_turns.insert(id);
+                }
+            }
+
+            if let Some(turn_id) = active_turn_id.filter(|id| !id.is_empty()) {
+                machine.register_turn(&turn_id);
+                machine.finalized_turns.remove(&turn_id);
+                machine.active_turn_id = Some(turn_id);
+                machine.unread_completion = false;
+                machine.unread_error = false;
+                machine.acknowledged_error = None;
+            } else if anonymous_turn_in_flight {
+                machine.anonymous_turn_in_flight = true;
+                machine.unread_completion = false;
+                machine.unread_error = false;
+                machine.acknowledged_error = None;
+            }
+
+            let prev_primary = before.errors.primary_error();
+            machine
+                .errors
+                .set(SessionErrorDomain::Systemic, systemic_error);
+            machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
+        }
+
+        ActivityTransition::TurnStarted { turn_id } => {
+            if turn_id.is_empty() {
+                return false;
+            }
+            if machine.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+                machine.pending_outcome_turn_id = None;
+                machine.pending_outcome_anonymous = false;
+                machine.anonymous_turn_in_flight = false;
+                return *machine != before;
+            }
+            if machine.finalized_turns.contains(&turn_id)
+                || machine.is_strictly_older_turn(&turn_id)
+            {
+                return false;
+            }
+            machine.register_turn(&turn_id);
+            machine.active_turn_id = Some(turn_id);
+            machine.anonymous_turn_in_flight = false;
+            machine.pending_outcome_turn_id = None;
+            machine.pending_outcome_anonymous = false;
+            // New turn retires ONLY the previous turn's error and unread state;
+            // non-turn error domains (history, jobs, resync, systemic) are preserved.
+            machine.errors.clear(SessionErrorDomain::Turn);
+            machine.unread_completion = false;
+            machine.unread_error = false;
+            machine.acknowledged_error = None;
+        }
+
+        ActivityTransition::AnonymousTurnStarted => {
+            if machine.active_turn_id.is_some() || machine.anonymous_turn_in_flight {
+                machine.pending_outcome_anonymous = false;
+                return *machine != before;
+            }
+            machine.anonymous_turn_in_flight = true;
+            machine.pending_outcome_turn_id = None;
+            machine.pending_outcome_anonymous = false;
+            machine.errors.clear(SessionErrorDomain::Turn);
+            machine.unread_completion = false;
+            machine.unread_error = false;
+            machine.acknowledged_error = None;
+        }
+
+        ActivityTransition::TurnOutcome { turn_id, outcome } => {
+            if turn_id.is_empty() {
+                return false;
+            }
+            // Ignore duplicate outcomes for already-finalized turns.
+            if machine.finalized_turns.contains(&turn_id) {
+                return false;
+            }
+            // Ignore outcomes for strictly older turns.
+            if machine.is_strictly_older_turn(&turn_id) {
+                machine.finalized_turns.insert(turn_id);
+                return false;
+            }
+            // If a different turn is currently active, ignore outcomes for other turns.
+            if machine
+                .active_turn_id
+                .as_deref()
+                .is_some_and(|active| active != turn_id.as_str())
+            {
+                machine.finalized_turns.insert(turn_id);
+                return false;
+            }
+
+            machine.register_turn(&turn_id);
+            machine.finalized_turns.insert(turn_id.clone());
+            if machine.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+                machine.active_turn_id = None;
+            }
+            if machine.pending_outcome_turn_id.as_deref() == Some(turn_id.as_str()) {
+                machine.pending_outcome_turn_id = None;
+            }
+            machine.anonymous_turn_in_flight = false;
+            machine.pending_outcome_anonymous = false;
+
+            match outcome {
+                TurnOutcomeClass::Completed => {
+                    machine.errors.clear(SessionErrorDomain::Turn);
+                    machine.unread_completion = true;
+                    if machine.errors.primary_error().is_none() {
+                        machine.unread_error = false;
+                        machine.acknowledged_error = None;
+                    }
+                }
+                TurnOutcomeClass::Cancelled => {
+                    // Cancellation clears turn error without signalling completion.
+                    machine.errors.clear(SessionErrorDomain::Turn);
+                    machine.unread_completion = false;
+                    if machine.errors.primary_error().is_none() {
+                        machine.unread_error = false;
+                        machine.acknowledged_error = None;
+                    }
+                }
+                TurnOutcomeClass::Failed { message } => {
+                    let msg = if message.trim().is_empty() {
+                        "Turn failed".to_string()
+                    } else {
+                        message
+                    };
+                    machine.errors.set(SessionErrorDomain::Turn, Some(msg));
+                    machine.unread_completion = false;
+                    machine.unread_error = true;
+                    machine.acknowledged_error = None;
+                }
+            }
+        }
+
+        ActivityTransition::TurnDisappearedWithoutOutcome => {
+            if let Some(active_id) = machine.active_turn_id.clone() {
+                if !machine.finalized_turns.contains(&active_id) {
+                    machine.pending_outcome_turn_id = Some(active_id);
+                }
+            } else if machine.anonymous_turn_in_flight {
+                machine.pending_outcome_anonymous = true;
+            }
+        }
+
+        ActivityTransition::SetDomainError { domain, message } => {
+            let prev_primary = machine.errors.primary_error();
+            machine.errors.set(domain, message);
+            machine.reconcile_unread_error_after_domain_change(prev_primary.as_deref());
+        }
+
+        ActivityTransition::SetUnread { unread } => {
+            machine.unread_completion = unread;
+            if !unread {
+                machine.unread_error = false;
+                machine.acknowledged_error = machine.errors.primary_error();
+            }
+        }
+
+        ActivityTransition::ClearNotifications => {
+            machine.unread_error = false;
+            machine.acknowledged_error = machine.errors.primary_error();
+        }
+    }
+
+    *machine != before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_turn_retires_previous_turn_error_and_unread_without_clobbering_other_domains() {
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t1".into(),
+        });
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Failed {
+                message: "Tool boom".into(),
+            },
+        });
+        m.apply(ActivityTransition::SetDomainError {
+            domain: SessionErrorDomain::Jobs,
+            message: Some("jobs refresh failed: timeout".into()),
+        });
+        assert!(m.unread_error());
+        assert_eq!(m.error_domains().turn.as_deref(), Some("Tool boom"));
+        assert_eq!(
+            m.error_domains().jobs.as_deref(),
+            Some("jobs refresh failed: timeout")
+        );
+
+        // Starting a new turn retires turn error + unread state, keeps jobs error and working status.
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t2".into(),
+        });
+        let s = m.summary(0, 0, None);
+        assert!(s.turn_in_flight);
+        assert!(!s.unread_completion);
+        assert!(!s.unread_error);
+        assert_eq!(s.error_domains.turn, None);
+        assert_eq!(
+            s.error_domains.jobs.as_deref(),
+            Some("jobs refresh failed: timeout")
+        );
+        assert_eq!(
+            s.discreet_error.as_deref(),
+            Some("jobs refresh failed: timeout")
+        );
+    }
+
+    #[test]
+    fn confirmed_completion_marks_unread_once_and_duplicate_or_older_outcomes_ignored() {
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t1".into(),
+        });
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        });
+        assert!(m.unread_completion());
+        assert!(!m.turn_in_flight());
+
+        // Operator clears unread; duplicate completion for t1 must NOT re-mark unread.
+        m.apply(ActivityTransition::SetUnread { unread: false });
+        assert!(!m.unread_completion());
+        assert!(!m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        }));
+        assert!(!m.unread_completion());
+
+        // Start t2; late outcome for older t1 (or unknown t0) must be ignored.
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t2".into(),
+        });
+        assert!(!m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t0".into(),
+            outcome: TurnOutcomeClass::Failed {
+                message: "stale failure".into(),
+            },
+        }));
+        assert!(m.turn_in_flight());
+        assert_eq!(m.error_domains().turn, None);
+    }
+
+    #[test]
+    fn cancellation_clears_turn_error_without_marking_unread_completion() {
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t1".into(),
+        });
+        m.apply(ActivityTransition::SetDomainError {
+            domain: SessionErrorDomain::Turn,
+            message: Some("transient model error".into()),
+        });
+        assert!(m.turn_in_flight());
+        assert_eq!(
+            m.discreet_error().as_deref(),
+            Some("transient model error")
+        );
+
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Cancelled,
+        });
+        let s = m.summary(0, 0, None);
+        assert!(!s.turn_in_flight);
+        assert!(!s.unread_completion);
+        assert!(!s.unread_error);
+        assert_eq!(s.discreet_error, None);
+        assert_eq!(s.error_domains.turn, None);
+    }
+
+    #[test]
+    fn missing_outcome_keeps_turn_pending_without_inferring_success() {
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t1".into(),
+        });
+        m.apply(ActivityTransition::TurnDisappearedWithoutOutcome);
+
+        assert!(m.is_outcome_pending());
+        assert_eq!(m.pending_outcome_turn_id(), Some("t1"));
+        assert!(m.turn_in_flight());
+        assert!(!m.unread_completion());
+        assert!(!m.unread_error());
+
+        // When the actual outcome later arrives, it resolves cleanly.
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Completed,
+        });
+        assert!(!m.is_outcome_pending());
+        assert!(!m.turn_in_flight());
+        assert!(m.unread_completion());
+    }
+
+    #[test]
+    fn clearing_jobs_or_history_error_never_clobbers_turn_error() {
+        let mut m = SessionActivityMachine::new();
+        m.apply(ActivityTransition::TurnStarted {
+            turn_id: "t1".into(),
+        });
+        m.apply(ActivityTransition::TurnOutcome {
+            turn_id: "t1".into(),
+            outcome: TurnOutcomeClass::Failed {
+                message: "jobs refresh failed: lookalike turn error".into(),
+            },
+        });
+        m.apply(ActivityTransition::SetDomainError {
+            domain: SessionErrorDomain::Jobs,
+            message: Some("jobs refresh failed: 500".into()),
+        });
+        m.apply(ActivityTransition::SetDomainError {
+            domain: SessionErrorDomain::History,
+            message: Some("history delta fetch failed: 503".into()),
+        });
+
+        // Clearing Jobs and History must NOT touch the Turn error even with matching prefix.
+        m.apply(ActivityTransition::SetDomainError {
+            domain: SessionErrorDomain::Jobs,
+            message: None,
+        });
+        m.apply(ActivityTransition::SetDomainError {
+            domain: SessionErrorDomain::History,
+            message: None,
+        });
+        assert_eq!(
+            m.error_domains().turn.as_deref(),
+            Some("jobs refresh failed: lookalike turn error")
+        );
+        assert_eq!(m.error_domains().jobs, None);
+        assert_eq!(m.error_domains().history, None);
+        assert_eq!(
+            m.discreet_error().as_deref(),
+            Some("jobs refresh failed: lookalike turn error")
+        );
+    }
+}

@@ -35,15 +35,7 @@ fn empty_risk() -> ArchiveRiskSummary {
 }
 
 fn empty_activity() -> SessionActivitySummary {
-    SessionActivitySummary {
-        turn_in_flight: false,
-        active_job_count: 0,
-        active_service_count: 0,
-        waiting_interrogative: None,
-        unread_completion: false,
-        unread_error: false,
-        discreet_error: None,
-    }
+    SessionActivitySummary::default()
 }
 
 /// Manages the active working set and recent archives.

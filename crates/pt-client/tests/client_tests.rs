@@ -3635,3 +3635,38 @@ async fn history_rewritten_with_malformed_jobs_preserves_resync_and_recovers() {
     proxy_task.abort();
     handle.shutdown().await;
 }
+
+
+#[tokio::test]
+async fn fetch_history_tail_paginates_across_multiple_pages_from_offset() {
+    let config = SimConfig::new()
+        .with_seeded_turn("turn 1", ScriptedTurn::new().with_final_prose("ans 1"))
+        .with_seeded_turn("turn 2", ScriptedTurn::new().with_final_prose("ans 2"))
+        .with_seeded_turn("turn 3", ScriptedTurn::new().with_final_prose("ans 3"));
+    let handle = SimDaemon::start(config).await.expect("start sim");
+    let client = DaemonClient::new(
+        handle.base_url(),
+        pt_client::ZeroizingToken::new(handle.token().to_string()),
+    );
+
+    // Fetch full history with page_size=2 to force multiple next_page hops.
+    let full_tail = pt_client::fetch_history_tail(&client, None, 2, 20)
+        .await
+        .expect("fetch full tail");
+    assert!(full_tail.is_complete());
+    assert!(full_tail.pages.len() >= 3);
+    let total = full_tail.item_count() as u64;
+    assert_eq!(full_tail.total_items, Some(total));
+
+    // Fetch from numeric offset=3 with page_size=2 -> returns exact suffix items.
+    let suffix_tail = pt_client::fetch_history_tail(&client, Some(3), 2, 20)
+        .await
+        .expect("fetch suffix tail");
+    assert!(suffix_tail.is_complete());
+    assert_eq!(suffix_tail.item_count() as u64, total - 3);
+    let full_indices: Vec<u64> = full_tail.items().skip(3).map(|i| i.raw_index).collect();
+    let suffix_indices: Vec<u64> = suffix_tail.items().map(|i| i.raw_index).collect();
+    assert_eq!(suffix_indices, full_indices);
+
+    handle.shutdown().await;
+}

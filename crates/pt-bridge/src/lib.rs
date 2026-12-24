@@ -252,7 +252,84 @@ pub struct WaitingInterrogativeSummary {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionErrorDomain {
+    Turn,
+    History,
+    Jobs,
+    Resync,
+    Systemic,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionErrorDomains {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resync: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub systemic: Option<String>,
+}
+
+impl SessionErrorDomains {
+    pub fn is_empty(&self) -> bool {
+        self.turn.is_none()
+            && self.history.is_none()
+            && self.jobs.is_none()
+            && self.resync.is_none()
+            && self.systemic.is_none()
+    }
+
+    pub fn get(&self, domain: SessionErrorDomain) -> Option<&str> {
+        match domain {
+            SessionErrorDomain::Turn => self.turn.as_deref(),
+            SessionErrorDomain::History => self.history.as_deref(),
+            SessionErrorDomain::Jobs => self.jobs.as_deref(),
+            SessionErrorDomain::Resync => self.resync.as_deref(),
+            SessionErrorDomain::Systemic => self.systemic.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, domain: SessionErrorDomain, message: Option<String>) -> bool {
+        let normalized = message.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        let slot = match domain {
+            SessionErrorDomain::Turn => &mut self.turn,
+            SessionErrorDomain::History => &mut self.history,
+            SessionErrorDomain::Jobs => &mut self.jobs,
+            SessionErrorDomain::Resync => &mut self.resync,
+            SessionErrorDomain::Systemic => &mut self.systemic,
+        };
+        if *slot == normalized {
+            return false;
+        }
+        *slot = normalized;
+        true
+    }
+
+    pub fn clear(&mut self, domain: SessionErrorDomain) -> bool {
+        self.set(domain, None)
+    }
+
+    /// Deterministic projection of typed error domains into the legacy `discreet_error` summary.
+    pub fn primary_error(&self) -> Option<String> {
+        self.systemic
+            .clone()
+            .or_else(|| self.turn.clone())
+            .or_else(|| self.resync.clone())
+            .or_else(|| self.history.clone())
+            .or_else(|| self.jobs.clone())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionActivitySummary {
     pub turn_in_flight: bool,
     pub active_job_count: u32,
@@ -262,6 +339,8 @@ pub struct SessionActivitySummary {
     #[serde(default)]
     pub unread_error: bool,
     pub discreet_error: Option<String>,
+    #[serde(default, skip_serializing_if = "SessionErrorDomains::is_empty")]
+    pub error_domains: SessionErrorDomains,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2795,6 +2874,7 @@ mod tests {
                 unread_completion: false,
                 unread_error: false,
                 discreet_error: None,
+                error_domains: SessionErrorDomains::default(),
             },
             warm_cache: WarmCacheStatus::Warm {
                 expires_at_ms: 1_765_709_500_000,

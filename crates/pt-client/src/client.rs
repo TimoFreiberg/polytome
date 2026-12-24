@@ -15,8 +15,8 @@ use pt_bridge::{
 use pt_wire::{
     ClientOperationContextV1, DaemonCatalogV1, GoalStatusResponse, HealthResponse,
     InterrogativeResponse, PluginStatusEntry, PluginsStatusResponse, PromptAccepted,
-    PromptImagePart, PublicHistoryPageV1, SessionStateSnapshot, SessionSyncSnapshotV1,
-    SyncSummaryV1, VersionResponse, WireStrict,
+    PromptImagePart, PublicHistoryItemV1, PublicHistoryPageV1, SessionStateSnapshot,
+    SessionSyncSnapshotV1, SyncSummaryV1, VersionResponse, WireStrict,
 };
 use reqwest::{Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -42,6 +42,81 @@ pub struct PluginHttpResponse {
     pub status: u16,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+}
+
+/// Forward history tail fetched via `checkpoint=fresh` + numeric `offset` and `next_page` tokens.
+#[derive(Debug, Clone)]
+pub struct HistoryTail {
+    /// Fetched pages in chronological forward order.
+    pub pages: Vec<Fetched<PublicHistoryPageV1>>,
+    /// `total_items` reported by the last fetched page, if any.
+    pub total_items: Option<u64>,
+    /// Continuation token remaining when `max_pages` was reached before the end of history.
+    pub next_page: Option<String>,
+}
+
+impl HistoryTail {
+    /// Iterate over all items across all fetched pages in chronological order.
+    pub fn items(&self) -> impl Iterator<Item = &PublicHistoryItemV1> {
+        self.pages.iter().flat_map(|page| page.value.items.iter())
+    }
+
+    /// Number of items across all fetched pages.
+    pub fn item_count(&self) -> usize {
+        self.pages.iter().map(|page| page.value.items.len()).sum()
+    }
+
+    /// True when the entire tail through the current end of history was fetched.
+    pub fn is_complete(&self) -> bool {
+        self.next_page.is_none()
+    }
+}
+
+/// Fetch the forward history tail starting at `offset` using `checkpoint=fresh` on the first
+/// page and following `next_page` continuation tokens up to `max_pages`.
+///
+/// Reused by `SessionSubscriber::fetch_history_delta`, the `pt-core` background poller, and
+/// downstream history-tail consumers.
+pub async fn fetch_history_tail(
+    client: &DaemonClient,
+    offset: Option<u64>,
+    page_size: u64,
+    max_pages: usize,
+) -> Result<HistoryTail, ClientError> {
+    let page_size = page_size.max(1);
+    let max_pages = max_pages.max(1);
+    let mut pages = Vec::new();
+    let mut next_token: Option<String> = None;
+    let mut total_items = None;
+
+    for page_index in 0..max_pages {
+        let page = if page_index == 0 {
+            client
+                .get_history(Some("fresh"), offset, Some(page_size))
+                .await?
+        } else {
+            let token = next_token.as_deref().unwrap_or("fresh");
+            client
+                .get_history(Some(token), None, Some(page_size))
+                .await?
+        };
+        total_items = Some(page.value.total_items);
+        let next = page.value.next_page.clone();
+        pages.push(page);
+        match next {
+            Some(token) => next_token = Some(token),
+            None => {
+                next_token = None;
+                break;
+            }
+        }
+    }
+
+    Ok(HistoryTail {
+        pages,
+        total_items,
+        next_page: next_token,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -770,6 +845,17 @@ impl DaemonClient {
         limit: Option<u64>,
     ) -> Result<Fetched<PublicHistoryPageV1>, ClientError> {
         self.get_history(Some("fresh"), None, limit).await
+    }
+
+    /// Fetch the forward history tail starting at `offset` using `checkpoint=fresh` on the
+    /// first page and following `next_page` continuation tokens up to `max_pages`.
+    pub async fn fetch_history_tail(
+        &self,
+        offset: Option<u64>,
+        page_size: u64,
+        max_pages: usize,
+    ) -> Result<HistoryTail, ClientError> {
+        fetch_history_tail(self, offset, page_size, max_pages).await
     }
 
     /// Fetch the internal projected history snapshot (`GET /history` without `checkpoint`),

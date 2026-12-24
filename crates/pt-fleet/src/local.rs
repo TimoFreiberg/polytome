@@ -216,15 +216,7 @@ pub(crate) fn build_session_summary(
         } else {
             SessionLifecycleState::Stopped
         },
-        activity: SessionActivitySummary {
-            turn_in_flight: false,
-            active_job_count: 0,
-            active_service_count: 0,
-            waiting_interrogative: None,
-            unread_completion: false,
-            unread_error: false,
-            discreet_error: None,
-        },
+        activity: SessionActivitySummary::default(),
         warm_cache: WarmCacheStatus::UnknownOrCold { pause_reason: None },
         archive_risk: ArchiveRiskSummary {
             requires_double_confirm: false,
