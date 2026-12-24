@@ -27,9 +27,14 @@ import type {
   EffectiveToolsBridgeResponse,
   ExportSessionResponse,
   LspStatusBridgeResponse,
+  McpControlResponse,
 } from "./responses";
 import type { Live } from "./live";
-import { mcpStatusTone, shouldShowToolFilterInput } from "./model";
+import {
+  mcpStatusTone,
+  runtimeDiagnosticsKey,
+  shouldShowToolFilterInput,
+} from "./model";
 import { SwitchRow } from "./SwitchRow";
 
 export { hasMcpServerError, mcpStatusTone } from "./model";
@@ -122,6 +127,13 @@ export function SessionInfo(p: {
   const [busy, setBusy] = createSignal<string | null>(null);
   const [err, setErr] = createSignal<string | null>(null);
   const [out, setOut] = createSignal<string | null>(null);
+  const [mcpFeedback, setMcpFeedback] = createSignal<{
+    session: string;
+    server: string;
+    message: string;
+    error: boolean;
+    response?: McpControlResponse;
+  }>();
   const [cbs, setCbs] = createSignal<Record<string, string>>({});
   const [vfsPath, setVfsPath] = createSignal("polytoken://themes");
   const [vfsOut, setVfsOut] = createSignal<string | null>(null);
@@ -129,14 +141,20 @@ export function SessionInfo(p: {
   const [optKey, setOptKey] = createSignal("");
   const [optJson, setOptJson] = createSignal("null");
 
-  const [lspData, setLspData] = createSignal<LspStatusBridgeResponse | null>(
-    null,
-  );
+  const snapshotKey = createMemo(() => runtimeDiagnosticsKey(p.view));
+  function createDiagnostic<T>() {
+    const [result, setResult] = createSignal<{ snapshot: string; data: T }>();
+    const current = () => {
+      const value = result();
+      return value?.snapshot === snapshotKey() ? value.data : null;
+    };
+    return [current, setResult] as const;
+  }
+  const [lspData, setLspData] = createDiagnostic<LspStatusBridgeResponse>();
   const [lspLoading, setLspLoading] = createSignal(false);
   const [lspErr, setLspErr] = createSignal<string | null>(null);
 
-  const [toolsData, setToolsData] =
-    createSignal<EffectiveToolsBridgeResponse | null>(null);
+  const [toolsData, setToolsData] = createDiagnostic<EffectiveToolsBridgeResponse>();
   const [toolsLoading, setToolsLoading] = createSignal(false);
   const [toolsErr, setToolsErr] = createSignal<string | null>(null);
   const [toolFilter, setToolFilter] = createSignal("");
@@ -180,14 +198,9 @@ export function SessionInfo(p: {
   });
 
   async function refreshRuntimeDiagnostics() {
-    if (isDraft()) {
-      setLspData(null);
-      setToolsData(null);
-      setLspErr(null);
-      setToolsErr(null);
-      return;
-    }
+    if (isDraft()) return;
     const seq = ++fetchSeq;
+    const snapshot = snapshotKey();
     const sessionKey = key();
     setLspLoading(true);
     setToolsLoading(true);
@@ -198,10 +211,11 @@ export function SessionInfo(p: {
       .call({ type: "lsp_status", session_key: sessionKey })
       .then((res) => {
         if (disposed || seq !== fetchSeq) return;
-        setLspData(res && typeof res === "object" ? res : null);
+        setLspData(res && typeof res === "object" ? { snapshot, data: res } : undefined);
       })
       .catch((e) => {
         if (disposed || seq !== fetchSeq) return;
+        setLspData(undefined);
         setLspErr(e instanceof Error ? e.message : String(e));
       })
       .finally(() => {
@@ -212,10 +226,11 @@ export function SessionInfo(p: {
       .call({ type: "get_effective_tools", session_key: sessionKey })
       .then((res) => {
         if (disposed || seq !== fetchSeq) return;
-        setToolsData(res && typeof res === "object" ? res : null);
+        setToolsData(res && typeof res === "object" ? { snapshot, data: res } : undefined);
       })
       .catch((e) => {
         if (disposed || seq !== fetchSeq) return;
+        setToolsData(undefined);
         setToolsErr(e instanceof Error ? e.message : String(e));
       })
       .finally(() => {
@@ -226,12 +241,14 @@ export function SessionInfo(p: {
   }
 
   createEffect(() => {
-    const sessionKey = key();
-    void c().catalog_revision;
-    void h().active_facet;
-    void h().active_model;
-    const isActive = p.active ? p.active() : true;
-    if (!isActive || sessionKey.startsWith("new:")) return;
+    if (isDraft() || (p.active && !p.active())) {
+      fetchSeq++;
+      setLspErr(null);
+      setToolsErr(null);
+      setLspLoading(false);
+      setToolsLoading(false);
+      return;
+    }
     void refreshRuntimeDiagnostics();
   });
 
@@ -243,6 +260,21 @@ export function SessionInfo(p: {
     setErr(null);
     setOut(null);
     try {
+      if (req.type === "mcp_control") {
+        setMcpFeedback(undefined);
+        const response = await p.client.call(req);
+        if (disposed) return;
+        setMcpFeedback({
+          session: req.session_key,
+          server: req.server_name,
+          error: false,
+          message: response.state
+            ? `${req.server_name}: ${response.state}`
+            : `${req.server_name} request completed.`,
+          response,
+        });
+        return;
+      }
       const res = await p.client.call(req as never);
       if (disposed) return;
       if (req.type === "export_session") {
@@ -256,7 +288,16 @@ export function SessionInfo(p: {
         setOut(`${id}: ${JSON.stringify(res)}`);
       }
     } catch (e) {
-      if (!disposed) setErr(e instanceof Error ? e.message : String(e));
+      if (disposed) return;
+      const message = e instanceof Error ? e.message : String(e);
+      if (req.type === "mcp_control") {
+        setMcpFeedback({
+          session: req.session_key,
+          server: req.server_name,
+          error: true,
+          message: `${req.server_name}: ${message}`,
+        });
+      } else setErr(message);
     } finally {
       if (!disposed) setBusy(null);
     }
@@ -371,6 +412,12 @@ export function SessionInfo(p: {
         >
           {(s) => {
             const tone = () => mcpStatusTone(s);
+            const feedback = () => {
+              const result = mcpFeedback();
+              return result?.session === key() && result.server === s.name
+                ? result
+                : undefined;
+            };
             return (
               <div
                 class="mcp-item si-mcp-item"
@@ -467,6 +514,20 @@ export function SessionInfo(p: {
                     </button>
                   </div>
                 </Show>
+                <div class="si-mcp-feedback">
+                  <div role="status">{!feedback()?.error && feedback()?.message}</div>
+                  <Show when={feedback()?.error}>
+                    <div role="alert" class="error">{feedback()?.message}</div>
+                  </Show>
+                  <Show when={feedback()?.response}>
+                    {(response) => (
+                      <details open={!!response().authorization_url}>
+                        <summary>Response details</summary>
+                        <pre class="si-code">{JSON.stringify(response(), null, 2)}</pre>
+                      </details>
+                    )}
+                  </Show>
+                </div>
               </div>
             );
           }}

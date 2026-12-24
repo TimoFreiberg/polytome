@@ -31,6 +31,8 @@ async function setupSessionInfoMock(
     "mcp__github__list_issues",
   ];
   let catalogRev = 1;
+  let failDiagnostics = false;
+  let failMcp = false;
   let sendEvent: ((ev: Record<string, unknown>) => void) | null = null;
 
   const makeCatalog = () => ({
@@ -96,6 +98,10 @@ async function setupSessionInfoMock(
       const reply = (data: unknown = { applied: true }) =>
         ws.send(JSON.stringify({ id, res: { ok: true, data } }));
 
+      const fail = (message: string) => {
+        const error = { code: "unavailable", message };
+        ws.send(JSON.stringify({ id, res: { ok: false, error } }));
+      };
       switch (req.type) {
         case "get_bootstrap":
           return reply({
@@ -154,6 +160,7 @@ async function setupSessionInfoMock(
             },
           });
         case "lsp_status":
+          if (failDiagnostics) return fail("LSP unavailable");
           return reply({
             active: [{ name: "rust-analyzer", language: "rust", status: "ready" }],
             installed: [{ name: "typescript-language-server", language: "typescript" }],
@@ -161,6 +168,7 @@ async function setupSessionInfoMock(
             failure_history: [],
           });
         case "get_effective_tools":
+          if (failDiagnostics) return fail("Tools unavailable");
           return reply({
             facet: "execute",
             model: "anthropic/claude-sonnet-4-5",
@@ -169,6 +177,7 @@ async function setupSessionInfoMock(
             },
           });
         case "mcp_control": {
+          if (failMcp) return fail("Server unreachable");
           const name = String(req.server_name ?? "");
           const action = String(req.action ?? "");
           currentMcpServers = currentMcpServers.map((s) => {
@@ -184,7 +193,8 @@ async function setupSessionInfoMock(
             session_key: sessionKey,
             catalog: makeCatalog(),
           });
-          return reply({ applied: true });
+          const server = currentMcpServers.find((s) => s.name === name)!;
+          return reply({ server_name: name, state: server.state, enabled: server.enabled, catalog: makeCatalog() });
         }
         case "read_vfs":
           return reply({ path: req.path, entries: ["default.yaml"] });
@@ -201,6 +211,15 @@ async function setupSessionInfoMock(
 
   return {
     rpcCalls,
+    failRuntimeRefresh: () => {
+      failDiagnostics = true;
+      sendEvent?.({
+        type: "session_header_updated",
+        session_key: sessionKey,
+        header: { ...makeHeader(), active_facet: "plan", active_model: "other" },
+      });
+    },
+    failMcpActions: () => { failMcp = true; },
     updateEffectiveTools: (tools: string[]) => {
       currentTools = tools;
     },
@@ -403,4 +422,52 @@ test.describe("Slim Composer Footer + Session Info Tab (Z3)", () => {
     await expect(toolsSection.locator(".si-tool-chip")).toHaveCount(4);
     await expect(filterInput).toHaveCount(0);
   });
+});
+
+test("failed refresh after switching model and facet hides both previous diagnostics and counts", async ({
+  page,
+}) => {
+  const mock = await setupSessionInfoMock(page);
+  await page.locator("[data-session-title-actions]").click();
+  await page.locator("[data-ctx-session-info]").click();
+  const tools = page.locator('[data-si-section="tools"]');
+  const lsp = page.locator('[data-si-section="lsp"]');
+  await expect(tools).toContainText("read_file");
+  await expect(lsp).toContainText("rust-analyzer");
+  mock.failRuntimeRefresh();
+  await expect(tools).toContainText("Tools unavailable");
+  await expect(lsp).toContainText("LSP unavailable");
+  await expect(tools).not.toContainText("read_file");
+  await expect(lsp).not.toContainText("rust-analyzer");
+  for (const section of [tools, lsp]) {
+    await expect(section.locator(".si-count")).toHaveCount(0);
+  }
+});
+
+test("MCP feedback stays in the server row across catalog updates and announces failures", async ({
+  page,
+}) => {
+  const mock = await setupSessionInfoMock(page, {
+    mcpServers: ["github", "docs"].map((name) => ({
+      name,
+      state: "connected",
+      enabled: true,
+    })),
+  });
+  await page.locator("[data-session-title-actions]").click();
+  await page.locator("[data-ctx-session-info]").click();
+  const github = page.locator('[data-si-mcp-server="github"]');
+  const docs = page.locator('[data-si-mcp-server="docs"]');
+  await github.getByRole("button", { name: "Disable" }).click();
+  await expect(github.getByRole("status")).toContainText("github: disabled");
+  await expect(docs.getByRole("status")).toBeEmpty();
+  await expect(github.locator("pre")).toBeHidden();
+  await github.getByText("Response details").click();
+  await expect(github.locator("pre")).toBeVisible();
+  await expect(github.locator("pre")).toContainText("catalog_revision");
+  mock.failMcpActions();
+  await docs.getByRole("button", { name: "Reconnect" }).click();
+  await expect(docs.getByRole("alert")).toContainText("Server unreachable");
+  await expect(github.getByRole("alert")).toHaveCount(0);
+  await expect(page.locator(".session-info > .si-feedback")).toHaveCount(0);
 });

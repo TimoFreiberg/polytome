@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   hasMcpServerError,
   mcpStatusTone,
+  runtimeDiagnosticsKey,
   shouldShowToolFilterInput,
 } from "./model";
 
@@ -72,5 +73,47 @@ describe("effective-tools filter input visibility", () => {
     expect(shouldShowToolFilterInput(4, "github")).toBe(true);
     expect(shouldShowToolFilterInput(8, " ")).toBe(true);
     expect(shouldShowToolFilterInput(1, "x")).toBe(true);
+  });
+});
+
+describe("runtime diagnostics snapshot identity", () => {
+  const view = {
+    session_key: "local:one",
+    header: { active_model: "provider/model", active_facet: "execute" },
+    catalog: { catalog_revision: "rev-1" },
+  };
+  const key = runtimeDiagnosticsKey(view);
+
+  it.each([
+    ["session", { session_key: "local:two" }],
+    ["draft", { session_key: "new:one" }],
+    ["model", { header: { ...view.header, active_model: "provider/other" } }],
+    ["facet", { header: { ...view.header, active_facet: "plan" } }],
+    ["catalog", { catalog: { catalog_revision: "rev-2" } }],
+  ] as const)("invalidates results on a %s change", (_, patch) => {
+    expect(runtimeDiagnosticsKey({ ...view, ...patch })).not.toBe(key);
+  });
+
+  it("keeps the same identity across unrelated header and catalog updates", () => {
+    const updated = {
+      ...view,
+      header: { ...view.header, title: "Renamed" },
+      catalog: { ...view.catalog, skills: [] },
+    };
+    expect(runtimeDiagnosticsKey(updated)).toBe(key);
+  });
+
+  it("keeps separators in session keys and model names unambiguous", () => {
+    const first = {
+      ...view,
+      session_key: "ssh:host:id",
+      header: { ...view.header, active_model: "model" },
+    };
+    const second = {
+      ...view,
+      session_key: "ssh:host",
+      header: { ...view.header, active_model: "id:model" },
+    };
+    expect(runtimeDiagnosticsKey(first)).not.toBe(runtimeDiagnosticsKey(second));
   });
 });

@@ -28,6 +28,7 @@ async function setupHarness(
   page: Page,
   opts?: {
     sessions?: Array<ReturnType<typeof makeSession>>;
+    onCompact?: (finish: (error?: string) => void) => void;
     initLocalStorage?: Record<string, string>;
   },
 ) {
@@ -135,6 +136,13 @@ async function setupHarness(
           });
         case "subscribe_session":
           return reply(makeSnapshot(String(req.session_key)));
+        case "compact_context":
+          if (!opts?.onCompact) return reply({ applied: true });
+          return opts.onCompact((message) => {
+            if (!message) return reply({ applied: true });
+            const error = { code: "unavailable", message };
+            ws.send(JSON.stringify({ id, res: { ok: false, error } }));
+          });
         case "set_title":
           headerState.title = req.title ?? "";
           return reply({ applied: true });
@@ -259,4 +267,109 @@ test("unbound shortcuts omit trailing () in Controls tooltips and .session-unsno
   const customTooltip = page.locator("[data-pt-tooltip]");
   await expect(customTooltip).toBeVisible({ timeout: 2_000 });
   await expect(customTooltip).toContainText(/unsnooze/i);
+});
+
+test("draft popups announce their state and only allow supported settings", async ({
+  page,
+}) => {
+  const { rpcCalls } = await setupHarness(page);
+  await page.getByRole("button", { name: "New session in polytome" }).click();
+  const facet = page.getByRole("button", { name: "Facet: Project default" });
+  const model = page.getByRole("button", { name: "Model: Project default" });
+  const permissions = page.getByRole("button", {
+    name: "Permission mode: Standard",
+  });
+  const context = page.getByRole("button", { name: "Context window" });
+  for (const trigger of [facet, model, permissions, context]) {
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await expect(trigger).toHaveAttribute("aria-haspopup", "dialog");
+    const id = await trigger.getAttribute("aria-controls");
+    expect(id).toBeTruthy();
+    await trigger.click();
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    const dialog = page.locator('[data-session-popup][role="dialog"]');
+    await expect(dialog).toHaveId(id!);
+    if (trigger === permissions || trigger === context) {
+      await expect(dialog).toBeFocused();
+      await expect(dialog).toHaveAccessibleDescription(
+        /Send the first message/,
+      );
+      await expect(dialog.locator("button:enabled, input:enabled")).toHaveCount(
+        0,
+      );
+      if (trigger === context) {
+        await expect(dialog.getByLabel("Compact instructions")).toBeDisabled();
+        await expect(
+          dialog.getByText("Compact", { exact: true }),
+        ).toBeDisabled();
+      } else {
+        await expect(
+          dialog.getByRole("button", { name: /^Bypass / }).first(),
+        ).toBeDisabled();
+        await page.keyboard.press("Enter");
+        await expect(dialog.locator(".error")).toHaveCount(0);
+      }
+    }
+    await page.keyboard.press("Escape");
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await expect(trigger).toHaveAttribute("aria-controls", id!);
+  }
+  await facet.click();
+  await page
+    .locator('[data-session-popup="facet"] .pop-item')
+    .filter({ hasText: "Plan only" })
+    .click();
+  await expect(page.locator('[data-popup-trigger="facet"]')).toHaveText("plan");
+  await model.click();
+  await expect(page.locator("[data-model-idx]")).toBeEnabled();
+  await page.locator('[data-effort-option="high"]').click();
+  await expect(
+    page.locator('[data-popup-trigger="model"]'),
+  ).toHaveAccessibleName(/claude-4, high/);
+  expect(
+    rpcCalls.filter((r) =>
+      ["set_permission_monitor", "compact_context", "clear_context"].includes(
+        String(r.type),
+      ),
+    ),
+  ).toEqual([]);
+});
+
+test("compact preserves failed submissions and newer edits, then clears on success", async ({
+  page,
+}) => {
+  const pending: Array<(error?: string) => void> = [];
+  const { rpcCalls } = await setupHarness(page, {
+    onCompact: (finish) => pending.push(finish),
+  });
+  const trigger = page.locator('[data-popup-trigger="context"]');
+  const input = page.getByLabel("Compact instructions");
+  const button = page.locator("[data-compact-btn]");
+  const submit = async () => {
+    await button.click();
+    await button.click();
+    await expect.poll(() => pending.length).toBe(1);
+  };
+  await trigger.click();
+  await input.fill("  Keep notes  ");
+  await submit();
+  expect(rpcCalls.find((r) => r.type === "compact_context")?.instructions).toBe(
+    "Keep notes",
+  );
+  pending.shift()!("Compact failed");
+  await expect(
+    page.locator('[data-session-popup="context"] .error'),
+  ).toContainText("Compact failed");
+  await expect(input).toHaveValue("  Keep notes  ");
+  await submit();
+  await input.fill("Newer notes");
+  pending.shift()!();
+  await expect(input).toHaveCount(0);
+  await trigger.click();
+  await expect(input).toHaveValue("Newer notes");
+  await submit();
+  pending.shift()!();
+  await expect(input).toHaveCount(0);
+  await trigger.click();
+  await expect(input).toHaveValue("");
 });

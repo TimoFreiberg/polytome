@@ -9716,6 +9716,13 @@ button.danger-ghost:hover:not(:disabled) {
   gap: 6px;
   padding: 6px 0;
 }
+.si-mcp-feedback {
+  overflow-wrap: anywhere;
+}
+.si-mcp-feedback summary {
+  cursor: pointer;
+  color: var(--dim);
+}
 .si-mcp-item.is-error {
   border-left: 2px solid var(--warning, var(--gold));
   padding-left: 8px;

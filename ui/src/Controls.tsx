@@ -2,6 +2,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  createUniqueId,
   For,
   type JSX,
   onCleanup,
@@ -132,6 +133,7 @@ export function SessionFooter(p: {
   trailing?: JSX.Element;
 }) {
   const key = () => p.view.session_key;
+  const popupId = createUniqueId();
   const isDraft = () => key().startsWith("new:");
   const h = () => p.view.header;
   const c = () => p.view.catalog;
@@ -196,6 +198,7 @@ export function SessionFooter(p: {
   const [activeModelIdx, setActiveModelIdx] = createSignal(0);
   const [kbdIdx, setKbdIdx] = createSignal(0);
   const [goalDraft, setGoalDraft] = createSignal("");
+  let instructionRevision = 0;
   const [instr, setInstr] = createSignal("");
   const [armedCompact, setArmedCompact] = createSignal(false);
   const [armedClear, setArmedClear] = createSignal(false);
@@ -335,6 +338,10 @@ export function SessionFooter(p: {
     if (hasOpenModal()) return;
     const popEl = getActivePopEl();
     if (!popEl) return;
+    if (isDraft() && (next === "permissions" || next === "context")) {
+      popEl.focus();
+      return;
+    }
     if (next === "goal") {
       goalArea?.focus();
       return;
@@ -646,6 +653,7 @@ export function SessionFooter(p: {
     id: string,
     req: BridgeRequest,
     closeOnSuccess = false,
+    onSuccess?: () => void,
   ) => {
     if (off()) return;
     const seqAtStart = popupInstanceSeq;
@@ -654,6 +662,7 @@ export function SessionFooter(p: {
     setErr(null);
     try {
       await p.call(req);
+      onSuccess?.();
       if (popupInstanceSeq !== seqAtStart) return;
       if (closeOnSuccess) {
         openPopup("", true);
@@ -757,9 +766,10 @@ export function SessionFooter(p: {
   };
 
   const onCompactClick = () => {
-    if (off()) return;
+    if (off() || isDraft()) return;
     if (armedCompact()) {
       disarmContext();
+      const submittedRevision = instructionRevision;
       void run(
         "compact",
         {
@@ -768,8 +778,10 @@ export function SessionFooter(p: {
           instructions: instr().trim() || null,
         },
         true,
+        () => {
+          if (instructionRevision === submittedRevision) setInstr("");
+        },
       );
-      setInstr("");
     } else {
       clearTimeout(clearTimer);
       setArmedClear(false);
@@ -779,7 +791,7 @@ export function SessionFooter(p: {
   };
 
   const onClearClick = () => {
-    if (off() || c().context_clear_disabled) return;
+    if (off() || isDraft() || c().context_clear_disabled) return;
     if (armedClear()) {
       disarmContext();
       void run("clear", { type: "clear_context", session_key: key() }, true);
@@ -803,6 +815,7 @@ export function SessionFooter(p: {
           role="dialog"
           aria-label="Switch facet"
           data-session-popup="facet"
+          id={`${popupId}-facet`}
         >
           <div class="pop-head row">
             <span class="fill">Facet</span>
@@ -900,6 +913,7 @@ export function SessionFooter(p: {
             role="dialog"
             aria-label="Switch model"
             data-session-popup="model"
+            id={`${popupId}-model`}
             style={{
               left: `${widePopPos().left}px`,
               bottom: `${widePopPos().bottom}px`,
@@ -1045,18 +1059,27 @@ export function SessionFooter(p: {
           role="dialog"
           aria-label="Permission mode"
           data-session-popup="permissions"
+          id={`${popupId}-permissions`}
+          aria-describedby={isDraft() ? `${popupId}-permissions-note` : undefined}
+          tabIndex={-1}
         >
           <div class="pop-head row">
             <span class="fill">Permission mode</span>
           </div>
+          <Show when={isDraft()}>
+            <div class="muted" id={`${popupId}-permissions-note`}>
+              Send the first message to change permission mode.
+            </div>
+          </Show>
           <For each={PERMISSION_MODES}>
             {(opt) => (
               <button
                 type="button"
                 class="pop-item"
                 classList={{ chosen: h().permission_monitor === opt.id }}
-                disabled={off()}
+                disabled={off() || isDraft()}
                 onClick={() => {
+                  if (isDraft()) return;
                   if (h().permission_monitor === opt.id) {
                     openPopup("", true);
                     return;
@@ -1202,6 +1225,9 @@ export function SessionFooter(p: {
           role="dialog"
           aria-label="Context window"
           data-session-popup="context"
+          id={`${popupId}-context`}
+          aria-describedby={isDraft() ? `${popupId}-context-note` : undefined}
+          tabIndex={-1}
         >
           <div class="pop-head row">
             <span class="fill">Context window</span>
@@ -1259,13 +1285,22 @@ export function SessionFooter(p: {
             )}
           </Show>
           <div class="ctx-actions">
+            <Show when={isDraft()}>
+              <div class="muted" id={`${popupId}-context-note`}>
+                Send the first message to compact or clear context.
+              </div>
+            </Show>
             <input
               ref={compactInputEl}
               type="text"
               aria-label="Compact instructions"
               placeholder="Compact instructions…"
               value={instr()}
-              onInput={(e) => setInstr(e.currentTarget.value)}
+              disabled={isDraft()}
+              onInput={(e) => {
+                instructionRevision++;
+                setInstr(e.currentTarget.value);
+              }}
             />
             <div class="row">
               <button
@@ -1276,7 +1311,7 @@ export function SessionFooter(p: {
                   danger: armedCompact(),
                 }}
                 data-compact-btn
-                disabled={off()}
+                disabled={off() || isDraft()}
                 onClick={onCompactClick}
               >
                 {armedCompact() ? "Confirm compact" : "Compact"}
@@ -1285,7 +1320,7 @@ export function SessionFooter(p: {
                 type="button"
                 class="fill danger"
                 data-clear-context-btn
-                disabled={off() || c().context_clear_disabled}
+                disabled={off() || isDraft() || c().context_clear_disabled}
                 onClick={onClearClick}
               >
                 {armedClear() ? "Confirm clear" : "Clear context"}
@@ -1307,6 +1342,10 @@ export function SessionFooter(p: {
             muted: isDraft() && !h().active_facet,
           }}
           data-popup-trigger="facet"
+          aria-haspopup="dialog"
+          aria-expanded={popup() === "facet"}
+          aria-controls={`${popupId}-facet`}
+          aria-label={`Facet: ${h().active_facet || "Project default"}`}
           title={shortcutTitle("Switch facet", pretty(binding("facetMenu")))}
           onClick={() => togglePopup("facet")}
         >
@@ -1321,6 +1360,10 @@ export function SessionFooter(p: {
             muted: isDraft() && !h().active_model,
           }}
           data-popup-trigger="model"
+          aria-haspopup="dialog"
+          aria-expanded={popup() === "model"}
+          aria-controls={`${popupId}-model`}
+          aria-label={`Model: ${h().active_model || "Project default"}${h().reasoning_effort ? ", " + h().reasoning_effort : ""}`}
           title={shortcutTitle(
             "Switch model & effort",
             pretty(binding("modelMenu")),
@@ -1346,6 +1389,10 @@ export function SessionFooter(p: {
               h().permission_monitor !== "unknown",
           }}
           data-popup-trigger="permissions"
+          aria-haspopup="dialog"
+          aria-expanded={popup() === "permissions"}
+          aria-controls={`${popupId}-permissions`}
+          aria-label={`Permission mode: ${permissionLabel(h().permission_monitor)}`}
           title="Switch permission mode"
           onClick={() => togglePopup("permissions")}
         >
@@ -1382,6 +1429,9 @@ export function SessionFooter(p: {
             error: (usageMetrics()?.pctUsed ?? 0) >= 90,
           }}
           data-popup-trigger="context"
+          aria-haspopup="dialog"
+          aria-expanded={popup() === "context"}
+          aria-controls={`${popupId}-context`}
           title="Context window usage & compaction"
           aria-label={
             usageMetrics()

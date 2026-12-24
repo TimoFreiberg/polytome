@@ -353,6 +353,20 @@ export function formatRelativeTime(
     return "";
   }
 }
+
+export function runtimeDiagnosticsKey(view: {
+  session_key: string;
+  header: Pick<SessionViewSnapshot["header"], "active_model" | "active_facet">;
+  catalog: Pick<SessionViewSnapshot["catalog"], "catalog_revision">;
+}): string {
+  return JSON.stringify([
+    view.session_key,
+    view.header.active_model,
+    view.header.active_facet,
+    view.catalog.catalog_revision,
+  ]);
+}
+
 export function mcpStatusTone(s: {
   enabled: boolean;
   state: string;
