@@ -1292,4 +1292,287 @@ test.describe("R27 quit generation threading, timeout escape path, and separate 
     ).toBeVisible();
     expect(pageErrors).toEqual([]);
   });
+
+  test("opening Edit connection after closing Settings and clicking Cancel preserves an earlier queued SSH host addition", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let releaseSlowPrefWrite: (() => void) | null = null;
+    const configureCalls: Array<{ hosts: Array<{ alias: string }> }> = [];
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [
+              {
+                ...makeSessionSummary("s1", "SSH Form Scope Session"),
+                session_key: "ssh:prod-box:s1",
+                host_id: "ssh:prod-box",
+                remote_host_label: "prod-box",
+                project_name: "atlas",
+                project_path: "/srv/atlas",
+              },
+            ],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [
+              {
+                host_id: "ssh:prod-box",
+                label: "prod-box",
+                is_local: false,
+                connection_state: "connected",
+                last_error: null,
+              },
+            ],
+            client_store: {
+              preferences: {
+                theme_id: "polytome-dark",
+                ssh_hosts: [{ alias: "prod-box" }],
+              },
+              prompt_drafts: {},
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(makeView(req.session_key, "SSH Form Scope Session"));
+        }
+        if (req.type === "save_preferences") {
+          releaseSlowPrefWrite = () => {
+            releaseSlowPrefWrite = null;
+            reply({ applied: true });
+          };
+          return;
+        }
+        if (req.type === "configure_ssh_hosts") {
+          configureCalls.push({ hosts: req.hosts });
+          return reply({
+            hosts: (req.hosts as Array<{ alias: string }>).map((h) => ({
+              host_id: `ssh:${h.alias}`,
+              label: h.alias,
+              is_local: false,
+              connection_state: "connected",
+              last_error: null,
+            })),
+          });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(
+      page.getByText("Transcript answer for SSH Form Scope Session."),
+    ).toBeVisible();
+
+    // 1. Block prefWriteTail with a slow save_preferences write.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-ui-command", {
+          detail: { cmd: "theme", arg: "light" },
+        }),
+      );
+    });
+    await expect.poll(() => releaseSlowPrefWrite !== null).toBe(true);
+
+    // 2. Open Settings -> SSH Hosts, queue an SSH host addition, then close Settings.
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settingsModal = page.getByRole("dialog", { name: "Settings" });
+    await settingsModal.getByRole("tab", { name: "SSH Hosts" }).click();
+    const aliasInput = settingsModal.locator("[data-host-select-form] input");
+    await aliasInput.fill("staging-box");
+    const submitBtn = settingsModal.locator(
+      '[data-host-select-form] button[type="submit"]',
+    );
+    await submitBtn.click();
+    await expect(submitBtn).toHaveText("Connecting…");
+    expect(configureCalls).toHaveLength(0);
+
+    await settingsModal.getByRole("button", { name: "Close" }).click();
+    await expect(settingsModal).toHaveCount(0);
+
+    // 3. Open "Edit connection…" on the remote project and click Cancel in the new form instance.
+    await page
+      .locator('[data-project-host="ssh:prod-box"]')
+      .click({ button: "right" });
+    await page
+      .locator("[data-project-context-menu]")
+      .getByRole("menuitem", { name: "Edit connection…" })
+      .click();
+    await expect(settingsModal).toBeVisible();
+    await expect(aliasInput).toHaveValue("prod-box");
+    await settingsModal.locator("[data-host-cancel-edit]").click();
+    await expect(settingsModal.locator("[data-host-cancel-edit]")).toHaveCount(
+      0,
+    );
+
+    // 4. Release the preceding preference write -> earlier queued addition still dispatches and persists.
+    releaseSlowPrefWrite!();
+    await expect.poll(() => configureCalls.length).toBe(1);
+    expect(configureCalls[0]!.hosts).toEqual([
+      { alias: "prod-box" },
+      { alias: "staging-box" },
+    ]);
+    await expect(
+      settingsModal.locator('[data-host-row="ssh:staging-box"]'),
+    ).toBeVisible();
+    await expect(settingsModal.locator(".host-form-note")).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("returning to the project picker while a queued SSH host removal settles falls back pickerHost to local", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    let releaseSlowPrefWrite: (() => void) | null = null;
+    const configureCalls: Array<{ hosts: Array<{ alias: string }> }> = [];
+
+    await page.routeWebSocket("**/api/bridge*", (ws) => {
+      ws.onMessage((raw) => {
+        const { id, req } = JSON.parse(String(raw));
+        if (!req || typeof req.type !== "string") return;
+        const reply = (data: unknown = { applied: true }) =>
+          ws.send(JSON.stringify({ id, res: { ok: true, data } }));
+
+        if (req.type === "get_bootstrap") {
+          return reply({
+            sessions: [makeSessionSummary("s1", "Picker Fallback Session")],
+            archived_recent: [],
+            slash_commands: [],
+            hosts: [
+              {
+                host_id: "ssh:prod-box",
+                label: "prod-box",
+                is_local: false,
+                connection_state: "connected",
+                last_error: null,
+              },
+            ],
+            client_store: {
+              preferences: {
+                theme_id: "polytome-dark",
+                ssh_hosts: [{ alias: "prod-box" }],
+              },
+              prompt_drafts: {},
+            },
+          });
+        }
+        if (req.type === "subscribe_session") {
+          return reply(makeView(req.session_key, "Picker Fallback Session"));
+        }
+        if (req.type === "list_projects") {
+          return reply({
+            projects: [
+              {
+                host_id: "local",
+                remote_host_label: null,
+                project_path: "/repo/atlas",
+                project_name: "atlas",
+                source: "active",
+                last_used_at_ms: 1_700_000_000_000,
+              },
+              {
+                host_id: "ssh:prod-box",
+                remote_host_label: "prod-box",
+                project_path: "/srv/remote-app",
+                project_name: "remote-app",
+                source: "active",
+                last_used_at_ms: 1_700_000_000_000,
+              },
+            ],
+            roots: ["~/src"],
+          });
+        }
+        if (req.type === "save_preferences") {
+          releaseSlowPrefWrite = () => {
+            releaseSlowPrefWrite = null;
+            reply({ applied: true });
+          };
+          return;
+        }
+        if (req.type === "configure_ssh_hosts") {
+          configureCalls.push({ hosts: req.hosts });
+          return reply({
+            hosts: (req.hosts as Array<{ alias: string }>).map((h) => ({
+              host_id: `ssh:${h.alias}`,
+              label: h.alias,
+              is_local: false,
+              connection_state: "connected",
+              last_error: null,
+            })),
+          });
+        }
+        return reply();
+      });
+    });
+
+    await page.goto("/?pt_token=test");
+    await expect(
+      page.getByText("Transcript answer for Picker Fallback Session."),
+    ).toBeVisible();
+
+    // 1. Open project picker and select the remote SSH host.
+    await page.getByRole("button", { name: "Add project" }).click();
+    const pickerDialog = page.getByRole("dialog", { name: "Open project" });
+    await expect(pickerDialog).toBeVisible();
+    await pickerDialog.locator("[data-host-select]").click();
+    await page.getByRole("option", { name: "SSH · prod-box" }).click();
+    await expect(pickerDialog.locator("[data-host-select]")).toContainText(
+      "SSH · prod-box",
+    );
+    await expect(
+      pickerDialog.locator('[data-project-option="ssh:prod-box:/srv/remote-app"]'),
+    ).toBeVisible();
+
+    // 2. Block prefWriteTail with a slow save_preferences write.
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new CustomEvent("pt-ui-command", {
+          detail: { cmd: "theme", arg: "light" },
+        }),
+      );
+    });
+    await expect.poll(() => releaseSlowPrefWrite !== null).toBe(true);
+
+    // 3. Navigate from picker to Manage SSH hosts…, confirm removal of prod-box (queued), then return to picker.
+    await pickerDialog.locator("[data-host-select]").click();
+    await page.getByRole("option", { name: "Manage SSH hosts…" }).click();
+    const settingsModal = page.getByRole("dialog", { name: "Settings" });
+    await expect(settingsModal.locator("[data-ssh-hosts-pane]")).toBeVisible();
+    await settingsModal.locator('[data-host-remove="prod-box"]').click();
+    await settingsModal
+      .locator('[data-host-confirm-remove="prod-box"]')
+      .click();
+    expect(configureCalls).toHaveLength(0);
+
+    await settingsModal.locator(".host-back-btn").click();
+    await expect(pickerDialog).toBeVisible();
+    await expect(pickerDialog.locator("[data-host-select]")).toContainText(
+      "SSH · prod-box",
+    );
+
+    // 4. Release the preceding preference write -> removal settles and pickerHost falls back to "local".
+    releaseSlowPrefWrite!();
+    await expect.poll(() => configureCalls.length).toBe(1);
+    expect(configureCalls[0]!.hosts).toEqual([]);
+    await expect(pickerDialog.locator("[data-host-select]")).toContainText(
+      "This Mac",
+    );
+    await expect(
+      pickerDialog.locator('[data-project-option="local:/repo/atlas"]'),
+    ).toBeVisible();
+    await expect(
+      pickerDialog.locator('[data-project-option="ssh:prod-box:/srv/remote-app"]'),
+    ).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
 });

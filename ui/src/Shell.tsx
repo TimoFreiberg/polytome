@@ -6,6 +6,7 @@ import {
   Show,
   onCleanup,
   onMount,
+  untrack,
   type JSX,
 } from "solid-js";
 import { Portal } from "solid-js/web";
@@ -1412,19 +1413,26 @@ export function Shell(p: {
       .join(" · ");
   }
   let nextSshWriteId = 0;
-  let activeSshWriteId: number | undefined;
-  let failedSshWriteId: number | undefined;
+  let sshFormInstanceId = 0;
+  let activeSshWrite: { id: number; formInstanceId: number } | undefined;
+  let failedSshWrite: { id: number; formInstanceId: number } | undefined;
   function cancelSshHostSave() {
-    const writeId = activeSshWriteId ?? failedSshWriteId;
-    activeSshWriteId = undefined;
-    failedSshWriteId = undefined;
-    if (writeId === undefined) return;
-    c.cancelPrefWrite?.("ssh_hosts", writeId);
+    const write =
+      activeSshWrite?.formInstanceId === sshFormInstanceId
+        ? activeSshWrite
+        : failedSshWrite?.formInstanceId === sshFormInstanceId
+          ? failedSshWrite
+          : undefined;
+    if (!write) return;
+    if (activeSshWrite?.id === write.id) activeSshWrite = undefined;
+    if (failedSshWrite?.id === write.id) failedSshWrite = undefined;
+    c.cancelPrefWrite?.("ssh_hosts", write.id);
   }
   function clearSshHostForm() {
-    if (failedSshWriteId !== undefined) {
-      c.cancelPrefWrite?.("ssh_hosts", failedSshWriteId);
-      failedSshWriteId = undefined;
+    sshFormInstanceId += 1;
+    if (failedSshWrite !== undefined) {
+      c.cancelPrefWrite?.("ssh_hosts", failedSshWrite.id);
+      failedSshWrite = undefined;
     }
     setHostNote("");
     setArmedRemoveHost(null);
@@ -1488,28 +1496,30 @@ export function Shell(p: {
       return;
     }
     if (savingHosts()) return;
-    if (failedSshWriteId !== undefined) {
-      c.cancelPrefWrite?.("ssh_hosts", failedSshWriteId);
-      failedSshWriteId = undefined;
+    if (failedSshWrite !== undefined) {
+      c.cancelPrefWrite?.("ssh_hosts", failedSshWrite.id);
+      failedSshWrite = undefined;
     }
     const writeId = ++nextSshWriteId;
-    activeSshWriteId = writeId;
+    const formInstanceId = sshFormInstanceId;
+    activeSshWrite = { id: writeId, formInstanceId };
     setSavingHosts(true);
     setHostNote("");
     try {
       await c.configure(hosts, { writeId });
-      if (activeSshWriteId !== writeId) return false;
-      activeSshWriteId = undefined;
-      if (modal() === "SSH Hosts") {
+      if (activeSshWrite?.id !== writeId) return false;
+      activeSshWrite = undefined;
+      if (modal() === "SSH Hosts" && formInstanceId === sshFormInstanceId) {
         setHostAlias("");
         setHostNote("Saved");
+        return true;
       }
-      return true;
+      return false;
     } catch (e) {
-      if (activeSshWriteId === writeId) {
-        activeSshWriteId = undefined;
-        if (modal() === "SSH Hosts") {
-          failedSshWriteId = writeId;
+      if (activeSshWrite?.id === writeId) {
+        activeSshWrite = undefined;
+        if (modal() === "SSH Hosts" && formInstanceId === sshFormInstanceId) {
+          failedSshWrite = { id: writeId, formInstanceId };
           setHostNote(String(e));
         }
       }
@@ -2183,6 +2193,21 @@ export function Shell(p: {
   const remotePicker = () => pickerHost().startsWith("ssh:");
   const pickerHostError = () =>
     c.hosts?.().find((host) => host.host_id === pickerHost())?.last_error;
+  createEffect(() => {
+    const selected = pickerHost();
+    if (selected === "local") return;
+    if (sshHosts().some((h) => "ssh:" + h.alias === selected)) return;
+    untrack(() => {
+      setPickerHost("local");
+      if (modal() === "Open project") {
+        setModalKbdIdx(0);
+        setRootsOpen(false);
+        if (!query().trim()) {
+          selectCurrentProjectIndex(projectRows());
+        }
+      }
+    });
+  });
   function loadProjectsForPicker() {
     const activeHost = destinationFromSession(current())?.hostId;
     setPickerHost(activeHost && sshHosts().some(h => "ssh:" + h.alias === activeHost)
