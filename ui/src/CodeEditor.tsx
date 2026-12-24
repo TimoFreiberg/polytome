@@ -35,7 +35,7 @@ import {
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, invertedEffects } from "@codemirror/commands";
 import { tags } from "@lezer/highlight";
-import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
+import { registerPaneHandle } from "./paneRouter";
 import {
   getCachedSyntaxLanguage,
   languageKeyForPath,
@@ -684,25 +684,27 @@ export function CodeEditor(props: CodeEditorProps) {
       },
     });
 
-    const onPaneFind = (ev: Event) => {
-      if (disposed || !view || props.hidden || props.visible === false) return;
-      if (!hostEl.isConnected || hostEl.offsetParent === null) return;
-      const paneEl = hostEl.closest("[data-pane]");
-      if (paneEl?.hasAttribute("hidden")) return;
-      if (
-        !matchesPaneFindEvent(ev, {
-          paneEl,
-          rootEl: hostEl,
-          paneIds: [props.paneId, "editor"],
-          sessionKey: props.sessionKey,
-        })
-      ) {
-        return;
-      }
-      if (ev.cancelable) ev.preventDefault();
-      openSearchPanel(view);
-    };
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
+    const disposePaneHandle = registerPaneHandle({
+      paneId: props.paneId ?? "editor",
+      paneKind: "editor",
+      sessionKey: () => props.sessionKey,
+      root: () => hostEl,
+      paneEl: () => hostEl.closest<HTMLElement>("[data-pane]"),
+      isActive: () =>
+        !disposed &&
+        !!view &&
+        !props.hidden &&
+        props.visible !== false &&
+        hostEl.isConnected &&
+        hostEl.offsetParent !== null &&
+        !hostEl.closest("[data-pane]")?.hasAttribute("hidden"),
+      aliases: () => (props.paneId ? [props.paneId, "editor"] : ["editor"]),
+      find: () => {
+        if (!view) return false;
+        openSearchPanel(view);
+        return true;
+      },
+    });
 
     onCleanup(() => {
       disposed = true;
@@ -710,7 +712,7 @@ export function CodeEditor(props: CodeEditorProps) {
         cancelAnimationFrame(parseRaf);
         parseRaf = undefined;
       }
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
+      disposePaneHandle();
       props.onCleanupView?.();
       view?.destroy();
       view = undefined;

@@ -11,7 +11,11 @@ import {
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import { TooltipHost } from "./Tooltip";
-import { dispatchPaneFindEvent } from "./paneFind";
+import {
+  defaultLayoutPane,
+  dispatchRegisteredPaneFind,
+  installPaneFindBridge,
+} from "./paneRouter";
 import { Modal, hasOpenModal } from "./Modal";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { Select, type SelectOption } from "./Select";
@@ -2598,53 +2602,11 @@ export function Shell(p: {
   function isSettingsModalOpen(): boolean {
     return SETTINGS_TABS.some((t) => t.id === modal());
   }
-  let lastInteractedPane: Element | null = null;
-  const onPanePointerDown = (e: PointerEvent) => {
-    if (e.target instanceof Element) {
-      const pane = e.target.closest("[data-pane]");
-      if (pane) lastInteractedPane = pane;
-    }
-  };
-
   function dispatchPaneFind(): boolean {
-    const active = document.activeElement;
-    let targetPane: Element | null = null;
-    if (active instanceof Element) {
-      const candidate = active.closest("[data-pane]");
-      if (candidate && !candidate.hasAttribute("hidden")) {
-        targetPane = candidate;
-      }
-    }
-    if (
-      !targetPane &&
-      lastInteractedPane &&
-      lastInteractedPane.isConnected &&
-      !lastInteractedPane.hasAttribute("hidden")
-    ) {
-      const isRsPane = lastInteractedPane.classList.contains("rs-pane");
-      if (!isRsPane || lastInteractedPane.getAttribute("data-tab-active") === "true") {
-        targetPane = lastInteractedPane;
-      }
-    }
-    if (!targetPane) {
-      const activeRightPane = document.querySelector(
-        '[data-workbench-layout="full"] [data-pane][data-tab-active="true"]:not([hidden])',
-      );
-      targetPane =
-        activeRightPane ??
-        document.querySelector('[data-pane="chat"]:not([hidden])') ??
-        document.querySelector('[data-pane][data-tab-active="true"]:not([hidden])');
-    }
-    if (!targetPane) return false;
-    const paneId = targetPane.getAttribute("data-pane") ?? undefined;
-    const sessionKey = current()?.id;
-    dispatchPaneFindEvent(targetPane, {
-      pane: targetPane,
-      paneId,
-      sessionKey,
-      target: targetPane,
+    return dispatchRegisteredPaneFind({
+      sessionKey: current()?.id,
+      defaultPane: defaultLayoutPane(),
     });
-    return true;
   }
 
   let lastMenuAccJson = "";
@@ -3935,7 +3897,7 @@ export function Shell(p: {
     window.addEventListener("resize", onWindowResize);
     window.addEventListener("focus", onWindowFocusOrVisible);
     document.addEventListener("visibilitychange", onWindowFocusOrVisible);
-    window.addEventListener("pointerdown", onPanePointerDown, true);
+    installPaneFindBridge();
     window.addEventListener("pointerdown", closeMenu);
     window.addEventListener("beforeunload", onBeforeUnload);
     window.addEventListener("contextmenu", onGlobalContextMenu);
@@ -3967,7 +3929,6 @@ export function Shell(p: {
     stopLeftResizeDrag?.();
     window.removeEventListener("keydown", key);
     window.removeEventListener("blur", blur);
-    window.removeEventListener("pointerdown", onPanePointerDown, true);
     window.removeEventListener("pointerdown", closeMenu);
   });
   function renderConnectionBanner() {

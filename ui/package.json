@@ -7,6 +7,7 @@
     "build": "tsc --noEmit && vite build",
     "build:fast": "vite build",
     "test": "playwright test",
+    "test:unit": "vitest run",
     "check": "tsc --noEmit"
   },
   "dependencies": {
@@ -43,9 +44,11 @@
     "@playwright/test": "^1.66.0",
     "@types/babel__core": "^7.20.5",
     "@types/node": "^26.6.12",
+    "jsdom": "^31.3.0",
     "prettier": "^3.10.2",
     "typescript": "^7.0.2",
     "vite": "^8.4.2",
-    "vite-plugin-solid": "^2.11.17"
+    "vite-plugin-solid": "^2.11.17",
+    "vitest": "^5.1.2"
   }
 }

@@ -26,7 +26,7 @@ import type {
 import { isImeEvent } from "./keys";
 import type { Live } from "./live";
 import { local, persist, type Pane } from "./model";
-import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
+import { registerPaneHandle } from "./paneRouter";
 import { closeWorkbenchTabs, normalizeWorkbenchState } from "./RightSidebar";
 import {
   RpcCallError,
@@ -817,24 +817,23 @@ export function TerminalPane(p: {
       setFindIndex(res.resultIndex);
       setFindCount(res.resultCount);
     });
-    const onPaneFind = (ev: Event) => {
-      if (!paneEl.isConnected || paneEl.offsetParent === null) return;
-      const myPane = paneEl.closest("[data-pane]");
-      if (myPane?.hasAttribute("hidden") || paneEl.hasAttribute("hidden")) return;
-      if (
-        !matchesPaneFindEvent(ev, {
-          paneEl: myPane,
-          rootEl: paneEl,
-          paneIds: [p.pane.id, "terminal"],
-          sessionKey,
-        })
-      ) {
-        return;
-      }
-      if (ev.cancelable) ev.preventDefault();
-      openFind();
-    };
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
+    const disposePaneHandle = registerPaneHandle({
+      paneId: p.pane.id,
+      paneKind: "terminal",
+      sessionKey: () => sessionKey,
+      root: () => paneEl,
+      paneEl: () => paneEl.closest<HTMLElement>("[data-pane]"),
+      isActive: () =>
+        paneEl.isConnected &&
+        paneEl.offsetParent !== null &&
+        !paneEl.hasAttribute("hidden") &&
+        !paneEl.closest("[data-pane]")?.hasAttribute("hidden"),
+      aliases: () => [p.pane.id, "terminal"],
+      find: () => {
+        openFind();
+        return true;
+      },
+    });
     const onPaneKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isImeEvent(e)) return;
       const isMac = isMacPlatform();
@@ -861,7 +860,7 @@ export function TerminalPane(p: {
       });
     }
     onCleanup(() => {
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
+      disposePaneHandle();
       paneEl.removeEventListener("keydown", onPaneKeyDown, true);
       unsubSearch();
       delete viewportEl.__ptGetTerminalText;

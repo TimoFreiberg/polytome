@@ -43,11 +43,8 @@ import { RpcCallError } from "./transport";
 import { writeClipboard } from "./model";
 import { hasOpenModal } from "./Modal";
 import { isEditableTarget, isImeEvent, isRecordingShortcut } from "./keys";
-import {
-  PANE_FIND_EVENT,
-  matchesPaneFindEvent,
-  type PaneFindEventDetail,
-} from "./paneFind";
+import { registerInteractionScope } from "./interactionScope";
+import { registerPaneHandle } from "./paneRouter";
 import {
   clearPaneScrollLock,
   usePaneScrollMemory,
@@ -2313,7 +2310,7 @@ export function DiffViewer(p: DocumentProps) {
     if (typeof initialQuery === "string") {
       setFindQuery(initialQuery);
     }
-    requestAnimationFrame(() => {
+    queueMicrotask(() => {
       findInputEl?.focus();
       findInputEl?.select();
     });
@@ -3133,10 +3130,6 @@ export function DiffViewer(p: DocumentProps) {
       const inRoot =
         (active instanceof Node && rootEl.contains(active)) ||
         (ev.target instanceof Node && rootEl.contains(ev.target));
-      const inOptionsMenu =
-        optionsOpen() &&
-        ((active instanceof Node && !!optionsMenuEl?.contains(active)) ||
-          (ev.target instanceof Node && !!optionsMenuEl?.contains(ev.target)));
 
       if (
         findOpen() &&
@@ -3148,47 +3141,67 @@ export function DiffViewer(p: DocumentProps) {
         ev.preventDefault();
         ev.stopPropagation();
         stepFind(ev.shiftKey ? -1 : 1);
-        return;
-      }
-
-      if (ev.key === "Escape") {
-        if (optionsOpen() && (inRoot || inOptionsMenu || isDiffNavScoped())) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          setOptionsOpen(false);
-          optionsBtnEl?.focus();
-          return;
-        }
-        if (findOpen() && (inRoot || isDiffNavScoped())) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          closeFindBar();
-          return;
-        }
       }
     };
     window.addEventListener("keydown", onCaptureKeyDown, true);
 
-    const onPaneFind = (ev: Event) => {
-      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
-      if (!rootEl?.isConnected || rootEl.offsetParent === null) return;
+    const isDiffEscapeContext = (
+      ev: KeyboardEvent,
+      includeOptionsMenu: boolean,
+    ) => {
+      if (hasOpenModal() || isRecordingShortcut()) return false;
+      if (!rootEl?.isConnected || rootEl.offsetParent === null) return false;
       const myPane = rootEl.closest("[data-pane]");
-      if (myPane?.hasAttribute("hidden")) return;
-      if (
-        !matchesPaneFindEvent(ev, {
-          paneEl: myPane,
-          rootEl,
-          paneIds: [p.pane.id],
-          sessionKey: p.view.session_key,
-          matchesFallback: () => isDiffNavScoped(),
-        })
-      ) {
-        return;
-      }
-      if (ev.cancelable) ev.preventDefault();
-      openFindBar(detail?.query);
+      if (myPane?.hasAttribute("hidden")) return false;
+      const active = document.activeElement;
+      const inRoot =
+        (active instanceof Node && rootEl.contains(active)) ||
+        (ev.target instanceof Node && rootEl.contains(ev.target));
+      const inOptionsMenu =
+        includeOptionsMenu &&
+        optionsOpen() &&
+        ((active instanceof Node && !!optionsMenuEl?.contains(active)) ||
+          (ev.target instanceof Node && !!optionsMenuEl?.contains(ev.target)));
+      return inRoot || inOptionsMenu || isDiffNavScoped();
     };
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
+
+    const disposeOptionsEscapeScope = registerInteractionScope({
+      id: `diff-options:${p.pane.id}`,
+      layer: "transient",
+      isActive: (ev) => optionsOpen() && isDiffEscapeContext(ev, true),
+      onEscape: () => {
+        setOptionsOpen(false);
+        optionsBtnEl?.focus();
+        return true;
+      },
+    });
+
+    const disposeFindEscapeScope = registerInteractionScope({
+      id: `diff-find:${p.pane.id}`,
+      layer: "pane",
+      isActive: (ev) => findOpen() && isDiffEscapeContext(ev, false),
+      onEscape: () => {
+        closeFindBar();
+        return true;
+      },
+    });
+
+    const disposePaneHandle = registerPaneHandle({
+      paneId: p.pane.id,
+      paneKind: "diff",
+      sessionKey: () => p.view.session_key,
+      root: () => rootEl ?? null,
+      paneEl: () => rootEl?.closest<HTMLElement>("[data-pane]") ?? null,
+      isActive: () =>
+        !!rootEl?.isConnected &&
+        rootEl.offsetParent !== null &&
+        !rootEl.closest("[data-pane]")?.hasAttribute("hidden"),
+      aliases: () => [p.pane.id, "diff"],
+      find: (query) => {
+        openFindBar(query);
+        return true;
+      },
+    });
 
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || isImeEvent(ev)) return;
@@ -3240,7 +3253,9 @@ export function DiffViewer(p: DocumentProps) {
 
     onCleanup(() => {
       window.removeEventListener("keydown", onCaptureKeyDown, true);
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
+      disposeOptionsEscapeScope();
+      disposeFindEscapeScope();
+      disposePaneHandle();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pt-diff-jump-ref", onJumpDiffRef);

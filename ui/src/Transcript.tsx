@@ -39,7 +39,8 @@ import {
 } from "./attachmentCache";
 import { Modal, hasOpenModal } from "./Modal";
 import { isImeEvent, registerCommandHandlers } from "./keys";
-import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
+import { registerInteractionScope } from "./interactionScope";
+import { registerPaneHandle } from "./paneRouter";
 import {
   ImageLightbox,
   normalizeSafeImageMime,
@@ -4068,32 +4069,76 @@ export function Transcript(p: {
       }
     };
     window.addEventListener("pt-reveal-upload", onRevealUpload);
-    const onPaneFind = (ev: Event) => {
-      const myPane = el.closest("[data-pane]");
-      if (!myPane || myPane.hasAttribute("hidden")) return;
-      if (myPane.getAttribute("data-pane") !== "chat") return;
-      const isForeignPaneNode = (node: EventTarget | null) => {
-        if (!(node instanceof Element)) return false;
-        const pane = node.closest("[data-pane]");
-        if (pane && pane !== myPane) return true;
-        return !!node.closest(".right-sidebar");
-      };
-      if (
-        !matchesPaneFindEvent(ev, {
-          paneEl: myPane,
-          rootEl: el,
-          paneIds: ["chat", "transcript"],
-          sessionKey: p.sessionKey,
-          matchesFallback: (event) =>
-            !isForeignPaneNode(event.target) &&
-            !isForeignPaneNode(document.activeElement),
-        })
-      ) {
-        return;
-      }
-      openFindBar();
-    };
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
+    const disposePaneHandle = registerPaneHandle({
+      paneId: "chat",
+      paneKind: "transcript",
+      sessionKey: () => p.sessionKey,
+      root: () => el,
+      paneEl: () => el.closest<HTMLElement>("[data-pane]"),
+      isActive: () => {
+        const myPane = el.closest("[data-pane]");
+        return (
+          !!myPane &&
+          !myPane.hasAttribute("hidden") &&
+          myPane.getAttribute("data-pane") === "chat"
+        );
+      },
+      aliases: () => ["chat", "transcript"],
+      find: () => {
+        openFindBar();
+        return true;
+      },
+    });
+
+    const disposeFindEscapeScope = registerInteractionScope({
+      id: `transcript-find:${p.sessionKey ?? "chat"}`,
+      layer: "pane",
+      isActive: (e) => {
+        if (hasOpenModal() || !findOpen()) return false;
+        const myPane = el.closest("[data-pane]");
+        if (!myPane || myPane.hasAttribute("hidden")) return false;
+        if (myPane.querySelector("[data-rewind-confirm], .rewind-confirm")) {
+          return false;
+        }
+        const shouldYieldEscape = (node: EventTarget | null) => {
+          if (!(node instanceof Element)) return false;
+          if (
+            node.closest(
+              ".cm-editor, [data-overview-popover], .suggestions-popover, [data-prompt-history-search], .prompt-history-search, [data-history-search], .history-search, .foot-pop, .context-menu, [data-rewind-confirm], .rewind-confirm",
+            )
+          ) {
+            return true;
+          }
+          const overviewTrigger = node.closest("[data-overview-trigger]");
+          if (
+            overviewTrigger &&
+            (overviewTrigger.getAttribute("aria-expanded") === "true" ||
+              !!document.querySelector("[data-overview-popover]"))
+          ) {
+            return true;
+          }
+          const composeWrap = node.closest(".compose-wrap");
+          if (
+            composeWrap &&
+            composeWrap.querySelector(
+              '.suggestions-popover, .suggestions, [data-prompt-history-search], .prompt-history-search, [data-history-search], .history-search, .foot-pop, [role="listbox"], [role="menu"], [role="dialog"]',
+            )
+          ) {
+            return true;
+          }
+          const pane = node.closest("[data-pane]");
+          return !!pane && pane !== myPane;
+        };
+        return (
+          !shouldYieldEscape(document.activeElement) &&
+          !shouldYieldEscape(e.target)
+        );
+      },
+      onEscape: () => {
+        closeFindBar();
+        return true;
+      },
+    });
 
     const onWindowKey = (e: KeyboardEvent) => {
       if (isImeEvent(e) || e.defaultPrevented || hasOpenModal()) return;
@@ -4125,52 +4170,6 @@ export function Transcript(p: {
         e.preventDefault();
         e.stopPropagation();
         stepFind(e.shiftKey ? -1 : 1);
-        return;
-      }
-      if (e.key === "Escape" && findOpen()) {
-        const myPane = el.closest("[data-pane]");
-        if (!myPane || myPane.hasAttribute("hidden")) return;
-        if (myPane.querySelector("[data-rewind-confirm], .rewind-confirm")) {
-          return;
-        }
-        const shouldYieldEscape = (node: EventTarget | null) => {
-          if (!(node instanceof Element)) return false;
-          if (
-            node.closest(
-              ".cm-editor, [data-overview-popover], .suggestions-popover, [data-prompt-history-search], .prompt-history-search, [data-history-search], .history-search, .foot-pop, .context-menu, [data-rewind-confirm], .rewind-confirm",
-            )
-          ) {
-            return true;
-          }
-          const overviewTrigger = node.closest("[data-overview-trigger]");
-          if (
-            overviewTrigger &&
-            (overviewTrigger.getAttribute("aria-expanded") === "true" ||
-              !!document.querySelector("[data-overview-popover]"))
-          ) {
-            return true;
-          }
-          const composeWrap = node.closest(".compose-wrap");
-          if (
-            composeWrap &&
-            composeWrap.querySelector(
-              '.suggestions-popover, .suggestions, [data-prompt-history-search], .prompt-history-search, [data-history-search], .history-search, .foot-pop, [role="listbox"], [role="menu"], [role="dialog"]',
-            )
-          ) {
-            return true;
-          }
-          const pane = node.closest("[data-pane]");
-          return !!pane && pane !== myPane;
-        };
-        if (
-          shouldYieldEscape(document.activeElement) ||
-          shouldYieldEscape(e.target)
-        ) {
-          return;
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        closeFindBar();
       }
     };
     window.addEventListener("keydown", onWindowKey, true);
@@ -4196,7 +4195,8 @@ export function Transcript(p: {
       window.removeEventListener("pt-resume-follow", onResumeFollow);
       window.removeEventListener("pt-prepare-history-prepend", onPrepareHistoryPrepend);
       window.removeEventListener("pt-reveal-upload", onRevealUpload);
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
+      disposePaneHandle();
+      disposeFindEscapeScope();
       window.removeEventListener("keydown", onWindowKey, true);
     });
   });

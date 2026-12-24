@@ -8,8 +8,10 @@ import { fsTarget } from "./FileTree";
 import { decorateFencedCodeBlocks } from "./codeHighlight";
 import { mountMermaidBlock } from "./mermaidBlock";
 import { openExternalUrl } from "./transport";
+import { hasOpenModal } from "./Modal";
 import { isImeEvent } from "./keys";
-import { PANE_FIND_EVENT, matchesPaneFindEvent } from "./paneFind";
+import { registerInteractionScope } from "./interactionScope";
+import { registerPaneHandle } from "./paneRouter";
 
 export type MarkdownViewProps = {
   content: string;
@@ -343,7 +345,8 @@ export function MarkdownView(p: MarkdownViewProps) {
   });
 
   onMount(() => {
-    const scopeRoot = () => wrapEl?.closest("[data-file-viewer]") ?? wrapEl;
+    const scopeRoot = (): HTMLElement | null =>
+      wrapEl?.closest<HTMLElement>("[data-file-viewer]") ?? wrapEl ?? null;
 
     const onWindowKeyDown = (e: KeyboardEvent) => {
       if (isImeEvent(e) || e.defaultPrevented || p.active === false) return;
@@ -369,42 +372,58 @@ export function MarkdownView(p: MarkdownViewProps) {
         e.preventDefault();
         e.stopPropagation();
         stepFind(e.shiftKey ? -1 : 1);
-        return;
       }
+    };
 
-      if (findOpen() && (inScope || isNeutralFocus) && e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
+    const disposePaneHandle = registerPaneHandle({
+      paneId: p.paneId ?? "markdown",
+      paneKind: "markdown",
+      sessionKey: () => p.view.session_key,
+      root: () => scopeRoot() ?? null,
+      paneEl: () => scopeRoot()?.closest<HTMLElement>("[data-pane]") ?? null,
+      isActive: () => {
+        if (p.active === false) return false;
+        const root = scopeRoot();
+        if (!root) return false;
+        const myPane = root.closest("[data-pane]");
+        return !myPane?.hasAttribute("hidden");
+      },
+      aliases: () => (p.paneId ? [p.paneId, "markdown"] : ["markdown"]),
+      find: () => {
+        openFindBar();
+        return true;
+      },
+    });
+
+    const disposeEscapeScope = registerInteractionScope({
+      id: `markdown-find:${p.paneId ?? p.relPath}`,
+      layer: "pane",
+      isActive: (e) => {
+        if (hasOpenModal() || p.active === false || !findOpen()) return false;
+        const root = scopeRoot();
+        if (!root) return false;
+        const target = e.target as Node | null;
+        const activeEl = document.activeElement;
+        const inScope =
+          (target instanceof Node && root.contains(target)) ||
+          (activeEl instanceof Node && root.contains(activeEl));
+        const isNeutralFocus =
+          !activeEl ||
+          activeEl === document.body ||
+          activeEl === document.documentElement;
+        return inScope || isNeutralFocus;
+      },
+      onEscape: () => {
         closeFindBar();
-      }
-    };
-
-    const onPaneFind = (ev: Event) => {
-      if (p.active === false) return;
-      const root = scopeRoot();
-      if (!root) return;
-      const myPane = root.closest("[data-pane]");
-      if (myPane?.hasAttribute("hidden")) return;
-      const matchesPane = matchesPaneFindEvent(ev, {
-        paneEl: myPane,
-        rootEl: root,
-        paneIds: [p.paneId, "markdown"],
-        sessionKey: p.view.session_key,
-        matchesFallback: (_ev, detail) =>
-          !detail &&
-          document.activeElement instanceof Node &&
-          root.contains(document.activeElement),
-      });
-      if (!matchesPane) return;
-      ev.preventDefault();
-      openFindBar();
-    };
+        return true;
+      },
+    });
 
     window.addEventListener("keydown", onWindowKeyDown, true);
-    window.addEventListener(PANE_FIND_EVENT, onPaneFind, true);
     onCleanup(() => {
       window.removeEventListener("keydown", onWindowKeyDown, true);
-      window.removeEventListener(PANE_FIND_EVENT, onPaneFind, true);
+      disposePaneHandle();
+      disposeEscapeScope();
     });
   });
 
