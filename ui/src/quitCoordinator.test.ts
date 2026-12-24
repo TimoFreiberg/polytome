@@ -678,4 +678,65 @@ describe("QuitCoordinator", () => {
     quit.dispose();
     quit2.dispose();
   });
+
+  it("R79 #2: discardAndQuit refuses to bypass editor recovery when a recovery failure occurred after a non-recovery dialog opened", async () => {
+    const buffers = createDocumentBuffers();
+    buffers.setRecoveryWriter(async () => {
+      throw new Error("disk full on recovery");
+    });
+    buffers.setFileBuffer(fileStateKey("local:s1", "file:src/main.ts"), {
+      content: "edited",
+      baseSha256: "sha-1",
+      diskContent: "orig",
+      dirty: true,
+      relPath: "src/main.ts",
+    });
+
+    const confirmCalls: ConfirmQuitOptions[] = [];
+    const quit = createQuitCoordinator({
+      buffers,
+      ackQuitProbe: async () => ({ acknowledged: true, probe_gen: 11 }),
+      confirmQuit: async (opts) => {
+        confirmCalls.push(opts ?? {});
+        if (!opts?.ignorePersistenceFailures) {
+          throw new PersistenceQuitError(
+            "Timed out waiting for pending settings to finish.",
+            {
+              timedOut: true,
+              categories: ["preferences"],
+              items: [
+                { category: "preferences", key: "theme", error: "Timed out" },
+              ],
+            },
+          );
+        }
+        opts?.onPersistenceDrained?.();
+      },
+    });
+
+    await quit.requestQuit(11);
+    expect(quit.phase()).toBe("awaiting_decision");
+    // Flush recovery write so it fails AFTER the preferences-only dialog opened.
+    buffers.flushPendingRecoveryWrites();
+    await Promise.allSettled(buffers.getPendingRecoveryWritePromises());
+    expect(buffers.hasRecoveryWriteFailures()).toBe(true);
+
+    // Clicking Discard & quit must NOT quit or discard dirty buffers yet;
+    // it must re-open the decision prompt with editorRecovery included for explicit consent.
+    await quit.discardAndQuit();
+    expect(quit.phase()).toBe("awaiting_decision");
+    expect(confirmCalls).toHaveLength(1);
+    expect(quit.persistenceFailureDetails()?.categories).toContain("editorRecovery");
+    expect(buffers.hasAnyDirtyBuffers()).toBe(true);
+
+    // Second Discard & quit now has explicit editor-recovery consent.
+    await quit.discardAndQuit();
+    expect(quit.phase()).toBe("completed");
+    expect(confirmCalls).toHaveLength(2);
+    expect(confirmCalls[1]?.ignorePersistenceFailures).toBe(true);
+    expect(confirmCalls[1]?.ignoreEditorRecoveryFailures).toBe(true);
+    expect(buffers.hasAnyDirtyBuffers()).toBe(false);
+
+    quit.dispose();
+  });
 });

@@ -4746,4 +4746,168 @@ describe("Slice 5 (#9): explicit new-conversation settings and scoped project ca
       client.dispose();
     }
   });
+
+  it("R79 #2: confirmQuit timeout combines hanging writes with already-settled editor recovery failures", async () => {
+    let releasePrefs: (() => void) | undefined;
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: { preferences: {} },
+        };
+      }
+      if (req.type === "save_preferences") {
+        await new Promise<void>((resolve) => {
+          releasePrefs = resolve;
+        });
+        return { ok: true };
+      }
+      if (
+        req.type === "put_client_store_entry" &&
+        req.namespace === "dirty_buffers"
+      ) {
+        throw Error("recovery storage full");
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      // Trigger a fast-failing editor recovery write and a hanging prefs write.
+      setFileBuffer(fileStateKey("local:s1", "file:src/app.ts"), {
+        content: "unsaved edits",
+        baseSha256: "sha-1",
+        diskContent: "orig",
+        dirty: true,
+        relPath: "src/app.ts",
+      });
+      flushPendingRecoveryWrites();
+      await Promise.allSettled(getPendingRecoveryWritePromises());
+
+      const pendingPref = client.savePrefs({ theme_id: "dark" });
+
+      let caught: unknown;
+      try {
+        await client.confirmQuit!({ flushTimeoutMs: 25 });
+      } catch (e) {
+        caught = e;
+      }
+      expect(isPersistenceQuitError(caught)).toBe(true);
+      const details = getPersistenceFailureDetails(caught);
+      expect(details?.timedOut).toBe(true);
+      expect(details?.categories).toContain("preferences");
+      expect(details?.categories).toContain("editorRecovery");
+      expect(
+        details?.items.some(
+          (item) =>
+            item.category === "editorRecovery" &&
+            item.error.includes("recovery storage full"),
+        ),
+      ).toBe(true);
+
+      // Even if Discard & quit tries to ignore non-recovery failures,
+      // ignoreEditorRecoveryFailures: false must still block quit and report editorRecovery.
+      let caughtSecond: unknown;
+      try {
+        await client.confirmQuit!({
+          flushTimeoutMs: 25,
+          ignorePersistenceFailures: true,
+          ignoreEditorRecoveryFailures: false,
+        });
+      } catch (e) {
+        caughtSecond = e;
+      }
+      expect(isPersistenceQuitError(caughtSecond)).toBe(true);
+      expect(getPersistenceFailureDetails(caughtSecond)?.categories).toContain(
+        "editorRecovery",
+      );
+
+      releasePrefs?.();
+      await pendingPref.catch(() => {});
+    } finally {
+      resetDocumentBuffersForTests();
+      client.dispose();
+    }
+  });
+
+  it("Audit #13: olderHistoryLoading tracks per-session in-flight state reactively across success and error", async () => {
+    const s1 = "local:hist-loading-1";
+    const s2 = "local:hist-loading-2";
+    let resolveLoad: ((val: unknown) => void) | undefined;
+    let rejectLoad: ((err: unknown) => void) | undefined;
+    let failNext = false;
+
+    rpcCallMock.mockImplementation(async (req: Record<string, unknown>) => {
+      if (req.type === "get_bootstrap") {
+        return {
+          client_epoch: 1,
+          sessions: [
+            makeSessionSummary(s1, "local", "/tmp/proj", "proj"),
+            makeSessionSummary(s2, "local", "/tmp/proj2", "proj2"),
+          ],
+          archived_recent: [],
+          slash_commands: [],
+          hosts: [],
+          themes: [],
+          client_store: { preferences: {} },
+        };
+      }
+      if (req.type === "subscribe_session") {
+        return {
+          ...makeSnapshot(String(req.session_key)),
+          has_older_history: true,
+          oldest_history_token: "tok-1",
+        };
+      }
+      if (req.type === "load_older_history") {
+        return await new Promise((resolve, reject) => {
+          resolveLoad = resolve;
+          rejectLoad = reject;
+          if (failNext) {
+            // controlled by test
+          }
+        });
+      }
+      return { ok: true };
+    });
+
+    const client = await live();
+    try {
+      const unsub = client.subscribe(s1);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(client.olderHistoryLoading(s1)).toBe(false);
+      expect(client.olderHistoryLoading(s2)).toBe(false);
+
+      const firstLoad = client.loadOlderHistory(s1);
+      expect(client.olderHistoryLoading(s1)).toBe(true);
+      expect(client.olderHistoryLoading(s2)).toBe(false);
+
+      resolveLoad?.({
+        prepended_items: [],
+        has_older_history: true,
+        oldest_history_token: "tok-2",
+      });
+      await firstLoad;
+      expect(client.olderHistoryLoading(s1)).toBe(false);
+
+      failNext = true;
+      const failedLoad = client.loadOlderHistory(s1);
+      expect(client.olderHistoryLoading(s1)).toBe(true);
+      rejectLoad?.(new Error("backend busy"));
+      expect(await failedLoad).toBe("error");
+      expect(client.olderHistoryLoading(s1)).toBe(false);
+      expect(client.olderHistoryError(s1)).toContain("backend busy");
+
+      unsub();
+    } finally {
+      client.dispose();
+    }
+  });
 });

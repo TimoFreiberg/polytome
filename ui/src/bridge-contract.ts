@@ -986,7 +986,13 @@ export type BridgeRequest =
     }
   | { type: "get_job_result"; session_key: SessionKey; handle: string }
   | { type: "cancel_job"; session_key: SessionKey; handle: string }
-  | { type: "get_subagent_history"; session_key: SessionKey; handle: string }
+  | {
+      type: "get_subagent_history";
+      session_key: SessionKey;
+      handle: string;
+      offset?: number;
+      limit?: number;
+    }
   | {
       type: "search_session_files";
       session_key: SessionKey;

@@ -21,7 +21,9 @@ import type {
   ResolvedFileTarget,
   ResolvedTranscriptPath,
   SessionViewSnapshot,
+  TranscriptItem,
 } from "./bridge-contract";
+import { fetchSubagentHistoryPages } from "./subagentHistory";
 import { Transcript, Markdown, Json, RetainedDiffPreviewView } from "./Transcript";
 import { TerminalPane } from "./TerminalPane";
 import { DiffViewer } from "./DiffViewer";
@@ -769,16 +771,32 @@ function Job(p: DocumentProps) {
     [sure, ask] = createSignal(false),
     [copied, setCopied] = createSignal(false),
     [nowMs, setNowMs] = createSignal(Date.now());
+  let subagentItems: TranscriptItem[] = [];
+  let subagentNextOffset = 0;
+  let subagentFetchSeq = 0;
   const [data, { refetch }] = createResource(
     () => (p.pane.kind === "agent" ? ("agent" as const) : stream()),
     async (source) => {
       if (source === "agent") {
-        const res = await call({
-          type: "get_subagent_history",
-          session_key,
-          handle,
-        });
-        return { kind: "agent" as const, items: res.items };
+        const seq = ++subagentFetchSeq;
+        const page = await fetchSubagentHistoryPages(
+          (offset) =>
+            call({
+              type: "get_subagent_history",
+              session_key,
+              handle,
+              ...(offset > 0 ? { offset } : {}),
+            }),
+          {
+            initialItems: subagentItems,
+            startOffset: subagentNextOffset,
+          },
+        );
+        if (seq === subagentFetchSeq) {
+          subagentItems = page.items;
+          subagentNextOffset = page.nextOffset;
+        }
+        return { kind: "agent" as const, items: page.items };
       }
       const res = await call({
         type: "get_job_output",
@@ -977,7 +995,14 @@ function Job(p: DocumentProps) {
               data-job-refresh
               title="Refresh job"
               aria-label="Refresh job"
-              onClick={() => refetch()}
+              onClick={() => {
+                if (p.pane.kind === "agent") {
+                  subagentItems = [];
+                  subagentNextOffset = 0;
+                  subagentFetchSeq += 1;
+                }
+                void refetch();
+              }}
             >
               <RefreshCw />
             </button>

@@ -236,6 +236,7 @@ export interface Live extends Client {
   ) => void;
   refresh: (id: string) => Promise<void>;
   loadOlderHistory: (id: string) => Promise<LoadOlderHistoryStatus>;
+  olderHistoryLoading: (id: string) => boolean;
   olderHistoryError: (id: string) => string;
   subscribe: (id: string) => () => void;
   failure: () => string;
@@ -707,6 +708,9 @@ export async function live(): Promise<Live> {
   const [bootstrapFailure, setBootstrapFailure] = createSignal("");
   const [historyPagingErrors, setHistoryPagingErrors] = createStore<
     Record<string, { cursor: string; message: string } | undefined>
+  >({});
+  const [historyPagingLoadingCount, setHistoryPagingLoadingCount] = createStore<
+    Record<string, number>
   >({});
   function clearHistoryPagingError(sessionKey: string) {
     if (historyPagingErrors[sessionKey] !== undefined) {
@@ -2762,34 +2766,169 @@ export async function live(): Promise<Live> {
     if (labels.length === 2) return `${labels[0]} and ${labels[1]}`;
     return `${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
   }
+  function collectRecordedPersistenceFailures(
+    categorySet: Set<PersistenceFailureCategory>,
+    items: PersistenceFailureItem[],
+  ): void {
+    const draftFailures = getAllDraftWriteFailures();
+    const recoveryFailures = getRecoveryWriteFailures();
+    for (const [k, f] of prefWriteFailures) {
+      categorySet.add("preferences");
+      items.push({ category: "preferences", key: k, error: f.error });
+    }
+    for (const f of storeWriteFailures.values()) {
+      categorySet.add("store");
+      items.push({ category: "store", key: f.key, error: f.error });
+    }
+    for (const f of draftFailures) {
+      const cat: PersistenceFailureCategory =
+        f.namespace === "comment_drafts"
+          ? "commentDrafts"
+          : f.namespace === "interview_drafts"
+            ? "interviewDrafts"
+            : "promptDrafts";
+      categorySet.add(cat);
+      items.push({ category: cat, key: f.key, error: f.error });
+    }
+    for (const f of recoveryFailures) {
+      const cat: PersistenceFailureCategory =
+        f.snapshot === null ? "editorRecoveryDeletion" : "editorRecovery";
+      categorySet.add(cat);
+      items.push({
+        category: cat,
+        key: f.snapshot?.relPath || f.key,
+        error: f.error,
+      });
+    }
+  }
   function buildTimeoutPersistenceError(): PersistenceQuitError {
-    const categories: PersistenceFailureCategory[] = [];
+    const categorySet = new Set<PersistenceFailureCategory>();
     const items: PersistenceFailureItem[] = [];
     if (pendingPrefWrites.size > 0) {
-      categories.push("preferences");
+      categorySet.add("preferences");
       for (const k of pendingPrefWrites.keys()) {
         items.push({ category: "preferences", key: k, error: "Timed out" });
       }
     }
     if (storeWriteTails.size > 0) {
-      categories.push("store");
+      categorySet.add("store");
       for (const k of storeWriteTails.keys()) {
         items.push({ category: "store", key: k, error: "Timed out" });
       }
     }
     if (getPendingDraftWritePromises().length > 0) {
-      categories.push("promptDrafts");
+      categorySet.add("promptDrafts");
       items.push({ category: "promptDrafts", error: "Timed out" });
     }
     if (getPendingRecoveryWritePromises().length > 0) {
-      categories.push("editorRecovery");
+      categorySet.add("editorRecovery");
       items.push({ category: "editorRecovery", error: "Timed out" });
     }
+    if (getPendingRecoveryDeletionPromises().length > 0) {
+      categorySet.add("editorRecoveryDeletion");
+      items.push({ category: "editorRecoveryDeletion", error: "Timed out" });
+    }
+    // Combine outstanding operations with any already-settled failures so a
+    // hanging write in one category (e.g. settings) never conceals a settled
+    // editor recovery failure.
+    collectRecordedPersistenceFailures(categorySet, items);
+    const categories = Array.from(categorySet);
     const summary = formatPersistenceCategories(categories);
     return new PersistenceQuitError(
       `Timed out waiting for pending ${summary} to finish.`,
       { timedOut: true, categories, items },
     );
+  }
+  async function drainEditorRecoveryWrites(timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      flushPendingRecoveryWrites();
+      const pending = getPendingRecoveryWritePromises();
+      if (pending.length === 0) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const categorySet = new Set<PersistenceFailureCategory>(["editorRecovery"]);
+        const items: PersistenceFailureItem[] = [
+          { category: "editorRecovery", error: "Timed out" },
+        ];
+        for (const f of getRecoveryWriteFailures()) {
+          const cat: PersistenceFailureCategory =
+            f.snapshot === null ? "editorRecoveryDeletion" : "editorRecovery";
+          categorySet.add(cat);
+          items.push({
+            category: cat,
+            key: f.snapshot?.relPath || f.key,
+            error: f.error,
+          });
+        }
+        const categories = Array.from(categorySet);
+        throw new PersistenceQuitError(
+          `Timed out waiting for pending ${formatPersistenceCategories(categories)} to finish.`,
+          { timedOut: true, categories, items },
+        );
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), remaining);
+      });
+      const settled = await Promise.race([
+        Promise.all(pending).then(() => "drained" as const),
+        timeoutPromise,
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+      if (settled === "timeout") {
+        const categorySet = new Set<PersistenceFailureCategory>(["editorRecovery"]);
+        const items: PersistenceFailureItem[] = [
+          { category: "editorRecovery", error: "Timed out" },
+        ];
+        for (const f of getRecoveryWriteFailures()) {
+          const cat: PersistenceFailureCategory =
+            f.snapshot === null ? "editorRecoveryDeletion" : "editorRecovery";
+          categorySet.add(cat);
+          items.push({
+            category: cat,
+            key: f.snapshot?.relPath || f.key,
+            error: f.error,
+          });
+        }
+        const categories = Array.from(categorySet);
+        throw new PersistenceQuitError(
+          `Timed out waiting for pending ${formatPersistenceCategories(categories)} to finish.`,
+          { timedOut: true, categories, items },
+        );
+      }
+      flushPendingRecoveryWrites();
+      const nextPending = getPendingRecoveryWritePromises();
+      if (
+        nextPending.length === 0 ||
+        (nextPending.length === pending.length &&
+          nextPending.every((p, idx) => p === pending[idx]))
+      ) {
+        break;
+      }
+    }
+    const recoveryFailures = getRecoveryWriteFailures();
+    if (recoveryFailures.length > 0) {
+      const categorySet = new Set<PersistenceFailureCategory>();
+      const items: PersistenceFailureItem[] = [];
+      for (const f of recoveryFailures) {
+        const cat: PersistenceFailureCategory =
+          f.snapshot === null ? "editorRecoveryDeletion" : "editorRecovery";
+        categorySet.add(cat);
+        items.push({
+          category: cat,
+          key: f.snapshot?.relPath || f.key,
+          error: f.error,
+        });
+      }
+      const categories = Array.from(categorySet);
+      const first = items[0]?.error ?? "Persistence failed";
+      const extra = items.length > 1 ? ` (+${items.length - 1} more)` : "";
+      throw new PersistenceQuitError(
+        `Failed to save ${formatPersistenceCategories(categories)} before quitting: ${first}${extra}`,
+        { timedOut: false, categories, items },
+      );
+    }
   }
   async function drainAllPendingPersistence(
     timeoutMs: number,
@@ -2873,44 +3012,10 @@ export async function live(): Promise<Live> {
         break;
       }
     }
-    const draftFailures = getAllDraftWriteFailures();
-    const recoveryFailures = getRecoveryWriteFailures();
-    if (
-      prefWriteFailures.size > 0 ||
-      storeWriteFailures.size > 0 ||
-      draftFailures.length > 0 ||
-      recoveryFailures.length > 0
-    ) {
-      const items: PersistenceFailureItem[] = [];
-      const categorySet = new Set<PersistenceFailureCategory>();
-      for (const [k, f] of prefWriteFailures) {
-        categorySet.add("preferences");
-        items.push({ category: "preferences", key: k, error: f.error });
-      }
-      for (const f of storeWriteFailures.values()) {
-        categorySet.add("store");
-        items.push({ category: "store", key: f.key, error: f.error });
-      }
-      for (const f of draftFailures) {
-        const cat: PersistenceFailureCategory =
-          f.namespace === "comment_drafts"
-            ? "commentDrafts"
-            : f.namespace === "interview_drafts"
-              ? "interviewDrafts"
-              : "promptDrafts";
-        categorySet.add(cat);
-        items.push({ category: cat, key: f.key, error: f.error });
-      }
-      for (const f of recoveryFailures) {
-        const cat: PersistenceFailureCategory =
-          f.snapshot === null ? "editorRecoveryDeletion" : "editorRecovery";
-        categorySet.add(cat);
-        items.push({
-          category: cat,
-          key: f.snapshot?.relPath || f.key,
-          error: f.error,
-        });
-      }
+    const categorySet = new Set<PersistenceFailureCategory>();
+    const items: PersistenceFailureItem[] = [];
+    collectRecordedPersistenceFailures(categorySet, items);
+    if (items.length > 0) {
       const categories = Array.from(categorySet);
       const first = items[0]?.error ?? "Persistence failed";
       const extra = items.length > 1 ? ` (+${items.length - 1} more)` : "";
@@ -3432,10 +3537,15 @@ export async function live(): Promise<Live> {
     },
     confirmQuit: async (opts) => {
       const ignorePersistence = Boolean(opts?.ignorePersistenceFailures);
+      const ignoreEditorRecovery =
+        opts?.ignoreEditorRecoveryFailures ?? ignorePersistence;
       const timeoutMs = opts?.flushTimeoutMs ?? 5000;
       if (!ignorePersistence) {
         await drainAllPendingPersistence(timeoutMs, Boolean(opts?.retryFailedWrites));
       } else {
+        if (!ignoreEditorRecovery) {
+          await drainEditorRecoveryWrites(timeoutMs);
+        }
         // Even when bypassing prior persistence failures (e.g. Discard & quit),
         // drain newly scheduled recovery deletions so discarded edits cannot
         // resurrect on the next launch.
@@ -3526,7 +3636,9 @@ export async function live(): Promise<Live> {
         prefWriteFailures.clear();
         storeWriteFailures.clear();
         clearAllDraftWriteFailures();
-        clearRecoveryWriteFailures();
+        if (ignoreEditorRecovery) {
+          clearRecoveryWriteFailures();
+        }
       }
     },
     hideWindow: async () => {
@@ -3585,6 +3697,7 @@ export async function live(): Promise<Live> {
         curGen,
       );
     },
+    olderHistoryLoading: (id) => (historyPagingLoadingCount[id] ?? 0) > 0,
     olderHistoryError: (id) => {
       const err = historyPagingErrors[id];
       if (!err) return "";
@@ -3604,6 +3717,7 @@ export async function live(): Promise<Live> {
       const existing = olderHistoryInFlight.get(flightKey);
       if (existing) return existing;
       clearHistoryPagingError(id);
+      setHistoryPagingLoadingCount(id, (n) => (n ?? 0) + 1);
       const promise = (async (): Promise<LoadOlderHistoryStatus> => {
         try {
           const res = await call({
@@ -3682,6 +3796,7 @@ export async function live(): Promise<Live> {
           return "error";
         } finally {
           olderHistoryInFlight.delete(flightKey);
+          setHistoryPagingLoadingCount(id, (n) => Math.max(0, (n ?? 1) - 1));
         }
       })();
       olderHistoryInFlight.set(flightKey, promise);

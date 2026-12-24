@@ -17,7 +17,7 @@ import {
 import { useSessionEvidence } from "./sessionEvidence";
 import type { Live } from "./live";
 import type { StripActions } from "./Workbench";
-import type { Pane } from "./model";
+import type { LoadOlderHistoryStatus, Pane } from "./model";
 import type { Rpc } from "./transport";
 import { registerCommandHandlers } from "./keys";
 import { hasDraggedFiles } from "./imageAttachments";
@@ -145,11 +145,19 @@ export function SessionPane(p: {
     }
   }
 
-  async function triggerLoadOlderHistory() {
+  const isLoadingOlderHistory = () =>
+    Boolean(c.olderHistoryLoading?.(session_key)) || loadingOlderHistory();
+  const olderHistoryErrorMsg = () => c.olderHistoryError?.(session_key) ?? "";
+
+  async function triggerLoadOlderHistory(): Promise<LoadOlderHistoryStatus> {
     clearOlderHistoryAutoTimer();
     const view = c.view(session_key);
-    if (!view?.has_older_history || !view.oldest_history_token) return;
-    if (loadingOlderHistory()) return;
+    if (!view?.has_older_history || !view.oldest_history_token) {
+      return "exhausted";
+    }
+    if (isLoadingOlderHistory()) {
+      return await c.loadOlderHistory(session_key);
+    }
     setLoadingOlderHistory(true);
     window.dispatchEvent(
       new CustomEvent("pt-prepare-history-prepend", {
@@ -157,7 +165,7 @@ export function SessionPane(p: {
       }),
     );
     try {
-      await c.loadOlderHistory(session_key);
+      return await c.loadOlderHistory(session_key);
     } finally {
       if (!sessionDisposed) setLoadingOlderHistory(false);
     }
@@ -181,8 +189,8 @@ export function SessionPane(p: {
       if (
         !view?.has_older_history ||
         !view.oldest_history_token ||
-        loadingOlderHistory() ||
-        c.olderHistoryError?.(session_key)
+        isLoadingOlderHistory() ||
+        olderHistoryErrorMsg()
       ) {
         return;
       }
@@ -194,8 +202,8 @@ export function SessionPane(p: {
         if (
           !latest?.has_older_history ||
           !latest.oldest_history_token ||
-          loadingOlderHistory() ||
-          c.olderHistoryError?.(session_key)
+          isLoadingOlderHistory() ||
+          olderHistoryErrorMsg()
         ) {
           return;
         }
@@ -757,14 +765,7 @@ export function SessionPane(p: {
                   v().has_older_history && v().oldest_history_token,
                 )}
                 olderHistoryToken={v().oldest_history_token}
-                onLoadOlderHistory={async () => {
-                  window.dispatchEvent(
-                    new CustomEvent("pt-prepare-history-prepend", {
-                      detail: { session_key },
-                    }),
-                  );
-                  return await c.loadOlderHistory(session_key);
-                }}
+                onLoadOlderHistory={() => triggerLoadOlderHistory()}
                 evidence={evidence?.entries() ?? []}
                 readAttachment={(artifact_id, offset) =>
                   c.call({
@@ -876,9 +877,27 @@ export function SessionPane(p: {
                       padding: "8px 0 12px",
                     }}
                   >
+                    <Show when={!isLoadingOlderHistory() && olderHistoryErrorMsg()}>
+                      {(errMsg) => (
+                        <span
+                          class="error"
+                          role="alert"
+                          data-older-history-error
+                        >
+                          {errMsg()}
+                        </span>
+                      )}
+                    </Show>
                     <button
                       type="button"
-                      aria-busy={loadingOlderHistory() ? "true" : undefined}
+                      disabled={isLoadingOlderHistory()}
+                      aria-busy={isLoadingOlderHistory() ? "true" : undefined}
+                      data-load-older-history=""
+                      data-retry-older-history={
+                        !isLoadingOlderHistory() && olderHistoryErrorMsg()
+                          ? ""
+                          : undefined
+                      }
                       style={{
                         display: "inline-flex",
                         "align-items": "center",
@@ -888,35 +907,15 @@ export function SessionPane(p: {
                       }}
                       onClick={() => void triggerLoadOlderHistory()}
                     >
-                      <Show when={loadingOlderHistory()}>
+                      <Show when={isLoadingOlderHistory()}>
                         <LoaderCircle class="spin" size={12} aria-hidden="true" />
                       </Show>
-                      Load older history
+                      {isLoadingOlderHistory()
+                        ? "Loading…"
+                        : olderHistoryErrorMsg()
+                          ? "Retry"
+                          : "Load older history"}
                     </button>
-                    <Show when={c.olderHistoryError?.(session_key)}>
-                      {(errMsg) => (
-                        <>
-                          <span
-                            class="error"
-                            role="alert"
-                            data-older-history-error
-                          >
-                            {errMsg()}
-                          </span>
-                          <button
-                            type="button"
-                            data-retry-older-history
-                            style={{
-                              "font-size": "12px",
-                              padding: "5px 10px",
-                            }}
-                            onClick={() => void triggerLoadOlderHistory()}
-                          >
-                            Retry
-                          </button>
-                        </>
-                      )}
-                    </Show>
                   </div>
                 </Show>
               </Transcript>

@@ -16,6 +16,7 @@ export interface ConfirmQuitOptions {
   flushTimeoutMs?: number;
   probeGen?: number;
   ignorePersistenceFailures?: boolean;
+  ignoreEditorRecoveryFailures?: boolean;
   retryFailedWrites?: boolean;
   onPersistenceDrained?: () => void;
 }
@@ -113,6 +114,7 @@ export interface QuitCoordinator {
   requestConfirmQuit: (opts?: {
     probeGen?: number;
     ignorePersistenceFailures?: boolean;
+    ignoreEditorRecoveryFailures?: boolean;
     retryFailedWrites?: boolean;
   }) => Promise<void>;
   saveAllAndQuit: () => Promise<void>;
@@ -269,6 +271,7 @@ export function createQuitCoordinator(
   async function requestConfirmQuit(opts?: {
     probeGen?: number;
     ignorePersistenceFailures?: boolean;
+    ignoreEditorRecoveryFailures?: boolean;
     retryFailedWrites?: boolean;
   }): Promise<void> {
     if (disposed || !deps.confirmQuit || confirming()) return;
@@ -279,8 +282,12 @@ export function createQuitCoordinator(
     allowUnloadWithoutPrompt = false;
     const hasPendingDeletions =
       (deps.buffers.getPendingRecoveryDeletionPromises?.().length ?? 0) > 0;
+    const ignoreEditorRecovery =
+      opts?.ignoreEditorRecoveryFailures ?? Boolean(opts?.ignorePersistenceFailures);
     setPhase(
-      opts?.ignorePersistenceFailures && !hasPendingDeletions
+      opts?.ignorePersistenceFailures &&
+        ignoreEditorRecovery &&
+        !hasPendingDeletions
         ? "confirming"
         : "draining_persistence",
     );
@@ -294,6 +301,7 @@ export function createQuitCoordinator(
       await deps.confirmQuit({
         probeGen: opts?.probeGen ?? activeQuitProbeGen,
         ignorePersistenceFailures: opts?.ignorePersistenceFailures,
+        ignoreEditorRecoveryFailures: opts?.ignoreEditorRecoveryFailures,
         retryFailedWrites: opts?.retryFailedWrites,
         onPersistenceDrained: () => {
           if (seq === confirmQuitSeq && !disposed) {
@@ -540,6 +548,34 @@ export function createQuitCoordinator(
       !details ||
       details.categories.includes("editorRecovery") ||
       details.categories.includes("editorRecoveryDeletion");
+    if (
+      consentedToDiscardPersistence &&
+      !includesEditorRecovery &&
+      deps.buffers.hasRecoveryWriteFailures?.()
+    ) {
+      const mergedCategories: PersistenceFailureCategory[] = [
+        ...(details?.categories ?? []),
+      ];
+      if (!mergedCategories.includes("editorRecovery")) {
+        mergedCategories.push("editorRecovery");
+      }
+      const mergedItems: PersistenceFailureItem[] = [
+        ...(details?.items ?? []),
+        {
+          category: "editorRecovery",
+          error: "Editor recovery failed to save before quitting",
+        },
+      ];
+      openPersistenceFailure(
+        "Failed to save editor recovery state before quitting. Save, retry, or explicitly discard changes.",
+        {
+          timedOut: details?.timedOut ?? false,
+          categories: mergedCategories,
+          items: mergedItems,
+        },
+      );
+      return;
+    }
     if (includesEditorRecovery) {
       deps.buffers.discardAllDirtyBuffers();
     }
@@ -552,6 +588,8 @@ export function createQuitCoordinator(
     }
     await requestConfirmQuit({
       ignorePersistenceFailures: consentedToDiscardPersistence,
+      ignoreEditorRecoveryFailures:
+        consentedToDiscardPersistence && includesEditorRecovery,
     });
   }
 

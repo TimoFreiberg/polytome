@@ -131,6 +131,7 @@ export interface Client {
     flushTimeoutMs?: number;
     probeGen?: number;
     ignorePersistenceFailures?: boolean;
+    ignoreEditorRecoveryFailures?: boolean;
     retryFailedWrites?: boolean;
     onPersistenceDrained?: () => void;
   }) => Promise<void>;
@@ -171,6 +172,7 @@ export interface Client {
   view?: (id: string) => SessionViewSnapshot | undefined;
   isSubscriptionReady?: (id: string) => boolean;
   loadOlderHistory?: (id: string) => Promise<LoadOlderHistoryStatus>;
+  olderHistoryLoading?: (id: string) => boolean;
   olderHistoryError?: (id: string) => string;
   configWatcherStatus?: () => ConfigWatcherStatus | null;
   storeRecoveryWarnings?: () => StoreRecoveryWarning[];

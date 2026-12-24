@@ -300,27 +300,6 @@ fn decode_strict_fetched<T: DeserializeOwned + WireStrict>(
     }
 }
 
-fn job_status_string_strict(value: &Value) -> Option<String> {
-    if let Some(text) = value.as_str() {
-        let trimmed = text.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    value
-        .as_object()
-        .and_then(|obj| {
-            obj.get("status")
-                .and_then(Value::as_str)
-                .or_else(|| obj.get("state").and_then(Value::as_str))
-        })
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-}
-
-fn job_status_string(value: &Value) -> String {
-    job_status_string_strict(value).unwrap_or_else(|| "unknown".to_string())
-}
-
 fn decode_jobs_envelope_with_collector(
     value: Value,
     collector: &mut pt_wire::WireIssueCollector,
@@ -378,18 +357,8 @@ fn decode_payload<T: DeserializeOwned>(endpoint: &str, value: &Value) -> Result<
     })
 }
 
-fn decode_job_summary_strict_with_collector(
-    index: usize,
-    list_prefix: &str,
-    value: &Value,
-    collector: &mut pt_wire::WireIssueCollector,
-) -> Result<JobSummary, ClientError> {
-    let job: pt_wire::JobSnapshot = decode_payload(&format!("GET /jobs[{index}]"), value)?;
-    if job.handle.trim().is_empty() || job.status.status.trim().is_empty() {
-        return Err(ClientError::Decode(format!("GET /jobs[{index}]: empty handle or status")));
-    }
-    job.collect_issues(&pt_wire::join_index_path(list_prefix, index), collector);
-    Ok(JobSummary {
+fn job_summary_from_snapshot(job: pt_wire::JobSnapshot) -> JobSummary {
+    JobSummary {
         handle: job.handle,
         parent_handle: job.parent.map(|p| p.handle),
         job_kind: job.kind,
@@ -398,7 +367,26 @@ fn decode_job_summary_strict_with_collector(
         command_or_model: job.command_line.or(job.model_selection).or(job.model),
         started_at: job.started_at.or(Some(job.created_at)),
         duration_ms: None,
-    })
+    }
+}
+
+fn decode_job_summary_strict_with_collector(
+    index: usize,
+    list_prefix: &str,
+    value: &Value,
+    collector: &mut pt_wire::WireIssueCollector,
+) -> Result<JobSummary, ClientError> {
+    let endpoint = if list_prefix.is_empty() {
+        format!("GET /jobs[{index}]")
+    } else {
+        format!("GET /job {list_prefix}[{index}]")
+    };
+    let job: pt_wire::JobSnapshot = decode_payload(&endpoint, value)?;
+    if job.handle.trim().is_empty() || job.status.status.trim().is_empty() {
+        return Err(ClientError::Decode(format!("{endpoint}: empty handle or status")));
+    }
+    job.collect_issues(&pt_wire::join_index_path(list_prefix, index), collector);
+    Ok(job_summary_from_snapshot(job))
 }
 
 fn decode_job_summary_strict(index: usize, value: &Value) -> Result<JobSummary, ClientError> {
@@ -443,68 +431,70 @@ fn decode_jobs_list(raw: &[Value]) -> Result<Vec<JobSummary>, ClientError> {
         .collect()
 }
 
-pub fn job_summary_from_value(value: &Value) -> Option<JobSummary> {
-    decode_job_summary_strict(0, value).ok()
+fn take_optional_string_detail_field(
+    unknown_fields: &mut std::collections::BTreeMap<String, Value>,
+    field: &str,
+) -> Result<Option<String>, ClientError> {
+    match unknown_fields.remove(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(ClientError::Decode(format!(
+            "GET /job at {field}: expected string or null"
+        ))),
+    }
 }
 
-fn project_job_detail(value: &Value, handle: &str) -> JobDetailResponse {
-    let job = job_summary_from_value(value).unwrap_or_else(|| JobSummary {
-        handle: handle.to_string(),
-        parent_handle: None,
-        job_kind: value
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string(),
-        status: value
-            .get("status")
-            .map(job_status_string)
-            .unwrap_or_else(|| "unknown".to_string()),
-        label: handle.to_string(),
-        command_or_model: None,
-        started_at: None,
-        duration_ms: None,
-    });
-    let status_object = value.get("status").filter(|status| status.is_object());
-    let cwd = value
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let exit_code = value
-        .get("exit_code")
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            status_object
-                .and_then(|status| status.get("exit_code"))
-                .and_then(Value::as_i64)
-        })
+fn take_optional_i64_detail_field(
+    unknown_fields: &mut std::collections::BTreeMap<String, Value>,
+    field: &str,
+) -> Result<Option<i64>, ClientError> {
+    match unknown_fields.remove(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => num.as_i64().map(Some).ok_or_else(|| {
+            ClientError::Decode(format!("GET /job at {field}: expected integer or null"))
+        }),
+        Some(_) => Err(ClientError::Decode(format!(
+            "GET /job at {field}: expected integer or null"
+        ))),
+    }
+}
+
+fn project_job_detail_with_collector(
+    value: &Value,
+    collector: &mut pt_wire::WireIssueCollector,
+) -> Result<JobDetailResponse, ClientError> {
+    let mut snapshot: pt_wire::JobSnapshot = decode_payload("GET /job", value)?;
+    if snapshot.handle.trim().is_empty() || snapshot.status.status.trim().is_empty() {
+        return Err(ClientError::Decode(
+            "GET /job: empty handle or status".to_string(),
+        ));
+    }
+    let cwd = take_optional_string_detail_field(&mut snapshot.unknown_fields, "cwd")?;
+    let exit_code = take_optional_i64_detail_field(&mut snapshot.unknown_fields, "exit_code")?
+        .or(snapshot.status.exit_code)
         .map(|code| code as i32);
-    let outcome = value
-        .get("outcome")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| status_object.map(job_status_string));
-    let error = value
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            status_object
-                .and_then(|status| status.get("error"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
-    let children = value
-        .get("children")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(job_summary_from_value)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    JobDetailResponse {
+    let outcome = take_optional_string_detail_field(&mut snapshot.unknown_fields, "outcome")?
+        .or_else(|| Some(snapshot.status.status.clone()));
+    let error = take_optional_string_detail_field(&mut snapshot.unknown_fields, "error")?
+        .or_else(|| snapshot.status.error.clone());
+    let children = match snapshot.unknown_fields.remove("children") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                decode_job_summary_strict_with_collector(index, "children", item, collector)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(ClientError::Decode(
+                "GET /job at children: expected array or null".to_string(),
+            ));
+        }
+    };
+    snapshot.collect_issues("", collector);
+    let job = job_summary_from_snapshot(snapshot);
+    Ok(JobDetailResponse {
         job,
         cwd,
         exit_code,
@@ -512,7 +502,29 @@ fn project_job_detail(value: &Value, handle: &str) -> JobDetailResponse {
         error,
         children,
         raw: Some(value.clone()),
+    })
+}
+
+fn decode_job_detail_fetched(bytes: &[u8]) -> Result<Fetched<JobDetailResponse>, ClientError> {
+    let raw_json = String::from_utf8_lossy(bytes);
+    let value = decode_json_value(bytes)?;
+    let mut collector = pt_wire::WireIssueCollector::default();
+    collector.primary_wire_type = Some("job_detail".to_string());
+    let detail = project_job_detail_with_collector(&value, &mut collector)?;
+    let mut diagnostics = Vec::new();
+    if !collector.unhandled_field_paths.is_empty() {
+        diagnostics.push(pt_wire::UnknownWireDiagnostic::unhandled_fields(
+            pt_wire::WireStreamKind::HttpResponse,
+            collector.primary_wire_type,
+            None,
+            collector.unhandled_field_paths,
+            raw_json.into_owned(),
+        ));
     }
+    Ok(Fetched {
+        value: detail,
+        diagnostics,
+    })
 }
 
 fn shared_http_client() -> reqwest::Client {
@@ -833,10 +845,19 @@ impl DaemonClient {
         self.get_jobs_fetched().await.map(|fetched| fetched.value)
     }
 
-    pub async fn get_job_detail(&self, handle: &str) -> Result<JobDetailResponse, ClientError> {
+    pub async fn get_job_detail_fetched(
+        &self,
+        handle: &str,
+    ) -> Result<Fetched<JobDetailResponse>, ClientError> {
         let path = format!("/job/{}", encode_segment(handle));
-        let value = self.get_value(&path, &Vec::new()).await?;
-        Ok(project_job_detail(&value, handle))
+        let bytes = self.bytes(Method::GET, &path, &Vec::new(), None).await?;
+        decode_job_detail_fetched(&bytes)
+    }
+
+    pub async fn get_job_detail(&self, handle: &str) -> Result<JobDetailResponse, ClientError> {
+        self.get_job_detail_fetched(handle)
+            .await
+            .map(|fetched| fetched.value)
     }
 
     pub async fn get_job_output(
@@ -2452,5 +2473,155 @@ mod tests {
         assert_eq!(res.state, "disabled");
         assert!(!res.enabled);
         ok_server.abort();
+    }
+
+    #[test]
+    fn r79_6_decode_job_detail_fetched_decodes_valid_root_and_children_with_diagnostics() {
+        let payload = serde_json::to_vec(&json!({
+            "handle": "job-root",
+            "tool_name": "subagent_spawn",
+            "kind": "subagent",
+            "status": {
+                "status": "failed",
+                "exit_code": 2,
+                "error": "boom",
+                "extra_status": true
+            },
+            "created_at": "2026-12-24T00:00:00Z",
+            "updated_at": "2026-12-24T00:00:05Z",
+            "cwd": "/tmp/work",
+            "extra_root": "unexpected",
+            "children": [
+                {
+                    "handle": "job-child-1",
+                    "tool_name": "shell_exec",
+                    "kind": "shell",
+                    "status": { "status": "completed", "exit_code": 0 },
+                    "created_at": "2026-12-24T00:00:01Z",
+                    "updated_at": "2026-12-24T00:00:03Z",
+                    "command_line": "echo hi",
+                    "extra_child": 42
+                }
+            ]
+        }))
+        .unwrap();
+
+        let fetched = decode_job_detail_fetched(&payload).expect("valid job detail must decode");
+        assert_eq!(fetched.value.job.handle, "job-root");
+        assert_eq!(fetched.value.job.status, "failed");
+        assert_eq!(fetched.value.cwd.as_deref(), Some("/tmp/work"));
+        assert_eq!(fetched.value.exit_code, Some(2));
+        assert_eq!(fetched.value.outcome.as_deref(), Some("failed"));
+        assert_eq!(fetched.value.error.as_deref(), Some("boom"));
+        assert_eq!(fetched.value.children.len(), 1);
+        assert_eq!(fetched.value.children[0].handle, "job-child-1");
+        assert_eq!(fetched.value.children[0].label, "echo hi");
+
+        assert_eq!(fetched.diagnostics.len(), 1);
+        let diag = &fetched.diagnostics[0];
+        assert_eq!(diag.wire_type.as_deref(), Some("job_detail"));
+        assert!(diag.unhandled_field_paths.contains(&"extra_root".to_string()));
+        assert!(diag.unhandled_field_paths.contains(&"status.extra_status".to_string()));
+        assert!(diag.unhandled_field_paths.contains(&"children[0].extra_child".to_string()));
+        assert!(!diag.unhandled_field_paths.contains(&"cwd".to_string()));
+        assert!(!diag.unhandled_field_paths.contains(&"children".to_string()));
+    }
+
+    #[test]
+    fn r79_6_decode_job_detail_fetched_rejects_malformed_root_without_fabricating_summary() {
+        let bad_payloads = [
+            // Missing required fields (tool_name, created_at, updated_at)
+            json!({
+                "handle": "job-1",
+                "kind": "shell",
+                "status": { "status": "running" }
+            }),
+            // Empty handle
+            json!({
+                "handle": "   ",
+                "tool_name": "shell_exec",
+                "kind": "shell",
+                "status": { "status": "running" },
+                "created_at": "2026-12-24T00:00:00Z",
+                "updated_at": "2026-12-24T00:00:00Z"
+            }),
+            // Legacy string status instead of typed JobStatus object
+            json!({
+                "handle": "job-1",
+                "tool_name": "shell_exec",
+                "kind": "shell",
+                "status": "running",
+                "created_at": "2026-12-24T00:00:00Z",
+                "updated_at": "2026-12-24T00:00:00Z"
+            }),
+            // Empty status.status
+            json!({
+                "handle": "job-1",
+                "tool_name": "shell_exec",
+                "kind": "shell",
+                "status": { "status": "" },
+                "created_at": "2026-12-24T00:00:00Z",
+                "updated_at": "2026-12-24T00:00:00Z"
+            }),
+        ];
+
+        for payload in bad_payloads {
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            let err = decode_job_detail_fetched(&bytes)
+                .expect_err("malformed root job detail must fail instead of fabricating summary");
+            assert!(
+                matches!(err, ClientError::Decode(_)),
+                "expected ClientError::Decode, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r79_6_decode_job_detail_fetched_rejects_malformed_children_instead_of_dropping() {
+        let non_array_children = serde_json::to_vec(&json!({
+            "handle": "job-root",
+            "tool_name": "subagent_spawn",
+            "kind": "subagent",
+            "status": { "status": "running" },
+            "created_at": "2026-12-24T00:00:00Z",
+            "updated_at": "2026-12-24T00:00:00Z",
+            "children": "not-an-array"
+        }))
+        .unwrap();
+        assert!(matches!(
+            decode_job_detail_fetched(&non_array_children),
+            Err(ClientError::Decode(_))
+        ));
+
+        let malformed_child = serde_json::to_vec(&json!({
+            "handle": "job-root",
+            "tool_name": "subagent_spawn",
+            "kind": "subagent",
+            "status": { "status": "running" },
+            "created_at": "2026-12-24T00:00:00Z",
+            "updated_at": "2026-12-24T00:00:00Z",
+            "children": [
+                {
+                    "handle": "job-child-ok",
+                    "tool_name": "shell_exec",
+                    "kind": "shell",
+                    "status": { "status": "completed" },
+                    "created_at": "2026-12-24T00:00:00Z",
+                    "updated_at": "2026-12-24T00:00:01Z"
+                },
+                {
+                    "handle": "job-child-bad",
+                    "kind": "shell",
+                    "status": { "status": "running" }
+                }
+            ]
+        }))
+        .unwrap();
+        let err = decode_job_detail_fetched(&malformed_child)
+            .expect_err("malformed child must fail instead of being silently dropped");
+        assert!(
+            matches!(err, ClientError::Decode(ref msg) if msg.contains("children[1]")),
+            "expected Decode error referencing children[1], got {err:?}"
+        );
     }
 }

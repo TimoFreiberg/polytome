@@ -184,6 +184,9 @@ export interface JobResultResponse {
 }
 
 export interface SubagentHistoryResponse {
+  truncated?: boolean;
+  offset?: number;
+  message_count?: number;
   handle: string;
   model?: string | null;
   subagent_type?: string | null;
